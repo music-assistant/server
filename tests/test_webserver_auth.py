@@ -38,6 +38,8 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.controllers.webserver import controller as webserver_controller
+from music_assistant.controllers.webserver import websocket_client
 from music_assistant.controllers.webserver.auth import (
     DB_SCHEMA_VERSION,
     JOIN_CODE_GLOBAL_FAILURE_CEILING,
@@ -86,6 +88,9 @@ from tests.common import set_music_source_access
 # the port of every stub websocket connection, so that one from the address the stub gateway
 # dials from is the gateway's own connection
 CLIENT_PORT = 54321
+# the base URL and External URL of the callback tests
+LAN_URL = "http://192.168.1.10:8095"
+PUBLIC_URL = "https://ma.example.com"
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
@@ -1776,7 +1781,7 @@ async def test_get_authorization_url_picks_callback_base(
         await auth_manager.get_authorization_url("oauth", return_url)
 
     pending = _started_login(oauth_provider)
-    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback?provider_id=oauth"
+    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
     assert pending.return_url == return_url
 
 
@@ -1862,7 +1867,153 @@ async def test_get_authorization_url_picks_callback_base_for_app(
         await auth_manager.get_auth_url("oauth", return_url)
 
     pending = _started_login(oauth_provider)
-    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback?provider_id=oauth"
+    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "headers", "return_url", "expected_callback_base"),
+    [
+        (
+            LAN_URL,
+            {"Host": "homeassistant.local:8095"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "homeassistant.local:8095", "Origin": "http://homeassistant.local:8095"},
+            "http://homeassistant.local:8095/#/home",
+            LAN_URL,
+        ),
+        (
+            PUBLIC_URL,
+            {"Host": "127.0.0.1:8095"},
+            "musicassistant://auth/callback",
+            PUBLIC_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "localhost:8095", "Origin": "http://localhost:3000"},
+            "http://localhost:3000/#/home",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "127.0.0.1:8095", "X-Forwarded-Host": "ma.example.com:443"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "ma.example.com:81"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "192.168.1.10:8095", "Origin": LAN_URL},
+            f"{LAN_URL}/#/home",
+            LAN_URL,
+        ),
+        (
+            PUBLIC_URL,
+            {"Host": "192.168.1.10:8095", "Origin": LAN_URL},
+            f"{LAN_URL}/#/home",
+            PUBLIC_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "localhost:8095", "Origin": "http://localhost:8095"},
+            "http://localhost:8095/#/home",
+            LAN_URL,
+        ),
+    ],
+    ids=[
+        "app_on_a_local_name",
+        "browser_on_a_local_name",
+        "app_behind_a_proxy_that_hides_the_host",
+        "frontend_dev_server",
+        "forwarded_host_with_port",
+        "external_url_host_on_another_port",
+        "browser_on_the_base_url",
+        "browser_on_the_lan_with_a_public_base_url",
+        "browser_on_localhost",
+    ],
+)
+async def test_sign_in_only_calls_back_on_a_configured_url(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    base_url: str,
+    headers: dict[str, str],
+    return_url: str,
+    expected_callback_base: str,
+) -> None:
+    """
+    Test that the callback is on the External URL or base URL, whatever address was used.
+
+    :param base_url: The base URL of the server.
+    :param headers: The websocket request headers.
+    :param return_url: The URL the sign-in returns to.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        _calling_client(auth_manager, "/ws", headers, "192.168.1.20"),
+        _webserver_urls(PUBLIC_URL, base_url),
+    ):
+        await auth_manager.get_auth_url("oauth", return_url)
+
+    callback_base, _, _ = _started_login(oauth_provider).redirect_uri.partition("/auth/callback")
+    assert callback_base == expected_callback_base
+
+
+async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """A sign-in from the login page follows its return URL when the proxy hides the host."""
+    request = make_mocked_request(
+        "GET",
+        f"/auth/authorize?provider_id=oauth&return_url={PUBLIC_URL}/",
+        headers={"Host": "127.0.0.1:8095"},
+        app=web.Application(),
+    )
+    with _webserver_urls(PUBLIC_URL):
+        response = await auth_manager.webserver._handle_auth_authorize(request)
+
+    assert response.status == 200
+    callback_base, _, _ = _started_login(oauth_provider).redirect_uri.partition("/auth/callback")
+    assert callback_base == PUBLIC_URL
+
+
+async def test_no_redirect_sign_in_over_ingress(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """A redirect sign-in is refused on an Ingress connection, before a sign-in is started."""
+    with (
+        patch.object(websocket_client, "is_request_from_ingress_proxy", return_value=True),
+        _calling_client(auth_manager, "/ws", {}, "172.30.32.2"),
+    ):
+        result = await auth_manager.get_auth_url("oauth")
+
+    assert result == {
+        "authorization_url": None,
+        "error": "Sign-in with a redirect is not available over Ingress",
+    }
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending
+
+
+async def test_no_redirect_sign_in_over_ingress_http(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """GET /auth/authorize from the Ingress proxy is refused with the reason."""
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=oauth")
+    with patch.object(webserver_controller, "is_request_from_ingress_proxy", return_value=True):
+        response = await auth_manager.webserver._handle_auth_authorize(request)
+
+    assert response.status == 400
+    assert response.text == "Sign-in with a redirect is not available over Ingress"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending
 
 
 @pytest.mark.parametrize("external_url", [None, "https://ma.example.com"])
@@ -2263,18 +2414,21 @@ def _started_login(provider: MagicMock) -> PendingLogin:
 
 
 @contextmanager
-def _webserver_urls(external_url: str | None) -> Iterator[None]:
+def _webserver_urls(
+    external_url: str | None, base_url: str = "http://192.168.1.10:8095"
+) -> Iterator[None]:
     """
-    Make the webserver report a LAN base URL and the given External URL.
+    Make the webserver report the given External URL and base URL.
 
     :param external_url: The External URL the webserver reports.
+    :param base_url: The base URL the webserver reports.
     """
     with (
         patch.object(
             WebserverController,
             "base_url",
             new_callable=PropertyMock,
-            return_value="http://192.168.1.10:8095",
+            return_value=base_url,
         ),
         patch.object(
             WebserverController,

@@ -1259,7 +1259,7 @@ class AuthenticationManager:
         :param code_challenge: The client's (validated) PKCE S256 code challenge, if any.
         :return: The authorization URL and the started sign-in, or None when the provider
             does not exist or needs no redirect.
-        :raises LoginFlowError: If the provider can not start the sign-in, with the reason.
+        :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         provider = self._get_auth_provider(provider_id)
@@ -1272,11 +1272,15 @@ class AuthenticationManager:
             return_url=return_url,
             request_host=request_host,
         )
+        if callback_base_url is None:
+            raise LoginFlowError(
+                "authentication_failed", "Sign-in with a redirect is not available over Ingress"
+            )
+        # the provider is found from the state, so one callback URL serves every provider
         if transport is AuthTransport.REMOTE and redirect_target == "app":
-            # the provider is found from the state, as the app callback serves every provider
             redirect_uri = f"{callback_base_url}/auth/callback/"
         else:
-            redirect_uri = f"{callback_base_url}/auth/callback?provider_id={provider_id}"
+            redirect_uri = f"{callback_base_url}/auth/callback"
         pending = self.pending_logins.start(
             provider.instance_id,
             transport,
@@ -1294,33 +1298,32 @@ class AuthenticationManager:
                 self.pending_logins.pop(pending.state)
         return (auth_url, pending) if auth_url else None
 
-    async def handle_oauth_callback(self, provider_id: str, code: str, state: str) -> AuthResult:
+    async def handle_oauth_callback(self, code: str, state: str) -> AuthResult:
         """
-        Handle OAuth callback.
+        Handle OAuth callback, with the provider the sign-in was started with.
 
-        :param provider_id: The provider ID.
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
         """
-        provider = self._get_auth_provider(provider_id)
-        if not provider:
-            return AuthResult(success=False, error="Invalid provider")
-
         pending = self.pending_logins.pop(state)
         # a sign-in that returns to the app is completed by the app itself (auth/exchange)
-        if (
-            not pending
-            or pending.provider_id != provider.instance_id
-            or pending.redirect_target != "server"
-        ):
+        if not pending or pending.redirect_target != "server":
             return AuthResult(success=False, error="Invalid or expired state parameter")
+        provider = self._get_auth_provider_by_instance_id(pending.provider_id)
+        if not provider:
+            return AuthResult(success=False, error="Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
             return AuthResult(success=False, error="Invalid authorization code")
         try:
             user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
         except AuthenticationFailed as err:
             return AuthResult(success=False, error=str(err))
-        return AuthResult(success=True, user=user, return_url=pending.return_url)
+        return AuthResult(
+            success=True,
+            user=user,
+            return_url=pending.return_url,
+            provider_id=provider.sign_in_method_id,
+        )
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
@@ -2391,6 +2394,14 @@ class AuthenticationManager:
             None,
         )
 
+    def _get_auth_provider_by_instance_id(self, instance_id: str) -> AuthProvider | None:
+        """
+        Return the loaded auth provider with a provider instance id, if any.
+
+        :param instance_id: The instance id of the auth provider.
+        """
+        return next((p for p in self._get_auth_providers() if p.instance_id == instance_id), None)
+
     async def _complete_redirect_sign_in(
         self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
     ) -> User:
@@ -2876,9 +2887,7 @@ class AuthenticationManager:
             raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
         if not verify_pkce(code_verifier, pending.client_code_challenge):
             raise AuthenticationFailed("The code_verifier does not match the code_challenge")
-        provider = next(
-            (p for p in self._get_auth_providers() if p.instance_id == pending.provider_id), None
-        )
+        provider = self._get_auth_provider_by_instance_id(pending.provider_id)
         if not provider:
             raise AuthenticationFailed("The login provider of this sign-in is not available")
         return await self._complete_redirect_sign_in(provider, pending, {"code": code})
