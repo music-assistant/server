@@ -1427,7 +1427,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         seek_position: int = 0,
-        filter_params: list[str] | None = None,
+        filter_params: Sequence[str | ComplexFilter] | None = None,
         chunk_seconds: float = 1.0,
         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
         slot_holder: AudioBuffer | None = None,
@@ -2425,6 +2425,7 @@ class StreamsAudio:
                 )
             # read from buffer with filters applied (volume normalization, speed, fade-in, etc.)
             # if no processing needed, this yields directly from the buffer
+            read_filters: list[str | ComplexFilter] = [*filter_params]
             channel_conform = True
             if pcm_format.channels > 2 and (
                 stereo_source_filter := self._stereo_source_filter(
@@ -2437,12 +2438,12 @@ class StreamsAudio:
             ):
                 # after the volume normalization of the item, in place of the widening onto
                 # the front pair, which FFmpeg would run ahead of every filter
-                filter_params.append(stereo_source_filter)
+                read_filters.append(stereo_source_filter)
                 channel_conform = False
             media_stream_gen = audio_buffer.get_stream(
                 output_format=pcm_format,
                 seek_position_ms=seek_position_ms,
-                filter_params=filter_params or None,
+                filter_params=read_filters or None,
                 exact_seek=exact_seek,
                 gain_stage=gain_stage,
                 channel_conform=channel_conform,
@@ -5264,7 +5265,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         seek_position: int,
-        filter_params: list[str] | None,
+        filter_params: Sequence[str | ComplexFilter] | None,
         chunk_seconds: float,
         audio_buffer: AudioBuffer | None = None,
         channel_conform: bool = True,
@@ -5528,7 +5529,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         seek_position: int,
-        filter_params: list[str] | None,
+        filter_params: Sequence[str | ComplexFilter] | None,
         chunk_seconds: float,
     ) -> AsyncGenerator[bytes]:
         """
@@ -6124,9 +6125,9 @@ class StreamsAudio:
 
     def _stereo_source_filter(
         self, player_id: str | None, input_channels: int, output_channels: int
-    ) -> str | None:
+    ) -> ComplexFilter | None:
         """
-        Return the filter that places a mono or stereo source in the stream of a player, or None.
+        Return the fragment that places a mono or stereo source in the stream of a player, or None.
 
         :param player_id: The player the audio plays on.
         :param input_channels: Channel count of the audio being read.

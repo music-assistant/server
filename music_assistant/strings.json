@@ -217,7 +217,7 @@
     },
     "stereo_sources": {
       "label": "Stereo upmix",
-      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music unless \"Bass management\" is on. Music recorded in 5.1 or 7.1 always plays as it was recorded: this setting does not change it.",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over all speakers. Both sound about as loud as Off and have the same bass: the deep bass stays on the front speakers, or comes from the subwoofer when \"Bass management\" is on. Without \"Bass management\" the subwoofer (LFE) channel stays silent with stereo music. Music recorded in 5.1 or 7.1 always plays as it was recorded: this setting does not change it.",
       "options": {
         "front_speakers": "Off (front speakers only)",
         "all_speakers": "All channel stereo",

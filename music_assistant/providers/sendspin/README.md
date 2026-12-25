@@ -455,7 +455,10 @@ replaces the layout its audio is made in.
   the two stay aligned through the queue, the history, a join and an announcement.
 - **What a member plays.** A member with a layout has a pipeline of its own, as a member with
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
-  places it by its "Stereo upmix" setting (the front speakers by default). From a 5.1 or
+  places it by its "Stereo upmix" setting (the front speakers by default), ahead of its own
+  filters. Every choice plays the item as loud as the front pair alone and keeps its bass on
+  the front pair, so what the filters of the member make of the bass does not change with
+  the choice (see the streams controller's README). From a 5.1 or
   7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
   item on a 5.1 member is the core's mix-down, with the item's side pair as the surround pair
   and its rear pair mixed into it, a 5.1 item on a 7.1 member plays its surround pair on the

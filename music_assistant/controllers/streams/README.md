@@ -820,16 +820,42 @@ makes a new one. A buffer of more than two channels has the byte bound of a DSD 
 **Stereo upmix.** The "Stereo upmix" setting (`get_stereo_sources()`, stored and looked up like
 the output channels) of the protocol whose layout the stream gets, found the same way, says how a
 mono or stereo item plays in a 5.1 or 7.1 stream. Off (front speakers only), the default, is the
-widening above. All channel stereo also plays each side on every speaker of that side, at its
-own level, with the centre and the LFE silent. Surround upmix runs FFmpeg's `surround` filter:
-what both sides share goes to the centre and what they do not to the surround speakers. It runs
-with the LFE channel silent, as a receiver that manages its own bass would otherwise play the
-bass twice, and with its look-ahead of 2048 samples (half its window, at every sample rate)
-padded at the end and trimmed off the start, so every sample keeps its position and the item
-keeps its length. No gain makes up for the upmix: next to the source it plays quieter or louder,
-with the content and the layout. A mono source is duplicated to stereo first. A source of more
-than two channels is never placed this way, also where its buffer holds it folded to stereo.
-The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
+widening above and nothing else. The two other choices (`get_ffmpeg_stereo_source_filter()`)
+play the item as loud as Off does, with the same bass:
+
+- The item is split at 250 Hz (`_PLACEMENT_SPLIT_HZ`) by a Linkwitz-Riley pair of 24 dB per
+  octave, whose two parts add up to the level of the source. The part below the split stays on
+  the front pair at its own level. Copies of bass on more speakers add up in the room and on
+  the LFE of bass management (below), so without the split the bass would change with the
+  choice and the layout. With it the LFE holds the same bass for every choice: within 0.1 dB
+  for a tone at the default crossover of 80 Hz, 0.5 dB at 120 Hz and 2.8 dB at 200 Hz, the
+  highest crossover, which lies close to the split.
+- All channel stereo plays the part above the split of each side on every speaker of that side,
+  each at 1/√N of its level for the N speakers of a side (two in 5.1, three in 7.1), so
+  together they carry the power of the one front speaker. Centre and LFE stay silent.
+- Surround upmix runs FFmpeg's `surround` filter on the part above the split: what both sides
+  share goes to the centre and what they do not to the surround speakers. It runs with the LFE
+  channel silent, as a receiver that manages its own bass would otherwise play the bass twice,
+  and with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the
+  end and trimmed off the start, so every sample keeps its position, next to the part below
+  the split too, and the item keeps its length. The filter loses 1 to 3 dB over the speakers
+  together, with the content and the layout, so its part gets 2 dB back (`_UPMIX_MAKE_UP_DB`):
+  the upmix plays within 1 dB of the source (measured on mono, one-sided and noise sources
+  with nothing to three quarters shared by both sides).
+- The fragment works in float from its start, whatever the format of the stream: its parts
+  are added up again, which integer samples would round and clip on the way.
+
+Accepted: the split turns the phase of the source, as every crossover does, and that raises the
+peaks of a master that is clipped or limited to full scale. Measured on a master clipped 6 dB
+into full scale: +2.2 dBFS for all channel stereo and +2.9 dBFS for the upmix, about 1 dB of
+it from the make-up, on up to 0.3 % of the samples. The high-pass of bass management alone
+takes the same master to +3.2 dBFS. Volume normalization turns such a master down ahead of the
+placement. Without it those peaks clip where the stream becomes integers: at the output of the
+read for a stream of integer PCM, at the output to the player for a float one.
+
+A mono source is duplicated to stereo first. A source of more than two channels is never placed
+this way, also where its buffer holds it folded to stereo. The placement is a fragment
+(`ComplexFilter`) of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue
 that mixes stereo and 5.1 items keeps one format and a crossfade mixes two streams of the full

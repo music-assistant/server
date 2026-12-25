@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -50,6 +50,7 @@ from tests.controllers.streams.multi_channel_rig import (
     wait_for_queue,
     write_tones,
 )
+from tests.helpers.test_stereo_source_filter import _place
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
 
     from music_assistant_models.player import PlayerMedia
 
+    from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
+    from music_assistant.helpers.dsp import ComplexFilter
     from music_assistant.mass import MusicAssistant
 
 PLAYER_ID = "demo_0"
@@ -68,6 +71,8 @@ LEFT, RIGHT = TONES[0], TONES[1]
 # the speakers of each side of a layout, by channel index in FLAC order
 SIDES = {6: ("L", "R", "", "", "L", "R"), 8: ("L", "R", "", "", "L", "R", "L", "R")}
 CENTRE, LFE = 2, 3
+# where the placement splits a file: below it a file stays on the front pair
+SPLIT = 250
 
 
 @pytest.fixture
@@ -113,10 +118,23 @@ def built_args(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 def _buffer_reads(built: list[list[str]]) -> list[str]:
     """Return the filter graphs of the FFmpeg processes that read PCM from a pipe."""
     return [
-        args[args.index("-af") + 1]
+        args[args.index(option) + 1]
         for args in built
-        if args[args.index("-i") + 1] == "-" and "-af" in args
+        for option in ("-af", "-filter_complex")
+        if args[args.index("-i") + 1] == "-" and option in args
     ]
+
+
+def _placed(placement: ComplexFilter | None, source: str, output: str) -> str:
+    """
+    Return a placement as it stands in a filter graph.
+
+    :param placement: The placement.
+    :param source: The label of the audio it reads.
+    :param output: The label of the audio it gives.
+    """
+    assert placement is not None
+    return placement.body.replace("{in}", source).replace("{out}", output)
 
 
 def _play_in(mass: MusicAssistant, channels: int, stereo_sources: str | None) -> None:
@@ -127,9 +145,24 @@ def _play_in(mass: MusicAssistant, channels: int, stereo_sources: str | None) ->
 
 
 def _on_every_speaker(channels: int, left: int, right: int) -> list[dict[int, float]]:
-    """Return what `assert_tones` expects of each side on every speaker of that side."""
-    tone = {"L": {left: LEVEL}, "R": {right: LEVEL}, "": {}}
-    return [tone[side] for side in SIDES[channels]]
+    """
+    Return what `assert_tones` expects of each side on every speaker of that side.
+
+    The share of a tone below the split plays on the front speaker of its side at its own
+    level. The rest plays on every speaker of the side, at the level that makes them
+    together as loud as the front speaker alone.
+    """
+    tones = {"L": left, "R": right}
+    share = SIDES[channels].count("L") ** -0.5
+    expected: list[dict[int, float]] = []
+    for speaker, side in enumerate(SIDES[channels]):
+        if not side:
+            expected.append({})
+            continue
+        low = 1 / (1 + (tones[side] / SPLIT) ** 4)
+        front = low if speaker < 2 else 0
+        expected.append({tones[side]: LEVEL * (front + share * (1 - low))})
+    return expected
 
 
 def _sine(tone: int, seconds: float) -> np.ndarray:
@@ -137,26 +170,33 @@ def _sine(tone: int, seconds: float) -> np.ndarray:
     return LEVEL * np.sin(2 * np.pi * tone * np.arange(int(seconds * RATE)) / RATE)
 
 
-def _write_flac(path: Path, frames: np.ndarray) -> AudioFormat:
+def _write_flac(path: Path, frames: np.ndarray, bit_depth: int = 24) -> AudioFormat:
     """
-    Write float frames to a 24-bit FLAC file and return its format.
+    Write float frames to a FLAC file and return its format.
 
     :param path: The file to write.
     :param frames: The audio, one row per frame.
+    :param bit_depth: The bit depth of the file: 16 or 24.
     """
     channels = frames.shape[1]
+    sample_format = (
+        ("-sample_fmt", "s16")
+        if bit_depth == 16
+        else ("-sample_fmt", "s32", "-bits_per_raw_sample", "24")
+    )
     subprocess.run(  # noqa: S603
         [
             *("ffmpeg", "-y", "-v", "error", "-f", "f32le", "-ar", str(RATE)),
             *("-channel_layout", LAYOUTS[channels], "-i", "-", "-c:a", "flac"),
-            *("-sample_fmt", "s32", "-bits_per_raw_sample", "24", str(path)),
+            *sample_format,
+            str(path),
         ],
         input=frames.astype("<f4").tobytes(),
         check=True,
         capture_output=True,
     )
     return AudioFormat(
-        content_type=ContentType.FLAC, sample_rate=RATE, bit_depth=24, channels=channels
+        content_type=ContentType.FLAC, sample_rate=RATE, bit_depth=bit_depth, channels=channels
     )
 
 
@@ -196,10 +236,12 @@ async def test_front_speakers_only_plays_on_the_front_pair(
     # the read of the item from its buffer widens it, as without the setting
     widening = ffmpeg_helper._get_channel_conform_filter(source_channels, channels)
     assert widening in _buffer_reads(built_args)
-    assert not any("surround=" in arg or "BL=FL" in arg for args in built_args for arg in args)
+    assert not any("-filter_complex" in args for args in built_args)
+    assert not any("surround=" in arg or "asplit" in arg for args in built_args for arg in args)
 
 
 @pytest.mark.parametrize("route", ["single", "flow"])
+@pytest.mark.parametrize("source_channels", [1, 2])
 @pytest.mark.parametrize("channels", [6, 8])
 async def test_all_speakers_plays_each_side_on_every_speaker_of_that_side(
     mass: MusicAssistant,
@@ -207,19 +249,24 @@ async def test_all_speakers_plays_each_side_on_every_speaker_of_that_side(
     tmp_path: Path,
     built_args: list[list[str]],
     channels: int,
+    source_channels: int,
     route: str,
 ) -> None:
-    """Left on every left speaker and right on every right one, at the level of the file."""
+    """Left on every left speaker and right on every right one, as loud together as the file."""
     _play_in(mass, channels, "all_speakers")
-    audio_format = write_tones(tmp_path / "stereo.flac", 2, 2)
-    (item,) = await load_files(mass, wide_player, [(tmp_path / "stereo.flac", audio_format, 2)])
+    audio_format = write_tones(tmp_path / "file.flac", source_channels, 2)
+    (item,) = await load_files(mass, wide_player, [(tmp_path / "file.flac", audio_format, 2)])
 
     pcm, pcm_format = await fetch_stream(mass, route, item, wide_player, channels)
 
-    assert_tones(pcm, pcm_format, _on_every_speaker(channels, LEFT, RIGHT))
+    right = RIGHT if source_channels == 2 else LEFT
+    assert_tones(pcm, pcm_format, _on_every_speaker(channels, LEFT, right))
     # the read places the item in place of the widening, so its other filters run on stereo
-    placement = ffmpeg_helper.get_ffmpeg_stereo_source_filter("all_speakers", 2, channels)
-    assert placement in _buffer_reads(built_args)
+    placement = ffmpeg_helper.get_ffmpeg_stereo_source_filter(
+        "all_speakers", source_channels, channels
+    )
+    placed = _placed(placement, "0:a", "dsp1")
+    assert any(graph.startswith(placed) for graph in _buffer_reads(built_args))
 
 
 async def test_the_placement_follows_the_volume_normalization(
@@ -248,7 +295,11 @@ async def test_the_placement_follows_the_volume_normalization(
     ]
     assert_tones(pcm, pcm_format, expected)
     placement = ffmpeg_helper.get_ffmpeg_stereo_source_filter("all_speakers", 2, 6)
-    assert f"volume=-6.0dB,{placement}" in _buffer_reads(built_args)
+    placed = _placed(placement, "dsp1", "dsp2")
+    assert any(
+        graph.startswith(f"[0:a]volume=-6.0dB[dsp1];{placed}")
+        for graph in _buffer_reads(built_args)
+    ), _buffer_reads(built_args)
 
 
 @pytest.mark.parametrize("channels", [6, 8])
@@ -301,9 +352,53 @@ async def test_a_raised_and_limited_item_keeps_its_length_and_timing_in_the_upmi
     assert np.abs(frames[:, CENTRE]).argmax() == RATE
     placement = ffmpeg_helper.get_ffmpeg_stereo_source_filter("upmix", 2, 6)
     assert any(
-        graph.startswith("volume=6.0dB,alimiter=") and graph.endswith(f",{placement}")
+        graph.startswith("[0:a]volume=6.0dB,alimiter=")
+        and f"[dsp1];{_placed(placement, 'dsp1', 'dsp2')}" in graph
         for graph in _buffer_reads(built_args)
     ), _buffer_reads(built_args)
+
+
+@pytest.mark.parametrize("route", ["single", "flow"])
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_a_file_in_integer_samples_is_placed_as_in_float(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stereo_sources: str,
+    bit_depth: int,
+    route: str,
+) -> None:
+    """A stream that stays in the integers of its file places the file without clipping a part."""
+    _play_in(mass, 6, stereo_sources)
+    # the part above the split of a square wave at 0.55 reaches 1.1 where the wave turns
+    full_scale = 2 ** (bit_depth - 1)
+    wave = np.round(0.55 * full_scale * np.sign(_sine(50, 3) + 1e-9)) / full_scale
+    source = np.stack([wave, wave], axis=1)
+    audio_format = _write_flac(tmp_path / "square.flac", source, bit_depth)
+    (item,) = await load_files(mass, wide_player, [(tmp_path / "square.flac", audio_format, 3)])
+    assert item.streamdetails is not None
+    # as the server resolves it when it gets the stream details of a queue item
+    item.streamdetails.volume_normalization_mode = mass.streams.audio._resolve_normalization_mode(
+        item.streamdetails, item.queue_id
+    )
+    assert item.streamdetails.volume_normalization_mode == VolumeNormalizationMode.DISABLED
+    plans: list[AudioOutputPlan] = []
+    get_player_output_plan = mass.streams.audio.get_player_output_plan
+
+    def _get_player_output_plan(*args: Any, **kwargs: Any) -> AudioOutputPlan:
+        plans.append(get_player_output_plan(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(mass.streams.audio, "get_player_output_plan", _get_player_output_plan)
+
+    pcm, pcm_format = await fetch_stream(mass, route, item, wide_player, 6)
+
+    assert {plan.input_format.bit_depth for plan in plans} == {bit_depth}
+    np.testing.assert_allclose(
+        _frames(pcm, pcm_format), _place(stereo_sources, source, 6), atol=1.5 / full_scale
+    )
 
 
 @pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])

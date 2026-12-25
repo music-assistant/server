@@ -65,11 +65,16 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 _SIDE_PAIR_LAYOUT: Final[str] = "5.1(side)"
 _SIDE_PAIR_CHANNELS: Final[int] = 6
 
-# Each side of a stereo source on every speaker of that side, centre and LFE silent.
-_ALL_SPEAKERS_PANS: Final[dict[int, str]] = {
-    6: "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
-    8: "pan=7.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR|SL=FL|SR=FR",
-}
+# The speakers of one side of a layout that a side of a stereo source plays on: front, back
+# and side. Centre and LFE get nothing of a stereo source.
+_SIDE_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {6: ("F", "B"), 8: ("F", "B", "S")}
+# Below this frequency a placed stereo source stays on the front pair at its own level, so
+# its bass is the same on the front speakers, and on the LFE channel of a player that sends
+# its bass there, whichever placement plays. It lies above every crossover frequency a
+# player can be set to.
+_PLACEMENT_SPLIT_HZ: Final[int] = 250
+# The level the surround filter loses on the speakers together, which the upmix adds back.
+_UPMIX_MAKE_UP_DB: Final[float] = 2.0
 # The surround filter puts out its audio half a window (4096 samples by default) late, at
 # every sample rate. Padding the end and trimming that much off the start lines the upmix up
 # with its source to the sample and keeps its length.
@@ -735,14 +740,17 @@ def get_ffmpeg_resample_filter(
 
 def get_ffmpeg_stereo_source_filter(
     stereo_sources: str, input_channels: int, output_channels: int
-) -> str | None:
+) -> ComplexFilter | None:
     """
-    Return the filter that places a mono or stereo source in a 5.1 or 7.1 stream.
+    Return the fragment that places a mono or stereo source in a 5.1 or 7.1 stream.
 
-    The filter puts out the full layout, so it takes the place of the widening onto the front
-    pair: pass ``channel_conform=False`` with it. None means the source plays on the front
-    pair as it does without the filter: for front speakers only, for a source of more than
-    two channels and for a stream that is not 5.1 or 7.1.
+    The fragment puts out the full layout, so it takes the place of the widening onto the
+    front pair: pass ``channel_conform=False`` with it. The placed audio is about as loud as
+    the source on the front pair alone and keeps the bass of the source on the front pair. It
+    keeps its length and every sample its position, and it is float, whatever the format of
+    the source. None means the source plays on the front pair as it does without the
+    fragment: for front speakers only, for a source of more than two channels and for a
+    stream that is not 5.1 or 7.1.
 
     :param stereo_sources: How stereo sources play (the stereo sources setting).
     :param input_channels: Channel count of the source.
@@ -752,18 +760,38 @@ def get_ffmpeg_stereo_source_filter(
     if layout is None or input_channels > 2:
         return None
     if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS:
-        placement = _ALL_SPEAKERS_PANS[output_channels]
+        speakers = _SIDE_SPEAKERS[output_channels]
+        # the speakers of a side add up to the power of the one front speaker
+        gain = len(speakers) ** -0.5
+        placement = f"pan={layout}|" + "|".join(
+            f"{speaker}{side}={gain}*F{side}" for speaker in speakers for side in "LR"
+        )
     elif stereo_sources == STEREO_SOURCES_UPMIX:
         placement = (
             f"apad=pad_len={_UPMIX_DELAY_SAMPLES},"
             f"surround=chl_out={layout}:lfe=0,"
-            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}"
+            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES},"
+            f"volume={_UPMIX_MAKE_UP_DB}dB"
         )
     else:
         return None
-    if input_channels == 1:
-        return f"pan=stereo|c0=c0|c1=c0,{placement}"
-    return placement
+    # two 12 dB/oct Butterworth sections each way make a Linkwitz-Riley split, whose two
+    # parts add up to the level of the source
+    low_pass = ",".join([f"lowpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    high_pass = ",".join([f"highpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    stereo = "pan=stereo|c0=c0|c1=c0," if input_channels == 1 else ""
+    # in float from the start: the parts are added up again, which integer samples would
+    # round and clip. amix takes its length from the part on the front pair
+    return ComplexFilter(
+        body=";".join(
+            (
+                f"[{{in}}]aformat=sample_fmts=fltp,{stereo}asplit=2[{{out}}low][{{out}}high]",
+                f"[{{out}}low]{low_pass},pan={layout}|FL=FL|FR=FR[{{out}}front]",
+                f"[{{out}}high]{high_pass},{placement}[{{out}}placed]",
+                "[{out}front][{out}placed]amix=inputs=2:normalize=0:duration=first[{out}]",
+            )
+        )
+    )
 
 
 def get_ffmpeg_args(  # noqa: PLR0915
