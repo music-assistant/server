@@ -109,7 +109,7 @@ async def test_changed_marker_syncs_and_stores_marker() -> None:
     assert kwargs["key"] == STATE_KEY
     assert kwargs["provider"] == "test--1"
     assert kwargs["data"]["marker"] == MARKER
-    assert kwargs["expiration"] == LIBRARY_FULL_SYNC_INTERVAL
+    assert kwargs["expiration"] == 2 * LIBRARY_FULL_SYNC_INTERVAL
 
 
 async def test_no_marker_always_syncs() -> None:
@@ -185,26 +185,33 @@ async def test_incomplete_sync_leaves_no_marker(
 
 
 class FakeCache:
-    """Cache that keeps the sync state between runs, stored as JSON like the real one."""
+    """
+    Cache that keeps the sync state between runs.
+
+    Like the real one it stores JSON and no longer returns an entry once it expired.
+    """
 
     def __init__(self, state: dict[str, Any] | None = None) -> None:
         """Initialize the cache with the given stored sync state."""
-        self.data: dict[str, str] = {}
+        self.data: dict[str, tuple[str, float]] = {}
         if state is not None:
-            self.data[STATE_KEY] = json.dumps(state)
+            self.data[STATE_KEY] = (json.dumps(state), float("inf"))
 
     @property
     def state(self) -> dict[str, Any] | None:
-        """Return the stored sync state."""
-        return json.loads(self.data[STATE_KEY]) if STATE_KEY in self.data else None
+        """Return the stored sync state, expired or not."""
+        return json.loads(self.data[STATE_KEY][0]) if STATE_KEY in self.data else None
 
     async def get(self, key: str, **kwargs: Any) -> Any:
-        """Return the stored value of the given key."""
-        return json.loads(self.data[key]) if key in self.data else None
+        """Return the stored value of the given key, None once it expired."""
+        if key not in self.data:
+            return None
+        value, expires = self.data[key]
+        return json.loads(value) if time.time() < expires else None
 
-    async def set(self, key: str, data: Any, **kwargs: Any) -> None:
-        """Store the given value under the given key."""
-        self.data[key] = json.dumps(data)
+    async def set(self, key: str, data: Any, expiration: float, **kwargs: Any) -> None:
+        """Store the given value under the given key for the given number of seconds."""
+        self.data[key] = (json.dumps(data), time.time() + expiration)
 
     async def delete(self, key: str, **kwargs: Any) -> None:
         """Remove the given key."""
@@ -266,6 +273,22 @@ async def test_repeated_failure_stores_marker() -> None:
         "failed_items": ["track_1"],
     }
     assert await _sync(provider, [])
+
+
+async def test_repeated_failure_costs_one_weekly_full_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item that keeps failing is recognised by the weekly full sync, so the next run skips."""
+    provider, cache = _stateful_provider()
+    assert not await _sync(provider, ["track_1"])
+    assert not await _sync(provider, ["track_1"])
+    assert await _sync(provider, ["track_1"])
+    a_week_later = time.time() + LIBRARY_FULL_SYNC_INTERVAL + 1
+    monkeypatch.setattr(time, "time", lambda: a_week_later)
+    assert not await _sync(provider, ["track_1"])
+    assert cache.state is not None
+    assert cache.state["marker"] == MARKER
+    assert await _sync(provider, ["track_1"])
 
 
 @pytest.mark.parametrize(

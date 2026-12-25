@@ -1579,7 +1579,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 "full_sync_at": time.time(),
                 "failed_items": failed_item_refs,
             },
-            expiration=LIBRARY_FULL_SYNC_INTERVAL,
+            # kept past the weekly full sync, which compares its failed items with these
+            expiration=2 * LIBRARY_FULL_SYNC_INTERVAL,
             provider=self.instance_id,
         )
 
