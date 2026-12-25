@@ -68,7 +68,7 @@ DEFAULTS: list[Any] = [
     pytest.param(AlexaPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="alexa"),
     pytest.param(AmpliPiZonePlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="amplipi"),
     # the levels of a Bluesound player depend on its playback method, which is cached
-    pytest.param(BluesoundPlayer, {"_cache": {}}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="bluesound"),
+    pytest.param(BluesoundPlayer, {"_cache": {}}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="bluesound"),
     pytest.param(BoseSoundTouchPlayer, {}, COMPRESSED, MP3, MP3, MP3, MP3, id="bose_soundtouch"),
     pytest.param(ChromecastPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="chromecast"),
     pytest.param(DLNAPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="dlna"),
@@ -160,9 +160,9 @@ DEFAULTS: list[Any] = [
     pytest.param(
         SqueezelitePlayer,
         {"_sample_rates": (44100, 48000), "client": MagicMock(device_type="squeezeplay")},
-        UNCOMPRESSED,
-        WAV,
-        WAV,
+        LOSSLESS,
+        FLAC,
+        FLAC,
         MP3,
         WAV,
         id="squeezelite",

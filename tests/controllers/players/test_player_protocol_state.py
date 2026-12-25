@@ -163,7 +163,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         native._attr_elapsed_time_last_updated = time.time()
 
         session = _source_session(42.0, time.time(), player.player_id)
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {player.player_id: session}.get(pid)
         )
 
@@ -197,7 +197,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         group_protocol._attr_elapsed_time_last_updated = time.time()
 
         session = _source_session(42.0, time.time(), group.player_id)
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {group.player_id: session}.get(pid)
         )
 
@@ -219,7 +219,7 @@ class TestFinalPlaybackStateAudioSourceElapsed:
         native._attr_elapsed_time_last_updated = time.time()
 
         elsewhere = _source_session(42.0, time.time(), "other_player")
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: {"other_player": elsewhere}.get(pid)
         )
 

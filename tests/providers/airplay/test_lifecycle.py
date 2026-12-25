@@ -43,6 +43,7 @@ DEVICE_ID = "00:11:22:33:44:55"
 PROTOCOL_ID = "ap001122334455"
 ADDRESS = "192.168.1.50"
 MEMBER_MAC = "00:11:22:33:44:66"
+RAOP_NAME = f"001122334455@Receiver A.{RAOP_DISCOVERY_TYPE}"
 
 
 def _service(
@@ -206,6 +207,54 @@ async def test_a_removed_player_forgets_its_bridge_and_comes_back_as_a_new_playe
     back = await _announce(scenario, provider, _service())
 
     assert _player_of(back).player_id not in (player_id, PROTOCOL_ID)
+
+
+async def test_a_receiver_that_still_answers_keeps_its_player_when_its_record_runs_out(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A RAOP record that ran out without a goodbye is no removal while the device answers."""
+    protocol = await _announce(scenario, provider, _service())
+    player_id = _player_of(protocol).player_id
+    confirm = AsyncMock(return_value=True)
+
+    with patch.object(scenario.mass.discovery, "async_confirm_mdns_service", confirm):
+        await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
+    await scenario.settle()
+
+    confirm.assert_awaited_once_with(RAOP_DISCOVERY_TYPE, RAOP_NAME, ADDRESS)
+    assert provider.get_player(PROTOCOL_ID) is protocol
+    player = scenario.player(player_id)
+    assert player is not None
+    assert player.available is True
+    bridge_manager = provider.bridge_manager
+    assert isinstance(bridge_manager, MagicMock)
+    bridge_manager.remove_bridge.assert_not_awaited()
+    assert isinstance(provider.dashboards, MagicMock)
+    provider.dashboards.unregister.assert_not_called()
+
+
+async def test_a_receiver_that_does_not_answer_is_unregistered_when_its_record_goes(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """A removed RAOP record of a device that does not answer when asked takes its player away."""
+    protocol = await _announce(scenario, provider, _service())
+    player_id = _player_of(protocol).player_id
+
+    await provider.on_mdns_service_state_change(RAOP_NAME, ServiceStateChange.Removed, None)
+    await scenario.settle()
+
+    confirm = scenario.mass.discovery.async_confirm_mdns_service
+    assert isinstance(confirm, AsyncMock)
+    confirm.assert_awaited_once_with(RAOP_DISCOVERY_TYPE, RAOP_NAME, ADDRESS)
+    assert provider.get_player(PROTOCOL_ID) is None
+    player = scenario.player(player_id)
+    assert player is not None
+    assert player.available is False
+    bridge_manager = provider.bridge_manager
+    assert isinstance(bridge_manager, MagicMock)
+    bridge_manager.remove_bridge.assert_awaited_once_with(PROTOCOL_ID)
+    assert isinstance(provider.dashboards, MagicMock)
+    provider.dashboards.unregister.assert_called_once_with(PROTOCOL_ID)
 
 
 async def test_two_receivers_on_one_host_stay_two_players(

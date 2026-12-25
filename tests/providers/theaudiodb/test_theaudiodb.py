@@ -7,6 +7,9 @@ import pytest
 from music_assistant_models.enums import AlbumType, ExternalID
 from music_assistant_models.media_items import Album, Artist, ProviderMapping, Track, UniqueList
 
+from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.providers import theaudiodb
 from music_assistant.providers.theaudiodb import (
     API_BASE_URL,
@@ -257,6 +260,36 @@ async def test_get_data_tells_a_miss_from_a_failure(
 
     assert result == expected
     http_get.assert_called_once_with(f"{API_BASE_URL}/lookup/album/2", headers={"X-API-KEY": "key"})
+
+
+async def test_held_back_background_lookup_is_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A background lookup the proxy budget holds back for a short wait is sent again."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(provider_proxy_controller, "sleep", fake_sleep)
+    provider = _provider()
+    provider.throttler = MagicMock()
+    held_back = MagicMock()
+    held_back.__aenter__.side_effect = ProxyBudgetUsedUpError("held back", backoff_time=4)
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={"lookup": []})
+    answered = MagicMock()
+    answered.__aenter__.return_value = response
+    http_get = MagicMock(side_effect=[held_back, answered])
+    provider.mass.http_session.get = http_get  # type: ignore[method-assign]
+    # the fetch beneath the cache
+    get_data = cast("Any", AudioDbMetadataProvider._get_data).__wrapped__
+
+    with (
+        patch.object(theaudiodb, "app_var", return_value="key"),
+        request_priority(RequestPriority.LOW),
+    ):
+        assert await get_data(provider, "lookup/album/2") == {"lookup": []}
+    assert http_get.call_count == 2
+    assert slept == [4]
 
 
 def _provider(*, images_enabled: bool = True) -> AudioDbMetadataProvider:

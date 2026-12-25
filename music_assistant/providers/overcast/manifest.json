@@ -1,7 +1,7 @@
 {
   "type": "music",
   "domain": "overcast",
-  "stage": "beta",
+  "stage": "stable",
   "name": "Overcast",
   "description": "Import your podcast subscriptions and playback progress from Overcast.",
   "codeowners": ["@music-assistant"],

@@ -102,6 +102,7 @@ async def test_play_while_connected_stream_awaits_its_start_is_ignored(
     """Play between connecting and START (e.g. awaiting clock readiness) is an echo."""
     player = make_player(mock_mass, playing=False, has_stream=False)
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
+    player.refresh_native_start_volume = AsyncMock()
     stream = AirPlayStream(player)
     process = MagicMock(closed=False, start=AsyncMock())
     with (

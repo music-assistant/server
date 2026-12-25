@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from music_assistant_models.audio_processing import (
     ActiveSourceAudioDetails,
+    AudioDSPDetails,
     AudioFidelity,
     AudioNormalizationDetails,
     AudioNormalizationMeasurementSource,
@@ -17,7 +19,6 @@ from music_assistant_models.audio_processing import (
     AudioQuality,
     AudioQueueProcessing,
 )
-from music_assistant_models.dsp import DSPState
 from music_assistant_models.enums import ContentType, CrossfadeMode, VolumeNormalizationMode
 
 from music_assistant.helpers.audio import get_bit_rate
@@ -51,6 +52,8 @@ class AudioOutputPlan:
     dsp_config_id: str | None = None
     # an intentionally hidden transform alters the samples
     alters_audio: bool = False
+    # the number of filter params of the player's DSP, which lead the list
+    dsp_param_count: int = 0
 
 
 @dataclass(slots=True)
@@ -329,16 +332,18 @@ class AudioProcessingManager:
         :param player_ids: Player identifiers that belong to the output.
         :return: Whether reconciliation published an updated current chain.
         """
+        # the outputs are those of the queue's player, and so is a live source it holds
+        owner_player_id = self.mass.player_queues.player_id_for(queue_id)
         queue_session = self._sessions.get(queue_id)
         queue_changed = queue_session is not None and self._retain_session_outputs(
             queue_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
-        source_session = self._source_sessions.get(queue_id)
+        source_session = self._source_sessions.get(owner_player_id)
         source_changed = source_session is not None and self._retain_session_outputs(
             source_session,
-            queue_id,
+            owner_player_id,
             player_ids,
         )
         current_changed = False
@@ -349,7 +354,7 @@ class AudioProcessingManager:
                 self.mass.player_queues.signal_update(queue_id)
         if source_changed:
             assert source_session is not None
-            self._publish_source(queue_id, source_session)
+            self._publish_source(owner_player_id, source_session)
         return current_changed
 
     def clear_source(
@@ -372,7 +377,7 @@ class AudioProcessingManager:
         del self._source_sessions[player_id]
         if preserve_details:
             return
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.active_source_audio is None
@@ -389,14 +394,16 @@ class AudioProcessingManager:
         :param player_id: Player whose persisted DSP config changed.
         :param preset_id: Selected preset identifier, or None when cleared.
         """
-        for queue_id, queue_session in tuple(self._sessions.items()):
-            if self._update_session_dsp_preset(queue_session, player_id, preset_id) and (
-                self._publish_all(queue_id, queue_session)
-            ):
-                self.mass.player_queues.signal_update(queue_id)
-        for source_player_id, source_session in tuple(self._source_sessions.items()):
-            if self._update_session_dsp_preset(source_session, player_id, preset_id):
-                self._publish_source(source_player_id, source_session)
+        self._update_player_dsp(player_id, partial(_set_dsp_preset, preset_id))
+
+    def update_player_room_correction_name(self, player_id: str, name: str) -> None:
+        """
+        Update the name of the room correction profile a player's streams play.
+
+        :param player_id: Player whose playing profile was renamed.
+        :param name: The new name of the profile.
+        """
+        self._update_player_dsp(player_id, partial(_set_room_correction_name, name))
 
     def clear(self, queue_id: str, session_id: str | None = None) -> None:
         """
@@ -439,7 +446,7 @@ class AudioProcessingManager:
         create: bool,
     ) -> _AudioSourceProcessingSession | None:
         """Return processing state only when the producer owns the source selection."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if source_session is None or source_session.playback_session_id != session_id:
             return None
         processing = self._source_sessions.get(player_id)
@@ -482,22 +489,37 @@ class AudioProcessingManager:
                 session.shared_output_templates.pop(queue_item_id, None)
         return changed
 
+    def _update_player_dsp(self, player_id: str, update: Callable[[AudioDSPDetails], bool]) -> None:
+        """
+        Update the DSP details of a player in cached output details and publish the change.
+
+        :param player_id: Player whose DSP details changed.
+        :param update: Update the DSP details of one output and return whether they changed.
+        """
+        for queue_id, queue_session in tuple(self._sessions.items()):
+            if self._update_session_dsp(queue_session, player_id, update) and (
+                self._publish_all(queue_id, queue_session)
+            ):
+                self.mass.player_queues.signal_update(queue_id)
+        for source_player_id, source_session in tuple(self._source_sessions.items()):
+            if self._update_session_dsp(source_session, player_id, update):
+                self._publish_source(source_player_id, source_session)
+
     @staticmethod
-    def _update_session_dsp_preset(
+    def _update_session_dsp(
         session: _AudioProcessingSession | _AudioSourceProcessingSession,
         player_id: str,
-        preset_id: str | None,
+        update: Callable[[AudioDSPDetails], bool],
     ) -> bool:
-        """Update a player's preset identity in cached output details."""
+        """Update the DSP details of a player in cached output details."""
         changed = False
         for outputs in session.outputs.values():
             for entry in outputs.values():
-                if entry.dsp_config_id == player_id and entry.details.dsp.preset_id != preset_id:
-                    entry.details.dsp.preset_id = preset_id
+                if entry.dsp_config_id == player_id and update(entry.details.dsp):
                     changed = True
         for entry in session.shared_output_templates.values():
             if entry.dsp_config_id == player_id:
-                entry.details.dsp.preset_id = preset_id
+                update(entry.details.dsp)
         return changed
 
     def _publish_all(self, queue_id: str, session: _AudioProcessingSession) -> bool:
@@ -517,7 +539,7 @@ class AudioProcessingManager:
         processing: _AudioSourceProcessingSession,
     ) -> bool:
         """Attach live source audio details to the active source session."""
-        source_session = self.mass.players.get_audio_source_session(player_id)
+        source_session = self.mass.players.audio_sources.get(player_id)
         if (
             source_session is None
             or source_session.playback_session_id != processing.session_id
@@ -811,6 +833,22 @@ def _get_effective_quality(
     return min((input_quality, output_quality), key=_QUALITY_RANK.__getitem__)
 
 
+def _set_dsp_preset(preset_id: str | None, dsp: AudioDSPDetails) -> bool:
+    """Set the preset of DSP details and return whether it changed."""
+    if dsp.preset_id == preset_id:
+        return False
+    dsp.preset_id = preset_id
+    return True
+
+
+def _set_room_correction_name(name: str, dsp: AudioDSPDetails) -> bool:
+    """Set the name of the room correction DSP details play and return whether it changed."""
+    if dsp.room_correction_name in (None, name):
+        return False
+    dsp.room_correction_name = name
+    return True
+
+
 def _is_bit_perfect(
     streamdetails: StreamDetails,
     item: _AudioProcessingItem,
@@ -861,9 +899,13 @@ def _is_bit_perfect(
     ):
         return False
     details = output.details
-    # an enabled DSP with no effective filters and no gain leaves samples untouched
-    dsp_alters_audio = details.dsp.state == DSPState.ENABLED and (
-        bool(details.dsp.filters) or details.dsp.input_gain != 0 or details.dsp.output_gain != 0
+    # the state does not count: a room correction and its limiter also play while the DSP is
+    # off, and an enabled DSP that plays none of these leaves samples untouched
+    dsp_alters_audio = (
+        bool(details.dsp.filters)
+        or details.dsp.loudness_bass_db is not None
+        or bool(details.dsp.speaker_delays_ms)
+        or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)
 

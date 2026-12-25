@@ -15,6 +15,7 @@ from aiosonos.const import EventType as SonosEventType
 from aiosonos.const import PlaybackErrorEvent
 from aiosonos.exceptions import CannotConnect, FailedCommand
 from aiosonos.group import PlaybackActions
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
@@ -31,9 +32,18 @@ from music_assistant_models.player import DeviceInfo, OutputProtocol, PlayerMedi
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import EXTERNAL_PAUSE_IDLE_TIMEOUT, PlaybackQuality
+from music_assistant.constants import (
+    EXTERNAL_PAUSE_IDLE_TIMEOUT,
+    IcyMetadata,
+    PlaybackQuality,
+)
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
 from music_assistant.models.player_protocol import AnnouncementFeature
@@ -46,6 +56,7 @@ from music_assistant.providers.sonos.const import (
     UPNP_PORT,
 )
 from music_assistant.providers.sonos.player import SonosPlayer, _has_device_feature
+from tests.common import bare_queue_controller, use_queue_id_binding
 from tests.providers.sonos.test_cloud_queue import _error_report, _make_cloud_queue
 
 if TYPE_CHECKING:
@@ -75,20 +86,21 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player._marked_asleep = False
     player._woken_from_sleep = False
     player.cloud_queue_id = None
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._loaded_session_id = None
+    player._played_since_load = True
     player._stepping_out = False
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
     player._window_open_end = None
     player._served_bindings = {}
-    player._loaded_session_id = None
     player._ran_dry = (None, set())
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
     player._flow_media = None
-    player._stream_url_offset = None
+    player._stream_position = StreamPositionCounter()
     player._stream_media = None
     player._queue_session_id = None
     player._hand_over_tasks = set()
@@ -310,6 +322,28 @@ async def test_on_unload_disconnects_without_reconnecting(timer_mass: MusicAssis
     with pytest.raises(asyncio.CancelledError):
         await listener
     assert timer_mass._tracked_timers == {}
+
+
+@pytest.mark.asyncio
+async def test_listener_does_not_carry_the_user_who_connected_the_speaker(
+    timer_mass: MusicAssistant,
+) -> None:
+    """What the speaker reports is handled as the server, not as the user who connected it."""
+    player, client = _bind_player(timer_mass)
+    listeners: list[User | None] = []
+
+    async def _start_listening(init_ready: asyncio.Event) -> None:
+        listeners.append(get_current_user())
+        init_ready.set()
+        await asyncio.sleep(3600)
+
+    client.connect = AsyncMock()
+    client.start_listening = _start_listening
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        await player._connect()
+    await player.on_detach()
+
+    assert listeners == [None]
 
 
 @pytest.mark.asyncio
@@ -634,6 +668,7 @@ def _connected_player() -> tuple[SonosPlayer, MagicMock, MagicMock]:
     """Create a connected player with the attributes the state calculation reads."""
     mass = MagicMock()
     mass.closing = False
+    use_queue_id_binding(mass.player_queues)
     player, client = _bind_player(mass)
     player.connected = True
     player._attr_source_list = []
@@ -914,6 +949,18 @@ def test_a_group_member_leaves_reporting_playback_errors_to_the_coordinator(
     assert not caplog.records
 
 
+def test_the_whole_playback_error_is_logged_at_debug(caplog: pytest.LogCaptureFixture) -> None:
+    """Test every field the speaker sent is in the log, also those the warning leaves out."""
+    player = _make_named_player("Keuken")
+    event = _playback_error(reason="ERROR_CORRUPT_FILE", httpStatus=200, serviceName="ma")
+
+    with caplog.at_level(logging.DEBUG, logger="test.sonos.player"):
+        player._on_playback_error(event)
+
+    debug = [record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG]
+    assert f"Speaker Keuken sent playbackError {event.data}" in debug
+
+
 @pytest.mark.parametrize("item_id", ["abc@3", "abc"], ids=["current load", "legacy bare id"])
 async def test_a_failed_track_hands_its_source_to_the_track_the_speaker_moves_on_to(
     item_id: str,
@@ -1044,7 +1091,7 @@ def _real_queues(queue_id: str, item_ids: list[str]) -> PlayerQueuesController:
         QueueItem(queue_id=queue_id, queue_item_id=x, name=x, duration=180) for x in item_ids
     ]
     queue.items = len(data.items)
-    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    queues = bare_queue_controller()
     queues.mass = MagicMock()
     queues._queue_data = {queue_id: data}
     return queues
@@ -1174,6 +1221,45 @@ def test_a_speaker_reporting_an_item_again_is_not_named_again(
             player.note_failure("ERROR_LSE", wire_item_id)
 
     assert caplog.text.count(warning) == 2
+
+
+def test_a_sync_error_on_items_the_speaker_played_on_in_is_not_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A speaker that played on after each sync error did not run dry, so it is not named."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3", "d@3"):
+            player.note_failure("ERROR_LSE", wire_item_id, played_on=True)
+
+    assert "keeps running out of audio" not in caplog.text
+
+
+def test_a_rebuffer_is_running_out_of_audio_also_when_the_speaker_played_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a sync error is left out when the speaker played on: a rebuffer still counts."""
+    player = _make_named_player("Keuken")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for wire_item_id in ("a@3", "b@3", "c@3"):
+            player.note_failure("ERROR_BUFFERING", wire_item_id, played_on=True)
+
+    assert caplog.text.count("Keuken keeps running out of audio") == 1
+
+
+def test_a_sync_error_the_speaker_gave_up_on_is_running_out_of_audio(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sync error that ends the item, as a starved speaker on Wi-Fi reports, still counts."""
+    player = _make_named_player("Move")
+
+    with caplog.at_level(logging.WARNING, logger="test.sonos.player"):
+        for item_id in ("a@3", "b@3", "c@3"):
+            player._on_playback_error(_playback_error(reason="ERROR_LSE", itemId=item_id))
+
+    assert caplog.text.count("Move keeps running out of audio") == 1
 
 
 def test_a_track_refused_by_our_stream_server_has_no_source_to_release() -> None:
@@ -2123,7 +2209,7 @@ def test_a_speaker_shows_the_titles_in_a_stream() -> None:
     """Test a radio station a speaker plays as one stream carries its titles by default."""
     player, _ = _make_player()
 
-    assert player.shows_stream_titles is True
+    assert player.default_icy_metadata is IcyMetadata.BASIC
 
 
 def test_a_speaker_defaults_to_lossless_compressed() -> None:

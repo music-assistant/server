@@ -515,9 +515,7 @@ class TestCanGroupWithExternalSource:
         server = _Server()
         rig = self._build_rig(server)
         player_id = rig["player"].player_id
-        server.controller._start_audio_source_session(
-            player_id, _live_source(player_id), "spotify_connect"
-        )
+        server.controller.audio_sources.start(player_id, _live_source(player_id), "spotify_connect")
         server.refresh(rig["player"])
 
         assert rig["player"].active_source == f"spotify_connect://audio_source/{player_id}"
@@ -534,7 +532,7 @@ class TestCanGroupWithExternalSource:
         rig = self._build_rig(server)
         # a live source elsewhere says nothing about what this player is playing
         airplay_peer_id = rig["airplay_peer"].player_id
-        server.controller._start_audio_source_session(
+        server.controller.audio_sources.start(
             airplay_peer_id, _live_source(airplay_peer_id), "vban"
         )
         rig["native"]._attr_active_source = "tv"
@@ -564,9 +562,7 @@ class TestExternalSourceTakeover:
         server = _Server()
         rig = self._playing_over_airplay(server)
         player_id = rig["player"].player_id
-        server.controller._start_audio_source_session(
-            player_id, _live_source(player_id), "spotify_connect"
-        )
+        server.controller.audio_sources.start(player_id, _live_source(player_id), "spotify_connect")
         server.refresh(rig["player"])
 
         server.controller._check_external_source_takeover(rig["player"])

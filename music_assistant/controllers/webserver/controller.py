@@ -17,7 +17,7 @@ import os
 import secrets
 import socket
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from concurrent import futures
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
 
 import aiofiles
-from aiohttp import web
+from aiohttp import hdrs, web
 from mashumaro.exceptions import MissingField
 from music_assistant_frontend import where as locate_frontend
 from music_assistant_models.api import CommandMessage, ErrorResultMessage
@@ -54,8 +54,6 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
-from music_assistant_models.translations import TRANSLATION_RESOLVER
 from yarl import URL
 
 from music_assistant.constants import (
@@ -99,6 +97,7 @@ from music_assistant.models.core_controller import CoreController
 
 from .api_docs import generate_commands_json, generate_openapi_spec, generate_schemas_json
 from .auth import AuthenticationManager
+from .helpers.api_output import api_output_context
 from .helpers.auth_middleware import (
     get_authenticated_user,
     has_scope,
@@ -112,7 +111,7 @@ from .helpers.auth_middleware import (
 from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
 from .helpers.login_flow import AuthTransport, RedirectTarget
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
-from .remote_access import RemoteAccessManager
+from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
 from .websocket_client import WebsocketClientHandler
 
@@ -136,6 +135,7 @@ CONF_SSL_CERTIFICATE = "ssl_certificate"
 CONF_SSL_PRIVATE_KEY = "ssl_private_key"
 CONF_ACTION_VERIFY_SSL = "verify_ssl"
 MAX_PENDING_MSG = 512
+FRONTEND_ASSETS_ROUTE: Final = "/assets"
 CANCELLATION_ERRORS: Final = (asyncio.CancelledError, futures.CancelledError)
 # Sendspin role family that carries the media commands (play/pause/volume and group switch);
 # withheld from a browser/app player whose user may not control players.
@@ -225,8 +225,8 @@ class WebserverController(CoreController):
         """Initialize instance."""
         super().__init__(mass)
         self._server = Webserver(self.logger, enable_dynamic_routes=True)
-        self.register_dynamic_route = self._server.register_dynamic_route
-        self.unregister_dynamic_route = self._server.unregister_dynamic_route
+        # WebRTC channel name -> (path, method) of the dynamic route it is bridged to
+        self._webrtc_channel_routes: dict[str, tuple[str, str]] = {}
         self.clients: set[WebsocketClientHandler] = set()
         # The Sendspin connections this webserver forwards, keyed on the socket address
         # each was dialed from
@@ -536,12 +536,16 @@ class WebserverController(CoreController):
             bind_port=self.publish_port,
             static_routes=routes,
             # add assets subdir as static_content
-            static_content=("/assets", os.path.join(frontend_dir, "assets"), "assets"),
+            static_content=(
+                FRONTEND_ASSETS_ROUTE,
+                os.path.join(frontend_dir, "assets"),
+                "assets",
+            ),
             ingress_tcp_site_params=ingress_tcp_site_params,
             # Add mass object to app for use by the auth helpers
             app_state={"mass": self.mass},
             ssl_context=ssl_context,
-            response_prepare_hooks=[self.provider_pages.on_response_prepare],
+            response_prepare_hooks=[self.provider_pages.on_response_prepare, _cache_frontend_asset],
         )
         # adopt what the server actually bound to: a configured port of 0 is only resolved
         # by the OS at bind time and an unavailable bind IP falls back to all interfaces
@@ -608,6 +612,74 @@ class WebserverController(CoreController):
         self.provider_pages.close()
         await self.auth.close()
 
+    def register_dynamic_route(
+        self,
+        path: str,
+        handler: Callable[[web.Request], Coroutine[Any, Any, web.Response | web.StreamResponse]],
+        method: str = "*",
+        *,
+        webrtc_channel: str | None = None,
+    ) -> Callable[[], None]:
+        """
+        Register a dynamic route on the webserver, returns a callback that unregisters it.
+
+        :param path: The fixed path to serve.
+        :param handler: The request handler.
+        :param method: The HTTP method to serve, or ``*`` for all methods.
+        :param webrtc_channel: Name under which remote access clients may open this WebSocket
+            route with the label ``<name>`` or ``ws:<name>:<unique id>``. The route must serve
+            GET on a fixed path, and the name must be unique and must not contain a colon.
+        """
+        if webrtc_channel is None:
+            return self._server.register_dynamic_route(path, handler, method)
+        if not webrtc_channel or ":" in webrtc_channel or webrtc_channel in RESERVED_CHANNEL_LABELS:
+            msg = f"Invalid WebRTC channel name {webrtc_channel!r}"
+            raise ValueError(msg)
+        if method != "GET" or path.endswith("*"):
+            msg = f"WebRTC channel {webrtc_channel} needs a fixed GET route, got {method} {path}"
+            raise ValueError(msg)
+        if webrtc_channel in self._webrtc_channel_routes:
+            msg = f"WebRTC channel {webrtc_channel} already registered."
+            raise RuntimeError(msg)
+        remove_route = self._server.register_dynamic_route(path, handler, method)
+        route = (path, method)
+        self._webrtc_channel_routes[webrtc_channel] = route
+
+        def _remove() -> None:
+            if self._webrtc_channel_routes.get(webrtc_channel) is route:
+                remove_route()
+                del self._webrtc_channel_routes[webrtc_channel]
+
+        return _remove
+
+    def unregister_dynamic_route(self, path: str, method: str = "*") -> None:
+        """
+        Unregister a dynamic route from the webserver, along with its WebRTC channel (if any).
+
+        :param path: The path the route was registered on.
+        :param method: The HTTP method the route was registered for.
+        """
+        self._server.unregister_dynamic_route(path, method)
+        for name, route in list(self._webrtc_channel_routes.items()):
+            if route == (path, method):
+                del self._webrtc_channel_routes[name]
+
+    def get_webrtc_channel_route(self, session_id: str, name: str) -> str | None:
+        """
+        Return the local path of the WebSocket route a WebRTC session may open under a name.
+
+        :param session_id: The WebRTC gateway session opening the channel.
+        :param name: The registered name, with any ``ws:`` prefix and unique ID removed.
+        :return: The path, or None when no route is registered under that name.
+        :raises InsufficientPermissions: If the route exists but the session has not signed in.
+        """
+        route = self._webrtc_channel_routes.get(name)
+        if route is None:
+            return None
+        if self._webrtc_session_user(session_id) is None:
+            raise InsufficientPermissions("Sign in before opening a WebRTC route")
+        return route[0]
+
     def register_websocket_client(self, client: WebsocketClientHandler) -> None:
         """Register a WebSocket client for tracking."""
         self.clients.add(client)
@@ -647,7 +719,8 @@ class WebserverController(CoreController):
         Apply the stored profile, preferences and player filter of a user to its live sessions.
 
         Call this after the user was changed in the database, so the change takes effect
-        right away instead of only on the next connection. A changed role, or a disabled
+        right away instead of only on the next connection. The user's own clients are sent
+        a `USER_UPDATED` event, so they can reload the user. A changed role, or a disabled
         user, instead needs `disconnect_websockets_for_user`.
 
         :param user: The user as just read back from the database.
@@ -663,6 +736,7 @@ class WebserverController(CoreController):
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)
+        self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
 
     @contextmanager
     def forwarded_sendspin_connection(
@@ -1130,21 +1204,13 @@ class WebserverController(CoreController):
         headers: dict[str, str] | None = None,
     ) -> web.Response:
         """
-        Serialize a command result to a JSON response with the per-request resolvers bound.
+        Serialize a command result to a JSON response the way an API client receives it.
 
-        Sets the image-proxy resolver (for ``proxy_id`` injection) and the translation
-        resolver (to localize human-readable fields) for the given locale during dict
-        serialization, then resets them.
+        The result is serialized inside api_output_context for the given locale, which injects
+        ``proxy_id``, localizes human-readable fields and names each queue by its player.
         """
-        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.get_image_proxy_id)
-        token_loc = TRANSLATION_RESOLVER.set(
-            partial(self.mass.translations.get_translation, locale=locale)
-        )
-        try:
+        with api_output_context(self.mass, locale):
             return web.json_response(result, status=status, headers=headers, dumps=json_dumps)
-        finally:
-            IMAGE_PROXY_ID_RESOLVER.reset(token)
-            TRANSLATION_RESOLVER.reset(token_loc)
 
     async def _handle_api_intro(self, request: web.Request) -> web.Response:
         """Handle request for API introduction/documentation page."""
@@ -1785,3 +1851,15 @@ def _list_files(directory: Path) -> list[str]:
     :param directory: The directory to list.
     """
     return next(os.walk(directory))[2]
+
+
+async def _cache_frontend_asset(request: web.Request, response: web.StreamResponse) -> None:
+    """
+    Let the browser keep a frontend asset for a year without asking for it again.
+
+    :param request: The request answered.
+    :param response: The response about to send its headers.
+    """
+    # the name of an asset holds a hash of its content, so a changed file has another name
+    if request.path.startswith(f"{FRONTEND_ASSETS_ROUTE}/") and response.status < 400:
+        response.headers[hdrs.CACHE_CONTROL] = "public, max-age=31536000, immutable"

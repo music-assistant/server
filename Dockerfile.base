@@ -185,6 +185,8 @@ ENV LANG=C.UTF-8
 # Install runtime dependencies
 RUN set -x \
     && apt-get update \
+    # the python image's own packages are only as new as its last upstream rebuild
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         libjemalloc2 \

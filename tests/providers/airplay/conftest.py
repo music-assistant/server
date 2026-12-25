@@ -31,6 +31,11 @@ async def scenario(tmp_path: pathlib.Path) -> AsyncGenerator[Scenario]:
             AsyncMock(return_value=None),
         ),
         patch(
+            "music_assistant.controllers.discovery.controller.DiscoveryController"
+            ".async_confirm_mdns_service",
+            AsyncMock(return_value=False),
+        ),
+        patch(
             "music_assistant.providers.airplay.player.probe_receiver_info",
             AsyncMock(return_value=ReceiverInfo()),
         ),

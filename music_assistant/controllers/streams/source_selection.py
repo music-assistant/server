@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.media_capabilities import AudioStreamMixin
     from music_assistant.models.provider import Provider
-    from music_assistant.providers.musicbrainz import MusicbrainzProvider
 
 
 class SourceSelection:
@@ -290,7 +289,7 @@ class SourceSelection:
         Search other streaming providers for the queue item's track and widen its mappings.
 
         Without a quality to reach, only providers that can start a stream right now are
-        searched, up to the first match; for a track without a playable copy a provider is
+        searched, up to the first playable match; for a track without a playable copy a provider is
         searched even while it has no free stream slot. With a quality, the search goes on
         past a poorer match until a match of that quality is found, and a match of unknown
         quality is only stored. A found mapping is added to the media item, so the selection
@@ -298,7 +297,7 @@ class SourceSelection:
         item into the track, for a library track and for a track without a playable copy; the
         latter is given a database row that stays out of the user's library, so a later play
         of the same provider track finds the mapping without a search. A provider that
-        recently found no match for the track is not searched for it again.
+        recently found no playable match for the track is not searched for it again.
 
         :param queue_item: Queue item whose track should be matched on another provider.
         :param excluded: Provider instances not to search on.
@@ -348,14 +347,21 @@ class SourceSelection:
                             continue
                         # one failing provider must not end the search on the others
                         try:
+                            # any copy will do unless a better quality is searched for
                             found = await self.mass.music.tracks.match_provider(
-                                media_item, provider, strict=True, ref_albums=ref_albums
+                                media_item,
+                                provider,
+                                strict=True,
+                                ref_albums=ref_albums,
+                                first_match_only=min_tier is None,
                             )
                         except Exception as err:  # noqa: BLE001 - one failing provider must not end the search
                             self.logger.debug(
                                 "Searching a match on %s failed: %s", provider.name, err
                             )
                             continue
+                        # a match that can not be played is no copy to stream
+                        found = [mapping for mapping in found if mapping.available]
                         if not found:
                             self._remember_no_match(media_item, provider)
                     matches += found
@@ -609,11 +615,7 @@ class SourceSelection:
         if (
             not self.mass.provider_proxy.active
             or not self.mass.metadata.link_providers_via_musicbrainz
-            or not (
-                musicbrainz := cast(
-                    "MusicbrainzProvider | None", self.mass.get_provider("musicbrainz")
-                )
-            )
+            or not (musicbrainz := self.mass.metadata.musicbrainz)
         ):
             return {}
         try:

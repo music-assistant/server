@@ -2004,6 +2004,29 @@ async def test_parse_album_uses_nfo_album_artist_when_tag_is_missing() -> None:
     assert provider._read_file.await_count == 1
 
 
+@pytest.mark.parametrize(
+    ("from_release", "expected"), [(True, ["The Beatles"]), (False, ["Tagged Artist"])]
+)
+async def test_parse_album_lets_the_nfo_beat_the_album_artist_of_a_release(
+    from_release: bool, expected: list[str]
+) -> None:
+    """The album.nfo beats the album artist a MusicBrainz release gave, not a tag of the file."""
+    provider = _missing_album_artist_provider(
+        b"<album><title>My Album</title><albumartist>The Beatles</albumartist></album>"
+    )
+    provider._resolve_artists_with_mbids = AsyncMock(return_value=[("Tagged Artist", None, None)])
+    tags = _missing_album_artist_tags()
+    tags.album_artists = ["Tagged Artist"]
+
+    album = await provider._parse_album(
+        track_path="Artist/My Album/t1.mp3",
+        track_tags=tags,
+        album_artists_from_release=from_release,
+    )
+
+    assert [artist.name for artist in album.artists] == expected
+
+
 async def test_parse_album_lets_the_tracks_decide_for_compilation_nfo() -> None:
     """Repeated albumartist entries are ambiguous, so the tracks of the album decide."""
     provider = _missing_album_artist_provider(

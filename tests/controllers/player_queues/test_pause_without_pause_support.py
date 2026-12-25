@@ -23,7 +23,7 @@ from music_assistant.controllers.player_queues.constants import CONF_PAUSE_TIMEO
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
 from music_assistant.models.player import Player
-from tests.common import MockProtocol, MockProvider, attach_mock
+from tests.common import MockProtocol, MockProvider, attach_mock, bare_queue_controller
 
 QUEUE_ID = "player_1"
 PROTOCOL_ID = "device_1"
@@ -54,7 +54,7 @@ def _setup() -> tuple[PlayerQueuesController, MockProtocol, PlayerQueueData]:
     mass.config.get_player_value = MagicMock(side_effect=_player_config)
     mass.get_providers = MagicMock(return_value=[])
 
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = mass
     ctrl.logger = MagicMock()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]

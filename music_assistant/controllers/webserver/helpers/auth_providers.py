@@ -15,14 +15,18 @@ from urllib.parse import urlparse
 
 from aiohttp import ClientConnectorError
 from hass_client import HomeAssistantClient
-from hass_client.exceptions import BaseHassClientError
+from hass_client.exceptions import BaseHassClientError, NotConnected
 from hass_client.utils import base_url, get_auth_url, get_token, get_websocket_url
 from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.auth import AuthProviderType, User, UserRole
 from music_assistant_models.errors import AuthenticationFailed, RateLimited
 from music_assistant_models.translations import resolve_translation
 
-from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION, MASS_LOGGER_NAME
+from music_assistant.constants import (
+    CONF_AUTH_ALLOW_SELF_REGISTRATION,
+    HOMEASSISTANT_SYSTEM_USER,
+    MASS_LOGGER_NAME,
+)
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.helpers.util import is_public_url, join_task
@@ -48,6 +52,14 @@ UNKNOWN_USER_ID: Final = "unknown-user"
 # Seconds the URLs Home Assistant reports for itself are reused, and after a failed lookup
 HA_NETWORK_URLS_TTL: Final = 300
 HA_NETWORK_URLS_RETRY: Final = 30
+HA_LINK_REFUSED_MESSAGE: Final = (
+    "This Home Assistant account can not be linked to the Music Assistant account with the "
+    "same username. Please ask an administrator."
+)
+
+
+class HomeAssistantLinkRefused(AuthenticationFailed):
+    """Raised when a Home Assistant account may not sign in as the user matching its name."""
 
 
 def normalize_username(username: str) -> str:
@@ -118,7 +130,11 @@ async def get_ha_user_role(
         if TYPE_CHECKING:
             hass_prov = cast("HomeAssistantProvider", hass_prov)
         # Query HA for user list to check admin status
-        result = await hass_prov.hass.send_command("config/auth/list")
+        try:
+            result = await hass_prov.hass.send_command("config/auth/list")
+        except NotConnected as err:
+            # its own message is empty
+            raise RuntimeError("the Home Assistant plugin is not connected") from err
         if not result:
             raise RuntimeError("Failed to retrieve user list from Home Assistant")  # noqa: TRY301 - converted to AuthenticationFailed below
         for ha_user in result:
@@ -143,13 +159,14 @@ async def get_or_create_ha_user(
     avatar_url: str | None,
     *,
     allow_create: bool,
+    match_username: bool = True,
 ) -> User | None:
     """
     Get the user of a Home Assistant account, linking or creating it as needed.
 
-    A user not yet linked to the Home Assistant account is matched by username. An enabled
-    user gets its display name and avatar refreshed from the given details, a disabled user
-    is returned untouched for the caller to refuse.
+    A user not yet linked to the Home Assistant account is matched by username, unless
+    match_username is False. An enabled user gets its display name and avatar refreshed from
+    the given details, a disabled user is returned untouched for the caller to refuse.
 
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
@@ -157,9 +174,13 @@ async def get_or_create_ha_user(
     :param display_name: Display name from Home Assistant, if any.
     :param avatar_url: Avatar URL from Home Assistant, if any.
     :param allow_create: Whether to create a user when none matches.
+    :param match_username: Whether an unlinked user may be matched by username. When False the
+        username is only used to create a new user, and a user that already holds it is refused.
     :return: The user, which may be a disabled one, or None if none matches and
         allow_create is False.
     :raises AuthenticationFailed: If the role of a new user can not be read from Home Assistant.
+    :raises HomeAssistantLinkRefused: If the user matched by username may not be linked to the
+        Home Assistant account, or the username is reserved or, without matching, taken.
     """
     auth = mass.webserver.auth
     # Check if user already linked to HA
@@ -167,7 +188,7 @@ async def get_or_create_ha_user(
         AuthProviderType.HOME_ASSISTANT, ha_user_id, include_disabled=True
     )
     linked = user is not None
-    if not user:
+    if not user and match_username:
         # Check if a user with this username already exists (from built-in provider)
         user = await auth.get_user_by_username(username, include_disabled=True)
     if user:
@@ -176,7 +197,13 @@ async def get_or_create_ha_user(
             return user
         if not linked:
             # User exists with this username - link them to HA provider
+            await _ensure_ha_username_link_allowed(mass, user, ha_user_id)
             await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
+            LOGGER.info(
+                "Linked Home Assistant user %s to Music Assistant user %s by username",
+                ha_user_id,
+                user.user_id,
+            )
         # Update user with HA details if available (HA is source of truth)
         if display_name or avatar_url:
             user = await auth.update_user(
@@ -189,11 +216,29 @@ async def get_or_create_ha_user(
     if not allow_create:
         return None
 
+    username = normalize_username(username)
+    if username == HOMEASSISTANT_SYSTEM_USER:
+        LOGGER.warning(
+            "Refused to create a user for Home Assistant user %s: the username is reserved",
+            ha_user_id,
+        )
+        raise HomeAssistantLinkRefused(
+            HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+        )
+    if not match_username and await auth.get_user_by_username(username, include_disabled=True):
+        LOGGER.warning(
+            "Refused to create a user for Home Assistant user %s: the username %s is taken",
+            ha_user_id,
+            username,
+        )
+        raise HomeAssistantLinkRefused(
+            HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+        )
+
     # Determine role based on HA admin status
     role = await get_ha_user_role(mass, ha_user_id)
 
     # Create new user
-    username = normalize_username(username)
     user = await auth.create_user(
         username=username,
         role=role,
@@ -707,9 +752,16 @@ class HomeAssistantOAuthProvider(LoginProvider):
 
         :param pending: The started sign-in.
         """
+        external_url = self.mass.webserver.external_url
         if pending.redirect_target == "app":
             # the remote browser opens this URL, so it must reach Home Assistant from anywhere
             ha_url = await self._get_public_ha_url()
+        elif external_url and pending.redirect_uri.startswith(f"{external_url}/"):
+            # the browser returns to the External URL, so it may be away from home. Without a
+            # public Home Assistant URL the sign-in keeps the URL that works from home
+            ha_url = await self._get_public_ha_url()
+            if not ha_url:
+                ha_url = await self._get_server_target_ha_url()
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
@@ -989,3 +1041,42 @@ class HomeAssistantOAuthProvider(LoginProvider):
             avatar_url,
             allow_create=self.allow_self_registration,
         )
+
+
+async def _ensure_ha_username_link_allowed(
+    mass: MusicAssistant, user: User, ha_user_id: str
+) -> None:
+    """
+    Raise when the user matched by username may not be linked to the Home Assistant account.
+
+    :param mass: MusicAssistant instance.
+    :param user: The enabled, not yet linked user whose username matches.
+    :param ha_user_id: Home Assistant user ID.
+    :raises HomeAssistantLinkRefused: If the link is refused.
+    """
+    reason: str | None = None
+    if user.role == UserRole.SERVICE or user.username == HOMEASSISTANT_SYSTEM_USER:
+        reason = "the account is a service account"
+    else:
+        links = await mass.webserver.auth.database.get_rows(
+            "user_auth_providers", {"user_id": user.user_id}
+        )
+        if any(link["provider_type"] != AuthProviderType.BUILTIN.value for link in links):
+            # this Home Assistant user is not linked to anyone, so any such link is someone else's
+            reason = "the account is already linked to another external account"
+        elif (
+            user.role == UserRole.ADMIN
+            and await get_ha_user_role(mass, ha_user_id) != UserRole.ADMIN
+        ):
+            reason = "the account is an administrator and the Home Assistant user is not"
+    if reason is None:
+        return
+    LOGGER.warning(
+        "Refused to link Home Assistant user %s to Music Assistant user %s by username: %s",
+        ha_user_id,
+        user.user_id,
+        reason,
+    )
+    raise HomeAssistantLinkRefused(
+        HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
+    )

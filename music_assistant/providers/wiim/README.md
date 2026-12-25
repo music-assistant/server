@@ -89,7 +89,10 @@ status. A detach cancels a setup that is still running and releases the SDK devi
 
 **Generic device.** It is polled every 30 seconds: reachability of the LinkPlay API, volume and
 mute, and the live group topology. While the API does not answer, the protocol reports itself
-unavailable.
+unavailable. Volume and mute are also read on demand (`refresh_volume`) just before an AirPlay
+session starts at the device's own level, so a level changed on the speaker since the last poll is
+not lost. The AirPlay provider waits up to one second for that read and otherwise keeps the polled
+level.
 
 ## Playback
 
@@ -105,14 +108,18 @@ to the device instead of starting a new stream. When it asks for its file again 
 own, the position is read back after one second, as the device sends no event for that seek.
 
 Pause, resume and stop go to the device through the SDK, and the position is read back after pause
-and resume. Next and previous go to the device only for a session it plays by itself, such as
+and resume. While the device loads a stream of our queue it refuses a pause but takes a stop, so the
+player reports `stops_on_pause` for that time and the player controller stops it instead. A pause the
+device refuses raises, so the queue keeps showing what the device does. Next and previous go to the device only for a session it plays by itself, such as
 Spotify Connect; the queue controller skips in a Music Assistant queue. The default playback
 quality is lossless uncompressed, with sample rates up to 192 kHz and 24 bit. There is no native
 announcement support; the player controller's default announcement path is used.
 
 Volume and mute go to the device on both kinds. The firmware lifts the mute on any volume command,
 so a level set while muted is held and sent just before the unmute. A device unmuted on its own
-drops the held level and reports the level it plays at.
+drops the held level and reports the level it plays at. On a generic device, volume and mute
+commands and volume and mute reads take turns on one lock: a read started during a command waits for
+it, and a command given during a read is sent after it.
 
 ## Active Source
 
@@ -167,6 +174,10 @@ Assistant source at once. A live audio source Music Assistant plays on the playe
 on one of its audio protocols, and a group or sync leader still decide the active source first.
 While an audio protocol is the active output, the device's own report is overruled.
 
+A session without a URI is one an app runs on the device, such as a Cast session. Once it stopped,
+the device's events report it as `paused` while its polled status says stopped. A pause that an
+event reports for such a session therefore starts a poll at once, which corrects the state.
+
 The device reports a source the app released as plain `paused`, the same as a real pause. The
 player therefore sets `_attr_external_pause_idle_timeout`: an external source that stays paused
 for 60 seconds counts as ended.
@@ -206,13 +217,13 @@ that did not take effect raises.
 
 Native grouping and audio-protocol grouping can both be possible for one device. A generic device
 sets `prefer_native_grouping` while its API is reachable, so it groups natively before its DLNA or
-AirPlay output does. A group that already plays over an audio protocol that groups members, such as
-AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising its AirPlay
-receiver, so a native follower could not stay in that session once its leader leaves. A group on
-DLNA, which does not group, or on no protocol yet takes it natively. An official speaker does not
-set it, so the player controller picks the grouping method by its usual order (see the
-[Player Controller README](../../controllers/players/README.md)). `is_native_group_compatible`
-limits native grouping to the peers `can_group_with` offers.
+AirPlay output does. A group that plays, or is about to play, over an audio protocol that groups
+members, such as AirPlay, takes it on that protocol instead: a LinkPlay follower stops advertising
+its AirPlay receiver, so a native follower could not stay in that session once its leader leaves. A
+group on DLNA, which does not group, or that needs no audio protocol takes it natively. An official
+speaker does not set it, so the player controller picks the grouping method by its usual order (see
+the [Player Controller README](../../controllers/players/README.md)).
+`is_native_group_compatible` limits native grouping to the peers `can_group_with` offers.
 
 ### Stereo Pairs
 
@@ -233,6 +244,9 @@ would take it apart.
   affected, and neither is a session the device runs itself: when the polled status names the
   vendor of another app (see Active Source), the report is taken, because core ignores the source
   of an idle player.
+- **Stopped input.** A device that stops on an input (Line In, Optical In) stays on it, and
+  switching to that same input again does not start it. Selecting the input the device is already
+  on therefore also sends a play. Bluetooth is left out, because a play there can start the phone.
 - **Stale position on a new stream.** Right after a handover the device can report the new stream at
   its end, or at the position the previous content was at. A position is only taken once it fits
   the time since the handover, with 2 seconds of slack, for at most 10 seconds.

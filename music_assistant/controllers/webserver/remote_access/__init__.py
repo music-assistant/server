@@ -37,6 +37,11 @@ if TYPE_CHECKING:
 # Signaling server URL
 SIGNALING_SERVER_URL = "wss://signaling.music-assistant.io/ws"
 
+CHANNEL_API = "ma-api"
+CHANNEL_SENDSPIN = "sendspin"
+CHANNEL_HTTP_PROXY = "http_proxy"
+RESERVED_CHANNEL_LABELS = frozenset({CHANNEL_API, CHANNEL_SENDSPIN, CHANNEL_HTTP_PROXY})
+
 CONF_KEY_MAIN = "remote_access"
 CONF_ENABLED = "enabled"
 
@@ -245,6 +250,7 @@ class RemoteAccessManager:
             ice_servers_callback=self.get_ice_servers if ha_cloud_available else None,
             # Pass callback to bind the player on a session's Sendspin channel to its API channel
             sendspin_forwarding_callback=self._forwarded_sendspin_connection,
+            websocket_route_callback=self.webserver.get_webrtc_channel_route,
         )
 
         try:

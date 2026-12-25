@@ -8,10 +8,15 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import PlaybackState
 from pywam.lib.exceptions import PywamError
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.providers.samsung_wam.features.state_sync.mapper import StateSyncMapper
 from music_assistant.providers.samsung_wam.features.state_sync.models import (
     WamSpeakerAttributes,
@@ -186,25 +191,6 @@ async def test_switching_to_bluetooth_ends_our_stream(
     assert set_source.call_args_list == [call("Bluetooth"), call("Bluetooth")]
 
 
-def test_the_named_item_lasts_as_long_as_our_stream(player: WamPlayer, speaker: MagicMock) -> None:
-    """The item stays named at the end of its track, and is dropped once our stream is not on."""
-    media = MagicMock()
-    player._attr_current_media = media
-    player.stream_active = True
-    speaker.attribute = speaker_attributes(_playstatus="stop")
-
-    player.state_sync.refresh_state()
-
-    assert player.playback_state == PlaybackState.IDLE
-    assert player.current_media is media
-
-    # a stop, or an input chosen on the speaker or in Music Assistant
-    player.stream_active = False
-    player.state_sync.refresh_state()
-
-    assert player.current_media is None
-
-
 def test_staying_on_wifi_keeps_our_stream(player: WamPlayer) -> None:
     """A refresh while the speaker stays on Wi-Fi changes nothing about our stream."""
     player.stream_active = True
@@ -300,6 +286,28 @@ async def test_poll_reconnects_a_disconnected_speaker(
     assert player.playback_state == PlaybackState.IDLE
     assert player.stream_active is False
     speaker.disconnect.assert_awaited()
+
+
+async def test_reconnect_within_a_user_command_runs_as_the_server(
+    player: WamPlayer, speaker: MagicMock
+) -> None:
+    """A speaker reconnected by a user's command reports to the server, not to that user."""
+    speaker.is_connected = False
+    connecting_users: list[User | None] = []
+    reconnected = MagicMock()
+    reconnected.connect = AsyncMock(side_effect=lambda: connecting_users.append(get_current_user()))
+    reconnected.update = AsyncMock()
+    reconnected.disconnect = AsyncMock()
+    reconnected.attribute = speaker_attributes()
+
+    with (
+        patch(f"{HANDLER}.Speaker", return_value=reconnected),
+        user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)),
+    ):
+        await player.state_sync.ensure_speaker_connected()
+
+    assert connecting_users == [None]
+    assert player.speaker is reconnected
 
 
 async def test_reconnect_to_another_speaker_is_refused(player: WamPlayer) -> None:

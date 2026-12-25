@@ -19,9 +19,13 @@ from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    VERBOSE_LOG_LEVEL,
+    IcyMetadata,
+)
 from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.helpers.webserver import REDACTED_HEADER_VALUE
 from tests.controllers.streams.route_rig import (
@@ -72,7 +76,7 @@ def rig() -> Iterator[SingleItemRig]:
     rig = SingleItemRig(b"", duration=180)
     rig.player.fetches_files = False
     rig.player.requires_content_length = False
-    rig.player.shows_stream_titles = False
+    rig.player.icy_metadata = IcyMetadata.DISABLED
     rig.player.player.stop_called = False
     rig.queue_data.queue.overlay_enabled = False
     _source(rig)
@@ -89,6 +93,13 @@ async def test_a_stream_runs_to_the_end_of_its_audio(rig: SingleItemRig) -> None
     rig.ctrl._queue_stream_requests.mark_served_to_end.assert_called_once_with(
         QUEUE_ID, SESSION_ID, ITEM_ID
     )
+
+
+async def test_a_stream_names_each_parameter_of_its_format_once(rig: SingleItemRig) -> None:
+    """The Content-Type of the stream is the mime type of its format, as it is."""
+    resp, _body = await rig.fetch()
+
+    assert resp.headers["Content-Type"] == get_mime_type(WAV_16.output_format_str)
 
 
 async def test_a_stream_ends_when_playback_moves_on_while_it_plays(rig: SingleItemRig) -> None:

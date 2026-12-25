@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import ItemMapping
 
 MAX_STATISTICS_RESULT_LIMIT = 500
+# End of the rolling periods, which also count plays stamped after now (clock skew)
+OPEN_END_TIMESTAMP = math.inf
 
 
 def validate_statistics_limit(limit: int) -> int:

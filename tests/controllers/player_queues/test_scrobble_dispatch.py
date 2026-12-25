@@ -9,6 +9,7 @@ clients consume.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock
@@ -26,6 +27,7 @@ from music_assistant_models.playback_progress_report import MediaItemPlaybackPro
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.models.plugin import PluginProvider
+from tests.common import use_queue_id_binding
 
 QUEUE_ID = "queue-1"
 
@@ -203,6 +205,10 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
             music=SimpleNamespace(mark_item_played=Mock()),
         ),
     )
+    use_queue_id_binding(tracker)
+    # the progress report runs its steps as methods of the tracker
+    for name in ("_pick_item_to_report", "_judge_play", "_record_play"):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
     queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
     state = CompareState(
         queue_id=QUEUE_ID,

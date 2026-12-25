@@ -16,9 +16,9 @@ from pyblu.entities import Input, PairedPlayer, Preset
 from pyblu.errors import PlayerUnexpectedResponseError, PlayerUnreachableError
 
 from music_assistant.constants import (
-    CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
     MAIN_ZONE,
     PlaybackMethod,
+    PlaybackQuality,
     create_sample_rates_config_entry,
 )
 from music_assistant.helpers.player import served_duration
@@ -132,6 +132,11 @@ class BluesoundPlayer(PlayerProtocol):
         return PlaybackMethod.TRACK_BY_TRACK
 
     @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return lossless compressed (FLAC), as not every BluOS player plays WAV."""
+        return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
     def playable_formats(self) -> list[PlayableFormat]:
         """Return the codecs the player plays, with FLAC as an HLS or a plain stream."""
         # FLAC has no exact length up front, which BluOS needs: as HLS a track declares it.
@@ -173,7 +178,6 @@ class BluesoundPlayer(PlayerProtocol):
                 max_bit_depth=24,
                 safe_max_bit_depth=24,
             ),
-            CONF_ENTRY_ICY_METADATA_DEFAULT_FULL,
         ]
 
     async def disconnect(self) -> None:
@@ -426,7 +430,11 @@ class BluesoundPlayer(PlayerProtocol):
                 if leader_protocol_id
                 else None
             )
-            self._attr_active_source = leader_player.player_id if leader_player else None
+            self._attr_active_source = (
+                self.mass.player_queues.queue_id_for(leader_player.player_id)
+                if leader_player
+                else None
+            )
 
         self.update_state()
 

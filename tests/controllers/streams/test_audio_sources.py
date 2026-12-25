@@ -574,7 +574,7 @@ def _attach_airplay(mass: MagicMock, player: Player) -> MockProtocol:
 
 def _start_session(mass: MagicMock, session: MagicMock) -> None:
     """Make the live source session the one that plays on its player."""
-    mass.players.get_audio_source_session = MagicMock(side_effect={session.player_id: session}.get)
+    mass.players.audio_sources.get = MagicMock(side_effect={session.player_id: session}.get)
 
 
 class TestAudioSourceElapsedTimeOverride:
@@ -947,7 +947,7 @@ class TestAudioSourceSilenceKeepalive:
     async def test_custom_audio_source_path_applies_wrapper(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CUSTOM AudioSources are wrapped and paced using the format their bytes arrive in."""
+        """A CUSTOM AudioSource that needs pacing is paced in the format its bytes arrive in."""
         decoded_format = _audio_format()
         wrapped_formats: list[AudioFormat] = []
 
@@ -991,6 +991,7 @@ class TestAudioSourceSilenceKeepalive:
             decoded_audio_format=decoded_format,
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
+            needs_pacing=True,
         )
 
         source, seek_position, extra_input_args = await controller._resolve_media_stream_source(
@@ -1010,7 +1011,104 @@ class TestAudioSourceSilenceKeepalive:
     async def test_source_read_without_ffmpeg_is_paced(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A source that delivers the format the stream reads is paced as well."""
+        """A source that needs pacing is paced when it delivers the format the stream reads."""
+        pcm_format = _audio_format()
+        paced: list[tuple[AudioFormat, float]] = []
+
+        async def _pipe(_path: str) -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
+        ) -> AsyncGenerator[bytes]:
+            paced.append((pcm_format, initial_burst_s))
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.read_named_pipe", _pipe)
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        controller = StreamsAudio(MagicMock())
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=pcm_format,
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.NAMED_PIPE,
+            path="/fake/fifo",
+            needs_pacing=True,
+        )
+
+        chunks = [
+            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+        ]
+
+        assert chunks == [b"audio"]
+        assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
+
+    @pytest.mark.asyncio
+    async def test_custom_audio_source_without_needs_pacing_is_not_paced(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A CUSTOM AudioSource that needs no pacing gets its silence keepalive only."""
+        wrapped: list[AudioFormat] = []
+        paced: list[tuple[AudioFormat, float]] = []
+
+        async def _inner() -> AsyncGenerator[bytes]:
+            yield b"audio"
+
+        async def _keepalive(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat
+        ) -> AsyncGenerator[bytes]:
+            wrapped.append(pcm_format)
+            async for chunk in inner:
+                yield chunk
+
+        async def _pacer(
+            inner: AsyncGenerator[bytes], pcm_format: AudioFormat, initial_burst_s: float
+        ) -> AsyncGenerator[bytes]:
+            paced.append((pcm_format, initial_burst_s))
+            async for chunk in inner:
+                yield chunk
+
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.audio_source_silence_keepalive",
+            _keepalive,
+        )
+        monkeypatch.setattr(
+            "music_assistant.controllers.streams.audio.realtime_pcm_pacer",
+            _pacer,
+        )
+        provider = MagicMock()
+        provider.available = True
+        provider.get_audio_stream.return_value = _inner()
+        mass = MagicMock()
+        mass.get_provider.return_value = provider
+        controller = StreamsAudio(mass)
+        streamdetails = StreamDetails(
+            provider="fake_plugin",
+            item_id="main",
+            audio_format=_audio_format(),
+            media_type=MediaType.AUDIO_SOURCE,
+            stream_type=StreamType.CUSTOM,
+        )
+
+        source, _, _ = await controller._resolve_media_stream_source(
+            streamdetails, seek_position=0, extra_input_args=[]
+        )
+
+        assert not isinstance(source, str)
+        assert [chunk async for chunk in source] == [b"audio"]
+        assert wrapped == [_audio_format()]
+        assert paced == []
+
+    @pytest.mark.asyncio
+    async def test_source_read_without_ffmpeg_is_not_paced_without_needs_pacing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A source a sender pushes at playback pace is handed on as it arrives."""
         pcm_format = _audio_format()
         paced: list[tuple[AudioFormat, float]] = []
 
@@ -1044,7 +1142,7 @@ class TestAudioSourceSilenceKeepalive:
         ]
 
         assert chunks == [b"audio"]
-        assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
+        assert paced == []
 
 
 def _live_source_audio(
@@ -1153,7 +1251,7 @@ class TestAudioSourceStreamClose:
             streams.audio.get_audio_source_stream = lambda **_kwargs: _source_pcm()
         else:
             streams.audio, streamdetails = live_source
-        streams.mass.players.get_audio_source_session.return_value = session
+        streams.mass.players.audio_sources.get.return_value = session
         streams._count_as_output_stream = lambda chunks: chunks
         streams._live_sources._close_audio_source = AsyncMock(
             side_effect=lambda *_args, **_kwargs: events.append("released")

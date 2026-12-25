@@ -53,7 +53,7 @@ async def test_grouping_own_players_is_permitted(controller: PlayerController) -
         await _group_players(controller, "a", ["c"])
 
     cast("MagicMock", controller._handle_set_members).assert_awaited_once_with(
-        controller._players["a"], ["c"], None
+        controller._players["a"], ["c"], None, on_request=False
     )
 
 
@@ -67,5 +67,5 @@ async def test_a_player_is_found_by_the_id_of_a_player_merged_into_it(
         await _group_players(controller, "old_a", ["c"])
 
     cast("MagicMock", controller._handle_set_members).assert_awaited_once_with(
-        controller._players["a"], ["c"], None
+        controller._players["a"], ["c"], None, on_request=False
     )

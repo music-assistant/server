@@ -144,14 +144,14 @@ def test_formats_of_a_cast_player(
 
 @pytest.mark.parametrize("playback_method", list(PlaybackMethod))
 def test_formats_of_a_bluesound_player(playback_method: PlaybackMethod) -> None:
-    """A Bluesound player plays FLAC with every playback method; WAV stays its default."""
+    """A Bluesound player plays FLAC with every playback method, and FLAC is its default."""
     protocol = protocol_with_config(
         BluesoundPlayer, {"_cache": {}}, EVERY_OPTION, {CONF_PLAYBACK_METHOD: playback_method}
     )
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": False,
         "pairs": pairs_of_every_codec(EVERY_OPTION),
     }
@@ -284,7 +284,7 @@ def test_formats_of_a_squeezelite_player(
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
-        "default": UNCOMPRESSED,
+        "default": LOSSLESS,
         "declares_rates": True,
         "pairs": pairs_of_every_codec(pairs),
     }

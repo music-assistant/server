@@ -211,6 +211,7 @@ class TuneInProvider(MusicProvider):
                 provider=self.instance_id,
                 name="Trending",
                 translation_key="trending_stations",
+                enabled_by_default=False,
             )
         ]
 

@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
     from music_assistant_models.provider import ProviderManifest
 
+    from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
 
@@ -346,6 +347,21 @@ class SpotifyConnectProvider(PluginProvider):
             for daemon in daemons:
                 self.mass.players.trigger_player_update(daemon.player_id)
 
+    async def get_diagnostics(self) -> dict[str, SerializableType] | None:
+        """Return the state of each Spotify Soloist daemon, keyed by player id (never a secret)."""
+        if not self._soloist_configured:
+            return None
+        return {
+            "soloist": await asyncio.to_thread(SoloistBinaryManager(self.mass).diagnostics),
+            "daemons": {
+                player_id: daemon.backend.get_diagnostics()
+                for player_id, daemon in self._daemons.items()
+                if isinstance(daemon.backend, SoloistBackend)
+            },
+            # daemons that failed for good stop until the provider reloads
+            "given_up_players": sorted(self._failed_player_ids),
+        }
+
     async def get_audio_sources(self) -> list[AudioSource]:
         """Return the AudioSources this plugin currently exposes."""
         return [daemon.audio_source for daemon in self._daemons.values()]
@@ -397,6 +413,7 @@ class SpotifyConnectProvider(PluginProvider):
             stream_metadata=daemon.stream_metadata,
             extra_input_args=stream_source.extra_input_args,
             expiration=0,
+            needs_pacing=True,
         )
 
     async def get_audio_stream(
@@ -485,7 +502,7 @@ class SpotifyConnectProvider(PluginProvider):
         # gets the silent stream but no claim: it must not resume or take back playback,
         # and its teardown must not release anything. Every selection from MA starts a new
         # playback session. Read before any await, while the session is still this one.
-        source_session = self.mass.players.get_audio_source_session(owner_player_id)
+        source_session = self.mass.players.audio_sources.get(owner_player_id)
         playback_session_id = source_session.playback_session_id if source_session else None
         reopened = (
             playback_session_id is not None
@@ -529,7 +546,7 @@ class SpotifyConnectProvider(PluginProvider):
         # Push the options the session reported before this claim existed, so the
         # queue mirrors the session's shuffle/repeat state from the start.
         if daemon.last_playback_options is not None:
-            self.mass.players.update_source_options(
+            self.mass.players.audio_sources.update_options(
                 owner_player_id,
                 daemon.player_id,
                 self.instance_id,
@@ -606,6 +623,8 @@ class SpotifyConnectProvider(PluginProvider):
             return
         # a stop still waiting for the player would hit what it plays next
         self._cancel_pending_pause_stop(daemon)
+        if daemon.pending_play_media_task is not asyncio.current_task():
+            self._cancel_pending_play_media(daemon)
         if not daemon.spotify_session_active:
             return
         # Released whether or not a stream is still winding down: a paused source
@@ -622,6 +641,33 @@ class SpotifyConnectProvider(PluginProvider):
             await asyncio.shield(daemon.backend.deactivate())
         except Exception as err:  # noqa: BLE001 - releasing the session is best effort
             self.logger.debug("Failed to release Spotify session: %s", err)
+
+    async def pause_for_announcement(self, source_id: str, player_id: str) -> None:
+        """Pause Spotify while the player replaces its stream with a clip."""
+        daemon = self._daemons.get(source_id)
+        if not daemon or daemon.active_player_id != player_id or not daemon.spotify_session_active:
+            return
+        stream_id = daemon.active_session_id
+        await self.on_source_control(source_id, SourceControl.PAUSE)
+        # Soloist can report PAUSED after the player closes the stream. Its teardown
+        # must not deactivate Spotify while that event is still on the way.
+        if daemon.active_session_id == stream_id:
+            daemon.active_session_id = None
+            daemon.in_use_by_player = None
+
+    async def resume_after_announcement(self, source_id: str, player_id: str) -> bool:
+        """Resume only a session that still belongs to this player."""
+        daemon = self._daemons.get(source_id)
+        if not daemon or daemon.active_player_id != player_id or not daemon.spotify_session_active:
+            return True
+        self._cancel_pending_pause_stop(daemon)
+        # Let the playing event start the stream. A renderer may open and abandon
+        # its first request while the backend is still resuming.
+        if not daemon.playing and not daemon.buffering:
+            await self.on_source_control(source_id, SourceControl.PLAY)
+        else:
+            self._schedule_play_media(daemon)
+        return True
 
     async def on_source_control(
         self,
@@ -678,7 +724,8 @@ class SpotifyConnectProvider(PluginProvider):
         if daemon is None:
             return
         if not daemon.playing and not daemon.spotify_session_active:
-            raise self._not_active_error(daemon)
+            # no Spotify slider to sync; a new session starts from the player's volume
+            return
         # Prevent ping-pong: only push if the value actually changed from what we
         # last sent to / received from the backend.
         if daemon.last_volume_sent == volume:
@@ -1136,7 +1183,10 @@ class SpotifyConnectProvider(PluginProvider):
         # awaited inline so the tracked deferred task covers the whole start and
         # a daemon teardown can still cancel an in-flight source selection
         try:
-            await self.mass.player_queues.play_media(target_player_id, str(daemon.audio_source.uri))
+            await self.mass.player_queues.play_media(
+                self.mass.player_queues.queue_id_for(target_player_id),
+                str(daemon.audio_source.uri),
+            )
         except PlayerUnavailableError as err:
             # the player is not available (off, and no power control woke it). The start failed
             # before the player took the source, so no on_source_released follows: release the
@@ -1190,7 +1240,7 @@ class SpotifyConnectProvider(PluginProvider):
         """Clear the active player and reset playback state when a session ends."""
         prev_player_id = daemon.active_player_id
         source_session = (
-            self.mass.players.get_audio_source_session(prev_player_id) if prev_player_id else None
+            self.mass.players.audio_sources.get(prev_player_id) if prev_player_id else None
         )
         daemon.active_player_id = None
         daemon.in_use_by_player = None
@@ -1331,7 +1381,7 @@ class SpotifyConnectProvider(PluginProvider):
         elif event.type is BackendEventType.POSITION and event.position is not None:
             # measured against the last position or track metadata (a track that starts
             # over under the same uri, as a repeated one does, reports its metadata)
-            if not daemon.position_reported_buffering:
+            if not daemon.position_reported_buffering and not event.correction:
                 self._track_position(daemon, event.position)
             daemon.position_reported_buffering = daemon.buffering
             daemon.stream_metadata.elapsed_time = event.position
@@ -1342,7 +1392,7 @@ class SpotifyConnectProvider(PluginProvider):
 
         # push metadata update to the active queue item's streamdetails
         if daemon.in_use_by_player:
-            self.mass.players.update_source_metadata(
+            self.mass.players.audio_sources.update_metadata(
                 daemon.in_use_by_player,
                 daemon.player_id,
                 self.instance_id,
@@ -1395,7 +1445,7 @@ class SpotifyConnectProvider(PluginProvider):
         daemon.last_playback_options = event.options
         if not daemon.in_use_by_player:
             return
-        self.mass.players.update_source_options(
+        self.mass.players.audio_sources.update_options(
             daemon.in_use_by_player,
             daemon.player_id,
             self.instance_id,

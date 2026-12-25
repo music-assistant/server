@@ -131,6 +131,18 @@ class DLNAPlayer(PlayerProtocol):
         return self.device is not None and self.device.can_seek_rel_time
 
     @property
+    def requires_complete_files(self) -> bool:
+        """Return whether the renderer needs every file to reach the length it declared."""
+        if self.device is None:
+            return False
+        # most renderers take a file that ends early as the end of the track and play on
+        # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
+        # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
+        # the track again
+        manufacturer = (self.device.manufacturer or "").lower()
+        return "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]")
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
@@ -143,6 +155,23 @@ class DLNAPlayer(PlayerProtocol):
             self.device is not None
             and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
+        )
+
+    @property
+    def listed_formats(self) -> list[str]:
+        """Return the formats other than video and images that the renderer lists for HTTP."""
+        if self.device is None:
+            return []
+        # an entry reads protocol:network:format:info, such as http-get:*:audio/flac:*
+        entries = (entry.split(":", 3) for entry in self.device.sink_protocol_info)
+        return sorted(
+            {
+                parts[2]
+                for parts in entries
+                if len(parts) == 4
+                and parts[0] == "http-get"
+                and not parts[2].startswith(("video/", "image/"))
+            }
         )
 
     def set_available(self, available: bool) -> None:
@@ -573,6 +602,10 @@ class DLNAPlayer(PlayerProtocol):
             # Indicates a failure to resubscribe, check if device is still available
             self.force_poll = True
             return
+        if any(state_variable.name == "SinkProtocolInfo" for state_variable in state_variables):
+            self.logger.debug(
+                "%s lists these formats: %s", self.display_name, ", ".join(self.listed_formats)
+            )
         poll_first = False
         if service.service_id == "urn:upnp-org:serviceId:AVTransport":
             current_uri = self._attr_current_media.uri if self._attr_current_media else ""

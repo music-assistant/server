@@ -24,8 +24,9 @@ MAX_SERVICES: Final = 10
 _UUID: Final = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
 )
-_BARCODE: Final = re.compile(r"^\d{8,15}$")
-_ISRC: Final = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+# [0-9] and not \d, which also matches the digits of other scripts that the proxy refuses
+_BARCODE: Final = re.compile(r"^[0-9]{8,15}$")
+_ISRC: Final = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$")
 _SERVICE_DOMAIN: Final = re.compile(r"^[a-z_]{2,32}$")
 
 
@@ -69,7 +70,11 @@ class AggregateAnswer:
 
 
 def aggregate_query(
-    kind: MediaType, evidence: AggregateEvidence, services: Collection[str]
+    kind: MediaType,
+    evidence: AggregateEvidence,
+    services: Collection[str],
+    *,
+    group_listing: bool = True,
 ) -> list[tuple[str, str]]:
     """
     Return the query of an aggregate request, empty when no evidence is left to send.
@@ -80,6 +85,8 @@ def aggregate_query(
     :param kind: ARTIST, ALBUM or TRACK; any other kind gets no query.
     :param evidence: The item's identifiers.
     :param services: Domains of the install's streaming providers.
+    :param group_listing: Whether an album's aggregate includes the first page of its release
+        group's releases.
     """
     if kind not in AGGREGATE_KINDS:
         return []
@@ -98,6 +105,8 @@ def aggregate_query(
         query += [("isrc", isrc) for isrc in isrcs[:MAX_EVIDENCE_VALUES]]
     if not query:
         return []
+    if kind == MediaType.ALBUM and not group_listing:
+        query.append(("listing", "0"))
     domains = list(dict.fromkeys(domain for domain in services if _SERVICE_DOMAIN.match(domain)))
     if domains:
         query.append(("services", ",".join(domains[:MAX_SERVICES])))

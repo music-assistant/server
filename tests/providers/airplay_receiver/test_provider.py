@@ -7,7 +7,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import ifaddr
@@ -18,6 +18,10 @@ from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import AudioFormat
 from zeroconf import NonUniqueNameException
 
+from music_assistant.helpers.config_entries import (
+    CONF_CONNECTED_PLAYERS,
+    CONF_PUBLISH_NAME_TEMPLATE,
+)
 from music_assistant.helpers.player import PlayerAvailabilityTracker
 from music_assistant.models.player import Player
 from music_assistant.providers.airplay_receiver import (
@@ -25,6 +29,10 @@ from music_assistant.providers.airplay_receiver import (
     airplay_receiver_ports,
 )
 from music_assistant.providers.airplay_receiver.metadata import MdnsService
+from tests.common import use_queue_id_binding
+
+if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
 
 # --- Port derivation -----------------------------------------------------------
 
@@ -78,6 +86,7 @@ def _reconcile_provider(
     registered: dict[str, str],
     unavailable: set[str] | None = None,
     legacy_ids: dict[str, str] | None = None,
+    corrections: dict[str, int] | None = None,
     groups: dict[str, list[str]] | None = None,
     player_types: dict[str, PlayerType] | None = None,
 ) -> tuple[AirPlayReceiverProvider, _ReconcileMocks]:
@@ -89,20 +98,39 @@ def _reconcile_provider(
     :param unavailable: Registered player ids that are currently unavailable.
     :param legacy_ids: The ids of merged players, mapped to the player they went into;
         the caller may change it afterwards.
+    :param corrections: The lip sync correction set for a connected player, by its id;
+        the caller may change it afterwards.
     :param groups: Registered group player ids mapped to their members.
     :param player_types: The type of registered players that are no plain player or group.
     """
     prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
     prov.logger = MagicMock()
     prov.config = MagicMock()
+    prov.manifest = MagicMock(domain="airplay_receiver")
     prov.mass = mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
     prov._daemons = {}
     prov._failed_player_ids = set()
     prov._reconcile_lock = asyncio.Lock()
     prov._unload_called = False
     prov._unsubscribe = None
     prov._assigned_player_ids = assigned
-    prov.get_config_value = MagicMock(return_value="player_mass")  # type: ignore[method-assign]
+    values: dict[str, ConfigValueType] = {
+        CONF_CONNECTED_PLAYERS: list(assigned),
+        CONF_PUBLISH_NAME_TEMPLATE: "player_mass",
+    }
+    corrected = corrections if corrections is not None else {}
+
+    def get_config_value(
+        key: str, default: ConfigValueType = None, **_kwargs: object
+    ) -> ConfigValueType:
+        if key.startswith("lip_sync_correction_"):
+            return corrected.get(key.removeprefix("lip_sync_correction_"), default)
+        return values.get(key, default)
+
+    prov.get_config_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=get_config_value
+    )
 
     legacy = legacy_ids if legacy_ids is not None else {}
 
@@ -130,6 +158,7 @@ def _reconcile_provider(
         prov._daemons[player_id] = MagicMock(
             player_id=player_id,
             airplay_name=airplay_name,
+            lip_sync_correction_ms=corrected.get(player_id, 0),
             stop_called=False,
             active_player_id=None,
         )
@@ -177,6 +206,61 @@ async def test_reconcile_restarts_daemon_on_advertised_name_drift() -> None:
     assert prov._daemons["p1"].airplay_name == "Cellar | Music Assistant"
     mocks.mass.players.deselect_source.assert_called_once()
     assert mocks.mass.players.deselect_source.call_args.args[0] == "consumer"
+
+
+async def test_a_changed_lip_sync_correction_restarts_only_its_own_receiver() -> None:
+    """Saving a new correction restarts the receiver of that player, not the provider."""
+    corrections: dict[str, int] = {}
+    prov, mocks = _reconcile_provider(
+        ("p1", "p2"), {"p1": "Kitchen", "p2": "Office"}, corrections=corrections
+    )
+    await prov._reconcile()
+    old_daemon, other_daemon = prov._daemons["p1"], prov._daemons["p2"]
+
+    corrections["p1"] = 500
+    new_config = MagicMock()
+    await prov.update_config(new_config, {"values/lip_sync_correction_p1"})
+
+    mocks.stop_receiver.assert_awaited_once_with(old_daemon)
+    assert prov._daemons["p1"].lip_sync_correction_ms == 500
+    assert prov._daemons["p2"] is other_daemon
+    assert prov.config is new_config
+    mocks.mass.call_later.assert_not_called()
+
+
+async def test_other_settings_changed_with_a_lip_sync_correction_reload_the_provider() -> None:
+    """A correction saved together with another setting takes the regular reload."""
+    prov, mocks = _reconcile_provider(("p1",), {"p1": "Kitchen"})
+    await prov._reconcile()
+
+    await prov.update_config(
+        MagicMock(),
+        {"values/lip_sync_correction_p1", f"values/{CONF_PUBLISH_NAME_TEMPLATE}"},
+    )
+
+    mocks.stop_receiver.assert_not_awaited()
+    mocks.mass.call_later.assert_called_once()
+
+
+async def test_every_receiver_has_a_lip_sync_correction_setting() -> None:
+    """The settings hold one correction per receiver, named after the player it plays on."""
+    prov, mocks = _reconcile_provider(
+        ("p_old", "p_new", "p_offline"), {"p_new": "Kitchen"}, legacy_ids={"p_old": "p_new"}
+    )
+    mocks.mass.players.all_players.return_value = []
+
+    entries = [
+        entry
+        for entry in await prov.get_config_entries()
+        if entry.key.startswith("lip_sync_correction")
+    ]
+
+    # two connected players that were merged share one receiver, and so one setting
+    assert {entry.key: entry.translation_params for entry in entries} == {
+        "lip_sync_correction_p_new": ["Kitchen"],
+        "lip_sync_correction_p_offline": ["p_offline"],
+    }
+    assert {(entry.default_value, entry.range) for entry in entries} == {(0, (0, 700))}
 
 
 async def test_reconcile_keeps_daemon_for_temporarily_unavailable_player() -> None:
@@ -810,6 +894,7 @@ async def test_receiver_config_starts_at_the_volume_of_the_player(tmp_path: Path
     daemon = MagicMock(
         player_id="pl0123456789ab",
         airplay_name="Player A",
+        lip_sync_correction_ms=0,
         port=7000,
         config_file=str(tmp_path / "shairport.conf"),
     )
@@ -824,6 +909,31 @@ async def test_receiver_config_starts_at_the_volume_of_the_player(tmp_path: Path
     assert "default_airplay_volume = -18.0;" in config
 
 
+@pytest.mark.parametrize(("correction_ms", "offset"), [(0, "0.000"), (500, "-0.500")])
+async def test_receiver_config_plays_earlier_by_the_lip_sync_correction(
+    tmp_path: Path, correction_ms: int, offset: str
+) -> None:
+    """The correction is taken off the delay the AirPlay client asks for."""
+    prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
+    prov.mass = MagicMock()
+    prov.mass.players.get_player.return_value = None
+    daemon = MagicMock(
+        player_id="pl0123456789ab",
+        airplay_name="Player A",
+        lip_sync_correction_ms=correction_ms,
+        port=7000,
+        config_file=str(tmp_path / "shairport.conf"),
+    )
+    daemon.metadata_pipe.path = str(tmp_path / "metadata")
+    daemon.audio_pipe.path = str(tmp_path / "audio")
+
+    await prov._create_config_file(daemon)
+
+    config = (tmp_path / "shairport.conf").read_text(encoding="utf-8")
+    general_section = config.split("metadata =", 1)[0]
+    assert f"audio_backend_latency_offset_in_seconds = {offset};" in general_section
+
+
 async def test_receiver_config_hands_the_mdns_service_over(tmp_path: Path) -> None:
     """shairport-sync advertises nothing itself: the provider publishes its service."""
     prov = AirPlayReceiverProvider.__new__(AirPlayReceiverProvider)
@@ -832,6 +942,7 @@ async def test_receiver_config_hands_the_mdns_service_over(tmp_path: Path) -> No
     daemon = MagicMock(
         player_id="pl0123456789ab",
         airplay_name="Player A",
+        lip_sync_correction_ms=0,
         port=7000,
         config_file=str(tmp_path / "shairport.conf"),
     )

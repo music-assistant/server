@@ -61,7 +61,7 @@ class _Speaker:
         self.mass = cast("MagicMock", self.player.mass)
         # the source is selected on its player, under the session the media names
         self.session = SimpleNamespace(playback_session_id="source-session", paused=False)
-        self.mass.players.get_audio_source_session.side_effect = lambda player_id: (
+        self.mass.players.audio_sources.get.side_effect = lambda player_id: (
             self.session if player_id == "line_in" else None
         )
         self.locked: list[str] = []
@@ -320,7 +320,7 @@ async def test_a_source_that_ended_or_paused_is_not_loaded_again(
     """The speaker plays out what it holds of a stream that is not wanted any more."""
     speaker = await _playing(monkeypatch)
     if change == "deselected":
-        speaker.mass.players.get_audio_source_session.side_effect = lambda _player_id: None
+        speaker.mass.players.audio_sources.get.side_effect = lambda _player_id: None
     elif change == "selected_anew":
         speaker.session.playback_session_id = "another-session"
     else:
@@ -345,7 +345,7 @@ async def test_the_reload_leaves_a_stream_that_changed_meanwhile(
     elif change == "loaded_anew":
         await speaker.play()
     else:
-        speaker.mass.players.get_audio_source_session.side_effect = lambda _player_id: None
+        speaker.mass.players.audio_sources.get.side_effect = lambda _player_id: None
     loads = speaker.group.play_cloud_queue.await_count
 
     await speaker.run_reloads()

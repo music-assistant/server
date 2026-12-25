@@ -329,7 +329,7 @@ class AudioSourceMixin(AudioStreamMixin):
         StreamDetails ``audio_format`` describes the source, ``decoded_audio_format`` the PCM
         actually delivered (set it when the provider decodes the source itself) and
         ``stream_metadata`` the initial live metadata, updated at runtime through
-        ``mass.players.update_source_metadata``. The consuming player needs a continuous byte
+        ``mass.players.audio_sources.update_metadata``. The consuming player needs a continuous byte
         flow: for ``StreamType.CUSTOM`` the server wraps ``get_audio_stream`` with a silence
         keepalive, so the provider can simply stop yielding while the upstream device is paused;
         for ``StreamType.NAMED_PIPE`` the producing process itself must keep writing silence
@@ -388,6 +388,21 @@ class AudioSourceMixin(AudioStreamMixin):
         """
         return None
 
+    async def pause_for_announcement(self, source_id: str, player_id: str) -> None:
+        """
+        Pause an upstream session that can continue when its source is selected again.
+
+        The player stops its output separately. By default a live input keeps running.
+        """
+
+    async def resume_after_announcement(self, source_id: str, player_id: str) -> bool:
+        """
+        Handle restoration of an interrupted source, including a transfer away from the player.
+
+        Return False to have the controller reselect the source instead.
+        """
+        return False
+
     async def on_source_control(
         self,
         source_id: str,
@@ -405,7 +420,7 @@ class AudioSourceMixin(AudioStreamMixin):
         whatever ``can_shuffle`` / ``can_repeat`` say, because only the session
         knows whether its current content can be reordered — those flags tell
         clients what to offer, and a source declaring them is expected to report
-        the resulting state back via ``mass.players.update_source_options``.
+        the resulting state back via ``mass.players.audio_sources.update_options``.
 
         :param source_id: The AudioSource.item_id the command applies to.
         :param action: The control action to perform.

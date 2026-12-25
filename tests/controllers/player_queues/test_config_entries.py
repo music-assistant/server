@@ -86,13 +86,26 @@ def _by_key(entries: Iterable[ConfigEntry]) -> dict[str, ConfigEntry]:
 
 
 def test_core_config_entries_enqueue_defaults() -> None:
-    """A track defaults to PLAY, other media types to REPLACE, in their tidied categories."""
+    """A track defaults to automatic, other media types to REPLACE, in their tidied categories."""
     by_key = _by_key(core_config_entries(_mass(similar_tracks=True, smart_fades=True)))
-    assert by_key[CONF_DEFAULT_ENQUEUE_OPTION_TRACK].default_value == "play"
+    assert by_key[CONF_DEFAULT_ENQUEUE_OPTION_TRACK].default_value == "auto"
     assert by_key[CONF_DEFAULT_ENQUEUE_OPTION_ALBUM].default_value == "replace"
     # the enqueue entries now live in their own dedicated categories
     assert by_key[CONF_DEFAULT_ENQUEUE_SELECT_ARTIST].category == CATEGORY_ITEMS_TO_SELECT
     assert by_key[CONF_DEFAULT_ENQUEUE_OPTION_TRACK].category == CATEGORY_DEFAULT_ENQUEUE_OPTION
+
+
+def test_core_config_entries_only_a_track_offers_automatic() -> None:
+    """A track offers automatic next to keep and replace; the other media types only those two."""
+    entries = core_config_entries(_mass(similar_tracks=True, smart_fades=True))
+    options = {
+        entry.key: [option.value for option in entry.options]
+        for entry in entries
+        if entry.category == CATEGORY_DEFAULT_ENQUEUE_OPTION
+    }
+    assert options.pop(CONF_DEFAULT_ENQUEUE_OPTION_TRACK) == ["auto", "play", "replace"]
+    assert CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES in options
+    assert all(values == ["play", "replace"] for values in options.values())
 
 
 def test_core_config_entries_artist_selection() -> None:

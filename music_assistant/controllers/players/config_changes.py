@@ -10,10 +10,12 @@ PlayerController to add the handling of config changes.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, MusicAssistantError
 
 from music_assistant.constants import (
     ATTR_ENABLED,
@@ -22,11 +24,14 @@ from music_assistant.constants import (
     CONF_MIN_VOLUME,
     CONF_POWER_CONTROL,
     CONF_POWER_CONTROL_CUTS_POWER,
+    STREAM_START_TIMEOUT,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .base import _PlayerControllerBase
+from .constants import DSP_RESTART_FOLLOW_UP_RETRIES, DSP_RESTART_SETTLE_SECONDS
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
@@ -77,7 +82,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         if (own := player.own_protocol) is not None:
             # the settings of its own protocol are part of the config of the player
             own.set_config(await self._get_protocol_config(own))
-            await own.on_config_updated()
+            # as the server, as at attach: what the provider starts there outlives this save
+            with system_auth_context():
+                await own.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
@@ -112,7 +119,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
             if player_id:
                 # a protocol switched on again ranks above others again
                 self._schedule_protocol_roles(player_id)
-            await self._hold_derived_protocols_without_place(protocol_id)
+                if player := self._players.get(player_id):
+                    # and gets its place back from one that rides on another protocol
+                    await self._hold_derived_protocols_without_place(player)
             if protocol is None or protocol.player is None:
                 # its provider registers it when it looks for its devices again
                 stored = self.mass.config.get_protocol_record(protocol_id) or {}
@@ -124,7 +133,8 @@ class ConfigChangesMixin(_PlayerControllerBase):
             return
         config = await self._get_protocol_config(protocol)
         protocol.set_config(config)
-        await protocol.on_config_updated()
+        with system_auth_context():
+            await protocol.on_config_updated()
         player.update_state()
         await self._restart_playback_after_config_change(
             player,
@@ -137,19 +147,68 @@ class ConfigChangesMixin(_PlayerControllerBase):
 
     async def on_player_dsp_change(
         self, player_id: str, *, after_group_change: bool = False
-    ) -> None:
+    ) -> asyncio.Future[float]:
         """
-        Restart playback so a changed DSP setup is applied.
+        Apply a changed DSP setup to playback, restarting it where the streams cannot follow.
 
         :param player_id: The player whose DSP settings (or group shape) changed.
         :param after_group_change: Whether the call follows a group membership change
             instead of an edit of the DSP settings themselves.
+        :return: Resolves with the event loop time the change is heard: after a restart the
+            time its play command returned, and now when nothing plays the change.
+        """
+        heard_at = await self._apply_dsp_change(player_id, after_group_change)
+        if isinstance(heard_at, asyncio.Future):
+            return heard_at
+        heard: asyncio.Future[float] = self.mass.loop.create_future()
+        heard.set_result(self.mass.loop.time() if heard_at is None else heard_at)
+        return heard
+
+    async def _apply_dsp_change(
+        self, player_id: str, after_group_change: bool
+    ) -> float | asyncio.Future[float] | None:
+        """
+        Apply a changed DSP setup to playback, as on_player_dsp_change does.
+
+        :param player_id: The player whose DSP settings (or group shape) changed.
+        :param after_group_change: Whether the call follows a group membership change.
+        :return: The event loop time the change is heard, None for now, or a future that
+            resolves with it once the restart or the follow-up that applies the change tells.
         """
         # signal player provider that the config changed
         if not (player := self.get_player(player_id)):
-            return
+            return None
+        if not after_group_change:
+            heard_at = await self.mass.streams.audio.hand_over_dsp(
+                self.mass.config.get_player_dsp_config_id(player_id)
+            )
+            if heard_at is not None:
+                self.logger.debug("Applied the DSP change of Player %s while it plays", player_id)
+                return heard_at
+        now = time.monotonic()
+        since_restart = now - self._dsp_restarted_at.get(player_id, float("-inf"))
+        # checked before the playback state, which a player that restarts reports as not playing.
+        # One that does not report playing yet gets the time a stream has to deliver its audio
+        settling = since_restart < DSP_RESTART_SETTLE_SECONDS or (
+            player.playback_state != PlaybackState.PLAYING
+            and since_restart < STREAM_START_TIMEOUT
+            and not self._halted_by_command(player)
+        )
+        if not after_group_change and settling:
+            # the restarted stream may read this config itself, else the follow-up applies it
+            self.mass.call_later(
+                max(0.0, DSP_RESTART_SETTLE_SECONDS - since_restart),
+                self._dsp_change_after_restart,
+                player_id,
+                now,
+                task_id=f"dsp_change_after_restart_{player_id}",
+            )
+            # shared with a change the follow-up of which this one replaces
+            return self._dsp_follow_ups.setdefault(player_id, self.mass.loop.create_future())
         if player.playback_state != PlaybackState.PLAYING:
-            return
+            return None
+        if not after_group_change:
+            self._dsp_restarted_at[player_id] = now
         if active_queue := self.get_active_queue(player):
             # a group change the provider reported can hand this player a queue it is not
             # rendering (a Sonos that becomes coordinator of a group playing another
@@ -164,11 +223,18 @@ class ConfigChangesMixin(_PlayerControllerBase):
                     player.name,
                     active_queue.queue_id,
                 )
-                return
+                return None
             self.logger.info("Restarting playback of Player %s after DSP change", player_id)
+            restarted: asyncio.Future[float] = self.mass.loop.create_future()
             # this will restart the queue stream/playback
-            self.mass.call_later(0, self._resume_queue_after_dsp_change, active_queue.queue_id)
-            return
+            self.mass.call_later(
+                0,
+                self._resume_queue_after_dsp_change,
+                self.mass.player_queues.player_id_for(active_queue.queue_id),
+                active_queue.queue_id,
+                restarted,
+            )
+            return restarted
         if after_group_change and not self._is_ma_managed_source(player, player.active_source):
             # an external source (a tv input, a connect session) has no stream of ours
             # to rebuild; stopping and starting it would only interrupt it
@@ -177,13 +243,18 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 player.name,
                 player.active_source,
             )
-            return
-        self.logger.info("Restarting playback of Player %s after DSP change", player_id)
-        # if the player is not using a queue, we need to stop and start playback, which is
-        # no command that starts a group
-        with self.without_member_power_on():
-            await self.cmd_stop(player_id)
-            await self.cmd_play(player_id)
+            return None
+        restarted = self.mass.loop.create_future()
+        # in a task of its own, so a follow-up that replaces the one running this cannot cancel
+        # it between stop and play
+        self.mass.call_later(
+            0,
+            self._restart_player_after_dsp_change,
+            player_id,
+            self.get_playback_owner(player).stop_called,
+            restarted,
+        )
+        return restarted
 
     async def _restart_playback_after_config_change(
         self, player: Player, requires_restart: bool
@@ -196,7 +267,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
         """
         if not requires_restart or not player.active_source:
             return
-        resume_queue = self.mass.player_queues.get(player.active_source)
+        resume_queue = self.mass.player_queues.get(
+            self.queue_id_for_source(player.player_id, player.active_source)
+        )
         # if the PlayerQueue was playing, restart playback
         if resume_queue and resume_queue.state == PlaybackState.PLAYING:
             # always stop first to ensure the player uses the new config
@@ -246,17 +319,17 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 if childs := new_group_members:
                     # We shrank the group from multiple players to a single player
                     # So the now only child will control the DSP
-                    dsp_enabled = self.mass.config.get_player_dsp_config(childs[0]).enabled
+                    dsp_enabled = self.mass.streams.audio.player_dsp_active(childs[0])
                 else:
                     dsp_enabled = False
             elif childs := prev_group_members:
                 # We grew the group from a single player to multiple players,
                 # let's see if the previous single player had DSP enabled
-                dsp_enabled = self.mass.config.get_player_dsp_config(childs[0]).enabled
+                dsp_enabled = self.mass.streams.audio.player_dsp_active(childs[0])
             else:
                 dsp_enabled = False
         else:
-            dsp_enabled = self.mass.config.get_player_dsp_config(player.player_id).enabled
+            dsp_enabled = self.mass.streams.audio.player_dsp_active(player.player_id)
 
         if dsp_enabled and not supports_multi_device_dsp:
             # We now know that the group configuration has changed so:
@@ -268,12 +341,134 @@ class ConfigChangesMixin(_PlayerControllerBase):
                 self.mass.players.on_player_dsp_change(player.player_id, after_group_change=True)
             )
 
-    async def _resume_queue_after_dsp_change(self, queue_id: str) -> None:
-        """Resume a queue to apply a DSP change, unless it was emptied while waiting for the lock."""
-        # a running command (e.g. a leadership transfer) may move the queue away meanwhile
-        async with self.get_group_and_player_lock(queue_id):
-            queue = self.mass.player_queues.get(queue_id)
-            if queue is None or not queue.items:
-                self.logger.debug("Not restarting queue %s after DSP change: it is empty", queue_id)
-                return
-            await self.mass.player_queues.resume(queue_id, False)
+    async def _dsp_change_after_restart(
+        self, player_id: str, changed_at: float, retries: int = DSP_RESTART_FOLLOW_UP_RETRIES
+    ) -> None:
+        """
+        Apply a DSP change made during a restart, unless the restarted stream read it.
+
+        :param player_id: The player whose DSP settings changed.
+        :param changed_at: The monotonic time of the change.
+        :param retries: How many more times to wait for the player to report playing.
+        """
+        dsp_config_id = self.mass.config.get_player_dsp_config_id(player_id)
+        read = self.mass.streams.audio.dsp_read_since(dsp_config_id, changed_at)
+        player = self.get_player(player_id)
+        if (
+            not read
+            and retries > 0
+            and player
+            and player.playback_state != PlaybackState.PLAYING
+            and not self._halted_by_command(player)
+        ):
+            # the restarted player may not report playing yet, which the change only waits for.
+            # A stop or pause command since then ends the wait, as nothing will play
+            self.mass.call_later(
+                DSP_RESTART_SETTLE_SECONDS,
+                self._dsp_change_after_restart,
+                player_id,
+                changed_at,
+                retries - 1,
+                task_id=f"dsp_change_after_restart_{player_id}",
+            )
+            return
+        # a change that comes from here on gets a follow-up and a future of its own
+        heard = self._dsp_follow_ups.pop(player_id)
+        applied: asyncio.Future[float] | None = None
+        try:
+            if not read:
+                applied = await self.on_player_dsp_change(player_id)
+        finally:
+            if applied is None:
+                # read by the restarted stream, or the change could not be applied
+                heard.set_result(self.mass.loop.time())
+            else:
+                applied.add_done_callback(lambda told: heard.set_result(told.result()))
+
+    def _halted_by_command(self, player: Player) -> bool:
+        """Return whether a stop or pause command halted the queue of a player since it played."""
+        if (queue := self.get_active_queue(player)) is None:
+            return False
+        queue_data = self.mass.player_queues.queue_data_or_none(queue.queue_id)
+        return queue_data is not None and queue_data.halted_by_command
+
+    async def _resume_queue_after_dsp_change(
+        self, player_id: str, queue_id: str, restarted: asyncio.Future[float]
+    ) -> None:
+        """
+        Resume a queue to apply a DSP change, unless it moved, was emptied or stopped meanwhile.
+
+        :param player_id: The player that held the queue when the restart was scheduled.
+        :param queue_id: The queue to resume.
+        :param restarted: Resolved with the event loop time at which this has run.
+        """
+        try:
+            # a running command (e.g. a leadership transfer) may move the queue away meanwhile
+            async with self.get_group_and_player_lock(player_id):
+                queue = self.mass.player_queues.get(queue_id)
+                if (
+                    queue is None
+                    or not queue.items
+                    or self.mass.player_queues.queue_id_for(player_id) != queue_id
+                ):
+                    self.logger.debug(
+                        "Not restarting queue %s after DSP change: it moved or is empty", queue_id
+                    )
+                    return
+                player = self.get_player(player_id)
+                queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+                if (
+                    player is None
+                    or player.playback_state != PlaybackState.PLAYING
+                    or (queue_data is not None and queue_data.halted_by_command)
+                ):
+                    # a stop or pause that held the lock is not undone, also while the player
+                    # does not report the state it left yet
+                    self.logger.debug(
+                        "Not restarting queue %s after DSP change: it no longer plays", queue_id
+                    )
+                    return
+                await self.mass.player_queues.resume(queue_id, False)
+        finally:
+            restarted.set_result(self.mass.loop.time())
+
+    async def _restart_player_after_dsp_change(
+        self, player_id: str, stop_called: bool, restarted: asyncio.Future[float]
+    ) -> None:
+        """
+        Stop and start a player without a queue to apply a DSP change, unless it stopped.
+
+        :param player_id: The player to restart.
+        :param stop_called: Whether a stop was called on the owner of its playback when the
+            restart was planned.
+        :param restarted: Resolved with the event loop time at which this has run.
+        """
+        try:
+            # a running command (e.g. a stop) may end the playback meanwhile, which stays ended
+            async with self.get_group_and_player_lock(player_id):
+                player = self.get_player(player_id)
+                if (
+                    player is None
+                    or player.playback_state != PlaybackState.PLAYING
+                    # a stop since, also while the player does not report the state it left yet
+                    or (self.get_playback_owner(player).stop_called and not stop_called)
+                ):
+                    self.logger.debug(
+                        "Not restarting %s after DSP change: it no longer plays", player_id
+                    )
+                    return
+                self.logger.info("Restarting playback of Player %s after DSP change", player_id)
+                # if the player is not using a queue, we need to stop and start playback, which
+                # is no command that starts a group
+                try:
+                    with self.without_member_power_on():
+                        await self.cmd_stop(player_id)
+                        await self.cmd_play(player_id)
+                except MusicAssistantError as err:
+                    self.logger.warning(
+                        "Could not restart playback of Player %s after DSP change: %s",
+                        player_id,
+                        err,
+                    )
+        finally:
+            restarted.set_result(self.mass.loop.time())

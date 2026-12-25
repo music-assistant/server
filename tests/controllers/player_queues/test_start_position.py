@@ -11,11 +11,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from music_assistant_models.enums import PlayerType
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import Audiobook, ProviderMapping
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
+from tests.common import bare_queue_controller
 
 ABS = "audiobookshelf--abs"
 MAPPING = ProviderMapping(item_id="item1", provider_domain="audiobookshelf", provider_instance=ABS)
@@ -62,9 +63,10 @@ async def test_a_start_position_needs_one_item_it_can_start(
     played_at: float | None,
 ) -> None:
     """A position plays one audiobook, podcast or episode, a chapter of an audiobook aside."""
-    ctrl: Any = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl: Any = bare_queue_controller()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    ctrl.mass.players.get_player.return_value.type = PlayerType.PLAYER
     ctrl.mass.players.get_playback_owner = lambda player: player  # plays on its own
     ctrl._check_player_permission = MagicMock()
     ctrl.get = MagicMock(return_value=MagicMock())

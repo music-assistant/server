@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter, defaultdict
+from itertools import takewhile
 from typing import TYPE_CHECKING
 
 from music_assistant_models.media_items import Track
@@ -165,6 +166,9 @@ class SmartShuffle:
         start = until_index + 1
         if not (batch := items[start : start + SMART_FADE_ORDERING_BATCH]):
             return
+        # a batch holds either the user's own items or Autoplay's, so Autoplay's stay behind
+        autoplay_batch = batch[0].added_by_autoplay
+        batch = list(takewhile(lambda item: item.added_by_autoplay == autoplay_batch, batch))
         ordered = await order_queue_items(
             self.mass,
             batch,

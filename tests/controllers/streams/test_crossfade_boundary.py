@@ -14,8 +14,8 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 
+from music_assistant.constants import MIN_CROSSFADE_DURATION
 from music_assistant.controllers.streams.audio import (
-    MIN_CROSSFADE_DURATION,
     StreamsAudio,
     applied_crossfade_mode,
     fade_in_share_seconds,

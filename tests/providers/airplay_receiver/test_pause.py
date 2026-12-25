@@ -10,7 +10,7 @@ import pytest
 
 from music_assistant.providers.airplay_receiver import AirPlayReceiverProvider
 from music_assistant.providers.airplay_receiver import provider as provider_module
-from tests.common import virtual_loop_clock
+from tests.common import use_queue_id_binding, virtual_loop_clock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -31,6 +31,7 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     mock.instance_id = "airplay_receiver"
     mock.mass.players.pause_audio_source = AsyncMock()
     mock.mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mock.mass.player_queues)
     daemon = MagicMock()
     daemon.player_id = SOURCE_ID
     daemon.in_use_by_player = PLAYER_ID

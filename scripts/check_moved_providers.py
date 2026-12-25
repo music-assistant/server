@@ -11,9 +11,10 @@ In CI it also reads the changed files of a pull request from stdin, one per line
 lists them: status, path and the previous path of a renamed file, separated by tabs. When the
 change removes a provider or changes the moved list, it asks the community catalog: a provider
 that moves must be offered with a version that passed on nightly, beta and the channel of the next
-beta (for a pull request into ``stable``: the channel of its next release), and a removed provider
-the catalog expects to move must be in the moved list. Only then does it use the network, and a
-lookup that fails fails the check.
+beta (for a pull request into ``stable``: the channel of its next release; into ``rc``: beta and
+the channel of its next release candidate), and a removed provider the catalog expects to move
+must be in the moved list. Only then does it use the network, and a lookup that fails fails the
+check.
 
 ``ready_providers`` returns the providers the community catalog is ready to take over from ``dev``;
 ``scripts/moved_providers_issue.py`` keeps an issue that lists them.
@@ -188,7 +189,12 @@ def channels_for(base_branch: str) -> list[str]:
     :raises LookupFailedError: The tags of the server repository could not be read.
     """
     release = next_release_line(base_branch, _server_tags())
-    return [release] if base_branch == "stable" else ["nightly", "beta", release]
+    if base_branch == "stable":
+        return [release]
+    # an RC reads the beta channel, and the X.Y.0 that ships it reads the channel of its line
+    if base_branch == "rc":
+        return ["beta", release]
+    return ["nightly", "beta", release]
 
 
 def ready_providers(root: Path = REPO_ROOT) -> list[ReadyProvider]:

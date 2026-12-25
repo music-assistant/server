@@ -114,6 +114,10 @@ async def full_mass_context(
             "music_assistant.controllers.streams.controller.check_ffmpeg_version",
             new=AsyncMock(),
         ),
+        # leaving the startup objects out of garbage collection starts with a full collection,
+        # which would only slow down every boot (autospec: a plain mock would answer the
+        # `api_cmd` lookup of the command registration and become an API command)
+        patch.object(MusicAssistant, "_freeze_startup_objects", autospec=True),
         # keep the fixture isolated from the developer's machine: no auto-loaded
         # device providers
         suppress_auto_loaded_providers(),

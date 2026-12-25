@@ -175,9 +175,7 @@ class _Home:
             self.everywhere_protocol._attr_powered = True
         if player in (self.group, self.everywhere):
             self.group_protocol._attr_powered = True
-        session = self.controller._start_audio_source_session(
-            player.player_id, source, source.provider
-        )
+        session = self.controller.audio_sources.start(player.player_id, source, source.provider)
         if title is not None or artist is not None:
             session.stream_metadata = StreamMetadata(title=title or "", artist=artist)
         self.refresh()
@@ -422,7 +420,7 @@ def _upstairs_holding(home: _Home, source: AudioSource, title: str | None = None
         player_id="upstairs",
         player_type=PlayerType.GROUP,
     )
-    session = home.controller._start_audio_source_session("upstairs", source, source.provider)
+    session = home.controller.audio_sources.start("upstairs", source, source.provider)
     if title is not None:
         session.stream_metadata = StreamMetadata(title=title)
     upstairs.refresh_state(signal_event=False)
@@ -484,7 +482,7 @@ def test_a_renamed_input_shows_its_new_name_while_it_plays() -> None:
     home = _Home()
     home.play(home.group, LINE_IN)
 
-    home.controller.refresh_source("downstairs", replace(LINE_IN, name="Record player"))
+    home.controller.audio_sources.refresh("downstairs", replace(LINE_IN, name="Record player"))
     home.refresh()
 
     assert _shown(home.group) == ("Record player", "Living Room")

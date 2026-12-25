@@ -13,6 +13,7 @@ from aiosonos.exceptions import CommandTimeout, FailedCommand
 from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_stream_item import _playing_group
@@ -36,18 +37,22 @@ def _player(
 ) -> tuple[SonosPlayer, MagicMock]:
     """Create a connected SonosPlayer with a mocked client, optionally serving our queue."""
     player = SonosPlayer.__new__(SonosPlayer)
+    player._stream_position = StreamPositionCounter()
     mass = MagicMock()
     mass.streams.get_announcement_duration = AsyncMock(return_value=3)
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.player")
     player._protocol_id = PLAYER
+    # the only speaker of its household
+    player._provider = MagicMock(protocols=[player])
     player._player = None
     player._attr_name = "Office"
     player._cache = {}
     player._config = MagicMock()
     player._config.name = None
     player.cloud_queue_id = cloud_queue_id
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._stepping_out = False
     player._taken_over_item_id = None
     player._flow_queue_id = None
@@ -421,7 +426,7 @@ def _select_live_source(
         playback_session_id=playback_session_id,
     )
     mass = cast("MagicMock", player.mass)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         selection if player_id == selected_on else None
     )
     mass.players.deselect_source = MagicMock()

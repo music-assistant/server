@@ -4,20 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiosonos.exceptions import CommandTimeout
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
+from music_assistant_models.dsp import DSPConfig
+from music_assistant_models.enums import (
+    EventType,
+    IdentifierType,
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    QueueOption,
+    SleepTimerMode,
+    StreamType,
+)
 from music_assistant_models.errors import (
     InsufficientPermissions,
     PlayerCommandFailed,
     UnsupportedFeaturedException,
 )
+from music_assistant_models.media_items import ProviderMapping, Radio
 from music_assistant_models.player import PlayerSource
+from music_assistant_models.player_queue import PlayLogEntry
 
-from music_assistant.constants import DEFAULT_POWER_ON_STARTUP_TIME
+from music_assistant.constants import (
+    CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
+    DEFAULT_POWER_ON_STARTUP_TIME,
+    PlaybackMethod,
+)
+from music_assistant.controllers.players.grouping import grouping_snapshot
+from music_assistant.controllers.players.grouping_plan import elect_ad_hoc_leader
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from tests.common import as_user
 
 from .harness import (
@@ -27,11 +49,28 @@ from .harness import (
     FakePlayerProvider,
     FakePowerControl,
     FakeProtocol,
+    Role,
     Scenario,
 )
+from .test_paused_queue import (
+    OTHER_TRACK_URI,
+    PLAYED_SECONDS,
+    TRACK_SECONDS,
+    Position,
+    _fetch_the_flow_stream,
+    _play_in_flow_mode,
+    _position,
+)
+from .test_stopped_queue import _play_track_by_track
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine
+
+    from music_assistant_models.event import MassEvent
     from music_assistant_models.player import Player as PlayerState
+    from music_assistant_models.streamdetails import StreamDetails
+
+    from music_assistant.models.music_provider import MusicProvider
 
 GROUPING = frozenset({*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS})
 
@@ -256,9 +295,1834 @@ async def test_a_leader_that_leaves_its_playing_group_hands_it_to_a_member(
     assert office_queue is not None
     assert office_queue.current_item is not None
     assert office_queue.current_item.uri == TEST_TRACK_URI
-    assert _state(scenario, office_id).active_source == office_id
+    assert _state(scenario, office_id).active_source == scenario.mass.player_queues.queue_id_for(
+        office_id
+    )
     assert kitchen_queue is not None
     assert kitchen_queue.items == 0
+
+
+async def test_a_member_on_a_sendspin_bridge_follows_the_new_leader(
+    scenario: Scenario,
+) -> None:
+    """
+    A member that plays through a Sendspin bridge regroups under the member that takes over.
+
+    Office, a Home Assistant player, joins Kitchen through its Sendspin protocol. Den, an
+    AirPlay speaker, joins through the Sendspin bridge that rides on it.
+    """
+    sendspin = await scenario.add_provider("sendspin")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    can_group_with = {sendspin.instance_id}
+    kitchen = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    office = hass.protocol("hass_office", "Office", identifiers=_device(50))
+    office_sendspin = sendspin.protocol(
+        "sendspin_office",
+        "Office",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    den = airplay.protocol("airplay_den", "Den", identifiers=_device(51))
+    den_bridge = sendspin.protocol(
+        "sendspin_bridge_den",
+        "Den",
+        role="audio",
+        underlying_protocol_id="airplay_den",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    for protocol in (kitchen, office, office_sendspin, den, den_bridge):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.play(kitchen_id)
+
+    await scenario.mass.players.cmd_ungroup(kitchen_id)
+    await scenario.idle()
+
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _active_output(scenario, den_id) == "sendspin_bridge_den"
+
+
+async def _kitchen_leads(
+    scenario: Scenario,
+    *member_names: str,
+    kitchen_queue: Literal["playing", "stopped", "empty"],
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen; Office keeps a queue of its own from before it joined.
+
+    Office's own queue holds another track than Kitchen plays, which Office does not show while
+    it follows Kitchen.
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :param kitchen_queue: Kitchen's queue: a track that plays, a track stopped PLAYED_SECONDS
+        into it, or no items at all.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    _, (kitchen, *members) = await _speakers(scenario, "Kitchen", *member_names)
+    kitchen_id = _player_id(scenario, kitchen)
+    member_ids = [_player_id(scenario, member) for member in members]
+    await scenario.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
+    await scenario.mass.player_queues.play_media(
+        member_ids[0], OTHER_TRACK_URI, option=QueueOption.ADD
+    )
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=member_ids)
+    await scenario.idle()
+    if kitchen_queue != "empty":
+        await scenario.play(kitchen_id)
+    if kitchen_queue == "stopped":
+        await scenario.advance(PLAYED_SECONDS)
+        await scenario.mass.players.cmd_stop(kitchen_id)
+        await scenario.idle()
+    return kitchen_id, member_ids
+
+
+async def _take_out_in_the_member_list(
+    scenario: Scenario, player_id: str, *member_ids: str
+) -> None:
+    """
+    Uncheck a leader in the member list of its group, as a client does.
+
+    :param player_id: The leader.
+    :param member_ids: Members taken out in the same command.
+    """
+    set_members = cast(
+        "Callable[..., Awaitable[None]]",
+        scenario.mass.command_handlers["players/cmd/set_members"].target,
+    )
+    await set_members(target_player=player_id, player_ids_to_remove=[player_id, *member_ids])
+    await scenario.idle()
+
+
+def _uris(scenario: Scenario, player_id: str) -> list[str | None]:
+    """Return the uris of what the queue of a player holds."""
+    return [
+        item.media_item.uri if item.media_item else None
+        for item in scenario.mass.player_queues.items(player_id)
+    ]
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_taken_out_in_the_member_list_hands_its_stopped_queue_to_a_member(
+    scenario: Scenario, member_names: tuple[str, ...]
+) -> None:
+    """
+    Unchecking a stopped leader in the member list moves its queue to a member, still stopped.
+
+    Office takes Kitchen's queue at the place it stopped and leads Den; nothing plays. Kitchen
+    stands alone with the queue Office had, emptied.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="stopped")
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    stopped = _position(scenario, kitchen_id)
+    assert stopped == Position(
+        state=PlaybackState.IDLE,
+        ended=False,
+        current_index=0,
+        uri=TEST_TRACK_URI,
+        elapsed_time=stopped.elapsed_time,
+        resume_pos=PLAYED_SECONDS,
+    )
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _position(scenario, office_id) == stopped._replace(elapsed_time=PLAYED_SECONDS)
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI]
+    assert _state(scenario, office_id).playback_state == PlaybackState.IDLE
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_with_an_empty_queue_taken_out_in_the_member_list_leaves_the_rest_grouped(
+    scenario: Scenario, member_names: tuple[str, ...]
+) -> None:
+    """
+    Unchecking a leader without items in its queue leaves its members grouped under one of them.
+
+    Office leads Den and shows the queue of its own it had before it joined; nothing moves and
+    nothing plays. Kitchen stands alone with its empty queue. Of a group of two, Office stands
+    alone with its own queue.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="empty")
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    office = scenario.protocol("sonos_office")
+    office.commands.clear()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        office_queue_id,
+        kitchen_queue_id,
+    )
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).playback_state == PlaybackState.IDLE
+    assert "play_media" not in [command[0] for command in office.commands]
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def test_a_leader_taken_out_in_the_member_list_hands_its_playing_queue_to_a_member(
+    scenario: Scenario,
+) -> None:
+    """Unchecking a playing leader in the member list moves its music to a member, which plays on."""
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue="playing"
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI]
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("kitchen_queue", ["playing", "stopped", "empty"])
+async def test_a_member_taken_out_together_with_its_leader_leaves_it_too(
+    scenario: Scenario, kitchen_queue: Literal["playing", "stopped", "empty"]
+) -> None:
+    """
+    A member taken out in the same command as its leader does not stay behind with that leader.
+
+    Office takes the group over as when Kitchen leaves alone, and all three stand alone.
+
+    :param kitchen_queue: Kitchen's queue: a track that plays, a stopped track or no items.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue=kitchen_queue
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).synced_to is None
+        assert _state(scenario, player_id).group_members == []
+    moved = kitchen_queue != "empty"
+    assert (scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id) is moved
+    assert _uris(scenario, office_id) == [TEST_TRACK_URI if moved else OTHER_TRACK_URI]
+    assert _uris(scenario, kitchen_id) == []
+    assert _state(scenario, office_id).playback_state == (
+        PlaybackState.PLAYING if kitchen_queue == "playing" else PlaybackState.IDLE
+    )
+
+
+@pytest.mark.parametrize("action", ["ungroup", "power_off", "power_off_at_device"])
+async def test_a_stopped_leader_that_is_ungrouped_or_powered_off_dissolves_its_group(
+    scenario: Scenario, action: str
+) -> None:
+    """
+    A stopped leader that is ungrouped or powered off lets all its members go.
+
+    Each speaker stands alone with its own queue: Kitchen with the stopped track, Office with
+    the one it had before it joined.
+
+    :param action: How Kitchen leaves its group.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads(
+        scenario, "Office", "Den", kitchen_queue="stopped"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+
+    if action == "power_off_at_device":
+        kitchen = scenario.protocol("sonos_kitchen")
+        await scenario.report(
+            kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+        )
+        await scenario.report(kitchen, powered=False)
+    elif action == "power_off":
+        await scenario.mass.players.cmd_power(kitchen_id, False)
+    else:
+        await scenario.mass.players.cmd_ungroup(kitchen_id)
+    await scenario.idle()
+
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _uris(scenario, kitchen_id) == [TEST_TRACK_URI]
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).synced_to is None
+        assert _state(scenario, player_id).group_members == []
+
+
+# a station the test music provider serves once a test lets it (see _serve_a_station)
+STATION_URI = f"{MUSIC_PROVIDER}://radio/station"
+
+type LeaderLeave = Literal["uncheck", "ungroup", "power_off", "power_off_at_device"]
+LEADER_LEAVES: tuple[LeaderLeave, ...] = ("uncheck", "ungroup", "power_off", "power_off_at_device")
+
+
+def _serve_a_station(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the test music provider serve the station of STATION_URI, from a local file."""
+    provider = cast("MusicProvider | None", scenario.mass.get_provider(MUSIC_PROVIDER))
+    assert provider is not None
+    get_stream_details = provider.get_stream_details
+
+    async def _get_stream_details(item_id: str, media_type: MediaType) -> StreamDetails:
+        details = await get_stream_details(item_id, media_type)
+        if media_type == MediaType.RADIO:
+            details.stream_type = StreamType.LOCAL_FILE
+        return details
+
+    async def _get_radio(prov_radio_id: str) -> Radio:
+        return Radio(
+            item_id=prov_radio_id,
+            provider=provider.instance_id,
+            name="Station",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_radio_id,
+                    provider_domain=MUSIC_PROVIDER,
+                    provider_instance=provider.instance_id,
+                )
+            },
+        )
+
+    monkeypatch.setattr(provider, "get_radio", _get_radio)
+    monkeypatch.setattr(provider, "get_stream_details", _get_stream_details)
+
+
+async def _kitchen_leads_a_session(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    *member_names: str,
+    media: Literal["music", "radio"] = "music",
+    method: PlaybackMethod = PlaybackMethod.CONTINUOUS,
+    features: frozenset[PlayerFeature] = frozenset(),
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen on a protocol that hands its session over, and play its queue.
+
+    Music plays as the speakers play a queue (see method): as one flow stream that Kitchen
+    fetched by default. A station plays as itself. It plays PLAYED_SECONDS, and the timeline
+    starts after that. Office keeps a queue of its own from before it joined (see
+    _kitchen_leads).
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :param media: What Kitchen's queue plays.
+    :param method: How the speakers play a queue; with the player queue they take their next
+        item ahead of time, as Sendspin does with legacy clients disabled.
+    :param features: Features the speakers have besides grouping.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="empty")
+    kitchen = scenario.protocol("sonos_kitchen")
+    if method == PlaybackMethod.PLAYER_QUEUE:
+        features |= {PlayerFeature.ENQUEUE}
+    for name in ("Kitchen", *member_names):
+        speaker = scenario.protocol(f"sonos_{name.lower()}")
+        if features:
+            await scenario.report(speaker, supported_features={*GROUPING, *features})
+        scenario.mass.config.set_protocol_value(
+            speaker.protocol_id, CONF_PLAYBACK_METHOD, method.value
+        )
+    if media == "radio":
+        _serve_a_station(scenario, monkeypatch)
+        await scenario.play(kitchen_id, STATION_URI)
+    elif method == PlaybackMethod.CONTINUOUS:
+        await _play_in_flow_mode(scenario, kitchen, kitchen_id)
+    else:
+        await _play_track_by_track(scenario, kitchen, kitchen_id)
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.timeline.clear()
+    return kitchen_id, member_ids
+
+
+async def _leader_leaves(scenario: Scenario, kitchen_id: str, action: LeaderLeave) -> None:
+    """
+    Let Kitchen leave the group it leads.
+
+    :param action: How it leaves: unchecked in the member list, ungrouped, switched off, or
+        switched off on the device itself.
+    """
+    players = scenario.mass.players
+    if action == "power_off_at_device":
+        kitchen = scenario.protocol("sonos_kitchen")
+        await scenario.report(
+            kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+        )
+        await scenario.report(kitchen, powered=False)
+        await scenario.idle()
+        return
+    if action == "uncheck":
+        leave = _uncheck(scenario, kitchen_id)
+    elif action == "ungroup":
+        leave = players.cmd_ungroup(kitchen_id)
+    else:
+        leave = players.cmd_power(kitchen_id, False)
+    # a command can wait a while for a device to confirm what it was told
+    command = await scenario.command(leave)
+    await scenario.idle()
+    await command
+
+
+def _uncheck(scenario: Scenario, player_id: str) -> Coroutine[Any, Any, None]:
+    """Return the command a client sends to uncheck a leader in the member list of its group."""
+    set_members = cast(
+        "Callable[..., Coroutine[Any, Any, None]]",
+        scenario.mass.command_handlers["players/cmd/set_members"].target,
+    )
+    return set_members(target_player=player_id, player_ids_to_remove=[player_id])
+
+
+def _music(scenario: Scenario, player_id: str) -> tuple[PlaybackState, str | None, int, float]:
+    """Return the state, current item, item count and position of the queue of a player."""
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    item_id = queue.current_item.queue_item_id if queue.current_item else None
+    return queue.state, item_id, queue.items, queue.corrected_elapsed_time
+
+
+@pytest.mark.parametrize("media", ["music", "radio"])
+@pytest.mark.parametrize("action", LEADER_LEAVES)
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_playing_leader_that_leaves_steps_out_of_its_session_which_plays_on(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    member_names: tuple[str, ...],
+    action: LeaderLeave,
+    media: Literal["music", "radio"],
+) -> None:
+    """
+    A leader that leaves its playing group steps out of the session, which never stops.
+
+    Office takes the queue over while it plays, at the position it reached, in the same
+    session, and leads Den; no speaker is told to stop or to play anything. Kitchen stands
+    alone, idle, with the queue Office had, emptied.
+
+    :param member_names: The speakers that follow Kitchen.
+    :param action: How Kitchen leaves its group.
+    :param media: What Kitchen's queue plays.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(
+        scenario, monkeypatch, *member_names, media=media
+    )
+    office_id, other_ids = member_ids[0], member_ids[1:]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    state, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+
+    await _leader_leaves(scenario, kitchen_id, action)
+
+    assert [entry for entry in scenario.timeline if entry[1][0] != "power"] == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        *([("sonos_office", ("set_members", ["sonos_den"], None))] if other_ids else []),
+    ]
+    assert (queues.queue_id_for(office_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (state, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).active_source == kitchen_queue_id
+    assert _state(scenario, office_id).group_members == (
+        [office_id, *other_ids] if other_ids else []
+    )
+    for other_id in other_ids:
+        assert _state(scenario, other_id).synced_to == office_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+@pytest.mark.parametrize("layout", ["5.1", "7.1"])
+async def test_a_member_set_to_5_1_or_7_1_takes_the_playing_session_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    """
+    A member whose output channels ask for 5.1 or 7.1 leads the session on as one set to stereo.
+
+    The stream of a session is stereo, which is what both speakers play of it, so it needs no
+    new start for Office. A member set to one channel does get one (see _office_plays_left).
+
+    :param layout: The output channels of Office.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    scenario.mass.config.set_protocol_value("sonos_office", CONF_OUTPUT_CHANNELS, layout)
+    session_id = scenario.mass.player_queues.queue_data(
+        scenario.mass.player_queues.queue_id_for(kitchen_id)
+    ).session_id
+
+    await _leader_leaves(scenario, kitchen_id, "ungroup")
+
+    assert scenario.timeline == [("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))]
+    queues = scenario.mass.player_queues
+    assert queues.queue_data(queues.queue_id_for(office_id)).session_id == session_id
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+
+
+def _record_sent_updates(scenario: Scenario, names: dict[str, str]) -> list[tuple[object, ...]]:
+    """
+    Record each player and queue update from now on, by value, as a client gets it.
+
+    An update holds what the websocket sends at the moment it goes out, with each queue named
+    by its player, as ("player", name, state, active source, members) or ("queue", name, state,
+    current item, item count, position).
+
+    :param names: The name of each player, by player id.
+    :return: The list the updates are added to.
+    """
+    mass = scenario.mass
+    sent: list[tuple[object, ...]] = []
+
+    def _on_event(event: MassEvent) -> None:
+        assert event.object_id is not None
+        with api_output_context(mass, None):
+            data = event.data.to_dict()
+        if event.event == EventType.QUEUE_UPDATED:
+            name = names[mass.player_queues.player_id_for(event.object_id)]
+            item = data["current_item"]
+            position = (
+                data["elapsed_time"] + scenario.wall_time() - data["elapsed_time_last_updated"]
+            )
+            sent.append(
+                (
+                    "queue",
+                    name,
+                    data["state"],
+                    item["queue_item_id"] if item else None,
+                    data["items"],
+                    round(position, 1),
+                )
+            )
+        else:
+            members = [names[member_id] for member_id in data["group_members"]]
+            source = names.get(data["active_source"], data["active_source"])
+            sent.append(("player", names[event.object_id], data["playback_state"], source, members))
+
+    mass.subscribe(_on_event, (EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED))
+    return sent
+
+
+def _first(sent: list[tuple[object, ...]], kind: str, name: str) -> tuple[object, ...]:
+    """Return the first update of a kind ("player" or "queue") for the player of a name."""
+    return next(update for update in sent if update[:2] == (kind, name))
+
+
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_client_sees_the_music_play_on_while_its_leader_steps_out(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, member_names: tuple[str, ...]
+) -> None:
+    """
+    A client never sees the music stop while the leader of its group steps out of the session.
+
+    The first updates show Office playing its queue, which holds the music at the place it
+    reached, and Kitchen idle with an empty queue. No update shows the music stopped.
+
+    :param member_names: The speakers that follow Kitchen.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(scenario, monkeypatch, *member_names)
+    names = {kitchen_id: "Kitchen", **dict(zip(member_ids, member_names, strict=True))}
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    sent = _record_sent_updates(scenario, names)
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    music = [update for update in sent if update[0] == "queue" and update[3] == item_id]
+    assert music
+    assert {update[2] for update in music} == {PlaybackState.PLAYING}
+    assert _first(sent, "queue", "Office") == (
+        "queue",
+        "Office",
+        PlaybackState.PLAYING,
+        item_id,
+        items,
+        round(elapsed, 1),
+    )
+    assert _first(sent, "queue", "Kitchen") == ("queue", "Kitchen", PlaybackState.IDLE, None, 0, 0)
+    assert _first(sent, "player", "Office") == (
+        "player",
+        "Office",
+        PlaybackState.PLAYING,
+        "Office",
+        list(member_names) if len(member_names) > 1 else [],
+    )
+    assert _first(sent, "player", "Kitchen") == (
+        "player",
+        "Kitchen",
+        PlaybackState.IDLE,
+        "Kitchen",
+        [],
+    )
+
+
+def _sent(scenario: Scenario) -> list[tuple[str, str]]:
+    """Return the protocol id and the name of each command the devices received, in order."""
+    return [(protocol_id, command[0]) for protocol_id, command in scenario.timeline]
+
+
+# what the speakers of a group of three get when Kitchen leaves and its queue starts again on
+# Office: Kitchen lets Office go and stops, Office takes Den over and plays the queue
+RESTARTED_ON_OFFICE = [
+    ("sonos_kitchen", "set_members"),
+    ("sonos_kitchen", "stop"),
+    ("sonos_kitchen", "set_members"),
+    ("sonos_office", "set_members"),
+    ("sonos_office", "play_media"),
+]
+
+
+class _Session(NamedTuple):
+    """A group that Kitchen leads in a session, for a test to change before Kitchen leaves."""
+
+    scenario: Scenario
+    monkeypatch: pytest.MonkeyPatch
+    kitchen_id: str
+    office_id: str
+
+
+async def _pause(session: _Session) -> None:
+    """Pause Kitchen's queue, as a client does."""
+    queues = session.scenario.mass.player_queues
+    await queues.pause(queues.queue_id_for(session.kitchen_id))
+    await session.scenario.idle()
+
+
+async def _stop_reported_late(session: _Session) -> None:
+    """Stop Kitchen's queue while its device reports the stop only later: the queue still plays."""
+    kitchen = session.scenario.protocol("sonos_kitchen")
+    session.monkeypatch.setattr(kitchen, "stop", AsyncMock())
+    queues = session.scenario.mass.player_queues
+    await queues.stop(queues.queue_id_for(session.kitchen_id))
+    await session.scenario.settle()
+
+
+async def _next(session: _Session) -> None:
+    """Press Next on Kitchen's queue, which holds a second track, and leave it no time."""
+    queues = session.scenario.mass.player_queues
+    await queues.play_media(session.kitchen_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await queues.next(queues.queue_id_for(session.kitchen_id))
+
+
+async def _no_hand_over(session: _Session) -> None:
+    """Let the speakers' protocol keep no session for another leader."""
+    session.monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: False))
+
+
+async def _den_drops_off(session: _Session) -> None:
+    """Let Den drop off the network while Kitchen's device keeps it in the session."""
+    scenario = session.scenario
+    kitchen, den = scenario.protocol("sonos_kitchen"), scenario.protocol("sonos_den")
+    await scenario.report(den, available=False)
+    await scenario.idle()
+    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_office", "sonos_den"])
+    await scenario.idle()
+
+
+async def _dsp_on_office(session: _Session) -> None:
+    """Switch the DSP of Office on; Kitchen fetches the flow stream that starts again for it."""
+    scenario = session.scenario
+    await scenario.mass.config.save_dsp_config(session.office_id, DSPConfig(enabled=True))
+    await scenario.idle()
+    await _fetch_the_flow_stream(scenario, scenario.protocol("sonos_kitchen"), session.kitchen_id)
+
+
+async def _room_correction_on_office(session: _Session) -> None:
+    """Let Office play its room correction, with its DSP off."""
+    room_correction = session.scenario.mass.room_correction
+    session.monkeypatch.setattr(
+        room_correction,
+        "playing_profile",
+        lambda player_id: MagicMock() if player_id == session.office_id else None,
+    )
+
+
+async def _office_plays_left(session: _Session) -> None:
+    """Let Office play only the left channel."""
+    session.scenario.mass.config.set_protocol_value("sonos_office", CONF_OUTPUT_CHANNELS, "left")
+
+
+async def _overlay_on_kitchen(session: _Session) -> None:
+    """Let Kitchen's queue mix in its overlay."""
+    queue = session.scenario.queue(session.kitchen_id)
+    assert queue is not None
+    queue.overlay_enabled = True
+
+
+async def _overlay_on_office(session: _Session) -> None:
+    """Let Office's own queue mix in its overlay."""
+    queue = session.scenario.queue(session.office_id)
+    assert queue is not None
+    queue.overlay_enabled = True
+
+
+type Flip = Callable[[_Session], Awaitable[None]]
+
+
+@pytest.mark.parametrize(
+    ("flip", "media", "method", "member_names", "sent"),
+    [
+        pytest.param(
+            _pause,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE[:-1],
+            id="paused",
+        ),
+        pytest.param(
+            _stop_reported_late,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "set_members"),
+                ("sonos_office", "set_members"),
+            ],
+            id="stopped",
+        ),
+        pytest.param(
+            _next,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="next",
+        ),
+        pytest.param(
+            None,
+            "music",
+            PlaybackMethod.PLAYER_QUEUE,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="enqueue-music",
+        ),
+        pytest.param(
+            None,
+            "radio",
+            PlaybackMethod.PLAYER_QUEUE,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="enqueue-radio",
+        ),
+        pytest.param(
+            None,
+            "music",
+            PlaybackMethod.TRACK_BY_TRACK,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="track-by-track",
+        ),
+        pytest.param(
+            _no_hand_over,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="no-hand-over",
+        ),
+        pytest.param(
+            _den_drops_off,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="unavailable-member-in-session",
+        ),
+        pytest.param(
+            _dsp_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="dsp",
+        ),
+        pytest.param(
+            _dsp_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office",),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="dsp-on-the-last-member",
+        ),
+        pytest.param(
+            _room_correction_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="room-correction",
+        ),
+        pytest.param(
+            _room_correction_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office",),
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+            ],
+            id="room-correction-on-the-last-member",
+        ),
+        pytest.param(
+            _office_plays_left,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="output-channels",
+        ),
+        pytest.param(
+            _overlay_on_kitchen,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="overlay-on-leader",
+        ),
+        pytest.param(
+            _overlay_on_office,
+            "music",
+            PlaybackMethod.CONTINUOUS,
+            ("Office", "Den"),
+            RESTARTED_ON_OFFICE,
+            id="overlay-on-new-leader",
+        ),
+    ],
+)
+async def test_a_leader_that_leaves_a_session_the_member_can_not_lead_on_stops_it_first(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    flip: Flip | None,
+    media: Literal["music", "radio"],
+    method: PlaybackMethod,
+    member_names: tuple[str, ...],
+    sent: list[tuple[str, str]],
+) -> None:
+    """
+    A leader that leaves a session Office can not simply lead on hands its group over as before.
+
+    Kitchen lets Office go and stops; Office takes Den over and plays the queue again unless it
+    was paused or stopped. That is the case while the queue is paused, just stopped, or steps
+    to its next track; when the speakers take their next item ahead of time or play track by
+    track; when the protocol keeps no session for another leader; when the session still feeds
+    a member that dropped off; when Office plays with DSP, room correction or other output
+    channels than Kitchen on a protocol without multi-device DSP; and when either queue mixes in
+    an overlay.
+
+    :param flip: What makes the session one Office can not simply lead on, None when the
+        playback method does.
+    :param media: What Kitchen's queue plays.
+    :param method: How the speakers play a queue.
+    :param member_names: The speakers that follow Kitchen.
+    :param sent: The commands the speakers get, in order.
+    """
+    kitchen_id, member_ids = await _kitchen_leads_a_session(
+        scenario, monkeypatch, *member_names, media=media, method=method
+    )
+    if flip is not None:
+        await flip(_Session(scenario, monkeypatch, kitchen_id, member_ids[0]))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert _sent(scenario) == sent
+
+
+@pytest.mark.parametrize(
+    ("flip", "sent"),
+    [
+        pytest.param(
+            None,
+            [("sonos_kitchen", "set_members"), ("sonos_kitchen", "power")],
+            id="hand-over",
+        ),
+        pytest.param(
+            _no_hand_over,
+            [
+                ("sonos_kitchen", "set_members"),
+                ("sonos_kitchen", "stop"),
+                ("sonos_office", "play_media"),
+                ("sonos_kitchen", "power"),
+            ],
+            id="restart",
+        ),
+    ],
+)
+async def test_a_playing_leader_that_is_powered_off_hands_its_group_over_without_a_wait(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    flip: Flip | None,
+    sent: list[tuple[str, str]],
+) -> None:
+    """
+    A playing leader that is powered off is switched off as soon as its member plays on.
+
+    Kitchen hands its group to Office, which plays the queue on, in the session or started
+    again, and Kitchen, idle by then, is switched off at once: the command waits for nothing.
+
+    :param flip: What makes the session one Office can not simply lead on, None when it can.
+    :param sent: The commands the speakers get, in order.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    kitchen = scenario.protocol("sonos_kitchen")
+    await scenario.report(
+        kitchen, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True
+    )
+    if flip is not None:
+        await flip(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    queue = scenario.queue(kitchen_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    uri = queue.current_item.uri
+    scenario.timeline.clear()
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert power_off.done()
+    await power_off
+    await scenario.idle()
+    assert _sent(scenario) == sent
+    office_queue = scenario.queue(office_id)
+    assert office_queue is not None
+    assert office_queue.state == PlaybackState.PLAYING
+    assert office_queue.current_item is not None
+    assert office_queue.current_item.uri == uri
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def _kitchen_plays_its_tv(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
+    """
+    Group Office under Kitchen, which plays its TV input and has a power control of its own.
+
+    :return: Kitchen's protocol, the id of Kitchen and that of Office.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id])
+    await scenario.report(
+        kitchen,
+        supported_features={*GROUPING, PlayerFeature.POWER},
+        powered=True,
+        source_list=[PlayerSource(id="tv", name="TV", is_input=True)],
+        active_source="tv",
+        playback_state=PlaybackState.PLAYING,
+    )
+    await scenario.idle()
+    scenario.timeline.clear()
+    return kitchen, kitchen_id, office_id
+
+
+async def test_a_leader_that_plays_an_input_lets_its_group_go_and_is_powered_off_without_a_wait(
+    scenario: Scenario,
+) -> None:
+    """
+    A leader that plays an input of its own lets its members go at a power off, and stops.
+
+    Kitchen plays its TV input, which is no queue to hand over: Kitchen lets Office go and
+    stops, and is switched off at once: the command waits for nothing.
+    """
+    _, kitchen_id, office_id = await _kitchen_plays_its_tv(scenario)
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert power_off.done()
+    await power_off
+    assert _sent(scenario) == [
+        ("sonos_kitchen", "set_members"),
+        ("sonos_kitchen", "stop"),
+        ("sonos_kitchen", "power"),
+    ]
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, office_id).synced_to is None
+
+
+async def test_a_leader_that_shows_its_stop_late_is_stopped_again_and_waited_for_at_a_power_off(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that still plays once it let its group go is stopped, and switched off once idle.
+
+    Kitchen plays its TV input, and its device shows a stop only a while after it got it:
+    Kitchen lets Office go and is told to stop, still plays, is told to stop once more, and is
+    switched off as soon as it shows that it stopped.
+    """
+    kitchen, kitchen_id, office_id = await _kitchen_plays_its_tv(scenario)
+    stop = AsyncMock()
+    monkeypatch.setattr(kitchen, "stop", stop)
+
+    power_off = await scenario.command(scenario.mass.players.cmd_power(kitchen_id, False))
+
+    assert not power_off.done()
+    assert stop.await_count == 2
+    assert _sent(scenario) == [("sonos_kitchen", "set_members")]
+    await scenario.report(kitchen, playback_state=PlaybackState.IDLE, current_media=None)
+    assert power_off.done()
+    await power_off
+    assert _sent(scenario) == [("sonos_kitchen", "set_members"), ("sonos_kitchen", "power")]
+    assert _state(scenario, kitchen_id).powered is False
+    assert _state(scenario, office_id).synced_to is None
+
+
+async def test_a_new_leader_with_dsp_leads_on_where_each_speaker_applies_its_own_dsp(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member with DSP takes the session over on a protocol that applies DSP per speaker.
+
+    Office has its DSP on, and the speakers have multi-device DSP: Kitchen steps out, and
+    Office leads Den on without a stop.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_a_session(
+        scenario,
+        monkeypatch,
+        "Office",
+        "Den",
+        features=frozenset({PlayerFeature.MULTI_DEVICE_DSP}),
+    )
+    await _dsp_on_office(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert scenario.timeline == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        ("sonos_office", ("set_members", ["sonos_den"], None)),
+    ]
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+
+
+async def test_a_member_taken_out_together_with_its_playing_leader_is_not_led_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member taken out together with its playing leader leaves the session too.
+
+    Kitchen hands its group over as before: it lets Office go and stops, Office plays the queue
+    again, and Den stands alone.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    assert _sent(scenario)[:2] == [("sonos_kitchen", "set_members"), ("sonos_kitchen", "stop")]
+    assert ("sonos_office", "play_media") in _sent(scenario)
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).group_members == []
+        assert _state(scenario, player_id).synced_to is None
+
+
+async def test_a_leader_with_a_member_beside_its_session_stops_before_it_hands_it_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose group has a member on another protocol than the session stops it first.
+
+    Kitchen plays to Office and Study over AirPlay and to Den natively, beside the session. When
+    Kitchen leaves, its queue stops and starts again on the member that takes over.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    _, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    await scenario.mass.players.cmd_set_members(
+        kitchen_id, player_ids_to_add=[den_id, office_id, study_id]
+    )
+    await scenario.idle()
+    await _play_in_flow_mode(scenario, kitchen_airplay, kitchen_id)
+    scenario.timeline.clear()
+    # Den, the first member, takes over, and can not lead Study, which groups over AirPlay only
+    scenario.expect_log("can not be grouped with")
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert ("airplay_kitchen", ("set_members", None, ["airplay_kitchen"])) not in scenario.timeline
+    assert "stop" in [command for _, command in _sent(scenario)]
+    assert "play_media" in [command for _, command in _sent(scenario)]
+
+
+async def test_a_leader_with_a_member_that_can_not_play_on_the_session_stops_before_it_hands_it_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose member can not play on the session's protocol right now stops it first.
+
+    Kitchen, a Home Assistant player, plays through its Sendspin protocol to Den and Office,
+    Sonos speakers that follow through the Sendspin bridge on their AirPlay receiver. Den's
+    receiver drops off, while Den stays available through Sonos: Sendspin could pass the session
+    on to Den, and the queue would go to Office. When Kitchen leaves, its queue stops and starts
+    again on Office, which takes Den over.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    _, (office, den) = await _speakers(scenario, "Office", "Den")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    can_group_with = {sendspin.instance_id}
+    kitchen = hass.protocol("hass_kitchen", "Kitchen", identifiers=_device(50))
+    kitchen_sendspin = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    protocols = [kitchen, kitchen_sendspin]
+    for name, number in (("Office", 10), ("Den", 11)):
+        receiver = f"airplay_{name.lower()}"
+        protocols.append(
+            airplay.protocol(receiver, name, role="audio", identifiers=_device(number))
+        )
+        protocols.append(
+            sendspin.protocol(
+                f"sendspin_bridge_{name.lower()}",
+                name,
+                role="audio",
+                underlying_protocol_id=receiver,
+                supported_features=set(GROUPING),
+                can_group_with=can_group_with,
+            )
+        )
+    for protocol in protocols:
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[den_id, office_id])
+    await scenario.idle()
+    await _play_in_flow_mode(scenario, kitchen_sendspin, kitchen_id)
+    await scenario.report(scenario.protocol("airplay_den"), available=False)
+    await scenario.idle()
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert _sent(scenario) == [
+        ("sendspin_kitchen", "set_members"),
+        ("sendspin_kitchen", "stop"),
+        ("sonos_office", "set_members"),
+        ("sonos_office", "play_media"),
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+
+
+async def _kitchen_leads_its_own_queue(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, *member_names: str
+) -> tuple[str, list[str]]:
+    """
+    Group speakers under Kitchen on a protocol that hands its own queue over, and play that queue.
+
+    It plays PLAYED_SECONDS, and the timeline starts after that. Office keeps a queue of its own
+    from before it joined (see _kitchen_leads).
+
+    :param member_names: The speakers that follow Kitchen, Office first.
+    :return: The id of Kitchen and those of its members, in order.
+    """
+    monkeypatch.setattr(FakeProtocol, "hands_over_own_queue", property(lambda _: True))
+    kitchen_id, member_ids = await _kitchen_leads(scenario, *member_names, kitchen_queue="playing")
+    await scenario.advance(PLAYED_SECONDS)
+    scenario.timeline.clear()
+    return kitchen_id, member_ids
+
+
+@pytest.mark.parametrize("action", ["uncheck", "ungroup", "power_off"])
+@pytest.mark.parametrize("picked", ["Office", "Den"])
+async def test_a_leader_that_hands_its_own_queue_over_leaves_it_to_the_member_its_speakers_pick(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, picked: str, action: LeaderLeave
+) -> None:
+    """
+    A leader whose protocol hands its own queue over leaves its group to the member it picks.
+
+    Kitchen steps out, and its speakers pick the member that leads on: Office, which Music
+    Assistant would pick as well, or Den. That member plays Kitchen's queue on at the place it
+    reached, in the same session, and leads the other. No speaker is told to stop, to play or to
+    regroup, and a power off stops no queue: it finds Kitchen idle with the emptied queue.
+    Kitchen stands alone, idle, with the queue the member had.
+
+    :param picked: The member the speakers pick to lead on.
+    :param action: How Kitchen leaves its group.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    leader_id, other_id = (office_id, den_id) if picked == "Office" else (den_id, office_id)
+    scenario.protocol("sonos_kitchen").picked_leader = f"sonos_{picked.lower()}"
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    assert elect_ad_hoc_leader(grouping_snapshot(players), kitchen_id, [office_id, den_id]) == (
+        office_id
+    )
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    leader_queue_id = queues.queue_id_for(leader_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    state, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+    stopped = _record_stops(scenario, monkeypatch)
+
+    await _leader_leaves(scenario, kitchen_id, action)
+
+    assert [entry for entry in scenario.timeline if entry[1][0] != "power"] == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
+    ]
+    assert stopped == []
+    assert (queues.queue_id_for(leader_id), queues.queue_id_for(kitchen_id)) == (
+        kitchen_queue_id,
+        leader_queue_id,
+    )
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    leader_music = _music(scenario, leader_id)
+    assert leader_music[:3] == (state, item_id, items)
+    assert leader_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert state == PlaybackState.PLAYING
+    assert _state(scenario, leader_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, leader_id).group_members == [leader_id, other_id]
+    assert _state(scenario, other_id).synced_to == leader_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).synced_to is None
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+def _record_stops(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """
+    Record the queues the server stops from now on.
+
+    :return: The list the id of each stopped queue is added to.
+    """
+    queues = scenario.mass.player_queues
+    handle_stop = queues._handle_stop
+    stopped: list[str] = []
+
+    async def _handle_stop(queue_id: str, *args: Any, **kwargs: Any) -> None:
+        stopped.append(queue_id)
+        await handle_stop(queue_id, *args, **kwargs)
+
+    monkeypatch.setattr(queues, "_handle_stop", _handle_stop)
+    return stopped
+
+
+async def test_a_member_taken_out_with_a_leader_that_hands_its_own_queue_over_is_not_led_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member taken out together with a leader that hands its own queue over leaves it too.
+
+    Kitchen does not step out for its speakers to pick the member that leads on, as they could
+    pick Den. It hands its group over as before: Office plays the queue again, and all three
+    stand alone.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+
+    await _take_out_in_the_member_list(scenario, kitchen_id, den_id)
+
+    assert ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])) not in scenario.timeline
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == [
+        ("sonos_office", "play_media")
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    for player_id in (kitchen_id, office_id, den_id):
+        assert _state(scenario, player_id).group_members == []
+        assert _state(scenario, player_id).synced_to is None
+
+
+async def test_a_leader_that_hands_its_own_queue_over_stops_it_first_while_it_steps_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose queue still steps to its next track does not leave it to its speakers.
+
+    Next was pressed on Kitchen's queue just before Kitchen leaves: the step would start its
+    track on Kitchen. Kitchen does not step out for its speakers to pick the member that leads
+    on; it lets Office go and stops, and Office takes Den over and plays the queue again.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    await _next(_Session(scenario, monkeypatch, kitchen_id, office_id))
+    scenario.timeline.clear()
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])) not in scenario.timeline
+    assert _sent(scenario) == RESTARTED_ON_OFFICE
+
+
+async def test_a_leader_whose_speakers_do_not_move_its_own_queue_has_it_played_again_on_a_member(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that steps out while its queue stays with it has the queue played again on a member.
+
+    Kitchen steps out and its speakers pick Den to lead Office on, but the queue does not move
+    to Den's player. Office, the member Music Assistant picks, then takes the queue over as when
+    the protocol hands nothing over: it leaves Den, takes Den over and plays the queue again
+    once, where it was.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    scenario.protocol("sonos_kitchen").picked_leader = "sonos_den"
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    started_at = scenario.wall_time()
+    monkeypatch.setattr(queues, "move_playing_queue", MagicMock())
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.timeline[0] == ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"]))
+    # Den lets Office go, Office takes Den over and plays
+    assert _sent(scenario)[1:] == [
+        ("sonos_den", "set_members"),
+        ("sonos_office", "set_members"),
+        ("sonos_office", "play_media"),
+    ]
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + scenario.wall_time() - started_at, abs=1)
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+async def _changed_while_kitchen_steps_out(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    kitchen_id: str,
+    change: Coroutine[Any, Any, None],
+) -> asyncio.Task[None]:
+    """
+    Take Kitchen out in the member list, and change its queue while it steps out.
+
+    Its speakers pick Den to lead Office on. The changed queue stays with Kitchen, and Den's
+    group stops what it still played, as the protocol has it for a queue that no longer plays.
+
+    :param change: What a client asks of Kitchen's queue before Den confirms that it leads.
+    :return: The task of that change, which can still wait for Kitchen.
+    """
+    kitchen = scenario.protocol("sonos_kitchen")
+    kitchen.picked_leader = "sonos_den"
+    queues = scenario.mass.player_queues
+    # a leader that handed its queue to its speakers stops for a pause
+    monkeypatch.setattr(FakeProtocol, "stops_on_pause", property(lambda _: True))
+    set_members = kitchen.set_members
+    stepping_out, changed, group_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        stepping_out.set()
+        await changed.wait()
+        with monkeypatch.context() as patched:
+            patched.setattr(queues, "move_playing_queue", MagicMock())
+            await set_members(player_ids_to_add, player_ids_to_remove)
+        await scenario.protocol("sonos_den").stop()
+        await group_stopped.wait()
+
+    monkeypatch.setattr(kitchen, "set_members", _set_members)
+    leave = await scenario.command(_uncheck(scenario, kitchen_id))
+    assert stepping_out.is_set()
+    asked = await scenario.command(change)
+    # the speakers take a while, so the place of the change is not the place the clock is at
+    await scenario.advance(1)
+    changed.set()
+    await scenario.settle()
+    await scenario.report(
+        scenario.protocol("sonos_office"), playback_state=PlaybackState.IDLE, current_media=None
+    )
+    group_stopped.set()
+    await scenario.idle()
+    await leave
+    return asked
+
+
+async def test_a_queue_paused_while_its_leader_steps_out_is_taken_over_without_playing(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue that is paused while its leader steps out does not play again on a member.
+
+    Kitchen steps out and its queue is paused before Den, the member its speakers pick,
+    confirms that it leads. Office, the member Music Assistant picks, leaves Den and takes the
+    queue and Den over, and no speaker is told to play. Once it is resumed, the queue plays on
+    Office from the place of the pause.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+
+    pause = await _changed_while_kitchen_steps_out(
+        scenario, monkeypatch, kitchen_id, queues.pause(kitchen_queue_id)
+    )
+    await pause
+
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == []
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    office_music = _music(scenario, office_id)
+    assert office_music[0] != PlaybackState.PLAYING
+    assert office_music[1:3] == (item_id, items)
+    assert _state(scenario, office_id).playback_state != PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+    await queues.resume(kitchen_queue_id)
+    await scenario.advance(1)
+
+    assert _sent(scenario)[-1] == ("sonos_office", "play_media")
+    office_music = _music(scenario, office_id)
+    assert office_music[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert office_music[3] == pytest.approx(elapsed + 1, abs=0.5)
+
+
+async def test_a_queue_cleared_while_its_leader_steps_out_stays_with_that_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue that is cleared while its leader steps out moves to no member.
+
+    Kitchen steps out and its queue is cleared before Den, the member its speakers pick,
+    confirms that it leads. Office, the member Music Assistant picks, leaves Den and takes Den
+    over with the queue it had, and no speaker is told to play. Kitchen keeps its emptied queue.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_its_own_queue(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+
+    async def _clear() -> None:
+        queues.clear(kitchen_queue_id)
+
+    await _changed_while_kitchen_steps_out(scenario, monkeypatch, kitchen_id, _clear())
+
+    assert [entry for entry in _sent(scenario) if entry[1] == "play_media"] == []
+    assert queues.queue_id_for(kitchen_id) == kitchen_queue_id
+    assert queues.queue_id_for(office_id) == office_queue_id
+    assert _music(scenario, kitchen_id)[:3] == (PlaybackState.IDLE, None, 0)
+    assert _state(scenario, office_id).playback_state != PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _state(scenario, kitchen_id).group_members == []
+
+
+def _slow_step_out(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Let Kitchen's device take two seconds to step out of its session.
+
+    It steps out after one second, and confirms the step-out a second after that.
+    """
+    kitchen = scenario.protocol("sonos_kitchen")
+    set_members = kitchen.set_members
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        if player_ids_to_remove == [kitchen.protocol_id]:
+            await asyncio.sleep(1)
+            await set_members(player_ids_to_add, player_ids_to_remove)
+            await asyncio.sleep(1)
+            return
+        await set_members(player_ids_to_add, player_ids_to_remove)
+
+    monkeypatch.setattr(kitchen, "set_members", _set_members)
+
+
+async def test_a_queue_changing_hands_follows_no_report_of_its_old_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The queue of a leader that steps out follows neither its position nor its idle report.
+
+    While its device takes its time to step out, Kitchen reports that its position started
+    over, and then that it is idle. The queue plays on from the place it reached, and Office
+    takes it on from there.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    kitchen = scenario.protocol("sonos_kitchen")
+    _, item_id, items, elapsed = _music(scenario, kitchen_id)
+    _slow_step_out(scenario, monkeypatch)
+
+    leaves = await scenario.command(_uncheck(scenario, kitchen_id))
+    await scenario.report(kitchen, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
+    await scenario.advance(0.9)
+    after_the_position = _music(scenario, kitchen_id)
+    await scenario.advance(1)
+    after_the_idle_report = _music(scenario, kitchen_id)
+    await scenario.idle()
+    await leaves
+
+    assert after_the_position[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert after_the_position[3] == pytest.approx(elapsed + 0.9, abs=0.2)
+    assert after_the_idle_report[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert after_the_idle_report[3] == pytest.approx(elapsed + 1.9, abs=0.2)
+    assert _music(scenario, office_id)[:3] == (PlaybackState.PLAYING, item_id, items)
+
+
+async def test_a_queue_changing_hands_follows_the_track_that_ended_meanwhile(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A queue whose track ends while it changes hands shows the next track once it is handed over.
+
+    The queue plays two tracks as one flow stream, and Office takes Den over slowly while the
+    first track ends.
+    """
+    kitchen_id, (office_id, _) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(kitchen_id)
+    await queues.play_media(queue_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    first, second = queues.items(queue_id)
+    queues.queue_data(queue_id).flow_mode_stream_log = [
+        PlayLogEntry(first.queue_item_id, duration=TRACK_SECONDS, seconds_streamed=TRACK_SECONDS),
+        PlayLogEntry(second.queue_item_id, duration=TRACK_SECONDS),
+    ]
+    await scenario.advance(TRACK_SECONDS - PLAYED_SECONDS - 1)
+    office = scenario.protocol("sonos_office")
+    set_members = office.set_members
+
+    async def _take_over_slowly(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        await asyncio.sleep(2)
+        await set_members(player_ids_to_add, player_ids_to_remove)
+
+    monkeypatch.setattr(office, "set_members", _take_over_slowly)
+    assert _position(scenario, kitchen_id).uri == TEST_TRACK_URI
+
+    leaves = await scenario.command(_uncheck(scenario, kitchen_id))
+    await scenario.advance(2)
+
+    assert leaves.done()
+    assert _position(scenario, office_id).uri == OTHER_TRACK_URI
+    await leaves
+
+
+@pytest.mark.parametrize("hands_over", ["session", "own queue"])
+@pytest.mark.parametrize("member_names", [("Office",), ("Office", "Den")], ids=["two", "three"])
+async def test_a_leader_whose_step_out_fails_keeps_its_group_and_its_queue(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    member_names: tuple[str, ...],
+    hands_over: str,
+) -> None:
+    """
+    A leader whose device fails to step out of its session keeps playing it, and says so.
+
+    The error reaches the caller; Kitchen keeps its queue, which plays on, and Office keeps
+    its own. That holds for a protocol that hands its session over and for one that hands its
+    own queue over.
+
+    :param member_names: The speakers that follow Kitchen.
+    :param hands_over: What the protocol hands over when Kitchen steps out.
+    """
+    if hands_over == "session":
+        kitchen_id, member_ids = await _kitchen_leads_a_session(
+            scenario, monkeypatch, *member_names
+        )
+    else:
+        kitchen_id, member_ids = await _kitchen_leads_its_own_queue(
+            scenario, monkeypatch, *member_names
+        )
+    office_id = member_ids[0]
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    music = _music(scenario, kitchen_id)
+    step_out = AsyncMock(side_effect=PlayerCommandFailed("no answer"))
+    monkeypatch.setattr(scenario.protocol("sonos_kitchen"), "set_members", step_out)
+
+    with pytest.raises(PlayerCommandFailed, match="no answer"):
+        await _take_out_in_the_member_list(scenario, kitchen_id)
+    await scenario.idle()
+
+    step_out.assert_awaited_once_with(player_ids_to_remove=["sonos_kitchen"])
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _music(scenario, kitchen_id)[:3] == music[:3]
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _music(scenario, office_id)[0] == PlaybackState.IDLE
+    assert _state(scenario, kitchen_id).group_members == [kitchen_id, *member_ids]
+    for member_id in member_ids:
+        assert _state(scenario, member_id).synced_to == kitchen_id
+
+
+async def test_a_new_leader_that_fails_to_take_the_others_over_plays_the_queue_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A new leader whose device fails to take the other members over plays the music on alone.
+
+    The error reaches the caller; Office holds the queue, which plays on, and Den plays on
+    beside it.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    _, item_id, items, _ = _music(scenario, kitchen_id)
+    office = scenario.protocol("sonos_office")
+    monkeypatch.setattr(
+        office, "set_members", AsyncMock(side_effect=PlayerCommandFailed("no answer"))
+    )
+
+    with pytest.raises(PlayerCommandFailed, match="no answer"):
+        await _take_out_in_the_member_list(scenario, kitchen_id)
+    await scenario.idle()
+
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[:3] == (PlaybackState.PLAYING, item_id, items)
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, den_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, den_id).synced_to is None
+
+
+async def test_a_leader_whose_playing_queue_was_cleared_hands_no_queue_over(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader whose queue was cleared without a stop has no music to hand over when it leaves.
+
+    Its speaker still plays, but Office keeps the queue of its own, with what it holds.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    office_queue_id = queues.queue_id_for(office_id)
+    queues.clear(kitchen_queue_id, skip_stop=True)
+    assert _music(scenario, kitchen_id)[::2] == (PlaybackState.PLAYING, 0)
+
+    await _leader_leaves(scenario, kitchen_id, "uncheck")
+
+    assert (queues.queue_id_for(kitchen_id), queues.queue_id_for(office_id)) == (
+        kitchen_queue_id,
+        office_queue_id,
+    )
+    assert _uris(scenario, office_id) == [OTHER_TRACK_URI]
+    assert _state(scenario, office_id).synced_to is None
+
+
+async def test_a_leader_taken_out_by_its_own_provider_steps_out_of_its_session(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A leader that its provider takes out of its group steps out of the session as well.
+
+    That is how a speaker that fails while it leads a group leaves it: the provider holds the
+    lock of the speaker and reports the loss itself. Office leads the session on with Den.
+    """
+    kitchen_id, (office_id, den_id) = await _kitchen_leads_a_session(
+        scenario, monkeypatch, "Office", "Den"
+    )
+    players = scenario.mass.players
+    queues = scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    session_id = queues.queue_data(kitchen_queue_id).session_id
+    kitchen = players.get_player(kitchen_id)
+    assert kitchen is not None
+    session = kitchen.resolve_output_protocol()
+    assert session is not None
+
+    async def _leave() -> None:
+        async with players.get_group_and_player_lock(kitchen_id):
+            await players.handle_session_leader_loss(kitchen, session)
+
+    command = await scenario.command(_leave())
+    await scenario.idle()
+    await command
+
+    assert scenario.timeline == [
+        ("sonos_kitchen", ("set_members", None, ["sonos_kitchen"])),
+        ("sonos_office", ("set_members", ["sonos_den"], None)),
+    ]
+    assert queues.queue_id_for(office_id) == kitchen_queue_id
+    assert queues.queue_data(kitchen_queue_id).session_id == session_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, den_id).synced_to == office_id
+
+
+# seconds a sleep timer set for a while runs, which ends before the track does
+SLEEP_SECONDS = 40
+
+
+@pytest.mark.parametrize(
+    ("mode", "stays_on_kitchen"),
+    [(SleepTimerMode.END_OF_ITEM, False), (SleepTimerMode.DURATION, True)],
+)
+async def test_a_sleep_timer_of_a_leader_that_steps_out_stays_with_that_leader(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: SleepTimerMode,
+    stays_on_kitchen: bool,
+) -> None:
+    """
+    A sleep timer set on a leader that steps out never stops the music it hands over.
+
+    A timer to the end of the track is cleared, on the queue and on Kitchen; a timer that runs
+    for a while stays on Kitchen. Office plays on without one.
+
+    :param mode: The kind of timer set on Kitchen.
+    :param stays_on_kitchen: Whether the timer is still set on Kitchen afterwards.
+    """
+    kitchen_id, (office_id,) = await _kitchen_leads_a_session(scenario, monkeypatch, "Office")
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
+    players.set_sleep_timer(kitchen_id, seconds=SLEEP_SECONDS, mode=mode)
+    await scenario.settle()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert _sent(scenario) == [("sonos_kitchen", "set_members")]
+    assert queues.queue_data(kitchen_queue_id).sleep_timer_target is None
+    assert (players.get_sleep_timer(kitchen_id) is not None) is stays_on_kitchen
+    assert players.get_sleep_timer(office_id) is None
+    await scenario.advance(SLEEP_SECONDS)
+    assert players.get_sleep_timer(kitchen_id) is None
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+
+
+async def test_a_member_on_a_sendspin_bridge_is_led_on_by_the_new_leader(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A member that plays through a Sendspin bridge stays in the session the new leader leads on.
+
+    Office, a Home Assistant player, follows Kitchen through its Sendspin protocol. Den, an
+    AirPlay speaker, follows through the Sendspin bridge that rides on it. Kitchen steps out,
+    and Office takes Den's bridge over; nothing stops.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    sendspin = await scenario.add_provider("sendspin")
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    can_group_with = {sendspin.instance_id}
+    kitchen = sendspin.protocol(
+        "sendspin_kitchen",
+        "Kitchen",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    office = hass.protocol("hass_office", "Office", identifiers=_device(50))
+    office_sendspin = sendspin.protocol(
+        "sendspin_office",
+        "Office",
+        role="audio",
+        identifiers=_device(50),
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    den = airplay.protocol("airplay_den", "Den", identifiers=_device(51))
+    den_bridge = sendspin.protocol(
+        "sendspin_bridge_den",
+        "Den",
+        role="audio",
+        underlying_protocol_id="airplay_den",
+        supported_features=set(GROUPING),
+        can_group_with=can_group_with,
+    )
+    for protocol in (kitchen, office, office_sendspin, den, den_bridge):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id = _player_id(scenario, kitchen)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+    kitchen_queue_id = scenario.mass.player_queues.queue_id_for(kitchen_id)
+    await _play_in_flow_mode(scenario, kitchen, kitchen_id)
+    scenario.timeline.clear()
+
+    await _take_out_in_the_member_list(scenario, kitchen_id)
+
+    assert scenario.timeline == [
+        ("sendspin_kitchen", ("set_members", None, ["sendspin_kitchen"])),
+        ("sendspin_office", ("set_members", ["sendspin_bridge_den"], None)),
+    ]
+    assert scenario.mass.player_queues.queue_id_for(office_id) == kitchen_queue_id
+    assert _music(scenario, office_id)[0] == PlaybackState.PLAYING
+    assert _state(scenario, office_id).group_members == [office_id, den_id]
+    assert _state(scenario, den_id).synced_to == office_id
+    assert _active_output(scenario, den_id) == "sendspin_bridge_den"
 
 
 async def _mixed_makes(scenario: Scenario) -> tuple[FakeProtocol, str, str]:
@@ -370,6 +2234,180 @@ async def test_a_leader_paused_during_the_join_moves_its_output_without_resuming
     assert _state(scenario, lounge_id).playback_state != PlaybackState.PLAYING
 
 
+async def _sonos_with_airplay(
+    scenario: Scenario,
+) -> tuple[FakeProtocol, FakeProtocol, tuple[str, str, str, str]]:
+    """
+    Attach Sonos Kitchen and Office with an AirPlay receiver, Sonos Den without one, and Study.
+
+    Study is a WiiM speaker that only groups over AirPlay. Returns the Sonos and the AirPlay
+    protocol of Kitchen and the ids of Kitchen, Office, Den and Study.
+    """
+    _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
+    wiim = await scenario.add_provider("wiim")
+    airplay = await scenario.add_provider("airplay")
+    ids = ["airplay_kitchen", "airplay_office", "airplay_study"]
+    kitchen_airplay, office_airplay, study_airplay = (
+        airplay.protocol(
+            protocol_id,
+            name,
+            role="audio",
+            identifiers=_device(number),
+            supported_features=set(GROUPING),
+            can_group_with={other for other in ids if other != protocol_id},
+        )
+        for protocol_id, name, number in zip(
+            ids, ("Kitchen", "Office", "Study"), (10, 11, 13), strict=True
+        )
+    )
+    study = wiim.protocol("wiim_study", "Study", identifiers=_device(13))
+    for protocol in (kitchen_airplay, office_airplay, study, study_airplay):
+        await scenario.register(protocol)
+    await scenario.idle()
+    player_ids = (
+        _player_id(scenario, kitchen),
+        _player_id(scenario, office),
+        _player_id(scenario, den),
+        _player_id(scenario, study),
+    )
+    return kitchen, kitchen_airplay, player_ids
+
+
+@pytest.mark.parametrize("study_first", [False, True])
+async def test_members_join_the_audio_protocol_the_group_needs_in_any_order(
+    scenario: Scenario, study_first: bool
+) -> None:
+    """
+    A speaker that could group natively joins the audio protocol its group needs.
+
+    Study only has AirPlay, so Kitchen's group goes over AirPlay. Office, a Sonos speaker like
+    Kitchen with an AirPlay receiver, joins over AirPlay too, asked before or after Study.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, _, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    members = [study_id, office_id] if study_first else [office_id, study_id]
+
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=members)
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [
+        ("set_members", ["airplay_study", "airplay_office"], None)
+    ]
+    assert _grouping_commands(kitchen) == []
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    assert _state(scenario, study_id).synced_to == kitchen_id
+    assert _active_output(scenario, office_id) == "airplay_office"
+    assert _active_output(scenario, kitchen_id) == "airplay_kitchen"
+
+
+async def test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it(
+    scenario: Scenario,
+) -> None:
+    """
+    A speaker without the audio protocol its group needs groups natively with the leader.
+
+    Den has no AirPlay receiver: it joins Kitchen's own protocol, while Office and Study join
+    Kitchen's AirPlay receiver.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+
+    await scenario.mass.players.cmd_set_members(
+        kitchen_id, player_ids_to_add=[den_id, office_id, study_id]
+    )
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [
+        ("set_members", ["airplay_study", "airplay_office"], None)
+    ]
+    assert _grouping_commands(kitchen) == [("set_members", ["sonos_den"], None)]
+    assert _state(scenario, den_id).synced_to == kitchen_id
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    assert _active_output(scenario, office_id) == "airplay_office"
+
+
+async def test_members_that_all_group_natively_stay_on_the_leaders_own_protocol(
+    scenario: Scenario,
+) -> None:
+    """
+    Speakers that all group natively with the leader do so, also when they have AirPlay.
+
+    No member needs AirPlay, so Office joins Kitchen's own protocol with Den.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, den_id, _) = await _sonos_with_airplay(
+        scenario
+    )
+
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen) == [("set_members", ["sonos_office", "sonos_den"], None)]
+    assert _grouping_commands(kitchen_airplay) == []
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    assert _active_output(scenario, office_id) != "airplay_office"
+
+
+async def test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs(
+    scenario: Scenario,
+) -> None:
+    """
+    A sync group that starts takes its Sonos speakers on the Sendspin its other speaker needs.
+
+    Kitchen and Office are Sonos speakers with a Sendspin bridge on their AirPlay receiver,
+    Patio only has Sendspin. Downstairs plays them all over Kitchen's Sendspin bridge, and
+    Kitchen's own protocol groups nobody.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    protocols: list[FakeProtocol] = []
+    for name, number in (("Kitchen", 10), ("Office", 11)):
+        receiver = f"airplay_{name.lower()}"
+        protocols.append(
+            airplay.protocol(receiver, name, role="audio", identifiers=_device(number))
+        )
+        protocols.append(
+            sendspin.protocol(
+                f"sendspin_bridge_{name.lower()}",
+                name,
+                role="audio",
+                underlying_protocol_id=receiver,
+                supported_features=set(GROUPING),
+                can_group_with={sendspin.instance_id},
+            )
+        )
+    patio = sendspin.protocol(
+        "sendspin_patio",
+        "Patio",
+        identifiers=_device(14),
+        supported_features=set(GROUPING),
+        can_group_with={sendspin.instance_id},
+    )
+    for protocol in (*protocols, patio):
+        await scenario.register(protocol)
+    await scenario.idle()
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    patio_id = _player_id(scenario, patio)
+    group_id = await _sync_group(scenario, kitchen_id, office_id, patio_id)
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    kitchen_bridge = scenario.protocol("sendspin_bridge_kitchen")
+    assert _grouping_commands(kitchen_bridge) == [
+        ("set_members", ["sendspin_patio", "sendspin_bridge_office"], None)
+    ]
+    assert _grouping_commands(kitchen) == []
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    assert _state(scenario, patio_id).synced_to == kitchen_id
+    assert _active_output(scenario, office_id) == "sendspin_bridge_office"
+    assert _active_output(scenario, kitchen_id) == "sendspin_bridge_kitchen"
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_a_member_is_controlled_through_its_leader_and_leaves_on_its_own_access(
     scenario: Scenario,
 ) -> None:
@@ -442,6 +2480,55 @@ async def test_a_member_that_goes_offline_is_let_go_by_its_leader(scenario: Scen
 
     assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
     assert _state(scenario, kitchen_id).group_members == [kitchen_id, den_id]
+
+
+@pytest.mark.parametrize(("group_role", "follows_group"), [("native", True), ("virtual", False)])
+async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays(
+    scenario: Scenario, group_role: Role, follows_group: bool
+) -> None:
+    """
+    A member that only plays through a speaker group of its own shows what that group plays.
+
+    Den has a Cast and a DLNA receiver and no protocol of its own. The Cast group Downstairs
+    plays and pauses on Den's Cast receiver: Den shows the state and position of Downstairs. A
+    group Music Assistant forms of the same member leaves Den with its own state.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    dlna = await scenario.add_provider("dlna")
+    den_cast = chromecast.protocol("cast_den", "Den", role="audio", identifiers=_device(50))
+    den_dlna = dlna.protocol("dlna_den", "Den", role="audio", identifiers=_device(50))
+    downstairs = chromecast.protocol(
+        "cast_downstairs", "Downstairs", role=group_role, type=PlayerType.GROUP, powered=True
+    )
+    for protocol in (den_cast, den_dlna, downstairs):
+        await scenario.register(protocol)
+    await scenario.idle()
+    den_id = scenario.single_player(den_cast, den_dlna).player_id
+    group_id = _player_id(scenario, downstairs)
+    # a device group names its members by their protocol, a virtual group by their player
+    members = ["cast_den"] if group_role == "native" else [den_id]
+    await scenario.report(downstairs, group_members=members, static_group_members=members)
+
+    for group_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+        position_at = scenario.wall_time()
+        await scenario.report(
+            downstairs,
+            playback_state=group_state,
+            elapsed_time=12,
+            elapsed_time_last_updated=position_at,
+        )
+        await scenario.idle()
+
+        den = _state(scenario, den_id)
+        assert den.active_group == group_id
+        if follows_group:
+            assert (den.playback_state, den.elapsed_time) == (group_state, 12)
+            assert den.elapsed_time_last_updated == position_at
+        else:
+            assert (den.playback_state, den.elapsed_time) == (PlaybackState.IDLE, None)
+        sent = scenario.player_as_sent(den_id)
+        assert sent is not None
+        assert sent.active_source == group_id
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:
@@ -557,6 +2644,31 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     assert _state(scenario, office_id).synced_to == kitchen_id
     assert _state(scenario, kitchen_id).active_group == group_id
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    # a client sees both members play the queue of the group, by the id of the group
+    for member_id in (kitchen_id, office_id):
+        sent = scenario.player_as_sent(member_id)
+        assert sent is not None
+        assert sent.active_source == group_id
+    await _stop(scenario, group_id)
+
+
+async def test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader(
+    scenario: Scenario,
+) -> None:
+    """The DSP config a change of a sync group is checked against is the one its stream reads."""
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    group_id = await _sync_group(scenario, kitchen_id, office_id)
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    stream_protocol = scenario.mass.players.get_output_protocol(group_id)
+    assert stream_protocol is not None
+    assert scenario.mass.streams.audio.resolve_player_dsp_config_id(stream_protocol) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(group_id) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(kitchen_id) == kitchen_id
+    assert scenario.mass.config.get_player_dsp_config_id(office_id) == office_id
     await _stop(scenario, group_id)
 
 
@@ -727,6 +2839,68 @@ async def test_members_on_the_leaders_own_stream_follow_it_onto_airplay(
     assert _state(scenario, kitchen_id).playback_state == PlaybackState.PLAYING
 
 
+async def test_native_members_with_airplay_follow_their_leader_onto_it(
+    scenario: Scenario,
+) -> None:
+    """
+    Native members that have AirPlay follow their leader onto it; the others stay native.
+
+    Kitchen plays with Office and Den on Sonos. The user adds Study, which only has AirPlay:
+    Office follows over its AirPlay receiver in the same call and leaves the Sonos group, Den
+    has no AirPlay receiver and stays in it.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+    await scenario.play(kitchen_id)
+    assert _state(scenario, office_id).synced_to == kitchen_id
+
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[study_id])
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [
+        ("set_members", ["airplay_study", "airplay_office"], None)
+    ]
+    assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    assert _state(scenario, den_id).synced_to == kitchen_id
+    assert _state(scenario, study_id).synced_to == kitchen_id
+    assert _active_output(scenario, office_id) == "airplay_office"
+    assert _active_output(scenario, kitchen_id) == "airplay_kitchen"
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.PLAYING
+
+
+async def test_a_native_member_removed_in_the_same_call_does_not_follow_onto_airplay(
+    scenario: Scenario,
+) -> None:
+    """
+    A native member that the call removes leaves the group instead of following onto AirPlay.
+
+    Kitchen plays with Office and Den on Sonos. One call adds Study, which only has AirPlay, and
+    removes Office: Kitchen's AirPlay receiver takes Study only, and Office leaves the group.
+    """
+    kitchen, kitchen_airplay, (kitchen_id, office_id, den_id, study_id) = await _sonos_with_airplay(
+        scenario
+    )
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id, den_id])
+    await scenario.idle()
+    await scenario.play(kitchen_id)
+
+    await scenario.mass.players.cmd_set_members(
+        kitchen_id, player_ids_to_add=[study_id], player_ids_to_remove=[office_id]
+    )
+    await scenario.idle()
+
+    assert _grouping_commands(kitchen_airplay) == [("set_members", ["airplay_study"], None)]
+    assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_office"])
+    assert _state(scenario, office_id).synced_to is None
+    assert _active_output(scenario, office_id) != "airplay_office"
+    assert _state(scenario, den_id).synced_to == kitchen_id
+    assert _state(scenario, study_id).synced_to == kitchen_id
+
+
 async def test_a_protocol_switch_that_would_silence_a_member_is_refused(
     scenario: Scenario,
 ) -> None:
@@ -878,8 +3052,13 @@ async def _fixed_group_without_a_member(
     )
     await scenario.play(group.player_id)
     await scenario.idle()
-    # the leader's device drops the member, which its group takes back two seconds later
+    # the member drops off the network, which its leader's device reports first; once the
+    # member is back its group takes it back two seconds later
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
+    await scenario.advance(0.5)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await scenario.report(office, available=True)
     await scenario.advance(1)
     assert _player_id(scenario, office) not in _state(scenario, group.player_id).group_members
     assert _state(scenario, _player_id(scenario, office)).active_group == group.player_id
@@ -952,7 +3131,7 @@ async def test_a_member_of_a_fixed_group_that_plays_something_of_its_own_is_left
     scenario: Scenario,
 ) -> None:
     """
-    A member that is taken out at the device and plays is left alone until that ends.
+    A member that dropped off and plays something of its own once back is left alone until it ends.
 
     The others play on.
     """
@@ -977,10 +3156,10 @@ async def test_a_fixed_group_leaves_out_a_member_while_its_leader_plays_an_input
     scenario: Scenario,
 ) -> None:
     """
-    A member the leader let go when it switched to its own input is not taken back.
+    A member that dropped off is not taken back while the leader plays an input of its own.
 
-    For example, a soundbar that switches to its TV input drops the other speakers. Playing
-    the group again takes the member back.
+    For example, a soundbar that switches to its TV input. Playing the group again takes the
+    member back.
     """
     kitchen, office, group_id = await _fixed_group_without_a_member(scenario)
     office_id = _player_id(scenario, office)
@@ -1018,6 +3197,48 @@ async def test_a_fixed_group_takes_back_a_member_while_its_leader_reports_a_pass
     await scenario.advance(30)
 
     assert _state(scenario, _player_id(scenario, office)).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("before", ["never played", "stopped"])
+@pytest.mark.parametrize("audible", [True, False])
+async def test_an_input_selected_on_an_idle_sync_group_plays_on_its_members(
+    scenario: Scenario, before: str, audible: bool
+) -> None:
+    """
+    A sync group that plays nothing offers the inputs of its leader, and plays the selected one.
+
+    Kitchen would lead, so the TV input in the source menu of the group is Kitchen's. Selecting
+    it groups Office with Kitchen and switches Kitchen to its TV. The group stays together while
+    the TV plays, and lets go of its members when the input stays silent.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    group_id = await _sync_group(scenario, kitchen_id, office_id)
+    if before == "stopped":
+        await scenario.play(group_id)
+        await _stop(scenario, group_id)
+    kitchen.commands.clear()
+
+    menu = _state(scenario, group_id).source_list
+    assert [(x.id, x.owner_player_id) for x in menu if x.is_input] == [("tv", kitchen_id)]
+    await scenario.mass.players.select_source(group_id, "tv")
+    if audible:
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(1)
+
+    assert kitchen.commands == [
+        ("set_members", ["sonos_office"], None),
+        ("select_source", "tv"),
+    ]
+    assert _state(scenario, office_id).synced_to == kitchen_id
+    await scenario.advance(30)
+    assert _state(scenario, office_id).synced_to == (kitchen_id if audible else None)
+    assert (_state(scenario, group_id).active_source == "tv") is audible
     await _stop(scenario, group_id)
 
 
@@ -1278,13 +3499,14 @@ async def test_a_formed_sync_group_keeps_its_leader_when_it_can_not_take_a_membe
     """
     _, (kitchen, office, den) = await _speakers(scenario, "Kitchen", "Office", "Den")
     kitchen_id, office_id, den_id = (_player_id(scenario, x) for x in (kitchen, office, den))
-    group_id = await _sync_group(scenario, kitchen_id, office_id, den_id)
+    group_id = await _sync_group(scenario, kitchen_id, den_id)
     await scenario.play(group_id)
     await scenario.idle()
-    # the leader's device drops a member
-    await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
-    await scenario.idle()
     _refuse_members(kitchen)
+    # the group keeps a member the user adds, also when its leader refuses it
+    with pytest.raises(PlayerCommandFailed, match="Cannot add a member to Kitchen"):
+        await scenario.mass.players.cmd_set_members(group_id, player_ids_to_add=[office_id])
+    await scenario.idle()
 
     play = await scenario.command(scenario.mass.player_queues.play_media(group_id, TEST_TRACK_URI))
     await scenario.advance(1)
@@ -1446,9 +3668,8 @@ async def _group_behind_an_airplay_leader(
     await scenario.play(group_id)
     await scenario.idle()
     for change in ("player_ids_to_add", "player_ids_to_remove"):
-        command = await scenario.command(
-            scenario.mass.players.cmd_set_members(group_id, **{change: [receiver_id]})
-        )
+        members: dict[str, Any] = {change: [receiver_id]}
+        command = await scenario.command(scenario.mass.players.cmd_set_members(group_id, **members))
         await scenario.advance(10)
         await command
         await scenario.idle()
@@ -1853,16 +4074,16 @@ async def test_a_member_that_leads_players_of_its_own_does_not_replace_the_first
     await _stop(scenario, kitchen_id)
 
 
-async def test_a_first_member_that_plays_an_input_of_its_own_keeps_leading_the_sync_group(
+async def test_a_first_member_that_plays_a_source_of_its_own_keeps_leading_the_sync_group(
     scenario: Scenario,
 ) -> None:
     """
-    A first member whose own input narrows what it can group with keeps leading the sync group.
+    A first member whose own source narrows what it can group with keeps leading the sync group.
 
     Garden, Kitchen, Office and Den all have AirPlay, and Kitchen and Office also group on their
-    own make. Garden and Kitchen each play an input of their own, which leaves them only that
-    make to group with. Downstairs plays: Garden, its first member, leads, and Office and Den
-    follow it over AirPlay.
+    own make. Garden and Kitchen each play a source of their own that they do not list as an
+    input, which leaves them only that make to group with. Downstairs plays: Garden, its first
+    member, leads, and Office and Den follow it over AirPlay.
     """
     _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
     garden, garden_id = await _garden(scenario)

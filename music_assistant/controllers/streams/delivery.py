@@ -172,14 +172,14 @@ class ItemDelivery:
         """
         Return whether a player resumes a queue item by itself after a pause.
 
-        That is an item served in parts (see `serves_in_parts`), and a track, podcast episode
-        or audiobook that goes out as a live HLS stream, which waits for its player. A radio
-        station or live source runs on while its player pauses: a pause there is a stop.
+        That is an item served in parts (see `serves_in_parts`), and any item but a radio
+        station that goes out as a live HLS stream, which waits for its player. A radio
+        station runs on while its player pauses: a pause there is a stop.
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
         """
-        if queue_item.media_type not in FILE_MEDIA_TYPES:
+        if queue_item.media_type == MediaType.RADIO:
             return False
         codec = self._item_codec(player, queue_item)
         delivery = self.item_delivery(player, queue_item, codec)

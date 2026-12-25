@@ -98,6 +98,35 @@ def test_cleaning_streamtitle_radiomediaset_format() -> None:
     assert clean_stream_title(line) == "ALICE IN CHAINS - MAN IN THE BOX"
 
 
+def test_cleaning_streamtitle_iheart_cart_format() -> None:
+    """Test normalisation of the iHeartRadio 'Artist - text="Track" song_spot=...' cart."""
+    line = (
+        'Harry Connick, Jr. - text="Let It Snow! Let It Snow! Let It Snow!" song_spot="M" '
+        'MediaBaseId="1155499" itunesTrackId="0" amgTrackId="-1" amgArtistId="0" '
+        'TAID="41411" TPID="1801839" cartcutId="0804824001" amgArtworkURL="" '
+        'length="00:02:25" unsID="-1" spotInstanceId="-1"'
+    )
+    assert clean_stream_title(line) == (
+        "Harry Connick, Jr. - Let It Snow! Let It Snow! Let It Snow!"
+    )
+
+    # a station ID keeps the station name intact
+    line = (
+        'Variety from the 80s, 90s and today! - text="97.1WASH" song_spot="T" '
+        'MediaBaseId="0" itunesTrackId="0" amgTrackId="0" amgArtistId="0" TAID="0" '
+        'TPID="0" cartcutId="0" amgArtworkURL="" length="00:00:00" unsID="0" '
+        'spotInstanceId="-1"'
+    )
+    assert clean_stream_title(line) == "Variety from the 80s, 90s and today! - 97.1WASH"
+
+    # an ad break is an advert
+    line = ' - text="Spot Block" amgTrackId="9876543" length="00:10:47.349" show=""'
+    assert clean_stream_title(line) == "Advert"
+
+    # an ordinary title holding text= is not the cart
+    assert parse_station_stream_title('Artist - text="Song"') is None
+
+
 def test_parse_station_stream_title() -> None:
     """Test structured parsing of station stream titles, including album extraction."""
     # English format with album

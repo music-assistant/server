@@ -74,6 +74,7 @@ async def test_get_recommendations_static_rows_no_backend_calls(provider: NugsPr
         "nugs_recommended_shows",
         "nugs_recent_shows",
     ]
+    assert [folder.enabled_by_default for folder in result] == [False, True, True]
     assert all(folder.provider == provider.instance_id for folder in result)
     assert all(len(folder.items) == 0 for folder in result)
 

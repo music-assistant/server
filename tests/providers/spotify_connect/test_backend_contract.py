@@ -18,14 +18,17 @@ import pytest
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
+    PlaybackState,
     RepeatMode,
     SourceControl,
     StreamType,
 )
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerMedia
 from music_assistant_models.streamdetails import StreamMetadata
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.providers.spotify_connect import provider as provider_mod
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_HIGH,
@@ -50,6 +53,7 @@ from music_assistant.providers.spotify_connect.provider import (
     SpotifyConnectProvider,
     _PlayerDaemon,
 )
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -195,12 +199,13 @@ def _make_provider(
     mass.create_task.side_effect = _create_task
     # awaited inline by the deferred play_media trigger
     mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
     # a player that keeps no lead to re-sync, unless a test says otherwise
     output = mass.players.get_player.return_value.resolve_output_protocol.return_value
     output.resync_live_source = AsyncMock(return_value=None)
     output.resolve_output_protocol.return_value = output
     # no live source session yet: every stream request starts a fresh selection
-    mass.players.get_audio_source_session.return_value = None
+    mass.players.audio_sources.get.return_value = None
     provider = object.__new__(SpotifyConnectProvider)
     provider.mass = mass
     provider.logger = MagicMock()
@@ -232,7 +237,7 @@ def _make_provider(
 def _source_session(mass: MagicMock, owner_player_id: str, playback_session_id: str) -> None:
     """Give the given player a live source session with the given playback session id."""
     session = MagicMock(playback_session_id=playback_session_id)
-    mass.players.get_audio_source_session.side_effect = lambda player_id: (
+    mass.players.audio_sources.get.side_effect = lambda player_id: (
         session if player_id == owner_player_id else None
     )
 
@@ -479,7 +484,7 @@ async def test_metadata_event_updates_stream_metadata_and_pushes() -> None:
     assert daemon.stream_metadata.elapsed_time == 5
     assert daemon.last_context_uri == "spotify:playlist:ctx"
     assert daemon.last_track_uri == "spotify:track:tr"
-    mass.players.update_source_metadata.assert_called_once_with(
+    mass.players.audio_sources.update_metadata.assert_called_once_with(
         "queue1", _PLAYER_ID, _INSTANCE_ID, daemon.stream_metadata
     )
 
@@ -703,6 +708,108 @@ async def test_stop_daemon_cancels_a_pending_resync() -> None:
     await provider._stop_daemon(daemon)
 
     mass.cancel_task.assert_any_call(f"spotify_connect_resync_{daemon.player_id}")
+
+
+def _announcement_player(
+    provider: SpotifyConnectProvider, daemon: _PlayerDaemon, mass: MagicMock
+) -> tuple[Any, MagicMock]:
+    """Set up a player streaming Spotify through the real announcement controller."""
+    provider.config.name = "Spotify Connect"
+    source = daemon.audio_source = provider._build_audio_source(daemon)
+    provider._supported_features = provider_mod.SUPPORTED_FEATURES
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    mass.get_provider.return_value = provider
+    mass.music.get_audio_source = AsyncMock(return_value=source)
+    mass.player_queues.get.return_value = None
+    controller: Any = PlayerController(mass)
+    player = MagicMock(player_id=_PLAYER_ID, active_group=None, synced_to=None, extra_data={})
+    player.state = player
+    player.offline_by_power_control = False
+    controller.get_player = MagicMock(return_value=player)
+    controller._players[_PLAYER_ID] = player
+    controller._announcement_audience = MagicMock(return_value=[])
+    controller._wait_for_playback_state = AsyncMock()
+    controller._power_on_for_playback = AsyncMock()
+    controller.audio_sources.start(_PLAYER_ID, source, _INSTANCE_ID)
+    player.active_source = source.uri
+    player.playback_state = PlaybackState.PLAYING
+    mass.players.audio_sources = controller.audio_sources
+
+    async def wait_for_player(*_args: str) -> None:
+        await asyncio.Event().wait()
+
+    mass.players.pause_audio_source = AsyncMock(side_effect=wait_for_player)
+    mass.players.deselect_source = AsyncMock()
+    mass.players.cmd_stop = AsyncMock()
+    return controller, player
+
+
+@pytest.mark.parametrize("action", ["resume", "transfer", "next", "stop"])
+async def test_announcement_during_spotify_playback(action: str) -> None:
+    """A delayed pause keeps the device selected until the user moves playback elsewhere."""
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        playing=True,
+        session_active=True,
+        active_player_id=_PLAYER_ID,
+        in_use_by_queue=_PLAYER_ID,
+        active_session_id="old",
+        last_context_uri="spotify:album:abc",
+    )
+    controller, player = _announcement_player(provider, daemon, mass)
+    source = daemon.audio_source
+
+    async def stop_output(player_id: str) -> None:
+        assert backend.calls == [("pause", None)]
+        await provider.on_source_unselected(source.item_id, player_id, "old")
+        assert daemon.pending_release_task is None
+        await provider._handle_backend_event(daemon, BackendEvent(type=BackendEventType.PAUSED))
+        player.playback_state = PlaybackState.IDLE
+
+    async def play_media(player_id: str, media: PlayerMedia) -> None:
+        if media.media_type == MediaType.AUDIO_SOURCE:
+            await provider.on_source_selected(source.item_id, player_id, player_id, "new")
+        elif action == "transfer":
+            await provider._handle_backend_event(
+                daemon, BackendEvent(type=BackendEventType.SESSION_INACTIVE)
+            )
+        elif action == "next":
+            await provider._handle_backend_event(
+                daemon, BackendEvent(type=BackendEventType.PLAYING)
+            )
+
+    controller._handle_cmd_stop = AsyncMock(side_effect=stop_output)
+    controller._handle_play_media = AsyncMock(side_effect=play_media)
+
+    def report_playing() -> None:
+        mass.create_task(
+            provider._handle_backend_event(daemon, BackendEvent(type=BackendEventType.PLAYING))
+        )
+
+    backend.on_acquire = report_playing
+    await controller._play_announcement(
+        player, PlayerMedia(uri="clip", media_type=MediaType.ANNOUNCEMENT, duration=2)
+    )
+    if action == "stop":
+        controller._handle_cmd_stop = AsyncMock()
+        controller.trigger_player_update = MagicMock()
+        await controller.cmd_stop(_PLAYER_ID)
+        if daemon.pending_play_media_task:
+            await daemon.pending_play_media_task
+        mass.player_queues.play_media.assert_not_awaited()
+        assert ("deactivate", None) in backend.calls
+        return
+    if action != "transfer":
+        assert daemon.pending_play_media_task is not None
+        await daemon.pending_play_media_task
+        mass.player_queues.play_media.assert_awaited_once()
+    controller._handle_play_media.assert_awaited_once()
+    expected = [("pause", None)]
+    if action == "resume":
+        assert daemon.pending_pause_stop_task is None
+        expected.append(("resume", None))
+    assert backend.calls == expected
 
 
 async def test_stream_teardown_after_spotify_pause_does_not_pause_again() -> None:
@@ -934,7 +1041,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
@@ -942,7 +1049,7 @@ async def test_options_changed_pushes_options_to_the_claiming_player() -> None:
         repeat_mode=RepeatMode.ALL,
     )
     # an options report is no reason to re-push the (unchanged) stream metadata
-    mass.players.update_source_metadata.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
 
 
 async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
@@ -958,7 +1065,7 @@ async def test_options_changed_without_claiming_queue_pushes_nothing() -> None:
         ),
     )
 
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the options are cached for the push that follows once a queue claims the source
     assert daemon.last_playback_options == BackendPlaybackOptions(
         shuffle=True, repeat=RepeatMode.ALL
@@ -978,11 +1085,11 @@ async def test_options_cached_before_claim_are_pushed_on_claim() -> None:
             options=BackendPlaybackOptions(shuffle=True, repeat=RepeatMode.ALL),
         ),
     )
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
 
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
 
-    mass.players.update_source_options.assert_called_once_with(
+    mass.players.audio_sources.update_options.assert_called_once_with(
         "queue1",
         _PLAYER_ID,
         _INSTANCE_ID,
@@ -1079,8 +1186,8 @@ async def test_queue_changed_event_is_ignored_for_now() -> None:
         ),
     )
 
-    mass.players.update_source_metadata.assert_not_called()
-    mass.players.update_source_options.assert_not_called()
+    mass.players.audio_sources.update_metadata.assert_not_called()
+    mass.players.audio_sources.update_options.assert_not_called()
     # the context memo still applies: it piggybacks on every event type
     assert daemon.last_context_uri == "spotify:playlist:ctx"
 
@@ -1337,6 +1444,16 @@ async def test_get_stream_details_built_from_backend_stream_source() -> None:
     assert details.decoded_audio_format is backend.decoded_audio_format
     assert details.stream_metadata is daemon.stream_metadata
     assert details.expiration == 0
+
+
+async def test_get_stream_details_ask_to_be_paced() -> None:
+    """A Connect backend delivers its audio faster than it plays, so the core must pace it."""
+    backend = FakeBackend()
+    provider, _daemon, _mass = _make_provider(backend, playing=True)
+
+    details = await provider.get_stream_details(_PLAYER_ID, MediaType.AUDIO_SOURCE)
+
+    assert details.needs_pacing
 
 
 async def test_go_librespot_stream_source_is_custom_with_nobuffer() -> None:
@@ -2076,6 +2193,34 @@ async def test_a_new_track_starting_from_zero_is_not_a_seek(
     )
     await _let_the_resync_run()
 
+    resync.assert_not_awaited()
+
+
+async def test_a_position_correction_is_not_a_seek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A track a Spotify Mix started seconds in reports that late, which is no seek (#7611)."""
+    monkeypatch.setattr(provider_mod, "SEEK_RESYNC_SETTLE_S", 0)
+    provider, daemon, mass = _make_provider(FakeBackend(), playing=True, active_player_id="player1")
+    resync = _resync_output(mass)
+    now = [100.0]
+    _set_clock(monkeypatch, now)
+    await provider._handle_backend_event(
+        daemon,
+        BackendEvent(
+            BackendEventType.METADATA,
+            metadata=BackendTrackMetadata(track_uri="spotify:track:b", position=0),
+        ),
+    )
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=0, correction=True)
+    )
+
+    now[0] = 114.9
+    await provider._handle_backend_event(
+        daemon, BackendEvent(BackendEventType.POSITION, position=21.8, correction=True)
+    )
+    await _let_the_resync_run()
+
+    assert daemon.stream_metadata.elapsed_time == 21.8
     resync.assert_not_awaited()
 
 

@@ -7,6 +7,7 @@ from typing import Any, cast
 from unittest.mock import Mock, patch
 
 from music_assistant.providers.plex_connect.timeline import TimelineMixin
+from tests.common import use_queue_id_binding
 
 
 class _TimelineHandler(TimelineMixin):
@@ -14,6 +15,7 @@ class _TimelineHandler(TimelineMixin):
 
     def __init__(self) -> None:
         self.provider = Mock()
+        use_queue_id_binding(self.provider.mass.player_queues)
         self.provider.instance_id = "plex--instance1"
         self.provider._baseurl = "http://plex.local:32400"
         self.provider._plex_server = Mock(machineIdentifier="machine1")

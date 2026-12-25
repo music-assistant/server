@@ -8,10 +8,19 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from aioslimproto.models import ButtonCode, MediaDetails, RemoteCode, SlimEvent
+from aioslimproto.client import SlimClient
+from aioslimproto.models import (
+    PCM_SAMPLE_RATE,
+    PCM_SAMPLE_SIZE,
+    ButtonCode,
+    MediaDetails,
+    RemoteCode,
+    SlimEvent,
+)
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from music_assistant_models.audio_processing import AudioOutputDetails, AudioProcessingChain
+from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
@@ -32,6 +41,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import STREAM_HEAD_START, PacingProfile
+from music_assistant.helpers.audio import get_mime_type
 from music_assistant.models.player_protocol import PlayableFormat
 from music_assistant.providers.squeezelite.constants import (
     CONF_ENTRY_DISPLAY,
@@ -93,8 +103,8 @@ def test_squeezelite_plays_live_sources_as_wav_by_default(device_type: str) -> N
 @pytest.mark.parametrize(
     ("device_type", "expected"),
     [
-        ("squeezeplay", PlaybackQuality.LOSSLESS_UNCOMPRESSED),
-        ("squeezeesp32", PlaybackQuality.LOSSLESS_UNCOMPRESSED),
+        ("squeezeplay", PlaybackQuality.LOSSLESS_COMPRESSED),
+        ("squeezeesp32", PlaybackQuality.LOSSLESS_COMPRESSED),
         ("boom", PlaybackQuality.COMPRESSED),
         # Squeezebox Radio, Touch and Controller
         ("controller", PlaybackQuality.COMPRESSED),
@@ -104,7 +114,7 @@ def test_squeezelite_plays_live_sources_as_wav_by_default(device_type: str) -> N
 def test_the_default_playback_quality_follows_the_firmware_of_the_player(
     device_type: str, expected: PlaybackQuality
 ) -> None:
-    """A player on Logitech firmware defaults to MP3, any other player to WAV."""
+    """A player on Logitech firmware defaults to MP3, any other player to FLAC."""
     player = _player_of(device_type, ["flc", "pcm", "mp3"])
 
     assert player.default_playback_quality is expected
@@ -173,6 +183,41 @@ async def test_wav_goes_out_to_a_player_on_logitech_firmware_in_16_bit_at_44_1_k
     )
 
     assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+    assert output_format.content_type == ContentType.PCM_S16LE
+
+
+@pytest.mark.parametrize("device_type", ["squeezeplay", "squeezeesp32", "boom", "squeezebox2"])
+def test_a_slimproto_player_does_not_read_a_wav_header(device_type: str) -> None:
+    """Slimproto tells every player the PCM format, so it plays a WAV header as audio."""
+    player = _player_of(device_type, ["flc", "pcm", "mp3"])
+
+    assert player.reads_wav_header is False
+
+
+@pytest.mark.parametrize(
+    "media_type", [MediaType.TRACK, MediaType.AUDIO_SOURCE, MediaType.FLOW_STREAM]
+)
+async def test_wav_goes_out_to_squeezelite_as_raw_pcm_in_the_format_slimproto_announces(
+    media_type: MediaType,
+) -> None:
+    """A 24 bit stream has no header to play as audio, and its Content-Type tells the player 24 bit."""
+    player = _player_of("squeezeplay", ["flc", "pcm", "mp3"])
+    mass = MagicMock()
+    mass.config.get_protocol_value.side_effect = lambda _protocol_id, _key, default=None: default
+
+    output_format = await StreamsAudio(mass).get_output_format(
+        "wav", player, 48000, 24, media_type, source_bit_depth=24
+    )
+
+    assert output_format.content_type == ContentType.PCM_S24LE
+    assert (output_format.sample_rate, output_format.bit_depth, output_format.channels) == (
+        48000,
+        24,
+        2,
+    )
+    # the codc the player is sent from the Content-Type of the response
+    codc = SlimClient._parse_codc(MagicMock(), get_mime_type(output_format.output_format_str))
+    assert codc == b"p" + PCM_SAMPLE_SIZE[24] + PCM_SAMPLE_RATE[48000] + b"21"
 
 
 def _player_with_mocked_mass() -> tuple[SqueezelitePlayer, MagicMock]:
@@ -534,6 +579,76 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
 
         player.handle_slim_event(event)
         mass.config.set_protocol_value.assert_called_once()
+
+
+def _protocol_of_a_device(volume_control: str = PLAYER_CONTROL_NATIVE) -> SqueezelitePlayer:
+    """
+    Return the protocol of a WiiM at level 20, attached to the player of that device.
+
+    :param volume_control: The control that owns the volume of what the protocol plays.
+    """
+    protocol, _mass = _connected_player("WiiM Player")
+    client = cast("MagicMock", protocol.client)
+    client.muted = False
+    client.volume_level = 20
+    client.device_address = "192.0.2.10"
+    protocol._player = MagicMock(own_protocol=MagicMock())
+    protocol._player.volume_control_for_output.return_value = volume_control
+    return protocol
+
+
+def test_a_level_told_by_a_device_with_its_own_volume_is_taken_over() -> None:
+    """The level a device tells is the one it is at, so it is not set on the device again."""
+    protocol = _protocol_of_a_device()
+    client = cast("MagicMock", protocol.client)
+
+    assert protocol.take_reported_volume(30, "192.0.2.10") is True
+
+    assert client.volume_control.volume == 30
+    client.signal_update.assert_called_once_with()
+    client.volume_set.assert_not_called()
+
+
+def test_a_level_the_client_already_has_is_not_reported_again() -> None:
+    """A device also tells a level it was given, which changes nothing."""
+    protocol = _protocol_of_a_device()
+
+    assert protocol.take_reported_volume(20, "192.0.2.10") is True
+
+    cast("MagicMock", protocol.client).signal_update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "volume control of the client",
+        "client is the own protocol",
+        "muted",
+        "not attached",
+        "sent by a controller",
+        "sender unknown",
+    ],
+)
+def test_a_level_to_set_on_the_client_is_not_taken_over(case: str) -> None:
+    """A level is one to set on the client, unless the device tells its own volume itself."""
+    protocol = _protocol_of_a_device(
+        "aa:bb:cc:dd:ee:ff" if case == "volume control of the client" else PLAYER_CONTROL_NATIVE
+    )
+    client = cast("MagicMock", protocol.client)
+    if case == "client is the own protocol":
+        cast("MagicMock", protocol._player).own_protocol = protocol
+    elif case == "muted":
+        # a level unmutes a muted client, which is left to aioslimproto
+        client.muted = True
+    elif case == "not attached":
+        protocol._player = None
+    sender_address = {"sent by a controller": "192.0.2.99", "sender unknown": None}.get(
+        case, "192.0.2.10"
+    )
+
+    assert protocol.take_reported_volume(30, sender_address) is False
+
+    client.signal_update.assert_not_called()
 
 
 def test_the_player_offers_its_mute_to_music_assistant() -> None:

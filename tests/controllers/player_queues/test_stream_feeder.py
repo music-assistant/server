@@ -11,18 +11,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType, PlaybackState, QueueOption, RepeatMode
-from music_assistant_models.errors import QueueEmpty
+from music_assistant_models.errors import MediaNotFoundError, QueueEmpty
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 import music_assistant.controllers.streams.audio_buffer as buffer_mod
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.controller import _NEXT_ITEM_LOOKAHEAD
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import locks as players_locks
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from tests.common import bare_player_controller
+from tests.common import bare_player_controller, bare_queue_controller
 from tests.controllers.player_queues import player_kinds
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
@@ -45,7 +46,7 @@ if TYPE_CHECKING:
 )
 async def test_enqueue_next_item_waits_for_playing_player_update(index_in_buffer: int) -> None:
     """Enqueue the expected next item after an update, even if its buffered index is stale."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
 
     wait_entered = asyncio.Event()
@@ -130,7 +131,7 @@ def _handover_controller() -> tuple[
     PlayerQueuesController, MagicMock, PlayerController, list[QueueItem]
 ]:
     """Build a bare controller whose player is playing, with the real playback lock in place."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     players = bare_player_controller()
     player = SimpleNamespace(
@@ -279,6 +280,71 @@ async def test_a_stale_handover_hands_over_the_item_that_follows_now() -> None:
     assert handed_over.queue_item_id == items[2].queue_item_id
 
 
+def _queue_with_skipped_items(
+    controller: PlayerQueuesController, items: list[QueueItem], skipped: int
+) -> QueueItem:
+    """Put a run of unavailable items between the current item and a playable one; return it."""
+    unavailable = [_make_queue_item("q1", f"skipped-{index}") for index in range(skipped)]
+    for item in unavailable:
+        item.available = False
+    playable = _make_queue_item("q1", "playable")
+    controller._queue_data["q1"].items = [items[0], *unavailable, playable]
+    return playable
+
+
+@pytest.mark.parametrize("skipped", [6, _NEXT_ITEM_LOOKAHEAD - 1])
+async def test_the_next_track_is_handed_over_past_a_run_of_unavailable_items(
+    skipped: int,
+) -> None:
+    """The item a load settled on past unavailable items is handed to the player."""
+    controller, mass, _players, items = _handover_controller()
+    playable = _queue_with_skipped_items(controller, items, skipped)
+
+    await _scheduled_handover(controller, mass, playable)
+
+    mass.players.enqueue_next_media.assert_awaited_once()
+    handed_over = mass.players.enqueue_next_media.await_args.kwargs["media"]
+    assert handed_over.queue_item_id == playable.queue_item_id
+
+
+@pytest.mark.parametrize("skipped", [_NEXT_ITEM_LOOKAHEAD - 1, _NEXT_ITEM_LOOKAHEAD])
+async def test_the_next_item_lookup_finds_the_item_the_load_settled_on(skipped: int) -> None:
+    """Loading the next item and looking it up skip as many unplayable items."""
+    controller, _mass, _players, items = _handover_controller()
+    playable = _queue_with_skipped_items(controller, items, skipped)
+    for item in controller._queue_data["q1"].items[1:-1]:
+        item.available = True
+
+    async def _load(queue_item: QueueItem, **_kwargs: object) -> None:
+        if queue_item is not playable:
+            raise MediaNotFoundError("not found")
+
+    controller._load_item = AsyncMock(side_effect=_load)  # type: ignore[method-assign]
+    controller._get_resume_position = AsyncMock(return_value=0)  # type: ignore[method-assign]
+    controller.update_items = MagicMock()  # type: ignore[method-assign]
+
+    if skipped < _NEXT_ITEM_LOOKAHEAD:
+        assert await controller.load_next_queue_item("q1", items[0].queue_item_id) is playable
+        assert controller.get_next_item("q1", items[0].queue_item_id) is playable
+    else:
+        with pytest.raises(QueueEmpty):
+            await controller.load_next_queue_item("q1", items[0].queue_item_id)
+        assert controller.get_next_item("q1", items[0].queue_item_id) is None
+
+
+async def test_a_handover_with_no_playable_track_following_is_logged() -> None:
+    """A handover that finds no playable track after the current one leaves a trace."""
+    controller, mass, _players, items = _handover_controller()
+    playable = _queue_with_skipped_items(controller, items, 0)
+    playable.available = False
+
+    await _scheduled_handover(controller, mass, playable)
+
+    mass.players.enqueue_next_media.assert_not_awaited()
+    logger = cast("MagicMock", controller.logger)
+    assert any("no playable track follows" in call.args[0] for call in logger.debug.call_args_list)
+
+
 @pytest.mark.parametrize(
     ("player_kind", "flow_mode", "hands_over"),
     [
@@ -384,7 +450,7 @@ def _make_queue_item(queue_id: str, item_id: str) -> QueueItem:
 
 def _controller_with_next_item() -> tuple[PlayerQueuesController, SimpleNamespace, MagicMock]:
     """Build a bare controller whose streamed item is followed by an unprepared next item."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     current_item = SimpleNamespace(
         queue_item_id="current",

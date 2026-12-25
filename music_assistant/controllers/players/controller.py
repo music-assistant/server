@@ -51,7 +51,8 @@ from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .announcements import AnnouncementsMixin
-from .audio_sources import AudioSourceSession, PlayerAudioSourcesMixin
+from .audio_source_sessions import AudioSourceSessions
+from .audio_sources import PlayerAudioSourcesMixin
 from .config_changes import ConfigChangesMixin
 from .group_commands import GroupCommandsMixin
 from .lifecycle import PlayerLifecycleMixin, _Attach
@@ -144,8 +145,11 @@ class PlayerController(
         self._register_lock = asyncio.Lock()
         # the end of the wait of every held protocol whose identifiers may still arrive
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
-        # Live external AudioSource playing on a player, keyed on player_id
-        self._source_sessions: dict[str, AudioSourceSession] = {}
+        # the live external AudioSource playing on each player
+        self.audio_sources = AudioSourceSessions(mass)
+        self._dsp_restarted_at: dict[str, float] = {}
+        # what waits for the follow-up of a DSP change made during a restart, by player id
+        self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}
         # the wait of each command for the switched-off members of a player, with the id
         # of that player and of those members: cancelling it calls the wait off
         self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}

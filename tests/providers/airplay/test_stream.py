@@ -13,17 +13,23 @@ from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ContentType, MediaType, PlaybackState, RepeatMode
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.named_pipe import WRITE_POLL_INTERVAL_MS, AsyncNamedPipeWriter
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_ARTWORK_SIZE,
     AIRPLAY_JOIN_START_ACK_TIMEOUT_MS,
+    AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
     CONF_BUFFER_DEPTH,
@@ -39,6 +45,7 @@ from music_assistant.providers.airplay.constants import (
 )
 from music_assistant.providers.airplay.helpers import RemoteControls
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
+from tests.common import use_queue_id_binding
 
 START_UNIX_MS = 1_750_000_000_000
 AP2_FEATURES = "0x4A7FDFD5,0x3C177FDE"
@@ -72,6 +79,8 @@ def _make_player() -> MagicMock:
     player.protocol_override = None
     player.volume_level = 40
     player.native_start_volume = None
+    player.refresh_native_start_volume = AsyncMock()
+    player.commanded_start_volume = MagicMock(return_value=None)
     player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
     player.device_info.ip_address = "192.168.1.50"
     player.device_info.manufacturer = "Acme, Inc."
@@ -122,6 +131,7 @@ def _make_player() -> MagicMock:
     prov.mass.streams.get_publish_ip = MagicMock(return_value=None)
     prov.mass.runtime_path = "/ma-runtime"
     prov.mass.timeline_clock = TimelineClock()
+    use_queue_id_binding(prov.mass.player_queues)
     prov.get_protocol = lambda pid: prov.mass.players.get_protocol(pid)
     player.provider = prov
     return player
@@ -185,6 +195,7 @@ async def test_cli_args_default_auto() -> None:
     assert _arg_value(args, "--name") == "Player A"
     assert _arg_value(args, "--hostname") == "playera.local."
     assert _arg_value(args, "--client-name") == "Music Assistant"
+    assert _arg_value(args, "--client-app-id") == "io.music-assistant.mobile-client"
     # RAOP mDNS props still passed for the RAOP-based flows
     assert _arg_value(args, "--udn") == "AABBCCDDEEFF@Player A._raop._tcp.local."
     assert _arg_value(args, "--et") == "0,4"
@@ -946,6 +957,54 @@ async def test_stdout_reader_dispatches_remote_events_once() -> None:
         call(player, AirPlayRemoteCommand.SHUFFLE, shuffle_enabled=True),
         call(player, AirPlayRemoteCommand.REPEAT, repeat_mode=RepeatMode.ALL),
     ]
+
+
+async def _connect_within_a_user_command(
+    player: MagicMock, stream: AirPlayStream, stdout: bytes = b""
+) -> None:
+    """
+    Connect the stream within the command of a user and run its readers until the process exits.
+
+    :param player: The player the stream is for.
+    :param stream: The stream to connect.
+    :param stdout: What the process writes to stdout before it exits.
+    """
+    process = MagicMock(closed=False, start=AsyncMock())
+    process.read = AsyncMock(side_effect=[stdout, b""])
+    readers: list[asyncio.Task[None]] = []
+
+    def create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        # a real task, which keeps the context it is created in as the tasks of the server do
+        readers.append(task := asyncio.create_task(coro))
+        return task
+
+    player.provider.mass.create_task.side_effect = create_task
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "remove", new_callable=AsyncMock),
+    ):
+        with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+            await stream.connect()
+        await asyncio.gather(*readers)
+
+
+@pytest.mark.asyncio
+async def test_a_remote_command_does_not_carry_the_user_who_started_the_stream() -> None:
+    """A command the receiver sends is handled as the server, not as the user who played to it."""
+    player = _make_player()
+    stream = AirPlayStream(player)
+    senders: list[User | None] = []
+
+    def handle_remote_command(*_args: Any) -> None:
+        senders.append(get_current_user())
+
+    player.provider.handle_remote_command.side_effect = handle_remote_command
+
+    await _connect_within_a_user_command(player, stream, b"[EVENT] remote command=pause\n")
+
+    assert senders == [None]
 
 
 @pytest.mark.parametrize("interval_ms", [30000, -30000])
@@ -2551,6 +2610,83 @@ async def test_flush_clears_the_pending_stdin_depth() -> None:
     assert stream.audio_pending_ms == 0
 
 
+@pytest.mark.asyncio
+async def test_standby_sees_written_audio_through_before_parking() -> None:
+    """
+    Audio already written reaches the binary before the standby parks it.
+
+    A parked binary reads no stdin, so audio still on its way would wait in front
+    of the flush of the resume, which can then not clear it.
+    """
+    calls: list[str] = []
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(calls=calls)
+    stream._connected.set()
+
+    async def _record_command(command: str) -> bool:
+        calls.append(command)
+        return True
+
+    with patch.object(stream, "_write_cli_command", side_effect=_record_command):
+        assert await stream.standby(120_000) is True
+
+    assert calls == ["quiesce", "STANDBY_TIMEOUT_MS=120000\nACTION=STANDBY"]
+
+
+@pytest.mark.asyncio
+async def test_standby_fails_when_written_audio_cannot_be_seen_through() -> None:
+    """A binary that takes none of the written audio is not parked, so the caller can stop it."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc(quiesced=False)
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock) as write_command:
+        assert await stream.standby(120_000) is False
+
+    write_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_standby_returns_false_when_command_not_delivered() -> None:
+    """A standby that does not reach the binary is reported, so the caller can stop the stream."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._connected.set()
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=False):
+        assert await stream.standby(120_000) is False
+
+
+@pytest.mark.asyncio
+async def test_written_audio_waits_in_the_pipe_not_in_a_buffer_of_ours() -> None:
+    """
+    The stdin of the binary has no write buffer of ours.
+
+    A write then returns once its audio is in the pipe, so a feed that stops for a
+    standby or a flush leaves at most that one write to be seen through.
+    """
+    player = _make_player()
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock(return_value=None)
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch(
+            "music_assistant.providers.airplay.stream.AsyncProcess", return_value=process
+        ) as process_class,
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+    ):
+        await stream.connect()
+
+    assert process_class.call_args.kwargs["buffer_stdin"] is False
+
+
 def test_announce_started_status_records_instant_and_duration() -> None:
     """The started report carries the ACTUAL audible instant and the clip duration."""
     stream = AirPlayStream(_make_player())
@@ -2957,8 +3093,16 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert stream._clock_stall_warned is True
+    assert player.ptp_clock_stalled_mode == player.streaming_mode
     player.provider.mass.config.set_protocol_value.assert_not_called()
     player.provider.mass.create_task.assert_not_called()
+
+    # a later clock that the receiver answers takes the stall back
+    stream._handle_status_line(
+        "[STATUS] clock_ready mode=ptp state=ready streak_ms=2000 exchanges=8 "
+        "ready_in_ms=0 ready_at_unix_ms=1750000002300"
+    )
+    assert player.ptp_clock_stalled_mode is None
 
     # A superseded stream's stalled clock is the newer session resetting it on
     # the receiver, not a verdict about the device: it does not report a
@@ -2971,6 +3115,7 @@ def test_clock_stall_warns_without_touching_config() -> None:
         "ready_in_ms=0 ready_at_unix_ms=0"
     )
     assert superseded._clock_stall_warned is False
+    assert superseded_player.ptp_clock_stalled_mode != superseded_player.streaming_mode
 
 
 def test_native_control_failure_warns_once_and_never_touches_config(
@@ -3859,19 +4004,27 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
     """
     A device that sets a level of its own when a session starts gets its native level.
 
-    The level is the one read before the device was reached, not the one it jumped to while
-    the session was set up, and it goes out again 2 seconds later.
+    The level is the one read afresh before the device was reached, not an older one the
+    native protocol held nor the one the device jumped to while the session was set up, and
+    it goes out again 2 seconds later.
     """
     player = _make_player()
     player.owns_volume = False
     player.volume_muted = False
-    player.native_start_volume = 7
+    # a level from before the device was turned down on the device itself
+    player.native_start_volume = -15.0
+
+    async def refresh_native_start_volume() -> None:
+        # the native protocol reads the level of the device afresh before the session starts
+        player.native_start_volume = -27.975
+
+    player.refresh_native_start_volume = AsyncMock(side_effect=refresh_native_start_volume)
     stream = AirPlayStream(player)
     process = MagicMock(closed=False)
 
     async def start_process() -> None:
         # the device jumps to a level of its own as the session is set up
-        player.native_start_volume = 60
+        player.native_start_volume = -12.0
 
     def consume_task(awaitable: Any) -> MagicMock:
         awaitable.close()
@@ -3893,39 +4046,127 @@ async def test_wait_for_connection_sends_the_native_level_read_before_connecting
         stream._connected.set()
         await stream.wait_for_connection()
 
-    send_command.assert_awaited_once_with("VOLUME=7")
+    send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     player.provider.mass.call_later.assert_called_once_with(
-        2, stream._resend_native_start_volume, 7, ANY
+        2, stream._resend_native_start_volume, -27.975, ANY
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_no_native_level_once_the_player_was_muted() -> None:
+    """A mute given through the native control while the session connects holds the level back."""
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    player.native_start_volume = -27.975
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+
+    async def start_process() -> None:
+        # the player is muted through its native control as the session is set up
+        player.native_start_volume = None
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    process.start = AsyncMock(side_effect=start_process)
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    send_command.assert_not_awaited()
+    player.provider.mass.call_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_connection_sends_a_level_commanded_since_the_native_level_was_read() -> (
+    None
+):
+    """
+    A volume command given through Music Assistant while the session connects wins.
+
+    The native level read before connecting is older than the command, which the native
+    protocol may not report yet, so the commanded level goes out, and its repeat is only
+    overruled by a command given after it.
+    """
+    player = _make_player()
+    player.owns_volume = False
+    player.volume_muted = False
+    # level 75, read before connecting
+    player.native_start_volume = -7.575
+    stream = AirPlayStream(player)
+    process = MagicMock(closed=False)
+    process.start = AsyncMock()
+
+    def consume_task(awaitable: Any) -> MagicMock:
+        awaitable.close()
+        return MagicMock()
+
+    player.provider.mass.create_task.side_effect = consume_task
+    player.provider.mass.call_later = MagicMock()
+    with (
+        patch.object(stream, "_build_cli_args", new_callable=AsyncMock, return_value=["binary"]),
+        patch("music_assistant.providers.airplay.stream.AsyncProcess", return_value=process),
+        patch.object(stream.commands_pipe, "create", new_callable=AsyncMock),
+        patch.object(stream.commands_pipe, "wait_for_reader", new=AsyncMock(return_value=True)),
+        patch.object(stream, "_send_current_metadata", new_callable=AsyncMock),
+        patch.object(stream, "send_remote_controls", new_callable=AsyncMock),
+        patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command,
+    ):
+        await stream.connect()
+        read_at = stream._native_start_volume_read_at
+        # level 1, commanded while the session connected
+        player.commanded_start_volume.return_value = (-29.775, read_at + 1.0)
+        stream._connected.set()
+        await stream.wait_for_connection()
+
+    # a command given shortly before the read may still have been queued behind another
+    player.commanded_start_volume.assert_called_once_with(read_at - AIRPLAY_QUEUED_VOLUME_COMMAND_S)
+    send_command.assert_awaited_once_with("VOLUME_DB=-29.775000")
+    player.provider.mass.call_later.assert_called_once_with(
+        2, stream._resend_native_start_volume, -29.775, read_at + 1.0
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("native_level", "commanded", "resent"),
+    ("native_volume", "commanded", "resent"),
     [
-        (7, False, True),  # nothing changed
-        (60, False, True),  # the device set a level of its own after the first command
-        (25, True, False),  # a volume command went through Music Assistant meanwhile
+        (-27.975, False, True),  # nothing changed
+        (-12.0, False, True),  # the device set a level of its own after the first command
+        (-22.5, True, False),  # a volume command went through Music Assistant meanwhile
         (None, False, False),  # the player was muted meanwhile
     ],
 )
 async def test_native_start_volume_goes_out_again_unless_overruled(
-    native_level: int | None, commanded: bool, resent: bool
+    native_volume: float | None, commanded: bool, resent: bool
 ) -> None:
     """The repeat corrects the device itself, but never undoes a volume set meanwhile."""
     player = _make_player()
-    player.native_start_volume = native_level
+    player.native_start_volume = native_volume
     player.volume_commanded_since = MagicMock(return_value=commanded)
     stream = AirPlayStream(player)
 
     with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
-        await stream._resend_native_start_volume(7, 123.0)
+        await stream._resend_native_start_volume(-27.975, 123.0)
 
     if resent:
-        send_command.assert_awaited_once_with("VOLUME=7")
+        send_command.assert_awaited_once_with("VOLUME_DB=-27.975000")
     else:
         send_command.assert_not_awaited()
-    if native_level is not None:
+    if native_volume is not None:
         player.volume_commanded_since.assert_called_once_with(123.0)
 
 
@@ -4577,6 +4818,26 @@ async def test_unexpected_death_of_sendspin_bridge_stream_does_not_restart_a_que
     await _run_unexpected_process_death(player)
 
     player.provider.mass.player_queues.restart_lost_flow_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_lost_stream_does_not_restart_its_queue_as_the_user_who_started_it() -> None:
+    """The queue of a lost stream restarts as the server, not as the user who played to it."""
+    player = _make_player()
+    stream = _queue_stream(player)
+    restarters: list[User | None] = []
+
+    def restart_lost_flow_stream(*_args: Any) -> bool:
+        restarters.append(get_current_user())
+        return True
+
+    player.provider.mass.player_queues.restart_lost_flow_stream.side_effect = (
+        restart_lost_flow_stream
+    )
+
+    await _connect_within_a_user_command(player, stream)
+
+    assert restarters == [None]
 
 
 @pytest.mark.asyncio
@@ -5650,7 +5911,7 @@ async def test_auth_failed_surfaces_authentication_failed_error() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["auth_required", "auth_failed"])
 async def test_refused_connection_is_not_reported_as_a_password_problem(code: str) -> None:
-    """A device that turns the handshake away points at pairing, not at a password."""
+    """A device that refuses the connection points at its speaker access and pairing, not at a password."""
     stream = AirPlayStream(_make_player())
     stream._handle_status_line(f'[STATUS] error code={code} http=403 detail="refused"')
     stream._process_ended.set()
@@ -5662,6 +5923,7 @@ async def test_refused_connection_is_not_reported_as_a_password_problem(code: st
         await stream.wait_for_connection()
 
     assert err.value.translation_key == "connection_refused"
+    assert "speaker access" in str(err.value)
 
 
 @pytest.mark.asyncio
@@ -5898,6 +6160,7 @@ async def test_unexpected_death_of_a_speaker_ends_the_session_of_its_set() -> No
     airplay_set = MagicMock(protocol_id="apset", synced_to=None, group_members=[])
     speaker.owner = airplay_set
     session = MagicMock()
+    session.feeds_only = MagicMock(return_value=True)
     session.stop = MagicMock(return_value="stop-coro")
     speaker.provider.mass.create_task = MagicMock()
 
@@ -5917,6 +6180,7 @@ async def test_unexpected_death_of_a_speaker_ends_the_session_of_its_set() -> No
     ):
         await stream._stderr_reader()
 
+    session.feeds_only.assert_called_once_with(airplay_set)
     speaker.provider.mass.create_task.assert_any_call("stop-coro")
     airplay_set.schedule_group_rejoin.assert_not_called()
 
@@ -5931,7 +6195,8 @@ async def test_a_speaker_lost_without_a_rejoin_takes_its_set_out_of_its_group_fo
     speaker.owner = airplay_set
     speaker.provider.mass.create_task = MagicMock()
     stream = AirPlayStream(speaker)
-    stream.session = MagicMock()
+    # the session plays for the other members of the group as well
+    stream.session = MagicMock(feeds_only=MagicMock(return_value=False))
     stream._leave_group = MagicMock(return_value="leave-coro")  # type: ignore[method-assign]
 
     assert stream.handle_stream_loss(rejoin=False) is False

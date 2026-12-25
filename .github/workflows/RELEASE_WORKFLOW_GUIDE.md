@@ -8,29 +8,85 @@ The server package is attached to GitHub releases only; it is not published to P
 
 | Channel | Source branch | Version format | GitHub release |
 |---|---|---|---|
-| Stable | `stable` | `X.Y.Z` | Release |
-| RC | `stable` | `X.Y.ZrcN` | Prerelease |
+| Stable | `stable`; `X.Y.0` from `rc` | `X.Y.Z` | Release |
+| RC | `rc` | `X.Y.ZrcN` | Prerelease |
 | Beta | `dev` | `X.Y.ZbN` | Prerelease |
 | Nightly | `dev` | `X.Y.Z.devN` | Prerelease |
 
 Auto-release checks out the channel branch explicitly and captures its full commit SHA.
 That `source_sha` is passed to the reusable release workflow and remains the source for
 tests, release notes, package contents, the Git tag, the exact container image, and
-frontend-version extraction even if the branch advances during the run.
+frontend-version extraction even if the branch advances during the run. The tests and the
+image use the base image pinned by `ARG BASE_IMAGE_VERSION` in the `Dockerfile` of
+`source_sha`, so a new base image reaches `rc` and `stable` together with the code that
+needs it.
 
 Automatic versions come from Git tags, not release records. The workflow validates the
 previous channel tag's relationship to `source_sha` and counts its Git commit range.
 Deleted release records therefore cannot make a tag/version reusable. Stable automatic
-releases continue to increment the patch component only. A stable auto-release fails
-early while an RC newer than the latest stable tag exists; dispatch the next stable
-release manually via the Create Release workflow instead. Nightlies require at least two
-commits after the previous nightly tag.
+releases continue to increment the patch component only; a stable `X.Y.0` is dispatched
+via the Create Release workflow (see [Branches and the RC window](#branches-and-the-rc-window)).
+Nightlies require at least two commits after the previous nightly tag.
+
+## Branches and the RC window
+
+`dev` carries the next minor version. `stable` carries only the released stable line: its
+`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` only exists during an
+RC window: it carries the release candidates and only ever moves by a fast-forward to a
+`dev` commit.
+
+1. **RC1:** create `rc` at the `dev` commit to release
+   (`git push origin <dev sha>:refs/heads/rc`), then run **Auto Release** with channel `rc`.
+   Every later RC fast-forwards `rc` the same way before its Auto Release run.
+2. **Stable patches** of the current line come from `stable` as usual, also during the RC
+   window.
+3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
+   from `rc` and releases exactly the commit of the newest `X.Y.0rcN` tag, then moves
+   `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
+   tag, and while `stable` holds commits after its latest stable tag that no release
+   shipped, because moving `stable` would drop them.
+4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
+   The next RC1 creates it again.
+
+## Base image rebuilds
+
+The base image (`Dockerfile.base`) brings Python and the Debian packages of every release.
+A change to `Dockerfile.base` itself (a new FFmpeg, shairport-sync, Snapcast or go-librespot
+version, or packages) goes into `dev` as the next minor version, `X.(Y+1).0`, built by hand
+with **Build base image**, and the pin of `dev` moves to it. The weekly refresh only makes
+patch versions, so a stable line only ever receives Python and Debian updates.
+
+**Refresh base images** runs every Sunday at 22:00 UTC, and on a manual dispatch:
+
+1. It reads `ARG BASE_IMAGE_VERSION` from the `Dockerfile` on `dev` and on the next stable
+   patch release: its `backport/<next patch>` branch when that exists, otherwise `stable`.
+   It rebuilds a pinned version when its Python is behind the newest
+   `python:<.python-version>-slim-trixie` or a Debian package in it has an update.
+2. **Build base image** builds it from the branch that pins it, as the next patch of its
+   `X.Y`. A version that `dev` and the stable side both pin is built once, from the stable
+   side.
+3. For `dev`, the musicassistant-bot opens a pull request that changes only that pin, and
+   closes its previous one. Its tests run on the new base image; once they pass, the
+   auto-merge workflow merges it through the merge queue.
+4. For `stable`, the musicassistant-bot commits the pin change to `backport/<next patch>`
+   and opens or updates its `[Backport to stable]` pull request. The pin is tested with the
+   other backports there and reaches `stable` with that patch release; nothing goes into
+   `stable` by itself.
+
+`rc` gets no pull request: it takes the pin of `dev` when an RC creates or fast-forwards it.
+
+A base image version is never overwritten: **Build base image** refuses one that exists,
+and only its manual runs move `latest`. To roll back on `dev`, revert the bump pull request
+or set the pin back to the previous version; for `stable`, drop or revert the pin commit on
+the backport branch before the patch release. `gh workflow disable refresh-base-images.yml`
+pauses the weekly run.
 
 ## Publishing sequence
 
 Only one release workflow runs at a time, and queued runs are never cancelled.
 
-1. Resolve the channel branch and exact `source_sha`.
+1. Resolve the channel branch and exact `source_sha`, which must continue from the
+   previous release of its channel.
 2. Require the repository's immutable-release setting using a short-lived GitHub App
    token with Administration read access.
 3. If the version is not already published, run the full test workflow against
@@ -55,7 +111,8 @@ Only one release workflow runs at a time, and queued runs are never cancelled.
    release would show the unsupported installation warning.
 7. Revalidate the draft, recheck the immutable-release setting, and publish once.
 8. Require an immutable release, the tag at `source_sha`, matching release assets,
-   successful release and asset attestations, and the same exact OCI digest.
+   successful release and asset attestations, and the same exact OCI digest. A stable
+   `X.Y.0` then moves `stable` to `source_sha`, unless `stable` moved since step 1.
 9. Promote that digest without rebuilding to the channel aliases:
    - Stable: `X.Y`, `X`, `stable`, `latest`
    - RC and beta: `beta`
@@ -95,8 +152,9 @@ The scheduled workflow checks nightly releases automatically. For a manual versi
 
 Auto-release calculates the next version and invokes **Create Release** with its captured
 source SHA. **Create Release** can also be dispatched directly with an explicit version;
-for direct runs it resolves and freezes the current channel branch head itself unless you
-pass `source_sha` to recover an exact draft or published release source.
+for direct runs it resolves and freezes the current channel branch head itself (for a
+stable `X.Y.0`: the commit of its newest RC) unless you pass `source_sha` to recover an
+exact draft or published release source.
 
 Always dispatch **Auto Release** and **Create Release** from `dev`, also for stable and
 RC releases. The workflows check out their release tooling (version calculation, release
@@ -166,7 +224,7 @@ The App installation must include these selected repositories:
 
 | Repository | Token permission used by this workflow |
 |---|---|
-| `music-assistant/server` | Administration: read |
+| `music-assistant/server` | Administration: read; Contents and Workflows: write (moving `stable`) |
 | `music-assistant/appvars` | Contents: read |
 | `music-assistant/home-assistant-addon` | Contents: write |
 | `music-assistant/app.music-assistant.io` | Contents: write |
@@ -208,8 +266,11 @@ that supersedes it. A published mutable release is also never adopted by this wo
 
 The add-on changelog update removes duplicate entries for the same version, prepends one
 canonical entry using the GitHub publication date, and retains three distinct releases.
-The add-on repository's default branch is resolved through GitHub, and non-fast-forward
-updates retry a bounded pull/rebase/push sequence.
+It links the server pull request numbers, which Home Assistant's update dialog leaves as
+plain text. A stable `X.Y.0` with a release blog post gets only its important notes and
+breaking changes, followed by links to the blog post and the full release notes; without
+a blog post it gets the full notes. The add-on repository's default branch is resolved
+through GitHub, and non-fast-forward updates retry a bounded pull/rebase/push sequence.
 
 The `music_assistant_dev` add-on is not updated by a release. It has no prebuilt image:
 the Supervisor builds it locally from `ghcr.io/music-assistant/server:dev`, which the

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import struct
 from types import SimpleNamespace
@@ -55,6 +56,7 @@ SONOS_SEGMENT_WAIT = 10
 # first audio, and the seconds it then delivers at once
 SOURCE_OPENS = 1.0
 SOURCE_BURST = 1.0
+_LOGGER = logging.getLogger(__name__)
 
 
 async def _close(hls: HlsStream) -> None:
@@ -325,7 +327,14 @@ def _hls(
     :param realtime: Whether the source hands its audio over at playback pace.
     """
     return HlsStream(
-        PCM_16, FLAC_16, round(seconds * 44100), head_start, lambda: read_out, realtime=realtime
+        PCM_16,
+        FLAC_16,
+        round(seconds * 44100),
+        head_start,
+        lambda: read_out,
+        "Long Run",
+        _LOGGER,
+        realtime=realtime,
     )
 
 
@@ -832,6 +841,54 @@ async def test_a_seek_past_the_source_has_the_next_segment_in_hand(
     assert encodes.opened == [0, 30]
 
 
+async def test_a_segment_that_waits_long_for_its_audio_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A seek past a source at playback pace waits for the source, and the log tells."""
+    _, fragment = await encode_silence(FLAC_16)
+    _pace_on_the_loop_clock(monkeypatch)
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER.name), virtual_loop_clock():
+        hls = _hls(300, head_start=REALTIME_HEAD_START, realtime=True)
+        encodes = _PacedEncodes(hls, fragment, SOURCE_BURST)
+        # the start and the segments at playback pace each wait less than the threshold
+        await _play_from(hls, encodes, 0, 5)
+        took, _ = await _play_from(hls, encodes, 61, 1)
+        await _close(hls)
+
+    assert took == pytest.approx(SOURCE_OPENS + 5)
+    assert [r.getMessage() for r in caplog.records if r.name == _LOGGER.name] == [
+        f"Segment 30 of 150 of Long Run waited 6.0 seconds for its audio ({len(fragment)} bytes)"
+    ]
+
+
+async def test_a_segment_of_a_read_out_source_that_is_slow_to_encode_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With the source read out, the next segment is made before its hold, and the log tells."""
+    _, fragment = await encode_silence(FLAC_16)
+    _pace_on_the_loop_clock(monkeypatch)
+
+    async def _stalls_after_the_first(
+        _index: int, _wanted: Callable[[], bool]
+    ) -> AsyncGenerator[bytes]:
+        yield fragment
+        # the encode stands still before its second fragment
+        await asyncio.sleep(6)
+        for _ in range(20):
+            yield fragment
+
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER.name), virtual_loop_clock():
+        hls = _hls(30)
+        assert await hls.segment(0, _stalls_after_the_first, always_connected) is not None
+        assert await hls.segment(1, _stalls_after_the_first, always_connected) is not None
+        await _close(hls)
+
+    assert [r.getMessage() for r in caplog.records if r.name == _LOGGER.name] == [
+        f"Segment 1 of {hls.segment_count} of Long Run waited 6.0 seconds for its audio "
+        f"({len(fragment)} bytes)"
+    ]
+
+
 @pytest.mark.parametrize(
     ("played", "took"), [(20, 2), (17, 4)], ids=["a repeat", "a seek back to the start"]
 )
@@ -947,7 +1004,14 @@ async def test_listed_segments_past_the_audio_of_a_source_at_playback_pace_are_a
     _, fragment = await encode_silence(FLAC_16)
     _pace_on_the_loop_clock(monkeypatch)
     hls = HlsStream(
-        PCM_16, FLAC_16, 60 * 44100, REALTIME_HEAD_START, lambda: encodes.read_out(), realtime=True
+        PCM_16,
+        FLAC_16,
+        60 * 44100,
+        REALTIME_HEAD_START,
+        lambda: encodes.read_out(),
+        "Long Run",
+        _LOGGER,
+        realtime=True,
     )
     # the player fetches the init segment first, which encodes the silence of the end segments
     await hls.init_segment()

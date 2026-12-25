@@ -622,7 +622,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             ),
             media_type=MediaType.FLOW_STREAM,
             title=self.display_name,
-            source_id=group_player_id,
+            source_id=self.mass.player_queues.queue_id_for(group_player_id),
             queue_session_id=self.stream.session_id,
             custom_data={
                 "ugp_player_id": group_player_id,
@@ -787,13 +787,14 @@ class UniversalGroupPlayer(PlayerProtocol):
         if self.stream is None or (group_player := self.player) is None:
             return []
         group_player_id = group_player.player_id
+        group_queue_id = self.mass.player_queues.queue_id_for(group_player_id)
         # use state properties (not raw attributes) to account for protocol propagation.
         # The group no longer holds a member once its stream has ended, but a member that
         # still plays the end of it still has the group as its source.
         return [
             member
             for member in self.mass.players.iter_group_members(group_player)
-            if group_player_id in (member.active_group, member.active_source)
+            if member.active_group == group_player_id or member.active_source == group_queue_id
         ]
 
     def _members_playback_state(self, members: list[Player]) -> PlaybackState:

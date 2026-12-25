@@ -14,10 +14,8 @@ from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, 
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.streams.audio import (
-    MIN_CROSSFADE_DURATION,
-    StreamsAudio,
-)
+from music_assistant.constants import MIN_CROSSFADE_DURATION
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo

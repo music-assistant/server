@@ -11,6 +11,7 @@ track that is mixed with its neighbours is cut from its `MixedTrack`, as a file 
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
 import time
 from collections import deque
@@ -41,6 +42,11 @@ HLS_CODECS: Final = (ContentType.FLAC,)
 PLAYLIST_NAME: Final[str] = "index.m3u8"
 INIT_SEGMENT_NAME: Final[str] = "init.mp4"
 SEGMENT_SUFFIX: Final[str] = ".m4s"
+# the query by which the init segment and the segments of a stream name the position it starts at
+START_QUERY: Final[str] = "start"
+# the query by which the playlist url of an item names the round of a repeat it plays in, 0 for
+# the first play of the item in its load
+ROUND_QUERY: Final[str] = "round"
 
 # Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is a whole
 # number of frames, and a fragment of the encode. A segment is answered once all of its audio
@@ -59,6 +65,12 @@ KEPT_SECONDS: Final[int] = 30
 
 # Seconds between two looks at whether a player still waits for a segment that is held.
 _HOLD_CHECK_INTERVAL: Final[float] = 0.5
+
+# Seconds a segment may wait for its audio before a debug line tells. That is half of the 10
+# seconds a Sonos speaker waits for a segment: a segment that waits longer leaves the speaker
+# little time to fetch it. A seek past what a source at playback pace delivered waits about this
+# long by design, as the source opens there and the new encode makes two segments first.
+_SLOW_SEGMENT_SECONDS: Final[float] = 5
 
 # Seconds an encode waits for a request of the next segment before it ends. A player that
 # plays asks for one every segment; one that pauses asks for nothing, and gets a new encode
@@ -254,7 +266,10 @@ class HlsStream:
         frames: int,
         head_start: int,
         source_read_out: Callable[[], bool],
+        name: str,
+        logger: logging.Logger,
         realtime: bool = False,
+        start_position: int = 0,
     ) -> None:
         """
         Initialize the stream, on the first request for it.
@@ -265,13 +280,17 @@ class HlsStream:
         :param head_start: Seconds of audio the stream may send ahead at the first request for
             a segment, the start of its allowance (see `ALLOWANCE_RATE`).
         :param source_read_out: Reports whether the source of the item was read to its end.
+        :param name: Name of the item, for the log.
+        :param logger: Logger for a segment that waits long for its audio.
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, a request never waits for an encode to
             make the segments before its own, and a new encode answers its first segment once
             it made the one after it as well.
+        :param start_position: The position in the item the stream starts at, in seconds.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        self.start_position = start_position
         self.encode_format = encode_format_of(output_format)
         self.frames = frames
         self.segment_seconds = REALTIME_SEGMENT_SECONDS if realtime else SEGMENT_SECONDS
@@ -294,6 +313,8 @@ class HlsStream:
         self.audio_end: int | None = None
         self._audio_end_frame = 0
         self._source_read_out = source_read_out
+        self._name = name
+        self._logger = logger
         self._head_start = head_start
         self._kept: dict[int, bytes] = {}
         self._run: _EncodeRun | None = None
@@ -322,6 +343,9 @@ class HlsStream:
     def playlist(self) -> str:
         """Return the playlist of the stream, which lists the segments of its declared length."""
         rate = self.output_format.sample_rate
+        # the parts of a stream that starts further in name that start: the next play of an
+        # item that repeats itself can have a stream of its own while the player reads this one
+        query = f"?{START_QUERY}={self.start_position}" if self.start_position else ""
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
@@ -329,11 +353,11 @@ class HlsStream:
             "#EXT-X-MEDIA-SEQUENCE:0",
             "#EXT-X-PLAYLIST-TYPE:VOD",
             "#EXT-X-INDEPENDENT-SEGMENTS",
-            f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}"',
+            f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}{query}"',
         ]
         for index in range(self.segment_count):
             frames = min(self.segment_frames, self.frames - index * self.segment_frames)
-            lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}"]
+            lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}{query}"]
         lines.append("#EXT-X-ENDLIST")
         return "\n".join(lines) + "\n"
 
@@ -483,6 +507,8 @@ class HlsStream:
             return await self._end_segment(index)
         if self._closed or not connected():
             return None
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         until = index
         run = self._run
         if run is None or not run.next_segment <= index < run.next_segment + self._run_reach:
@@ -509,6 +535,15 @@ class HlsStream:
             if run.next_segment <= index or not isinstance(err, Exception):
                 raise
         if (kept := self._kept.get(index)) is not None:
+            if (waited := loop.time() - started) >= _SLOW_SEGMENT_SECONDS:
+                self._logger.debug(
+                    "Segment %s of %s of %s waited %.1f seconds for its audio (%s bytes)",
+                    index,
+                    self.segment_count,
+                    self._name,
+                    waited,
+                    len(kept),
+                )
             return kept
         # the encode ended before the segment
         await self._end_run()

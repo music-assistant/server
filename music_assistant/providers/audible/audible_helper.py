@@ -20,6 +20,7 @@ import audible
 import audible.exceptions
 import audible.register
 from audible import AsyncClient
+from audible.client import raise_for_status
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -392,7 +393,12 @@ class AudibleHelper:
         return result[0] if result else 0
 
     async def set_last_position(
-        self, asin: str, pos: int, media_type: MediaType = MediaType.AUDIOBOOK
+        self,
+        asin: str,
+        pos: int,
+        media_type: MediaType = MediaType.AUDIOBOOK,
+        *,
+        lookup_acr: bool = True,
     ) -> None:
         """
         Report last position to Audible.
@@ -400,6 +406,7 @@ class AudibleHelper:
         :param asin: The content ID (audiobook or podcast episode).
         :param pos: Position in seconds.
         :param media_type: The type of media (audiobook or podcast episode).
+        :param lookup_acr: Whether to request a license to obtain an uncached content reference.
         """
         if not asin or asin == "error" or pos <= 0:
             return
@@ -407,9 +414,10 @@ class AudibleHelper:
         try:
             position_ms = pos * 1000
 
-            # Try to get ACR from cache first
             acr = self._acr_cache.get((asin, media_type))
             if not acr:
+                if not lookup_acr:
+                    return
                 stream_details = await self.get_stream(asin=asin, media_type=media_type)
                 acr = stream_details.data.get("acr")
 
@@ -421,6 +429,7 @@ class AudibleHelper:
                 "put",
                 f"lastpositions/{asin}",
                 body={"acr": acr, "asin": asin, "position_ms": position_ms},
+                response_callback=raise_for_status,
             )
 
             self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)

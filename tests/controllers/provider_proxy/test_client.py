@@ -22,17 +22,9 @@ from .conftest import DIRECT_BODY, PROXIED_BODY, Answer, wait_for_registration
 if TYPE_CHECKING:
     from .conftest import ManualClock, Rig
 
-NOT_REGISTERED = Answer(
-    401,
-    {},
-    {
-        "error": "invalid_client",
-        "error_description": "The client is not registered; register it again",
-    },
-)
-NOT_ALLOWED = Answer(
-    401, {}, {"error": "invalid_client", "error_description": "The client is not allowed"}
-)
+REFUSAL = {"error": "invalid_client", "error_description": "Worded for people, free to change"}
+NOT_REGISTERED = Answer(401, {}, {**REFUSAL, "reason": "not_registered"})
+REVOKED = Answer(401, {}, {**REFUSAL, "reason": "revoked"})
 
 
 def _stored_identity(rig: Rig) -> dict[str, Any]:
@@ -180,7 +172,7 @@ async def test_revoked_stops_for_good(rig: Rig) -> None:
     """A revoked key is remembered: no new key, no more requests to the proxy, after a restart too."""
     await rig.register()
     first_id = _stored_client_id(rig)
-    rig.proxy.token_answers.append(NOT_ALLOWED)
+    rig.proxy.token_answers.append(REVOKED)
     assert await rig.get_json("/api/get") == DIRECT_BODY
     assert await rig.get_json("/api/get") == DIRECT_BODY
     assert rig.counters() == {"fallback_revoked": 2}

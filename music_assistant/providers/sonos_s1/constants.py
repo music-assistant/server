@@ -72,6 +72,9 @@ PLAYBACK_STATE_MAP = {
 SONOS_STATE_PLAYING = "PLAYING"
 SONOS_STATE_TRANSITIONING = "TRANSITIONING"
 
+# the uri scheme SoCo plays a stream with when it starts it as radio
+RADIO_URI_SCHEME = "x-rincon-mp3radio"
+
 POLL_INTERVAL = 5
 # A speaker that reports TRANSITIONING carries no usable transport state (the coordinator of a
 # group that is still forming reports it for several seconds), so that report is discarded. It is

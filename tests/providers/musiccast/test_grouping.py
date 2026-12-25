@@ -365,13 +365,15 @@ async def test_standby_leader_powered_on_for_own_zone(network: MusicCastNetwork)
     ("input_list", "expected_input", "rejected"),
     [
         pytest.param(["server", "audio2", "audio1"], "audio2", False, id="first-non-net-source"),
+        pytest.param(["server", "spotify", "tuner"], "tuner", False, id="tuner-is-non-net"),
+        pytest.param(["server", "tuner", "audio1"], "audio1", False, id="tuner-last"),
         pytest.param(["server", "spotify"], "server", True, id="no-non-net-source"),
     ],
 )
 async def test_zone_switch_fallback_source(
     network: MusicCastNetwork, input_list: list[str], expected_input: str, rejected: bool
 ) -> None:
-    """An invalid switch source falls back to the first non-net source, or fails."""
+    """An invalid switch source falls back to the default of the setting, or fails."""
     network.config_values[CONF_PLAYER_SWITCH_SOURCE_NON_NET] = "spotify"
     zone2 = _zone(network, "A___zone2")
     zone2.zone_data.input_list = input_list
@@ -381,3 +383,31 @@ async def test_zone_switch_fallback_source(
         await network.player("A___main")._handle_zone_grouping(zone2)
 
     assert zone2.zone_data.input == expected_input
+    entries = {x.key: x for x in await network.player("A___zone2").get_config_entries()}
+    switch_source = entries.get(CONF_PLAYER_SWITCH_SOURCE_NON_NET)
+    assert (None if switch_source is None else switch_source.default_value) == (
+        None if rejected else expected_input
+    )
+
+
+def _zone_on_main_sync(network: MusicCastNetwork) -> None:
+    _zone(network, "A___zone2").zone_data.input = "main_sync"
+
+
+@pytest.mark.parametrize(
+    ("setup", "player_id"),
+    [
+        pytest.param(_zone_on_main_sync, "A___zone2", id="zone-switches-input"),
+        pytest.param(_main_in_group, "B___main", id="main-leaves-network-group"),
+    ],
+)
+async def test_ungroup_leaves_the_group_of_main(
+    network: MusicCastNetwork, setup: Callable[[MusicCastNetwork], None], player_id: str
+) -> None:
+    """A zone leaves main_sync by switching input, a main leaves the network group it is in."""
+    setup(network)
+
+    await network.player(player_id).ungroup()
+
+    assert not _zone(network, player_id).is_client
+    assert _zone(network, "A___main").musiccast_group == [_zone(network, "A___main")]

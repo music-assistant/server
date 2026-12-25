@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import gc
 import logging
 import os
 import platform
@@ -23,6 +24,7 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.models.plugin import PluginProvider
 
 from .helpers import (
+    GarbageCollectionTimer,
     LogErrorCounter,
     collect_memory_stats,
     collect_object_census,
@@ -44,7 +46,7 @@ CONF_CPU_PROFILE_INTERVAL = "cpu_profile_interval"
 CONF_TRACEMALLOC_ENABLED = "tracemalloc_enabled"
 CONF_ACTION_RUN_CPU_PROFILE = "action_run_cpu_profile"
 
-REPORT_FORMAT_VERSION = 2
+REPORT_FORMAT_VERSION = 3
 LAG_MONITOR_INTERVAL = 0.5
 RECORDER_INTERVAL = 10
 # 24 hours of history at the 10 second sample interval (roughly 1-2 MB of memory)
@@ -65,9 +67,9 @@ class ProfilerProvider(PluginProvider):
     Plugin provider that continuously records performance diagnostics.
 
     While loaded it runs a lightweight flight recorder, an event-loop lag
-    monitor and event/error counters, plus (optional) periodic CPU profile
-    windows. All collected data is aggregated into a shareable report via
-    the `profiler/report` API command.
+    monitor, a garbage collection timer and event/error counters, plus
+    (optional) periodic CPU profile windows. All collected data is aggregated
+    into a shareable report via the `profiler/report` API command.
     """
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
@@ -141,6 +143,7 @@ class ProfilerProvider(PluginProvider):
         self._events_since_sample = 0
         self._errors_at_last_sample = 0
         self._log_counter = LogErrorCounter()
+        self._gc_timer = GarbageCollectionTimer()
         self._last_cpu_profile: dict[str, Any] | None = None
         self._cpu_profile_running = False
         self._tracemalloc_prev: tracemalloc.Snapshot | None = None
@@ -153,6 +156,7 @@ class ProfilerProvider(PluginProvider):
         """Start all measurements once the provider is fully loaded."""
         await super().loaded_in_mass()
         logging.getLogger().addHandler(self._log_counter)
+        gc.callbacks.append(self._gc_timer.on_collection)
         self._unsubscribe_events = self.mass.subscribe(self._on_mass_event)
         self._unregister_api = self.mass.register_api_command(
             "profiler/report", self.get_report, required_scope=Scope.SYSTEM_MANAGE
@@ -194,6 +198,8 @@ class ProfilerProvider(PluginProvider):
             self._unsubscribe_events()
             self._unsubscribe_events = None
         logging.getLogger().removeHandler(self._log_counter)
+        if self._gc_timer.on_collection in gc.callbacks:
+            gc.callbacks.remove(self._gc_timer.on_collection)
         if yappi.is_running():
             yappi.stop()
         yappi.clear_stats()
@@ -215,9 +221,10 @@ class ProfilerProvider(PluginProvider):
         Generate the full diagnostics report (also written to the profiler storage folder).
 
         :param markdown: Return the report as markdown text instead of a JSON object.
-        :param include_object_census: Include a census of all live Python objects by type.
-            This walks the entire object heap, which can stall the server for several
-            seconds on large installations - only use this when hunting a memory leak.
+        :param include_object_census: Include a census of the live Python objects by type,
+            without the objects the server froze at its start. This walks the entire object
+            heap, which can stall the server for several seconds on large installations - only
+            use this when hunting a memory leak.
         :param recorder_minutes: Minutes of flight-recorder history to include (1-1440).
         """
         report = await self._build_report(include_object_census, recorder_minutes)
@@ -287,6 +294,7 @@ class ProfilerProvider(PluginProvider):
                 "lag_max_ms_1min": round(max(lag_samples), 2) if lag_samples else None,
                 "lag_max_ms_since_load": round(self._lag_max_since_load, 2),
             },
+            "garbage_collection": self._gc_timer.summarize(),
             "asyncio_tasks": collect_task_stats(asyncio.all_tasks(self.mass.loop)),
             "events": {
                 "total_since_load": sum(self._event_counts.values()),
@@ -361,6 +369,7 @@ class ProfilerProvider(PluginProvider):
                 round(sum(lag_samples) / len(lag_samples), 2) if lag_samples else 0.0
             ),
             "loop_lag_max_ms": round(self._lag_window_max, 2),
+            "gc_pause_max_ms": self._gc_timer.take_window_max_ms(),
             "asyncio_tasks": len(asyncio.all_tasks(self.mass.loop)),
             "tracked_tasks": len(self.mass._tracked_tasks),
             "tracked_timers": len(self.mass._tracked_timers),

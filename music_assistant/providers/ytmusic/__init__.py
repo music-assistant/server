@@ -1070,6 +1070,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_mixed_for_you",
                 provider=self.instance_id,
                 icon="mdi:shuffle-variant",
+                enabled_by_default=True,
             )
         )
         return rows
@@ -1094,11 +1095,16 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             # building model objects from the raw payload is CPU-bound; run off the event loop
             folders: list[RecommendationFolder] = []
             for section in recommendations:
+                if not section.get("title"):
+                    # an untitled home section has no name or id to show it under
+                    self.logger.debug("Skipping untitled home section: %s", section)
+                    continue
                 folder = RecommendationFolder(
                     name=section["title"],
                     item_id=f"{self.instance_id}_{section['title']}",
                     provider=self.instance_id,
                     icon=determine_recommendation_icon(section["title"]),
+                    enabled_by_default=False,
                 )
                 for recommended_item in section.get("contents", []):
                     if not recommended_item:
@@ -1325,7 +1331,10 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if description := album_obj.get("description"):
             album.metadata.description = unquote(description)
         if "isExplicit" in album_obj:
-            album.metadata.explicit = album_obj["isExplicit"]
+            # the page of an explicit album flags only its tracks
+            album.metadata.explicit = album_obj["isExplicit"] or any(
+                track.get("isExplicit") for track in album_obj.get("tracks") or ()
+            )
         if album_artists := album_obj.get("artists"):
             album.artists = UniqueList(
                 [
@@ -1569,7 +1578,8 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             "skip": ["translated_subs", "dash"],
             "player_client": ["web_music"],
         }
-        # Login checks and brand accounts need the webpage and config that fast skips.
+        # Login checks and brand accounts need the webpage that fast skips.
+        # Fast keeps the client config, without it yt-dlp gets web_music formats without a URL.
         # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
         if (
             self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
@@ -1577,7 +1587,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             and self._yt_user is None
         ):
             youtube_args |= {
-                "player_skip": ["webpage", "configs", "initial_data"],
+                "player_skip": ["webpage", "initial_data"],
                 "fetch_pot": ["never"],
                 "formats": ["missing_pot"],
             }

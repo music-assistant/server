@@ -420,6 +420,29 @@ def test_parse_album_type_is_language_independent(
     assert album.album_type == album_type
 
 
+@pytest.mark.parametrize(
+    ("page_flag", "track_flags", "explicit"),
+    [
+        (False, [False, True], True),
+        (False, [False, False], False),
+        (False, None, False),
+        (True, None, True),
+    ],
+)
+def test_parse_album_is_explicit_when_a_track_is(
+    provider: YoutubeMusicProvider,
+    page_flag: bool,
+    track_flags: list[bool] | None,
+    explicit: bool,
+) -> None:
+    """An explicit album whose page carries no badge is explicit by its tracks."""
+    album_obj: dict[str, Any] = {"title": "Test", "isExplicit": page_flag}
+    if track_flags is not None:
+        album_obj["tracks"] = [{"title": "Song", "isExplicit": flag} for flag in track_flags]
+
+    assert provider._parse_album(album_obj, "MPREb_test").metadata.explicit is explicit
+
+
 def test_parse_album_with_null_artists(provider: YoutubeMusicProvider) -> None:
     """An album whose artists value is None parses without artists instead of crashing."""
     album = provider._parse_album({"title": "Test", "artists": None}, "MPREb_test")
@@ -1100,7 +1123,7 @@ async def test_late_stream_does_not_overwrite_reconfigured_cookie(
 
 
 FAST_ARGS = {
-    "player_skip": ["webpage", "configs", "initial_data"],
+    "player_skip": ["webpage", "initial_data"],
     "fetch_pot": ["never"],
     "formats": ["missing_pot"],
 }

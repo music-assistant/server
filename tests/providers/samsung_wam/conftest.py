@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from music_assistant.providers.samsung_wam.player import WamPlayer
-from tests.common import scheduled_call
+from tests.common import scheduled_call, use_queue_id_binding
 
 MAC_ADDRESS = "AA:BB:CC:00:00:02"
 LEADER_MAC = "AA:BB:CC:00:00:01"
@@ -65,6 +65,7 @@ def player(speaker: MagicMock) -> WamPlayer:
     mass.player_queues.stop = AsyncMock()
     mass.player_queues.resume = AsyncMock()
     mass.player_queues.get.return_value = SimpleNamespace(queue_id="kitchen")
+    use_queue_id_binding(mass.player_queues)
     mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma/single/kitchen.flac")
     # background tasks are recorded by name and not run
     mass.started_tasks = []

@@ -32,6 +32,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.player import DeviceInfo
+from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.queue_item import QueueItem
 
@@ -43,9 +44,12 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.constants import (
     CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
+    CONF_AUTOPLAY_ENABLED,
     PLAYBACK_START_TIMEOUT,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
+from music_assistant.controllers.webserver.websocket_client import QUEUE_EVENTS
 from music_assistant.helpers.loop_watchdog import LoopWatchdog
 from music_assistant.helpers.util import load_provider_module
 from music_assistant.mass import MusicAssistant
@@ -62,7 +66,6 @@ if TYPE_CHECKING:
     import pytest
     from music_assistant_models.config_entries import PlayerConfig, ProviderConfig
     from music_assistant_models.event import MassEvent
-    from music_assistant_models.player import Player as PlayerState
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.provider import ProviderManifest
 
@@ -142,9 +145,10 @@ class ScenarioError(Exception):
 
 
 class Event(NamedTuple):
-    """An event the server emitted."""
+    """An event the server emitted, as a client gets it."""
 
     type: EventType
+    # a queue event names the queue by the id of its player
     object_id: str | None
 
 
@@ -194,6 +198,9 @@ class FakeProtocol(PlayerProtocol):
         # how long the protocol takes to release what it holds when it is detached, on the
         # clock, as one that closes a connection to its device; a test sets it
         self.detach_time = 0.0
+        # the member that leads on when this leader hands its own queue over, by protocol id;
+        # its first member when None. A test sets it
+        self.picked_leader: str | None = None
         # whether the protocol exists only while attached, like a browser session
         self._attr_session_only = device.session_only
         self._device = device
@@ -297,7 +304,22 @@ class FakeProtocol(PlayerProtocol):
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
-        """Handle a set members command; a device that joins leaves the group it was in."""
+        """
+        Handle a set members command; a device that joins leaves the group it was in.
+
+        A leader that removes only itself keeps leading its group, unless it can hand its
+        session over (a test turns can_hand_over_session on): it then steps out of the session,
+        which plays on for its members. One that hands its own queue over (a test turns
+        hands_over_own_queue on) steps out the same way, for the member it picks to lead on.
+        """
+        if (
+            (self.can_hand_over_session or self.hands_over_own_queue)
+            and player_ids_to_remove == [self.protocol_id]
+            and not player_ids_to_add
+            and len(self._attr_group_members) > 1
+        ):
+            self._step_out_of_session()
+            return
         for protocol_id in player_ids_to_add or []:
             for leader in cast("FakePlayerProvider", self.provider)._protocols.values():
                 if leader is not self and protocol_id in leader._attr_group_members:
@@ -314,6 +336,62 @@ class FakeProtocol(PlayerProtocol):
     async def on_remove(self) -> None:
         """Drop this object from its provider, which then finds the device again as a new one."""
         cast("FakePlayerProvider", self.provider)._protocols.pop(self.protocol_id, None)
+
+    def _step_out_of_session(self) -> None:
+        """
+        Step out of the session this leader plays, which plays on for its members.
+
+        Each member reports that it plays the session's media on its own, at the session's
+        position; the leader reports that it is idle, without members. A leader that hands its
+        own queue over has the member of picked_leader lead the others, and moves the queue of
+        its player to the player of that member.
+        """
+        protocols = cast("FakePlayerProvider", self.provider)._protocols
+        members = [
+            protocols[protocol_id]
+            for protocol_id in self._attr_group_members
+            if protocol_id != self.protocol_id and protocol_id in protocols
+        ]
+        for member in members:
+            member._set_reported(
+                playback_state=PlaybackState.PLAYING,
+                current_media=self._attr_current_media,
+                elapsed_time=self._attr_elapsed_time,
+                elapsed_time_last_updated=self._attr_elapsed_time_last_updated,
+            )
+        leads_on: FakeProtocol | None = None
+        if self.hands_over_own_queue:
+            leads_on = next(
+                (member for member in members if member.protocol_id == self.picked_leader),
+                members[0],
+            )
+            leads_on._set_reported(
+                group_members=leads_on._members_without(
+                    dict.fromkeys(member.protocol_id for member in members), []
+                )
+            )
+        self._apply(
+            "set_members",
+            None,
+            [self.protocol_id],
+            group_members=[],
+            playback_state=PlaybackState.IDLE,
+            current_media=None,
+        )
+        for member in members:
+            member.update_state()
+        if leads_on is not None:
+            self._hand_own_queue_to(leads_on)
+
+    def _hand_own_queue_to(self, member: FakeProtocol) -> None:
+        """Move the queue of this protocol's player to the player of a member, which plays it."""
+        queues = self.mass.player_queues
+        assert self.player is not None
+        assert member.player is not None
+        queue_id = queues.queue_id_for(self.player.player_id)
+        member_queue_id = queues.queue_id_for(member.player.player_id)
+        with queues.changing_hands(queue_id, member_queue_id):
+            queues.move_playing_queue(queue_id, member_queue_id)
 
     def _report_members(self, members: Iterable[str], removed: Iterable[str]) -> None:
         """Report the group without the removed members, the way the device reports it."""
@@ -491,9 +569,13 @@ class Scenario:
         self._server: contextlib.AsyncExitStack | None = None
 
     async def start(self) -> None:
-        """Boot the server."""
+        """Boot the server, with Autoplay off unless the scenario stored a value for it."""
         self._patches.enter_context(self._patch_environment())
         await self._boot()
+        # no scenario is about Autoplay, and a queue that tops itself up changes what they check
+        config = self.mass.config
+        if config.get_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED) is None:
+            config.set_raw_core_config_value("player_queues", CONF_AUTOPLAY_ENABLED, False)
 
     async def close(self) -> None:
         """
@@ -679,7 +761,7 @@ class Scenario:
         self._set_power(control, powered)
         await self.settle()
 
-    async def play(self, player_id: str) -> None:
+    async def play(self, player_id: str, uri: str = TEST_TRACK_URI) -> None:
         """
         Play a track on a player through its queue, the way a client does.
 
@@ -688,11 +770,13 @@ class Scenario:
         plays, and raises ScenarioError when it does not get there. The clock runs while the
         player gets there, at most PLAYBACK_START_TIMEOUT.
 
-        :param player_id: ID of the player, which is the id of its queue.
+        :param player_id: ID of the player.
+        :param uri: What to play instead of the track, such as a station a test lets the test
+            music provider serve.
         """
         if self.mass.get_provider(MUSIC_PROVIDER) is None:
             await self.mass.config._create_provider_instance(MUSIC_PROVIDER, {})
-        task = await self.command(self.mass.player_queues.play_media(player_id, TEST_TRACK_URI))
+        task = await self.command(self.mass.player_queues.play_media(player_id, uri))
         # a group reports the state of its leader after a debounce, so let the clock run for it
         limit = self._clock.now + PLAYBACK_START_TIMEOUT
         while not task.done() and (due := _next_timer()) is not None and due <= limit:
@@ -904,11 +988,29 @@ class Scenario:
 
     def player(self, player_id: str) -> PlayerState | None:
         """
-        Return the state of a player as clients see it.
+        Return the state of a player as the server holds it.
+
+        A queue it plays goes by the id of the queue; player_as_sent() gives the state as a
+        client gets it.
 
         :param player_id: ID of the player.
         """
         return self.mass.players.get_player_state(player_id)
+
+    def player_as_sent(self, player_id: str) -> PlayerState | None:
+        """
+        Return the state of a player as the API sends it to a client.
+
+        A queue it plays (the active source, the source of the current media) goes by the id of
+        its player, as the queue is listed in the source list.
+
+        :param player_id: ID of the player.
+        """
+        if (state := self.player(player_id)) is None:
+            return None
+        with api_output_context(self.mass, None):
+            sent = state.to_dict()
+        return PlayerState.from_dict(sent)
 
     async def player_config(self, player_id: str) -> PlayerConfig | None:
         """
@@ -947,28 +1049,31 @@ class Scenario:
         await self.mass.config.async_save()
         return _mentions(json.loads(self._settings_file.read_text()), text)
 
-    def queue(self, queue_id: str) -> PlayerQueue | None:
+    def queue(self, player_id: str) -> PlayerQueue | None:
         """
         Return the queue of a player.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player (also a legacy one), or of its queue.
         """
-        return self.mass.player_queues.get(queue_id)
+        return self.mass.player_queues.get(player_id)
 
-    async def saved_queue(self, queue_id: str) -> list[str] | None:
+    async def saved_queue(self, player_id: str) -> list[str] | None:
         """
-        Return the URIs of the saved items of a queue, None when none were ever saved.
+        Return the URIs of the saved items of the queue of a player, None when none were saved.
 
         The saved items are what the queue is restored from after a restart; a queue that never
         held an item has none. A pending (debounced) save is written first.
 
-        :param queue_id: ID of the queue, which is the id of its player.
+        :param player_id: ID of the player, or of its queue. For a player that goes, take the
+            id of its queue while the player is there: the server forgets it at a restart.
         """
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(player_id)
         self.mass.cancel_timer(f"save_queue_cache_{queue_id}")
-        await self.mass.player_queues._save_queue_to_cache(queue_id)
+        await queues._save_queue_to_cache(queue_id)
         items = await self.mass.cache.get(
             queue_id,
-            provider=self.mass.player_queues.domain,
+            provider=queues.domain,
             category=CACHE_CATEGORY_PLAYER_QUEUE_ITEMS,
         )
         if items is None:
@@ -984,7 +1089,8 @@ class Scenario:
         transitions; other events are all listed.
 
         :param event_types: Only return events of these types (all when omitted).
-        :param object_id: Only return events for this object (player id, queue id, ...).
+        :param object_id: Only return events for this object, such as a player (also the events
+            of its queue).
         """
         result: list[Event] = []
         for event in self._events:
@@ -1148,7 +1254,10 @@ class Scenario:
 
     def _on_event(self, event: MassEvent) -> None:
         """Capture an event the server emitted."""
-        self._events.append(Event(event.event, event.object_id))
+        object_id = event.object_id
+        if object_id is not None and event.event in QUEUE_EVENTS:
+            object_id = self.mass.player_queues.player_id_for(object_id)
+        self._events.append(Event(event.event, object_id))
         if event.event == EventType.PLAYER_REMOVED:
             self._removals.append((event.object_id, event.data))
         elif event.event == EventType.PLAYER_UPDATED:

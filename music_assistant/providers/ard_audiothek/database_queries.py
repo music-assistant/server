@@ -182,17 +182,6 @@ query Livestream($coreId: String!) {
 )
 
 
-show_length_query = gql("""
-query Show($showId: ID!, $filter: ItemFilter) {
-  show(id: $showId) {
-    items(filter: $filter) {
-      totalCount
-    }
-  }
-}
-""")
-
-
 show_query = gql(
     """
 query Show($showId: ID!, $first: Int, $offset: Int, $filter: ItemFilter) {

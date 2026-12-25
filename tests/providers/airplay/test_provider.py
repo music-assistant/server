@@ -33,7 +33,10 @@ from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import ENV_PYATV_DEBUG, AirPlayProvider
 from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
-from music_assistant.providers.airplay_receiver import airplay_receiver_ports
+from music_assistant.providers.airplay_receiver import (
+    airplay_receiver_mdns_host,
+    airplay_receiver_ports,
+)
 
 INSTANCE_ID = "airplay"
 START_UNIX_MS = 1_750_000_000_000
@@ -1066,6 +1069,7 @@ async def test_build_cli_args_none_falls_back_to_daemon_readiness() -> None:
 RECEIVER_INSTANCE_ID = "airplay_receiver"
 RECEIVER_PLAYER_ID = "player_garage"
 HOST_IPS = ("192.168.1.10", "172.30.32.1")
+SERVER_ID = "85f3f4b7c0ffee00"
 
 
 def _receiver_filter_provider(
@@ -1093,6 +1097,7 @@ def _receiver_filter_provider(
 
     prov = AirPlayProvider.__new__(AirPlayProvider)
     prov.mass = MagicMock()
+    prov.mass.server_id = SERVER_ID
     prov.logger = logging.getLogger("test.airplay.provider")
     prov.mass.config.get.return_value = provider_configs
     prov.mass.config.get_player_value.side_effect = get_player_value
@@ -1130,9 +1135,11 @@ def _discovery_info(
     addresses: list[str],
     port: int | None = 7123,
     properties: dict[str, str] | None = None,
+    server: str | None = None,
 ) -> MagicMock:
     """Build a minimal mdns service info stand-in for the receiver filter."""
     info = MagicMock()
+    info.server = server
     info.parsed_addresses.return_value = addresses
     info.port = port
     info.decoded_properties = properties or {}
@@ -1221,6 +1228,33 @@ async def test_own_receiver_filtered_by_running_instance_port() -> None:
 
     with _patch_host_ips():
         assert await prov._is_own_airplay_receiver("Renamed Receiver", info) is True
+
+
+async def test_own_receiver_filtered_by_host_name_while_host_addresses_change() -> None:
+    """A receiver announced under this server's host name is ours, whatever the host IPs."""
+    prov = _receiver_filter_provider(_receiver_config())
+    # the address enumeration misses the advertised address, e.g. right after a link flap
+    info = _discovery_info(
+        ["192.168.1.187"],
+        properties={"model": "ShairportSync"},
+        server=airplay_receiver_mdns_host(SERVER_ID).upper(),
+    )
+
+    with _patch_host_ips():
+        assert await prov._is_own_airplay_receiver("Garage | Music Assistant", info) is True
+
+
+async def test_receiver_of_another_server_not_filtered_by_host_name() -> None:
+    """The receiver of another Music Assistant server on the network stays usable."""
+    prov = _receiver_filter_provider(_receiver_config())
+    info = _discovery_info(
+        ["192.168.1.55"],
+        properties={"model": "ShairportSync"},
+        server=airplay_receiver_mdns_host("0123456789abcdef"),
+    )
+
+    with _patch_host_ips():
+        assert await prov._is_own_airplay_receiver("Garage | Music Assistant", info) is False
 
 
 async def test_same_name_receiver_on_other_host_not_filtered() -> None:

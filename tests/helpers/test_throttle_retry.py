@@ -31,6 +31,7 @@ from music_assistant.helpers.throttle_retry import (
     set_request_priority,
     throttle_with_retries,
     with_request_priority,
+    without_rate_limit_waits,
 )
 
 
@@ -638,6 +639,106 @@ class TestLongWaits:
         # only our own short backoff was slept, not the long cooldown
         assert fake_clock.now < MAX_WAIT_TIME
         assert provider.throttler.cooldown_remaining == pytest.approx(3600 - fake_clock.now)
+
+
+class TestWithoutRateLimitWaits:
+    """Within without_rate_limit_waits a call fails on a rate limit instead of waiting it out."""
+
+    @pytest.mark.parametrize("priority", [RequestPriority.NORMAL, RequestPriority.HIGH])
+    async def test_rate_limited_call_gives_up_and_holds_back_the_others(
+        self, provider: FakeProvider, fake_clock: FakeClock, priority: RequestPriority
+    ) -> None:
+        """A 429 fails the call without a retry and closes the gate for the other callers."""
+        provider.set_side_effects([RateLimited("rate limited", backoff_time=20), "ok"])
+        with (
+            request_priority(priority),
+            without_rate_limit_waits(),
+            pytest.raises(RetriesExhausted) as exc_info,
+        ):
+            await provider.api_call("ok")
+        assert provider.call_count == 1
+        assert fake_clock.sleeps == []
+        assert exc_info.value.translation_key == "rate_limited"
+        assert isinstance(exc_info.value.__cause__, RateLimited)
+        assert provider.throttler.cooldown_remaining == pytest.approx(20)
+
+        # outside the block a call waits the cooldown out again
+        assert await provider.api_call("ok") == "ok"
+        assert fake_clock.now == pytest.approx(20)
+
+    async def test_rate_limit_without_retry_after_holds_back_for_the_backoff(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """Without a Retry-After the gate closes for the backoff a retry would have waited."""
+        provider.set_side_effects([RateLimited("rate limited"), "ok"])
+        with without_rate_limit_waits(), pytest.raises(RetriesExhausted):
+            await provider.api_call("ok")
+        assert provider.call_count == 1
+        # initial_backoff 4
+        assert provider.throttler.cooldown_remaining == pytest.approx(4)
+
+    async def test_rate_limit_message_without_a_cooldown_gives_up(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """An error with the rate limit message gives up as well, without holding others back."""
+        budget_wait = ResourceTemporarilyUnavailable(
+            "budget used up", backoff_time=30, translation_key=RateLimited.translation_key
+        )
+        provider.set_side_effects([budget_wait, "ok"])
+        with without_rate_limit_waits(), pytest.raises(RetriesExhausted) as exc_info:
+            await provider.api_call("ok")
+        assert provider.call_count == 1
+        assert fake_clock.sleeps == []
+        assert is_rate_limit_error(exc_info.value)
+        assert provider.throttler.cooldown_remaining == 0
+
+    async def test_other_temporary_errors_are_still_retried(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """A temporary error that is no rate limit is retried as usual."""
+        provider.set_side_effects([ResourceTemporarilyUnavailable("expired", backoff_time=1), "ok"])
+        with without_rate_limit_waits():
+            assert await provider.api_call("ok") == "ok"
+        assert provider.call_count == 2
+
+    @pytest.mark.parametrize("priority", [RequestPriority.NORMAL, RequestPriority.HIGH])
+    async def test_call_fails_on_a_short_cooldown_without_reaching_the_api(
+        self, provider: FakeProvider, fake_clock: FakeClock, priority: RequestPriority
+    ) -> None:
+        """A cooldown another caller armed fails the call right away instead of holding it."""
+        provider.throttler.set_cooldown(5)
+        with (
+            request_priority(priority),
+            without_rate_limit_waits(),
+            pytest.raises(RetriesExhausted) as exc_info,
+        ):
+            await provider.api_call("ok")
+        assert provider.call_count == 0
+        assert fake_clock.now == 0
+        assert exc_info.value.translation_key == "rate_limited"
+        assert provider.throttler.cooldown_remaining == 5
+
+    async def test_gate_fails_on_a_short_cooldown(self, fake_clock: FakeClock) -> None:
+        """The gate raises on any cooldown instead of waiting it out."""
+        throttler = ThrottlerManager(rate_limit=1, period=10)
+        throttler.set_cooldown(5)
+        with without_rate_limit_waits(), pytest.raises(RateLimited) as exc_info:
+            async with throttler.acquire():
+                pytest.fail("a request went out during a cooldown")
+        assert exc_info.value.backoff_time == 5
+        assert fake_clock.now == 0
+
+    async def test_background_work_waits_as_usual(
+        self, provider: FakeProvider, fake_clock: FakeClock
+    ) -> None:
+        """A low priority call waits out a cooldown and retries a rate limit as usual."""
+        provider.throttler.set_cooldown(5)
+        provider.set_side_effects([RateLimited("rate limited", backoff_time=2), "ok"])
+        with request_priority(RequestPriority.LOW), without_rate_limit_waits():
+            assert await provider.api_call("ok") == "ok"
+        assert provider.call_count == 2
+        # the cooldown, then initial_backoff 4 with up to 10% jitter
+        assert 9.0 <= fake_clock.now <= 9.4
 
 
 class TestSetRateLimit:

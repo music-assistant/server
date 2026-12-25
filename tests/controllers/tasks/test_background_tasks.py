@@ -767,11 +767,17 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
         return SimpleNamespace(name="Test playlist", access=None)
 
     async def fake_handle_add_playlist_tracks(
-        db_playlist_id: str | int, uris: list[str], user_id: str | None
+        db_playlist_id: str | int,
+        uris: list[str],
+        user_id: str | None,
+        parent_uri: str | None,
+        known_items: object,
     ) -> None:
         assert db_playlist_id == "42"
         assert uris == ["spotify://track/1", "spotify://track/2"]
         assert user_id == "user-123"
+        assert parent_uri == "spotify://playlist/3"
+        assert known_items is None
         handler_called.set()
 
     monkeypatch.setattr(playlist_controller, "get_library_item", fake_get_library_item)
@@ -789,6 +795,7 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     task = await playlist_controller.add_playlist_tracks(
         "42",
         ["spotify://track/1", "spotify://track/2"],
+        "spotify://playlist/3",
     )
 
     await handler_called.wait()
@@ -871,13 +878,13 @@ async def test_schedule_provider_sync_registers_scheduled_background_tasks(
         "provider_name": "Spotify",
         "media_type": "artist",
     }
-    assert artists_task.schedule == TaskSchedule.hourly(every=12)
+    assert artists_task.schedule == TaskSchedule.hourly(every=24)
     assert artists_task.next_run is not None
     assert artists_task.allow_retry is True
 
     assert albums_task.translation_key == "background_task.sync_provider_albums"
     assert albums_task.metadata["media_type"] == "album"
-    assert albums_task.schedule == TaskSchedule.hourly(every=12)
+    assert albums_task.schedule == TaskSchedule.hourly(every=24)
 
     with pytest.raises(InvalidDataError):
         tasks_controller.get_task(music._get_sync_task_id(provider, MediaType.TRACK))
@@ -1076,7 +1083,7 @@ async def test_genre_scan_queues_managed_background_task(
     maintenance_hour, maintenance_minute = local_clock_time_to_utc(4, 0)
     maintenance_schedule = TaskSchedule.daily(hour=maintenance_hour, minute=maintenance_minute)
     genre_controller = GenreController(mass_minimal)
-    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[]))
+    mass_minimal.music = cast("Any", SimpleNamespace(active_sync_tasks=[], domain="music"))
     monkeypatch.setattr(genre_controller, "_bulk_scan_unmapped_genres", AsyncMock(return_value=3))
 
     result = await genre_controller.scan_mappings()
@@ -1111,6 +1118,7 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         provider="library",
         uri="artist://library/123",
         metadata=SimpleNamespace(last_refresh=0),
+        provider_mappings=[SimpleNamespace(in_library=True)],
     )
 
     async def fake_update_metadata(item: object, force_refresh: bool = False) -> object:

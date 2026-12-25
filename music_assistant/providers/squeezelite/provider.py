@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from aioslimproto.server import SlimServer
 from music_assistant_models.config_entries import ConfigEntry
@@ -291,11 +292,13 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         A stop from a protocol-only device stops only that device, which then leaves the
         Sendspin session of its bridge. A client that plays for its Sendspin bridge acts on
-        the player that leads its Sendspin group.
+        the player that leads its Sendspin group. A level a device that has its volume on
+        its own protocol tells itself is taken over, and nothing is sent back.
 
         :param command: The CLI command as received from the client.
-        :raises NotImplementedError: For any other command, an unknown player and a stop
-            from a protocol-only device, so aioslimproto handles it for that client alone.
+        :raises NotImplementedError: For any other command, an unknown player, a stop from
+            a protocol-only device and a pause of a client that plays nothing, so
+            aioslimproto handles it for that client alone.
         """
         if (
             not command.player_id
@@ -307,6 +310,12 @@ class SqueezelitePlayerProvider(PlayerProvider):
         match command.command, arg:
             case ("play", _) | ("mode", "play") | ("pause", "0"):
                 player_cmd = self.mass.players.cmd_play
+            # a WiiM may send a pause of its own once it is back after it lost its connection,
+            # while the group it belongs to plays on without it
+            case ("pause", "1") | ("mode", "pause") if (
+                cast("SqueezelitePlayer", protocol).client.state == SlimPlayerState.STOPPED
+            ):
+                raise NotImplementedError
             case ("pause", "1") | ("mode", "pause"):
                 player_cmd = self.mass.players.cmd_pause
             case ("pause", None):
@@ -319,6 +328,19 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 # it most likely switched to another source: its Sendspin bridge would
                 # otherwise put its stream right back
                 self.bridge_manager.stop_streaming(protocol.protocol_id)
+                raise NotImplementedError
+            case ("mixer", "volume"):
+                level = command.args[1] if len(command.args) > 1 else None
+                # a device that has its volume on its own protocol tells every change of
+                # level here: a volume command in answer makes it read the level back,
+                # which undoes a change made in between
+                squeezelite_player = cast("SqueezelitePlayer", protocol)
+                if (
+                    isinstance(level, int)
+                    and level >= 0
+                    and squeezelite_player.take_reported_volume(level, command.sender_address)
+                ):
+                    return
                 raise NotImplementedError
             case _:
                 raise NotImplementedError

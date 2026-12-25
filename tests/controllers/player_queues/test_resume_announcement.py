@@ -13,6 +13,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     import pytest
@@ -30,7 +31,7 @@ def _controller(
     duration: int = 200,
 ) -> tuple[PlayerQueuesController, PlayerQueue]:
     """Build a controller with one queue item and a configurable player announce flag."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Player 1", available=True, items=1
     )

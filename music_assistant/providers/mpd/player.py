@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_PASSWORD,
     PlaybackQuality,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
 from music_assistant.models.setup_flow import SetupFlowError
 
@@ -277,7 +278,10 @@ class MPDPlayer(PlayerProtocol):
             self._attr_setup_reason = None
             self._attr_device_info.model = f"MPD {client.mpd_version}"
             self.logger.info("Connected to MPD at %s:%s", self.host, self.port)
-            self._idle_task = self.mass.create_task(self._idle_loop())
+            # a task keeps the context it is created in: what MPD reports is handled as the
+            # server, not as the user whose command or settings change connected it
+            with system_auth_context():
+                self._idle_task = self.mass.create_task(self._idle_loop())
             await self._sync_state(status)
             self.update_state()
 

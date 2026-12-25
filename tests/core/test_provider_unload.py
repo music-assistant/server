@@ -178,6 +178,8 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
     bedroom_id = scenario.single_player(bedroom).player_id
     office_id = scenario.single_player(office).player_id
     await scenario.play(bedroom_id)
+    bedroom_queue_id = scenario.mass.player_queues.queue_id_for(bedroom_id)
+    assert await scenario.saved_queue(bedroom_queue_id)
     await scenario.disable(office_id)
     detached = _record_detach(kitchen, kitchen_audio, bedroom, office)
 
@@ -200,7 +202,7 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
         assert stored_protocols == ["ap_kitchen"]
         assert scenario.player(bedroom_id) is None
         # the queue of a player that is gone for good goes with it
-        assert await scenario.saved_queue(bedroom_id) is None
+        assert await scenario.saved_queue(bedroom_queue_id) is None
     else:
         assert stored_players == sorted([kitchen_id, bedroom_id, office_id])
         assert stored_protocols == sorted(
@@ -209,7 +211,7 @@ async def test_unload_of_a_player_provider_detaches_its_protocols(
         bedroom_state = scenario.player(bedroom_id)
         assert bedroom_state is not None
         assert not bedroom_state.available
-        assert await scenario.saved_queue(bedroom_id)
+        assert await scenario.saved_queue(bedroom_queue_id)
 
 
 class _TeardownProvider(PlayerProvider):

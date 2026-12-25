@@ -34,7 +34,6 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -42,6 +41,7 @@ from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import bare_queue_controller
 from tests.controllers.streams.transition_rig import install_lossless_mixer
 
 if TYPE_CHECKING:
@@ -216,6 +216,7 @@ class SlotRig:
         mass.get_provider.side_effect = lambda instance, **_kwargs: (
             self.provider if instance == INSTANCE else None
         )
+        mass.metadata.musicbrainz = None
         mass.providers = [self.provider]
         mass.music.providers = []
         mass.config.get_raw_core_config_value.side_effect = lambda _core, _key, default: default
@@ -227,7 +228,7 @@ class SlotRig:
         mass.streams.audio_analysis.get_audio_analysis = AsyncMock(return_value=None)
         mass.streams.source_normalizes_audio.return_value = False
         mass.players.get_player.return_value.fake_paused = False
-        self.queues = PlayerQueuesController.__new__(PlayerQueuesController)
+        self.queues = bare_queue_controller()
         self.queues.mass = mass
         self.queues.logger = MagicMock()
         self.queues._queue_data = {}
@@ -391,9 +392,11 @@ class SlotRig:
 
     async def transfer_to(self, target_id: str) -> None:
         """
-        Hand the playing queue over to another player with the queue's own transfer.
+        Move the playing queue to another player with the queue's own transfer.
 
-        :param target_id: The queue of the player the items move to.
+        The other player holds the playing queue afterwards, in a session that has not started.
+
+        :param target_id: The player the queue moves to, which has a queue of that id until then.
         """
         self.queues._queue_data[target_id] = PlayerQueueData(
             queue=PlayerQueue(
@@ -407,6 +410,7 @@ class SlotRig:
             offline_by_power_control=False,
             fake_paused=False,
             extra_data={},
+            active_source=None,
         )
         self.mass.players.get_playback_locks = lambda *_player_ids: nullcontext()
         self.mass.players._handle_cmd_stop = AsyncMock()

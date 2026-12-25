@@ -18,6 +18,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ImageType
 from music_assistant_models.errors import (
     ActionUnavailable,
@@ -38,8 +39,12 @@ from music_assistant_models.unique_list import UniqueList
 from PIL import Image, ImageDraw
 
 from music_assistant.constants import CONF_LOG_LEVEL
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.providers.playlist_metadata import PlaylistMetadataProvider
-from music_assistant.providers.playlist_metadata.ai import _fit_title, _format_template
+from music_assistant.providers.playlist_metadata.ai import KIND_COVER, _fit_title, _format_template
 from music_assistant.providers.playlist_metadata.ai_constants import (
     CONF_ACTION_PREVIEW,
     CONF_ACTION_REGENERATE,
@@ -353,7 +358,8 @@ async def test_artwork_that_can_not_be_shown_is_not_kept(
     assert _engine_calls(provider) == 1
     images = list(playlist.metadata.images or [])
     assert images[0].provider == INSTANCE_ID
-    assert images[1] == broken_cover
+    # an image that can only 404 is not left in the metadata at all
+    assert broken_cover not in images
 
 
 async def test_the_cover_is_returned_in_front_of_the_other_images(
@@ -364,16 +370,17 @@ async def test_the_cover_is_returned_in_front_of_the_other_images(
         side_effect=FileNotFoundError("Invalid image reference")
     )
     broken_cover = _image("/data/playlist_art/234_1791525935.jpg", provider="builtin")
-    playlist = _smart_playlist(images=[broken_cover])
+    fanart = MediaItemImage(type=ImageType.FANART, path="fanart.jpg", provider="spotify")
+    playlist = _smart_playlist(images=[broken_cover, fanart])
     await _metadata(provider, playlist)
     cover = playlist.image
 
     metadata = await provider.get_playlist_metadata(playlist)
 
     assert metadata is not None
-    assert list(metadata.images or [])[:2] == [cover, broken_cover]
+    assert list(metadata.images or [])[:2] == [cover, fanart]
     playlist.metadata.update(metadata)
-    assert list(playlist.metadata.images or []) == [cover, broken_cover]
+    assert list(playlist.metadata.images or []) == [cover, fanart]
 
 
 async def test_service_artwork_is_kept(provider: PlaylistMetadataProvider) -> None:
@@ -704,6 +711,28 @@ async def test_changed_smart_playlist_rules_make_a_new_cover_and_description(
     assert _text_calls(provider) == 2
     assert playlist.image != first
     assert playlist.metadata.description == DESCRIPTION
+
+
+async def test_the_worker_reads_the_rules_as_the_server(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """Work a user's request queued is done for the whole home, not as that user."""
+    readers: list[User | None] = []
+
+    async def read_rules(_playlist_id: str) -> dict[str, Any]:
+        readers.append(get_current_user())
+        return SMART_RULES
+
+    _mass(provider).get_provider("smart_playlist").get_smart_playlist_rules = read_rules
+    playlist = _smart_playlist()
+    _register(provider, playlist)
+
+    with user_auth_context(User(user_id="user-a", username="a", role=UserRole.USER)):
+        provider._ai._enqueue(playlist, KIND_COVER)
+    await _settle(provider)
+
+    assert readers
+    assert all(reader is None for reader in readers)
 
 
 async def test_refresh_passes_do_not_overlap(provider: PlaylistMetadataProvider) -> None:
@@ -1228,6 +1257,34 @@ async def test_the_cleanup_keeps_covers_in_use_and_removes_orphans(
     assert not orphan.exists()
     # written moments ago, so possibly not stored in the library yet
     assert fresh_orphan.exists()
+
+
+async def test_the_cleanup_drops_playlist_art_the_builtin_provider_refuses(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A stored builtin image that can only 404 is taken off the playlist it fronts."""
+    leftover = MediaItemImage(
+        type=ImageType.THUMB,
+        path="/data/playlist_art/234_1791525935.jpg",
+        provider="builtin",
+    )
+    cover = _image("ai_234_abc.jpg", provider=INSTANCE_ID)
+    Path(provider._images_dir, cover.path).write_bytes(b"cover")
+    playlist = _smart_playlist(images=[leftover, cover])
+    fresh = _smart_playlist(images=[leftover, cover])
+    mass = _mass(provider)
+    mass.music.playlists.iter_library_items = MagicMock(return_value=_async_iter([playlist]))
+    mass.music.playlists.get_library_item = AsyncMock(return_value=fresh)
+    mass.music.playlists.update_item_in_library = AsyncMock()
+    mass.get_provider("builtin").resolve_image = AsyncMock(
+        side_effect=FileNotFoundError("Invalid image reference")
+    )
+
+    await provider._cleanup_stale_images()
+
+    mass.music.playlists.update_item_in_library.assert_awaited_once()
+    stored = mass.music.playlists.update_item_in_library.await_args.args[1]
+    assert list(stored.metadata.images or []) == [cover]
 
 
 async def test_refreshes_soon_after_loading(tmp_path: Path) -> None:

@@ -70,6 +70,7 @@ from music_assistant.providers.universal_group.player import UniversalGroupPlaye
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -1830,6 +1831,7 @@ class TestMemberStream:
         )
         member.set_active_output_protocol("ap_m1")
         mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        mass.room_correction.playing_profile.return_value = None
         mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
             "ap_m1": "left",
             "m1": "right",
@@ -1873,7 +1875,7 @@ class TestMemberStream:
         assert [plan.output_details.source_channel for plan in plans] == [AudioChannel.FL]
 
 
-class _MemberQueue:
+class _MemberQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play action is the real decorated one."""
 
     mass: MusicAssistant

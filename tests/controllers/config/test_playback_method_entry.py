@@ -21,6 +21,7 @@ from music_assistant.constants import (
 )
 from music_assistant.providers.alexa import AlexaPlayer
 from music_assistant.providers.amplipi.player import AmpliPiZonePlayer
+from music_assistant.providers.samsung_wam.player import WamPlayer
 from music_assistant.providers.sonos.player import SonosPlayer
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
 from music_assistant.providers.universal_group.constants import UGP_PREFIX
@@ -207,14 +208,11 @@ async def test_method_specific_entries_depend_on_the_playback_method(
     entries = await _protocol_entries(
         mass_minimal, {*features, PlayerFeature.GAPLESS_PLAYBACK}, domain="dlna"
     )
-    continuous = PlaybackMethod.CONTINUOUS.value
 
+    # radio stations and live sources carry their titles with every playback method
     icy_metadata = _entry(entries, CONF_ENABLE_ICY_METADATA)
     assert icy_metadata is not None
-    assert (icy_metadata.depends_on, icy_metadata.depends_on_value) == (
-        CONF_PLAYBACK_METHOD,
-        continuous,
-    )
+    assert icy_metadata.depends_on is None
     crossfade = _entry(entries, CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key)
     assert crossfade is not None
     assert (crossfade.depends_on, crossfade.depends_on_value, crossfade.depends_on_value_not) == (
@@ -244,8 +242,8 @@ async def test_method_specific_entries_depend_on_the_playback_method(
             {
                 "track_by_track": "This player gets one stream from Music Assistant that "
                 "carries every track.",
-                "player_queue": 'Only available with "Allow legacy clients" switched off in '
-                "the Sendspin settings.",
+                "player_queue": 'Only available with "Allow older Sendspin devices and apps" '
+                "switched off in the Sendspin settings.",
             },
         ),
         (
@@ -293,6 +291,7 @@ async def test_disabled_methods_explain_why(
     ("domain", "protocol_class", "features"),
     [
         ("sonos", SonosPlayer, QUEUE_FEATURES),
+        ("samsung_wam", WamPlayer, NO_QUEUE_FEATURES),
         ("amplipi", AmpliPiZonePlayer, NO_QUEUE_FEATURES),
         ("alexa", AlexaPlayer, NO_QUEUE_FEATURES),
     ],

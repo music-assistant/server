@@ -971,3 +971,42 @@ async def test_pending_refresh_does_not_reconnect_an_unloaded_player() -> None:
 
     player._device_connect.assert_not_awaited()
     assert player.device is None
+
+
+def test_listed_formats_are_the_http_formats_other_than_video_and_images() -> None:
+    """The formats a renderer lists come once each, without video, images or other protocols."""
+    device = _mock_device(
+        sink_protocol_info=[
+            "http-get:*:audio/flac:*",
+            "http-get:*:audio/L16;rate=44100;channels=2:DLNA.ORG_PN=LPCM",
+            "http-get:*:audio/flac:DLNA.ORG_PN=FLAC",
+            "http-get:*:application/vnd.apple.mpegurl:*",
+            "rtsp-rtp-udp:*:audio/wav:*",
+            "http-get:*:video/mp4:*",
+            "http-get:*:image/jpeg:*",
+            "http-get:*:audio/wav",
+        ]
+    )
+
+    assert _player(device).listed_formats == [
+        "application/vnd.apple.mpegurl",
+        "audio/L16;rate=44100;channels=2",
+        "audio/flac",
+    ]
+
+
+async def test_the_formats_a_renderer_lists_are_logged() -> None:
+    """The formats a renderer lists are logged when it reports them."""
+    player = _player(_mock_device(sink_protocol_info=["http-get:*:audio/wav:*"]))
+    player.mass.create_task = MagicMock()  # type: ignore[method-assign]
+    player.logger = MagicMock()
+    service = MagicMock()
+    service.service_id = "urn:upnp-org:serviceId:ConnectionManager"
+    state_variable = MagicMock()
+    state_variable.name = "SinkProtocolInfo"
+
+    player._handle_event(service, [state_variable])
+
+    player.logger.debug.assert_called_once_with(
+        "%s lists these formats: %s", player.display_name, "audio/wav"
+    )

@@ -27,6 +27,7 @@ from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 FIRST = "spotify--first"
 SECOND = "spotify--second"
@@ -65,7 +66,7 @@ def _controller(resolved: MediaItemType) -> PlayerQueuesController:
 
     :param resolved: The item each uri or mapping of a play request resolves to.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = Mock()
     ctrl.mass.get_provider = Mock(side_effect=_loaded_provider)

@@ -6,19 +6,21 @@ The proxy's side of the contract is its `docs/INTERFACE.md`.
 
 ## Switch
 
-The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). There is no config entry: the address decides, and a change takes a restart.
+The controller is active when `PROXY_BASE_URL` in `constants.py` holds the address of the hosted proxy, or when the `MASS_PROVIDER_PROXY_URL` environment variable names one (for developers). `PROXY_BASE_URL` holds that address, so the proxy is active on every install, and the environment variable names another proxy in its place. There is no config entry: the address decides, and a change takes a restart.
 
-While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started. `PROXY_BASE_URL` is empty, so for now the proxy is active only when a developer names one.
+The address is the proxy's issuer exactly as written, without a trailing slash or a path, because the install signs its token requests for that address.
+
+While inactive, the shared http sessions get no middleware, no key is made, nothing is stored and no timer or request is started.
 
 ## Package layout
 
-- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the counters and the diagnostics.
-- `routes.py`: the routing table, the match of a request against it, and the rewrite of a request to the proxy.
+- `controller.py`: `ProviderProxyController`, reachable as `mass.provider_proxy`. Holds the middleware of the shared sessions and the proxy-only middlewares, decides per answer of the proxy what happens, and keeps the circuit breakers, the budget wait, the share of the budget background work may spend, the counters and the diagnostics.
+- `routes.py`: the routing table with the proxy's miss cost of each route, the match of a request against it, and the rewrite of a request to the proxy.
 - `aggregate.py`: the aggregate's evidence, the query built from it, and the answer read from the proxy.
 - `client.py`: the install's account with the proxy: the stored key, its registration and the tokens.
 - `identity.py`: the key itself and the assertions signed with it.
 - `breaker.py`: the circuit breaker.
-- `constants.py`: the switch, timeouts, waits and breaker settings.
+- `constants.py`: the switch, timeouts, waits, the budget share of background work and breaker settings.
 
 ## How a request goes through the proxy
 
@@ -47,7 +49,7 @@ The routing table `ROUTES` in `routes.py` names these:
 | --- | --- | --- |
 | `lrclib` | Lyrics lookups at `lrclib.net/api/get` | A lookup at a custom LRCLIB address, which is another host |
 | `lastfm` | Last.fm recommendation lookups at `ws.audioscrobbler.com/2.0/` (charts, tag and country lists, similar artists and tracks, an artist's top tracks and tags), without the app's `api_key`, which the proxy replaces by its own | A lookup of a user's own listening data (with a `user` parameter), and the scrobbler, which signs its requests and sends them as `POST` |
-| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client_key`) |
+| `fanarttv` | Artist and album artwork at `webservice.fanart.tv/v3/music/`, without the app's `api-key`, which the proxy replaces by its own | A lookup with the user's own fanart.tv key (`client-key`) |
 | `theaudiodb` | Artist, album and track lookups and name searches at `www.theaudiodb.com/api/v2/json/`, without the app's `X-API-KEY`, which the proxy replaces by its own | A name search for a name with a `%`, `/` or `\` in it |
 | `applemusic` | Apple Music catalog requests at `api.music.apple.com/v1/catalog/`, without the app's developer token in `Authorization`, which the proxy replaces by its own | A request with the user's `Music-User-Token`, and everything outside the catalog: the account's library and stations under `/v1/me/`, stream assets, playback, licenses and the check of the developer token |
 | `archive` | Internet Archive searches at `archive.org/advancedsearch.php` and item metadata at `archive.org/metadata/` | The files themselves, audio included, at `/download/` and `/serve/` |
@@ -86,6 +88,10 @@ A used-up budget is respected, not bypassed: going directly with a key all insta
 
 The wait holds back only the requests the proxy would serve. `ProxyBudgetUsedUpError` is a `ResourceTemporarilyUnavailable` with the wait as its `backoff_time` and the message of a rate limit, which names a wait of more than a minute, but not a `RateLimited`: `throttle_with_retries` backs off or gives up on that one call and sets no cooldown, so the provider's throttler does not hold back its other calls.
 
+Background work may spend half of the budget, so it never uses up what user requests need: 30 points a minute (`BACKGROUND_POINTS_PER_MINUTE`, half the budget's 60) and, saved up for a burst, at most 150 points (`BACKGROUND_MAX_SAVED_POINTS`, half the proxy's reserve of 300). The controller keeps that share in memory as a bucket that starts full. Only a request that leads a fetch from the provider costs points, at the proxy's price for its route (`miss_cost` in the routing table). A background request takes that price from the bucket before it is sent, and gets it back when the proxy answered it from its cache (`X-Cache` `HIT`) or refused it before any fetch (a 400, 401, 404 or 429). A stale answer and a request that failed (a 5xx, a timeout) keep their points: the proxy charges a fetch it led whatever becomes of it, and also answers with a stale copy or an error after one that failed. When the bucket holds too little, the request is refused without asking the proxy, with `ProxyBudgetUsedUpError` and a wait until the bucket holds enough, at most 10 seconds; this starts no budget wait. `throttle_with_retries` sits that wait out before it tries again. A provider whose background lookup gets no retry (fanart.tv, TheAudioDB and Last.fm have none, LRCLIB gives background work a single attempt) wraps its request method with `wait_for_background_share`, which repeats a background call held back for at most `MAX_WAIT_TIME` until it answers: its lookup would otherwise fail, and leave the item without that provider's data until its next refresh. User requests are never held back or counted by the share. The share counts the proxy's price for an established key: the proxy does not report what it charged, so the higher price it can ask of a new key in its first days is not counted.
+
+A background aggregate takes 12 points, the most one costs, and keeps one per answer it holds, as it does not say which of them it fetched, or all 12 when it failed. A refused aggregate costs nothing, as MA then looks the item up itself, while a refused lookup of another route fails. So an aggregate takes points only while the bucket keeps 120 of them for the other lookups afterwards (`BACKGROUND_POINTS_KEPT_FROM_AGGREGATES`, one minute's refill short of the full bucket); held back, it is no answer, as during the budget wait.
+
 Two kinds of circuit breaker stop asking the proxy while it fails, so no request pays a timeout first: one for the proxy as a whole and one per route. Each opens after three failures in a row, then lets one request try after a pause of a minute, which doubles with each failed try up to 15 minutes. A success closes it. Each request counts once, after its answer is known; requests that waited for the same failed token request count as one failure. Real requests drive them: the proxy's health endpoints are not public.
 
 ## Requests only the proxy may answer
@@ -102,8 +108,8 @@ While the proxy is active, Spotify's shared client makes the try for user action
 
 Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|album|track}` with the MusicBrainz mirror's answers for one item: the proxy runs MA's own lookup order against the mirror, through its cache, and returns each answer unchanged under the request MA would have made. `ProviderProxyController.aggregate` asks for it; the MusicBrainz provider uses it.
 
-- The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value the proxy would refuse is left out, so a bad tag never has the whole query refused. Background work adds `priority=low`, a forced refresh `refresh=1`.
-- An album also gets the first page of its release group's releases, which MA's "single official digital edition" rule reads.
+- The query holds the item's evidence (`AggregateEvidence`): its MusicBrainz id, up to three service URLs, and the barcodes and release group of an album or the ISRCs of a track, in the order MA's own lookup uses them, plus the domains of the install's streaming providers. A value MA can tell the proxy would refuse, such as a malformed barcode, is left out; a query the proxy refuses anyway costs only that item its aggregate. Background work adds `priority=low`, a forced refresh `refresh=1`.
+- An album also gets the first page of its release group's releases, which MA's "single official digital edition" rule reads. An album opened by its MusicBrainz release id asks without that page (`listing=0`), as that open reads only the release.
 - The MusicBrainz client asks for the aggregate lazily, on the first request within a lookup that MA's own cache does not answer and that the aggregate is built from: a lookup of the item's evidence (a URL, an album's barcode or release group, a track's ISRC) or the details of its own MusicBrainz id. MA's other requests, such as a name search, never ask for it. The client serves every request the aggregate holds from it, through `@use_cache` and without a throttler slot (`MusicBrainzAPIClient.aggregate_scope`). A request it lacks goes to the mirror as before, except in the two playback fallbacks: they only take what the aggregate and MA's own cache hold, so a user's wait never gains a mirror request. MA's checks decide every mapping as they did; the aggregate only spares requests. Its summary per service is only logged.
 - While the proxy is inactive, no aggregate is asked for and every lookup runs as before.
 
@@ -111,7 +117,7 @@ Besides relaying single requests, the proxy answers `GET /v1/aggregate/{artist|a
 | --- | --- |
 | 200, a version 1 aggregate of the kind asked | Used; a `retry_after` in it starts or extends the budget wait as a 429 does |
 | 200 that can not be read | MA looks the item up itself (`fallback_invalid`), with one warning until a restart |
-| 400 | MA looks items up itself until a restart (one warning): a bug on one side |
+| 400 | MA looks the item up itself (`fallback_refused`): usually one item with a value the proxy does not take. Ten in a row (`AGGREGATE_REFUSALS_TO_STOP`), without a 200 between them, are a bug on one side: MA then looks items up itself until a restart (one warning) |
 | 401, or a 400 naming the `authorization` header | A new token and one more try; refused again: MA looks the item up itself, and it counts towards the aggregate's breaker |
 | 404 | The proxy does not serve aggregates: MA looks items up itself for an hour |
 | 429 | As for any request above; MA looks the item up itself |
@@ -131,10 +137,10 @@ A missing or unreadable block counts as no identity, so a new key is made. That 
 
 - Registration happens once per key and proxy, a random part of ten minutes after the key is made, so a release does not register every install at once. Until then routed requests go directly. A failed registration is tried again after an hour (or the proxy's longer `Retry-After`) plus a random part of half an hour. There is never more than one registration scheduled or running, as the proxy allows only five an hour per address.
 - The token lives in memory only and is renewed a minute before it expires; concurrent requests share one token request.
-- `/token` answering "not registered" registers the same key again at once. "Not allowed" means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
+- A `/token` refusal is read by its `reason` field, not by its text. `not_registered` registers the same key again at once. `revoked` means the proxy revoked the key: that is stored, and requests go directly from then on, also after a restart, until another proxy address is used. Any other refusal pauses token requests for the proxy's `Retry-After`; without one for a minute after a 429 or 5xx, and for 15 minutes after anything else.
 
 The controller logs neither the key, the token nor the proxy's address, and the diagnostics report holds none of them.
 
 ## Diagnostics
 
-The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers and the budget wait, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.
+The `core.provider_proxy` section of the diagnostics report shows whether the proxy is active, whether the default address is used, whether the key is registered or revoked, whether a token is held, the breakers, the budget wait and the points left of the share of background work, and per route whether it is refused or not served and its counters: the `X-Cache` answers (`hit`, `miss`, `stale`), `budget_limited`, `background_share_limited` for each background request the share held back, and `fallback_<reason>` for each request that went directly. The `aggregate` section shows the same for the aggregate, counting `complete` and `incomplete` answers instead of `X-Cache` answers. The counters start over at each restart.

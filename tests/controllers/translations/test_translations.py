@@ -777,6 +777,7 @@ def _error_keys_of(package: str) -> list[tuple[str, str, str, int | None]]:
     owners = {
         "self.translation_owner": own,
         "translation_owner": own,
+        "self.queues.translation_owner": own,
         "self.mass.players.translation_owner": "core.players",
         "self.players.translation_owner": "core.players",
     }

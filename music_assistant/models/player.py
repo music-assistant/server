@@ -72,6 +72,7 @@ from music_assistant.constants import (
     CONF_PROTOCOL_DEFAULTS,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
+    OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SETUP_REASON_PROVIDER_NOT_INSTALLED,
 )
@@ -115,7 +116,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamMetadata
 
     from music_assistant import MusicAssistant
-    from music_assistant.controllers.players.audio_sources import AudioSourceSession
+    from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -804,14 +805,14 @@ class Player:
         # as we're explicitly setting it now
         self.mass.cancel_task(f"clear_active_protocol_{self.player_id}")
         if self._own_protocol is not None and protocol_id == self._own_protocol.protocol_id:
-            protocol_id = "native"  # Normalize to "native" for the native protocol
+            protocol_id = OUTPUT_PROTOCOL_NATIVE  # Normalize to "native" for the native protocol
         if protocol_id:
             self._last_output_protocol = protocol_id
         if self._active_output_protocol == protocol_id:
             return  # No change
         if protocol_id:
             protocol_name = protocol_id
-            if protocol_id == "native":
+            if protocol_id == OUTPUT_PROTOCOL_NATIVE:
                 protocol_name = "Native"
             elif protocol := self._protocols.get(protocol_id):
                 protocol_name = protocol.provider.name
@@ -886,7 +887,7 @@ class Player:
 
         :param output_protocol_id: Id of the output: "native" or the id of a protocol.
         """
-        if output_protocol_id == "native":
+        if output_protocol_id == OUTPUT_PROTOCOL_NATIVE:
             own = self._own_protocol
             return own if own and PlayerFeature.PLAY_MEDIA in own.supported_features else None
         return self._protocols.get(output_protocol_id)
@@ -902,7 +903,7 @@ class Player:
         active_protocol = self._active_output_protocol
         if (
             active_protocol
-            and active_protocol != "native"
+            and active_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(active_protocol))
         ):
             return protocol
@@ -1154,7 +1155,7 @@ class Player:
         own = self._own_protocol
         removed_ids = {protocol_id}
         if own is not None and own.protocol_id == protocol_id:
-            removed_ids.add("native")
+            removed_ids.add(OUTPUT_PROTOCOL_NATIVE)
         if self._active_output_protocol in removed_ids:
             self._active_output_protocol = None
         if self._last_output_protocol in removed_ids:
@@ -1207,6 +1208,31 @@ class Player:
             return PLAYER_CONTROL_NONE
         return control
 
+    def output_owns_volume(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the volume of the audio it renders.
+
+        It does when the volume control of that output is the output, or a bridge protocol
+        that rides on it.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.volume_control_for_output(output_protocol_id), output_protocol_id
+        )
+
+    def output_owns_mute(self, output_protocol_id: str) -> bool:
+        """
+        Return whether the given output itself handles the mute of the audio it renders.
+
+        The mute counterpart of :meth:`output_owns_volume`.
+
+        :param output_protocol_id: Id of the output protocol rendering the audio.
+        """
+        return self._control_is_of_output(
+            self.mute_control_for_output(output_protocol_id), output_protocol_id
+        )
+
     def get_control_protocol(self, control: str) -> PlayerProtocol | None:
         """
         Return the attached protocol a resolved power, volume or mute control stands for.
@@ -1255,6 +1281,15 @@ class Player:
         self._active_mass_source_expires_at = None
         self._active_mass_source = value
         self.update_state()
+
+    def forget_active_mass_source(self, *source_ids: str) -> None:
+        """
+        Forget the (last) active mass source when it is one of the given sources.
+
+        :param source_ids: The sources to forget, such as queues that moved to another player.
+        """
+        if self._active_mass_source is not None and self._active_mass_source in source_ids:
+            self.set_active_mass_source(None)
 
     @property
     def fake_paused(self) -> bool:
@@ -1549,7 +1584,7 @@ class Player:
             if PlayerFeature.PLAY_MEDIA in own.supported_features:
                 result.append(
                     OutputProtocol(
-                        output_protocol_id="native",
+                        output_protocol_id=OUTPUT_PROTOCOL_NATIVE,
                         name=own.provider.name,
                         protocol_domain=own.provider.domain,
                         priority=0,  # Native is always highest priority
@@ -1603,10 +1638,10 @@ class Player:
             # outputs keep their base reference even while not attached
             derived_from = (stored.get("values") or {}).get(CONF_UNDERLYING_PLAYER_ID)
             if derived_from and own is not None and derived_from == own.protocol_id:
-                derived_from = "native"
+                derived_from = OUTPUT_PROTOCOL_NATIVE
             result.append(
                 OutputProtocol(
-                    output_protocol_id="native" if is_native else protocol_id,
+                    output_protocol_id=OUTPUT_PROTOCOL_NATIVE if is_native else protocol_id,
                     name=protocol_domain.title(),
                     protocol_domain=protocol_domain,
                     priority=0
@@ -1656,7 +1691,7 @@ class Player:
                 protocol_domain=protocol.provider.domain,
                 priority=priorities[protocol.protocol_id],
                 derived_from=(
-                    "native"
+                    OUTPUT_PROTOCOL_NATIVE
                     if (underlying_id := protocol.underlying_protocol_id)
                     and underlying_id == own_id
                     else underlying_id
@@ -1865,7 +1900,7 @@ class Player:
         active_protocol = self._active_output_protocol
         if (
             active_protocol
-            and active_protocol != "native"
+            and active_protocol != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(active_protocol))
             and protocol.available_for_playback
             and feature in protocol.supported_features
@@ -1896,7 +1931,7 @@ class Player:
         preferred_conf = self.mass.config.get_player_value(
             self.player_id, CONF_PREFERRED_OUTPUT_PROTOCOL
         )
-        if preferred_conf and preferred_conf not in ("auto", "native"):
+        if preferred_conf and preferred_conf not in ("auto", OUTPUT_PROTOCOL_NATIVE):
             preferred = self._commandable_protocol(str(preferred_conf))
             if (
                 preferred is not None
@@ -1927,7 +1962,7 @@ class Player:
             return control
         # Availability is not checked - the named output is the one about to render.
         if (
-            output_protocol_id != "native"
+            output_protocol_id != OUTPUT_PROTOCOL_NATIVE
             and (protocol := self._protocols.get(output_protocol_id))
             and protocol is not self._own_protocol
             and feature in protocol.supported_features
@@ -1939,6 +1974,24 @@ class Player:
         if self._own_controls(feature):
             return PLAYER_CONTROL_NATIVE
         return PLAYER_CONTROL_NONE
+
+    def _control_is_of_output(self, control: str, output_protocol_id: str) -> bool:
+        """Return whether a resolved control is the given output or a bridge that rides on it."""
+        control_protocol = self.get_control_protocol(control)
+        output = (
+            self._own_protocol
+            if output_protocol_id == OUTPUT_PROTOCOL_NATIVE
+            else self._protocols.get(output_protocol_id)
+        )
+        if control_protocol is None or output is None:
+            return False
+        # A native control lives on the own protocol, so only that output owns it: an audio
+        # protocol rendering the audio has no way to reach it. A bridge (such as Sendspin
+        # over AirPlay) forwards its volume to the output it rides on.
+        return (
+            control_protocol is output
+            or control_protocol.underlying_protocol_id == output.protocol_id
+        )
 
     def _commandable_protocol(self, protocol_id: str) -> PlayerProtocol | None:
         """
@@ -2138,16 +2191,24 @@ class Player:
             for protocol in self._audio_protocols:
                 protocol_can_group_with |= self._collect_can_group_with(peers, protocol)
         groups = self._collect_groups(peers)
-        session = self.mass.players.get_audio_source_session(self.player_id)
+        session = self.mass.players.audio_sources.get(self.player_id)
         session_owner = self._shown_source_owner(session)
         followed_sessions = self._collect_followed_sessions(groups, synced_to)
         standing_sources = self._collect_standing_sources()
         input_sources = self._collect_input_sources()
         source_ids = {self._active_mass_source, own.active_source}
+        # the own queue is kept under its own id, the player's active source when nothing else
+        # is, and under the player's id, which its entry in the source list has
+        own_queue_id = self.mass.player_queues.queue_id_for(self.player_id)
         queues = {
-            queue_id: QueueSnapshot(queue=queue)
-            for queue_id in {self.player_id, *source_ids}
-            if queue_id is not None and (queue := self.mass.player_queues.get(queue_id))
+            source_id: QueueSnapshot(queue=queue)
+            for source_id in {self.player_id, own_queue_id, *source_ids}
+            if source_id is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    own_queue_id if source_id == self.player_id else source_id
+                )
+            )
         }
         source_ids.update(group.state.active_source for group in groups)
         if session is not None:
@@ -2197,6 +2258,7 @@ class Player:
             protocols=self._protocol_infos(),
             active_output_protocol=self._active_output_protocol,
             active_mass_source=self._active_mass_source,
+            own_queue_id=own_queue_id,
             fake_paused=self._fake_paused,
             fake_pause_ending=self._fake_pause_ending,
             sleep_timer_expires_at=self._sleep_timer_expires_at,
@@ -2327,6 +2389,8 @@ class Player:
                     group_protocol.is_active_session if group_protocol else False,
                     group_protocol.counts_in(self.player_id) if group_protocol else False,
                     group_player.state,
+                    is_device=group_protocol is not None
+                    and group_protocol.role != ProtocolRole.VIRTUAL,
                 )
             )
         return tuple(groups)
@@ -2364,7 +2428,7 @@ class Player:
             if (
                 parent_id
                 and parent_id != self.player_id
-                and (session := self.mass.players.get_audio_source_session(parent_id))
+                and (session := self.mass.players.audio_sources.get(parent_id))
             ):
                 sessions[parent_id] = session
         return sessions
@@ -2632,7 +2696,7 @@ class Player:
             playback_state != PlaybackState.PAUSED
             # while an output protocol renders the audio, MA owns playback and the
             # source the device reports for itself is overruled anyway
-            or self._active_output_protocol not in (None, "native")
+            or self._active_output_protocol not in (None, OUTPUT_PROTOCOL_NATIVE)
             or not self._external_source_active(own)
         ):
             self._external_pause_since = None
