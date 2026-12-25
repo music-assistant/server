@@ -175,8 +175,8 @@ class Result(Measuring):
         self._heard_at = 0.0
         # lets go of the hold that keeps the player's DSP live
         self._release_dsp_live: Callable[[], None] | None = None
-        # whether the player was grouped when the result was last sent
-        self._grouped = False
+        # why the player could not play the session when the result was last sent
+        self._unplayable: ErrorCode | None = None
         # set once a save ends the preview, the session closes then and takes no new preview
         self._saving = False
         self._unsubscribe: Callable[[], None] | None = None
@@ -324,7 +324,7 @@ class Result(Measuring):
             await self.end_preview()
             return
         self._require_state(RESULT_STATES)
-        self._require_alone()
+        self._require_playable()
         overrides = self._overrides(options)
         self._check_choice(variant, replace(self.options, **overrides))
         await self._play(variant, overrides)
@@ -622,7 +622,7 @@ class Result(Measuring):
         """Play the selected version, or off as saved, leaving later music alone when it cannot start."""
         variant = RoomCorrectionVariant.OFF if self._opened_off else self.selected
         try:
-            self._require_alone()
+            self._require_playable()
             self._check_choice(variant, self.options)
         except ActionUnavailable:
             return
@@ -645,18 +645,23 @@ class Result(Measuring):
         """Move to the result state and follow the player's grouping and playback from then on."""
         if self._unsubscribe is None:
             self._was_playing = self._player_playing()
-            self._grouped = self.grouped
-            if self._grouped:
-                self.error = ErrorCode.GROUPED_PLAYER
+            self._unplayable = self.unplayable_reason
+            if self._unplayable is not None:
+                self.error = self._unplayable
+            # a save of the output channels changes nothing the player reports
             self._unsubscribe = self.mass.subscribe(
                 self._on_player_event,
-                (EventType.PLAYER_UPDATED, EventType.PLAYER_DSP_APPLIED),
+                (
+                    EventType.PLAYER_UPDATED,
+                    EventType.PLAYER_DSP_APPLIED,
+                    EventType.PLAYER_CONFIG_UPDATED,
+                ),
                 self.player_id,
             )
         self._set_state(SessionState.RESULT)
 
     def _on_player_event(self, event: MassEvent) -> None:
-        """Follow the player while the result shows: when a switch is heard, grouping, new music."""
+        """Follow the player while the result shows: a heard switch, what it can play, new music."""
         if event.event == EventType.PLAYER_DSP_APPLIED:
             if self._switch_pending:
                 self._switch_pending = False
@@ -665,13 +670,14 @@ class Result(Measuring):
                     event.data, self._notify, task_id=f"room_correction_switch_{self.session_id}"
                 )
             return
-        if (grouped := self.grouped) != self._grouped:
-            self._grouped = grouped
-            if grouped:
-                # the streams of a group are not this player's alone, so the preview ends
-                self.error = ErrorCode.GROUPED_PLAYER
+        if (unplayable := self.unplayable_reason) != self._unplayable:
+            previous, self._unplayable = self._unplayable, unplayable
+            if unplayable is not None:
+                # the streams of a group are not this player's alone, and a 5.1 or 7.1 stream
+                # plays no correction, so the preview ends
+                self.error = unplayable
                 self.mass.create_task(self.end_preview())
-            elif self.error == ErrorCode.GROUPED_PLAYER:
+            elif self.error == previous:
                 self.error = None
             self._notify()
         started = (playing := self._player_playing()) and not self._was_playing

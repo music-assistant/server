@@ -726,6 +726,17 @@ class PlayerProtocol(ABC):
         """
         return None
 
+    def layout_channel_count(self) -> int | None:
+        """
+        Return the channel count of the 5.1 or 7.1 layout this protocol plays music in, or None.
+
+        That is the layout its output channels setting asks for when its playable formats list it
+        for the codec music goes out in, whoever it plays with (see
+        `StreamsAudio.requested_channel_count`). None for stereo.
+        """
+        channels = self.mass.streams.audio.requested_channel_count(self, self.output_codec)
+        return channels if channels > 2 else None
+
     def live_stream_head_start(self, codec: ContentType) -> float:
         """
         Return the seconds of silence a live stream in the given codec starts with for this player.

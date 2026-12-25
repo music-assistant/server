@@ -121,10 +121,23 @@ class PlayerControl(SessionBase):
         state = player.state
         return bool(state.synced_to or state.active_group or len(state.group_members) > 1)
 
-    def _require_alone(self) -> None:
-        """Raise while the player is grouped, when its streams are not the session's alone."""
+    @property
+    def unplayable_reason(self) -> ErrorCode | None:
+        """
+        Return why what the session plays cannot be heard on the player as it is set up now.
+
+        That is `grouped_player` while the player is grouped, when its streams are not the
+        session's alone, else the `unavailable_reason` the controller names for it. None while
+        it can be heard.
+        """
         if self.grouped:
-            raise api_error(ActionUnavailable, ErrorCode.GROUPED_PLAYER)
+            return ErrorCode.GROUPED_PLAYER
+        return self.controller.unavailable_reason(self.player_id)
+
+    def _require_playable(self) -> None:
+        """Raise with the `unplayable_reason` while there is one."""
+        if (reason := self.unplayable_reason) is not None:
+            raise api_error(ActionUnavailable, reason)
 
     @asynccontextmanager
     async def _playing(

@@ -89,7 +89,7 @@ class BlindCompare(Result):
             design options that differ from the result's.
         """
         self._require_state(RESULT_STATES)
-        self._require_alone()
+        self._require_playable()
         if (
             not isinstance(sounds, list)
             or len(sounds) != len(LABELS)
@@ -128,7 +128,7 @@ class BlindCompare(Result):
                     stages[key] = []
                     for _ in LABELS:
                         stages[key].append(await self._blind_stage(key))
-                self._require_alone()
+                self._require_playable()
                 self._require_unchanged(asked)
                 # both play as loud as the quieter of the two would once saved
                 loudness = min(self._level_db(key) + self.level_match_gain(key) for key in keys)
@@ -220,7 +220,7 @@ class BlindCompare(Result):
         if variant is not None:
             # a preview that is refused leaves the block running
             self._require_state(RESULT_STATES)
-            self._require_alone()
+            self._require_playable()
             self._check_choice(variant, replace(self.options, **self._overrides(options)))
             self._drop_block()
         self._preview_choices += 1
@@ -450,11 +450,11 @@ class BlindCompare(Result):
         self.mass.call_later(listened_at - now, self._notify_blind, task_id=task_id)
 
     def _on_player_event(self, event: MassEvent) -> None:
-        """Follow the player for the blind block: when a label is heard, grouping, playback."""
+        """Follow the player for the blind block: a heard label, what it can play, playback."""
         applied = event.event == EventType.PLAYER_DSP_APPLIED
         heard = applied and self._switch_pending
         was_playing = self._was_playing
-        if not applied and self.grouped and not self._grouped:
+        if not applied and self._unplayable is None and self.unplayable_reason is not None:
             self._drop_block()
         super()._on_player_event(event)
         if heard:
