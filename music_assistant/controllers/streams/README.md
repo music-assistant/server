@@ -1070,12 +1070,15 @@ stream in this order:
   LFE of the audio at 1.58 (`SUBWOOFER_LFE_GAIN`) and the low-passed sum of the main speakers
   at 0.5 each (`SUBWOOFER_BASS_GAIN`), which is the mono sum a subwoofer gets of a stereo
   stream and the LFE 10 dB above it. A channel the layout has no speaker for is silent, so the
-  sum holds the speakers of the layout. The sum passes two low-pass sections next to
+  sum holds the speakers of the layout. Of a mono or stereo source (`stereo_source=`) it holds
+  the front pair alone: every placement keeps the bass of such a source there, and what it
+  puts on the other speakers lies above 250 Hz. The sum passes two low-pass sections next to
   high-passed main speakers and one next to main speakers at full range. A subwoofer with a
-  crossover of its own gets the full range of a mono or stereo source (`stereo_source=`), and
+  crossover of its own gets the front pair of a mono or stereo source at its full range, and
   the sum of a 5.1 or 7.1 source through one section at 200 Hz
-  (`OWN_CROSSOVER_BASS_TOP_HZ`): the full range of five or seven speakers together would keep
-  its limiter busy. The level of the subwoofer follows as a gain.
+  (`OWN_CROSSOVER_BASS_TOP_HZ`), whatever the main speakers play: the full range of five or
+  seven speakers together would keep its limiter busy. The level of the subwoofer follows as
+  a gain.
 - The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
   speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
 - The pick of the channels of the speaker.
@@ -1086,9 +1089,21 @@ stream in this order:
   down.
 
 Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
-2.1 player plays of a stereo stream, at every setting of the crossover. The bass management
-setting above does nothing for a speaker of such a player, which splits its bass by the
-settings of its own crossover. Every speaker next to a subwoofer reports `alters_audio`.
+2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a
+DSP or a room correction of the player and while the limiter is idle: a filter of the DSP runs
+ahead of the mono sum in a stereo stream and behind the bass rule here. Of a stereo item on
+all speakers or upmixed it plays the same bass, within 0.3 dB below 200 Hz, and not the same
+samples: the split of the placement turns the phase of the bass, for the front speakers
+alike. Above 250 Hz, which only a subwoofer with a crossover of its own is sent, it gets
+what the front pair plays, never more than of a stereo stream: 3.0 dB less on all speakers
+with two speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix in
+the examples measured. The sum of every speaker would be that much louder there, and up to
+6.9 dB louder of the upmix, which loud passages would have the limiter turn down with the
+bass.
+
+The bass management setting above does nothing for a speaker of such a player, which splits
+its bass by the settings of its own crossover. Every speaker next to a subwoofer reports
+`alters_audio`.
 
 ## Changing the DSP while a stream plays
 

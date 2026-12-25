@@ -1666,8 +1666,9 @@ class StreamsAudio:
         :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
             which takes over the bass of this speaker.
         :param stereo_source: Whether a 5.1 or 7.1 `input_format` of that multi-channel player
-            holds a mono or stereo source. A subwoofer with a crossover of its own then gets
-            the full range of it, as it does from a stereo stream.
+            holds a mono or stereo source. The subwoofer then plays the bass of the front
+            pair, which holds the bass of such a source however it is placed, and one with a
+            crossover of its own gets the full range of that pair.
         :param publish: False to keep the plan out of the playback details, for a plan that a
             stream has not taken yet.
         """
@@ -6657,7 +6658,8 @@ class StreamsAudio:
         :param protocol_id: The id of the protocol of the multi-channel player.
         :param audio_format: The PCM format the filters run at.
         :param subwoofer: True for the subwoofer, False for a main speaker that plays with it.
-        :param stereo_source: Whether a 5.1 or 7.1 format holds a mono or stereo source.
+        :param stereo_source: Whether a 5.1 or 7.1 format holds a mono or stereo source, of
+            which the subwoofer plays the front pair alone.
         """
         config = self.mass.config
         frequency = config.get_protocol_value(
@@ -6694,6 +6696,9 @@ class StreamsAudio:
                     bass_gain=SUBWOOFER_BASS_GAIN,
                     lfe_gain=SUBWOOFER_LFE_GAIN,
                     sections=sections,
+                    # what a placement adds on the other speakers is no bass, and would
+                    # reach a subwoofer with a crossover of its own at its full range
+                    front_pair_only=stereo_source,
                 )
                 # the subwoofer plays the LFE channel alone, so a gain on the stream is its level
                 return [bass, f"volume={level}dB"] if level else [bass]

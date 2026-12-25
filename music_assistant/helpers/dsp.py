@@ -630,6 +630,7 @@ def bass_to_lfe_filter(
     bass_gain: float = BASS_MANAGEMENT_GAIN,
     lfe_gain: float = 1.0,
     sections: int = 2,
+    front_pair_only: bool = False,
 ) -> ComplexFilter:
     """
     Return the fragment that adds the bass of the main speakers of a stream to its LFE channel.
@@ -647,11 +648,14 @@ def bass_to_lfe_filter(
     :param sections: How many low-pass sections of 12 dB per octave the sum passes. Two sum
         flat with two high-pass sections on the main speakers, none leaves the sum at its
         full range.
+    :param front_pair_only: True to add the front pair alone, for a stream that holds a mono
+        or stereo source: however such a source is placed, its bass is on the front pair.
     """
     channels = input_format.channels
     layout = MULTI_CHANNEL_LAYOUTS[channels]
     names = [_ffmpeg_channel(name, channels) for name in _stream_speakers(channels)]
-    bass = "+".join(f"{bass_gain}*{name}" for name in names if name != "LFE")
+    mains = ("FL", "FR") if front_pair_only else [name for name in names if name != "LFE"]
+    bass = "+".join(f"{bass_gain}*{name}" for name in mains)
     # two 12 dB/oct Butterworth sections make the Linkwitz-Riley low-pass, which sums flat with
     # the same two sections as the high-pass of the main speakers
     w_0 = 2 * math.pi * frequency / input_format.sample_rate

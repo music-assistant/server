@@ -43,7 +43,7 @@ from tests.helpers.test_dsp_bass_management import (
 )
 from tests.helpers.test_dsp_multi_channel import _band
 from tests.helpers.test_layout_filter import _into_layout
-from tests.helpers.test_stereo_source_filter import _level, _pcm_format, _to_frames
+from tests.helpers.test_stereo_source_filter import _level, _pcm_format, _power, _to_frames
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -376,17 +376,18 @@ def test_a_speaker_on_both_channels_of_a_stereo_stream_plays_all_of_it(
 # --- a player that plays in a 5.1 or 7.1 stream
 
 
-def _bass_of_5_1(low_pass: str) -> ComplexFilter:
+def _bass_of_5_1(low_pass: str, mains: str = "0.5*FL+0.5*FR+0.5*FC+0.5*BL+0.5*BR") -> ComplexFilter:
     """
     Return the graph that puts what the subwoofer plays on the LFE channel of a 5.1 stream.
 
     :param low_pass: The low-pass of the bass of the main speakers, with a comma behind each
         section.
+    :param mains: The main speakers whose bass it gets, as they are summed.
     """
     return ComplexFilter(
         body="[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains];"
         "[{out}main]pan=5.1|FL=FL|FR=FR|FC=FC|LFE=1.58*LFE|BL=BL|BR=BR[{out}own];"
-        "[{out}mains]pan=mono|c0=0.5*FL+0.5*FR+0.5*FC+0.5*BL+0.5*BR,"
+        f"[{{out}}mains]pan=mono|c0={mains},"
         f"{low_pass}pan=5.1|LFE=c0[{{out}}bass];"
         "[{out}own][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]"
     )
@@ -439,42 +440,61 @@ def test_the_plan_of_the_subwoofer_in_a_5_1_or_7_1_stream_is_these_filters(
 
 
 @pytest.mark.parametrize(
-    ("values", "stereo_source", "low_pass", "level"),
+    ("values", "low_pass", "level"),
     [
         pytest.param(
-            CROSSOVER_120,
-            False,
-            f"{LOW_PASS_120},{LOW_PASS_120},",
-            ["volume=-3dB"],
-            id="120 Hz and -3 dB",
+            CROSSOVER_120, f"{LOW_PASS_120},{LOW_PASS_120},", ["volume=-3dB"], id="120 Hz and -3 dB"
         ),
-        pytest.param(FULL_RANGE, False, f"{LOW_PASS_80},", [], id="main speakers at full range"),
-        pytest.param(OWN_CROSSOVER, False, f"{LOW_PASS_200},", [], id="own crossover"),
+        pytest.param(FULL_RANGE, f"{LOW_PASS_80},", [], id="main speakers at full range"),
+        pytest.param(OWN_CROSSOVER, f"{LOW_PASS_200},", [], id="own crossover"),
         pytest.param(
-            OWN_CROSSOVER_QUIETER, True, "", ["volume=-4dB"], id="own crossover, stereo source"
-        ),
-        pytest.param({}, True, f"{LOW_PASS_80},{LOW_PASS_80},", [], id="stereo source"),
-        pytest.param(
-            {CONF_SUBWOOFER_LEVEL: 3},
-            False,
-            f"{LOW_PASS_80},{LOW_PASS_80},",
+            {**OWN_CROSSOVER, **FULL_RANGE},
+            f"{LOW_PASS_200},",
             [],
-            id="a level above 0 dB",
+            id="own crossover, main speakers at full range",
+        ),
+        pytest.param(
+            {CONF_SUBWOOFER_LEVEL: 3}, f"{LOW_PASS_80},{LOW_PASS_80},", [], id="a level above 0 dB"
         ),
     ],
 )
 def test_the_settings_of_the_subwoofer_set_what_it_plays_of_a_5_1_stream(
-    values: dict[str, ConfigValueType], stereo_source: bool, low_pass: str, level: list[str]
+    values: dict[str, ConfigValueType], low_pass: str, level: list[str]
 ) -> None:
     """
     The crossover, the level and a crossover of its own shape the bass the subwoofer gets.
 
-    A subwoofer with a crossover of its own gets the bass of the main speakers below 200 Hz
-    of a 5.1 or 7.1 source, and the full range of a mono or stereo one.
+    A subwoofer with a crossover of its own gets the bass of the main speakers below 200 Hz.
     """
-    plan = _plan(6, (C.LFE,), values, with_subwoofer=True, stereo_source=stereo_source)
+    plan = _plan(6, (C.LFE,), values, with_subwoofer=True)
 
     assert plan.filter_params == [_bass_of_5_1(low_pass), *level, "pan=mono|c0=LFE", LIMITER]
+
+
+@pytest.mark.parametrize(
+    ("values", "low_pass", "level"),
+    [
+        pytest.param({}, f"{LOW_PASS_80},{LOW_PASS_80},", [], id="the crossover"),
+        pytest.param(FULL_RANGE, f"{LOW_PASS_80},", [], id="main speakers at full range"),
+        pytest.param(OWN_CROSSOVER_QUIETER, "", ["volume=-4dB"], id="own crossover"),
+    ],
+)
+def test_the_subwoofer_gets_the_bass_of_a_stereo_source_from_the_front_pair(
+    values: dict[str, ConfigValueType], low_pass: str, level: list[str]
+) -> None:
+    """
+    Of a mono or stereo source the subwoofer gets the front pair alone, by its settings.
+
+    A subwoofer with a crossover of its own gets the full range of that pair.
+    """
+    plan = _plan(6, (C.LFE,), values, with_subwoofer=True, stereo_source=True)
+
+    assert plan.filter_params == [
+        _bass_of_5_1(low_pass, "0.5*FL+0.5*FR"),
+        *level,
+        "pan=mono|c0=LFE",
+        LIMITER,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -580,6 +600,79 @@ def test_the_subwoofer_plays_a_stereo_item_as_the_subwoofer_of_a_2_1_player(
     np.testing.assert_array_equal(played, of_a_stereo_stream)
 
 
+@pytest.mark.parametrize("values", [{}, FULL_RANGE, OWN_CROSSOVER_QUIETER, CROSSOVER_120])
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        ChannelLayout.LAYOUT_3_1,
+        ChannelLayout.LAYOUT_4_1,
+        ChannelLayout.LAYOUT_5_1,
+        ChannelLayout.LAYOUT_7_1,
+    ],
+)
+def test_the_subwoofer_plays_a_placed_stereo_item_no_louder_than_that_of_a_2_1_player(
+    layout: ChannelLayout, stereo_sources: str, values: dict[str, ConfigValueType]
+) -> None:
+    """On all speakers or upmixed, a stereo item gives the subwoofer the bass of a stereo stream."""
+    source = _music()
+    stream_channels = get_layout_stream_channels(layout)
+    assert stream_channels is not None
+    of_a_stereo_stream = _play(
+        _plan(2, (C.LFE,), values, with_subwoofer=True).filter_params, source, 2
+    )
+
+    plan = _plan(
+        stream_channels,
+        (C.LFE,),
+        values,
+        with_subwoofer=True,
+        wire_channels=2,
+        stereo_source=True,
+    )
+    played = _play(plan.filter_params, _into_layout(layout, source, stereo_sources), 2)
+
+    assert _power(played, 20, 200) == pytest.approx(_power(of_a_stereo_stream, 20, 200), rel=0.02)
+    assert np.abs(played[RATE:]).max() <= np.abs(of_a_stereo_stream[RATE:]).max() * 1.01
+
+
+@pytest.mark.parametrize(
+    ("layout", "stereo_sources", "least", "most"),
+    [
+        # the speakers of a side play the source at the power of one: 1/2 and 1/3 on the fronts
+        pytest.param(ChannelLayout.LAYOUT_4_1, "all_speakers", 0.49, 0.51, id="4.1, all speakers"),
+        pytest.param(ChannelLayout.LAYOUT_5_1, "all_speakers", 0.49, 0.51, id="5.1, all speakers"),
+        pytest.param(ChannelLayout.LAYOUT_7_1, "all_speakers", 0.32, 0.34, id="7.1, all speakers"),
+        pytest.param(ChannelLayout.LAYOUT_3_1, "upmix", 0.25, 1.0, id="3.1, upmix"),
+        pytest.param(ChannelLayout.LAYOUT_4_1, "upmix", 0.25, 1.0, id="4.1, upmix"),
+        pytest.param(ChannelLayout.LAYOUT_5_1, "upmix", 0.25, 1.0, id="5.1, upmix"),
+        pytest.param(ChannelLayout.LAYOUT_7_1, "upmix", 0.25, 1.0, id="7.1, upmix"),
+    ],
+)
+def test_a_subwoofer_with_its_own_crossover_gets_no_more_of_a_placed_stereo_item_than_of_a_stereo_stream(
+    layout: ChannelLayout, stereo_sources: str, least: float, most: float
+) -> None:
+    """Above the bass it gets what the front pair plays, never the copies of every speaker."""
+    source = _music()
+    stream_channels = get_layout_stream_channels(layout)
+    assert stream_channels is not None
+    of_a_stereo_stream = _play(
+        _plan(2, (C.LFE,), OWN_CROSSOVER, with_subwoofer=True).filter_params, source, 2
+    )
+
+    plan = _plan(
+        stream_channels,
+        (C.LFE,),
+        OWN_CROSSOVER,
+        with_subwoofer=True,
+        wire_channels=2,
+        stereo_source=True,
+    )
+    played = _play(plan.filter_params, _into_layout(layout, source, stereo_sources), 2)
+
+    assert least < _power(played, 500, 8000) / _power(of_a_stereo_stream, 500, 8000) < most
+
+
 @pytest.mark.parametrize(("level", "gain"), [(0, 1.0), (-6, 10 ** (-6 / 20)), (3, 1.0)])
 @pytest.mark.parametrize("stream_channels", [6, 8])
 def test_the_subwoofer_plays_the_lfe_of_the_audio_and_the_bass_of_the_main_speakers(
@@ -602,25 +695,62 @@ def test_the_subwoofer_plays_the_lfe_of_the_audio_and_the_bass_of_the_main_speak
 
 
 @pytest.mark.parametrize(
-    ("values", "stereo_source", "at_160", "at_1000"),
+    ("values", "at_160", "at_1000"),
     [
-        pytest.param({}, False, 1 / 17, 0.0, id="two sections at the crossover"),
-        pytest.param(FULL_RANGE, False, 17**-0.5, 0.0064, id="one section at the crossover"),
-        pytest.param(OWN_CROSSOVER, False, 1.4096**-0.5, 0.04, id="one section at 200 Hz"),
-        pytest.param(OWN_CROSSOVER, True, 1.0, 1.0, id="the full range of a stereo source"),
+        pytest.param({}, 1 / 17, 0.0, id="two sections at the crossover"),
+        pytest.param(FULL_RANGE, 17**-0.5, 0.0064, id="one section at the crossover"),
+        pytest.param(OWN_CROSSOVER, 1.4096**-0.5, 0.04, id="one section at 200 Hz"),
+        pytest.param(
+            {**OWN_CROSSOVER, **FULL_RANGE},
+            1.4096**-0.5,
+            0.04,
+            id="one section at 200 Hz next to main speakers at full range",
+        ),
     ],
 )
 def test_the_bass_of_the_main_speakers_reaches_the_subwoofer_through_its_low_pass(
-    values: dict[str, ConfigValueType], stereo_source: bool, at_160: float, at_1000: float
+    values: dict[str, ConfigValueType], at_160: float, at_1000: float
 ) -> None:
     """How much of a main speaker the subwoofer plays above the crossover, by its settings."""
     source = speaker_tones(6, {"FC": (160, 0.25), "FR": (1000, 0.25)})
-    plan = _plan(6, (C.LFE,), values, with_subwoofer=True, stereo_source=stereo_source)
+    plan = _plan(6, (C.LFE,), values, with_subwoofer=True)
 
     played = _play(plan.filter_params, source, 1)
 
     assert _level(played, 0, 160) == pytest.approx(0.25 * BASS_GAIN * at_160, rel=0.005)
     assert _level(played, 0, 1000) == pytest.approx(0.25 * BASS_GAIN * at_1000, rel=0.02, abs=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("values", "at_40", "at_1000"),
+    [
+        pytest.param({}, low_passed(40, 80), 0.0, id="through the crossover"),
+        pytest.param(OWN_CROSSOVER, 1.0, 1.0, id="at its full range for a crossover of its own"),
+    ],
+)
+@pytest.mark.parametrize("stream_channels", [6, 8])
+def test_the_subwoofer_plays_the_front_pair_alone_of_a_stereo_source(
+    stream_channels: int, values: dict[str, ConfigValueType], at_40: float, at_1000: float
+) -> None:
+    """What a placement puts on the other speakers of a stereo source is no bass to add."""
+    source = speaker_tones(
+        stream_channels,
+        {
+            "FL": (40, 0.25),
+            "FR": (1000, 0.25),
+            "FC": (60, 0.25),
+            "SL": (50, 0.25),
+            "SR": (2000, 0.25),
+        },
+    )
+    plan = _plan(stream_channels, (C.LFE,), values, with_subwoofer=True, stereo_source=True)
+
+    played = _play(plan.filter_params, source, 1)
+
+    assert _level(played, 0, 40) == pytest.approx(0.25 * BASS_GAIN * at_40, rel=0.005)
+    assert _level(played, 0, 1000) == pytest.approx(0.25 * BASS_GAIN * at_1000, rel=0.02, abs=1e-5)
+    for elsewhere in (50, 60, 2000):
+        assert _level(played, 0, elsewhere) < 0.25 * 1e-4
 
 
 @pytest.mark.parametrize("stream_channels", [6, 8])
@@ -676,6 +806,19 @@ def test_a_main_speaker_plays_its_channel_of_the_stream_sample_for_sample() -> N
     np.testing.assert_array_equal(centre[:, 0], source[:, 2])
     np.testing.assert_array_equal(side_left[:, 0], source[:, 4])
     np.testing.assert_array_equal(side_left[:, 1], source[:, 4])
+
+
+def test_a_speaker_on_the_lfe_and_another_channel_plays_both_as_the_stream_holds_them() -> None:
+    """Only a speaker on the LFE alone is the subwoofer: no bass to add, and no limiter."""
+    source = speaker_tones(6, {"LFE": (50, 0.25), "FC": (500, 0.25), "FL": (40, 0.25)})
+
+    plan = _plan(6, [C.LFE, C.FRONT_CENTER], wire_channels=2)
+    played = _play(plan.filter_params, source, 2)
+
+    assert plan.filter_params == ["pan=stereo|c0=LFE|c1=FC"]
+    assert not plan.alters_audio
+    np.testing.assert_array_equal(played[:, 0], source[:, 3])
+    np.testing.assert_array_equal(played[:, 1], source[:, 2])
 
 
 def test_the_dsp_of_the_player_works_on_what_each_speaker_plays() -> None:

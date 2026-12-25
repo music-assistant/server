@@ -293,6 +293,28 @@ def test_the_gains_and_the_sections_of_the_bass_are_this_graph(sections: int) ->
     )
 
 
+@pytest.mark.parametrize(("channels", "layout"), [(6, "5.1"), (8, "7.1")])
+def test_the_bass_of_the_front_pair_alone_is_this_graph(channels: int, layout: str) -> None:
+    """Asked for the front pair alone, the LFE gets the bass of no other speaker."""
+    source = speaker_tones(channels, {"FR": (40, 0.25), "FC": (50, 0.25), "SL": (60, 0.25)})
+
+    fragment = bass_to_lfe_filter(_format(channels), 80, front_pair_only=True)
+    output = _render([fragment], channels, source.tobytes())
+
+    assert fragment == ComplexFilter(
+        body="[{in}]aformat=sample_fmts=fltp,asplit=2[{out}main][{out}mains];"
+        "[{out}mains]pan=mono|c0=0.316*FL+0.316*FR,"
+        f"{LOW_PASS_80},{LOW_PASS_80},pan={layout}|LFE=c0[{{out}}bass];"
+        "[{out}main][{out}bass]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
+    assert tone_level(output, "LFE", 40) == pytest.approx(
+        0.25 * BASS_GAIN * low_passed(40, 80), rel=0.003
+    )
+    assert tone_level(output, "LFE", 50) < 0.25 * 1e-4
+    assert tone_level(output, "LFE", 60) < 0.25 * 1e-4
+    _assert_others_untouched(source, output, {"LFE"})
+
+
 @pytest.mark.parametrize("channels", [6, 8])
 @pytest.mark.parametrize(
     ("sections", "passed"),
