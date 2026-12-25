@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
-import math
 import re
 import time
 from enum import StrEnum
@@ -43,7 +42,7 @@ METADATA_TTL: Final = 3600
 KEYS_TTL: Final = 3600
 FORCED_KEYS_REFRESH_INTERVAL: Final = 30
 KEYS_RETRY_INTERVAL: Final = 30
-CLOCK_LEEWAY: Final = 30
+CLOCK_LEEWAY: Final = 60
 REQUEST_TIMEOUT: Final = 15
 MAX_RESPONSE_SIZE: Final = 1024 * 1024
 MAX_ERROR_TEXT_LENGTH: Final = 200
@@ -132,9 +131,7 @@ async def discover(session: ClientSession, issuer: str) -> dict[str, Any]:
     metadata = await _fetch_metadata(session, issuer)
     published_issuer = metadata.get("issuer")
     if not isinstance(published_issuer, str) or published_issuer.rstrip("/") != issuer.rstrip("/"):
-        raise OIDCError(
-            "The discovery document belongs to another issuer", OIDCErrorReason.MISMATCH
-        )
+        raise _issuer_mismatch_error(published_issuer)
     _check_metadata(metadata, published_issuer)
     try:
         await _fetch_keys(session, metadata["jwks_uri"])
@@ -398,8 +395,6 @@ class OIDCClient:
             value = claims[name]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise _id_token_error(f"The ID token has an invalid {name}")
-            if not math.isfinite(value):
-                raise _id_token_error(f"The ID token has an invalid {name}")
         subject = claims["sub"]
         if not isinstance(subject, str) or not 0 < len(subject) <= 255:
             raise _id_token_error("The ID token has an invalid subject")
@@ -427,33 +422,32 @@ class OIDCClient:
         header: dict[str, Any],
         allowed_algorithms: frozenset[str],
     ) -> dict[str, Any]:
-        keys = await self._get_keys(metadata["jwks_uri"])
+        problem = ""
         # After a key rotation the token may name a key we don't have, or reuse the key ID of
         # an old one: both get a single refresh of the key set.
-        for attempt in range(2):
+        for force in (False, True):
+            keys = await self._get_keys(metadata["jwks_uri"], force=force)
             key = _select_signing_key(keys, header)
-            if key is not None:
-                try:
-                    claims: dict[str, Any] = jwt.decode(
-                        id_token,
-                        key,
-                        algorithms=sorted(allowed_algorithms),
-                        audience=self.client_id,
-                        issuer=self.issuer,
-                        leeway=CLOCK_LEEWAY,
-                        options={"require": list(ID_TOKEN_REQUIRED_CLAIMS)},
-                    )
-                except jwt.InvalidSignatureError as err:
-                    if attempt:
-                        raise _id_token_error("The ID token signature does not verify") from err
-                except jwt.PyJWTError as err:
-                    raise _id_token_error(f"The ID token does not verify: {err}") from err
-                else:
-                    return claims
-            elif attempt:
-                raise _id_token_error("The provider has no single key that matches the ID token")
-            keys = await self._get_keys(metadata["jwks_uri"], force=True)
-        raise _id_token_error("The ID token signature does not verify")
+            if key is None:
+                problem = "The provider has no single key that matches the ID token"
+                continue
+            try:
+                claims: dict[str, Any] = jwt.decode(
+                    id_token,
+                    key,
+                    algorithms=sorted(allowed_algorithms),
+                    audience=self.client_id,
+                    issuer=self.issuer,
+                    leeway=CLOCK_LEEWAY,
+                    options={"require": list(ID_TOKEN_REQUIRED_CLAIMS)},
+                )
+            except jwt.InvalidSignatureError:
+                problem = "The ID token signature does not verify"
+            except jwt.PyJWTError as err:
+                raise _id_token_error(f"The ID token does not verify: {err}") from err
+            else:
+                return claims
+        raise _id_token_error(problem)
 
     async def _add_userinfo_claims(
         self,
@@ -527,8 +521,10 @@ async def _request_json(
                         f"{endpoint} returned more than {MAX_RESPONSE_SIZE} bytes", invalid_reason
                     )
     except (ClientError, TimeoutError) as err:
+        # the repr of an aiohttp error can hold the request headers, with the credentials in them
         raise OIDCError(
-            f"{endpoint} could not be reached: {err!r}", OIDCErrorReason.UNREACHABLE
+            f"{endpoint} could not be reached: {type(err).__name__} {err}",
+            OIDCErrorReason.UNREACHABLE,
         ) from err
     if status != 200:
         # a server error says that the provider is failing, not what it makes of the request
@@ -583,9 +579,7 @@ def _check_metadata(metadata: dict[str, Any], issuer: str) -> None:
     :param issuer: The issuer it must belong to.
     """
     if metadata.get("issuer") != issuer:
-        raise OIDCError(
-            "The discovery document belongs to another issuer", OIDCErrorReason.MISMATCH
-        )
+        raise _issuer_mismatch_error(metadata.get("issuer"))
     for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not isinstance(metadata.get(name), str) or not is_valid_oidc_url(metadata[name]):
             raise OIDCError(
@@ -674,6 +668,19 @@ def _id_token_error(message: str) -> OIDCError:
     :param message: What is wrong with the ID token, for the log.
     """
     return OIDCError(message, OIDCErrorReason.ID_TOKEN)
+
+
+def _issuer_mismatch_error(published_issuer: Any) -> OIDCError:
+    """
+    Return the error for a discovery document that belongs to another issuer.
+
+    :param published_issuer: The issuer the document names, for the log.
+    """
+    # repr() keeps line breaks of the provider's text out of the log
+    found = repr(str(published_issuer)[:MAX_ERROR_TEXT_LENGTH])
+    return OIDCError(
+        f"The discovery document belongs to another issuer: {found}", OIDCErrorReason.MISMATCH
+    )
 
 
 def _describe_error(body: bytes | bytearray) -> str:
