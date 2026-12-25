@@ -1035,21 +1035,29 @@ class TracksController(MediaControllerBase[Track]):
             return False
         if not all(self._serves_own_files(x.provider_instance) for x in shared_mappings):
             return False
-        # read the kept files before anything is removed: if that fails, the file stays on its
+        # read what is kept before anything is removed: if that fails, the file stays on its
         # track and the next sync tries again
         kept_tracks: list[Track] = []
-        for mapping in {(x.provider_domain, x.item_id): x for x in kept_files}.values():
+        # the albums of what is kept, by provider domain and item id
+        kept_albums: set[tuple[str, str]] = set()
+        for mapping in {(x.provider_domain, x.item_id): x for x in kept_mappings}.values():
+            is_file = mapping in kept_files
             with suppress(MediaNotFoundError):
-                kept_tracks.append(
-                    await self.get_provider_item(
-                        mapping.item_id,
-                        mapping.provider_instance,
-                        force_refresh=True,
-                        allow_fallback=False,
-                        strict_provider_instance=True,
-                    )
+                kept = await self.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    force_refresh=is_file,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
                 )
-        if not any(self._recording_ids(x) & sync_details.recording_ids for x in kept_tracks):
+                if is_file:
+                    kept_tracks.append(kept)
+                if kept.album:
+                    kept_albums.add((mapping.provider_domain, kept.album.item_id))
+        matching_track = next(
+            (x for x in kept_tracks if self._recording_ids(x) & sync_details.recording_ids), None
+        )
+        if matching_track is None:
             # no file has the track's recording id anymore: the track takes on the one of this
             # file, so that copies with the same new id stay together and others are split off
             library_track = await self.get_library_item(sync_details.item_id)
@@ -1069,12 +1077,19 @@ class TracksController(MediaControllerBase[Track]):
             await self.remove_provider_mapping(
                 sync_details.item_id, mapping.provider_instance, mapping.item_id
             )
-        # the track is still on the detached file's album, or at its position on a shared one:
-        # with only files left, link it again to just their albums
-        if len(kept_files) == len(kept_mappings):
-            for album in await self.get_library_track_albums(
-                sync_details.item_id, in_library_only=False
-            ):
+        # what the detached file added can not be told apart from the rest, so rebuild the track
+        # from a file that still has its recording id, with all the sources it has left
+        library_track = await self.get_library_item(sync_details.item_id)
+        await self._update_library_item_from_provider(
+            int(sync_details.item_id),
+            replace(matching_track, provider_mappings=library_track.provider_mappings),
+        )
+        # the track is still on the detached file's album, or at its position on a shared one
+        for album in await self.get_library_track_albums(
+            sync_details.item_id, in_library_only=False
+        ):
+            album_keys = {(x.provider_domain, x.item_id) for x in album.provider_mappings}
+            if not album_keys & kept_albums:
                 await self.remove_album_link(sync_details.item_id, album.item_id)
         for kept in kept_tracks:
             if kept.album:

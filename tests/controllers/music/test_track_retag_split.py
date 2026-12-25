@@ -37,9 +37,10 @@ class _FilesStub(MusicProvider):
     """A music provider whose library holds the given files, its own unless told otherwise."""
 
     def __init__(self, mass: MusicAssistant, streaming: bool, instance: str = INSTANCE) -> None:
+        domain = instance.split("--", maxsplit=1)[0]
         manifest = ProviderManifest(
             type=ProviderType.MUSIC,
-            domain="opensubsonic",
+            domain=domain,
             name="OpenSubsonic",
             description="OpenSubsonic",
             codeowners=["@music-assistant"],
@@ -47,7 +48,7 @@ class _FilesStub(MusicProvider):
         config = ProviderConfig(
             values={},
             type=ProviderType.MUSIC,
-            domain="opensubsonic",
+            domain=domain,
             instance_id=instance,
             name="OpenSubsonic",
         )
@@ -92,16 +93,22 @@ class _FilesStub(MusicProvider):
 def _prov_mapping(item_id: str, instance: str = INSTANCE) -> ProviderMapping:
     """Return a mapping on the stub provider."""
     return ProviderMapping(
-        item_id=item_id, provider_domain="opensubsonic", provider_instance=instance
+        item_id=item_id,
+        provider_domain=instance.split("--", maxsplit=1)[0],
+        provider_instance=instance,
     )
 
 
 def _file_track(
-    number: int, recording_id: str | None, album_id: str = "album", instance: str = INSTANCE
+    number: int,
+    recording_id: str | None,
+    album_id: str = "album",
+    instance: str = INSTANCE,
+    artist_name: str = "Some Band",
 ) -> Track:
     """Return the track of a provider file of the given album, with the given recording id."""
     artist = ItemMapping(
-        media_type=MediaType.ARTIST, item_id="artist", provider=instance, name="Some Band"
+        media_type=MediaType.ARTIST, item_id=artist_name, provider=instance, name=artist_name
     )
     album = Album(
         item_id=album_id,
@@ -129,12 +136,19 @@ async def _sync(
     files: dict[int, str | None],
     albums: dict[int, str] | None = None,
     instance: str = INSTANCE,
+    artists: dict[int, str] | None = None,
 ) -> None:
     """Run a track sync of the stub provider, with its library holding the given files."""
     stub = mass.get_provider(instance, return_unavailable=True)
     assert isinstance(stub, _FilesStub)
     stub.files = {
-        f"file-{number}": _file_track(number, rec, (albums or {}).get(number, "album"), instance)
+        f"file-{number}": _file_track(
+            number,
+            rec,
+            (albums or {}).get(number, "album"),
+            instance,
+            (artists or {}).get(number, "Some Band"),
+        )
         for number, rec in files.items()
     }
     await set_global_cache_values({"available_providers": set(mass._providers)})
@@ -250,7 +264,7 @@ async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_mat
         {
             ProviderMapping(
                 item_id="spotify-1",
-                provider_domain="opensubsonic",
+                provider_domain="spotify",
                 provider_instance="spotify--test",
             )
         },
@@ -372,6 +386,66 @@ async def test_sync_splits_the_albums_of_a_retagged_file(
         for file_id in _file_ids(track)
     }
     assert albums_by_file == {"file-1": {"Some album"}, "file-2": {f"Some {new_album}"}}
+
+
+@pytest.mark.parametrize("other_source", ["streaming match", "second account", "third file"])
+async def test_sync_restores_the_details_of_the_other_file(
+    mass: MusicAssistant, other_source: str
+) -> None:
+    """After the split the shared track has the details of its own file, with all its sources."""
+    second = "spotify--test" if other_source == "streaming match" else "opensubsonic--second"
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    mass._providers[second] = _FilesStub(mass, other_source == "streaming match", instance=second)
+    # the retagged file is the first one synced, so the shared track gets its details
+    recordings = {2: RECORDING_A, 1: RECORDING_A}
+    if other_source == "third file":
+        recordings[3] = RECORDING_A
+    await _sync(mass, recordings, artists={2: "Other Band"})
+    if other_source != "third file":
+        await _sync(mass, {1: RECORDING_A}, instance=second)
+    (shared,) = await _library_tracks(mass)
+    assert (shared.name, shared.duration) == ("Song 2", 202)
+    sources = {(x.provider_instance, x.item_id) for x in shared.provider_mappings}
+    assert len(sources) == 3
+
+    await _sync(mass, {**recordings, 2: RECORDING_B}, artists={2: "Other Band"})
+
+    by_id = {track.item_id: track for track in await _library_tracks(mass)}
+    assert len(by_id) == 2
+    kept = by_id.pop(shared.item_id)
+    assert (kept.name, kept.duration) == ("Song 1", 201)
+    assert [artist.name for artist in kept.artists] == ["Some Band"]
+    assert _recording_ids(kept) == {RECORDING_A}
+    assert {(x.provider_instance, x.item_id) for x in kept.provider_mappings} == sources - {
+        (INSTANCE, "file-2")
+    }
+    assert all(x.in_library for x in kept.provider_mappings)
+    (split,) = by_id.values()
+    assert (split.name, split.duration) == ("Song 2", 202)
+    assert [artist.name for artist in split.artists] == ["Other Band"]
+
+
+@pytest.mark.parametrize("match_album", ["album", "compilation", "single"])
+async def test_sync_keeps_the_album_of_a_streaming_match(
+    mass: MusicAssistant, match_album: str
+) -> None:
+    """The shared track leaves the retagged file's album unless its streaming match is on it."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    mass._providers["spotify--test"] = _FilesStub(mass, streaming=True, instance="spotify--test")
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A}, {2: "compilation"})
+    await _sync(mass, {1: RECORDING_A}, {1: match_album}, instance="spotify--test")
+    (shared,) = await _library_tracks(mass)
+    assert await _album_names(mass, shared) == {
+        "Some album",
+        "Some compilation",
+        f"Some {match_album}",
+    }
+
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B}, {2: "compilation"})
+
+    kept = await mass.music.tracks.get_library_item(shared.item_id)
+    assert {x.provider_instance for x in kept.provider_mappings} == {INSTANCE, "spotify--test"}
+    assert await _album_names(mass, kept) == {"Some album", f"Some {match_album}"}
 
 
 async def test_sync_keeps_the_shared_track_when_only_the_id_format_differs(
