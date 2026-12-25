@@ -337,12 +337,13 @@ def test_trim_of_an_absent_speaker_keeps_a_mono_player_playing() -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 2])
-def test_speaker_distances_on_the_front_pair(channels: int) -> None:
-    """A stereo stream and a mono item, which plays on the front pair, delay the nearer speaker."""
+def test_speaker_distances_delay_nothing_on_mono_or_stereo(channels: int) -> None:
+    """A stereo stream and a mono item, which plays on the front pair, delay no speaker."""
     dsp_filter = SpeakerDistanceFilter(
         enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.FR: 2.5}
     )
-    assert _params(dsp_filter, channels) == ["adelay=delays=0S|70S"]
+    assert speaker_delays(dsp_filter, _format(channels)) == {}
+    assert _params(dsp_filter, channels) == []
 
 
 def test_all_channel_high_pass_on_stereo_names_no_channel() -> None:
@@ -575,6 +576,23 @@ def test_plan_reports_speaker_delays_apart_from_the_filters() -> None:
     assert _plan([dsp_filter], 2, []).output_details.dsp.speaker_delays_ms == {}
 
 
+@pytest.mark.parametrize("channels", [2, 6, 8])
+def test_plan_plays_speaker_distances_on_5_1_and_7_1_only(channels: int) -> None:
+    """The distances of the front pair delay a 5.1 or 7.1 stream and leave stereo untouched."""
+    dsp_filter = SpeakerDistanceFilter(
+        enabled=True, distances={AudioChannel.FL: 3.0, AudioChannel.FR: 2.5}
+    )
+    plan = _plan([dsp_filter], channels, [])
+    dsp = plan.output_details.dsp
+    assert dsp.filters == []
+    if channels == 2:
+        assert plan.filter_params == []
+        assert dsp.speaker_delays_ms == {}
+    else:
+        assert plan.filter_params == ["adelay=delays=0S|70S" + "|0S" * (channels - 2)]
+        assert dsp.speaker_delays_ms == {AudioChannel.FR: round(70000 / RATE, 2)}
+
+
 def test_mono_item_on_a_one_channel_output_has_no_front_pair() -> None:
     """A mono item that goes out in one channel plays without the settings of a front speaker."""
     eq = ParametricEQFilter(
@@ -629,8 +647,6 @@ def test_mono_item_on_a_stereo_output_keeps_its_front_pair() -> None:
     plan = StreamsAudio(cast("Any", mass)).get_player_output_plan(
         "player-1", _format(1), _format(2)
     )
-    assert plan.filter_params == [
-        f"pan=stereo|FL={10 ** (-6 / 20)}*FL|FR=FR",
-        "adelay=delays=0S|70S",
-    ]
-    assert plan.output_details.dsp.speaker_delays_ms == {AudioChannel.FR: round(70000 / RATE, 2)}
+    # a stereo output plays no speaker distances
+    assert plan.filter_params == [f"pan=stereo|FL={10 ** (-6 / 20)}*FL|FR=FR"]
+    assert plan.output_details.dsp.speaker_delays_ms == {}

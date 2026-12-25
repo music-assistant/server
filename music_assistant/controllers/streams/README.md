@@ -766,8 +766,12 @@ for the most channels it pulls any source in. The core asks it in two places onl
 has to know the width of a pull before the pull is made: `queue_item_channel_count()`, so the
 buffer of an item holds what the pull reads, and the width check ahead of a crossfade in a
 stream that is pulled, so two items are mixed only when both are pulled in the same count and
-play gapless otherwise. `stream_channel_count()` and the selection of formats and sample rates
-never ask it: the players of such a protocol keep the formats they have without it.
+play gapless otherwise. Sendspin is such a protocol: while a member of a group has a 5.1 or
+7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
+in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see
+the Sendspin provider README). `stream_channel_count()` and the selection of formats and
+sample rates never ask it: the players of such a protocol keep the formats they have
+without it.
 
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
 format and the announcement route all ask `stream_channel_count()`. What a stream sends to its
@@ -851,16 +855,18 @@ another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
   speaker, on top of the preamp of the speaker; a trim of a speaker the stream lacks changes
   nothing. For a stereo output a mono item is widened to the front pair ahead of the DSP, so
   it counts as the front pair and takes the filters of those speakers; for a one-channel
-  output it stays mono and takes none of them, nor a delay of the speaker distances.
-- Speaker distances, on stereo too, delay each speaker by the time its sound reaches the
-  listener earlier than that of the farthest speaker, in whole samples at the speed of sound
+  output it stays mono and takes none of them.
+- Speaker distances, on a 5.1 or 7.1 stream, delay each speaker by the time its sound reaches
+  the listener earlier than that of the farthest speaker, in whole samples at the speed of sound
   (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
   does not count as the farthest. The filters put out the largest delay more than they take
-  in; a delivery of a fixed length and the live DSP stage, which puts out as much as it takes
-  in, end before those last samples. The delays are
+  in; a delivery of a fixed length ends before those last samples. The delays are
   reported apart from the filters, in milliseconds per speaker
   (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
   read a filter list that holds the filter; such an output is never reported bit perfect.
+  On a stereo or mono stream the distances delay nothing, as a room correction measured at the
+  seat already holds the arrival times of the front pair; a filter stored for such a player
+  stays in its config.
 - Convolution uses the impulse response set per speaker (`per_channel_irs`) and leaves the
   stereo one (`ir_id`) out. Each speaker is convolved alone at the rate of its impulse
   response, as resampling the impulse response changes its level. Of a stereo file a left
