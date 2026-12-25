@@ -2479,7 +2479,8 @@ class AuthenticationManager:
             if db_row := await self.database.get_row("settings", {"key": "schema_version"}):
                 prev_version = int(db_row["value"])
             else:
-                prev_version = DB_SCHEMA_VERSION
+                # a new database, or one whose first start ended before the version was stored
+                prev_version = DB_SCHEMA_VERSION if await self._has_user_email_column() else 6
         except (TypeError, ValueError, sqlite3.Error) as err:
             # migrating from an unknown version could delete all users, so stop instead
             msg = (
@@ -2718,13 +2719,19 @@ class AuthenticationManager:
 
         # Migration to version 7: Add the user email and the external identities table
         if from_version < 7:
-            if not await self.database.get_count_from_query(
-                "SELECT name FROM pragma_table_info('users') WHERE name = 'email'"
-            ):
+            if not await self._has_user_email_column():
                 await self.database.execute("ALTER TABLE users ADD COLUMN email TEXT")
             await self._create_database_tables()
             await self._create_database_indexes()
             await self.database.commit()
+
+    async def _has_user_email_column(self) -> bool:
+        """Return whether the users table has the email column of schema version 7."""
+        return bool(
+            await self.database.get_count_from_query(
+                "SELECT name FROM pragma_table_info('users') WHERE name = 'email'"
+            )
+        )
 
     async def _get_or_create_jwt_secret(self) -> str:
         """

@@ -239,7 +239,7 @@ async def test_a_version_6_database_migrates_to_the_fresh_schema(
     await auth_manager.setup()
 
 
-@pytest.mark.parametrize("version", ["6"], ids=["version_6"])
+@pytest.mark.parametrize("version", ["6", None], ids=["version_6", "no_version"])
 async def test_a_database_that_an_older_server_created_keeps_everything(
     auth_manager: AuthenticationManager, version: str | None
 ) -> None:
