@@ -18,6 +18,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant.controllers.streams import controller as controller_mod
 from tests.controllers.streams.route_rig import (
     PCM_16,
+    WAV_16,
     FakeStreamResponse,
     FfmpegArgsCaptured,
     flow_handler_stopping_at_encode,
@@ -25,6 +26,25 @@ from tests.controllers.streams.route_rig import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+
+@pytest.mark.parametrize("zero_size", [False, True])
+async def test_flow_wav_header_follows_the_player_protocol(
+    monkeypatch: pytest.MonkeyPatch, zero_size: bool
+) -> None:
+    """The output protocol selects the unknown data size for its own WAV stream."""
+    controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
+    request.match_info["fmt"] = "wav"
+    controller.audio.get_output_format.return_value = WAV_16
+    player = controller.mass.players.get_output_protocol.return_value
+    player.requires_zero_wav_data_size = zero_size
+    encode = MagicMock(side_effect=FfmpegArgsCaptured)
+    monkeypatch.setattr(controller_mod, "get_ffmpeg_stream", encode)
+
+    with pytest.raises(FfmpegArgsCaptured):
+        await controller.serve_queue_flow_stream(request)
+
+    assert encode.call_args.kwargs["zero_wav_data_size"] is zero_size
 
 
 async def test_a_flow_response_counts_as_open_while_it_is_written(

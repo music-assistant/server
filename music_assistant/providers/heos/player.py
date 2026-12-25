@@ -85,6 +85,11 @@ class HeosPlayer(PlayerProtocol):
         return self._device.now_playing_media.source_id != const.MUSIC_SOURCE_LOCAL_MUSIC
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """HEOS stops near 2 GiB when the WAV data chunk declares 0xFFFFFFFF."""
+        return True
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED

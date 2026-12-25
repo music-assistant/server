@@ -405,6 +405,11 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def requires_zero_wav_data_size(self) -> bool:
+        """Return whether the player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
+        return False
+
+    @property
     def shows_stream_titles(self) -> bool:
         """
         Return if the player shows the titles sent inside the stream of a radio station.

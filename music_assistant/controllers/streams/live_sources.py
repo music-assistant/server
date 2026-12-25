@@ -78,7 +78,7 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat
+    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -89,10 +89,11 @@ async def _pcm_passthrough_stream(
 
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format)
+            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
         async for chunk in audio_input:
             yield chunk
 
@@ -512,7 +513,9 @@ class LiveSources:
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send the raw bytes, after a WAV header for a WAV
-            return resp, _pcm_passthrough_stream(audio_input, output_format)
+            return resp, _pcm_passthrough_stream(
+                audio_input, output_format, zero_wav_data_size=player.requires_zero_wav_data_size
+            )
         return resp, get_ffmpeg_stream(
             audio_input=audio_input,
             input_format=pcm_format,
@@ -521,6 +524,7 @@ class LiveSources:
             # keep the encode stage from reading further ahead than it needs to: a live
             # source's latency is whatever is buffered between it and the player
             extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+            zero_wav_data_size=player.requires_zero_wav_data_size,
         )
 
     async def _audio_source_formats(

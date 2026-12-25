@@ -1806,6 +1806,32 @@ class TestMemberStream:
 
         assert stream_kwargs["head_start_s"] == head_start
 
+    @pytest.mark.parametrize(
+        ("query", "member_needs_it", "expected"),
+        [("?player_id=m1", True, True), ("?player_id=m1", False, False), ("", True, False)],
+        ids=["member that needs it", "other member", "unknown"],
+    )
+    async def test_the_wav_data_size_follows_the_protocol_of_the_member(
+        self, query: str, member_needs_it: bool, expected: bool
+    ) -> None:
+        """The protocol that renders the member decides the unknown data size of its WAV."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        stream_kwargs: dict[str, Any] = {}
+
+        with patch.object(
+            type(protocol),
+            "requires_zero_wav_data_size",
+            new_callable=PropertyMock,
+            return_value=member_needs_it,
+        ):
+            await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
+
+        assert stream_kwargs["zero_wav_data_size"] is expected
+
     @pytest.mark.parametrize("query", ["?player_id=m1", ""], ids=["member", "unknown"])
     async def test_a_member_that_asks_for_no_head_start_gets_the_stream_as_it_comes(
         self, query: str
