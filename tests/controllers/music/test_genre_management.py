@@ -12,7 +12,6 @@ from music_assistant_models.media_items import Genre
 from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
-    DB_TABLE_GENRES,
 )
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.mass import MusicAssistant
@@ -36,6 +35,8 @@ def mass_fixture(music_mass_class: MusicAssistant) -> MusicAssistant:
 async def genre_ctrl(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> GenreController:
     """Get the genre controller from a running MusicAssistant instance."""
     monkeypatch.setattr(mass.cache, "delete", AsyncMock())
+    # the tests write item tags straight to the database, without a sync to drop the cache
+    mass.music.genres._invalidate_tag_index()
     return mass.music.genres
 
 
@@ -149,6 +150,22 @@ class TestTags:
         assert set(mapped.to_dict()) == {"tag", "count", "counts", "genres", "status"}
         assert set(mapped.genres[0].to_dict()) == {"genre_id", "name", "translation_key", "via"}
 
+    async def test_cached_until_scan_finishes(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Item tags are read once and again after a genre scan."""
+        track = await _add_test_track(mass, "Tgc Track")
+        await _set_track_genres(mass, int(track.item_id), ["TgcOne"])
+        assert (await genre_ctrl.get_tags(search="tgc")).total == 1
+        await _set_track_genres(mass, int(track.item_id), ["TgcOne", "TgcTwo"])
+
+        cached = await genre_ctrl.get_tags(search="tgc")
+        await genre_ctrl._scan_genre_mappings()
+        scanned = await genre_ctrl.get_tags(search="tgc")
+
+        assert cached.total == 1
+        assert scanned.total == 2
+
     async def test_paging_and_order(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
@@ -221,10 +238,10 @@ class TestMapTag:
         assert "MtTag" not in (old_after.genre_aliases or [])
         assert "MtTag" in (result[0].genre_aliases or [])
 
-    async def test_merges_genre_named_like_the_tag(
+    async def test_refuses_name_of_another_genre(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
-        """A genre that has the tag as its name is merged into the first target."""
+        """A tag that is another genre's name is refused and nothing changes."""
         named = await genre_ctrl.add_item_to_library(_make_genre("MtNamed"))
         target = await genre_ctrl.add_item_to_library(_make_genre("MtMergeTarget"))
         track = await _add_test_track(mass, "MtNamed Track")
@@ -232,11 +249,11 @@ class TestMapTag:
         await _set_track_genres(mass, track_id, ["MtNamed"])
         await _insert_scan_mapping(mass, int(named.item_id), track_id, "MtNamed")
 
-        await genre_ctrl.map_tag("MtNamed", [int(target.item_id)])
+        with pytest.raises(InvalidDataError, match="Merge the genres"):
+            await genre_ctrl.map_tag("MtNamed", [int(target.item_id)])
 
-        assert await _mapped_genre_ids(mass, "track", track_id) == {int(target.item_id)}
-        row = await mass.music.database.get_row(DB_TABLE_GENRES, {"item_id": int(named.item_id)})
-        assert row is None
+        assert await _mapped_genre_ids(mass, "track", track_id) == {int(named.item_id)}
+        assert await genre_ctrl.get_library_item(named.item_id)
 
     async def test_rejects_non_music_and_ambiguous_targets(
         self, genre_ctrl: GenreController
@@ -332,12 +349,10 @@ class TestTagToOwnGenre:
 
 
 class TestIgnoreTag:
-    """Tests for ignore_tag and unignore_tag."""
+    """Tests for ignore_tag."""
 
-    async def test_ignore_and_unignore(
-        self, mass: MusicAssistant, genre_ctrl: GenreController
-    ) -> None:
-        """An ignored tag leaves its genre and resolves to nothing until it is lifted."""
+    async def test_ignore(self, mass: MusicAssistant, genre_ctrl: GenreController) -> None:
+        """An ignored tag leaves its genre and resolves to nothing."""
         genre = await genre_ctrl.add_item_to_library(_make_genre("IgGenre"))
         await genre_ctrl.add_alias(genre.item_id, "IgTag")
         track = await _add_test_track(mass, "Ig Track")
@@ -353,11 +368,6 @@ class TestIgnoreTag:
         assert "IgTag" not in (refreshed.genre_aliases or [])
         page = await genre_ctrl.get_tags(search="IgTag")
         assert [(entry.tag, entry.status) for entry in page.items] == [("IgTag", "excluded")]
-
-        await genre_ctrl.unignore_tag("IgTag")
-
-        page = await genre_ctrl.get_tags(search="IgTag")
-        assert [(entry.tag, entry.status) for entry in page.items] == [("IgTag", "mapped")]
 
     async def test_ignore_genre_name_raises(self, genre_ctrl: GenreController) -> None:
         """A tag that is the name of a genre has to be handled by excluding that genre."""
@@ -395,10 +405,28 @@ class TestPreviewRemoveAlias:
             "resolves_to_after": [
                 {"genre_id": int(other.item_id), "name": "PrOther", "translation_key": "prother"}
             ],
+            "becomes_own_genre": False,
         }
         assert await _mapped_genre_ids(mass, "track", int(leaving.item_id)) == {int(genre.item_id)}
         unchanged = await genre_ctrl.get_library_item(genre.item_id)
         assert "PrAlias" in (unchanged.genre_aliases or [])
+
+    async def test_unowned_tag_becomes_own_genre(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A carried tag no other genre owns is reported as becoming a genre of its own."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("PrLone"))
+        await genre_ctrl.add_alias(genre.item_id, "PrLoneAlias")
+        await genre_ctrl.add_alias(genre.item_id, "PrLoneUnused")
+        track = await _add_test_track(mass, "PrLone Track")
+        await _set_track_genres(mass, int(track.item_id), ["PrLoneAlias"])
+
+        carried = await genre_ctrl.preview_remove_alias(genre.item_id, "PrLoneAlias")
+        unused = await genre_ctrl.preview_remove_alias(genre.item_id, "PrLoneUnused")
+
+        assert carried.resolves_to_after == []
+        assert carried.becomes_own_genre
+        assert not unused.becomes_own_genre
 
     async def test_self_alias_raises(self, genre_ctrl: GenreController) -> None:
         """Previewing the removal of a genre's own name raises like the command does."""

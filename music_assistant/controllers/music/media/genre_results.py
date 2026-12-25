@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from mashumaro import DataClassDictMixin
 
-TAG_STATUS_MAPPED = "mapped"
-TAG_STATUS_EXCLUDED = "excluded"
-TAG_STATUS_UNRESOLVED = "unresolved"
-TAG_VIA_NAME = "name"
-TAG_VIA_ALIAS = "alias"
+
+class TagStatus(StrEnum):
+    """What a raw genre tag resolves to."""
+
+    MAPPED = "mapped"
+    EXCLUDED = "excluded"
+    UNRESOLVED = "unresolved"
+
+
+class TagVia(StrEnum):
+    """How a raw genre tag resolves to a genre."""
+
+    NAME = "name"
+    ALIAS = "alias"
 
 
 @dataclass
@@ -48,7 +58,7 @@ class TagGenre(DataClassDictMixin):
     genre_id: int
     name: str
     translation_key: str | None
-    via: str
+    via: TagVia
 
 
 @dataclass
@@ -59,7 +69,7 @@ class TagEntry(DataClassDictMixin):
     count: int
     counts: MediaTypeCounts
     genres: list[TagGenre]
-    status: str
+    status: TagStatus
 
 
 @dataclass
@@ -78,3 +88,5 @@ class AliasRemovalPreview(DataClassDictMixin):
     leaving: MediaTypeCounts
     staying: MediaTypeCounts
     resolves_to_after: list[GenreRef] = field(default_factory=list)
+    # no genre is left for the tag, so the next scan creates one named after it
+    becomes_own_genre: bool = False
