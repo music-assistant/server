@@ -4311,11 +4311,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 query_params[f"collection_account_{idx}"] = provider_instance
             params = ", ".join(f":collection_account_{idx}" for idx in range(len(accounts)))
             account_filter = f" AND {account} {'IN' if provider_filter else 'NOT IN'} ({params})"
+        # the unary + keeps SQLite from walking all mappings of the account for each item
         return f"""({account} IS NULL OR EXISTS(
             SELECT 1 FROM provider_mappings
             WHERE provider_mappings.item_id = source_items.item_id
                 AND provider_mappings.media_type = '{self.media_type.value}'
-                AND provider_mappings.provider_instance = {account}
+                AND +provider_mappings.provider_instance = {account}
                 AND provider_mappings.in_library = 1{account_filter}))"""
 
     def _collection_level_clause(
