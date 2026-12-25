@@ -76,7 +76,7 @@
     },
     "provisioning": {
       "title": "Who can sign in",
-      "description": "A user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can always sign in. Choose whether everyone else who signs in gets a new user."
+      "description": "A user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can always sign in. An administrator has to link the sign-in first, which the test in this setup offers. Choose whether everyone else who signs in gets a new user."
     },
     "test": {
       "title": "Test the sign-in",

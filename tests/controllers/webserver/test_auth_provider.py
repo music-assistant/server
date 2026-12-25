@@ -564,6 +564,33 @@ async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
     assert other.user.user_id == holder.user_id
 
 
+async def test_an_administrator_is_never_linked_by_email(
+    idp: IdentityAuthProvider, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The email address of an administrator signs nobody in until the administrator linked it."""
+    auth = idp.mass.webserver.auth
+    idp.provisioning_settings = ProvisioningSettings(create_users=True)
+    admin = await auth.create_user(username="admin", role=UserRole.ADMIN)
+    await auth.update_user(admin, email="admin@example.com")
+    identity = _identity("sub-1", email="admin@example.com", email_verified=True)
+
+    refused = await _sign_in(idp, identity)
+
+    assert refused == AuthResult(
+        success=False,
+        error="This sign-in has to be linked to the administrator account with this email "
+        "address first",
+    )
+    assert "administrator 'admin' has its email address" in caplog.text
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
+    assert [user.user_id for user in await auth.list_users()] == [admin.user_id]
+
+    await auth.identities.link_identity(admin.user_id, INSTANCE_ID, identity)
+    signed_in = await _sign_in(idp, identity)
+    assert signed_in.user is not None
+    assert signed_in.user.user_id == admin.user_id
+
+
 @pytest.mark.parametrize("linked", [True, False], ids=["linked", "matched_by_email"])
 async def test_a_disabled_user_is_refused_and_gets_no_second_account(
     idp: IdentityAuthProvider, linked: bool

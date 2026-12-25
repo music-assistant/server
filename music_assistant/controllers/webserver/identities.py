@@ -166,7 +166,8 @@ class IdentityManager:
 
         An identity that is linked signs its user in. Any other is linked to the user whose
         email address the identity provider verified for it, else to a new user when the auth
-        provider creates users. A username never links.
+        provider creates users. A username never links, and an administrator is never linked by
+        email address.
 
         :param identity: The verified identity an auth provider returned.
         :param pending: The sign-in the identity was verified for.
@@ -255,8 +256,8 @@ class IdentityManager:
         Return the user that holds the email address verified for an identity, if any.
 
         :param identity: The verified identity.
-        :raises AuthenticationFailed: If the user is disabled, or already signs in with another
-            identity of the same issuer.
+        :raises AuthenticationFailed: If the user is disabled, is an administrator, or already
+            signs in with another identity of the same issuer.
         """
         if not identity.email or not identity.email_verified:
             return None
@@ -267,6 +268,18 @@ class IdentityManager:
             raise _user_disabled_error()
         if not can_have_identities(user):
             return None
+        # an email address is only as good as the identity provider that verified it, which is
+        # not enough to give administrator access
+        if user.role == UserRole.ADMIN:
+            self._auth.logger.warning(
+                "Sign-in refused: administrator '%s' has its email address, but did not link it",
+                user.username,
+            )
+            raise AuthenticationFailed(
+                "This sign-in has to be linked to the administrator account with this email "
+                "address first",
+                translation_key="login_admin_not_linked",
+            )
         # an identity provider gives every person one account, so a second one that has the
         # address of the user may well be of somebody else
         if any(
