@@ -57,7 +57,9 @@ The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fm
 
 ## Playback another controller loaded
 
-A controller that uses UPnP, such as the Sonos integration of Home Assistant, can load a URL or play the speaker's own queue. The local API then reports a group that plays a container without a type, name, id or service, unless the controller sent a title along. Every load of ours names its container, so `update_attributes` reports a nameless one as the source `external`, with the controls the speaker says it accepts. It has no media: the local API does not tell what plays.
+A controller that uses UPnP, such as the Sonos integration of Home Assistant, can load a URL or play the speaker's own queue. The local API then reports a group that plays an item in a container without a type, name, id or service, unless the controller sent a title along. `update_attributes` reports that as the source `external`, with the controls the speaker says it accepts. It has no media: the local API does not tell what plays.
+
+The container is nameless for a moment in our own playback too. At a stop the speaker drops the name a few milliseconds before it reports idle, while it still reports our item. An AirPlay session plays up to a few hundred milliseconds before it is named, and reports no item. `_plays_nameless_load` leaves both out.
 
 ## Load generation
 
