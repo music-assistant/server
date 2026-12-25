@@ -333,6 +333,15 @@ class GenreController(MediaControllerBase[Genre]):
 
         # Run genre mapping scanner after library sync completes
         self.mass.subscribe(self._on_music_sync_completed, EventType.MUSIC_SYNC_COMPLETED)
+        self.mass.subscribe(
+            self._on_media_item_changed,
+            (
+                EventType.MEDIA_ITEM_ADDED,
+                EventType.MEDIA_ITEM_UPDATED,
+                EventType.MEDIA_ITEM_DELETED,
+                EventType.PROVIDERS_UPDATED,
+            ),
+        )
 
     @property
     def base_query(self) -> tuple[str, dict[str, Any]]:
@@ -2772,6 +2781,13 @@ class GenreController(MediaControllerBase[Genre]):
         """Trigger genre mapping scan when music sync tasks have completed."""
         self._invalidate_tag_index()
         self._queue_genre_mapping_scan_task()
+
+    def _on_media_item_changed(self, event: MassEvent) -> None:
+        """Drop the cached raw tags, an item's genre tags may have changed."""
+        # genres carry no tags, and this controller's own genre edits would empty the cache
+        if isinstance(event.data, Genre):
+            return
+        self._invalidate_tag_index()
 
     def _queue_genre_mapping_scan_task(self) -> BackgroundTask:
         """Queue the genre mapping scanner as a managed background task."""

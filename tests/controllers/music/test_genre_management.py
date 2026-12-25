@@ -5,8 +5,9 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.event import MassEvent
 from music_assistant_models.media_items import Genre
 
 from music_assistant.constants import (
@@ -165,6 +166,37 @@ class TestTags:
 
         assert cached.total == 1
         assert scanned.total == 2
+
+    async def test_dropped_when_an_item_changes(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """An item event drops the cached tags, so an edit by hand shows up at once."""
+        track = await _add_test_track(mass, "Tgu Track")
+        await _set_track_genres(mass, int(track.item_id), ["TguOne"])
+        assert (await genre_ctrl.get_tags(search="tgu")).total == 1
+        await _set_track_genres(mass, int(track.item_id), ["TguOne", "TguTwo"])
+
+        genre_ctrl._on_media_item_changed(
+            MassEvent(EventType.MEDIA_ITEM_UPDATED, object_id=track.uri, data=track)
+        )
+
+        assert (await genre_ctrl.get_tags(search="tgu")).total == 2
+
+    async def test_kept_when_a_genre_changes(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A genre event keeps the cached tags, genres carry no tags."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TgkGenre"))
+        track = await _add_test_track(mass, "Tgk Track")
+        await _set_track_genres(mass, int(track.item_id), ["TgkOne"])
+        assert (await genre_ctrl.get_tags(search="tgk")).total == 1
+        await _set_track_genres(mass, int(track.item_id), ["TgkOne", "TgkTwo"])
+
+        genre_ctrl._on_media_item_changed(
+            MassEvent(EventType.MEDIA_ITEM_UPDATED, object_id=genre.uri, data=genre)
+        )
+
+        assert (await genre_ctrl.get_tags(search="tgk")).total == 1
 
     async def test_paging_and_order(
         self, mass: MusicAssistant, genre_ctrl: GenreController
