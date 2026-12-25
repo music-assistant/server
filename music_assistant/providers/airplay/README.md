@@ -533,6 +533,10 @@ one stream without gaps of it:
   with where the fed audio ends. Within 20 ms it follows on, and `DriftResampler` steers out
   the difference between the two clocks, by at most 0.05%. Further off, silence fills the gap
   or the audio that is too late is skipped.
+- **A source that comes too late plays later.** A source can yield its audio with less lead
+  (`LiveTiming.max_lead`) than the members are kept ahead, as the AirPlay Receiver does at a large
+  lip sync correction for a member with a large sync adjustment. All members then play it later
+  by what is missing.
 - **A flush of the source** (a skip, a seek or a pause at the sender) drops what is queued for the
   members and has them start again on silence. It is a [re-sync](#live-source-re-sync) of the
   player, so it takes turns with a change of the group, and one that fails stops the player.

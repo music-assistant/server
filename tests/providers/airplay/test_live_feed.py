@@ -56,6 +56,8 @@ class _Member:
         self.starts: list[int] = []
         # how much later than asked it can play, for each of its next starts
         self.start_delays_ms: list[int] = []
+        # seconds its receiver takes to accept each of its next starts
+        self.start_takes: list[float] = []
         self.write_gate: Callable[[], Any] | None = None
         player = self.player = MagicMock(
             protocol_id=name,
@@ -119,12 +121,16 @@ class _Member:
         return number[audible] / level[audible], times[audible]
 
     async def _start(self, start_unix_ms: int, _position_ms: int, **_kwargs: Any) -> int:
+        if self.start_takes:
+            await asyncio.sleep(self.start_takes.pop(0))
         if len(self.starts) == len(self.takes):
-            # what it took before is lost with the timeline it was started on
-            self.takes[-1].clear()
-            self.starts.pop()
+            # a new start loses what was sent already, which is what is due within 3 seconds
+            if self.starts.pop() / 1000 < session_now(self.session) + 3:
+                self.takes[-1].clear()
         if self.start_delays_ms:
             start_unix_ms += self.start_delays_ms.pop(0)
+        # sooner than this after the command its binary can't start
+        start_unix_ms = max(start_unix_ms, round((session_now(self.session) + 0.25) * 1000))
         self.starts.append(start_unix_ms)
         return start_unix_ms
 
@@ -518,6 +524,43 @@ async def test_silence_is_fed_as_far_ahead_as_the_members_need(
             await asyncio.sleep(0.103)
             ahead_ms = (session.fed_until - session_now(session)) * 1000
             assert lead_ms - 1 <= ahead_ms <= lead_ms + 51
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+async def test_a_member_that_plays_earlier_starts_with_the_group(buffered: bool) -> None:
+    """A sync adjustment leaves its member the time it needs to start."""
+    session, members, sender = _make_group(0.0, 0.0)
+    for member in members:
+        member.player.stream.buffered_route = buffered
+        # a buffered route is first started far ahead, until every receiver accepts it
+        member.start_takes = [2.0] if buffered else []
+    members[1].player.sync_offset_ms = -500
+
+    async with _playing(session, _then_quiet(sender.play(5))):
+        await asyncio.sleep(7)
+
+    for member in members:
+        member.player.stream.flush.assert_not_awaited()
+    assert members[0].starts[-1] - members[1].starts[-1] == 500
+    assert np.abs(sender.lateness_ms(*members[0].heard())).max() < 0.2
+
+
+async def test_a_source_that_comes_too_late_for_a_member_plays_later_on_all() -> None:
+    """The group is late by what the member lacks, and misses nothing for it."""
+    session, members, sender = _make_group(0.0, 0.0)
+    members[1].player.stream.buffered_route = True
+    members[1].player.sync_offset_ms = -500
+    sender.timing.max_lead = 1.0
+
+    async with _playing(session, _then_quiet(sender.play(5, lead=1.0))):
+        await asyncio.sleep(7)
+
+    late_ms = AIRPLAY_LIVE_LEAD_BUFFERED_MS + 500 + 250 - 1000
+    for member, ahead_ms in zip(members, (0, 500), strict=True):
+        frames, times = member.heard()
+        late = sender.lateness_ms(frames, times)
+        assert len(late) > 4 * _RATE
+        assert np.abs(late - late_ms + ahead_ms).max() < 0.2
 
 
 async def test_a_refusal_after_the_silence_ends_the_start() -> None:

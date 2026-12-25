@@ -1629,7 +1629,7 @@ class AirPlayStreamSession:
         if ready_at_unix_ms:
             anchor = max(anchor, ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS)
         if not warm:
-            return anchor
+            return anchor + self._live_early_start_ms
         # Splice-timeline members honor the commanded instant only when that
         # instant (plus their sync offset) lands beyond their queued audio.
         # A NEGATIVE sync offset moves any member's commanded instant earlier,
@@ -1657,6 +1657,17 @@ class AirPlayStreamSession:
                 stream.flushed_head_unix_ms - adjust_ms + AIRPLAY_SPLICE_LEAD_MARGIN_MS,
             )
         return anchor
+
+    @property
+    def _live_early_start_ms(self) -> int:
+        """
+        Return how much the earliest member is commanded ahead of a cold start of a live source.
+
+        The long lead of a cold start covers that for any other media.
+        """
+        if not self._live_feed:
+            return 0
+        return max([0, *(-player.sync_offset_ms for player in self._audible_clients)])
 
     async def _wait_members_audio_present(self) -> None:
         """
@@ -1785,7 +1796,7 @@ class AirPlayStreamSession:
         )
         if ready_at_unix_ms := await self._wait_members_clock_ready():
             floor_unix_ms = max(floor_unix_ms, ready_at_unix_ms + AIRPLAY_CLOCK_READY_LEAD_MS)
-        return max(start_unix_ms, floor_unix_ms)
+        return max(start_unix_ms, floor_unix_ms + self._live_early_start_ms)
 
     async def _start_members(self, position_ms: int, start_unix_ms: int) -> None:
         """
@@ -1870,11 +1881,11 @@ class AirPlayStreamSession:
         # the only place a session (re)gains a live timeline, so any park ends here
         self.parked = False
         self._started_members.update(player.protocol_id for player in self._audible_clients)
-        await self._start_silent_members(position_ms, target_ms)
         if self._source_refusal is not None:
             # a live source can refuse after the members were given their silence
             raise self._source_refusal
         self.timeline_started.set()
+        await self._start_silent_members(position_ms, target_ms)
 
     async def _resync_live_once(self, position_ms: int) -> None:
         """Flush the members, restart their ffmpeg on the same source and re-START them."""

@@ -28,6 +28,9 @@ _CHANNEL: Final[UUID] = UUID(int=0)
 # further than this from where the source's own audio ended, something else moved the timeline:
 # silence, a restart, or a member that ran dry
 _MOVED_US: Final[int] = 1_000
+# audio of the source is under way to the feed for up to 0.2 s, and silence goes out 0.05 s at a
+# time, so a source has to be this much earlier than the lead of the members
+_SOURCE_MARGIN_S: Final[float] = 0.25
 _LOG_INTERVAL_S: Final[float] = 60.0
 
 
@@ -119,6 +122,13 @@ class LiveFeed:
             leads_ms.append(lead_ms - player.sync_offset_ms)
         return max(leads_ms) / 1000
 
+    @property
+    def _delay(self) -> float:
+        """Return how many seconds late the source plays, so the members get it in time."""
+        if self._timing is None or self._timing.max_lead is None:
+            return 0.0
+        return max(0.0, self._lead + _SOURCE_MARGIN_S - self._timing.max_lead)
+
     async def _read(self, source: AsyncGenerator[bytes]) -> bytes | None:
         return await anext(source, None)
 
@@ -156,6 +166,7 @@ class LiveFeed:
             return b""
         skip, play_ns = found
         play_us = (self._clock.from_raw_ns(play_ns) + self._clock.unix_offset_ns) / 1000
+        play_us += self._delay * 1e6
         head_us = self._session.fed_until * 1e6
         now = cli_clock_time(self._clock)
         if abs(head_us - self._end_us) > _MOVED_US:
