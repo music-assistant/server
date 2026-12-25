@@ -303,7 +303,9 @@ first of these that applies:
    rewritten by a sign-in
 2. **Verified email address**: the identity is linked to the user whose email address is the one
    the identity provider gave as verified (`email_verified`). An address that is not verified, and
-   a username, never link
+   a username, never link. A user is linked this way to one identity per issuer: when the user
+   already has another identity of the same issuer, the sign-in is refused with
+   `login_email_linked_elsewhere` and the log names the user
 3. **New user**: when the provider creates users (`AuthProvider.provisioning`), a user is created
    and linked. Its username is the one of the identity, else the part of the email address before
    the `@`, else `user`; a name that is taken gets `-2` to `-9`, then a random suffix. Its role is
@@ -655,7 +657,7 @@ Sendspin server directly is bound to nothing.
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them
-  sign in as the user who holds that address
+  sign in as the user who holds that address, as long as that user has no identity of that issuer
 - **Linking a sign-in**: A sign-in to link is bound to the user who started it, not to the browser
   that completes it. Whoever completes it at the identity provider gets their identity linked to
   that user, so a link URL is only for the one who started it. An identity that a user holds

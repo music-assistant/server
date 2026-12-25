@@ -400,6 +400,7 @@
   "common.errors.invalid_value": "This value is not valid.",
   "common.errors.join_code_invalid": "This code is invalid or has expired.",
   "common.errors.last_admin": "This is the last administrator. Make another user an administrator first.",
+  "common.errors.login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign in with that one, or ask an administrator.",
   "common.errors.login_failed": "Login failed. Please check your credentials and try again.",
   "common.errors.login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
   "common.errors.login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator.",

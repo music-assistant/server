@@ -528,6 +528,42 @@ async def test_a_verified_email_links_the_identity_to_its_user(idp: IdentityAuth
     assert len(await auth.list_users()) == 1
 
 
+@pytest.mark.parametrize("first", ["linked_user", "created_user"])
+async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
+    idp: IdentityAuthProvider, caplog: pytest.LogCaptureFixture, first: str
+) -> None:
+    """
+    A user that signs in with one account of an identity provider is not matched by another.
+
+    :param first: Whether the first account got linked to a user that has the email address, or
+        claimed the address with the user that was created for it.
+    """
+    auth = idp.mass.webserver.auth
+    idp.provisioning_settings = ProvisioningSettings(create_users=True)
+    if first == "linked_user":
+        user = await auth.create_user(username="alice")
+        await auth.update_user(user, email="alice@example.com")
+    email: dict[str, Any] = {"email": "alice@example.com", "email_verified": True}
+    holder = (await _sign_in(idp, _identity("sub-1", username="alice", **email))).user
+    assert holder is not None
+
+    result = await _sign_in(idp, _identity("sub-2", username="somebody", **email))
+
+    assert result == AuthResult(
+        success=False,
+        error="The Music Assistant account with this email address belongs to another sign-in",
+    )
+    assert "user 'alice' has its email address" in caplog.text
+    assert await auth.identities.get_identity(ISSUER, "sub-2") is None
+    assert [user.user_id for user in await auth.list_users()] == [holder.user_id]
+    # another identity provider is linked as usual
+    elsewhere = _identity("sub-2", **email)
+    elsewhere.issuer = "https://other-idp.example"
+    other = await _sign_in(idp, elsewhere)
+    assert other.user is not None
+    assert other.user.user_id == holder.user_id
+
+
 @pytest.mark.parametrize("linked", [True, False], ids=["linked", "matched_by_email"])
 async def test_a_disabled_user_is_refused_and_gets_no_second_account(
     idp: IdentityAuthProvider, linked: bool

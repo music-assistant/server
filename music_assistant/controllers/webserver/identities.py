@@ -255,7 +255,8 @@ class IdentityManager:
         Return the user that holds the email address verified for an identity, if any.
 
         :param identity: The verified identity.
-        :raises AuthenticationFailed: If the user is disabled.
+        :raises AuthenticationFailed: If the user is disabled, or already signs in with another
+            identity of the same issuer.
         """
         if not identity.email or not identity.email_verified:
             return None
@@ -264,7 +265,25 @@ class IdentityManager:
             return None
         if not user.enabled:
             raise _user_disabled_error()
-        return user if can_have_identities(user) else None
+        if not can_have_identities(user):
+            return None
+        # an identity provider gives every person one account, so a second one that has the
+        # address of the user may well be of somebody else
+        if any(
+            stored.issuer == identity.issuer
+            for stored in await self.get_user_identities(user.user_id)
+        ):
+            self._auth.logger.warning(
+                "Sign-in refused: user '%s' has its email address, but is linked to another "
+                "account at %s",
+                user.username,
+                identity.issuer,
+            )
+            raise AuthenticationFailed(
+                "The Music Assistant account with this email address belongs to another sign-in",
+                translation_key="login_email_linked_elsewhere",
+            )
+        return user
 
     async def _create_user_for_identity(
         self, identity: ExternalIdentity, provisioning: ProvisioningSettings

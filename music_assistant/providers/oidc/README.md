@@ -45,7 +45,9 @@ the [webserver README](../../controllers/webserver/README.md)). In short:
 
 1. The user the identity is linked to, by issuer and subject.
 2. Else the user whose email address the identity provider gave as verified. An administrator
-   stores that address for the user. The identity is linked from then on.
+   stores that address for the user. The identity is linked from then on. A user who is already
+   linked to another account at the same identity provider is not matched: the sign-in fails with
+   `login_email_linked_elsewhere`.
 3. Else a new user, when `create_users` is on. Its role is that of the first entry of
    `role_mapping` whose group the identity is in, else `default_role`.
 4. Else nobody: the sign-in fails with `login_no_account`.
@@ -166,6 +168,9 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   holds its email address as verified, and `create_users` is off. Store the email address for the
   user, let the user link the sign-in, or turn `create_users` on. The test of a reconfigure shows
   whether the identity provider sends `email_verified`.
+- **"The Music Assistant account with your email address already belongs to another account"**: the
+  user is linked to another account (`sub`) at this identity provider, for example one that was
+  deleted and created again there. The log names the user.
 - **A new user did not get the role of its group**: run the test of a reconfigure and look at the
   groups claim. No groups means that the scope or the claim name is wrong, or that the identity
   provider does not send groups for this client. A user that exists keeps its role.
