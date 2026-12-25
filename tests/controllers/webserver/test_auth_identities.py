@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -82,19 +81,21 @@ async def test_an_identity_is_stored_read_updated_and_deleted(
     """An identity linked to a user can be found, refreshed and unlinked."""
     user = await auth_manager.create_user(username="person")
 
-    stored = await auth_manager.identities.add_identity(user.user_id, "oidc--main", _identity())
+    await auth_manager.identities.add_identity(user.user_id, "oidc--main", _identity())
 
-    assert await auth_manager.identities.get_identity(ISSUER, "sub-1") == stored
+    stored = await auth_manager.identities.get_identity(ISSUER, "sub-1")
+    assert stored is not None
+    assert (stored.user_id, stored.provider_id) == (user.user_id, "oidc--main")
     assert await auth_manager.identities.get_user_identities(user.user_id) == [stored]
     assert stored.username_hint == "person"
     assert stored.claims == {"groups": ["music"]}
     assert stored.last_login_at is None
 
-    login_at = utc() + timedelta(minutes=5)
+    before = utc()
     refreshed = ExternalIdentity(
         AuthProviderType.OIDC, ISSUER, "sub-1", email=None, display_name="Renamed"
     )
-    await auth_manager.identities.update_identity_snapshot(stored.identity_id, refreshed, login_at)
+    await auth_manager.identities.update_identity_snapshot(stored.identity_id, refreshed)
 
     updated = await auth_manager.identities.get_identity(ISSUER, "sub-1")
     assert updated is not None
@@ -103,7 +104,8 @@ async def test_an_identity_is_stored_read_updated_and_deleted(
     assert not updated.email_verified
     assert updated.username_hint is None
     assert updated.claims == {}
-    assert updated.last_login_at == login_at
+    assert updated.last_login_at is not None
+    assert before <= updated.last_login_at <= utc()
     assert updated.created_at == stored.created_at
 
     await auth_manager.identities.delete_identity(stored.identity_id)
@@ -121,10 +123,10 @@ async def test_an_issuer_and_subject_link_to_one_user_only(
     with pytest.raises(InvalidDataError, match="already linked"):
         await auth_manager.identities.add_identity(second.user_id, "oidc", _identity())
 
-    other = await auth_manager.identities.add_identity(
+    await auth_manager.identities.add_identity(
         second.user_id, "oidc", _identity(issuer="https://other.example.com")
     )
-    assert await auth_manager.identities.get_user_identities(second.user_id) == [other]
+    assert await auth_manager.identities.get_identity("https://other.example.com", "sub-1")
     assert len(await auth_manager.identities.get_user_identities(first.user_id)) == 1
 
 
@@ -135,25 +137,25 @@ async def test_deleting_a_user_removes_its_identities(
     admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
     user = await auth_manager.create_user(username="person")
     await auth_manager.identities.add_identity(user.user_id, "oidc", _identity())
-    kept = await auth_manager.identities.add_identity(admin.user_id, "oidc", _identity("sub-admin"))
+    await auth_manager.identities.add_identity(admin.user_id, "oidc", _identity("sub-admin"))
     set_current_user(admin)
 
     await auth_manager.delete_user(user.user_id)
 
     assert await auth_manager.identities.get_identity(ISSUER, "sub-1") is None
-    assert await auth_manager.identities.get_identity(ISSUER, "sub-admin") == kept
+    assert await auth_manager.identities.get_identity(ISSUER, "sub-admin")
 
 
 async def test_orphaned_identities_are_pruned(auth_manager: AuthenticationManager) -> None:
     """An identity whose user no longer exists is removed by the cleanup."""
     user = await auth_manager.create_user(username="person")
-    kept = await auth_manager.identities.add_identity(user.user_id, "oidc", _identity())
+    await auth_manager.identities.add_identity(user.user_id, "oidc", _identity())
     await auth_manager.identities.add_identity("gone", "oidc", _identity("sub-orphan"))
 
     await auth_manager._prune_orphaned_user_rows()
 
     assert await auth_manager.identities.get_identity(ISSUER, "sub-orphan") is None
-    assert await auth_manager.identities.get_identity(ISSUER, "sub-1") == kept
+    assert await auth_manager.identities.get_identity(ISSUER, "sub-1")
 
 
 async def test_an_admin_sets_a_normalized_email_on_create_and_update(

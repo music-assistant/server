@@ -98,7 +98,7 @@ class IdentityManager:
         provider_id: str,
         identity: ExternalIdentity,
         last_login_at: datetime | None = None,
-    ) -> StoredIdentity:
+    ) -> None:
         """
         Link an external identity to a user.
 
@@ -108,53 +108,34 @@ class IdentityManager:
         :param last_login_at: When the identity signed in, None when it only got linked.
         :raises InvalidDataError: If the identity is already linked to a user.
         """
-        stored = StoredIdentity(
-            identity_id=secrets.token_urlsafe(32),
-            user_id=user_id,
-            provider_type=identity.provider_type,
-            provider_id=provider_id,
-            issuer=identity.issuer,
-            subject=identity.subject,
-            created_at=utc(),
-            email=identity.email,
-            email_verified=identity.email_verified,
-            display_name=identity.display_name,
-            username_hint=identity.username,
-            claims=identity.claims,
-            last_login_at=last_login_at,
-        )
         try:
             await self._auth.database.insert(
                 "user_identities",
                 {
-                    "identity_id": stored.identity_id,
+                    "identity_id": secrets.token_urlsafe(32),
                     "user_id": user_id,
-                    "provider_type": stored.provider_type.value,
+                    "provider_type": identity.provider_type.value,
                     "provider_id": provider_id,
-                    "issuer": stored.issuer,
-                    "subject": stored.subject,
-                    "email": stored.email,
-                    "email_verified": stored.email_verified,
-                    "display_name": stored.display_name,
-                    "username_hint": stored.username_hint,
-                    "claims": json_dumps(stored.claims),
-                    "created_at": stored.created_at.isoformat(),
+                    "issuer": identity.issuer,
+                    "subject": identity.subject,
+                    "email": identity.email,
+                    "email_verified": identity.email_verified,
+                    "display_name": identity.display_name,
+                    "username_hint": identity.username,
+                    "claims": json_dumps(identity.claims),
+                    "created_at": utc().isoformat(),
                     "last_login_at": last_login_at.isoformat() if last_login_at else None,
                 },
             )
         except IntegrityError as err:
             raise InvalidDataError("This identity is already linked to a user") from err
-        return stored
 
-    async def update_identity_snapshot(
-        self, identity_id: str, identity: ExternalIdentity, last_login_at: datetime | None = None
-    ) -> None:
+    async def update_identity_snapshot(self, identity_id: str, identity: ExternalIdentity) -> None:
         """
         Store what the identity provider returned for a linked identity at its latest sign-in.
 
         :param identity_id: The ID of the stored identity.
         :param identity: The verified identity as the provider returned it.
-        :param last_login_at: When the identity signed in, None for now.
         """
         await self._auth.database.update(
             "user_identities",
@@ -165,7 +146,7 @@ class IdentityManager:
                 "display_name": identity.display_name,
                 "username_hint": identity.username,
                 "claims": json_dumps(identity.claims),
-                "last_login_at": (last_login_at or utc()).isoformat(),
+                "last_login_at": utc().isoformat(),
             },
         )
 
@@ -192,11 +173,9 @@ class IdentityManager:
         :param provisioning: What the auth provider allows for an identity without a user.
         :raises AuthenticationFailed: If no user may sign in with the identity.
         """
+        if pending.purpose == "link":
+            return await self.link_identity(pending.link_user_id, pending.provider_id, identity)
         async with self._lock:
-            if pending.purpose == "link":
-                link_user = await self.get_linkable_user(pending.link_user_id)
-                await self._link_identity(link_user, pending.provider_id, identity)
-                return link_user
             stored = await self.get_identity(identity.issuer, identity.subject)
             if stored:
                 user = await self._auth.get_user(stored.user_id, include_disabled=True)
@@ -220,7 +199,7 @@ class IdentityManager:
             return user
 
     async def link_identity(
-        self, user_id: str, provider_id: str, identity: ExternalIdentity
+        self, user_id: str | None, provider_id: str, identity: ExternalIdentity
     ) -> User:
         """
         Link an external identity to the user who asked for it and return that user.
@@ -233,7 +212,18 @@ class IdentityManager:
         """
         async with self._lock:
             user = await self.get_linkable_user(user_id)
-            await self._link_identity(user, provider_id, identity)
+            stored = await self.get_identity(identity.issuer, identity.subject)
+            if stored and stored.user_id == user.user_id:
+                return user
+            if stored and await self._auth.get_user(stored.user_id, include_disabled=True):
+                raise AuthenticationFailed(
+                    "This sign-in is linked to another user",
+                    translation_key="login_identity_linked_elsewhere",
+                )
+            if stored:
+                await self.delete_identity(stored.identity_id)
+            await self.add_identity(user.user_id, provider_id, identity)
+            self._auth.logger.info("Sign-in linked to user '%s'", user.username)
             return user
 
     async def can_link_identity(self, user: User, identity: ExternalIdentity) -> bool:
@@ -259,30 +249,6 @@ class IdentityManager:
         if not user or not can_have_identities(user):
             raise AuthenticationFailed("This user can not have a sign-in linked")
         return user
-
-    async def _link_identity(
-        self, user: User, provider_id: str, identity: ExternalIdentity
-    ) -> None:
-        """
-        Link an identity to a user; the caller holds the identity lock.
-
-        :param user: The user.
-        :param provider_id: The instance ID of the auth provider that verified the identity.
-        :param identity: The verified identity.
-        :raises AuthenticationFailed: If the identity is linked to another user.
-        """
-        stored = await self.get_identity(identity.issuer, identity.subject)
-        if stored and stored.user_id == user.user_id:
-            return
-        if stored and await self._auth.get_user(stored.user_id, include_disabled=True):
-            raise AuthenticationFailed(
-                "This sign-in is linked to another user",
-                translation_key="login_identity_linked_elsewhere",
-            )
-        if stored:
-            await self.delete_identity(stored.identity_id)
-        await self.add_identity(user.user_id, provider_id, identity)
-        self._auth.logger.info("Sign-in linked to user '%s'", user.username)
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """
