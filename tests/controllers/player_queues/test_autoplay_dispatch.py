@@ -244,6 +244,7 @@ async def test_next_audiobook_after_a_nested_series() -> None:
     nested.metadata.collections = UniqueList(
         [MediaItemCollection(title="Arc", parents=["Saga"], provider_instance="abs")]
     )
+    queues.mass.music.audiobooks.get_library_item_by_prov_id = AsyncMock(return_value=nested)
     arc = _collection("Arc", nested)
     saga = _collection("Saga")
     saga.items = UniqueList([first, arc, last])  # type: ignore[list-item]
