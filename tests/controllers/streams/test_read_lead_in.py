@@ -260,6 +260,21 @@ async def test_a_short_read_at_another_gain_leaves_an_end_of_its_own_audio() -> 
     assert lead_in.take_end(FLOAT_MONO) == (samples[2 * RATE : 2 * RATE + 100].tobytes(), -1.0)
 
 
+async def test_the_end_of_a_read_is_counted_from_a_start_at_another_gain() -> None:
+    """The filters of a read got its start, so its end is counted from there at any gain."""
+    samples = _noise(4)
+    cut = 2 * RATE + 321
+    lead_in = FilterLeadIn(_lead_in_frames)
+    await _filtered(await _buffer(samples[:cut]), lead_in, gain=-6.0)
+
+    await _filtered(await _buffer(samples[cut:]), lead_in, gain=-1.0)
+
+    given = _lead_in_frames(cut) + len(samples) - cut
+    assert _lead_in_frames(given) != _lead_in_frames(len(samples) - cut)
+    end, gain = lead_in.take_end(FLOAT_MONO)
+    assert (end, gain) == (samples[-_lead_in_frames(given) :].tobytes(), -1.0)
+
+
 @pytest.mark.parametrize(
     ("read", "asked"),
     [

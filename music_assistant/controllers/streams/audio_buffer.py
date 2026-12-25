@@ -173,7 +173,8 @@ class FilterLeadIn:
         """
         # an end has one gain, so a start at another gain is no part of it
         kept_start = start if start_gain == gain else b""
-        size = len(kept_start)
+        # the filters got the whole start, and the read after this one starts where they did
+        size = len(start)
         last_two = (b"", kept_start)
         if start:
             yield start
@@ -184,7 +185,8 @@ class FilterLeadIn:
                 yield chunk
         frame_size = pcm_format.bit_depth // 8 * pcm_format.channels
         end = b"".join(last_two)
-        if 0 < (end_size := self.frames(size // frame_size) * frame_size) <= len(end):
+        # a read shorter than its lead-in leaves the audio it has
+        if end_size := min(self.frames(size // frame_size) * frame_size, len(end)):
             self._end, self._end_layout = end[-end_size:], self._layout(pcm_format)
             self._end_gain = gain
 

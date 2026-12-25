@@ -902,6 +902,37 @@ async def test_a_file_starts_on_the_end_before_it_at_the_gain_that_end_played_at
 
 
 @pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
+async def test_a_third_file_starts_where_the_filters_of_the_files_before_it_did(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stereo_sources: str,
+) -> None:
+    """Three files at gains of their own: the third is placed as the files in one go too."""
+    _play_in(mass, 6, stereo_sources)
+    whole, gains = _bass(9), {"0.flac": -6.6, "1.flac": -0.3, "2.flac": -3.0}
+    cuts = [3 * RATE, 6 * RATE]
+    # the first file does not end on a window of the upmix
+    assert cuts[0] % 2048
+    items = await _load_cut(mass, wide_player, tmp_path, whole, cuts)
+    audio = mass.streams.audio
+    monkeypatch.setattr(audio, "_fixed_normalization_gain", lambda details: gains[details.item_id])
+    monkeypatch.setattr(
+        audio, "_resolve_normalization_mode", lambda *_: VolumeNormalizationMode.FIXED_GAIN
+    )
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    gained = whole.copy()
+    for start, end, gain in zip([0, *cuts], [*cuts, len(whole)], gains.values(), strict=True):
+        gained[start:end] *= 10 ** (gain / 20)
+    frames, want = _frames(pcm, pcm_format), _place(stereo_sources, gained, 6)
+    assert len(frames) == len(want)
+    np.testing.assert_allclose(frames[cuts[1] :], want[cuts[1] :], atol=JOINED)
+
+
+@pytest.mark.parametrize("stereo_sources", ["all_speakers", "upmix"])
 async def test_the_track_after_a_resume_with_a_fade_in_starts_on_its_end(
     mass: MusicAssistant,
     wide_player: PlayerProtocol,
