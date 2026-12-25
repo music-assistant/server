@@ -2105,10 +2105,13 @@ class AuthenticationManager:
 
         self.logger.info("User '%s' logged out", user.username)
 
-    @api_command("auth/user/providers")
+    @api_command("auth/user/providers", alias=True)
     async def get_my_providers(self) -> list[dict[str, Any]]:
         """
         Get current user's linked authentication providers.
+
+        Kept for older clients: auth/user/identities lists what a user signs in with, also
+        at identity providers.
 
         :return: List of provider links, the builtin link with an empty provider_user_id.
         """
@@ -2126,10 +2129,12 @@ class AuthenticationManager:
                 provider.provider_user_id = ""
         return [p.to_dict() for p in providers]
 
-    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE)
+    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE, alias=True)
     async def unlink_provider(self, user_id: str, provider_type: str) -> bool:
         """
         Unlink authentication provider from user (admin only).
+
+        Kept for older clients: auth/user/identity/unlink unlinks one sign-in of a user.
 
         :param user_id: The user ID.
         :param provider_type: Provider type to unlink.
@@ -2177,8 +2182,8 @@ class AuthenticationManager:
         refused. An administrator is never linked again by email address.
 
         Users can not unlink their own last way to sign in: without a password or another
-        identity they have to set a password first. That does not hold for unlinking an
-        identity of another user.
+        identity whose auth provider is loaded they have to set a password first. That does
+        not hold for unlinking an identity of another user.
 
         :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
         :param user_id: The user the identity is linked to, defaults to the current user.

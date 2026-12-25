@@ -372,8 +372,9 @@ them. Users do both for themselves; for another user listing needs the `users.re
 unlinking the `users.manage` scope.
 
 - Users can not unlink their own last way in: with no password and no other identity left, the
-  unlink is refused (`last_sign_in_method`). An administrator can unlink the last one of another
-  user. The password itself is never unlinked this way
+  unlink is refused (`last_sign_in_method`). An identity of an auth provider that is not loaded
+  does not count as another one, a Home Assistant account always does. An administrator can
+  unlink the last one of another user. The password itself is never unlinked this way
 - An identity that is not of the given user is refused as not found (`identity_not_found`), also
   when another user has it
 - Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user

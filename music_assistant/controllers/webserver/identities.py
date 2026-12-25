@@ -200,7 +200,12 @@ class IdentityManager:
                 raise InvalidDataError(
                     "This sign-in is not linked to the user", translation_key="identity_not_found"
                 )
-            if keep_last and len(linked) == 1 and not await self._has_password(user_id):
+            others = (one for one in linked if one.identity_id != identity_id)
+            if (
+                keep_last
+                and not any(self._can_sign_in(one) for one in others)
+                and not await self._has_password(user_id)
+            ):
                 raise InvalidDataError(
                     "This is the only way the user can sign in, a password has to be set first",
                     translation_key="last_sign_in_method",
@@ -344,6 +349,17 @@ class IdentityManager:
             issuer=provider_id,
             created_at=datetime.fromisoformat(row["created_at"]),
         )
+
+    def _can_sign_in(self, identity: UserIdentity) -> bool:
+        """
+        Return whether a linked identity can sign its user in.
+
+        :param identity: The linked identity.
+        """
+        if identity.provider_type == AuthProviderType.HOME_ASSISTANT:
+            # also signs in through the Home Assistant add-on, which needs no auth provider
+            return True
+        return self._auth.get_sign_in_label(identity.provider_id) is not None
 
     async def _has_password(self, user_id: str) -> bool:
         """

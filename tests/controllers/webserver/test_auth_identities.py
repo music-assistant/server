@@ -473,9 +473,10 @@ async def test_a_user_with_a_password_unlinks_its_own_identity(
 
 @pytest.mark.parametrize("kind", ["oidc", "homeassistant"])
 async def test_a_user_can_not_unlink_its_last_way_in(
-    auth_manager: AuthenticationManager, kind: str
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant, kind: str
 ) -> None:
     """The last identity of a user without a password stays until there is another way in."""
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
     user = await auth_manager.create_user(username="person")
     identity_id = await _link(auth_manager, user, kind)
     set_current_user(user)
@@ -502,8 +503,32 @@ async def test_an_admin_keeps_its_own_last_way_in(auth_manager: AuthenticationMa
     assert excinfo.value.translation_key == "last_sign_in_method"
 
 
-async def test_two_unlinks_at_once_leave_a_way_in(auth_manager: AuthenticationManager) -> None:
+async def test_an_identity_without_its_provider_is_no_way_in(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """An identity whose auth provider is not loaded does not make another one removable."""
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    user = await auth_manager.create_user(username="person")
+    identity_id = await _link(auth_manager, user, "oidc")
+    await auth_manager.identities.add_identity(
+        user.user_id, "oidc--gone", _identity("sub-gone", "https://old.example.com")
+    )
+    set_current_user(user)
+    (gone,) = [one for one in await auth_manager.get_identities() if one.identity_id != identity_id]
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_identity(identity_id)
+    assert excinfo.value.translation_key == "last_sign_in_method"
+
+    await auth_manager.unlink_identity(gone.identity_id)
+    assert [one.identity_id for one in await auth_manager.get_identities()] == [identity_id]
+
+
+async def test_two_unlinks_at_once_leave_a_way_in(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
     """A user that unlinks both of its identities at the same time keeps one of them."""
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
     user = await auth_manager.create_user(username="person")
     identity_ids = [
         await _link(auth_manager, user, "oidc"),
