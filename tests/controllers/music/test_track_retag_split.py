@@ -397,7 +397,7 @@ async def test_sync_restores_the_details_of_the_other_file(
     mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
     mass._providers[second] = _FilesStub(mass, other_source == "streaming match", instance=second)
     # the retagged file is the first one synced, so the shared track gets its details
-    recordings = {2: RECORDING_A, 1: RECORDING_A}
+    recordings: dict[int, str | None] = {2: RECORDING_A, 1: RECORDING_A}
     if other_source == "third file":
         recordings[3] = RECORDING_A
     await _sync(mass, recordings, artists={2: "Other Band"})

@@ -1023,7 +1023,11 @@ class TracksController(MediaControllerBase[Track]):
         shared_mappings = [
             x for x in sync_details.provider_mappings if (x.provider_domain, x.item_id) in own_files
         ]
-        kept_mappings = [x for x in sync_details.provider_mappings if x not in shared_mappings]
+        # sorted, so that the same file is picked every time when more than one can be used
+        kept_mappings = sorted(
+            (x for x in sync_details.provider_mappings if x not in shared_mappings),
+            key=lambda x: (x.provider_instance, x.item_id),
+        )
         # a streaming match is no file of its own: a lone file stays with it
         kept_files = [x for x in kept_mappings if self._serves_own_files(x.provider_instance)]
         if not shared_mappings or not kept_files:
