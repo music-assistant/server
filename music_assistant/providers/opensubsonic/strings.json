@@ -15,7 +15,7 @@
     },
     "api_key_saved": {
       "label": "[%key:provider.opensubsonic::config_entries::api_key::label%]",
-      "description": "Leave this empty to keep the saved API key."
+      "description": "Leave this empty to keep the API key you entered before."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]"

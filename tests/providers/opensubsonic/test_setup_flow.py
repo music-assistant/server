@@ -185,6 +185,33 @@ async def test_address_is_stored_in_parts_and_shown_as_one(
     assert _shown(session, 1)[CONF_BASE_URL].value == address.strip().rstrip("/")
 
 
+@pytest.mark.parametrize(
+    ("port", "path", "shown"),
+    [
+        (4533, None, "http://192.168.1.4:4533"),
+        (None, "music", "http://192.168.1.4/music"),
+        (4533, "/music/", "http://192.168.1.4:4533/music"),
+    ],
+)
+async def test_saved_address_with_a_trailing_slash_stays_the_same_server(
+    port: int | None, path: str | None, shown: str
+) -> None:
+    """Confirming a saved address that ends with a slash keeps the port and the path."""
+    session = _session(
+        {CONF_BASE_URL: "http://192.168.1.4/", CONF_PORT: port, CONF_PATH: path},
+        {CONF_AUTH_METHOD: AUTH_METHOD_PASSWORD},
+        {CONF_BASE_URL: shown, CONF_PASSWORD: "secret"},
+    )
+
+    await run_setup(session)
+
+    assert _shown(session, 1)[CONF_BASE_URL].value == shown
+    saved = session.finish.await_args.args[0]
+    assert saved[CONF_BASE_URL] == "http://192.168.1.4"
+    assert saved[CONF_PORT] == port
+    assert saved[CONF_PATH] == (path and "music")
+
+
 @pytest.mark.parametrize("address", ["192.168.1.4:4533", "music.example.com", "http://", "ftp://x"])
 async def test_incomplete_address_is_refused_at_the_field(address: str) -> None:
     """An address that is not a full web address is asked again, with what was entered."""

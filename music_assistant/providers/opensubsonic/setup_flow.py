@@ -142,7 +142,7 @@ def _join_address(setup_data: Mapping[str, ConfigValueType]) -> str | None:
     """Return the saved server address, port and path as the one address the form shows."""
     if not (address := setup_data.get(CONF_BASE_URL)):
         return None
-    address = str(address)
+    address = str(address).rstrip("/")
     if port := setup_data.get(CONF_PORT):
         address += f":{port}"
     if path := setup_data.get(CONF_PATH):

@@ -25,7 +25,7 @@
     },
     "api_token_saved": {
       "label": "[%key:provider.audiobookshelf::config_entries::api_token::label%]",
-      "description": "Leave this empty to keep the saved API key."
+      "description": "Leave this empty to keep the API key you entered before."
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
