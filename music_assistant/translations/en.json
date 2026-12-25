@@ -1549,6 +1549,8 @@
   "provider.audiobookshelf.config_entries.hide_empty_podcasts.description": "This will skip podcasts with no episodes associated.",
   "provider.audiobookshelf.config_entries.hide_empty_podcasts.label": "Hide empty podcasts.",
   "provider.audiobookshelf.config_entries.label.label": "Please provide the address of your Audiobookshelf instance. To authenticate you have two options: a) Provide username AND password. Leave the API key empty. b) Provide ONLY an API key.",
+  "provider.audiobookshelf.config_entries.nest_series.description": "Show a series inside a larger one, when the larger one has all of its audiobooks. Such series are no longer merged with those of other providers. Takes effect with the next library sync.",
+  "provider.audiobookshelf.config_entries.nest_series.label": "Nest series.",
   "provider.audiobookshelf.config_entries.token.label": "old token",
   "provider.audiobookshelf.config_entries.url.description": "The URL of the Audiobookshelf server to connect to. For example https://abs.domain.tld/ or http://192.168.1.4:13378/",
   "provider.audiobookshelf.config_entries.url.label": "Server",

@@ -1,5 +1,6 @@
 """Parser for ABS -> MASS."""
 
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -43,7 +44,7 @@ from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.podcast_parsers import get_publisher_number
 from music_assistant.helpers.util import try_parse_int
-from music_assistant.providers.audiobookshelf.helpers import NarratorHelper
+from music_assistant.providers.audiobookshelf.helpers import NarratorHelper, SeriesHelper
 
 if TYPE_CHECKING:
     from aioaudiobookshelf.schema.media_progress import MediaProgress as AbsMediaProgress
@@ -275,9 +276,15 @@ def parse_audiobook(
     domain: str,
     base_url: str,
     audiobook_narrators: set[AbsNarrator] | set[NarratorHelper],
+    series_ancestors: Mapping[str, list[SeriesHelper]] | None = None,
     media_progress: AbsMediaProgress | None = None,
 ) -> MassAudiobook:
-    """Translate AbsBook to Mass Book."""
+    """
+    Translate AbsBook to Mass Book.
+
+    :param series_ancestors: The series above each nested series, by series id.
+    """
+    series_ancestors = series_ancestors or {}
     title = abs_audiobook.media.metadata.title
     # Per API doc title may be None.
     if title is None:
@@ -318,11 +325,25 @@ def parse_audiobook(
                 year=int(abs_audiobook.media.metadata.published_year), month=1, day=1
             )
 
+    abs_series = abs_audiobook.media.metadata.series
+    sequences = {x.id_: x.sequence for x in abs_series}
+    # the book is listed below these series, as part of one nested in them
+    outer_series_ids = {
+        ancestor.id_ for x in abs_series for ancestor in series_ancestors.get(x.id_, [])
+    }
     book_series: list[MediaItemCollection] = []
-    for abs_series_sequence in abs_audiobook.media.metadata.series:
+    for abs_series_sequence in abs_series:
+        if abs_series_sequence.id_ in outer_series_ids:
+            continue
+        ancestors = series_ancestors.get(abs_series_sequence.id_)
         book_series.append(
             MediaItemCollection(
-                title=abs_series_sequence.name, sequence=abs_series_sequence.sequence
+                title=abs_series_sequence.name,
+                parents=[x.name for x in ancestors or []],
+                # only a collection of an account can be nested
+                provider_instance=None if ancestors is None else instance_id,
+                sequence=abs_series_sequence.sequence,
+                parent_sequences=[sequences.get(x.id_) for x in ancestors or []],
             )
         )
     mass_audiobook.metadata.collections = UniqueList(book_series)

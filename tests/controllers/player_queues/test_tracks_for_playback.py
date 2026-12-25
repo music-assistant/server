@@ -202,6 +202,8 @@ async def test_audiobook_collection_resolves_existing_items() -> None:
         items=UniqueList([first, second]),
     )
 
+    resolver.mass.music.audiobooks.get_collection = AsyncMock(return_value=collection)
+
     result = await resolver._resolve_media_items(collection, userid="user")
 
     assert result == [ResolvedItem(second)]

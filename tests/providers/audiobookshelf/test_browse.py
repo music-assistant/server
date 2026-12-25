@@ -76,6 +76,7 @@ async def test_recommendation_shelves(provider: Audiobookshelf) -> None:
     series_shelf.entities = []
     for name in ("Discworld", "Not synced", "Wheel of Time"):
         entity = Mock(spec=SeriesShelf)
+        entity.id_ = name
         entity.name = name
         series_shelf.entities.append(entity)
     authors_shelf = Mock(spec=ShelfAuthors)
@@ -90,7 +91,10 @@ async def test_recommendation_shelves(provider: Audiobookshelf) -> None:
     items_by_shelf_id: dict[AbsShelfId, list[list[MediaItemType]]] = {}
 
     await provider._recommendations_iter_shelves(
-        [series_shelf, authors_shelf], items_by_shelf_id, await provider._get_series_collections()
+        [series_shelf, authors_shelf],
+        items_by_shelf_id,
+        await provider._get_series_collections(),
+        {},
     )
 
     (series,) = items_by_shelf_id[AbsShelfId.RECENT_SERIES]
@@ -129,7 +133,7 @@ async def test_browse_series(provider: Audiobookshelf) -> None:
 
     async def _get_library_series(**_kwargs: str) -> AsyncGenerator[SimpleNamespace]:
         names = ("Wheel of Time", "Not synced", "Discworld", "Discworld")
-        yield SimpleNamespace(results=[SimpleNamespace(name=x) for x in names])
+        yield SimpleNamespace(results=[SimpleNamespace(id_=x, name=x) for x in names])
         yield SimpleNamespace(results=[])
 
     provider._client.get_library_series = _get_library_series  # type: ignore[method-assign,assignment]

@@ -1,6 +1,7 @@
 """Helpers for collections."""
 
-from collections.abc import Container, Iterable, Sequence
+from collections import deque
+from collections.abc import Container, Iterable, Iterator, Sequence
 from typing import Any, NamedTuple
 from urllib.parse import quote, unquote
 
@@ -129,6 +130,49 @@ def flatten_collection[ItemT: MediaItem](
     return result
 
 
+def place_subfolders[ItemT: MediaItem](
+    path: CollectionPath,
+    subfolders: Iterable[MediaCollection[ItemT]],
+    own_items: Iterable[ItemT],
+) -> list[ItemT | MediaCollection[ItemT]]:
+    """
+    Return the content of a folder, with each subfolder where the first of its items belongs.
+
+    A subfolder whose items have no known sequence in the folder comes first.
+
+    :param path: The path of the folder.
+    :param subfolders: The subfolders of the folder, which keep their order otherwise.
+    :param own_items: The items directly in the folder, in order.
+    """
+    placed = [
+        (
+            min(
+                (
+                    key
+                    for item in subfolder.items
+                    for key in _sequence_keys(item, path, subfolder.name)
+                ),
+                default=None,
+            ),
+            subfolder,
+        )
+        for subfolder in subfolders
+    ]
+    pending = deque(sorted(placed, key=lambda x: (x[0] is not None, x[0] or ())))
+    result: list[ItemT | MediaCollection[ItemT]] = []
+    for item in own_items:
+        item_key = min(_sequence_keys(item, path), default=None)
+        while pending:
+            subfolder_key, subfolder = pending[0]
+            if subfolder_key is not None and item_key is not None and subfolder_key >= item_key:
+                break
+            result.append(subfolder)
+            pending.popleft()
+        result.append(item)
+    result.extend(subfolder for _, subfolder in pending)
+    return result
+
+
 def has_available_item(items: Iterable[MediaItem | MediaCollection[Any]]) -> bool:
     """
     Return whether at least one item in a (possibly collapsed) listing is available.
@@ -139,3 +183,26 @@ def has_available_item(items: Iterable[MediaItem | MediaCollection[Any]]) -> boo
     # a collapsed collection carries no provider mappings of its own, so its
     # inherited `available` is always false: look at the items it holds instead
     return any(item.available for item in flatten_collection(items))
+
+
+def _sequence_keys(
+    item: MediaItem, path: CollectionPath, subfolder: str | None = None
+) -> Iterator[tuple[bool, float, str]]:
+    """Yield the sort keys of an item's known sequences in a folder, or in it by a subfolder."""
+    level = len(path.titles)
+    for entry in item.metadata.collections or ():
+        titles = (*entry.parents, entry.title)
+        sequences = (*entry.parent_sequences, entry.sequence)
+        if (
+            entry.provider_instance != path.provider_instance
+            or titles[:level] != path.titles
+            or titles[level : level + 1] != (() if subfolder is None else (subfolder,))
+            or len(sequences) != len(titles)
+            or (sequence := sequences[level - 1]) is None
+        ):
+            continue
+        # numbers before text, like the order of the items within a collection
+        try:
+            yield (False, float(sequence), "")
+        except ValueError:
+            yield (True, 0, sequence.lower() if isinstance(sequence, str) else "")

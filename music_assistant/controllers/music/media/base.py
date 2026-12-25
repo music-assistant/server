@@ -119,6 +119,7 @@ from music_assistant.helpers.collections import (
     get_collection_item_id,
     get_collection_path_from_item_id,
     merge_collections,
+    place_subfolders,
 )
 from music_assistant.helpers.compare import compare_media_item
 from music_assistant.helpers.database import UNSET
@@ -960,8 +961,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """
         Get a collection and optionally search or page its items.
 
-        The subfolders of a folder come before its own items, each as a collection of all
-        items below it.
+        A subfolder of a folder is a collection of all items below it. It is placed among the
+        folder's own items by the first of its items, or before them if their sequence in the
+        folder is unknown.
 
         :param item_id: The collection ID.
         :param search: Only include items whose name contains this text.
@@ -995,7 +997,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             raise MediaNotFoundError(f"Collection {path.titles[-1]} not found.")
 
         hidden_sources = self._hidden_sources()
-        items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
+        subfolders: list[MediaCollection[ItemCls]] = []
+        own_items: list[ItemCls] = []
         metadata = MediaCollectionMetadata()
         collection_type = CollectionType(db_rows[0]["collection_type"])
         for db_row in db_rows:
@@ -1006,13 +1009,14 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if favorite is not None:
                 row_items = UniqueList(x for x in row_items if x.favorite is favorite)
             if db_row["name"] is None:
-                items.extend(row_items)
+                own_items.extend(row_items)
             elif row_items:
-                items.append(
+                subfolders.append(
                     self._parse_collection_row(
                         db_row, row_items, hidden_sources, parents=path.titles
                     )
                 )
+        items = UniqueList(place_subfolders(path, subfolders, own_items))
         if search:
             normalized_search = create_safe_string(search, True, True)
             items = UniqueList(

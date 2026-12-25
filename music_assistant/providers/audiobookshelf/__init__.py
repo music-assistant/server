@@ -76,7 +76,6 @@ from aioaudiobookshelf.schema.shelf import (
     LibraryItemMinifiedPodcast as ShelfLibraryItemMinifiedPodcast,
 )
 from aioaudiobookshelf.schema.shelf import (
-    SeriesShelf,
     ShelfAuthors,
     ShelfBook,
     ShelfEpisode,
@@ -132,6 +131,7 @@ from music_assistant.constants import (
     PlaylistPlayableItem,
 )
 from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.helpers.collections import get_collection_item_id
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.playlists import move_playlist_block
 from music_assistant.models.music_provider import MusicProvider
@@ -156,6 +156,7 @@ from .constants import (
     CACHE_KEY_LIBRARIES,
     CONF_API_TOKEN,
     CONF_HIDE_EMPTY_PODCASTS,
+    CONF_NEST_SERIES,
     CONF_OLD_TOKEN,
     CONF_URL,
     MEDIA_PROGRESS_CACHE_SECONDS,
@@ -168,10 +169,19 @@ from .constants import (
     AbsBrowseItemsPodcastTranslationKey,
     AbsBrowsePaths,
 )
-from .helpers import LibrariesHelper, LibraryHelper, NarratorHelper, ProgressGuard, SessionHelper
+from .helpers import (
+    LibrariesHelper,
+    LibraryHelper,
+    NarratorHelper,
+    ProgressGuard,
+    SeriesHelper,
+    SessionHelper,
+    get_series_ancestors,
+)
 
 if TYPE_CHECKING:
     from aioaudiobookshelf.schema.events_socket import AuthorRemoved, LibraryItemRemoved
+    from aioaudiobookshelf.schema.series_books import SeriesBooksMinified
     from aioaudiobookshelf.schema.user import User
     from music_assistant_models.provider import ProviderManifest
 
@@ -220,6 +230,8 @@ class Audiobookshelf(RecommendationPayloadMixin, MusicProvider):
         self.libraries = LibrariesHelper()
         # library_id -> {narrator name: ABS narrator id}, refreshed on each audiobook sync
         self._narrator_ids: dict[str, dict[str, str]] = {}
+        # library_id -> {ABS series id: the series above it}, refreshed on each audiobook sync
+        self._series_ancestors: dict[str, dict[str, list[SeriesHelper]]] = {}
 
     @staticmethod
     def handle_refresh_token(
@@ -268,6 +280,13 @@ class Audiobookshelf(RecommendationPayloadMixin, MusicProvider):
         return (
             ConfigEntry(
                 key=CONF_HIDE_EMPTY_PODCASTS,
+                type=ConfigEntryType.BOOLEAN,
+                required=False,
+                advanced=True,
+                default_value=False,
+            ),
+            ConfigEntry(
+                key=CONF_NEST_SERIES,
                 type=ConfigEntryType.BOOLEAN,
                 required=False,
                 advanced=True,
@@ -524,6 +543,7 @@ for more details.
         if media_type == MediaType.AUDIOBOOK:
             self.libraries.audiobooks.clear()
             self._narrator_ids.clear()
+            self._series_ancestors.clear()
         elif media_type == MediaType.PODCAST:
             self.libraries.podcasts.clear()
         elif media_type == MediaType.PLAYLIST:
@@ -666,6 +686,9 @@ for more details.
                         abs_audiobook=item.library_item,
                         instance_id=self.instance_id,
                         audiobook_narrators=await self._get_audiobook_narrators(item.library_item),
+                        series_ancestors=await self._get_series_ancestors(
+                            item.library_item.library_id
+                        ),
                         domain=self.domain,
                         media_progress=progress,
                         base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
@@ -996,6 +1019,7 @@ for more details.
                     mass_audiobook = parse_audiobook(
                         abs_audiobook=book_expanded,
                         audiobook_narrators=await self._get_audiobook_narrators(book_expanded),
+                        series_ancestors=await self._get_series_ancestors(book_lib_id),
                         instance_id=self.instance_id,
                         domain=self.domain,
                         base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
@@ -1014,6 +1038,7 @@ for more details.
         return parse_audiobook(
             abs_audiobook=abs_audiobook,
             audiobook_narrators=await self._get_audiobook_narrators(abs_audiobook),
+            series_ancestors=await self._get_series_ancestors(abs_audiobook.library_id),
             instance_id=self.instance_id,
             domain=self.domain,
             base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
@@ -1468,6 +1493,7 @@ for more details.
         shelves: list[ShelfBook | ShelfPodcast | ShelfAuthors | ShelfEpisode | ShelfSeries],
         items_by_shelf_id: dict[AbsShelfId, list[list[MediaItemType]]],
         series_collections: dict[str, MediaCollection[Audiobook]],
+        series_ancestors: dict[str, list[SeriesHelper]],
     ) -> None:
         # ruff: noqa: PLR0915
         for shelf in shelves:
@@ -1531,11 +1557,18 @@ for more details.
                             items.append(item)
                 case AbsShelfId.RECENT_SERIES | AbsShelfId.CONTINUE_SERIES:
                     if isinstance(shelf, ShelfSeries):
-                        items.extend(
-                            series_collections[x.name]
-                            for x in shelf.entities
-                            if isinstance(x, SeriesShelf) and x.name in series_collections
-                        )
+                        for entity in shelf.entities:
+                            ancestors = series_ancestors.get(entity.id_)
+                            collection_id = self._get_series_item_id(entity.name, ancestors)
+                            if collection_id in series_collections:
+                                items.append(series_collections[collection_id])
+                            elif ancestors:
+                                with suppress(MediaNotFoundError):
+                                    items.append(
+                                        await self.mass.music.audiobooks.get_collection(
+                                            collection_id
+                                        )
+                                    )
                     elif isinstance(shelf, ShelfBook) and media_type == MediaType.AUDIOBOOK:
                         # Single books, must be audiobooks
                         for entity in shelf.entities:
@@ -1666,13 +1699,20 @@ for more details.
         return sorted(artists, key=lambda x: x.name)
 
     async def _browse_series(self, library_id: str) -> Sequence[MediaCollection[Audiobook]]:
-        series_names: list[str] = []
+        series_ancestors = await self._get_series_ancestors(library_id)
+        collection_ids: set[str] = set()
         async for response in self._client.get_library_series(library_id=library_id):
             if not response.results:
                 break
-            series_names.extend(x.name for x in response.results)
+            collection_ids.update(
+                self._get_series_item_id(x.name, series_ancestors.get(x.id_))
+                for x in response.results
+            )
+        # a nested series is found in the one above it
         collections = await self._get_series_collections()
-        return [collections[x] for x in sorted(set(series_names)) if x in collections]
+        return sorted(
+            (collections[x] for x in collection_ids if x in collections), key=lambda x: x.name
+        )
 
     async def _browse_collections(
         self, current_path: str, library_id: str
@@ -1744,9 +1784,9 @@ for more details.
         return items
 
     async def _get_series_collections(self) -> dict[str, MediaCollection[Audiobook]]:
-        """Get the library collections of this provider's series by name."""
+        """Get the library collections of this provider's outermost series by item id."""
         return {
-            item.name: item
+            item.item_id: item
             for item in await self.mass.music.audiobooks.library_items(
                 provider=self.instance_id, collapse_collections=True, limit=0
             )
@@ -1767,6 +1807,7 @@ for more details.
                 mass_audiobook = parse_audiobook(
                     abs_audiobook=abs_item,
                     audiobook_narrators=await self._get_audiobook_narrators(abs_item),
+                    series_ancestors=await self._get_series_ancestors(abs_item.library_id),
                     instance_id=self.instance_id,
                     domain=self.domain,
                     base_url=str(self.get_setup_value(CONF_URL)).rstrip("/"),
@@ -2206,6 +2247,27 @@ for more details.
             if (narrator_id := name_to_id.get(name))
         }
 
+    async def _get_series_ancestors(self, library_id: str) -> dict[str, list[SeriesHelper]]:
+        """Get the series above each nested series of a library, empty if nesting is off."""
+        if not self.config.get_value(CONF_NEST_SERIES):
+            return {}
+        if (ancestors := self._series_ancestors.get(library_id)) is None:
+            series: list[SeriesBooksMinified] = []
+            async for response in self._client.get_library_series(library_id=library_id):
+                series.extend(response.results)
+            ancestors = get_series_ancestors(series)
+            self._series_ancestors[library_id] = ancestors
+        return ancestors
+
+    def _get_series_item_id(self, name: str, ancestors: list[SeriesHelper] | None) -> str:
+        """Get the item id of a series' collection, given the series above it if it is nested."""
+        return get_collection_item_id(
+            name,
+            MediaType.AUDIOBOOK,
+            None if ancestors is None else self.instance_id,
+            [x.name for x in ancestors or []],
+        )
+
     async def _cache_set_helper_libraries(self) -> None:
         await self.mass.cache.set(
             key=CACHE_KEY_LIBRARIES,
@@ -2266,7 +2328,14 @@ for more details.
             shelves = await self._client.get_library_personalized_view(
                 library_id=library_id, limit=limit_items_per_lib
             )
-            await self._recommendations_iter_shelves(shelves, items_by_shelf_id, series_collections)
+            await self._recommendations_iter_shelves(
+                shelves,
+                items_by_shelf_id,
+                series_collections,
+                await self._get_series_ancestors(library_id)
+                if library_id in self.libraries.audiobooks
+                else {},
+            )
 
         folders: list[RecommendationFolder] = []
         for shelf_id, item_lists in items_by_shelf_id.items():

@@ -237,6 +237,24 @@ async def test_next_audiobook_at_end_of_collection() -> None:
     assert await resolver.get_next_audiobook(book2) is None
 
 
+async def test_next_audiobook_after_a_nested_series() -> None:
+    """The last book of a nested series is followed by the next one of the series above it."""
+    resolver, queues = _resolver()
+    first, nested, last = (_audiobook(x) for x in ("1", "2", "3"))
+    nested.metadata.collections = UniqueList(
+        [MediaItemCollection(title="Arc", parents=["Saga"], provider_instance="abs")]
+    )
+    arc = _collection("Arc", nested)
+    saga = _collection("Saga")
+    saga.items = UniqueList([first, arc, last])  # type: ignore[list-item]
+    queues.mass.music.audiobooks.get_collection = AsyncMock(
+        side_effect={"audiobook___abs___Saga/Arc": arc, "audiobook___abs___Saga": saga}.get
+    )
+    queues.mass.music.get_resume_position = AsyncMock(return_value=(False, 0))
+
+    assert await resolver.get_next_audiobook(nested) == last
+
+
 async def test_standalone_audiobook_has_no_successor() -> None:
     """A book that is not part of a collection ends the queue."""
     resolver, queues = _resolver()

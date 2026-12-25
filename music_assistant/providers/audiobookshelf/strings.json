@@ -29,6 +29,10 @@
     "hide_empty_podcasts": {
       "label": "Hide empty podcasts.",
       "description": "This will skip podcasts with no episodes associated."
+    },
+    "nest_series": {
+      "label": "Nest series.",
+      "description": "Show a series inside a larger one, when the larger one has all of its audiobooks. Such series are no longer merged with those of other providers. Takes effect with the next library sync."
     }
   },
   "media": {

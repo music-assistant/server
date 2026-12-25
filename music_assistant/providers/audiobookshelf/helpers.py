@@ -1,6 +1,8 @@
 """Helpers for Audiobookshelf provider."""
 
 import time
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -8,6 +10,7 @@ from mashumaro.mixins.dict import DataClassDictMixin
 
 if TYPE_CHECKING:
     from aioaudiobookshelf.schema.media_progress import MediaProgress
+    from aioaudiobookshelf.schema.series_books import SeriesBooksMinified
 
 
 @dataclass(kw_only=True)
@@ -31,6 +34,14 @@ class NarratorHelper(DataClassDictMixin):
 
 
 @dataclass(kw_only=True)
+class SeriesHelper:
+    """Store series' name and id."""
+
+    id_: str
+    name: str
+
+
+@dataclass(kw_only=True)
 class LibrariesHelper(DataClassDictMixin):
     """
     Helper class to store ABSLibrary name, id and the uuids of its media items.
@@ -44,6 +55,43 @@ class LibrariesHelper(DataClassDictMixin):
     playlists_podcasts: dict[str, set[str]] = field(default_factory=dict)
     authors: dict[str, set[str]] = field(default_factory=dict)
     narrators: dict[str, set[str]] = field(default_factory=dict)
+
+
+def get_series_ancestors(series: Sequence[SeriesBooksMinified]) -> dict[str, list[SeriesHelper]]:
+    """
+    Return the series above each series by its id, outermost first.
+
+    ABS knows no nested series, so the parent of a series is the smallest one that has all its
+    audiobooks and more. The list of an outermost series is empty, and a series without any
+    nesting is left out.
+
+    :param series: All series of a library.
+    """
+    # ebook only books are not synced
+    book_ids = {x.id_: {book.id_ for book in x.books if book.media.num_tracks} for x in series}
+    names = {x.id_: x.name for x in series}
+    series_by_book: defaultdict[str, set[str]] = defaultdict(set)
+    for series_id, books in book_ids.items():
+        for book_id in books:
+            series_by_book[book_id].add(series_id)
+
+    parents: dict[str, str] = {}
+    for series_id, books in book_ids.items():
+        if not books:
+            continue
+        candidates = set.intersection(*(series_by_book[x] for x in books))
+        larger = [x for x in candidates if len(book_ids[x]) > len(books)]
+        if larger:
+            parents[series_id] = min(larger, key=lambda x: (len(book_ids[x]), names[x], x))
+
+    ancestors: dict[str, list[SeriesHelper]] = {}
+    for series_id in {*parents, *parents.values()}:
+        ancestors[series_id] = []
+        parent = parents.get(series_id)
+        while parent is not None:
+            ancestors[series_id].insert(0, SeriesHelper(id_=parent, name=names[parent]))
+            parent = parents.get(parent)
+    return ancestors
 
 
 @dataclass(kw_only=True)
