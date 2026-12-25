@@ -772,9 +772,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             the library. Omit to search the library and all available providers.
             Provider items that are in the library are only left out of the results
             when the library is included.
-        :param tolerant: Also return the library items whose name only comes close to the
-            query (a spelling error, a number written differently), for each media type
-            the library has no literal match for.
+        :param tolerant: Return the library items whose name only comes close to the query
+            (a spelling error, a number written differently) when the library has no
+            literal match for it in any of the media types.
         """
         if not search_query.strip():
             # several providers reject an empty query with a hard error
@@ -847,17 +847,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         results_per_provider: list[SearchResults] = []
         if include_library:
             library_results = await self.search_library(search_query, media_types, limit=limit)
-            results_per_provider.append(library_results)
             if providers is None:
                 # only apply the exact match shortcut on a regular global search;
                 # an explicit providers selection must always search those providers
                 covered_media_types = self._get_covered_media_types(library_results, search_query)
-            if tolerant:
-                # names that come close to the query are added after the shortcut is
-                # decided: a guess never stands in for a provider
-                await self._add_tolerant_library_results(
-                    library_results, search_query, media_types, limit
+            if tolerant and not any(
+                getattr(library_results, field) for field in _LIBRARY_SEARCH_FIELDS.values()
+            ):
+                # names that come close to the query only count when no media type holds
+                # it, and after the shortcut is decided: a guess never goes before a
+                # literal match and never stands in for a provider
+                library_results = await self.search_library(
+                    search_query, media_types, limit=limit, tolerant=True
                 )
+            results_per_provider.append(library_results)
         all_results_complete = True
         if search_providers:
             # create a set of all provider item ids already in library
@@ -3754,38 +3757,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_domain))
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
-
-    async def _add_tolerant_library_results(
-        self,
-        library_results: SearchResults,
-        search_query: str,
-        media_types: list[MediaType],
-        limit: int,
-    ) -> None:
-        """
-        Add the library items whose name comes close to the search query.
-
-        Only the media types without a result so far are searched.
-
-        :param library_results: The results of the literal library search, completed in place.
-        :param search_query: Search query.
-        :param media_types: The media types of the search.
-        :param limit: Number of items to add (per type).
-        """
-        missed_media_types = [
-            media_type
-            for media_type, field in _LIBRARY_SEARCH_FIELDS.items()
-            if media_type in media_types and not getattr(library_results, field)
-        ]
-        if not missed_media_types:
-            return
-        tolerant_results = await self.search_library(
-            search_query, missed_media_types, limit=limit, tolerant=True
-        )
-        for media_type in missed_media_types:
-            field = _LIBRARY_SEARCH_FIELDS[media_type]
-            if items := getattr(tolerant_results, field):
-                setattr(library_results, field, items)
 
     def _combine_search_results(
         self,

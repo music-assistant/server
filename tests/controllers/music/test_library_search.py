@@ -533,16 +533,37 @@ async def test_literal_hit_is_not_extended(
 
 
 async def test_only_the_global_search_is_tolerant(music_mass_with_cache: MusicAssistant) -> None:
-    """The global search adds the approximate names, a search of one media type stays literal."""
+    """The global search finds the approximate names, a search of one media type stays literal."""
     music_mass = music_mass_with_cache
-    pilots = await _add_artist(music_mass, "Twenty One Pilots")
-    await _add_track(music_mass, "Stressed Out", pilots)
-    await _add_track(music_mass, "Twenty One Pilotz Medley", await _add_artist(music_mass, "DJ"))
+    await _add_track(music_mass, "Stressed Out", await _add_artist(music_mass, "Twenty One Pilots"))
     assert await music_mass.music.artists.search("21 pilotz", "library") == []
     found = await music_mass.music.search("twenty one pilotz", [MediaType.ARTIST, MediaType.TRACK])
-    # the track holds the query literally, so its media type gets no approximate names
     assert [artist.name for artist in found.artists] == ["Twenty One Pilots"]
-    assert [track.name for track in found.tracks] == ["Twenty One Pilotz Medley"]
+
+
+async def test_literal_match_keeps_approximate_names_of_other_media_types_out(
+    music_mass_with_cache: MusicAssistant,
+) -> None:
+    """A request without a media type gets the literal match, not a guess of another type."""
+    music_mass = music_mass_with_cache
+    await _add_track(music_mass, "Chill Vibe", await _add_artist(music_mass, "DJ"))
+    await music_mass.music.playlists.add_item_to_library(
+        Playlist(
+            item_id="0",
+            provider="library",
+            name="My Chill Vibes",
+            owner="Test",
+            provider_mappings={_mapping("builtin_inst")},
+        )
+    )
+    found = await music_mass.music.search("chill vibes", [MediaType.TRACK])
+    assert [track.name for track in found.tracks] == ["Chill Vibe"]
+    found = await music_mass.music.search("chill vibes")
+    assert not found.tracks
+    assert [playlist.name for playlist in found.playlists] == ["My Chill Vibes"]
+    by_name = await music_mass.music.get_item_by_name("chill vibes")
+    assert by_name is not None
+    assert by_name.name == "My Chill Vibes"
 
 
 async def test_track_lookup_by_name_is_not_tolerant(music_mass_with_cache: MusicAssistant) -> None:

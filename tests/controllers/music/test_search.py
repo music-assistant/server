@@ -835,16 +835,12 @@ async def test_search_approximate_library_match_still_searches_provider() -> Non
     prov.search.assert_awaited_once()
 
 
-async def test_search_approximate_library_matches_only_for_missed_media_types() -> None:
-    """Only a media type without a literal library match gets the approximate ones."""
+async def test_search_no_approximate_library_matches_next_to_a_literal_one() -> None:
+    """A literal library match of one media type keeps the approximate ones of all types out."""
     controller = _make_controller([])
-    approximate = SearchResults(
-        artists=[_make_library_artist("Nirvana Tribute", "prov_a")],
-        tracks=[_make_track("lib2", "library", "Nirvanna")],
-    )
     controller.search_library = AsyncMock(  # type: ignore[method-assign]
         side_effect=lambda *_args, tolerant=False, **_kwargs: (
-            approximate
+            SearchResults(tracks=[_make_track("lib2", "library", "Nirvanna")])
             if tolerant
             else SearchResults(artists=[_make_library_artist("Nirvana", "prov_a")])
         )
@@ -855,10 +851,8 @@ async def test_search_approximate_library_matches_only_for_missed_media_types() 
     )
 
     assert [artist.name for artist in result.artists] == ["Nirvana"]
-    assert [track.item_id for track in result.tracks] == ["lib2"]
-    tolerant_search = controller.search_library.await_args_list[1]
-    assert tolerant_search.args[1] == [MediaType.TRACK]
-    assert tolerant_search.kwargs["tolerant"] is True
+    assert not result.tracks
+    controller.search_library.assert_awaited_once()
 
 
 async def test_search_limit_keeps_exact_provider_match() -> None:
