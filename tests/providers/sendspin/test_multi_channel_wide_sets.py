@@ -895,25 +895,45 @@ async def test_channels_without_a_text_of_their_own_are_a_choice_without_a_title
     ]
 
 
-async def test_a_speaker_on_the_center_and_the_subwoofer_is_the_subwoofer_of_its_player(
+@pytest.mark.parametrize(
+    ("speakers", "shared", "main_channel"),
+    [
+        (
+            {
+                LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+                CENTER: [C.FRONT_CENTER, C.LFE],
+                SIDE_LEFT: [C.SIDE_LEFT, C.SIDE_RIGHT],
+            },
+            CENTER,
+            2,
+        ),
+        (
+            {
+                LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+                CENTER: C.FRONT_CENTER,
+                SIDE_LEFT: [C.SIDE_LEFT, C.LFE],
+                SIDE_RIGHT: C.SIDE_RIGHT,
+            },
+            SIDE_LEFT,
+            4,
+        ),
+    ],
+    ids=["centre", "surround"],
+)
+async def test_a_speaker_on_the_subwoofer_and_another_channel_is_the_subwoofer_of_its_player(
     mass: MusicAssistant,
+    speakers: dict[str, SpeakerChannel | list[SpeakerChannel]],
+    shared: str,
+    main_channel: int,
 ) -> None:
     """
-    A speaker on the centre and the LFE takes the bass of the others on its LFE.
+    A speaker on the LFE and the centre or a surround channel takes the bass of the others.
 
     The player has the settings of a crossover, the others leave their bass to it for music
-    in stereo and in 5.1 alike, and its centre plays as a main speaker.
+    in stereo and in 5.1 alike, and its other channel plays as a main speaker.
     """
     sendspin = _sendspin(mass)
-    player, _ = await _compose_wide(
-        mass,
-        sendspin,
-        {
-            LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
-            CENTER: [C.FRONT_CENTER, C.LFE],
-            SIDE_LEFT: [C.SIDE_LEFT, C.SIDE_RIGHT],
-        },
-    )
+    player, _ = await _compose_wide(mass, sendspin, speakers)
     set_protocol = _set_of(sendspin, player)
 
     assert _layout(player) == ChannelLayout.LAYOUT_5_1
@@ -923,13 +943,13 @@ async def test_a_speaker_on_the_center_and_the_subwoofer_is_the_subwoofer_of_its
         CONF_CROSSOVER_FREQUENCY,
         CONF_SUBWOOFER_LEVEL,
     } <= {entry.key for entry in await set_protocol.get_config_entries()}
-    for client_id in (LEFT, CENTER, SIDE_LEFT):
+    for client_id in speakers:
         assert sendspin.speaker_output(client_id).with_subwoofer
 
-    # music in 5.1: bass on the left, a note on the centre and the LFE of the music
+    # music in 5.1: bass on the left, a note on its other channel and the LFE of the music
     source = np.zeros((RATE, 6))
-    source[:, 0], source[:, 2], source[:, 3] = _tone(40), _tone(1000), _tone(50)
-    both = await _speaker_plays(set_protocol, CENTER, source)
+    source[:, 0], source[:, main_channel], source[:, 3] = _tone(40), _tone(1000), _tone(50)
+    both = await _speaker_plays(set_protocol, shared, source)
     front = await _speaker_plays(set_protocol, LEFT, source)
     assert both.shape[1] == 2
     assert _tone_level(both[:, 0], 1000) == pytest.approx(0.25, rel=0.01)
@@ -939,15 +959,15 @@ async def test_a_speaker_on_the_center_and_the_subwoofer_is_the_subwoofer_of_its
     assert _tone_level(both[:, 1], 1000) < 1e-4
     assert _tone_level(front[:, 0], 40) == pytest.approx(0.25 * (1 - low_passed(40, 80)), rel=0.01)
 
-    # music in stereo: its bass plays on the LFE of this speaker too, its centre is silent
+    # music in stereo: its bass plays on the LFE of this speaker too, its other channel is silent
     stereo = np.stack([_tone(40), _tone(1000)], axis=1)
-    both = await _speaker_plays(set_protocol, CENTER, stereo)
+    both = await _speaker_plays(set_protocol, shared, stereo)
     assert not both[:, 0].any()
     assert _tone_level(both[:, 1], 40) == pytest.approx(0.25 * 0.5 * low_passed(40, 80), rel=0.01)
 
-    # a level of the subwoofer turns its LFE down, and its centre plays on as it did
+    # a level of the subwoofer turns its LFE down, and its other channel plays on as it did
     await mass.config.save_player_config(player.player_id, {CONF_SUBWOOFER_LEVEL: -6})
-    both = await _speaker_plays(set_protocol, CENTER, source)
+    both = await _speaker_plays(set_protocol, shared, source)
     assert _tone_level(both[:, 0], 1000) == pytest.approx(0.25, rel=0.01)
     assert _tone_level(both[:, 1], 50) == pytest.approx(0.25 * 1.58 * 10 ** (-6 / 20), rel=0.01)
 

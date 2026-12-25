@@ -773,8 +773,10 @@ for.
   no speaker for mixed into the ones it has, as the center of a 5.1 item on the front pair of a
   4.0 set. Then the output plan of the set runs on that stream (see the streams controller's
   README): the bass rule of a set, the DSP of the set, the pick of the channels of this
-  speaker and a limiter last. FFmpeg's own conversion is off for these pipelines and no audio
-  is left to aiosendspin to mix down.
+  speaker and, for the subwoofer, a limiter last. A speaker on the LFE and another channel
+  gets that plan twice, for its LFE and for its other channel, joined behind the limiter of
+  its LFE. FFmpeg's own conversion is off for these pipelines and no audio is left to
+  aiosendspin to mix down.
 - **The channel count a speaker is sent.** A speaker on more than one channel is sent one
   channel each. A speaker on one channel is sent it in two equal channels when its client
   takes two-channel audio, else in the channel count of the first format its client lists. Its
@@ -786,11 +788,14 @@ for.
   bass of every channel below the crossover and the LFE of the music, behind a limiter. While
   it is away nothing splits the bass and the main speakers play the full range.
 - **A speaker on the LFE and another channel**, such as a stereo device on center and
-  subwoofer, plays on its LFE what a subwoofer of its own is sent and on its other channel
-  what a main speaker is: the level of the subwoofer and the limiter work on its LFE alone. It
-  counts as a main speaker for who is there to play, so it stays in the group while the others
-  are away, and as the subwoofer for the bass: the stream starts again when it leaves or
-  returns.
+  subwoofer, plays on its LFE what a subwoofer of its own is sent in one channel and on its
+  other channel what a main speaker is, to the sample and with the DSP of the set on as well.
+  The level of the subwoofer, its limiter and a limiter of the DSP never turn its other
+  channel down for the bass on its LFE. A subwoofer of its own is usually sent two channels,
+  and then plays louder once its limiter works: 2.0 dB with a 20 Hz tone at full scale on
+  every channel (see the streams controller's README). It counts as a main speaker for who
+  is there to play, so it stays in the group while the others are away, and as the subwoofer
+  for the bass: the stream starts again when it leaves or returns.
 - **A main speaker that is away is not mixed into the others.** Every speaker keeps its own
   channels, the stream plays on without a gap, and what the missing speaker plays is not
   heard until it is back; its state line says so. It joins the stream that runs when it

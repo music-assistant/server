@@ -98,9 +98,12 @@ STUDY_3_0: dict[str, SpeakerChannel | list[SpeakerChannel]] = {
     "speaker-study-right": C.FRONT_RIGHT,
     "speaker-study-center": C.FRONT_CENTER,
 }
-# the formats of a client that plays 5.1 itself
+# the formats of a client that plays 5.1 itself, and of one that plays 7.1
 SIX_CHANNELS = [
     SupportedAudioFormat(codec=AudioCodec.FLAC, channels=6, sample_rate=48000, bit_depth=24)
+]
+EIGHT_CHANNELS = [
+    SupportedAudioFormat(codec=AudioCodec.FLAC, channels=8, sample_rate=48000, bit_depth=24)
 ]
 
 
@@ -751,29 +754,42 @@ async def test_a_player_hands_its_layout_and_stereo_upmix_over_with_its_continuo
     assert session._item_layouts == {0: layout}
 
 
-async def test_a_5_1_client_joins_the_continuous_stream_of_a_5_1_player(
-    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("speakers", "formats", "layout", "channels"),
+    [
+        (SPEAKERS_5_1, SIX_CHANNELS, ChannelLayout.LAYOUT_5_1, 6),
+        (SPEAKERS_7_1, EIGHT_CHANNELS, ChannelLayout.LAYOUT_7_1, 8),
+    ],
+    ids=["5.1", "7.1"],
+)
+async def test_a_client_of_the_layout_of_a_player_joins_its_continuous_stream(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    speakers: dict[str, SpeakerChannel | list[SpeakerChannel]],
+    formats: list[SupportedAudioFormat],
+    layout: ChannelLayout,
+    channels: int,
 ) -> None:
     """
-    A client that plays 5.1 itself joins a stream that is built in the layout of a 5.1 player.
+    A client that plays 5.1 or 7.1 itself joins a stream that is built in that layout of a player.
 
     It takes that stream as it is: one process for its pipeline and one to catch up, which stay.
     """
     monkeypatch.setattr(SendspinPlayer, "playback_method", PlaybackMethod.CONTINUOUS)
     sendspin = _sendspin(mass)
-    player, _ = await _compose_wide(mass, sendspin, SPEAKERS_5_1)
+    player, _ = await _compose_wide(mass, sendspin, speakers)
     set_protocol = _set_of(sendspin, player)
-    await _add_speaker(sendspin, DEN, "Den", formats=SIX_CHANNELS)
-    mass.config.set_protocol_value(DEN, CONF_OUTPUT_CHANNELS, "5.1")
+    await _add_speaker(sendspin, DEN, "Den", formats=formats)
+    mass.config.set_protocol_value(DEN, CONF_OUTPUT_CHANNELS, layout.value)
     await _join(mass, player, _player_id(sendspin, DEN))
     await _wait_for(lambda: DEN in _group_client_ids(set_protocol))
     den = cast("SendspinPlayer", sendspin.get_protocol(DEN))
-    assert den.speaker_layout(streamed=True) == ChannelLayout.LAYOUT_5_1
+    assert den.speaker_layout(streamed=True) == layout
     session = set_protocol.playback_session
     session_state = cast("Any", session)
     monkeypatch.setattr(session, "_get_item_streamdetails", lambda _media: _details(2))
     session._pull_channels, session._pull_layout = session._item_pull(_media("item"))
-    assert (session._pull_channels, session._pull_layout) == (6, ChannelLayout.LAYOUT_5_1)
+    assert (session._pull_channels, session._pull_layout) == (channels, layout)
     session_state._playback_running = True
     session_state._push_stream = _FakePushStream()
     session._pcm_format = _join_pcm(2)
@@ -788,8 +804,10 @@ async def test_a_5_1_client_joins_the_continuous_stream_of_a_5_1_player(
 
     await session._start_join_catchup(DEN)
 
-    assert session._member_pipelines[DEN].config.input_layout == ChannelLayout.LAYOUT_5_1
-    assert [(ffmpeg._channels, ffmpeg._closed) for ffmpeg in made] == [((6, 6), False)] * 2
+    assert session._member_pipelines[DEN].config.input_layout == layout
+    assert [(ffmpeg._channels, ffmpeg._closed) for ffmpeg in made] == [
+        ((channels, channels), False)
+    ] * 2
     assert DEN in session_state._join_catchup
     await session._clear_join_catchup()
     await session._clear_member_pipelines()

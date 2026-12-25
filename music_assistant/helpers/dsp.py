@@ -710,20 +710,6 @@ def lfe_limiter_filter(input_format: AudioFormat) -> ComplexFilter:
     return _speaker_branches(input_format.channels, {"LFE": f"[{{out}}LFE]{limiter}[{{out}}LFEf]"})
 
 
-def lfe_level_filter(input_format: AudioFormat, level: float) -> ComplexFilter:
-    """
-    Return the fragment that changes the level of the LFE channel of a stream.
-
-    Every other channel passes as it is.
-
-    :param input_format: Format of the 5.1 or 7.1 stream it runs on.
-    :param level: The gain of the LFE channel in dB.
-    """
-    return _speaker_branches(
-        input_format.channels, {"LFE": f"[{{out}}LFE]volume={level}dB[{{out}}LFEf]"}
-    )
-
-
 def speaker_pick_filter(
     speaker_channels: Sequence[SpeakerChannel],
     stream_channels: int,
@@ -754,6 +740,58 @@ def speaker_pick_filter(
         raise ValueError(f"{speaker_channels} do not fill {count} channels")
     layout = {1: "mono", 2: "stereo"}.get(count, f"{count}c")
     return f"pan={layout}|" + "|".join(f"c{index}={name}" for index, name in enumerate(picked))
+
+
+def joined_chains_filter(
+    chains: Sequence[tuple[Sequence[str | ComplexFilter], Sequence[int]]], output_channels: int
+) -> ComplexFilter:
+    """
+    Return the fragment that runs filter chains side by side on a stream and joins their outputs.
+
+    Every chain reads the whole stream. Each channel of the output is one channel of one
+    chain, at its own level, and the output has the length of the first chain. A fragment
+    that names its labels itself can be in one of the chains only.
+
+    :param chains: Per chain its filters and, for each channel it puts out, the channel of
+        the output that plays it.
+    :param output_channels: Channel count of the output.
+    """
+    layout = {1: "mono", 2: "stereo"}.get(output_channels, f"{output_channels}c")
+    graph = [
+        f"[{{in}}]asplit={len(chains)}"
+        + "".join(f"[{{out}}c{chain}]" for chain in range(len(chains)))
+    ]
+    inputs: list[ComplexFilterInput] = []
+    ends: list[str] = []
+    for chain, (filters, places) in enumerate(chains):
+        current = f"{{out}}c{chain}"
+        placed = f"pan={layout}|" + "|".join(f"c{to}=c{index}" for index, to in enumerate(places))
+        for step, item in enumerate([*filters, placed]):
+            if not item:
+                continue
+            label = f"{{out}}c{chain}s{step}"
+            if isinstance(item, str):
+                graph.append(f"[{current}]{item}[{label}]")
+            else:
+                body = item.body
+                # the extra inputs of every chain are numbered in one row
+                for index in reversed(range(len(item.inputs))):
+                    body = body.replace(f"{{in{index}}}", f"{{in{index + len(inputs)}}}")
+                if "{in}" in body and "{out}" in body:
+                    graph.append(body.replace("{out}", label).replace("{in}", current))
+                else:
+                    sources = "".join(
+                        f"[{{in{len(inputs) + index}}}]" for index in range(len(item.inputs))
+                    )
+                    graph.append(f"[{current}]{sources}{body}[{label}]")
+                inputs.extend(item.inputs)
+            current = label
+        ends.append(current)
+    graph.append(
+        "".join(f"[{end}]" for end in ends)
+        + f"amix=inputs={len(chains)}:normalize=0:duration=first[{{out}}]"
+    )
+    return ComplexFilter(body=";".join(graph), inputs=inputs)
 
 
 def get_resampler_filter() -> str:
