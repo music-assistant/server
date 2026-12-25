@@ -23,6 +23,70 @@ V6_USER_COLUMNS = (
     "user_id, username, role, enabled, created_at, display_name, avatar_url, preferences, "
     "player_filter, provider_filter"
 )
+# The tables and indexes of schema version 6, as the server created them
+V6_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    type TEXT
+);
+CREATE TABLE IF NOT EXISTS users (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    display_name TEXT,
+    avatar_url TEXT,
+    preferences json NOT NULL DEFAULT '{}',
+    player_filter json NOT NULL DEFAULT '[]',
+    -- no longer read, kept only to avoid a schema bump
+    provider_filter json NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS user_auth_providers (
+    link_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    provider_type TEXT NOT NULL,
+    provider_user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(provider_type, provider_user_id),
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS auth_tokens (
+    token_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_used_at TEXT,
+    is_long_lived INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS join_codes (
+    code_id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    max_uses INTEGER DEFAULT 0,
+    use_count INTEGER DEFAULT 0,
+    last_used_at TEXT,
+    device_name TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS roles (
+    role_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    scopes json NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_auth_providers_user ON user_auth_providers(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_auth_providers_provider ON user_auth_providers(provider_type, provider_user_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_tokens_hash ON auth_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_join_codes_user ON join_codes(user_id);
+"""
 
 
 @pytest.fixture
@@ -171,6 +235,60 @@ async def test_a_version_6_database_migrates_to_the_fresh_schema(
     assert _rows(db_path, "users", "email") == [(None,)]
     assert _rows(db_path, "user_auth_providers") == links
     assert _rows(db_path, "auth_tokens") == tokens
+    assert _rows(db_path, "user_identities") == []
+    await auth_manager.setup()
+
+
+@pytest.mark.parametrize("version", ["6"], ids=["version_6"])
+async def test_a_database_that_an_older_server_created_keeps_everything(
+    auth_manager: AuthenticationManager, version: str | None
+) -> None:
+    """
+    A version 6 database gets the identity storage and keeps its users, links, tokens and roles.
+
+    :param version: The stored schema version, None when the server never got to store it.
+    """
+    await auth_manager.close()
+    db_path = _db_path(auth_manager)
+    fresh_schema = _schema(db_path)
+    db_path.unlink()
+    conn = sqlite3.connect(db_path)
+    conn.executescript(V6_SCHEMA)
+    conn.close()
+    created_at = "2026-12-01T10:00:00+00:00"
+    _execute(
+        db_path,
+        "INSERT INTO users (user_id, username, role, created_at, display_name, preferences) "
+        f"VALUES ('u1', 'alice', 'r1', '{created_at}', 'Alice', '{{\"theme\": \"dark\"}}')",
+        "INSERT INTO user_auth_providers VALUES "
+        f"('l1', 'u1', 'homeassistant', 'ha_user_1', '{created_at}')",
+        "INSERT INTO auth_tokens (token_id, user_id, token_hash, name, created_at, is_long_lived) "
+        f"VALUES ('t1', 'u1', 'hash', 'Kitchen tablet', '{created_at}', 1)",
+        f"INSERT INTO roles VALUES ('r1', 'Kids', '[]', '{created_at}')",
+    )
+    if version:
+        _execute(db_path, f"INSERT INTO settings VALUES ('schema_version', '{version}', 'int')")
+    columns = {
+        "users": V6_USER_COLUMNS,
+        "user_auth_providers": "*",
+        "auth_tokens": "*",
+        "roles": "*",
+    }
+    before = {table: _rows(db_path, table, names) for table, names in columns.items()}
+    assert all(before.values())
+
+    await auth_manager.setup()
+    user = await auth_manager.get_user_by_provider_link(
+        AuthProviderType.HOME_ASSISTANT, "ha_user_1"
+    )
+    await auth_manager.close()
+
+    assert user is not None
+    assert (user.user_id, user.role) == ("u1", "r1")
+    assert _get_stored_version(db_path) == str(DB_SCHEMA_VERSION)
+    assert _schema(db_path) == fresh_schema
+    assert {table: _rows(db_path, table, names) for table, names in columns.items()} == before
+    assert _rows(db_path, "users", "email") == [(None,)]
     assert _rows(db_path, "user_identities") == []
     await auth_manager.setup()
 
