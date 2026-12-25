@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -328,11 +328,22 @@ async def test_search_uses_account_only_when_enabled(
 
     if authenticated:
         assert all(
-            call == ((), {"auth": {"cookie": "abc"}, "language": "en", "user": "123"})
+            call
+            == (
+                (),
+                {
+                    "auth": {"cookie": "abc"},
+                    "language": "en",
+                    "user": "123",
+                    "requests_session": ANY,
+                },
+            )
             for call in mock_ytmusic.call_args_list
         )
     else:
-        mock_ytmusic.assert_called_once_with(language="en")
+        mock_ytmusic.assert_called_once_with(
+            auth=None, language="en", user=None, requests_session=ANY
+        )
 
 
 async def test_album_versions_with_versions(provider: YoutubeMusicProvider) -> None:
