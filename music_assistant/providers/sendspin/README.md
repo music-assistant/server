@@ -630,13 +630,19 @@ changes them.
   (`set_multichannel_group` of the Sendspin spec), so another Sendspin server finds it too: the
   group id, the name of the set (at most 64 bytes) and the channels of that speaker, in the
   order of its stream. A speaker
-  gets it when the set takes it, also when it connects again, after a change of the channels or
-  the name, and when it reports another group or none: the record of the set wins. A speaker
+  gets it when the set takes it, also when it connects again, and when it reports a group
+  itself, each time only if it reports another group, other channels or none: the record of the
+  set wins. A report agrees with the record when the group id and the channels in their order
+  are the same (`report_agrees()`). The name is no part of that, so a speaker that reports the
+  group of its set under another name, or without one, gets nothing. A change made here (the
+  channels, a removed speaker, the name of the set) is stored on every connected speaker that
+  does not report exactly that group, name included. A speaker
   gets a group at most once per connection, so one that answers late gets no second copy, and
   one that reports another group after it got the group of its set (another server stored its
   own) gets it again only on its next connection; two servers never store theirs in turn. A
-  speaker that reports the group of its set gets nothing, and one that does not let a server
-  store its group plays in its set all the same.
+  group counts as sent once the write went out. A speaker whose client takes no audio of as
+  many channels as it has in the set is given no group, as its role refuses one, and one that
+  does not let a server store its group plays in its set all the same.
 - A speaker that leaves its set, as the set is taken apart or it is removed from it, is let go
   of its group for good. The provider keeps each group a speaker was let go of
   (`multi_channel_released_speakers` in its stored values: by client id, each group id with its
@@ -660,9 +666,14 @@ changes them.
   here (in either state), and their channels make up a layout. So a set taken apart here stays apart, also when
   another server that still holds it stores its group on the speakers again. A speaker whose
   partner is not connected stays a player of its own until it is, and speakers whose reports
-  make up no layout stay as they are, with nothing stored on them. A speaker that reports the
-  group of a set the provider holds joins it on the same terms when its channels make up a
-  layout with the speakers of the set, such as a subwoofer that connects later. A
+  make up no layout stay as they are, with nothing stored on them. A group is read as a whole
+  (`read_reported_set()`): the speakers its record holds, with the channels of the record
+  whatever they report, and every other connected speaker that reports it. When all of them
+  together make up a layout, those other speakers go up in the set on the same terms and in
+  one edit, such as a subwoofer that connects later. Reading a group stores nothing on a
+  speaker: a set found
+  without a name, or under a name that differs per speaker, keeps on each speaker what that
+  speaker reports until the set is changed here. A
   group reported by speakers that do not let a server store it is combined all the same, and
   never written to them. When combining such a group fails, its speakers are players of their
   own again with their group untouched and nothing kept of them, and the group is not tried
