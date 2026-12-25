@@ -57,7 +57,7 @@ The renderer slot of a stream URL (`/single/<session>/<queue>/…/<renderer>.<fm
 
 ## Playback another controller loaded
 
-A controller that uses UPnP, such as the Sonos integration of Home Assistant, can load a URL or play the speaker's own queue. The local API then reports a group that plays a container without a type, name, id or service, unless the controller sent a title along. Every load of ours names its container, so `update_attributes` reports a nameless one as the source `external`, with the controls the speaker says it accepts. What plays is only known when the speaker names the track, as it does for a queued item with a title.
+A controller that uses UPnP, such as the Sonos integration of Home Assistant, can load a URL or play the speaker's own queue. The local API then reports a group that plays a container without a type, name, id or service, unless the controller sent a title along. Every load of ours names its container, so `update_attributes` reports a nameless one as the source `external`, with the controls the speaker says it accepts. It has no media: the local API does not tell what plays.
 
 ## Load generation
 

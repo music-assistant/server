@@ -1,6 +1,6 @@
 """Tests for playback that another controller loaded on a Sonos speaker over UPnP."""
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from aiosonos.api.models import PlayBackState as SonosPlayBackState
@@ -38,7 +38,6 @@ def _report_nameless(
     group: SonosGroup | None,
     state: SonosPlayBackState = SonosPlayBackState.PLAYBACK_STATE_PLAYING,
     actions: dict[str, bool] | None = None,
-    track: dict[str, Any] | None = None,
 ) -> None:
     """Let the speaker report what it does for a load of another controller without a title."""
     assert group is not None
@@ -54,10 +53,9 @@ def _report_nameless(
             },
         )
     )
-    metadata: dict[str, Any] = {"container": {"_objectType": "container", "images": []}}
-    if track is not None:
-        metadata["currentItem"] = {"track": track}
-    group._handle_metadata_status_update(cast("MetadataStatus", metadata))
+    group._handle_metadata_status_update(
+        cast("MetadataStatus", {"container": {"_objectType": "container", "images": []}})
+    )
 
 
 @pytest.mark.parametrize(
@@ -85,24 +83,6 @@ def test_a_nameless_load_is_an_external_source(
     assert source.can_play_pause is True
     assert source.can_seek is can_seek
     assert source.can_next_previous is can_next_previous
-
-
-def test_a_track_the_speaker_names_is_shown() -> None:
-    """Test a titled item in the speaker's own queue shows as what the source plays."""
-    mass = _mass()
-    speaker = _speaker(mass)
-    _report_nameless(
-        speaker.client.player.group,
-        actions=QUEUE_ACTIONS,
-        track={"type": "track", "name": "Shout", "durationMillis": 120000},
-    )
-
-    _update(mass, speaker)
-
-    state = _player(speaker).state
-    assert state.active_source == SOURCE_EXTERNAL
-    assert state.current_media is not None
-    assert (state.current_media.title, state.current_media.duration) == ("Shout", 120)
 
 
 def test_the_external_source_lasts_through_a_pause_and_ends_with_a_stop() -> None:
