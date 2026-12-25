@@ -1160,8 +1160,6 @@ def _can_group_with(
     while no external source plays.
 
     All protocol IDs are translated to the IDs of the players they are attached to.
-
-    :param protocol_can_group_with: Ids of the players the audio protocols can group with.
     """
     if synced_to:
         # player is already synced/grouped, cannot group with others
@@ -1193,12 +1191,7 @@ def _can_group_with(
 
 
 def _protocol_can_group_with(inputs: StateInputs, synced_to: str | None) -> set[str]:
-    """
-    Return the ids of the players the audio protocols of the player can group with.
-
-    These are also given while an external source plays, which keeps them out of what the
-    player can group with. A synced player, or one whose grouping is locked, has none.
-    """
+    """Return the ids of players its audio protocols can group with, also on an external source."""
     if synced_to or inputs.grouping_locked:
         return set()
     return {

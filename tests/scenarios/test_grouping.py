@@ -2653,22 +2653,14 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
 
 
 async def _receiver_on_its_tv(scenario: Scenario, *, listed: bool) -> tuple[str, str, str]:
-    """
-    Attach a receiver that plays its TV input, Kitchen, an AirPlay speaker, and an empty group.
-
-    The receiver, a Home Assistant player, groups only through its AirPlay protocol, with
-    Kitchen, which its TV input keeps out of what it can group with.
-
-    :param listed: Whether the receiver lists the TV input among its sources; a receiver can
-        also play an input it does not list, such as its TV ARC input.
-    :return: The ids of the receiver, of Kitchen and of the dynamic sync group.
-    """
+    """Attach a receiver on its TV input, Kitchen and an empty group; return their three ids."""
     hass = await scenario.add_provider("hass_players")
     airplay = await scenario.add_provider("airplay")
     receiver = hass.protocol(
         "hass_receiver",
         "Receiver",
         identifiers=_device(50),
+        # a receiver can also play an input it does not list, such as its TV ARC input
         source_list=[PlayerSource(id="tv", name="TV", is_input=True)] if listed else [],
         active_source="tv",
         playback_state=PlaybackState.PLAYING,
