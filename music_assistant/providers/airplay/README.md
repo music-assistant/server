@@ -115,8 +115,9 @@ airplay/
     offered the level until a stream tells otherwise. A set is offered it when all of its
     HomePods can be sent it. The binary falls back to ALAC by itself, and the stream takes
     over what it reports (`AirPlayStream.output_codec`), so the playback details name the
-    codec that goes out. Each member of a group has its own level: the shared session
-    audio keeps its format, and a member that is sent AAC converts it for itself.
+    codec that goes out. In a Sendspin group they name the PCM format of the group. Each
+    member of a group has its own level: the shared session audio keeps its format, and a
+    member that is sent AAC converts it for itself.
 - **Binary**: `cliairplay --protocol airplay2` (native implementation, no OwnTone dependency)
 
 ### Automatic Selection
