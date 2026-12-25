@@ -683,12 +683,14 @@ async def _ensure_ha_username_link_allowed(
     if user.role == UserRole.SERVICE or user.username == HOMEASSISTANT_SYSTEM_USER:
         reason = "the account is a service account"
     else:
-        links = await mass.webserver.auth.database.get_rows(
-            "user_auth_providers", {"user_id": user.user_id}
-        )
+        auth = mass.webserver.auth
+        links = await auth.database.get_rows("user_auth_providers", {"user_id": user.user_id})
         if any(link["provider_type"] != AuthProviderType.BUILTIN.value for link in links):
             # this Home Assistant user is not linked to anyone, so any such link is someone else's
             reason = "the account is already linked to another external account"
+        elif await auth.identities.get_user_identities(user.user_id):
+            # its username may come from the identity provider, where people can pick their own
+            reason = "the account signs in at an identity provider"
         elif (
             user.role == UserRole.ADMIN
             and await get_ha_user_role(mass, ha_user_id) != UserRole.ADMIN

@@ -250,10 +250,10 @@ Manages individual WebSocket connections:
 5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
    is linked to the MA user with the same username, or a new user is created (when
    self-registration allows it). Linking by username is refused for a service account or the
-   reserved system account, for an account already linked to another external account, and for an
-   administrator when the HA user is not one or its role can not be read. A refused link fails the
-   sign-in and creates no second account. An HA user with the reserved system username gets no
-   account
+   reserved system account, for an account already linked to another external account or to an
+   identity at an identity provider, and for an administrator when the HA user is not one or its
+   role can not be read. A refused link fails the sign-in and creates no second account. An HA
+   user with the reserved system username gets no account
 6. **Token Generation**: A short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
