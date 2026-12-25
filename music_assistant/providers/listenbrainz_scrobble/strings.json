@@ -1,7 +1,7 @@
 {
   "config_entries": {
     "_user_token": {
-      "label": "User Token"
+      "label": "User token"
     },
     "api_base_url": {
       "label": "Base URL",

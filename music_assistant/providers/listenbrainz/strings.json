@@ -12,7 +12,7 @@
   },
   "errors": {
     "connection_failed": "Could not connect to ListenBrainz. Please try again later.",
-    "token_invalid": "ListenBrainz does not accept your user token. Copy it again from listenbrainz.org and reconfigure this provider."
+    "token_invalid": "ListenBrainz does not accept your user token. Copy it again from your ListenBrainz settings."
   },
   "manifest": {
     "description": "Shows the most played tracks of an artist, as counted by ListenBrainz, when none of your music services ranks them."

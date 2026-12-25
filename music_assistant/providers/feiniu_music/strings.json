@@ -2,7 +2,7 @@
   "config_entries": {
     "url": {
       "label": "Music web address",
-      "description": "The complete address, for example http://192.168.1.10:5666/music/. An FN ID does not work."
+      "description": "The complete address, for example `http://192.168.1.10:5666/music/`. An FN ID does not work."
     },
     "username": {
       "label": "Music username"

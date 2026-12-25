@@ -2,7 +2,7 @@
   "config_entries": {
     "url": {
       "label": "gPodder Service URL",
-      "description": "For example http://192.168.1.20:14000 or https://sync.example.com."
+      "description": "For example `http://192.168.1.20:14000` or `https://sync.example.com`."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]"
@@ -16,7 +16,7 @@
     },
     "url_nc": {
       "label": "Nextcloud URL",
-      "description": "For example https://cloud.example.com."
+      "description": "For example `https://cloud.example.com`."
     },
     "max_num_episodes": {
       "label": "[%key:common::config_entries::max_num_episodes::label%]",

@@ -10,7 +10,7 @@
     },
     "url": {
       "label": "WebDAV URL",
-      "description": "Include the path to the folder, for example https://example.com/webdav/music."
+      "description": "Include the path to the folder, for example `https://example.com/webdav/music`."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]"

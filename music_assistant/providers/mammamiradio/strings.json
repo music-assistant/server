@@ -2,7 +2,7 @@
   "config_entries": {
     "mammamiradio_url": {
       "label": "Mamma Mi Radio URL",
-      "description": "For example http://192.168.1.10:8000. Leave out the admin token."
+      "description": "For example `http://192.168.1.10:8000`. Leave out the admin token."
     }
   },
   "setup_flow": {

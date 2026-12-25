@@ -2,7 +2,7 @@
   "config_entries": {
     "url": {
       "label": "Server",
-      "description": "For example http://192.168.1.4:13378 or https://abs.example.com."
+      "description": "For example `http://192.168.1.4:13378` or `https://abs.example.com`."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]"

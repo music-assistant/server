@@ -9,7 +9,7 @@
     },
     "url": {
       "label": "Server",
-      "description": "The URL of the BookOrbit server to connect to. For example https://bookorbit.domain.tld/ or http://192.168.1.4:3000/"
+      "description": "The URL of the BookOrbit server to connect to. For example `https://bookorbit.domain.tld/` or `http://192.168.1.4:3000/`"
     },
     "api_key": {
       "label": "API Key",

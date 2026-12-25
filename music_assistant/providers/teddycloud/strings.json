@@ -2,7 +2,7 @@
   "config_entries": {
     "url": {
       "label": "Server",
-      "description": "For example http://teddycloud.local or http://192.168.1.50. Add the port when it is not the default one."
+      "description": "For example `http://teddycloud.local` or `http://192.168.1.50`. Add the port when it is not the default one."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]"
