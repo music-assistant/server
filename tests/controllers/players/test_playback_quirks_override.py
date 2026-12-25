@@ -43,14 +43,14 @@ async def test_the_tried_quirks_replace_the_declared_ones(
     scenario: Scenario, caplog: pytest.LogCaptureFixture
 ) -> None:
     """What the user tries is what the server delivers by, and is logged once."""
-    speaker, player = await _speaker(scenario)
+    speaker, _ = await _speaker(scenario)
     players = scenario.mass.players
     tried = {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE, PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
     assert players.get_playback_quirks_override("dlna-kitchen") is None
 
     with caplog.at_level(logging.INFO):
         for _ in range(2):
-            await players.override_playback_quirks(player, {speaker: tried})
+            await players.override_playback_quirks(speaker, tried)
 
     assert speaker.playback_quirks == tried
     assert speaker.declared_playback_quirks == DECLARED
@@ -64,9 +64,9 @@ async def test_the_tried_quirks_replace_the_declared_ones(
 
 async def test_no_quirks_at_all_can_be_tried(scenario: Scenario) -> None:
     """A player whose only quirk is taken away has none."""
-    speaker, player = await _speaker(scenario)
+    speaker, _ = await _speaker(scenario)
 
-    await scenario.mass.players.override_playback_quirks(player, {speaker: set()})
+    await scenario.mass.players.override_playback_quirks(speaker, set())
 
     assert speaker.playback_quirks == set()
 
@@ -75,13 +75,13 @@ async def test_the_declared_quirks_end_the_try(
     scenario: Scenario, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Exactly the declared quirks clear the override, which is logged with what it was."""
-    speaker, player = await _speaker(scenario)
+    speaker, _ = await _speaker(scenario)
     players = scenario.mass.players
-    await players.override_playback_quirks(player, {speaker: set()})
+    await players.override_playback_quirks(speaker, set())
     caplog.clear()
 
     with caplog.at_level(logging.INFO):
-        await players.override_playback_quirks(player, {speaker: set(DECLARED)})
+        await players.override_playback_quirks(speaker, set(DECLARED))
 
     assert speaker.playback_quirks == DECLARED
     assert players.get_playback_quirks_override("dlna-kitchen") is None
@@ -96,8 +96,8 @@ async def test_the_try_outlives_a_provider_reload_and_ends_at_a_restart(
     scenario: Scenario,
 ) -> None:
     """The override holds for the protocol its provider registers anew, until the server restarts."""
-    speaker, player = await _speaker(scenario)
-    await scenario.mass.players.override_playback_quirks(player, {speaker: set()})
+    speaker, _ = await _speaker(scenario)
+    await scenario.mass.players.override_playback_quirks(speaker, set())
 
     await scenario.reload_provider(scenario.provider("dlna"))
     await scenario.idle()
@@ -118,7 +118,7 @@ async def test_what_plays_is_started_again_when_the_quirks_change(scenario: Scen
     states: list[PlaybackState] = []
     with patch.object(speaker, "play_media", AsyncMock(wraps=speaker.play_media)) as play_media:
         for quirks in (set(DECLARED), set()):
-            await players.override_playback_quirks(player, {speaker: quirks})
+            await players.override_playback_quirks(speaker, quirks)
             states.append(player.playback_state)
         play_media.assert_not_awaited()
         await scenario.advance(CONFIG_CHANGE_RESUME_DELAY + 5)

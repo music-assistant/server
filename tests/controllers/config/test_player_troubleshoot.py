@@ -57,6 +57,7 @@ from music_assistant.controllers.config.troubleshoot.player import (
     CONF_CONTINUOUS_STREAM_HINT,
     CONF_DELIVERY_ACTION,
     CONF_DELIVERY_HINT,
+    CONF_DELIVERY_LEADER_NOTE,
     CONF_DELIVERY_OPTIONS,
     CONF_DROPOUTS_HINT,
     CONF_NO_SOUND_HINT,
@@ -285,24 +286,28 @@ async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueT
     return (await mass.config.get_player_config(player_id)).values[key].value
 
 
-async def _pick(mass: MusicAssistant, problem: str) -> SetupFlowStep:
+async def _pick(mass: MusicAssistant, problem: str, player_id: str = PLAYER_ID) -> SetupFlowStep:
     """Start the troubleshooter of the player and pick a problem."""
-    step = await mass.config.troubleshoot_player(PLAYER_ID)
+    step = await mass.config.troubleshoot_player(player_id)
     assert step.type == FlowStepType.FORM
     assert step.step_id == "problem"
     return await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: problem})
 
 
-async def _pick_delivery(mass: MusicAssistant, action: str) -> SetupFlowStep:
+async def _pick_delivery(
+    mass: MusicAssistant, action: str, player_id: str = PLAYER_ID
+) -> SetupFlowStep:
     """Start the troubleshooter for a problem that is not listed, and pick how to go on."""
-    step = await _pick(mass, "not_listed")
+    step = await _pick(mass, "not_listed", player_id)
     assert step.step_id == DELIVERY_ACTION_STEP_ID
     return await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_ACTION: action})
 
 
-async def _try_quirks(mass: MusicAssistant, quirks: list[str]) -> SetupFlowStep:
+async def _try_quirks(
+    mass: MusicAssistant, quirks: list[str], player_id: str = PLAYER_ID
+) -> SetupFlowStep:
     """Try playback quirks on the player through the troubleshooter."""
-    step = await _pick_delivery(mass, DELIVERY_TRY)
+    step = await _pick_delivery(mass, DELIVERY_TRY, player_id)
     assert step.step_id == DELIVERY_OPTIONS_STEP_ID
     return await mass.config.submit_setup_flow(step.flow_id, {CONF_DELIVERY_OPTIONS: quirks})
 
@@ -311,15 +316,31 @@ def _attach_synced_player(
     mass: MusicAssistant, protocol_class: type[MockProtocol] = MockProtocol
 ) -> tuple[MockProtocol, MockProtocol]:
     """Attach the player synced to a leader that plays files; return both their protocols."""
-    leader, leader_protocol = _attach_player(
+    _, leader_protocol = _attach_player(
         mass, _FileProtocol, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
     )
-    player, protocol = _attach_player(mass, protocol_class)
-    leader_protocol._attr_group_members = ["leader_1", "own_1"]
+    _, protocol = _attach_player(mass, protocol_class)
+    _set_synced(mass, leader_protocol, synced=True)
+    return protocol, leader_protocol
+
+
+def _set_synced(mass: MusicAssistant, leader_protocol: MockProtocol, *, synced: bool) -> None:
+    """Sync the player to the leader, or take it out of the group."""
+    leader_protocol._attr_group_members = ["leader_1", "own_1"] if synced else []
+    leader, player = mass.players.get_player(LEADER_ID), mass.players.get_player(PLAYER_ID)
+    assert leader is not None
+    assert player is not None
     leader.refresh_state(signal_event=False)
     player.refresh_state(signal_event=False)
-    assert player.synced_to == LEADER_ID
-    return protocol, leader_protocol
+    assert player.synced_to == (LEADER_ID if synced else None)
+
+
+async def _delivery_actions(mass: MusicAssistant, player_id: str = PLAYER_ID) -> list[object]:
+    """Return how the troubleshooter of the player lets the user go on without a listed problem."""
+    step = await _pick(mass, "not_listed", player_id)
+    assert step.step_id == DELIVERY_ACTION_STEP_ID
+    entry = next(entry for entry in step.entries if entry.key == CONF_DELIVERY_ACTION)
+    return [option.value for option in entry.options]
 
 
 def _delivery_lines(details: str) -> list[str]:
@@ -1144,50 +1165,68 @@ async def test_the_report_names_the_delivery_options_that_are_tried(mass: MusicA
     assert PLAYER_NAME not in step.result["details"]
 
 
-async def test_a_synced_player_tries_delivery_options_with_its_leader(
+async def test_a_synced_player_is_pointed_to_its_leader_for_delivery_options(
     mass: MusicAssistant,
 ) -> None:
-    """The leader fetches the audio of the group, so it gets the same options, and back."""
-    protocol, leader_protocol = _attach_synced_player(mass)
+    """A synced player has nothing to try: the leader fetches the audio of the group."""
+    _attach_synced_player(mass)
 
-    step = await _pick_delivery(mass, DELIVERY_TRY)
-    note = next(entry for entry in step.entries if entry.key == CONF_GROUP_LEADER_NOTE)
+    step = await _pick(mass, "not_listed")
+
+    assert [entry.key for entry in step.entries] == [
+        CONF_DELIVERY_LEADER_NOTE,
+        CONF_DELIVERY_ACTION,
+    ]
+    note, action = step.entries
     assert note.translation_params == ["Living room"]
-    await mass.config.submit_setup_flow(
-        step.flow_id, {CONF_DELIVERY_OPTIONS: ["requires_content_length"]}
-    )
+    assert [option.value for option in action.options] == [DELIVERY_REPORT]
 
-    assert protocol.playback_quirks == {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
-    assert leader_protocol.playback_quirks == {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
-    # each goes back to its own
-    await _pick_delivery(mass, DELIVERY_RESET)
+
+async def test_a_synced_player_stops_only_its_own_try(mass: MusicAssistant) -> None:
+    """A player that joined a group during its try can end it, which leaves the leader's alone."""
+    protocol, leader_protocol = _attach_synced_player(mass)
+    tried = {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+    for target in (protocol, leader_protocol):
+        await mass.players.override_playback_quirks(target, tried)
+    assert await _delivery_actions(mass) == [DELIVERY_REPORT, DELIVERY_RESET]
+
+    finish = await _pick_delivery(mass, DELIVERY_RESET)
+
+    assert finish.step_id == DELIVERY_RESET_STEP_ID
     assert protocol.playback_quirks == set()
-    assert leader_protocol.playback_quirks == {PlaybackQuirk.FETCHES_FILES}
+    assert leader_protocol.playback_quirks == tried
 
 
-async def test_a_synced_player_can_try_its_leader_without_delivery_options(
-    mass: MusicAssistant,
-) -> None:
-    """Options that are normal for the player but not for its leader are a try on the leader."""
+async def test_a_try_of_the_leader_leaves_its_member_alone(mass: MusicAssistant) -> None:
+    """The troubleshooter of the leader changes the leader only."""
     protocol, leader_protocol = _attach_synced_player(mass)
 
-    finish = await _try_quirks(mass, [])
+    finish = await _try_quirks(mass, ["requires_content_length"], LEADER_ID)
 
-    assert leader_protocol.playback_quirks == set()
     assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert leader_protocol.playback_quirks == {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
     assert mass.players.get_playback_quirks_override(protocol.protocol_id) is None
+
+
+async def test_a_leader_can_stop_its_try_after_the_member_left(mass: MusicAssistant) -> None:
+    """The try stays with the leader, which can end it, and nothing of it is on the member."""
+    _, leader_protocol = _attach_synced_player(mass)
+    await _try_quirks(mass, [], LEADER_ID)
+    _set_synced(mass, leader_protocol, synced=False)
+
+    assert await _delivery_actions(mass) == [DELIVERY_REPORT, DELIVERY_TRY]
+    assert DELIVERY_RESET in await _delivery_actions(mass, LEADER_ID)
+    await _pick_delivery(mass, DELIVERY_RESET, LEADER_ID)
+
+    assert leader_protocol.playback_quirks == {PlaybackQuirk.FETCHES_FILES}
 
 
 async def test_the_report_of_a_synced_player_names_what_its_leader_tries(
     mass: MusicAssistant,
 ) -> None:
     """What is tried on the leader is in the report of the player, without the leader's name."""
-    _, leader_protocol = _attach_synced_player(mass)
-    leader = leader_protocol.player
-    assert leader is not None
-    await mass.players.override_playback_quirks(
-        leader, {leader_protocol: {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}}
-    )
+    _attach_synced_player(mass)
+    await _try_quirks(mass, ["requires_content_length"], LEADER_ID)
 
     step = await _pick_delivery(mass, DELIVERY_REPORT)
 
@@ -1196,15 +1235,18 @@ async def test_the_report_of_a_synced_player_names_what_its_leader_tries(
         "Delivery options switched on to try on the group leader: requires_content_length",
         "Delivery options switched off to try on the group leader: fetches_files",
     ]
-    assert leader.name not in step.result["details"]
+    assert "Living room" not in step.result["details"]
 
 
 async def test_the_report_of_a_synced_player_does_not_repeat_what_its_leader_tries(
     mass: MusicAssistant,
 ) -> None:
     """The leader has no lines of its own when the same is tried on it as on the player."""
-    _attach_synced_player(mass, _FileProtocol)
-    await _try_quirks(mass, ["fetches_files", "requires_content_length"])
+    protocol, leader_protocol = _attach_synced_player(mass, _FileProtocol)
+    for target in (protocol, leader_protocol):
+        await mass.players.override_playback_quirks(
+            target, {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+        )
 
     step = await _pick_delivery(mass, DELIVERY_REPORT)
 

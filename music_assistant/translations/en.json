@@ -862,6 +862,7 @@
   "core.config.config_entries.troubleshoot_delivery_action.options.reset": "Stop trying",
   "core.config.config_entries.troubleshoot_delivery_action.options.try": "Try other delivery options",
   "core.config.config_entries.troubleshoot_delivery_hint.label": "Only change the options a maintainer of Music Assistant asked you to change. The ones this player uses now are already selected.\n\nThis is a temporary test. Nothing is saved, and it ends when Music Assistant restarts or when you stop it in the troubleshooter. A player that is playing stops for a moment and starts again.",
+  "core.config.config_entries.troubleshoot_delivery_leader_note.label": "This player is synced to {0}, which fetches the music for the group. To try other delivery options, open the troubleshooter of {0}, or take this player out of the group first.",
   "core.config.config_entries.troubleshoot_delivery_options.label": "Delivery options",
   "core.config.config_entries.troubleshoot_delivery_options.option_descriptions.fetches_files": "fetches_files: the player gets each track as a file with a known length, instead of as a stream.",
   "core.config.config_entries.troubleshoot_delivery_options.option_descriptions.requires_complete_files": "requires_complete_files: a track that ends too early is filled up with silence, so the player always gets the length it was told.",

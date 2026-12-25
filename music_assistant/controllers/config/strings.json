@@ -96,6 +96,9 @@
         "reset": "Go back to how this player normally gets its music."
       }
     },
+    "troubleshoot_delivery_leader_note": {
+      "label": "This player is synced to {0}, which fetches the music for the group. To try other delivery options, open the troubleshooter of {0}, or take this player out of the group first."
+    },
     "troubleshoot_delivery_hint": {
       "label": "Only change the options a maintainer of Music Assistant asked you to change. The ones this player uses now are already selected.\n\nThis is a temporary test. Nothing is saved, and it ends when Music Assistant restarts or when you stop it in the troubleshooter. A player that is playing stops for a moment and starts again."
     },

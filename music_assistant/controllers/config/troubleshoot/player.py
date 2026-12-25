@@ -107,6 +107,7 @@ CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
 PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
 
 CONF_DELIVERY_ACTION: Final[str] = "troubleshoot_delivery_action"
+CONF_DELIVERY_LEADER_NOTE: Final[str] = "troubleshoot_delivery_leader_note"
 CONF_DELIVERY_HINT: Final[str] = "troubleshoot_delivery_hint"
 CONF_DELIVERY_OPTIONS: Final[str] = "troubleshoot_delivery_options"
 DELIVERY_REPORT: Final[str] = "report"
@@ -415,43 +416,49 @@ async def _offer_delivery_options(
     """
     Offer to try other playback quirks on a player, before its problem is reported.
 
-    A player that does not fetch its audio over HTTP has none to try, and is asked nothing.
+    A player that does not fetch its audio over HTTP has none to try, and is asked nothing. One
+    that is synced to a leader is pointed to that leader, which fetches the audio of the group.
 
     :param session: The session of the flow.
     :param player: The player.
     :param protocol: The protocol the player plays through.
     :return: Whether the flow finished; False when the user goes on to report the problem.
     """
-    targets = _get_delivery_targets(session.mass, player, protocol)
-    if protocol is None or not targets:
+    # the streams of a group that Music Assistant forms go by the quirks of its members
+    if (
+        protocol is None
+        or not protocol.uses_http_streaming
+        or protocol.role == ProtocolRole.VIRTUAL
+    ):
         return False
-    notes = [
-        ConfigEntry(
-            key=CONF_GROUP_LEADER_NOTE,
-            type=ConfigEntryType.LABEL,
-            translation_params=[target.player.name],
-        )
-        for target in targets
-        if target is not protocol and target.player is not None
-    ]
-    actions = [DELIVERY_REPORT, DELIVERY_TRY]
-    if _has_playback_quirks_override(targets):
-        actions.append(DELIVERY_RESET)
-    values = await session.form(
-        [
+    players = session.mass.players
+    entries: list[ConfigEntry] = []
+    actions = [DELIVERY_REPORT]
+    if (leader := _get_group_leader(session.mass, player)) is None:
+        actions.append(DELIVERY_TRY)
+    else:
+        entries.append(
             ConfigEntry(
-                key=CONF_DELIVERY_ACTION,
-                type=ConfigEntryType.STRING,
-                required=True,
-                options=[ConfigValueOption(action) for action in actions],
-                expanded_options=True,
+                key=CONF_DELIVERY_LEADER_NOTE,
+                type=ConfigEntryType.LABEL,
+                translation_params=[leader.name],
             )
-        ],
-        step_id=DELIVERY_ACTION_STEP_ID,
+        )
+    if players.get_playback_quirks_override(protocol.protocol_id) is not None:
+        actions.append(DELIVERY_RESET)
+    entries.append(
+        ConfigEntry(
+            key=CONF_DELIVERY_ACTION,
+            type=ConfigEntryType.STRING,
+            required=True,
+            options=[ConfigValueOption(action) for action in actions],
+            expanded_options=True,
+        )
     )
+    values = await session.form(entries, step_id=DELIVERY_ACTION_STEP_ID)
     if (action := values[CONF_DELIVERY_ACTION]) == DELIVERY_REPORT:
         return False
-    declared = {target: target.declared_playback_quirks for target in targets}
+    declared = protocol.declared_playback_quirks
     quirks = declared
     if action == DELIVERY_TRY:
         values = await session.form(
@@ -470,14 +477,14 @@ async def _offer_delivery_options(
                     required=False,
                     options=[ConfigValueOption(quirk.value) for quirk in PlaybackQuirk],
                 ),
-                *notes,
             ],
             step_id=DELIVERY_OPTIONS_STEP_ID,
             last_step=True,
         )
-        picked = cast("list[str]", values[CONF_DELIVERY_OPTIONS])
-        quirks = {target: {PlaybackQuirk(value) for value in picked} for target in targets}
-    await session.mass.players.override_playback_quirks(player, quirks)
+        quirks = {
+            PlaybackQuirk(value) for value in cast("list[str]", values[CONF_DELIVERY_OPTIONS])
+        }
+    await players.override_playback_quirks(protocol, quirks)
     session.finish_step_id = (
         DELIVERY_RESET_STEP_ID if quirks == declared else DELIVERY_TRIED_STEP_ID
     )
@@ -729,7 +736,7 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
     :param settings: The playback settings of the player.
     """
     lines = _get_device_lines(player, settings.protocol)
-    lines.extend(_get_playback_quirks_lines(_get_delivery_targets(mass, player, settings.protocol)))
+    lines.extend(_get_playback_quirks_lines(mass, player, settings.protocol))
     lines.extend(describe_settings(mass, list(settings.entries.values())))
     return "\n".join(lines)
 
@@ -798,82 +805,56 @@ def _get_device_lines(player: Player, protocol: PlayerProtocol | None) -> list[s
     return lines
 
 
-def _get_delivery_targets(
+def _get_playback_quirks_lines(
     mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
-) -> list[PlayerProtocol]:
+) -> list[str]:
     """
-    Return the protocols that playback quirks to try on a player apply to.
+    Return the playback quirks the user tries against the declared ones, in plain English.
 
-    That is the protocol of the player, then the one of the group leader it is synced to, which
-    fetches the audio for the group. Empty when the player does not fetch its audio over HTTP.
+    Includes those of the group leader the player is synced to, unless they say the same. Empty
+    while the declared ones count.
 
     :param mass: The MusicAssistant instance.
     :param player: The player.
     :param protocol: The protocol the player plays through.
     """
-    if protocol is None or not _fetches_streams(protocol):
-        return []
-    targets = [protocol]
-    if (
-        player.synced_to
-        and (leader := mass.players.get_player(player.synced_to)) is not None
-        and (leader_protocol := mass.players.get_playback_protocol(leader)) is not None
-        and _fetches_streams(leader_protocol)
-    ):
-        targets.append(leader_protocol)
-    return targets
-
-
-def _get_playback_quirks_lines(targets: list[PlayerProtocol]) -> list[str]:
-    """
-    Return the playback quirks the user tries against the declared ones, in plain English.
-
-    Tells those of the group leader apart, unless they say the same as those of the player.
-    Empty while the declared ones count.
-
-    :param targets: The protocols the quirks to try apply to, that of the player first.
-    """
-    changes = [
-        [
-            (state, ", ".join(sorted(quirk.value for quirk in quirks)))
-            for state, quirks in (
-                ("on", target.playback_quirks - target.declared_playback_quirks),
-                ("off", target.declared_playback_quirks - target.playback_quirks),
+    changes = _get_tried_quirks(protocol)
+    lines = [f"Delivery options switched {state} to try: {quirks}" for state, quirks in changes]
+    if (leader := _get_group_leader(mass, player)) is not None:
+        leader_changes = _get_tried_quirks(mass.players.get_playback_protocol(leader))
+        if leader_changes != changes:
+            lines.extend(
+                f"Delivery options switched {state} to try on the group leader: {quirks}"
+                for state, quirks in leader_changes
             )
-            if quirks
-        ]
-        for target in targets
-    ]
-    if len(changes) > 1 and changes[1] == changes[0]:
-        del changes[1]
+    return lines
+
+
+def _get_tried_quirks(protocol: PlayerProtocol | None) -> list[tuple[str, str]]:
+    """
+    Return the playback quirks the user switched on and off to try on a protocol.
+
+    :param protocol: The protocol a player plays through.
+    :return: "on" or "off" with the quirks, for each that has any.
+    """
+    if protocol is None:
+        return []
+    declared, tried = protocol.declared_playback_quirks, protocol.playback_quirks
     return [
-        f"Delivery options switched {state} to try{place}: {quirks}"
-        for place, tried in zip(("", " on the group leader"), changes, strict=False)
-        for state, quirks in tried
+        (state, ", ".join(sorted(quirk.value for quirk in quirks)))
+        for state, quirks in (("on", tried - declared), ("off", declared - tried))
+        if quirks
     ]
 
 
-def _has_playback_quirks_override(protocols: Iterable[PlayerProtocol]) -> bool:
+def _get_group_leader(mass: MusicAssistant, player: Player) -> Player | None:
     """
-    Return whether the user tries other playback quirks on any of the given protocols.
+    Return the leader a player is synced to, None when it is not synced.
 
-    :param protocols: The protocols.
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
     """
-    return any(
-        protocol.mass.players.get_playback_quirks_override(protocol.protocol_id) is not None
-        for protocol in protocols
-    )
-
-
-def _fetches_streams(protocol: PlayerProtocol) -> bool:
-    """
-    Return whether a protocol fetches its audio over HTTP by its own playback quirks.
-
-    The streams of a group that Music Assistant forms go by the quirks of its members.
-
-    :param protocol: The protocol.
-    """
-    return protocol.uses_http_streaming and protocol.role != ProtocolRole.VIRTUAL
+    return mass.players.get_player(player.synced_to) if player.synced_to else None
 
 
 async def _get_failing_player_providers(mass: MusicAssistant) -> list[ProviderConfig]:

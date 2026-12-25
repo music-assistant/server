@@ -179,37 +179,35 @@ class ConfigChangesMixin(_PlayerControllerBase):
         return None if override is None else set(override)
 
     async def override_playback_quirks(
-        self, player: Player, quirks: dict[PlayerProtocol, set[PlaybackQuirk]]
+        self, protocol: PlayerProtocol, quirks: set[PlaybackQuirk]
     ) -> None:
         """
         Deliver audio by other playback quirks than the declared ones, until the server restarts.
 
-        The declared quirks of a protocol end its override. What the player plays starts again
+        The declared quirks of the protocol end its override. What its player plays starts again
         when anything changes.
 
-        :param player: The player to restart the playback of.
-        :param quirks: The quirks to deliver the audio of each protocol by.
+        :param protocol: The protocol to deliver the audio of.
+        :param quirks: The quirks to deliver its audio by.
         """
-        changed = False
-        for protocol, chosen in quirks.items():
-            if chosen == protocol.playback_quirks:
-                continue
-            changed = True
-            declared = protocol.declared_playback_quirks
-            if chosen == declared:
-                previous = set(self._playback_quirks_overrides.pop(protocol.protocol_id))
-                action, added, removed = "cleared, was", previous - declared, declared - previous
-            else:
-                self._playback_quirks_overrides[protocol.protocol_id] = frozenset(chosen)
-                action, added, removed = "set", chosen - declared, declared - chosen
-            self.logger.info(
-                "Playback quirks override of %s %s (added: %s, removed: %s)",
-                protocol.protocol_id,
-                action,
-                ", ".join(sorted(quirk.value for quirk in added)) or "none",
-                ", ".join(sorted(quirk.value for quirk in removed)) or "none",
-            )
-        await self._restart_playback_after_config_change(player, requires_restart=changed)
+        if quirks == protocol.playback_quirks:
+            return
+        declared = protocol.declared_playback_quirks
+        if quirks == declared:
+            previous = set(self._playback_quirks_overrides.pop(protocol.protocol_id))
+            action, added, removed = "cleared, was", previous - declared, declared - previous
+        else:
+            self._playback_quirks_overrides[protocol.protocol_id] = frozenset(quirks)
+            action, added, removed = "set", quirks - declared, declared - quirks
+        self.logger.info(
+            "Playback quirks override of %s %s (added: %s, removed: %s)",
+            protocol.protocol_id,
+            action,
+            ", ".join(sorted(quirk.value for quirk in added)) or "none",
+            ", ".join(sorted(quirk.value for quirk in removed)) or "none",
+        )
+        if protocol.player is not None:
+            await self._restart_playback_after_config_change(protocol.player, requires_restart=True)
 
     async def _apply_dsp_change(
         self, player_id: str, after_group_change: bool
