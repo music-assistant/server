@@ -10,6 +10,7 @@ character too, and on the audio they make.
 from __future__ import annotations
 
 import subprocess
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
@@ -89,6 +90,30 @@ OWN_CROSSOVER_QUIETER: dict[str, ConfigValueType] = {**OWN_CROSSOVER, CONF_SUBWO
 BASS_GAIN, LFE_GAIN = 0.5, 1.58
 
 
+def _server(
+    values: dict[str, ConfigValueType] | None = None, filters: list[DSPFilter] | None = None
+) -> MagicMock:
+    """
+    Return a server that holds the settings and the DSP of a multi-channel player.
+
+    :param values: The settings stored for the protocol of the player, by key.
+    :param filters: The filters of the DSP of the player, None while its DSP is off.
+    """
+    stored = values or {}
+    mass = MagicMock()
+    mass.players.get_output_protocol.return_value = None
+    mass.config.get_player_dsp_config.return_value = DSPConfig(
+        enabled=filters is not None, filters=filters or []
+    )
+    mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: stored.get(
+        key, default
+    )
+    mass.config.get_dsp_irs.return_value = []
+    mass.storage_path = "/storage"
+    mass.room_correction.playing_profile.return_value = None
+    return mass
+
+
 def _plan(
     stream_channels: int,
     channels: Sequence[SpeakerChannel] | None,
@@ -117,19 +142,7 @@ def _plan(
     :param sent_channels: Channel count of the audio the speaker is sent.
     :param sample_rate: Sample rate of the stream.
     """
-    stored = values or {}
-    mass = MagicMock()
-    mass.players.get_output_protocol.return_value = None
-    mass.config.get_player_dsp_config.return_value = DSPConfig(
-        enabled=filters is not None, filters=filters or []
-    )
-    mass.config.get_protocol_value.side_effect = lambda _id, key, default=None: stored.get(
-        key, default
-    )
-    mass.config.get_dsp_irs.return_value = []
-    mass.storage_path = "/storage"
-    mass.room_correction.playing_profile.return_value = None
-    return StreamsAudio(cast("Any", mass)).get_player_output_plan(
+    return StreamsAudio(cast("Any", _server(values, filters))).get_player_output_plan(
         "set-1",
         _pcm_format(stream_channels, sample_rate),
         _pcm_format(sent_channels, sample_rate),
@@ -1150,6 +1163,69 @@ def test_a_distance_of_a_speaker_the_player_no_longer_has_delays_no_other() -> N
     # the delay of the subwoofer makes the stream of every speaker that much longer
     undelayed = _play(front_left.filter_params, source, 1)[: len(source), 0]
     np.testing.assert_array_equal(undelayed, source[:, 0])
+
+
+def test_a_speaker_on_the_lfe_and_a_main_channel_waits_for_the_speakers_of_its_player() -> None:
+    """
+    A 4.1 player that lost its centre keeps that distance stored, and neither channel waits for it.
+
+    The front left of the speaker is the farthest, so it plays at once, and its LFE waits for it.
+    """
+    source = speaker_tones(6, {"FL": (300, 0.25), "LFE": (55, 0.25)})
+    # with the centre the front left would wait 420 samples at 48 kHz and the LFE 560
+    distances: list[DSPFilter] = [
+        SpeakerDistanceFilter(
+            enabled=True,
+            distances={AudioChannel.FC: 6.0, AudioChannel.FL: 3.0, AudioChannel.LFE: 2.0},
+        )
+    ]
+    speakers = (C.FRONT_LEFT, C.FRONT_RIGHT, C.LFE, C.SIDE_LEFT, C.SIDE_RIGHT)
+    channels = (C.FRONT_LEFT, C.LFE)
+    plain = _play(_plan(6, channels, with_subwoofer=True).filter_params, source, 2)
+
+    plan = _plan(6, channels, filters=distances, with_subwoofer=True, player_channels=speakers)
+
+    assert plan.output_details.dsp.speaker_delays_ms == {AudioChannel.LFE: 2.92}
+    delayed = _play(plan.filter_params, source, 2)
+    np.testing.assert_array_equal(delayed[: len(plain), 0], plain[:, 0])
+    assert not delayed[:140, 1].any()
+    np.testing.assert_array_equal(delayed[140:, 1], plain[:, 1])
+
+
+def test_a_speaker_on_the_lfe_and_a_main_channel_reports_once_for_its_player() -> None:
+    """
+    Its two plans give one entry in the playback details, that of its main channel.
+
+    A plan that no stream has taken yet gives none.
+    """
+    mass = _server()
+    published = mass.streams.audio_processing.update_output
+    get_plan = partial(
+        StreamsAudio(cast("Any", mass)).get_player_output_plan,
+        "set-1",
+        _pcm_format(6),
+        _pcm_format(2),
+        channels=(C.FRONT_CENTER, C.LFE),
+        with_subwoofer=True,
+        queue_id="queue-1",
+        session_id="session-1",
+        queue_item_id="item-1",
+    )
+
+    get_plan(publish=False)
+    published.assert_not_called()
+
+    plan = get_plan()
+
+    published.assert_called_once()
+    assert published.call_args.args[0] == "set-1"
+    assert published.call_args.args[1].output_details == plan.output_details
+    assert published.call_args.kwargs == {
+        "shared_player_ids": None,
+        "queue_id": "queue-1",
+        "session_id": "session-1",
+        "queue_item_id": "item-1",
+    }
 
 
 def test_every_stored_distance_counts_for_a_player_that_names_no_speakers() -> None:

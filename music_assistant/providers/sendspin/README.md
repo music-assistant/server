@@ -790,12 +790,13 @@ for.
 - **A speaker on the LFE and another channel**, such as a stereo device on center and
   subwoofer, plays on its LFE what a subwoofer of its own is sent in one channel and on its
   other channel what a main speaker is, to the sample and with the DSP of the set on as well.
-  The level of the subwoofer, its limiter and a limiter of the DSP never turn its other
-  channel down for the bass on its LFE. A subwoofer of its own is usually sent two channels,
-  and then plays louder once its limiter works: 2.0 dB with a 20 Hz tone at full scale on
-  every channel (see the streams controller's README). It counts as a main speaker for who
-  is there to play, so it stays in the group while the others are away, and as the subwoofer
-  for the bass: the stream starts again when it leaves or returns.
+  The bass the crossover moves to the subwoofer, the level of the subwoofer and its limiter
+  never turn its other channel down. For a limiter of the DSP the LFE of the music counts as
+  it does for every main speaker. A subwoofer of its own is usually sent two channels, and
+  then plays louder once its limiter works: 2.0 dB with a 20 Hz tone at full scale on every
+  channel (see the streams controller's README). It counts as a main speaker for who is
+  there to play, so it stays in the group while the others are away, and as the subwoofer for
+  the bass: the stream starts again when it leaves or returns.
 - **A main speaker that is away is not mixed into the others.** Every speaker keeps its own
   channels, the stream plays on without a gap, and what the missing speaker plays is not
   heard until it is back; its state line says so. It joins the stream that runs when it
@@ -834,7 +835,7 @@ for.
 Limits that are accepted:
 
 - The pipeline of every speaker runs the whole DSP of the set ahead of its pick, so a filter
-  of the set runs once per speaker.
+  of the set runs once per speaker, and twice for a speaker on the LFE and another channel.
 - An announcement is part of what the session pulls, so the pipeline of a speaker brings it
   into the layout of the set together with the music it is mixed into.
 - The limits of a member with a layout hold for a set, see

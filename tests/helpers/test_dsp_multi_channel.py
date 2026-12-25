@@ -528,6 +528,40 @@ def test_joined_chains_each_read_the_stream_and_fill_their_channels(tmp_path: Pa
     np.testing.assert_allclose(output[24:, 4], source[:-24, 1], atol=1e-6)
 
 
+def test_joined_chains_each_keep_every_extra_input_of_a_fragment(tmp_path: Path) -> None:
+    """A fragment that reads two impulse responses reads its own two in each of the chains."""
+    taps = {"FL": 12, "FR": 24, "FC": 36, "SR": 48}
+    ir_ids = dict(zip(taps, (IR_ID, OTHER_IR_ID, "c" * 32, "d" * 32), strict=True))
+    for speaker, tap in taps.items():
+        _write_ir(tmp_path / f"{ir_ids[speaker]}.wav", [_impulse(64, tap)])
+    irs = {ir_id: {"sample_rate": RATE, "channels": 1} for ir_id in ir_ids.values()}
+
+    def convolved(*speakers: str) -> list[str | ComplexFilter]:
+        convolution = ConvolutionFilter(
+            enabled=True,
+            per_channel_irs={AudioChannel(speaker): ir_ids[speaker] for speaker in speakers},
+        )
+        return _params(convolution, 6, str(tmp_path), irs)
+
+    pcm, source = _source(6)
+    front = [*convolved("FL", "FR"), "pan=stereo|c0=FL|c1=FR"]
+    others = [*convolved("FC", "SR"), "pan=4c|c0=FC|c1=LFE|c2=BL|c3=BR"]
+
+    joined = joined_chains_filter([(front, [0, 1]), (others, [2, 3, 4, 5])], 6)
+
+    assert [extra.path for extra in joined.inputs] == [
+        str(tmp_path / f"{ir_ids[speaker]}.wav") for speaker in taps
+    ]
+    assert [joined.body.count(f"{{in{index}}}") for index in range(5)] == [1, 1, 1, 1, 0]
+    output = _render([joined], 6, pcm)
+    assert output.shape == source.shape
+    # each speaker plays later by the tap of its own impulse response
+    for index, speaker in enumerate(STREAM_SPEAKERS[6]):
+        tap = taps.get(speaker, 0)
+        expected = np.concatenate([np.zeros(tap), source[: len(source) - tap, index]])
+        np.testing.assert_allclose(output[:, index], expected, atol=1e-6, err_msg=speaker)
+
+
 def test_boost_on_a_speaker_stays_under_the_limiter() -> None:
     """A speaker boosted past full scale stays boosted and under the ceiling of a limiter after it."""
     loud = (np.frombuffer(tone_pcm(6), "<f4") * np.float32(0.99 / LEVEL)).tobytes()

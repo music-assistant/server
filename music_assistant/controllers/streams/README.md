@@ -1128,8 +1128,10 @@ other channels and the plan of the subwoofer for its LFE. Each reads the stream 
 and runs every stage above, and their outputs are joined in the order the speaker is sent its
 channels. So the level and the limiter of the subwoofer work on its LFE alone, and a filter of
 the DSP that turns every channel down together (a limiter, a compressor) is given per channel
-what it is given for a speaker of its own: the bass on its LFE never turns its other channel
-down. The DSP of the player runs twice for this speaker, as it does for two speakers.
+what it is given for a speaker of its own. The bass the crossover moves to the subwoofer and
+the level of the subwoofer never turn its other channel down, and the LFE of the source
+counts for such a filter as it does for every main speaker. The DSP of the player runs twice
+for this speaker, as it does for two speakers.
 
 Each of its channels is, to the sample, what a speaker of its own on that channel is sent in
 one channel, with the DSP of the player on as well. A subwoofer of its own that is sent two
