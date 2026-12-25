@@ -18,10 +18,15 @@ from music_assistant_models.enums import ChannelLayout, SpeakerChannel
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
+    CONF_CROSSOVER_FREQUENCY,
+    CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_STEREO_SOURCES,
+    CONF_SUBWOOFER_LEVEL,
+    CONF_SUBWOOFER_OWN_CROSSOVER,
     STEREO_SOURCES_ALL_SPEAKERS,
     STEREO_SOURCES_FRONT_SPEAKERS,
 )
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.helpers.ffmpeg import get_ffmpeg_layout_filter
 from music_assistant.providers.sendspin import multi_channel
 from music_assistant.providers.sendspin.multi_channel import (
@@ -29,6 +34,7 @@ from music_assistant.providers.sendspin.multi_channel import (
     SendspinMultiChannelPlayer,
     SpeakerOutput,
 )
+from tests.helpers.test_dsp_bass_management import low_passed
 
 from .test_multi_channel import (
     CENTER,
@@ -149,6 +155,28 @@ def _let_stream(set_protocol: SendspinMultiChannelPlayer) -> MagicMock:
 def _tone(frequency: float, level: float = 0.25) -> np.ndarray[Any, Any]:
     """Return one second of a tone."""
     return level * np.sin(2 * np.pi * frequency * np.arange(RATE) / RATE)
+
+
+async def _choices_sent(
+    mass: MusicAssistant, player: Player, key: str
+) -> list[tuple[Any, str | None]]:
+    """
+    Return the choices of a setting of a player, each with the title a client is sent.
+
+    :param player: The player.
+    :param key: The key of the setting.
+    """
+    config = await mass.config.get_player_config(player.player_id)
+    with api_output_context(mass, None):
+        options = config.to_dict()["values"][key]["options"]
+    return [(option["value"], option.get("title")) for option in options]
+
+
+def _tone_level(played: np.ndarray[Any, Any], frequency: int) -> float:
+    """Return the level of a tone in one channel of what a speaker played, once it settled."""
+    settled = played[RATE // 2 : RATE // 2 + 19200]
+    phase = np.exp(-2j * np.pi * frequency * np.arange(len(settled)) / RATE)
+    return float(2 * abs(np.sum(settled * phase)) / len(settled))
 
 
 async def _speaker_plays(
@@ -756,8 +784,8 @@ async def test_a_player_with_a_center_has_the_stereo_upmix_and_each_speaker_its_
         for key, entry in entries.items()
         if key.endswith("_channel_setting")
     }
-    both = ("front_center||lfe", "Center + Subwoofer")
-    # a choice of one channel has its text in the translations
+    both = ("front_center||lfe", None)
+    # every title comes from the translations
     assert choices["speaker_1_channel_setting"] == [
         ("front_left", None),
         ("front_right", None),
@@ -768,12 +796,141 @@ async def test_a_player_with_a_center_has_the_stereo_upmix_and_each_speaker_its_
     # a one-channel speaker is not offered two channels
     assert both not in choices["speaker_4_channel_setting"]
     assert len(choices["speaker_4_channel_setting"]) == 4
-    # no speaker of this player is a subwoofer, so nothing splits the bass
-    assert "crossover_frequency" not in entries
+    assert await _choices_sent(mass, player, "speaker_1_channel_setting") == [
+        ("front_left", "Left"),
+        ("front_right", "Right"),
+        ("front_center||lfe", "Center + subwoofer"),
+        ("side_left", "Surround left"),
+        ("side_right", "Surround right"),
+    ]
 
     _go_away(sendspin, RIGHT)
     entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
     assert entries["speaker_2_state"].translation_key == "speaker_offline_not_heard"
+
+
+async def test_channels_without_a_text_of_their_own_are_a_choice_without_a_title(
+    mass: MusicAssistant,
+) -> None:
+    """The pairs of a position and centre with subwoofer have a text, any other list has none."""
+    sendspin = _sendspin(mass)
+    player, _ = await _compose_wide(
+        mass,
+        sendspin,
+        {
+            LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+            CENTER: [C.FRONT_CENTER, C.SIDE_LEFT],
+            SIDE_RIGHT: [C.SIDE_RIGHT, C.LFE],
+        },
+    )
+
+    assert await _choices_sent(mass, player, "speaker_1_channel_setting") == [
+        ("front_left||front_right", "Left + right"),
+        ("front_center||side_left", None),
+        ("side_right||lfe", None),
+    ]
+
+
+async def test_a_speaker_on_the_center_and_the_subwoofer_is_the_subwoofer_of_its_player(
+    mass: MusicAssistant,
+) -> None:
+    """
+    A speaker on the centre and the LFE takes the bass of the others on its LFE.
+
+    The player has the settings of a crossover, the others leave their bass to it for music
+    in stereo and in 5.1 alike, and its centre plays as a main speaker.
+    """
+    sendspin = _sendspin(mass)
+    player, _ = await _compose_wide(
+        mass,
+        sendspin,
+        {
+            LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+            CENTER: [C.FRONT_CENTER, C.LFE],
+            SIDE_LEFT: [C.SIDE_LEFT, C.SIDE_RIGHT],
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+
+    assert _layout(player) == ChannelLayout.LAYOUT_5_1
+    assert {
+        CONF_SUBWOOFER_OWN_CROSSOVER,
+        CONF_HIGH_PASS_MAIN_SPEAKERS,
+        CONF_CROSSOVER_FREQUENCY,
+        CONF_SUBWOOFER_LEVEL,
+    } <= {entry.key for entry in await set_protocol.get_config_entries()}
+    for client_id in (LEFT, CENTER, SIDE_LEFT):
+        assert sendspin.speaker_output(client_id).with_subwoofer
+
+    # music in 5.1: bass on the left, a note on the centre and the LFE of the music
+    source = np.zeros((RATE, 6))
+    source[:, 0], source[:, 2], source[:, 3] = _tone(40), _tone(1000), _tone(50)
+    both = await _speaker_plays(set_protocol, CENTER, source)
+    front = await _speaker_plays(set_protocol, LEFT, source)
+    assert both.shape[1] == 2
+    assert _tone_level(both[:, 0], 1000) == pytest.approx(0.25, rel=0.01)
+    assert _tone_level(both[:, 0], 40) < 1e-4
+    assert _tone_level(both[:, 1], 40) == pytest.approx(0.25 * 0.5 * low_passed(40, 80), rel=0.01)
+    assert _tone_level(both[:, 1], 50) == pytest.approx(0.25 * 1.58, rel=0.01)
+    assert _tone_level(both[:, 1], 1000) < 1e-4
+    assert _tone_level(front[:, 0], 40) == pytest.approx(0.25 * (1 - low_passed(40, 80)), rel=0.01)
+
+    # music in stereo: its bass plays on the LFE of this speaker too, its centre is silent
+    stereo = np.stack([_tone(40), _tone(1000)], axis=1)
+    both = await _speaker_plays(set_protocol, CENTER, stereo)
+    assert not both[:, 0].any()
+    assert _tone_level(both[:, 1], 40) == pytest.approx(0.25 * 0.5 * low_passed(40, 80), rel=0.01)
+
+    # a level of the subwoofer turns its LFE down, and its centre plays on as it did
+    await mass.config.save_player_config(player.player_id, {CONF_SUBWOOFER_LEVEL: -6})
+    both = await _speaker_plays(set_protocol, CENTER, source)
+    assert _tone_level(both[:, 0], 1000) == pytest.approx(0.25, rel=0.01)
+    assert _tone_level(both[:, 1], 50) == pytest.approx(0.25 * 1.58 * 10 ** (-6 / 20), rel=0.01)
+
+
+async def test_the_others_play_the_bass_while_the_speaker_with_the_subwoofer_is_away(
+    mass: MusicAssistant,
+) -> None:
+    """A speaker on the centre and the LFE that leaves has the stream start again without it."""
+    sendspin = _sendspin(mass)
+    player, _ = await _compose_wide(
+        mass,
+        sendspin,
+        {
+            LEFT: [C.FRONT_LEFT, C.FRONT_RIGHT],
+            CENTER: [C.FRONT_CENTER, C.LFE],
+            SIDE_LEFT: [C.SIDE_LEFT, C.SIDE_RIGHT],
+        },
+    )
+    set_protocol = _set_of(sendspin, player)
+    asked = _let_stream(set_protocol)
+
+    _go_away(sendspin, SIDE_LEFT)
+    await asyncio.sleep(0.3)
+    assert asked.call_count == 0
+
+    _go_away(sendspin, LEFT)
+    await asyncio.sleep(0.3)
+    # it plays the centre, so it stays while no other speaker plays
+    assert CENTER in _group_client_ids(set_protocol)
+    assert asked.call_count == 0
+    _come_back(sendspin, LEFT)
+    await _wait_for(lambda: LEFT in _group_client_ids(set_protocol))
+
+    _go_away(sendspin, CENTER)
+    await asyncio.sleep(0.3)
+
+    assert asked.call_count >= 1
+    assert set_protocol.stream_outdated()
+    entries = {entry.key: entry for entry in await set_protocol.get_config_entries()}
+    assert entries["speaker_2_state"].translation_key == "speaker_offline_not_heard"
+    cast("Any", set_protocol.playback_session)._playback_running = False
+    await set_protocol.follow_session_sample_rate(None)
+    assert not sendspin.speaker_output(LEFT).with_subwoofer
+    source = np.zeros((RATE, 6))
+    source[:, 0] = _tone(40)
+    front = await _speaker_plays(set_protocol, LEFT, source)
+    assert _tone_level(front[:, 0], 40) == pytest.approx(0.25, rel=0.01)
 
 
 async def test_a_stereo_pair_has_no_stereo_upmix(mass: MusicAssistant) -> None:

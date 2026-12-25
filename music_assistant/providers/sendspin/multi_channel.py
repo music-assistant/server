@@ -119,17 +119,6 @@ STEREO_PAIR = _FRONT_PAIR
 # A speaker stores the surround pair of a player without rear speakers under the names of the
 # rear pair, as the Sendspin spec names the surround pair of 5.1.
 _SIDE_PAIR_STORED_AS = dict(zip(_SIDE_PAIR, _REAR_PAIR, strict=True))
-# What a channel is called in the choices of a speaker that plays more than one.
-CHANNEL_NAMES: dict[SpeakerChannel, str] = {
-    SpeakerChannel.FRONT_LEFT: "Left",
-    SpeakerChannel.FRONT_RIGHT: "Right",
-    SpeakerChannel.FRONT_CENTER: "Center",
-    SpeakerChannel.LFE: "Subwoofer",
-    SpeakerChannel.SIDE_LEFT: "Surround left",
-    SpeakerChannel.SIDE_RIGHT: "Surround right",
-    SpeakerChannel.BACK_LEFT: "Rear left",
-    SpeakerChannel.BACK_RIGHT: "Rear right",
-}
 # The separator of the channels of a speaker in the value of its channel setting.
 CHANNEL_SEPARATOR = "||"
 # The subwoofer levels (dB) a player with a subwoofer offers.
@@ -159,8 +148,13 @@ class SetSpeaker:
 
     @property
     def is_subwoofer(self) -> bool:
-        """Return whether the speaker is the subwoofer of its player."""
+        """Return whether the speaker plays the LFE channel alone, so no music by itself."""
         return self.channels == (SpeakerChannel.LFE,)
+
+    @property
+    def takes_bass(self) -> bool:
+        """Return whether the speaker plays the LFE channel, alone or next to a main channel."""
+        return SpeakerChannel.LFE in self.channels
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,10 +430,12 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
     """
     A player made of Sendspin speakers, each of which plays its own channels.
 
-    One volume and one DSP apply to the whole player. While the subwoofer is away the main
-    speakers play the full range. While a main speaker is away, the other main speakers of a
-    stereo pair or a player with a subwoofer alone play every channel; in a player with a
-    centre, surround or rear speakers each speaker keeps its own channels.
+    One volume and one DSP apply to the whole player. The speaker on the LFE is its
+    subwoofer, which in a player with a centre, surround or rear speakers can play a main
+    channel next to it. While the subwoofer is away the main speakers play the full range.
+    While a main speaker is away, the other main speakers of a stereo pair or a player with
+    a subwoofer alone play every channel; in a player with a centre, surround or rear
+    speakers each speaker keeps its own channels.
     """
 
     _speakers: tuple[SetSpeaker, ...] = ()
@@ -572,7 +568,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
 
         That is other speakers, channels, bass settings or stereo upmix of a player that has
         a centre, surround or rear speakers, or had them when its stream started. A main
-        speaker that is away or back changes nothing.
+        speaker without the LFE that is away or back changes nothing.
         """
         setup, streamed = self._stream_setup(), self._streamed_setup
         return (setup.layout is not None or streamed.layout is not None) and setup != streamed
@@ -920,10 +916,10 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                         key=CONF_SPEAKER_CHANNEL_SETTING.format(n=number),
                         type=ConfigEntryType.STRING,
                         default_value=_channel_choice(speaker.channels),
+                        # titled by the translations, which hold the pairs of a position
+                        # and center with the subwoofer; any other list has no title
                         options=[
-                            ConfigValueOption(
-                                _channel_choice(channels), title=_channels_title(channels)
-                            )
+                            ConfigValueOption(_channel_choice(channels))
                             for channels in self._channel_choices(speaker)
                         ],
                         translation_key="speaker_channel",
@@ -1149,11 +1145,11 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
         return channels
 
     def _has_subwoofer(self) -> bool:
-        """Return whether one of the speakers of this player is a subwoofer."""
-        return any(speaker.is_subwoofer for speaker in self._speakers)
+        """Return whether a speaker of this player takes the bass of the others on its LFE channel."""
+        return any(speaker.takes_bass for speaker in self._speakers)
 
     def _is_subwoofer(self, client_id: str) -> bool:
-        """Return whether a speaker of this player is a subwoofer."""
+        """Return whether a speaker of this player plays the LFE channel alone."""
         return any(s.client_id == client_id and s.is_subwoofer for s in self._speakers)
 
     def _main_speaker_online(self) -> bool:
@@ -1619,7 +1615,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
                 None,
             )
         with_subwoofer = any(
-            speaker.is_subwoofer
+            speaker.takes_bass
             and (
                 complete
                 or (self._is_online(speaker.client_id) and self.plays_with(speaker.client_id))
@@ -1729,13 +1725,6 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
 def _channel_choice(channels: Iterable[SpeakerChannel]) -> str:
     """Return the value of the channel setting that stands for the channels of a speaker."""
     return CHANNEL_SEPARATOR.join(channel.value for channel in channels)
-
-
-def _channels_title(channels: Sequence[SpeakerChannel]) -> str | None:
-    """Return the title of a choice of several channels, None for one that has a text of its own."""
-    if len(channels) == 1 or tuple(channels) == STEREO_PAIR:
-        return None
-    return " + ".join(CHANNEL_NAMES.get(channel, channel.value) for channel in channels)
 
 
 def _has_rear_pair(layout: ChannelLayout | None) -> bool:

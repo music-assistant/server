@@ -811,17 +811,139 @@ def test_a_main_speaker_plays_its_channel_of_the_stream_sample_for_sample() -> N
     np.testing.assert_array_equal(side_left[:, 1], source[:, 4])
 
 
-def test_a_speaker_on_the_lfe_and_another_channel_plays_both_as_the_stream_holds_them() -> None:
-    """Only a speaker on the LFE alone is the subwoofer: no bass to add, and no limiter."""
-    source = speaker_tones(6, {"LFE": (50, 0.25), "FC": (500, 0.25), "FL": (40, 0.25)})
+def _on_the_lfe_of_5_1(chain: str) -> ComplexFilter:
+    """
+    Return the graph that runs a filter on the LFE channel of a 5.1 stream alone.
 
-    plan = _plan(6, [C.LFE, C.FRONT_CENTER], wire_channels=2)
-    played = _play(plan.filter_params, source, 2)
+    :param chain: The filter.
+    """
+    return ComplexFilter(
+        body="[{in}]asplit=2[{out}main][{out}LFEin];"
+        "[{out}main]pan=5.1|FL=FL|FR=FR|FC=FC|LFE=0*LFE|BL=BL|BR=BR[{out}rest];"
+        "[{out}LFEin]pan=mono|c0=LFE[{out}LFE];"
+        f"[{{out}}LFE]{chain}[{{out}}LFEf];"
+        "[{out}LFEf]pan=5.1|LFE=c0[{out}LFEout];"
+        "[{out}rest][{out}LFEout]amix=inputs=2:normalize=0:duration=first[{out}]"
+    )
 
-    assert plan.filter_params == ["pan=stereo|c0=LFE|c1=FC"]
-    assert not plan.alters_audio
-    np.testing.assert_array_equal(played[:, 0], source[:, 3])
-    np.testing.assert_array_equal(played[:, 1], source[:, 2])
+
+def test_the_plan_of_a_speaker_on_the_lfe_and_a_main_channel_is_these_filters() -> None:
+    """
+    A speaker on the centre and the LFE is the subwoofer, and a main speaker on its centre.
+
+    What the subwoofer plays with its level on the LFE alone, the high-pass of the main
+    speakers behind it, the DSP of the player, a limiter on the LFE alone, and its channels.
+    """
+    gain: list[DSPFilter] = [GainFilter(enabled=True, gain=-2.0)]
+    high_pass = f"{HIGH_PASS_120}:c=FL+FR+FC+BL+BR"
+
+    plan = _plan(6, (C.FRONT_CENTER, C.LFE), CROSSOVER_120, filters=gain, with_subwoofer=True)
+    at_full_range = _plan(6, (C.LFE, C.FRONT_CENTER), FULL_RANGE, with_subwoofer=True)
+
+    assert plan.filter_params == [
+        _bass_of_5_1(f"{LOW_PASS_120},{LOW_PASS_120},"),
+        _on_the_lfe_of_5_1("volume=-3dB"),
+        high_pass,
+        high_pass,
+        DSP_GAIN,
+        _on_the_lfe_of_5_1(LIMITER),
+        "pan=stereo|c0=FC|c1=LFE",
+    ]
+    assert plan.dsp_param_count == 5
+    assert plan.output_details.source_channel is None
+    assert plan.alters_audio
+    assert at_full_range.filter_params == [
+        _bass_of_5_1(f"{LOW_PASS_80},"),
+        _on_the_lfe_of_5_1(LIMITER),
+        "pan=stereo|c0=LFE|c1=FC",
+    ]
+
+
+def _music_in(layout: ChannelLayout, stereo_sources: str | None) -> np.ndarray[Any, Any]:
+    """
+    Return two seconds of music in the stream of a layout.
+
+    :param layout: The layout of the multi-channel player.
+    :param stereo_sources: How the player places stereo music, None for music in 5.1 with a
+        bass tone on its LFE and on one surround channel.
+    """
+    if stereo_sources is not None:
+        return _into_layout(layout, _music(), stereo_sources)
+    noise = np.random.default_rng(5).standard_normal((2 * RATE, 6)) * 0.05
+    tones = speaker_tones(6, {"LFE": (35, 0.2), "SR": (60, 0.2), "FC": (45, 0.2)})
+    return _into_layout(layout, (noise + tones).astype("<f4"))
+
+
+@pytest.mark.parametrize(
+    "values", [{}, FULL_RANGE, OWN_CROSSOVER, OWN_CROSSOVER_QUIETER, CROSSOVER_120]
+)
+@pytest.mark.parametrize("stereo_sources", ["front_speakers", "all_speakers", "upmix", None])
+@pytest.mark.parametrize(
+    "layout", [ChannelLayout.LAYOUT_3_1, ChannelLayout.LAYOUT_5_1, ChannelLayout.LAYOUT_7_1]
+)
+def test_a_speaker_on_the_lfe_and_the_centre_plays_what_two_speakers_would(
+    layout: ChannelLayout, stereo_sources: str | None, values: dict[str, ConfigValueType]
+) -> None:
+    """
+    Its LFE is what a subwoofer of its own is sent, its centre what a centre speaker is.
+
+    For stereo music at each stereo upmix choice and for music in 5.1, at every setting of
+    the crossover.
+    """
+    source = _music_in(layout, stereo_sources)
+    stream_channels = source.shape[1]
+
+    def played(channels: tuple[SpeakerChannel, ...]) -> np.ndarray[Any, Any]:
+        plan = _plan(
+            stream_channels,
+            channels,
+            values,
+            with_subwoofer=True,
+            wire_channels=2,
+            stereo_source=stereo_sources is not None,
+        )
+        return _play(plan.filter_params, source, 2)
+
+    both = played((C.FRONT_CENTER, C.LFE))
+    subwoofer = played((C.LFE,))
+    centre = played((C.FRONT_CENTER,))
+
+    assert np.abs(subwoofer).max() > 0.01
+    np.testing.assert_array_equal(both[:, 1], subwoofer[:, 0])
+    np.testing.assert_array_equal(both[:, 0], centre[:, 0])
+
+
+def test_the_limiter_of_a_speaker_on_the_lfe_and_the_centre_turns_the_lfe_alone_down() -> None:
+    """Loud bass passes full scale on its LFE, which the limiter holds, and its centre plays on."""
+    bass = dict.fromkeys(("FL", "FR", "LFE", "SL", "SR"), (20, 1.0))
+    source = speaker_tones(6, {**bass, "FC": (1000, 0.9)})
+    own_subwoofer = _plan(6, (C.LFE,), with_subwoofer=True).filter_params
+
+    played = _play(_plan(6, (C.FRONT_CENTER, C.LFE), with_subwoofer=True).filter_params, source, 2)
+    subwoofer = _play(own_subwoofer, source, 1)
+    unlimited = _play(own_subwoofer[:-1], source, 1)
+    centre = _play(_plan(6, (C.FRONT_CENTER,), with_subwoofer=True).filter_params, source, 1)
+
+    # the centre is that of a speaker next to a subwoofer of its own, at its own level
+    np.testing.assert_array_equal(played[:, 0], centre[:, 0])
+    assert _level(played, 0, 1000) == pytest.approx(0.9, rel=0.003)
+    assert np.abs(unlimited[RATE:]).max() > 3.0
+    assert np.abs(played[:, 1]).max() <= 1.0
+    assert np.abs(played[RATE:, 1]).max() > 0.9
+    np.testing.assert_array_equal(played[:, 1], subwoofer[:, 0])
+
+
+def test_the_level_of_the_subwoofer_leaves_the_centre_of_its_speaker_as_it_is() -> None:
+    """The subwoofer level turns the LFE of a speaker on the centre and the LFE down, alone."""
+    source = speaker_tones(6, {"LFE": (50, 0.25), "FC": (1000, 0.25)})
+    quieter: dict[str, ConfigValueType] = {CONF_SUBWOOFER_LEVEL: -6}
+
+    played = _play(
+        _plan(6, (C.FRONT_CENTER, C.LFE), quieter, with_subwoofer=True).filter_params, source, 2
+    )
+
+    assert _level(played, 1, 50) == pytest.approx(0.25 * LFE_GAIN * 10 ** (-6 / 20), rel=0.003)
+    assert _level(played, 0, 1000) == pytest.approx(0.25, rel=0.003)
 
 
 def test_the_dsp_of_the_player_works_on_what_each_speaker_plays() -> None:

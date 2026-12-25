@@ -198,6 +198,7 @@
         "front_right": "Right",
         "front_left||front_right": "Left + right",
         "front_center": "Center",
+        "front_center||lfe": "Center + subwoofer",
         "lfe": "Subwoofer",
         "side_left": "Surround left",
         "side_right": "Surround right",

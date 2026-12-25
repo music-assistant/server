@@ -710,6 +710,20 @@ def lfe_limiter_filter(input_format: AudioFormat) -> ComplexFilter:
     return _speaker_branches(input_format.channels, {"LFE": f"[{{out}}LFE]{limiter}[{{out}}LFEf]"})
 
 
+def lfe_level_filter(input_format: AudioFormat, level: float) -> ComplexFilter:
+    """
+    Return the fragment that changes the level of the LFE channel of a stream.
+
+    Every other channel passes as it is.
+
+    :param input_format: Format of the 5.1 or 7.1 stream it runs on.
+    :param level: The gain of the LFE channel in dB.
+    """
+    return _speaker_branches(
+        input_format.channels, {"LFE": f"[{{out}}LFE]volume={level}dB[{{out}}LFEf]"}
+    )
+
+
 def speaker_pick_filter(
     speaker_channels: Sequence[SpeakerChannel],
     stream_channels: int,

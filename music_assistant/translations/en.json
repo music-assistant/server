@@ -2806,6 +2806,7 @@
   "provider.sendspin.config_entries.speaker_channel.options.back_left||back_right": "Rear left + right",
   "provider.sendspin.config_entries.speaker_channel.options.back_right": "Rear right",
   "provider.sendspin.config_entries.speaker_channel.options.front_center": "Center",
+  "provider.sendspin.config_entries.speaker_channel.options.front_center||lfe": "Center + subwoofer",
   "provider.sendspin.config_entries.speaker_channel.options.front_left": "Left",
   "provider.sendspin.config_entries.speaker_channel.options.front_left||front_right": "Left + right",
   "provider.sendspin.config_entries.speaker_channel.options.front_right": "Right",

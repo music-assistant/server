@@ -579,7 +579,9 @@ Limits that are accepted:
 A multi-channel player combines Sendspin speakers into one player, each speaker on channels of
 its own (`players/create_multi_channel_player`, offered through
 `ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER`). The layout of a set is every channel of its at
-least two speakers, each once; the speakers other than the subwoofer are its main speakers.
+least two speakers, each once. The speaker on the LFE is its subwoofer and the speakers on
+the other channels are its main speakers; in a set with a center, surround or rear speakers one
+speaker can be both.
 `LAYOUT_CHANNELS` in `multi_channel.py` is the one table of the layouts a set can have: making a
 set, the choices of its settings, `players/multi_channel_layouts` and the reading of a group
 that speakers report all follow from it. There are two kinds:
@@ -617,7 +619,10 @@ that speakers report all follow from it. There are two kinds:
     speaker it can swap with, and for the main speaker of a speaker with a subwoofer also center
     or left and right; more than one channel only for a speaker that takes audio of that many
     channels. A value that is no choice changes nothing, and neither do channels set in one
-    save that make up no layout.
+    save that make up no layout. The title of a choice comes from `strings.json` alone, which
+    holds each channel, the pairs of a position (left and right, the surround pair, the rear
+    pair) and center with the subwoofer, in the order of the layout. Any other list is sent
+    without a title, for the client to name from the channels in its value.
   - `speaker_<n>_output_delay`: the output delay of the speaker, which also follows a delay the
     speaker reports itself.
 - A set with a subwoofer has the settings of its crossover, above its speakers: whether the
@@ -773,9 +778,17 @@ for.
   takes two-channel audio, else in the channel count of the first format its client lists. Its
   format is always set by the server, so a format the client asks for itself never replaces
   the count its audio is made in.
-- **The subwoofer** is fed the same placed stream as the main speakers: the bass of every
-  channel below the crossover and the LFE of the music, behind a limiter. While it is away
-  nothing splits the bass and the main speakers play the full range.
+- **The subwoofer** is the speaker on the LFE, alone or next to other channels
+  (`SetSpeaker.takes_bass`): with it the set has the settings of its crossover and the main
+  speakers leave their bass to it. It is fed the same placed stream as the main speakers: the
+  bass of every channel below the crossover and the LFE of the music, behind a limiter. While
+  it is away nothing splits the bass and the main speakers play the full range.
+- **A speaker on the LFE and another channel**, such as a stereo device on center and
+  subwoofer, plays on its LFE what a subwoofer of its own is sent and on its other channel
+  what a main speaker is: the level of the subwoofer and the limiter work on its LFE alone. It
+  counts as a main speaker for who is there to play, so it stays in the group while the others
+  are away, and as the subwoofer for the bass: the stream starts again when it leaves or
+  returns.
 - **A main speaker that is away is not mixed into the others.** Every speaker keeps its own
   channels, the stream plays on without a gap, and what the missing speaker plays is not
   heard until it is back; its state line says so. It joins the stream that runs when it
@@ -796,7 +809,8 @@ for.
   leaves the pipelines and formats of that stream as they are and asks the session for one
   restart (`stream_outdated()`, read by `SendspinPlaybackSession.check_restart_later()`); the
   start takes the set-up the set has by then. A speaker that is added meanwhile is in the
-  group from that start on. A main speaker that leaves or returns is no change of the set-up.
+  group from that start on. A main speaker without the LFE that leaves or returns is no
+  change of the set-up.
 - **A client that lists other formats when it comes back.** One that no longer takes audio in
   the channel count its speaker is streamed in leaves the group at once and is never sent the
   whole mix; its state line names the count. It is back when its client lists the count
