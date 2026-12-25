@@ -545,6 +545,21 @@ async def test_only_the_global_search_is_tolerant(music_mass_with_cache: MusicAs
     assert [track.name for track in found.tracks] == ["Twenty One Pilotz Medley"]
 
 
+async def test_track_lookup_by_name_is_not_tolerant(music_mass_with_cache: MusicAssistant) -> None:
+    """A track looked up by name is not that title by an artist with a name that comes close."""
+    music_mass = music_mass_with_cache
+    await _add_track(
+        music_mass, "I Can See Clearly Now", await _add_artist(music_mass, "Johnny Cash")
+    )
+    found = await music_mass.music.search("Johnny Nash - I Can See Clearly Now", [MediaType.TRACK])
+    assert [track.name for track in found.tracks] == ["I Can See Clearly Now"]
+    get_track_by_name = music_mass.music.get_track_by_name
+    assert await get_track_by_name("I Can See Clearly Now", "Johnny Nash") is None
+    by_cash = await get_track_by_name("I Can See Clearly Now", "Johnny Cash")
+    assert by_cash is not None
+    assert by_cash.artists[0].name == "Johnny Cash"
+
+
 @pytest.mark.parametrize(
     ("search_query", "expected"),
     [

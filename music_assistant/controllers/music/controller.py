@@ -758,6 +758,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         limit: int = 25,
         library_only: bool = False,
         providers: list[str] | None = None,
+        tolerant: bool = True,
     ) -> SearchResults:
         """
         Perform global search for media items on all providers.
@@ -771,6 +772,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             the library. Omit to search the library and all available providers.
             Provider items that are in the library are only left out of the results
             when the library is included.
+        :param tolerant: Also return the library items whose name only comes close to the
+            query (a spelling error, a number written differently), for each media type
+            the library has no literal match for.
         """
         if not search_query.strip():
             # several providers reject an empty query with a hard error
@@ -817,7 +821,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user = get_current_user()
         cache_key = (
             f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}-"
-            f"{int(include_library)}-{','.join(search_providers)}-"
+            f"{int(include_library)}-{int(tolerant)}-{','.join(search_providers)}-"
             f"{f'{user.user_id}:{user.role}' if user else ''}"
         )
         if cache := await self.mass.cache.get(
@@ -848,11 +852,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 # only apply the exact match shortcut on a regular global search;
                 # an explicit providers selection must always search those providers
                 covered_media_types = self._get_covered_media_types(library_results, search_query)
-            # names that come close to the query are added after the shortcut is decided:
-            # a guess never stands in for a provider
-            await self._add_tolerant_library_results(
-                library_results, search_query, media_types, limit
-            )
+            if tolerant:
+                # names that come close to the query are added after the shortcut is
+                # decided: a guess never stands in for a provider
+                await self._add_tolerant_library_results(
+                    library_results, search_query, media_types, limit
+                )
         all_results_complete = True
         if search_providers:
             # create a set of all provider item ids already in library
@@ -2401,6 +2406,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             search_query=search_query,
             media_types=[MediaType.TRACK],
             providers=["library"] if library_only else None,
+            # a track by an artist with a name that only comes close is another track
+            tolerant=False,
         )
         for allow_item_mapping in (False, True):
             for search_track in search_result.tracks:
