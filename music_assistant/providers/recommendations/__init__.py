@@ -6,14 +6,26 @@ Surfaces library-based discovery rows as recommendations on the Discover page.
 
 from __future__ import annotations
 
+import asyncio
 from copy import copy
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.background_task import TaskSchedule
-from music_assistant_models.enums import MediaType, ProviderFeature, SortDirection, SortField
+from music_assistant_models.enums import (
+    EventType,
+    MediaType,
+    ProviderFeature,
+    SortDirection,
+    SortField,
+)
 from music_assistant_models.errors import MusicAssistantError
-from music_assistant_models.media_items import PodcastEpisode, RecommendationFolder, UniqueList
+from music_assistant_models.media_items import (
+    Podcast,
+    PodcastEpisode,
+    RecommendationFolder,
+    UniqueList,
+)
 
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
@@ -33,6 +45,7 @@ if TYPE_CHECKING:
         ConfigValueType,
         ProviderConfig,
     )
+    from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import BrowseFolder, ItemMapping, MediaItemType
     from music_assistant_models.provider import ProviderManifest
 
@@ -45,6 +58,8 @@ SUPPORTED_FEATURES: set[ProviderFeature] = {
 
 LATEST_EPISODES_TASK_ID: Final[str] = "recommendations_refresh_latest_episodes"
 LATEST_EPISODES_CACHE_KEY: Final[str] = "latest_episodes_by_podcast"
+# a provider can report several new episodes of a podcast in a row
+PODCAST_UPDATED_DEBOUNCE: Final[int] = 5
 
 
 class LibraryRowID(StrEnum):
@@ -96,6 +111,10 @@ class LibraryRecommendationsProvider(PluginProvider):
         self._latest_episodes: list[tuple[str, PodcastEpisode]] = [
             (x["podcast_id"], PodcastEpisode.from_dict(x["episode"])) for x in cached or []
         ]
+        self._latest_episodes_lock = asyncio.Lock()
+        self._unsubscribe_podcast_updated = self.mass.subscribe(
+            self._on_media_item_updated, EventType.MEDIA_ITEM_UPDATED
+        )
         self.mass.tasks.register_scheduled_task(
             task_id=LATEST_EPISODES_TASK_ID,
             name="Refresh latest podcast episodes",
@@ -110,6 +129,7 @@ class LibraryRecommendationsProvider(PluginProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         """Unload the provider."""
+        self._unsubscribe_podcast_updated()
         self.mass.tasks.unregister_scheduled_task(
             LATEST_EPISODES_TASK_ID, clear_persisted_state=is_removed
         )
@@ -398,29 +418,76 @@ class LibraryRecommendationsProvider(PluginProvider):
 
     async def _refresh_latest_episodes(self) -> None:
         """Store the newest episode of every library podcast, newest release first."""
-        previous = {(x[0], x[1].provider): x[1] for x in self._latest_episodes}
-        podcasts = [x async for x in self.mass.music.podcasts.iter_library_items()]
-        latest_episodes: list[tuple[str, PodcastEpisode]] = []
-        for index, podcast in enumerate(podcasts):
-            update_current_task_progress_from_index(index, len(podcasts), podcast.name)
-            # every mapping is kept, users may only have access to some of them
-            for mapping in sorted(
-                podcast.provider_mappings,
-                key=lambda mapping: (mapping.provider_instance, mapping.item_id),
-            ):
-                # the last known episode stays while its provider is down or still loading
-                latest = previous.get((podcast.item_id, mapping.provider_instance))
-                prov = exact_provider(self.mass, mapping.provider_instance)
-                if isinstance(prov, MusicProvider):
-                    try:
-                        latest = await self._get_latest_episode(prov, mapping.item_id)
-                    except MusicAssistantError as err:
-                        self.logger.debug("Keeping last known episode of %s: %s", podcast.name, err)
-                        report_current_task_failure(f"{podcast.name}: {err}")
-                if latest:
-                    latest_episodes.append((podcast.item_id, latest))
+        async with self._latest_episodes_lock:
+            podcasts = [x async for x in self.mass.music.podcasts.iter_library_items()]
+            latest_episodes: list[tuple[str, PodcastEpisode]] = []
+            for index, podcast in enumerate(podcasts):
+                update_current_task_progress_from_index(index, len(podcasts), podcast.name)
+                latest_episodes.extend(await self._get_latest_episodes_of_podcast(podcast))
+            await self._store_latest_episodes(latest_episodes)
+
+    def _on_media_item_updated(self, event: MassEvent) -> None:
+        """Look for a new episode of a library podcast its provider reported a change of."""
+        podcast = event.data
+        if not isinstance(podcast, Podcast) or not any(
+            mapping.in_library for mapping in podcast.provider_mappings
+        ):
+            return
+        self.mass.call_later(
+            PODCAST_UPDATED_DEBOUNCE,
+            self._refresh_latest_episodes_of_podcast,
+            podcast,
+            task_id=f"{LATEST_EPISODES_TASK_ID}_{podcast.item_id}",
+        )
+
+    async def _refresh_latest_episodes_of_podcast(self, podcast: Podcast) -> None:
+        async with self._latest_episodes_lock:
+            latest_episodes = await self._get_latest_episodes_of_podcast(podcast)
+            await self._store_latest_episodes(
+                [x for x in self._latest_episodes if x[0] != podcast.item_id] + latest_episodes
+            )
+
+    async def _get_latest_episodes_of_podcast(
+        self, podcast: Podcast
+    ) -> list[tuple[str, PodcastEpisode]]:
+        """Return the library podcast's id with its newest episode, for each provider mapping."""
+        previous = {
+            episode.provider: episode
+            for podcast_id, episode in self._latest_episodes
+            if podcast_id == podcast.item_id
+        }
+        result: list[tuple[str, PodcastEpisode]] = []
+        # every mapping is kept, users may only have access to some of them
+        for mapping in sorted(
+            podcast.provider_mappings,
+            key=lambda mapping: (mapping.provider_instance, mapping.item_id),
+        ):
+            # the last known episode stays while its provider is down or still loading
+            latest = previous.get(mapping.provider_instance)
+            prov = exact_provider(self.mass, mapping.provider_instance)
+            if isinstance(prov, MusicProvider):
+                try:
+                    latest = await self._get_latest_episode(prov, mapping.item_id)
+                except MusicAssistantError as err:
+                    self.logger.debug("Keeping last known episode of %s: %s", podcast.name, err)
+                    report_current_task_failure(f"{podcast.name}: {err}")
+            if latest:
+                result.append((podcast.item_id, latest))
+        return result
+
+    async def _store_latest_episodes(
+        self, latest_episodes: list[tuple[str, PodcastEpisode]]
+    ) -> None:
+        """Store the row, newest release first, and signal when it has other episodes."""
         latest_episodes.sort(key=lambda x: _release_timestamp(x[1]), reverse=True)
+        previous, current = (
+            {(podcast_id, episode.provider, episode.item_id) for podcast_id, episode in row}
+            for row in (self._latest_episodes, latest_episodes)
+        )
         self._latest_episodes = latest_episodes
+        # before the cache write, during which a newer update of the podcast can cancel this
+        if current != previous:
+            self.mass.signal_event(EventType.LATEST_EPISODES_UPDATED)
         await self.mass.cache.set(
             LATEST_EPISODES_CACHE_KEY,
             [{"podcast_id": x[0], "episode": x[1].to_dict()} for x in latest_episodes],

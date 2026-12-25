@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import cast
@@ -9,9 +10,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.background_task import TaskSchedule
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.errors import ProviderUnavailableError
-from music_assistant_models.media_items import ItemMapping, MediaItemMetadata, PodcastEpisode
+from music_assistant_models.event import MassEvent
+from music_assistant_models.media_items import (
+    ItemMapping,
+    MediaItemMetadata,
+    Podcast,
+    PodcastEpisode,
+    ProviderMapping,
+)
 
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.recommendations import (
@@ -66,6 +74,7 @@ def provider() -> LibraryRecommendationsProvider:
     config.get_value.side_effect = lambda key, default=None: {"log_level": "INFO"}.get(key, default)
     provider = LibraryRecommendationsProvider(mass, manifest, config, SUPPORTED_FEATURES)
     provider._latest_episodes = []
+    provider._latest_episodes_lock = asyncio.Lock()
     return provider
 
 
@@ -186,6 +195,64 @@ async def test_refresh_keeps_last_known_episode(provider: LibraryRecommendations
     )
     await provider._refresh_latest_episodes()
     assert {x[1].item_id for x in provider._latest_episodes} == {"old_broken", "old_offline"}
+
+
+async def test_event_only_when_a_latest_episode_changed(
+    provider: LibraryRecommendationsProvider,
+) -> None:
+    """A new latest episode is signalled once, an unchanged row and a failing provider are not."""
+    signal_event = _mass(provider).signal_event
+    _set_library(provider, {"pod": [_episode("e1", "prov", 1)]})
+    await provider._refresh_latest_episodes()
+    signal_event.assert_called_once_with(EventType.LATEST_EPISODES_UPDATED)
+
+    signal_event.reset_mock()
+    await provider._refresh_latest_episodes()
+    _set_library(provider, {"pod": ProviderUnavailableError("gone")})
+    await provider._refresh_latest_episodes()
+    signal_event.assert_not_called()
+
+    _set_library(provider, {"pod": [_episode("e1", "prov", 1), _episode("e2", "prov", 2)]})
+    await provider._refresh_latest_episodes()
+    signal_event.assert_called_once_with(EventType.LATEST_EPISODES_UPDATED)
+
+
+@pytest.mark.parametrize(("in_library", "latest"), [(True, "e2"), (False, "e1")])
+async def test_updated_podcast_is_read_right_away(
+    provider: LibraryRecommendationsProvider, in_library: bool, latest: str
+) -> None:
+    """An update of a library podcast refreshes its latest episode and leaves the others."""
+    _set_library(
+        provider, {"pod": [_episode("e1", "prov", 1)], "other": [_episode("o1", "prov", 1)]}
+    )
+    await provider._refresh_latest_episodes()
+    _set_library(
+        provider,
+        {
+            "pod": [_episode("e1", "prov", 1), _episode("e2", "prov", 2)],
+            "other": [_episode("o1", "prov", 1), _episode("o2", "prov", 2)],
+        },
+    )
+    podcast = Podcast(
+        item_id="pod",
+        provider="library",
+        name="pod",
+        provider_mappings={
+            ProviderMapping(
+                item_id="prov_pod",
+                provider_domain="prov",
+                provider_instance="prov",
+                in_library=in_library,
+            )
+        },
+    )
+
+    provider._on_media_item_updated(MassEvent(EventType.MEDIA_ITEM_UPDATED, podcast.uri, podcast))
+    for call in _mass(provider).call_later.call_args_list:
+        _delay, target, *args = call.args
+        await target(*args)
+
+    assert {x[0]: x[1].item_id for x in provider._latest_episodes} == {"pod": latest, "other": "o1"}
 
 
 async def test_resume_rule_gets_the_provider_state(
