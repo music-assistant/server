@@ -599,7 +599,8 @@ that speakers report all follow from it. There are two kinds:
   (see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)), and each speaker
   picks its own channels from that stream. A speaker can hold any of the channels of the set,
   one or more, and a speaker on more than one needs a client that takes audio of that many
-  channels. See [Sets with a center, surround or rear speakers](#sets-with-a-center-surround-or-rear-speakers).
+  channels. `players/multi_channel_candidate_channel_counts` lists the counts of every speaker
+  that can go up in a set, one channel always among them. See [Sets with a center, surround or rear speakers](#sets-with-a-center-surround-or-rear-speakers).
 
 - The player is a silent server-side client, like a virtual player, with a stored protocol
   `sendspin_mc_<group id>`. Its record holds the group id (32 random bytes in base64url, as the
