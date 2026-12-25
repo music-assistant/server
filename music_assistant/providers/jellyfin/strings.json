@@ -2,15 +2,14 @@
   "config_entries": {
     "url": {
       "label": "Server",
-      "description": "The url of the Jellyfin server to connect to."
+      "description": "For example `http://192.168.1.4:8096` or `https://jellyfin.example.com`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "The username to authenticate to the remote server. For example 'media'."
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
       "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "description": "Leave this empty when the user has no password."
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
@@ -26,14 +25,20 @@
   },
   "setup_flow": {
     "auth_method": {
-      "title": "Choose sign-in method"
+      "title": "Choose sign-in method",
+      "description": "With Quick Connect you approve Music Assistant in Jellyfin itself, so you don't enter your password here."
     },
     "quick_connect": {
-      "title": "Connect to Jellyfin"
+      "title": "Connect to your Jellyfin server",
+      "description": "Enter the address of your Jellyfin server. In the next step you approve Music Assistant there."
     },
     "quick_connect_approval": {
       "title": "Approve Music Assistant",
       "description": "Enter code {0} in Jellyfin Quick Connect to approve this connection."
+    },
+    "user": {
+      "title": "Connect to your Jellyfin server",
+      "description": "Enter the address of your Jellyfin server, and the username and password you sign in with there."
     }
   },
   "errors": {

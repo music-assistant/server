@@ -2,7 +2,7 @@
   "config_entries": {
     "ip_address": {
       "label": "Raumfeld host",
-      "description": "IP address of the device running the Raumfeld host service (a physical Raumfeld device or the Raumfeld app acting as host). Filled in automatically when the host is found on the network."
+      "description": "The IP address of the Raumfeld device, or of the device with the Raumfeld app, that is the host."
     },
     "port": {
       "label": "Raumfeld host port",
@@ -11,6 +11,12 @@
     "restart_on_join": {
       "label": "Restart playback when a room joins",
       "description": "A room added to a group that is already playing can play slightly behind the others. With this on, playback starts again where it is when a room joins, so every room is in sync, at the cost of a short pause. Switch it on for the room that plays behind, or for the room that leads the group."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to your Raumfeld system",
+      "description": "One device in a Raumfeld system is the host: all speakers are registered with it. Music Assistant fills in its address when it finds the host on your network. Check it, or enter the address yourself."
     }
   },
   "manifest": {

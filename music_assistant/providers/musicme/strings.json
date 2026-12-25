@@ -1,12 +1,16 @@
 {
   "config_entries": {
     "username": {
-      "label": "[%key:common::config_entries::email::label%]",
-      "description": "Your MusicMe account email address."
+      "label": "[%key:common::config_entries::email::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "Your MusicMe account password."
+      "label": "[%key:common::config_entries::password::label%]"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to MusicMe",
+      "description": "Enter the email address and password of your MusicMe account. You need a MusicMe subscription to play all music."
     }
   },
   "media": {

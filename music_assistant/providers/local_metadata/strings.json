@@ -1,8 +1,7 @@
 {
   "config_entries": {
     "path": {
-      "label": "Artist information folder",
-      "description": "Folder with one subfolder per artist, holding an artist.nfo file and artwork, as used by Kodi."
+      "label": "Artist information folder"
     }
   },
   "manifest": {
@@ -10,7 +9,8 @@
   },
   "setup_flow": {
     "user": {
-      "title": "Choose the artist information folder"
+      "title": "Choose the artist information folder",
+      "description": "This is a folder with one subfolder per artist, each with an artist.nfo file and artwork, in the layout Kodi uses. Music Assistant only reads from it."
     }
   },
   "errors": {

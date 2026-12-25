@@ -157,7 +157,7 @@ async def _ask_issuer(
         http_session = session.mass.http_session if verify_ssl else session.mass.http_session_no_ssl
         try:
             metadata = await session.progress_until(
-                discover(http_session, issuer), step_id="check_issuer"
+                discover(http_session, issuer), step_id="check_issuer", text="check_issuer"
             )
         except OIDCError as err:
             LOGGER.warning("The identity provider at %s can not be used: %s", issuer, err)

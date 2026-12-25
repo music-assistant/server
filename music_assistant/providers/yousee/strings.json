@@ -9,6 +9,12 @@
       }
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to YouSee Musik",
+      "description": "Enter the username and password you sign in with at [YouSee Musik](https://musik.yousee.dk). You need a subscription that includes YouSee Musik."
+    }
+  },
   "manifest": {
     "description": "YouSee Musik, a Danish music streaming service."
   },

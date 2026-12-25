@@ -1,8 +1,25 @@
 {
   "config_entries": {
-    "url": {"label": "Music web address", "description": "The complete address of the official FeiNiu Music web application. To change the server or music account, remove this provider and add it again. You can update the password for the current account."},
-    "username": {"label": "Music username", "description": "A music account with access to your library. The username cannot be changed after saving this provider."},
-    "password": {"label": "Music password", "description": "The password for the music account. Leave blank when reconfiguring to keep the saved password. Saved passwords are never displayed."}
+    "url": {
+      "label": "Music web address",
+      "description": "The complete address, for example `http://192.168.1.10:5666/music/`. An FN ID does not work."
+    },
+    "username": {
+      "label": "Music username"
+    },
+    "password": {
+      "label": "Music password"
+    },
+    "password_saved": {
+      "label": "[%key:provider.feiniu_music::config_entries::password::label%]",
+      "description": "Leave this empty to keep the password you entered before."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to FeiNiu Music",
+      "description": "Make sure FeiNiu Music runs on your NAS. Then enter the address where you open it in your browser, and the username and password you sign in with there.\n\nYou can change the password later, but not the address or the username. For another server or account, remove FeiNiu Music and add it again."
+    }
   },
   "manifest": {"description": "Experimental, read-only access to your personal library from the native FeiNiu Music service."},
   "errors": {

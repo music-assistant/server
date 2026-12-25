@@ -2286,13 +2286,10 @@ async def test_audible_flow_login_link_and_redirect_form(
 
         auth_step = await flow_mass.config.submit_setup_flow(step.flow_id, {CONF_LOCALE: "us"})
         assert auth_step.type == FlowStepType.FORM
-        assert auth_step.step_id == "authenticate"
-        assert auth_step.translation_params is None
-        assert [entry.key for entry in auth_step.entries] == [
-            "auth_link",
-            audible_flow.CONF_POST_LOGIN_URL,
-        ]
-        assert auth_step.entries[0].translation_params == [login_url]
+        assert auth_step.step_id == "sign_in"
+        assert auth_step.translation_params == [login_url]
+        assert auth_step.copy_text == login_url
+        assert [entry.key for entry in auth_step.entries] == [audible_flow.CONF_POST_LOGIN_URL]
 
         redirect_url = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=code"
         finish_step = await flow_mass.config.submit_setup_flow(
@@ -2459,7 +2456,7 @@ async def test_gdrive_flow_form_then_hosted_bounce(
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
         # the shared cloud flow first collects content type + OAuth client credentials + folder
         assert step.type == FlowStepType.FORM
-        assert step.step_id == "user"
+        assert step.step_id == "oauth_client"
         session = flow_mass.config._setup_flows[step.flow_id].session
         external_step = await flow_mass.config.submit_setup_flow(
             step.flow_id,

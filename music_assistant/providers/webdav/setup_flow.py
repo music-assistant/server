@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 _ENTRIES = (
     ConfigEntry(
         key=CONF_CONTENT_TYPE,
+        translation_key="setup_content_type",
         type=ConfigEntryType.STRING,
         options=[
             ConfigValueOption("music"),

@@ -1,23 +1,18 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Please provide the address of your Audiobookshelf instance. To authenticate you have two options: a) Provide username AND password. Leave the API key empty. b) Provide ONLY an API key."
-    },
     "url": {
       "label": "Server",
-      "description": "The URL of the Audiobookshelf server to connect to. For example https://abs.domain.tld/ or http://192.168.1.4:13378/"
+      "description": "For example `http://192.168.1.4:13378` or `https://abs.example.com`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "[%key:common::config_entries::username::description%]"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "api_token": {
-      "label": "API key _instead_ of user/ password. (ABS version >= 2.26)",
-      "description": "Instead of using a username and password, you may provide an API key (ABS version >= 2.26). Please consult the docs."
+      "label": "API key",
+      "description": "For Audiobookshelf 2.26 or newer. Use this when you sign in to Audiobookshelf through another service (OIDC)."
     },
     "token": {
       "label": "old token"
@@ -29,6 +24,12 @@
     "hide_empty_podcasts": {
       "label": "Hide empty podcasts.",
       "description": "This will skip podcasts with no episodes associated."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to Audiobookshelf",
+      "description": "Enter the address of your Audiobookshelf server. Then sign in with your username and password, or leave those empty and enter an API key."
     }
   },
   "media": {

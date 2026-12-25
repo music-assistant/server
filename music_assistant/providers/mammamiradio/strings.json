@@ -2,7 +2,13 @@
   "config_entries": {
     "mammamiradio_url": {
       "label": "Mamma Mi Radio URL",
-      "description": "Full HTTP(S) base URL of your Mamma Mi Radio HA addon. The default works when Music Assistant and the addon run on the same Home Assistant host; remote or custom deployments need a reachable URL. Do not include an admin token."
+      "description": "For example `http://192.168.1.10:8000`. Leave out the admin token."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to Mamma Mi Radio",
+      "description": "Music Assistant plays the station of your own Mamma Mi Radio app, so install and start that app first.\n\nWhen the app runs on the same machine as Music Assistant, the address below works as it is. Otherwise, enter the address where Music Assistant can reach the app."
     }
   },
   "errors": {
