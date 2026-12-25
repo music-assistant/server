@@ -185,6 +185,36 @@ def test_title_by_the_artist_ranked_before_item_named_as_the_query() -> None:
     assert list(result) == [library, by_artist, named_as_query]
 
 
+@pytest.mark.parametrize(
+    ("search_query", "artist", "title", "other_title"),
+    [
+        ("Beatles - Help", "The Beatles", "Help!", "With a Little Help from My Friends"),
+        ("Pearl James - Go", "Pearl Jam", "Go", "Gone"),
+        ("Pink Floid - Time", "Pink Floyd", "Time", "Time (Live)"),
+    ],
+)
+def test_title_by_an_artist_named_alike_ranked_before_the_rest(
+    search_query: str, artist: str, title: str, other_title: str
+) -> None:
+    """The title asked goes before a title that only holds it, by an artist the search finds."""
+    library_other_title = _track("1", other_title, provider="library", artist=artist)
+    by_another_artist = _track("2", title, artist="Tina Turner")
+    asked = _track("3", title, artist=artist)
+    library_asked = _track("4", title, provider="library", artist=artist)
+    result = sort_search_result(
+        search_query, [library_other_title, by_another_artist, asked, library_asked]
+    )
+    assert list(result) == [library_asked, asked, library_other_title, by_another_artist]
+
+
+def test_title_by_an_artist_named_alike_ranked_after_the_matches() -> None:
+    """The title by an artist whose name only holds the artist asked follows every match."""
+    holds_artist = _track("1", "Stressed Out", provider="library", artist="21 Pilots Tribute")
+    other_notation = _track("2", "Stressed Out", artist="Twenty One Pilots")
+    result = sort_search_result("21 Pilots - Stressed Out", [holds_artist, other_notation])
+    assert list(result) == [other_notation, holds_artist]
+
+
 def test_same_digits_in_other_numbers_are_not_ranked() -> None:
     """A name that divides the digits of the query over other numbers is another name."""
     asked = _track("1", "Concerto Op. 1 No. 12 in D Minor, RV 63: La Folia", artist="Vivaldi")
