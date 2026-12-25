@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
@@ -22,6 +23,7 @@ from music_assistant_models.auth import (
     Scope,
     User,
     UserAuthProvider,
+    UserIdentity,
     UserRole,
 )
 from music_assistant_models.enums import EventType
@@ -371,17 +373,7 @@ class AuthenticationManager:
         if not user_row or not (user_row["enabled"] or include_disabled):
             return None
 
-        return User(
-            user_id=user_row["user_id"],
-            username=user_row["username"],
-            role=user_row["role"],
-            enabled=bool(user_row["enabled"]),
-            created_at=datetime.fromisoformat(user_row["created_at"]),
-            display_name=user_row["display_name"],
-            avatar_url=user_row["avatar_url"],
-            preferences=json_loads(user_row["preferences"]),
-            player_filter=json_loads(user_row["player_filter"]),
-        )
+        return _user_from_row(user_row)
 
     async def get_user_by_username(
         self, username: str, *, include_disabled: bool = False
@@ -500,6 +492,7 @@ class AuthenticationManager:
             preferences = {}
         if player_filter is None:
             player_filter = []
+        normalized_email = _normalize_email(email) if email else None
 
         user_data = {
             "user_id": user_id,
@@ -512,7 +505,7 @@ class AuthenticationManager:
             "preferences": json_dumps(preferences),
             "player_filter": json_dumps(player_filter),
             "provider_filter": "[]",
-            "email": _normalize_email(email) if email else None,
+            "email": normalized_email,
         }
 
         await self.database.insert("users", user_data)
@@ -527,6 +520,7 @@ class AuthenticationManager:
             avatar_url=avatar_url,
             preferences=preferences,
             player_filter=player_filter,
+            email=normalized_email,
         )
 
         # If this is the first non-system user, migrate playlog entries to them
@@ -966,22 +960,7 @@ class AuthenticationManager:
         :return: List of user objects.
         """
         user_rows = await self.database.get_rows("users", limit=1000)
-        users = []
-        for row in user_rows:
-            users.append(
-                User(
-                    user_id=row["user_id"],
-                    username=row["username"],
-                    role=row["role"],
-                    enabled=bool(row["enabled"]),
-                    created_at=datetime.fromisoformat(row["created_at"]),
-                    display_name=row["display_name"],
-                    avatar_url=row["avatar_url"],
-                    preferences=json_loads(row["preferences"]),
-                    player_filter=json_loads(row["player_filter"]),
-                )
-            )
-        return [with_derived_provider_filter(self.mass, user) for user in users]
+        return [with_derived_provider_filter(self.mass, _user_from_row(row)) for row in user_rows]
 
     async def update_user_role(self, user_id: str, new_role: str, admin_user: User) -> bool:
         """
@@ -1011,7 +990,7 @@ class AuthenticationManager:
         # config.providers.own is the scope a member needs to manage the sources it owns. A user
         # that owns one is not given a role without it, or it would keep the source with no way
         # left to manage it.
-        user_with_new_role = User(user_id=user_id, username=user_row["username"], role=new_role)
+        user_with_new_role = replace(_user_from_row(user_row), role=new_role)
         if not has_scope(user_with_new_role, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(
             self.mass, user_with_new_role
         ):
@@ -1089,9 +1068,7 @@ class AuthenticationManager:
 
         # A disabled account's tokens stop authenticating, so credentials bound to its
         # access must be withdrawn with them (they return on the next login after enable).
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
@@ -1135,6 +1112,18 @@ class AuthenticationManager:
                 }
             )
         return providers
+
+    def get_sign_in_label(self, provider_id: str) -> str | None:
+        """
+        Return the label of the sign-in button of an auth provider, None if it is not loaded.
+
+        :param provider_id: The instance id of the auth provider, or the id clients start a
+            sign-in with.
+        """
+        provider = self._get_auth_provider_by_instance_id(provider_id) or self._get_auth_provider(
+            provider_id
+        )
+        return provider.sign_in_label if provider else None
 
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """
@@ -1730,9 +1719,7 @@ class AuthenticationManager:
 
         # The token rows are removed directly rather than through revoke_tokens_for_user,
         # so nothing else announces the withdrawal for credentials bound to this user.
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         # the playlists it owned or was given access to outlive it as well; this comes last
         # so the sockets of the user are gone before the deletion first awaits
@@ -2118,10 +2105,13 @@ class AuthenticationManager:
 
         self.logger.info("User '%s' logged out", user.username)
 
-    @api_command("auth/user/providers")
+    @api_command("auth/user/providers", alias=True)
     async def get_my_providers(self) -> list[dict[str, Any]]:
         """
         Get current user's linked authentication providers.
+
+        Kept for older clients: auth/user/identities lists what a user signs in with, also
+        at identity providers.
 
         :return: List of provider links, the builtin link with an empty provider_user_id.
         """
@@ -2139,10 +2129,12 @@ class AuthenticationManager:
                 provider.provider_user_id = ""
         return [p.to_dict() for p in providers]
 
-    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE)
+    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE, alias=True)
     async def unlink_provider(self, user_id: str, provider_type: str) -> bool:
         """
         Unlink authentication provider from user (admin only).
+
+        Kept for older clients: auth/user/identity/unlink unlinks one sign-in of a user.
 
         :param user_id: The user ID.
         :param provider_type: Provider type to unlink.
@@ -2159,6 +2151,59 @@ class AuthenticationManager:
             user_id,
         )
         return True
+
+    @api_command("auth/user/identities")
+    async def get_identities(self, user_id: str | None = None) -> list[UserIdentity]:
+        """
+        Get the accounts at identity providers and Home Assistant that a user signs in with.
+
+        The profile of an identity is the one its provider gave at the last sign-in. A Home
+        Assistant account has provider_id "homeassistant" and no profile. A password is not an
+        identity, so it is not listed.
+
+        :param user_id: The user to get the identities of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The identities of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.identities.get_linked_identities(user.user_id)
+
+    @api_command("auth/user/identity/unlink")
+    async def unlink_identity(self, identity_id: str, user_id: str | None = None) -> None:
+        """
+        Unlink an identity from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them. The next sign-in with an unlinked account is handled
+        as that of a new one: it may be linked to this user again (by its verified email
+        address, or for Home Assistant by its username), get a user of its own, or be
+        refused. An administrator is never linked again by email address.
+
+        Users can not unlink their own last way to sign in: without a password or another
+        identity whose auth provider is loaded they have to set a password first. That does
+        not hold for unlinking an identity of another user.
+
+        :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
+        :param user_id: The user the identity is linked to, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist, has no such identity, or would
+            lose its own last way to sign in.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        identity = await self.identities.unlink_identity(
+            user.user_id, identity_id, keep_last=user.user_id == current_user.user_id
+        )
+        self.logger.info(
+            "Sign-in with '%s' unlinked from user '%s' by user '%s'",
+            identity.provider_id,
+            user.username,
+            current_user.username,
+        )
 
     # ==================== Join Code Methods ====================
 
@@ -2928,6 +2973,30 @@ class AuthenticationManager:
                 f"The email address {email} is already in use", translation_key="email_taken"
             )
 
+    async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
+        """
+        Return the user whose identities the current user asks for.
+
+        :param user_id: The ID of the user, None for the current user.
+        :param scope: The scope the current user needs when it asks for another user.
+        :raises AuthenticationRequired: If there is no current user.
+        :raises InsufficientPermissions: If the current user lacks the scope.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        current_user = get_current_user()
+        if not current_user:
+            raise AuthenticationRequired("Not authenticated")
+        if not user_id or user_id == current_user.user_id:
+            return current_user
+        if not has_scope(current_user, scope):
+            raise InsufficientPermissions(
+                f"The {scope} scope is required for the identities of other users"
+            )
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise InvalidDataError("User not found")
+        return user
+
     async def _ensure_not_last_admin(self, user_row: Mapping[str, Any]) -> None:
         """
         Raise when the given user is the last enabled administrator.
@@ -3349,6 +3418,26 @@ def _refuse_system_user(username: str) -> None:
             "or given another role or password.",
             translation_key="system_user_protected",
         )
+
+
+def _user_from_row(row: Mapping[str, Any]) -> User:
+    """
+    Build a user from its users row.
+
+    :param row: The users row.
+    """
+    return User(
+        user_id=row["user_id"],
+        username=row["username"],
+        role=row["role"],
+        enabled=bool(row["enabled"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        display_name=row["display_name"],
+        avatar_url=row["avatar_url"],
+        preferences=json_loads(row["preferences"]),
+        player_filter=json_loads(row["player_filter"]),
+        email=row["email"],
+    )
 
 
 def _normalize_email(email: str) -> str | None:

@@ -4634,6 +4634,7 @@ async def test_update_user_profile_by_admin_updates_the_users_live_session(
         display_name="Edited User",
         avatar_url="https://example.com/avatar.png",
         preferences={"theme": "dark"},
+        email="edited@example.com",
     )
 
     set_current_user(user_session.authenticated_user)
@@ -4641,6 +4642,7 @@ async def test_update_user_profile_by_admin_updates_the_users_live_session(
     assert me.username == "renamed"
     assert me.display_name == "Edited User"
     assert me.avatar_url == "https://example.com/avatar.png"
+    assert me.email == "edited@example.com"
     assert me.preferences == {"theme": "dark"}
     # the session of the admin keeps its own profile
     assert admin_session.authenticated_user is not None

@@ -1446,6 +1446,8 @@
     "login_admin_not_linked": "An administrator account has your email address, so this sign-in has to be linked to that account first. Sign in another way, set up this sign-in method again and choose to link it after the test.",
     "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign in with that one, or ask an administrator.",
     "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
+    "identity_not_found": "This sign-in is not linked to this user.",
+    "last_sign_in_method": "This is your only way to sign in. Set a password first, then unlink it.",
     "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
     "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
     "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
