@@ -42,6 +42,8 @@ class QueueSyncMixin:
 
         async def _broadcast_timeline(self) -> None: ...
 
+        def _wake_pollers(self) -> None: ...
+
         def _selected_item_index(self, playqueue: PlayQueue) -> int: ...
 
     def _collect_synced_keys(self, player_id: str) -> list[str]:
@@ -464,6 +466,8 @@ class QueueSyncMixin:
             self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
         ):
             return
+
+        self._wake_pollers()
 
         if self._updating_from_plex:
             return

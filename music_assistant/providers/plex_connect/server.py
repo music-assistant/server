@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from aiohttp import web
@@ -24,6 +26,9 @@ if TYPE_CHECKING:
     from music_assistant.providers.plex import PlexProvider
 
 LOGGER = logging.getLogger(__name__)
+
+# how long a long poll (wait=1) is held when the timeline does not change
+POLL_WAIT_TIMEOUT = 30
 
 
 class PlayerRemoteInstance:
@@ -155,6 +160,9 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         # Flag to prevent circular updates when we modify the queue ourselves
         self._updating_from_plex = False
 
+        # set when the timeline changes, to answer the long polls that wait for it
+        self._poll_wakeup = asyncio.Event()
+
         self._setup_routes()
 
     async def start(self) -> None:
@@ -197,6 +205,7 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
     async def stop(self) -> None:
         """Stop the HTTP server and unsubscribe from events."""
+        self._wake_pollers()
         for unsub in self._unsub_callbacks:
             unsub()
         self._unsub_callbacks.clear()
@@ -259,6 +268,13 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         client_id = request.headers.get("X-Plex-Client-Identifier")
         if client_id and client_id in self.subscriptions:
             self.subscriptions[client_id]["last_update"] = time.time()
+
+        if request.query.get("wait", "0") == "1":
+            # a long poll: the controller polls again as soon as it gets an answer,
+            # so the answer waits for a change of the timeline (or the timeout)
+            wakeup = self._poll_wakeup
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wakeup.wait(), POLL_WAIT_TIMEOUT)
 
         timeline_xml = await self._build_timeline_xml(
             include_metadata=include_metadata, command_id=command_id
@@ -350,3 +366,8 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         self.app.router.add_get("/resources", self.handle_resources)
 
         self.app.router.add_route("OPTIONS", "/{tail:.*}", self.handle_options)
+
+    def _wake_pollers(self) -> None:
+        """Answer the long polls that wait for a change of the timeline."""
+        self._poll_wakeup.set()
+        self._poll_wakeup = asyncio.Event()
