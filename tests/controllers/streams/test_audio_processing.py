@@ -470,6 +470,31 @@ def test_live_source_context_publishes_input_and_source_processing() -> None:
     mass.players.trigger_player_update.assert_called_once_with("source-player")
 
 
+def test_refreshed_live_source_publishes_its_changed_input() -> None:
+    """A live source that switches codec during its stream shows the new one."""
+    manager, mass, source_session, _lossless_plan = _source_manager_context()
+    # nothing to publish before the stream is set up
+    manager.refresh_source("source-player")
+    assert source_session.active_source_audio is None
+    manager.update_source_context(
+        "source-player",
+        "source-session",
+        crossfade_enabled=True,
+        volume_normalization_enabled=True,
+    )
+    mass.players.trigger_player_update.reset_mock()
+
+    aac = codec_audio_format(ContentType.AAC, 48000, 24, bit_rate=256)
+    source_session.streamdetails.audio_format = aac
+    manager.refresh_source("source-player")
+
+    details = cast("ActiveSourceAudioDetails", source_session.active_source_audio)
+    assert details.input_format == aac
+    assert details.input_fidelity.quality == AudioQuality.STANDARD
+    assert details.crossfade_mode is CrossfadeMode.SOURCE
+    mass.players.trigger_player_update.assert_called_once_with("source-player")
+
+
 def test_live_source_output_registered_before_context_is_published() -> None:
     """An output prepared before source details arrive is retained and published."""
     manager, _mass, source_session, lossless_plan = _source_manager_context()

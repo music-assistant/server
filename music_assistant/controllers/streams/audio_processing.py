@@ -240,6 +240,15 @@ class AudioProcessingManager:
             session.volume_normalization_mode = VolumeNormalizationMode.DISABLED
         self._publish_source(player_id, session)
 
+    def refresh_source(self, player_id: str) -> None:
+        """
+        Publish the audio details of a live AudioSource again, after its stream details changed.
+
+        :param player_id: Player that owns the source selection.
+        """
+        if (session := self._source_sessions.get(player_id)) is not None:
+            self._publish_source(player_id, session)
+
     def update_output(
         self,
         player_id: str,

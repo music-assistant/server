@@ -439,6 +439,16 @@ class PlayerProtocol(ABC):
         return True
 
     @property
+    def follows_source_play_times(self) -> bool:
+        """
+        Return if the player plays a live source at the play times that source gives, if any.
+
+        Those are the times of ``get_audio_source_timing`` on the provider of the source. A
+        player that does not follow them plays the audio of a live source as it arrives.
+        """
+        return False
+
+    @property
     @final
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """
