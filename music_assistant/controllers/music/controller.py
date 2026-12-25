@@ -836,6 +836,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # used to deduplicate provider results and to skip provider searches for media
         # types that already have a (near) exact match in the library
         library_results = SearchResults()
+        approximate_fields: set[str] = set()
         covered_media_types: set[tuple[MediaType, str]] = set()
         results_per_provider: list[SearchResults] = []
         if include_library:
@@ -847,7 +848,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 covered_media_types = self._get_covered_media_types(library_results, search_query)
             # names that come close to the query are added after the shortcut is decided:
             # a guess never stands in for a provider
-            await self._add_tolerant_library_results(
+            approximate_fields = await self._add_tolerant_library_results(
                 library_results, search_query, media_types, limit
             )
         all_results_complete = True
@@ -905,81 +906,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 all_results_complete = False
                 if isinstance(res, BaseException):
                     self.logger.error("Search on provider failed", exc_info=res)
-        # return result from all providers while keeping index
-        # so the result is sorted as each provider delivered
-        result = SearchResults(
-            artists=[
-                item
-                for sublist in zip_longest(*[x.artists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            albums=[
-                item
-                for sublist in zip_longest(*[x.albums for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            genres=[
-                item
-                for sublist in zip_longest(*[x.genres for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            tracks=[
-                item
-                for sublist in zip_longest(*[x.tracks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            playlists=[
-                item
-                for sublist in zip_longest(*[x.playlists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            radio=[
-                item
-                for sublist in zip_longest(*[x.radio for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            audiobooks=[
-                item
-                for sublist in zip_longest(*[x.audiobooks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            podcasts=[
-                item
-                for sublist in zip_longest(*[x.podcasts for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
-            sound_effects=[
-                item
-                for sublist in zip_longest(*[x.sound_effects for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ],
+        result = self._combine_search_results(
+            results_per_provider, search_query, limit, approximate_fields
         )
-
-        # the search results should already be sorted by relevance
-        # but we apply one extra round of sorting and that is to put exact name
-        # matches and library items first; the limit comes after it, so that an
-        # exact match is never cut off in favour of the first item of another source
-        for field in (
-            "artists",
-            "albums",
-            "genres",
-            "tracks",
-            "playlists",
-            "radio",
-            "audiobooks",
-            "podcasts",
-            "sound_effects",
-        ):
-            setattr(result, field, sort_search_result(search_query, getattr(result, field))[:limit])
         # only cache the combined result if all providers contributed,
         # so a failed or timed out provider is retried on a next search
         if all_results_complete:
@@ -3799,12 +3728,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for the search query that is mapped to that provider.
         """
         covered: set[tuple[MediaType, str]] = set()
-        # extract the artist and title part in case the
-        # query is formatted as "artist - title"
-        if " - " in search_query:
-            artist_part, title_part = search_query.split(" - ", 1)
-        else:
-            artist_part, title_part = None, search_query
         items: Sequence[MediaItemType | ItemMapping]
         for items in (
             library_results.artists,
@@ -3816,17 +3739,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if compare_strings(item.name, search_query, strict=False):
-                    pass
-                elif artist_part and compare_strings(item.name, title_part, strict=False):
-                    # the item name matches the title part only,
-                    # so the artist part must match one of the item artists
-                    if not any(
-                        compare_strings(artist.name, artist_part, strict=False)
-                        for artist in getattr(item, "artists", [])
-                    ):
-                        continue
-                else:
+                if not self._is_near_exact_match(item, search_query):
                     continue
                 for prov_mapping in cast("MediaItemType", item).provider_mappings:
                     if not prov_mapping.available:
@@ -3835,13 +3748,30 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
 
+    @staticmethod
+    def _is_near_exact_match(item: MediaItemType | ItemMapping, search_query: str) -> bool:
+        """Return whether the name of an item is a (near) exact match for the search query."""
+        if compare_strings(item.name, search_query, strict=False):
+            return True
+        # extract the artist and title part in case the
+        # query is formatted as "artist - title"
+        artist_part, separator, title_part = search_query.partition(" - ")
+        if not separator or not compare_strings(item.name, title_part, strict=False):
+            return False
+        # the item name matches the title part only,
+        # so the artist part must match one of the item artists
+        return any(
+            compare_strings(artist.name, artist_part, strict=False)
+            for artist in getattr(item, "artists", [])
+        )
+
     async def _add_tolerant_library_results(
         self,
         library_results: SearchResults,
         search_query: str,
         media_types: list[MediaType],
         limit: int,
-    ) -> None:
+    ) -> set[str]:
         """
         Add the library items whose name comes close to the search query.
 
@@ -3851,20 +3781,77 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param search_query: Search query.
         :param media_types: The media types of the search.
         :param limit: Number of items to add (per type).
+        :return: The fields of the results that now hold such items.
         """
+        approximate_fields: set[str] = set()
         missed_media_types = [
             media_type
             for media_type, field in _LIBRARY_SEARCH_FIELDS.items()
             if media_type in media_types and not getattr(library_results, field)
         ]
         if not missed_media_types:
-            return
+            return approximate_fields
         tolerant_results = await self.search_library(
             search_query, missed_media_types, limit=limit, tolerant=True
         )
         for media_type in missed_media_types:
             field = _LIBRARY_SEARCH_FIELDS[media_type]
-            setattr(library_results, field, getattr(tolerant_results, field))
+            if items := getattr(tolerant_results, field):
+                setattr(library_results, field, items)
+                approximate_fields.add(field)
+        return approximate_fields
+
+    def _combine_search_results(
+        self,
+        results_per_provider: list[SearchResults],
+        search_query: str,
+        limit: int,
+        approximate_fields: set[str],
+    ) -> SearchResults:
+        """
+        Combine the search results of the library and the providers into one result.
+
+        :param results_per_provider: The results of each source, those of the library first.
+        :param search_query: Search query.
+        :param limit: Number of items to return (per type).
+        :param approximate_fields: The fields in which the library results are no literal
+            matches, only names that come close to the query.
+        """
+        result = SearchResults()
+        for field in (
+            "artists",
+            "albums",
+            "genres",
+            "tracks",
+            "playlists",
+            "radio",
+            "audiobooks",
+            "podcasts",
+            "sound_effects",
+        ):
+            items_per_provider = [getattr(results, field) for results in results_per_provider]
+            if field in approximate_fields:
+                library_match, *provider_matches = (
+                    any(self._is_near_exact_match(item, search_query) for item in items)
+                    for items in items_per_provider
+                )
+                if any(provider_matches) and not library_match:
+                    # a provider has the closer match: the library items follow the providers
+                    items_per_provider.append(items_per_provider.pop(0))
+            # return result from all providers while keeping index
+            # so the result is sorted as each provider delivered
+            items = [
+                item
+                for sublist in zip_longest(*items_per_provider)
+                for item in sublist
+                if item is not None
+            ]
+            # the search results should already be sorted by relevance
+            # but we apply one extra round of sorting and that is to put exact name
+            # matches and library items first; the limit comes after it, so that an
+            # exact match is never cut off in favour of the first item of another source
+            setattr(result, field, sort_search_result(search_query, items)[:limit])
+        return result
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:
         """Import all album tracks for providers that have this enabled and wait until done."""

@@ -20,11 +20,13 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import (
     Artist,
     Genre,
+    ItemMapping,
     ProviderMapping,
     Radio,
     SearchResults,
     Track,
 )
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import (
@@ -45,12 +47,19 @@ _RATE_LIMIT_ERRORS = [
 ]
 
 
-def _make_track(item_id: str, provider: str, name: str) -> Track:
-    """Return a minimal Track for the given provider."""
+def _make_track(item_id: str, provider: str, name: str, artist: str | None = None) -> Track:
+    """Return a minimal Track for the given provider, optionally by one artist."""
+    artists = [
+        ItemMapping(
+            media_type=MediaType.ARTIST, item_id=f"artist_{item_id}", provider=provider, name=artist
+        )
+        for artist in ([artist] if artist else [])
+    ]
     return Track(
         item_id=item_id,
         provider=provider,
         name=name,
+        artists=UniqueList(artists),
         provider_mappings={
             ProviderMapping(
                 item_id=item_id,
@@ -870,7 +879,8 @@ async def test_search_limit_keeps_exact_provider_match() -> None:
         ]
     )
     controller = _make_controller([prov])
-    approximate = SearchResults(artists=[_make_library_artist("The Kills", "prov_b")])
+    # close enough to the query to keep its place before the provider results
+    approximate = SearchResults(artists=[_make_library_artist("The Killerz", "prov_b")])
     controller.search_library = AsyncMock(  # type: ignore[method-assign]
         side_effect=lambda *_args, tolerant=False, **_kwargs: (
             approximate if tolerant else SearchResults()
@@ -880,6 +890,42 @@ async def test_search_limit_keeps_exact_provider_match() -> None:
     result = await controller.search("The Killers", media_types=[MediaType.ARTIST], limit=1)
 
     assert [artist.name for artist in result.artists] == ["The Killers"]
+
+
+@pytest.mark.parametrize(
+    ("library_artist", "provider_artist", "expected"),
+    [
+        # only the provider has the asked artist
+        ("The Killers Tribute Band", "The Killers", ["track1", "lib1"]),
+        # both have it
+        ("The Killers", "The Killers", ["lib1", "track1"]),
+        # neither has it
+        ("The Killers Tribute Band", "Another Tribute Band", ["lib1", "track1"]),
+    ],
+)
+async def test_search_closer_provider_match_goes_before_approximate_library_match(
+    library_artist: str, provider_artist: str, expected: list[str]
+) -> None:
+    """An approximate library match leads, unless only a provider has a (near) exact match."""
+    prov = _make_search_provider("prov_a")
+    prov.search.return_value = SearchResults(
+        tracks=[_make_track("track1", "prov_a", "Mr. Brightside", provider_artist)]
+    )
+    controller = _make_controller([prov])
+    approximate = SearchResults(
+        tracks=[_make_track("lib1", "library", "Mr. Brightside", library_artist)]
+    )
+    controller.search_library = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda *_args, tolerant=False, **_kwargs: (
+            approximate if tolerant else SearchResults()
+        )
+    )
+
+    result = await controller.search(
+        "The Killers - Mr. Brightsde", media_types=[MediaType.TRACK], limit=5
+    )
+
+    assert [track.item_id for track in result.tracks] == expected
 
 
 async def test_search_exact_match_shortcut_skipped_for_explicit_providers() -> None:
