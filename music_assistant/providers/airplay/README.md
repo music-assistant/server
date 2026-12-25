@@ -11,7 +11,7 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 - **Multi-Room Audio**: Synchronizes playback across multiple AirPlay devices from a single start instant, with a shared PTP clock daemon for native AirPlay 2 timing
 - **Now-Playing Metadata**: Sends title/artist/album/artwork/progress — as DMAP over the stream for speakers, and additionally as MediaRemote over the native AirPlay 2 flow so an Apple TV renders the now-playing screen
 - **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC (except HomePods and sets of them) and switchable per player
-- **Compressed Audio (AAC)**: the "Compressed" level of the playback quality setting sends a speaker on weak Wi-Fi about a quarter of the data; lossless ALAC is the default everywhere
+- **Compressed Audio (AAC)**: the "High quality, compressed" level of the playback quality setting sends a speaker on weak Wi-Fi about a quarter of the data; lossless ALAC is the default everywhere
 - **DACP Remote Control**: Receives remote control commands (play/pause/volume/next/previous) from devices while streaming
 - **Late Join Support**: Allows adding players to an existing playback session without interrupting other players
 - **Flow Mode Streaming**: Provides gapless playback and crossfade support by streaming the queue as one continuous audio stream

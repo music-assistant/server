@@ -41,7 +41,7 @@
     },
     "playback_quality": {
       "disabled_reasons": {
-        "lossless_uncompressed": "AirPlay always sends compressed audio.",
+        "lossless_uncompressed": "AirPlay always compresses the audio. The lossless, compressed level keeps the full quality.",
         "compressed": "This device does not play compressed audio (AAC) over AirPlay, or not in the chosen streaming mode."
       }
     },
