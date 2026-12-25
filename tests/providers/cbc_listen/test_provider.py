@@ -30,6 +30,7 @@ from music_assistant.constants import (
     CONF_ENTRY_UNOFFICIAL_PROVIDER,
     DEFAULT_AUDIOBOOK_PODCAST_GENRE,
 )
+from music_assistant.controllers.cache import BYPASS_CACHE
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.cbc_listen import SUPPORTED_FEATURES, setup
 from music_assistant.providers.cbc_listen.constants import (
@@ -38,7 +39,11 @@ from music_assistant.providers.cbc_listen.constants import (
     API_RATE_PERIOD,
     API_TIMEOUT,
     CLIPS_URL,
+    COUNTRY_CANADA,
+    COUNTRY_PARAM,
+    DEFAULT_HEADERS,
     DEFAULT_IMAGE_URL,
+    GEOFENCE_URL,
     NETWORK_LOGOS,
     SHOW_URL,
     SHOWS_URL,
@@ -248,9 +253,27 @@ class FakeResponse:
         """Return the response body as raw bytes."""
         return self._body.encode()
 
+    async def text(self) -> str:
+        """Return the response body as text."""
+        return self._body
 
-def make_provider(*responses: FakeResponse | Exception) -> tuple[CBCListenProvider, MagicMock]:
-    """Create a configured CBCListenProvider and mock HTTP getter."""
+
+def make_page(geofence: str) -> FakeResponse:
+    """Create a fake CBC Listen web page carrying the given geofence state."""
+    page = FakeResponse()
+    page._body = f'<script>window.__PRELOADED_STATE__ = {{"geofence":{geofence},"x":1}}</script>'
+    return page
+
+
+def make_provider(
+    *responses: FakeResponse | Exception, in_canada: bool | None = False
+) -> tuple[CBCListenProvider, MagicMock]:
+    """
+    Create a configured CBCListenProvider and mock HTTP getter.
+
+    :param responses: Responses the mock HTTP getter returns, in order.
+    :param in_canada: Geofence verdict to pin, or ``None`` to resolve it from the responses.
+    """
     mass = MagicMock()
     get = MagicMock(side_effect=list(responses))
     mass.http_session.get = get
@@ -264,6 +287,8 @@ def make_provider(*responses: FakeResponse | Exception) -> tuple[CBCListenProvid
     provider = CBCListenProvider(mass, manifest, config, SUPPORTED_FEATURES)
     provider.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
     provider._playlog_dates = {}
+    if in_canada is not None:
+        provider._is_in_canada = AsyncMock(return_value=in_canada)  # type: ignore[method-assign]
     return provider, get
 
 
@@ -679,3 +704,103 @@ async def test_resolve_image() -> None:
     assert await provider.resolve_image("https://www.cbc.ca/missing-2.jpg") is None
     with pytest.raises(MediaNotFoundError, match="connection failed"):
         await provider.resolve_image("https://www.cbc.ca/broken.jpg")
+
+
+async def test_country_marker_follows_geofence() -> None:
+    """Test that API requests carry the Canada marker only when CBC reports Canada."""
+    provider, get = make_provider(
+        make_page('{"isOn":false,"isInCanada":true}'),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    page_call, api_call = get.call_args_list
+    assert page_call.args[0] == GEOFENCE_URL
+    assert page_call.kwargs == {"headers": DEFAULT_HEADERS, "timeout": API_TIMEOUT}
+    assert api_call.args[0] == SHOWS_URL
+    assert api_call.kwargs == {
+        "headers": API_HEADERS,
+        "timeout": API_TIMEOUT,
+        "params": {COUNTRY_PARAM: COUNTRY_CANADA},
+    }
+
+    abroad, get = make_provider(
+        make_page('{"isOn":false,"isInCanada":false}'),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+    assert await abroad._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert get.call_args_list[1].kwargs == {"headers": API_HEADERS, "timeout": API_TIMEOUT}
+
+
+async def test_country_marker_omitted_when_geofence_unknown() -> None:
+    """Test that an unreadable geofence leaves requests unmarked and is not retried at once."""
+    provider, get = make_provider(
+        make_page('{"isOn":false}'),
+        FakeResponse(data=SAMPLE_SHOWS),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert [call.args[0] for call in get.call_args_list] == [GEOFENCE_URL, SHOWS_URL, SHOWS_URL]
+    assert all("params" not in call.kwargs for call in get.call_args_list)
+
+    rejected, get = make_provider(
+        FakeResponse(status=HTTPStatus.FORBIDDEN),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+    assert await rejected._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert "params" not in get.call_args_list[1].kwargs
+
+
+async def test_expired_geofence_is_not_reused() -> None:
+    """Test that an expired verdict gives way to the retry delay when it cannot be refreshed."""
+    provider, get = make_provider(
+        make_page('{"isOn":false}'),
+        FakeResponse(data=SAMPLE_SHOWS),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+
+    async def expired_verdict(
+        *_args: Any, include_expired: bool = False, **_kwargs: Any
+    ) -> tuple[Any, bool, bool]:
+        """Mimic a cache whose only entry is an expired Canadian verdict."""
+        return (True, False, True) if include_expired else (None, False, False)
+
+    provider.mass.cache.get_with_freshness = expired_verdict  # type: ignore[method-assign]
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    assert [call.args[0] for call in get.call_args_list] == [GEOFENCE_URL, SHOWS_URL, SHOWS_URL]
+    assert all("params" not in call.kwargs for call in get.call_args_list)
+
+
+async def test_forced_refresh_keeps_geofence() -> None:
+    """Test that a forced refresh reuses the cached verdict instead of fetching the page again."""
+    provider, get = make_provider(
+        FakeResponse(data=SAMPLE_SHOWS),
+        FakeResponse(data=SAMPLE_SHOWS),
+        in_canada=None,
+    )
+
+    async def cached_verdict(
+        *_args: Any, allow_bypass: bool | None = None, **_kwargs: Any
+    ) -> tuple[Any, bool, bool]:
+        """Mimic a cache holding a fresh Canadian verdict that a forced refresh may skip."""
+        if allow_bypass and BYPASS_CACHE.get():
+            return None, False, False
+        return True, True, True
+
+    provider.mass.cache.get_with_freshness = cached_verdict  # type: ignore[method-assign]
+    token = BYPASS_CACHE.set(True)
+    try:
+        assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+        assert await provider._get_data(SHOWS_URL) == SAMPLE_SHOWS
+    finally:
+        BYPASS_CACHE.reset(token)
+    assert [call.args[0] for call in get.call_args_list] == [SHOWS_URL, SHOWS_URL]
+    assert all(
+        call.kwargs["params"] == {COUNTRY_PARAM: COUNTRY_CANADA} for call in get.call_args_list
+    )

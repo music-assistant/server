@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player-1"
 DURATION = 3000
@@ -37,7 +38,7 @@ def _controller() -> PlayerQueuesController:
             },
         ),
     )
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="P", available=True, items=1)
     ctrl._queue_data = {QUEUE_ID: PlayerQueueData(queue=queue, items=[item])}
@@ -78,6 +79,7 @@ def _player(state: PlaybackState, stream_elapsed: float) -> Any:
         name="P",
         available=True,
         playback_state=state,
+        fake_paused=False,
         active_source=QUEUE_ID,
         corrected_elapsed_time=stream_elapsed,
         group_members=[],
@@ -140,3 +142,18 @@ async def test_playing_queue_rebases_on_position_jump() -> None:
     ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 500))
 
     assert ctrl._queue_data[QUEUE_ID].queue.elapsed_time == 1500
+
+
+async def test_position_jump_moves_what_is_saved_for_the_item() -> None:
+    """A position jump also moves the last played and the resume position, in the item's time."""
+    ctrl = _controller()
+    await ctrl.play_index(QUEUE_ID, 0, seek_position=1000)
+    ctrl._update_queue_from_player(_player(PlaybackState.PLAYING, PLAYED))
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    queue_data.queue.resume_pos = 1000 + PLAYED
+
+    ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 500))
+
+    assert queue_data.prev_state is not None
+    assert queue_data.prev_state["last_playing_elapsed_time"] == 1500
+    assert queue_data.queue.resume_pos == 1500

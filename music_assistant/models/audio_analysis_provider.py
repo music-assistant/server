@@ -160,14 +160,16 @@ class AudioAnalysisProvider(Provider):
                 self.max_analysis_duration,
             )
             return False
-        stored_version = await self.mass.streams.audio_analysis.get_audio_analysis_version(
-            streamdetails.item_id,
-            streamdetails.provider,
-            self.domain,
-            media_type=streamdetails.media_type,
-        )
-        if stored_version is not None and stored_version >= self.analysis_version:
-            return False
+        # a station's audio changes over time, so a stored analysis of it is never final
+        if streamdetails.media_type != MediaType.RADIO:
+            stored_version = await self.mass.streams.audio_analysis.get_audio_analysis_version(
+                streamdetails.item_id,
+                streamdetails.provider,
+                self.domain,
+                media_type=streamdetails.media_type,
+            )
+            if stored_version is not None and stored_version >= self.analysis_version:
+                return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
         self._sessions[session_id] = AnalysisSessionData(
@@ -216,7 +218,14 @@ class AudioAnalysisProvider(Provider):
         """
 
     async def finalize(self, session_id: str) -> None:
-        """Finalize analysis, persist the result, fire post_analysis, then clean up."""
+        """
+        Finalize analysis, persist the result, fire post_analysis, then clean up.
+
+        A provider that has all the audio it needs may call this itself from
+        process_pcm_chunk; it then ignores the later chunks of the session.
+
+        :param session_id: The analysis session ID.
+        """
         if self.unloading:
             # Too late to be cancelled by unload(); the models are about to be freed.
             self._sessions.pop(session_id, None)
@@ -316,6 +325,17 @@ class AudioAnalysisProvider(Provider):
         return self.mass.streams.audio_analysis.show_stream_metadata(
             self, session_id, stream_metadata
         )
+
+    def running_loudness(self, session_id: str) -> tuple[float, float] | None:
+        """
+        Return the loudness of the audio measured so far in a session.
+
+        Only a provider that measures loudness reports it; the default reports nothing.
+
+        :param session_id: The analysis session ID.
+        :returns: The integrated loudness in LUFS and the seconds of audio it covers, or None.
+        """
+        return None
 
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress analysis session."""
@@ -455,10 +475,7 @@ class AudioAnalysisProvider(Provider):
         solo_lock = solo if isinstance(solo, asyncio.Lock) else None
         take_solo = False
         if solo_lock is not None:
-            try:
-                take_solo = bool(controller.playback_active())
-            except Exception:
-                take_solo = False
+            take_solo = bool(controller.playback_active())
 
         solo_held = False
 

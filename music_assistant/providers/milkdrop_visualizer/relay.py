@@ -2,7 +2,11 @@
 WebSocket relay serving MilkDrop waveform frames to browser viewers.
 
 Fans the frames produced by the audio tap (see tap.py) out to the MA web
-frontend over a route on the MA webserver.
+frontend over a route on the MA webserver. Remote access clients reach the same
+route over a ws:milkdrop_visualizer:<unique id> data channel.
+
+A viewer names its player with ?player= on the URL or, over remote access, with
+"player" in its auth message; the URL wins.
 
 Wire format to the browser:
 - binary [22][ts:8 BE int64 µs][1024 x uint8, 0x80 = zero] - waveform tail
@@ -16,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import WSMsgType, web
 from music_assistant_models.enums import PlaybackState
@@ -37,6 +41,7 @@ if TYPE_CHECKING:
     from .provider import MilkdropVisualizerProvider
 
 RELAY_ROUTE = "/milkdrop_visualizer"
+RELAY_WEBRTC_CHANNEL = "milkdrop_visualizer"
 
 
 class MilkdropRelay:
@@ -58,7 +63,7 @@ class MilkdropRelay:
     def setup(self) -> None:
         """Register the WebSocket route on the MA webserver."""
         self._unregister = self.mass.webserver.register_dynamic_route(
-            RELAY_ROUTE, self._handle_ws, "GET"
+            RELAY_ROUTE, self._handle_ws, "GET", webrtc_channel=RELAY_WEBRTC_CHANNEL
         )
         self.logger.info("MilkDrop visualizer relay active on %s", RELAY_ROUTE)
 
@@ -79,10 +84,10 @@ class MilkdropRelay:
         ws = web.WebSocketResponse(heartbeat=25)
         await ws.prepare(request)
 
-        if not await self._authenticate(request, ws):
+        if (auth := await self._authenticate(request, ws)) is None:
             return ws
 
-        query = request.query.get("player")
+        query = request.query.get("player") or auth.get("player")
         target = self._resolve_target(query)
         if target is None:
             self.logger.warning("No player to visualize for %s", query or "any player")
@@ -136,7 +141,9 @@ class MilkdropRelay:
                 await ws.close()
         return ws
 
-    async def _authenticate(self, request: web.Request, ws: web.WebSocketResponse) -> bool:
+    async def _authenticate(
+        self, request: web.Request, ws: web.WebSocketResponse
+    ) -> dict[str, Any] | None:
         """
         Authenticate a viewer connection, mirroring the Sendspin proxy handshake.
 
@@ -145,20 +152,20 @@ class MilkdropRelay:
 
         :param request: The incoming HTTP request.
         :param ws: The prepared WebSocket response.
-        :return: True when the viewer is authenticated.
+        :return: The viewer's auth message (empty for Ingress), or None when it was rejected.
         """
 
-        async def reject(reason: bytes) -> bool:
+        async def reject(reason: bytes) -> dict[str, Any] | None:
             # A rejected viewer closes with 4001 and gives up, so without this the
             # failure is invisible on both ends: no picture and no explanation.
             self.logger.warning("Rejected viewer from %s: %s", request.remote, reason.decode())
             await ws.close(code=4001, message=reason)
-            return False
+            return None
 
         if is_request_from_ingress(request):
             if await get_authenticated_user(request) is None:
                 return await reject(b"Ingress authentication failed")
-            return True
+            return {}
         try:
             async with asyncio.timeout(10):
                 msg = await ws.receive()
@@ -172,10 +179,12 @@ class MilkdropRelay:
             return await reject(b"Invalid JSON in auth message")
         if auth_data.get("type") != "auth" or not (token := auth_data.get("token")):
             return await reject(b"First message must be auth with a token")
+        if not isinstance(auth_data.get("player", ""), str):
+            return await reject(b"Player must be a string")
         if await self.mass.webserver.auth.authenticate_with_token(token) is None:
             return await reject(b"Invalid or expired token")
         await ws.send_str('{"type": "auth_ok"}')
-        return True
+        return cast("dict[str, Any]", auth_data)
 
     async def _serve_session(self, ws: web.WebSocketResponse, queue: ViewerQueue) -> None:
         """Pump binary frames to the browser and answer its time-sync pings."""
@@ -226,10 +235,6 @@ class MilkdropRelay:
                     }
                 ).decode()
             )
-        elif data.get("type") == "client/error":
-            # Cast displays and kiosks have no reachable console, so a renderer
-            # that cannot start would otherwise fail in silence.
-            self.logger.warning("Viewer reported a problem: %s", data.get("message", "unknown"))
 
     def _resolve_target(self, query: str | None) -> Player | None:
         """

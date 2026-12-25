@@ -53,8 +53,12 @@ class FrameProvider(PluginProvider):
     async def handle_menu_action(self, action_id, uri, player_id):
         CALLS.append((self.instance_id, action_id))
         args = [action_id, self.instance_id, uri, str(player_id)]
+        # the frame declares no page, so the server drops this path
         return ConfigActionResult(
-            message=" ".join(args), translation_key="done", translation_args=args
+            message=" ".join(args),
+            translation_key="done",
+            translation_args=args,
+            open_page="frame",
         )
 
 
@@ -202,7 +206,9 @@ async def test_answer_translated_for_the_caller(
     async with _client(mass, token, language) as client:
         answer = await _invoke(client, instance_id, "send_to_frame", ALBUM_URI)
 
-    assert answer == {"result": {"message": message.format(instance_id), "open_url": None}}
+    assert answer == {
+        "result": {"message": message.format(instance_id), "open_url": None, "open_page": None}
+    }
 
 
 async def test_each_instance_answers_for_itself(mass: MusicAssistant, location: Path) -> None:
@@ -227,7 +233,7 @@ async def test_action_on_a_player(mass: MusicAssistant, location: Path) -> None:
     """An action that requires a player gets the checked player; any other action gets none."""
     instance_id = (await _register(mass, location))[0]
     player_id = await _demo_player(mass)
-    token = await _token(mass, UserRole.GUEST)
+    token = await _token(mass, UserRole.USER)
 
     async with _client(mass, token) as client:
         play = await _invoke(client, instance_id, "play_on_frame", TRACK_URI, player_id)
@@ -235,6 +241,19 @@ async def test_action_on_a_player(mass: MusicAssistant, location: Path) -> None:
 
     assert play["result"]["message"].endswith(f" on {player_id}")
     assert show["result"]["message"].endswith(" on None")
+
+
+async def test_guest_refused_an_action_that_controls(mass: MusicAssistant, location: Path) -> None:
+    """A guest is refused a menu action that needs a scope to control players or queues."""
+    instance_id = (await _register(mass, location))[0]
+    player_id = await _demo_player(mass)
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        answer = await _invoke(client, instance_id, "play_on_frame", TRACK_URI, player_id)
+
+    assert answer == {"error_code": InsufficientPermissions.error_code}
+    assert _hook_calls() == []
 
 
 @pytest.mark.parametrize(
@@ -262,10 +281,13 @@ async def test_refused(
 ) -> None:
     """A call the user may not make, or that does not fit the action, is refused."""
     instance_ids = {FRAME: (await _register(mass, location))[0], PLAIN: PLAIN}
-    guest = await mass.webserver.auth.create_user(
-        username="guest", role=UserRole.GUEST, player_filter=["allowed_player"]
+    auth = mass.webserver.auth
+    # a custom role without extra scopes controls players, but can not change the library
+    role = await auth.create_role("Kids", scopes=[])
+    kid = await auth.create_user(
+        username="kid", role=role.role_id, player_filter=["allowed_player"]
     )
-    token = await mass.webserver.auth.create_token(guest, "test")
+    token = await auth.create_token(kid, "test")
 
     async with _client(mass, token) as client:
         answer = await _invoke(
@@ -316,8 +338,39 @@ async def test_demo_menu_action(mass: MusicAssistant) -> None:
 
     item = await mass.music.get_item_by_uri(uri)
     assert answer == {
-        "result": {"message": f"The demo plugin was asked about {item.name}", "open_url": None}
+        "result": {
+            "message": f"The demo plugin was asked about {item.name}",
+            "open_url": None,
+            "open_page": None,
+        }
     }
+
+
+async def test_demo_menu_action_opens_its_page(mass: MusicAssistant) -> None:
+    """A menu action of the demo plugin opens its page at the path of the item."""
+    await mass.register_provider_manifest(os.path.join(PROVIDERS_PATH, DEMO), ProviderTier.CORE)
+    instance_id = await _setup(mass, DEMO)
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        answer = await _invoke(client, instance_id, "show_on_page", ALBUM_URI)
+
+    assert answer["result"]["open_page"] == "item?uri=library%3A//album/1"
+
+
+async def test_page_path_dropped_without_a_page(
+    mass: MusicAssistant, location: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A path of a page answered by a provider that declares no page never reaches the client."""
+    instance_id = (await _register(mass, location))[0]
+    token = await _token(mass, UserRole.GUEST)
+
+    async with _client(mass, token) as client:
+        with caplog.at_level(logging.WARNING):
+            answer = await _invoke(client, instance_id, "send_to_frame", ALBUM_URI)
+
+    assert answer["result"]["open_page"] is None
+    assert f"Provider {instance_id} answered a path of its page that is not opened" in caplog.text
 
 
 async def _register(mass: MusicAssistant, location: Path) -> list[str]:

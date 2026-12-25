@@ -1,7 +1,9 @@
 """Tests for the @use_cache decorator."""
 
 import asyncio
+import copy
 import logging
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -300,6 +302,41 @@ async def test_concurrent_misses_share_one_fetch(
     assert store.await_count == 1
 
 
+@pytest.mark.parametrize("priority", [RequestPriority.LOW, RequestPriority.NORMAL])
+async def test_concurrent_misses_of_one_priority_share_one_fetch(
+    provider: _FakeProvider, priority: RequestPriority
+) -> None:
+    """Test that concurrent background calls share one fetch, and so do user calls."""
+    provider.result = "value"
+    provider.gate.clear()
+    with request_priority(priority):
+        tasks = [asyncio.create_task(provider.fetch("a")) for _ in range(2)]
+    await _wait_for_flight(provider)
+    provider.gate.set()
+    assert await asyncio.gather(*tasks) == ["value", "value"]
+    assert provider.calls == 1
+    assert provider.priorities == [priority]
+
+
+async def test_user_call_does_not_join_a_background_fetch(provider: _FakeProvider) -> None:
+    """Test that a user's call runs its own fetch instead of waiting on a background one."""
+    provider.result = "value"
+    provider.gate.clear()
+    with request_priority(RequestPriority.LOW):
+        background = asyncio.create_task(provider.fetch("a"))
+    await _wait_for_flight(provider)
+    # the background fetch keeps waiting on the old gate, a new fetch passes the open one
+    held_gate = provider.gate
+    provider.gate = asyncio.Event()
+    provider.gate.set()
+    assert await asyncio.wait_for(provider.fetch("a"), 1) == "value"
+    assert provider.calls == 2
+    assert provider.priorities == [RequestPriority.LOW, RequestPriority.NORMAL]
+    assert not background.done()
+    held_gate.set()
+    assert await background == "value"
+
+
 async def test_each_caller_gets_its_own_result_object(provider: _FakeProvider) -> None:
     """Test that callers sharing one fetch do not share the result objects."""
     provider.gate.clear()
@@ -331,6 +368,20 @@ async def test_model_results_are_copied_per_caller(provider: _FakeProvider) -> N
     results[0][0].played = True
     assert results[1][0].played is False
     assert results[2][0].played is False
+
+
+async def test_result_is_copied_outside_the_event_loop(provider: _FakeProvider) -> None:
+    """Test that the copy a caller gets is made in a worker thread, not in the event loop."""
+    copied_in: list[int] = []
+
+    def _deepcopy(value: Any) -> Any:
+        copied_in.append(threading.get_ident())
+        return copy.deepcopy(value)
+
+    with patch("music_assistant.controllers.cache.helpers.deepcopy", _deepcopy):
+        assert await provider.fetch_items("a") == [{"id": "a", "played": False}]
+    assert copied_in
+    assert threading.get_ident() not in copied_in
 
 
 async def test_caller_mutation_does_not_reach_the_other_callers(

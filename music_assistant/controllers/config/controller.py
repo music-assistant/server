@@ -19,10 +19,19 @@ from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
+    CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_ENCRYPTION_KEY,
     CONF_ENCRYPTION_KEY_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
+    CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_ONBOARD_DONE,
+    CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
     CONF_SERVER_ID,
+    CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
     ENCRYPT_SUFFIX,
 )
 from music_assistant.controllers.config.constants import DEFAULT_SAVE_DELAY
@@ -31,6 +40,7 @@ from music_assistant.controllers.config.dsp import DSPConfigMixin
 from music_assistant.controllers.config.flows import SetupFlowMixin
 from music_assistant.controllers.config.migrations import (
     migrate,
+    migrate_ai_default_engines,
     migrate_connected_player_plugins,
     migrate_provider_setup_data,
 )
@@ -50,6 +60,8 @@ from music_assistant.helpers.json import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.dsp import DSPConfig
+
     from music_assistant import MusicAssistant
 
 LOGGER = logging.getLogger(__name__)
@@ -78,6 +90,8 @@ class ConfigController(
         self._save_written = 0
         self._save_lock = asyncio.Lock()
         self._disk_lock = threading.Lock()
+        # the stored DSP config the clients are still to be told the heard time of, by player id
+        self._dsp_applied_owed: dict[str, DSPConfig] = {}
 
     async def setup(self) -> None:
         """Async initialize of controller."""
@@ -100,7 +114,12 @@ class ConfigController(
         connected_plugins_migrated = migrate_connected_player_plugins(
             self._data, self.decrypt_string, self.mass.storage_path
         )
-        if setup_data_migrated or connected_plugins_migrated:
+        # one-off: seed the default AI engines from the engines the features picked and let
+        # the features with that same pick follow the default. Runs here since the AI Radio
+        # picks sit in its encrypted setup_data.
+        # TODO: remove after 2.12 release
+        ai_default_engines_migrated = migrate_ai_default_engines(self._data, self.decrypt_string)
+        if setup_data_migrated or connected_plugins_migrated or ai_default_engines_migrated:
             self.save(immediate=True)
         if not self.onboard_done:
             self.mass.register_api_command(
@@ -332,6 +351,27 @@ class ConfigController(
         mark_player_split_done(self._data)
         # a new installation stores the AirPlay sync adjust with its current sign
         self._data[CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED] = True
+        # and one Sendspin output per player, with what a Cast bridge leaves off marked
+        self._data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+        # and the static delays of its Cast speakers for the current Sendspin Cast receiver
+        self._data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
+        # and only sets Smart Fades up automatically on its recommended hardware
+        self._data[CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED] = True
+        # and has no Local files albums built by an earlier album artist rule
+        self._data[CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED] = True
+        # and no Local files tracks named by an earlier file name rule
+        self._data[CONF_LOCAL_FILES_FILE_NAMES_MIGRATED] = True
+        # and no Local files tracks that may take their album or artist from their folder
+        self._data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
+        # and gives each music provider its current library sync default from the start
+        # TODO: remove after 2.13 release
+        self._data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] = True
+        # a new install's DSP configs already start with their Gain filter
+        # TODO: remove after 2.13 release
+        self._data[CONF_DSP_GAINS_MIGRATED] = True
+        # and with their Safety Limiter
+        # TODO: remove after 2.13 release
+        self._data[CONF_DSP_LIMITER_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """

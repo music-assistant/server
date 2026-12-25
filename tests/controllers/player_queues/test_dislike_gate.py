@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
@@ -13,7 +13,9 @@ from music_assistant_models.media_items import ItemMapping, ProviderMapping, Tra
 from music_assistant.controllers.music.favorites import DislikedTrackKeys
 from music_assistant.controllers.player_queues.autoplay import AutoplayMode
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
+from music_assistant.helpers.provider_access import PlaybackSources
 
 MODULE = "music_assistant.controllers.player_queues.queue_loader"
 QUEUE_ID = "q1"
@@ -64,6 +66,9 @@ def _loader(*, userid: str | None) -> Any:
         )
     }
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     loader.mass.webserver.auth.get_user = AsyncMock()
     loader.mass.music.favorites.disliked_track_keys = AsyncMock(return_value=DISLIKED_KEYS)
     loader.mass.music.favorites.in_disliked_genres = AsyncMock(return_value=set())
@@ -132,7 +137,9 @@ async def test_a_dynamic_batch_of_only_disliked_tracks_is_empty() -> None:
 async def test_a_track_the_user_added_to_a_dynamic_queue_is_kept() -> None:
     """What the user added by name is theirs to hear, dislike or not: the loader never filters."""
     loader = _loader(userid=USER_ID)
-    loader._managed_pool.fill = AsyncMock(return_value=[_track(DISLIKED), _track(LIKED)])
+    loader._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track(DISLIKED)), ResolvedItem(_track(LIKED))]
+    )
 
     await QueueLoaderMixin._fill_dynamic_tracks(loader, QUEUE_ID)
 
@@ -167,7 +174,7 @@ async def test_the_similar_tracks_autoplay_skips_a_disliked_track() -> None:
 
     with (
         patch(f"{MODULE}.gate_tracks", side_effect=lambda tracks, *_args: tracks),
-        patch(f"{MODULE}.playback_sources", AsyncMock(return_value=(None, None))),
+        patch(f"{MODULE}.playback_sources_for", Mock(return_value=PlaybackSources(None, []))),
     ):
         await QueueLoaderMixin._fill_autoplay_music_tracks(loader, QUEUE_ID)
 

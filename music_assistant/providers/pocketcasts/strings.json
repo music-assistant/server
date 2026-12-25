@@ -8,5 +8,8 @@
       "label": "[%key:common::config_entries::password::label%]",
       "description": "Your Pocket Casts password"
     }
+  },
+  "manifest": {
+    "description": "Stream podcasts from Pocket Casts."
   }
 }

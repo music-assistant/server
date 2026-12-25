@@ -14,6 +14,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import CONF_PAUSE_TIMEOUT
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player_1"
 
@@ -36,6 +37,8 @@ def _setup(pause_timeout: Any = None) -> tuple[PlayerQueuesController, MagicMock
     player.offline_by_power_control = False
     player.extra_data = {}
     player.playback_state = PlaybackState.PLAYING
+    player.fake_paused = False
+    player.active_source = QUEUE_ID
     mass.players.get_player = MagicMock(return_value=player)
     mass.players._has_waiting_start = MagicMock(return_value=False)
 
@@ -44,7 +47,7 @@ def _setup(pause_timeout: Any = None) -> tuple[PlayerQueuesController, MagicMock
 
     mass.players._handle_cmd_pause = AsyncMock(side_effect=_device_pause)
 
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.mass = mass
     ctrl.logger = MagicMock()
     ctrl.stop = AsyncMock()  # type: ignore[method-assign]

@@ -28,6 +28,11 @@ HEOS_PLAY_STATE_TO_PLAYBACK_STATE: dict[HeosPlayState | None, PlaybackState] = {
 }
 
 HEOS_PASSIVE_SOURCES = [const.MUSIC_SOURCE_AUX_INPUT]
+# listed among the inputs of a device, but a radio built into it
+HEOS_TUNER_INPUTS = (const.INPUT_TUNER, const.INPUT_HD_RADIO)
+# the source id of an input: "<input id>@<id of its device>", one id on every device, so a
+# group member that follows its leader finds it in its own list
+INPUT_OF_DEVICE_SEPARATOR = "@"
 
 
 CONF_TIMEOUT: Final[str] = "timeout"
@@ -40,6 +45,10 @@ PLAYBACK_TRANSITION_STOP_GRACE: Final = 10
 CONNECT_MAX_ATTEMPTS: Final = 3
 CONNECT_INITIAL_RETRY_DELAY: Final = 5
 CONNECT_RETRY_BACKOFF_FACTOR: Final = 1.5
+
+# Seconds a lost controller connection gets to come back before its players go unavailable.
+# pyheos retries after 1, 3 and 7 seconds, or moves on to another HEOS device about every second.
+CONTROLLER_RECONNECT_GRACE: Final = 10
 
 # Gen 1 HEOS hardware (HS1) is limited to 48kHz/16-bit playback. Gen 2 (HS2)
 # and newer Denon/Marantz HEOS-enabled receivers support up to 192kHz/24-bit.

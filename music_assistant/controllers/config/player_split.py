@@ -24,7 +24,7 @@ import contextlib
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from music_assistant_models.enums import PlayerType, ProtocolRole
 
@@ -33,19 +33,20 @@ from music_assistant.constants import (
     CONF_DEVICE_IDENTIFIERS,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
+    CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_PLAYERS,
     CONF_PROTOCOL_DEFAULTS,
     CONF_SESSION_ONLY,
-    PROTOCOL_PRIORITY,
 )
 from music_assistant.controllers.config.constants import (
     AUTOMATIC_VALUE_KEYS,
     GROUP_MEMBER_KEYS,
     PLAYER_VALUE_KEYS,
 )
+from music_assistant.controllers.player_queues.queue_ids import valid_queue_id_links
 
 LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +61,15 @@ LEGACY_PROTOCOL_PARENT_ID = "protocol_parent_id"
 # devices without a native provider
 LEGACY_UNIVERSAL_PLAYER = "universal_player"
 
+# the protocol priorities (lower = more preferred) when the player split was written
+LEGACY_PROTOCOL_PRIORITY: Final[dict[str, int]] = {
+    "airplay": 10,
+    "squeezelite": 20,
+    "chromecast": 30,
+    "sendspin": 40,
+    "dlna": 50,
+}
+
 # the domains whose players are no device: their protocol has the virtual role
 VIRTUAL_DOMAINS = frozenset({"sync_group", "universal_group"})
 
@@ -73,10 +83,10 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
         "expose_to_ha_by_default": False,
         "private": True,
     },
-    # a display, visualizer or light (SendspinVisualizerPlayer) and a source
+    # a display, visualizer or light (SendspinVisualizerPlayer)
     **{
         player_type.value: {
-            "hidden_by_default": True,
+            "hidden_by_default": False,
             "expose_to_ha_by_default": False,
             "private": False,
         }
@@ -84,8 +94,13 @@ SESSION_ONLY_DEFAULTS: dict[str, dict[str, bool]] = {
             PlayerType.DISPLAY,
             PlayerType.VISUALIZER,
             PlayerType.LIGHT,
-            PlayerType.SOURCE,
         )
+    },
+    # a source (SendspinSourcePlayer)
+    PlayerType.SOURCE.value: {
+        "hidden_by_default": True,
+        "expose_to_ha_by_default": False,
+        "private": False,
     },
 }
 
@@ -172,7 +187,7 @@ def remove_player_records_of_older_versions(data: dict[str, Any]) -> bool:
     Those are the records of its protocol players and universal players, whose devices are
     found again, and of browser and app players without the session-only marker, which are
     kept and marked when the user customised them. A player that a protocol belongs to is
-    never removed.
+    never removed. A kept browser or app player without the defaults of its client gets them.
 
     :param data: The persistent settings data.
     """
@@ -197,6 +212,7 @@ def remove_player_records_of_older_versions(data: dict[str, Any]) -> bool:
         if isinstance(record, dict) and CONF_CREATED_AT in _values(record)
     }
     deleted, marked = _migrate_session_only_players(data, owners | created_here)
+    completed = _store_missing_session_only_defaults(players, created_here)
     removed += deleted
     for player_id in removed:
         LOGGER.info("Removed the stored player %s, which an older version stored", player_id)
@@ -206,7 +222,7 @@ def remove_player_records_of_older_versions(data: dict[str, Any]) -> bool:
             "after the player settings were migrated",
             len(removed),
         )
-    return bool(removed or marked)
+    return bool(removed or marked or completed)
 
 
 def _domain(record: dict[str, Any]) -> str:
@@ -228,9 +244,20 @@ def _records(data: dict[str, Any], key: str) -> dict[str, Any]:
     return tree
 
 
+def _queue_id_of(data: dict[str, Any], player_id: str) -> str:
+    """Return the stored id of the queue of a player, the player id when it has no valid one."""
+    players = data.get(CONF_PLAYERS)
+    links = valid_queue_id_links(
+        data.get(CONF_PLAYER_QUEUE_IDS), players if isinstance(players, dict) else {}
+    )
+    return links.get(player_id, player_id)
+
+
 def _drop_player(data: dict[str, Any], player_id: str) -> None:
-    """Delete a player record with the DSP and queue settings stored next to it."""
-    for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    """Delete a player record with the DSP and queue settings and the queue id stored for it."""
+    if isinstance(queue_configs := data.get(CONF_PLAYER_QUEUES), dict):
+        queue_configs.pop(_queue_id_of(data, player_id), None)
+    for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES, CONF_PLAYER_QUEUE_IDS):
         if isinstance(tree := data.get(key), dict):
             tree.pop(player_id, None)
 
@@ -271,9 +298,9 @@ def _migrate_session_only_players(
     Those are the Sendspin players that are no protocol of a device: browser and app
     players, virtual players, displays, visualizers, lights and sources. One the user
     customised is kept and marked, with the defaults its client gives it when the record
-    tells its kind; of the others only the player record is deleted: they come back by
-    themselves, with the same id, when they connect. Returns the ids of the deleted and
-    of the marked players.
+    tells its kind (a record without a type is one of a browser or app player); of the
+    others only the player record is deleted: they come back by themselves, with the same
+    id, when they connect. Returns the ids of the deleted and of the marked players.
 
     :param data: The persistent settings data.
     :param left_alone: Ids of the players that are no candidates.
@@ -296,9 +323,7 @@ def _migrate_session_only_players(
                 if not isinstance(record.get("values"), dict):
                     record["values"] = {}
                 record["values"][CONF_SESSION_ONLY] = True
-                # it is listed before its client connects, as its client has it
-                if defaults := SESSION_ONLY_DEFAULTS.get(str(record.get("player_type"))):
-                    record["values"].setdefault(CONF_PROTOCOL_DEFAULTS, dict(defaults))
+                _store_session_only_defaults(record)
                 marked.append(player_id)
             else:
                 del players[player_id]
@@ -306,6 +331,48 @@ def _migrate_session_only_players(
         except Exception:
             LOGGER.exception("Could not migrate the stored player %s, skipping it", player_id)
     return deleted, marked
+
+
+def _store_session_only_defaults(record: dict[str, Any]) -> bool:
+    """
+    Store the defaults its client gives a kept player in its record; return True if stored.
+
+    Nothing is stored for a kind of client this version does not know, or when the record
+    holds defaults already. A record without a type is one of a browser or app player.
+
+    :param record: The stored record of the player, whose values are a mapping.
+    """
+    # an older version stored no type for a player
+    kind = str(record.get("player_type") or PlayerType.PLAYER.value)
+    defaults = SESSION_ONLY_DEFAULTS.get(kind)
+    if defaults is None or CONF_PROTOCOL_DEFAULTS in record["values"]:
+        return False
+    # it is listed before its client connects, as its client has it
+    record["values"][CONF_PROTOCOL_DEFAULTS] = dict(defaults)
+    return True
+
+
+def _store_missing_session_only_defaults(players: dict[str, Any], left_alone: set[str]) -> bool:
+    """
+    Store the defaults of its client in each kept session-only player without them.
+
+    Without them the player is listed as shown and exposed to Home Assistant while its client
+    is away. Returns True if any record changed.
+
+    :param players: The stored player records, by player id.
+    :param left_alone: Ids of the players that are no candidates.
+    """
+    changed = False
+    for player_id, record in players.items():
+        if (
+            player_id not in left_alone
+            and isinstance(record, dict)
+            and _domain(record) == "sendspin"
+            and _values(record).get(CONF_SESSION_ONLY)
+            and _store_session_only_defaults(record)
+        ):
+            changed = True
+    return changed
 
 
 def _is_customised(data: dict[str, Any], player_id: str, record: dict[str, Any]) -> bool:
@@ -318,7 +385,9 @@ def _is_customised(data: dict[str, Any], player_id: str, record: dict[str, Any])
     dsp_config = dsp_configs.get(player_id) if isinstance(dsp_configs, dict) else None
     if isinstance(dsp_config, dict) and dsp_config.get("enabled"):
         return True
-    return isinstance(queue_configs, dict) and player_id in queue_configs
+    return isinstance(queue_configs, dict) and (
+        player_id in queue_configs or _queue_id_of(data, player_id) in queue_configs
+    )
 
 
 def _is_older_version_record(
@@ -534,7 +603,7 @@ def _convert_wrapper(
     best_child = min(
         child_ids,
         key=lambda protocol_id: (
-            PROTOCOL_PRIORITY.get(_domain(records[protocol_id]), 100),
+            LEGACY_PROTOCOL_PRIORITY.get(_domain(records[protocol_id]), 100),
             protocol_id,
         ),
         default=None,

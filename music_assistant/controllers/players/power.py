@@ -114,7 +114,7 @@ class PowerMixin(_PlayerControllerBase):
         player = self.get_player(player_id)
         if player is not None and not powered:
             # a group reads as off itself while its start waits for its switched-off members
-            self._cancel_member_power_ons(player, self._resolve_playback_owner(player))
+            self._cancel_member_power_ons(player, self.get_playback_owner(player))
         if player is not None and powered:
             if player.offline_by_power_control:
                 # no lock while the switched off device starts up: that takes far longer
@@ -248,12 +248,17 @@ class PowerMixin(_PlayerControllerBase):
             # only the player's own queue: get_active_queue resolves to another player's
             # queue as soon as this one is hearing someone else's audio
             active_queue = self.get_active_queue(player)
-            if active_queue is None or active_queue.queue_id != player_id:
+            if (
+                active_queue is None
+                or active_queue.queue_id != self.mass.player_queues.queue_id_for(player_id)
+            ):
                 return
             # a player gone unavailable along with its power cannot be told to stop,
             # but the queue teardown that matters here runs regardless
             with suppress(PlayerUnavailableError):
-                await self.mass.player_queues._handle_stop(player_id)
+                await self.mass.player_queues._handle_stop(
+                    self.mass.player_queues.queue_id_for(player_id)
+                )
 
     def _schedule_power_cut(self, player: Player) -> None:
         """
@@ -428,7 +433,9 @@ class PowerMixin(_PlayerControllerBase):
         """
         Handle player power on/off command.
 
-        Skips permission checks and locking (internal use only).
+        Checks no permissions and takes no lock itself (internal use only); the ungroup at
+        power off goes through cmd_ungroup, and powering on a player that is switched off at
+        its power control checks the current user's access to it.
 
         :param player_id: The player ID to power on/off.
         :param powered: True to power on, False to power off.
@@ -470,11 +477,12 @@ class PowerMixin(_PlayerControllerBase):
             # transfers to one of them or their group re-forms without it
             await self.cmd_ungroup(player_id)
 
-        # always stop player at power off
+        # always stop player at power off, by how it plays after the ungroup, which may have
+        # stopped a leader already
         if (
             not powered
             and not player_was_sync_child
-            and player_state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # wait for the stop command to process and prevent race conditions
             async with self.wait_for_player_update(player_id, timeout=5):
@@ -541,10 +549,11 @@ class PowerMixin(_PlayerControllerBase):
             and not player_state.synced_to
             and powered
             and player.config.get_value(CONF_AUTO_PLAY)
-            and player_state.active_source in (None, player_id)
+            and player_state.active_source
+            in (None, player_id, self.mass.player_queues.queue_id_for(player_id))
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
-            await self.mass.player_queues.resume(player_id)
+            await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player_id))
 
     async def _power_off_at_control(self, player: Player, player_control: PlayerControl) -> None:
         """
@@ -599,10 +608,7 @@ class PowerMixin(_PlayerControllerBase):
         if not switched_off:
             return player
         player_id = player.player_id
-        current_user = get_current_user()
-        if current_user and not has_player_access(current_user, player.player_id, player):
-            msg = f"{current_user.username} does not have access to player {player.name}"
-            raise InsufficientPermissions(msg)
+        self.check_player_access(player_id)
         # publish first: what the player published last may name another control while a
         # change of this setting is still being applied
         player.refresh_state()
@@ -639,8 +645,23 @@ class PowerMixin(_PlayerControllerBase):
                 # the last command that waited was cancelled
                 del self._power_on_waits[player_id]
         if wait.called_off or player.offline_by_power_control:
+            control = self._controls.get(player.power_control)
+            if control is None or control.power_state:
+                # called off while its control reads on, such as by a stop
+                msg = f"The power on of player {player.name} was called off"
+                raise _PowerOnCalledOff(
+                    msg,
+                    translation_key="player_stopped_during_startup",
+                    translation_owner=self.translation_owner,
+                    translation_args=[player.name],
+                )
             msg = f"Player {player.name} is switched off"
-            raise _PowerOnCalledOff(msg)
+            raise _PowerOnCalledOff(
+                msg,
+                translation_key="player_switched_off",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
         # a protocol that is still attaching may not be played to yet
         if not player.available_for_playback or self._is_attaching(player):
             seconds = self._get_startup_time(player)
@@ -690,6 +711,9 @@ class PowerMixin(_PlayerControllerBase):
                     await asyncio.sleep(0.1)
         self._end_startup(player, called_off=False)
         player.refresh_state()
+        # a group can count on this member again, which need not show in the state of the member
+        for group_player in self._get_player_groups(player):
+            self.trigger_player_update(group_player.player_id)
 
     async def _tell_protocols(self, player: Player, *, power_is_back: bool) -> None:
         """
@@ -709,7 +733,7 @@ class PowerMixin(_PlayerControllerBase):
                     await (
                         protocol.on_power_restored() if power_is_back else protocol.on_power_cut()
                     )
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - see the comment below
                 # deliberately broad: this is a raw provider call, which changes nothing here
                 self.logger.debug(
                     "Protocol %s of player %s did not handle that its power %s: %r",
@@ -805,7 +829,12 @@ class PowerMixin(_PlayerControllerBase):
                 raise
             # only the wait was cancelled, which is how it is called off
             msg = f"The power on of the members of {owner.name} was called off"
-            raise _PowerOnCalledOff(msg) from None
+            raise _PowerOnCalledOff(
+                msg,
+                translation_key="player_stopped_during_startup",
+                translation_owner=self.translation_owner,
+                translation_args=[owner.name],
+            ) from None
         finally:
             del self._member_power_ons[power_ons]
         # what the members of the owner can group with includes these players again, and
@@ -831,7 +860,7 @@ class PowerMixin(_PlayerControllerBase):
             # the user's access was checked on the owner
             with system_auth_context():
                 await self._power_on_switched_off_player(member.player_id)
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - see the comment below
             # deliberately broad: switching a power control is a raw provider call
             self.logger.log(
                 logging.DEBUG if isinstance(err, _PowerOnCalledOff) else logging.WARNING,

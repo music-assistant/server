@@ -186,6 +186,27 @@ class TidalLibraryManager:
         # The virtual "favorite tracks" playlist is a Music Assistant construct.
         yield parse_favorite_tracks_playlist(self.provider)
 
+    async def get_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: MediaType.ARTIST, MediaType.ALBUM or MediaType.TRACK.
+        :return: The marker, or None when Tidal's answer lacks a part of it.
+        """
+        resource_name, _ = _COLLECTIONS[media_type]
+        doc = await self.api.get_jsonapi(f"{resource_name}/me", params={"includeLinkage": "items"})
+        attributes = doc.data.get("attributes") or {}
+        linkage = ((doc.data.get("relationships") or {}).get("items") or {}).get("data")
+        if (count := attributes.get("numberOfItems")) is None or not isinstance(linkage, list):
+            return None
+        # the linkage is the first page of the listing, which Tidal sorts newest first
+        newest = linkage[0] if linkage else {}
+        newest_id = newest.get("id") or ""
+        added_at = (newest.get("meta") or {}).get("addedAt") or ""
+        if count and not (newest_id and added_at):
+            return None
+        return f"{count}|{attributes.get('lastModifiedAt') or ''}|{newest_id}|{added_at}"
+
     async def add_item(self, item: MediaItemType) -> bool:
         """Add item to library."""
         return await self._modify_collection(item.item_id, item.media_type, "POST")
@@ -206,12 +227,16 @@ class TidalLibraryManager:
         try:
             if method == "POST" and media_type == MediaType.TRACK:
                 return await self._add_track_with_healing(resource_name, resource_type, item_id)
+            item_ids = [item_id]
             if media_type == MediaType.TRACK:
                 # A track removal sent under a churned id is skipped server-side
                 # while looking successful; the cache-only redirect maps a
-                # known-stale id to the live one actually in the collection.
+                # known-stale id to the live one, and a replaced track is also
+                # sent under the original id the collection still stores it as.
                 item_id = await self.provider.redirect_cached_id(item_id)
-            body = {"data": [{"type": resource_type, "id": item_id}]}
+                original_id = await self.provider.get_collection_original_id(item_id)
+                item_ids = [item_id, original_id] if original_id else [item_id]
+            body = {"data": [{"type": resource_type, "id": i} for i in item_ids]}
             await self.api.write_jsonapi(method, f"{resource_name}/me/relationships/items", body)
             return True
         except _WRITE_ERRORS:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers import guest_access
@@ -21,6 +21,7 @@ def _create_mock_mass() -> MagicMock:
     auth.generate_join_code = AsyncMock()
     auth.revoke_join_codes = AsyncMock(return_value=0)
     auth.revoke_tokens_for_user = AsyncMock(return_value=0)
+    auth.unlink_provider = AsyncMock(return_value=True)
     mass.webserver.external_url = None
     return mass
 
@@ -177,6 +178,19 @@ async def test_revoke_guest_access_disabled_guest() -> None:
     )
     mass.webserver.auth.revoke_join_codes.assert_awaited_once_with(user)
     mass.webserver.auth.revoke_tokens_for_user.assert_awaited_once_with(user)
+
+
+async def test_revoke_guest_access_removes_password() -> None:
+    """A password set on the guest user does not outlive its revoked access."""
+    mass = _create_mock_mass()
+    user = MagicMock(user_id="guest_1", role=UserRole.GUEST)
+    mass.webserver.auth.get_user_by_username.return_value = user
+
+    await guest_access.revoke_guest_access(mass, "party_guest")
+
+    mass.webserver.auth.unlink_provider.assert_awaited_once_with(
+        "guest_1", AuthProviderType.BUILTIN
+    )
 
 
 async def test_revoke_guest_access_no_user() -> None:

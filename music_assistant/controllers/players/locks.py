@@ -43,7 +43,8 @@ class PlayerLocksMixin(_PlayerControllerBase):
         (call_later / create_task) correctly acquire a fresh lock.
 
         The body never runs without the lock: a command that cannot get it within
-        120s fails with ResourceBusyError, as the player is still busy with another.
+        PLAYER_LOCK_TIMEOUT seconds fails with ResourceBusyError, as the player is still
+        busy with another.
 
         Ordering rule: when a command needs both a group/leader lock and a member
         lock, it must take the group's first. The group players themselves lock their
@@ -109,6 +110,18 @@ class PlayerLocksMixin(_PlayerControllerBase):
         :param player_id: The player whose owner to check.
         """
         return self.holds_player_lock(self._playback_owner_id(player_id))
+
+    def is_player_locked(
+        self, player_id: str, purpose: PlayerLockPurpose = PlayerLockPurpose.PLAYBACK
+    ) -> bool:
+        """
+        Return whether a command holds a player's lock.
+
+        :param player_id: The player whose lock to check.
+        :param purpose: The lock's category.
+        """
+        lock = self._player_command_locks.get(f"{purpose.value}_{player_id}")
+        return lock is not None and lock.locked()
 
     @contextlib.asynccontextmanager
     async def get_group_and_player_lock(self, player_id: str) -> AsyncIterator[None]:

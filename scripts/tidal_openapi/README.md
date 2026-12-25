@@ -7,7 +7,7 @@ favorites, playlists) from the unofficial `api.tidal.com/v1` API to the official
 Some functionality stays on the unofficial API because the official API does not
 offer a usable equivalent at the third-party access tier:
 
-- **Playback** (the official API only serves 30s previews) and **lyrics**.
+- **Playback** (the official API only serves 30s previews).
 - **Recommendations** (the whole feed). The editorial content
   (curated playlists, charts, new-music modules) is gated to a higher access
   tier (`dynamicPages`/`dynamicModules` are not reachable). The personalized

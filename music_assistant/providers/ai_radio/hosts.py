@@ -25,7 +25,7 @@ from .constants import (
     SONG_TRANSITION_PROMPT,
     WEATHER_UPDATE_PROMPT,
 )
-from .helpers import slugify
+from .helpers import coerce_int, slugify
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -284,17 +284,29 @@ class AIRadioHostsMixin:
             payload = {}
         items = payload.get("hosts", []) if isinstance(payload, dict) else []
         parsed: dict[str, dict[str, Any]] = {}
+        hosts_changed = False
         if isinstance(items, list):
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 try:
                     normalized = self._normalize_host(item)
-                except Exception as err:
+                except (InvalidDataError, TypeError) as err:
+                    # a TypeError is a field of the wrong kind, such as section_ids not being a list
                     self.logger.warning("Skipping invalid host profile: %s", err)
                     continue
+                # TODO: remove after 2.13 release
+                if normalized["section_order"] != item["section_order"]:
+                    hosts_changed = True
+                    # an untouched preset copy stays tagged under its normalized content
+                    stored = {**normalized, "section_order": item["section_order"]}
+                    stored_hash = _preset_content_hash(stored, self._sections)
+                    if normalized.get("preset_hash") == stored_hash:
+                        normalized["preset_hash"] = _preset_content_hash(normalized, self._sections)
                 parsed[normalized["id"]] = normalized
         self._hosts = parsed
+        if hosts_changed:
+            await self._write_hosts()
 
     async def _write_hosts(self) -> None:
         """Persist host profiles to disk."""
@@ -428,7 +440,7 @@ class AIRadioHostsMixin:
             "language": language,
             "options": options,
             "section_ids": section_ids,
-            "section_order": deepcopy(raw_section_order),
+            "section_order": _convert_hourly_guards(deepcopy(raw_section_order)),
             "merge_section_id": merge_section_id,
         }
         preset_id = str(host.get("preset_id") or "").strip()
@@ -484,7 +496,7 @@ class AIRadioHostsMixin:
                                 "chance": 0.2,
                                 "guards": {
                                     "min_gap_songs": 3,
-                                    "max_per_60min": 1,
+                                    "min_gap_minutes": 60,
                                     "require_placeholders_present": ["<weather_hourly>"],
                                 },
                             }
@@ -495,7 +507,7 @@ class AIRadioHostsMixin:
                                 "chance": 0.12,
                                 "guards": {
                                     "min_gap_songs": 4,
-                                    "max_per_60min": 1,
+                                    "min_gap_minutes": 60,
                                     "require_placeholders_present": ["<timestamp>"],
                                 },
                             }
@@ -573,7 +585,7 @@ class AIRadioHostsMixin:
                 station["host_id"] = host_id
                 for key in legacy_keys:
                     station.pop(key, None)
-            except Exception as err:
+            except Exception as err:  # noqa: BLE001 - migrating old data must never raise
                 self.logger.warning(
                     "Skipping station %s during host migration: %s",
                     station.get("id") or station.get("name") or "<unknown>",
@@ -666,7 +678,7 @@ def _strip_preset_tag(host: dict[str, Any]) -> None:
 def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, Any]:
     """Translate a recurring segment's cadence into an OPTIONAL flow item with guards."""
     plays = segment.plays
-    max_per_60min = 0
+    min_gap_minutes = 0
     if plays.kind == "every_n_songs":
         songs = max(1, plays.value)
         chance = min(1.0, 2 / songs)
@@ -674,10 +686,9 @@ def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, A
         # consecutive gaps are one song apart, so the cadence is the gap itself
         min_gap_songs = songs
     elif plays.kind == "every_n_min":
-        minutes = max(1, plays.value)
         chance = 1.0
         min_gap_songs = 0
-        max_per_60min = round(60 / minutes)
+        min_gap_minutes = max(1, plays.value)
     else:
         chance = min(100, max(0, plays.value)) / 100
         min_gap_songs = 1
@@ -687,10 +698,27 @@ def _optional_flow_item(section_id: str, segment: _PresetSegment) -> dict[str, A
             "chance": chance,
             "guards": {
                 "min_gap_songs": min_gap_songs,
-                "max_per_60min": max_per_60min,
+                "min_gap_minutes": min_gap_minutes,
                 "require_placeholders_present": [
                     token for token in GUARD_PLACEHOLDER_TOKENS if token in segment.prompt
                 ],
             },
         }
     }
+
+
+# TODO: remove after 2.13 release
+def _convert_hourly_guards(section_order: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace the max_per_60min guard of each OPTIONAL item by the min_gap_minutes it implies."""
+    for rule in section_order:
+        for item in rule["flow"]:
+            optional = item.get("OPTIONAL")
+            guards = optional.get("guards") if isinstance(optional, dict) else None
+            if not isinstance(guards, dict) or "max_per_60min" not in guards:
+                continue
+            per_hour = coerce_int(guards.pop("max_per_60min"), 0)
+            if per_hour > 0:
+                guards["min_gap_minutes"] = max(
+                    coerce_int(guards.get("min_gap_minutes"), 0), 1, round(60 / per_hour)
+                )
+    return section_order

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
@@ -10,6 +11,7 @@ import pytest
 from aiohttp.client import ClientConnectionError, ClientError, ClientResponseError
 from music_assistant_models.enums import LinkType
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.media_items import MediaItemLink
 
 from music_assistant.helpers.podcast_parsers import (
     _MAX_TRANSCRIPT_BYTES,
@@ -232,6 +234,20 @@ def test_podcast_with_categories_keeps_them() -> None:
         domain="podcastfeed",
     )
     assert mass_podcast.metadata.genres == {"News", "Tech"}
+
+
+def test_podcast_website_is_a_link_not_its_uri() -> None:
+    """The show's webpage is kept as a website link, while the uri names the podcast itself."""
+    mass_podcast = parse_podcast(
+        feed_url="https://example.com/feed.xml",
+        parsed_feed={"title": "My Show", "link": "https://example.com/show"},
+        instance_id="podcastfeed--test",
+        domain="podcastfeed",
+    )
+    assert mass_podcast.uri == "podcastfeed--test://podcast/https://example.com/feed.xml"
+    assert mass_podcast.metadata.links == {
+        MediaItemLink(type=LinkType.WEBSITE, url="https://example.com/show")
+    }
 
 
 # --- parent podcast reference ----------------------------------------------------------------
@@ -775,6 +791,35 @@ async def test_get_podcastparser_dict_releases_the_response() -> None:
     assert session.calls == 2
     assert session.released == 1
     assert session.headers[0] == {"User-Agent": "Mozilla/5.0"}
+
+
+async def test_get_podcastparser_dict_parses_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The feed is parsed in a worker thread, so a large feed does not hold the event loop."""
+    parse_threads: list[threading.Thread] = []
+    parse = podcastparser.parse
+
+    def recording_parse(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        parse_threads.append(threading.current_thread())
+        return cast("dict[str, Any]", parse(*args, **kwargs))
+
+    monkeypatch.setattr(podcastparser, "parse", recording_parse)
+    parsed_feed = await get_podcastparser_dict(
+        session=cast("aiohttp.ClientSession", _FakeFeedSession()), feed_url=FEED_URL
+    )
+    assert parsed_feed["title"] == "Feed One"
+    assert parse_threads
+    assert parse_threads[0] is not threading.main_thread()
+
+
+async def test_get_podcastparser_dict_invalid_feed_is_not_found() -> None:
+    """A feed that is not valid RSS reports the feed as not found."""
+    session = _FakeFeedSession(body=b"<html><body>not a feed</body></html>")
+    with pytest.raises(MediaNotFoundError):
+        await get_podcastparser_dict(
+            session=cast("aiohttp.ClientSession", session), feed_url=FEED_URL
+        )
 
 
 def _status_error(status: int) -> ClientResponseError:

@@ -261,7 +261,7 @@ async def test_on_show_builds_contract_launch_uri() -> None:
     await dashboards._on_show(PLAYER_ID, DashboardType.NOW_PLAYING, PLAYER_ID)
 
     dashboards.mass.dashboard.resolve_dashboard_url.assert_awaited_once_with(
-        DashboardType.NOW_PLAYING, PLAYER_ID, prefer_local=True
+        DashboardType.NOW_PLAYING, PLAYER_ID, dashboard_id=f"airplay_{PLAYER_ID}", prefer_local=True
     )
     expected = (
         "musicassistant://dashboard/show?v=1&type=now_playing"
@@ -274,12 +274,10 @@ async def test_on_show_builds_contract_launch_uri() -> None:
 
 async def test_on_show_party_launch_uri_needs_no_player() -> None:
     """A dashboard that is not player-scoped launches through the real controller route."""
-    controller = DashboardController.__new__(DashboardController)
-    controller.mass = MagicMock()
-    controller.mass.webserver.base_url = "http://192.168.1.10:8095"
-    controller.logger = MagicMock()
-    controller._dashboards = {}
-    controller._sessions = {}
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    mass.webserver.base_url = "http://192.168.1.10:8095"
+    controller = DashboardController(mass)
 
     dashboards = _make_dashboards()
     dashboards.mass.dashboard = controller
@@ -288,16 +286,22 @@ async def test_on_show_party_launch_uri_needs_no_player() -> None:
     dashboards._register(player)
     dashboard_id = f"airplay_{PLAYER_ID}"
 
-    with patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="ABC123")):
+    with (
+        patch.object(DashboardController, "_get_dashboard_code", AsyncMock(return_value="ABC123")),
+        patch("secrets.token_urlsafe", return_value="KEY"),
+    ):
         await controller.show_dashboard(dashboard_id, DashboardType.PARTY)
 
     expected = (
         "musicassistant://dashboard/show?v=1&type=party"
-        "&target=http%3A%2F%2F192.168.1.10%3A8095%3Fdashboard%3DABC123%26path%3D%252Fparty"
+        "&target=http%3A%2F%2F192.168.1.10%3A8095%3Fdashboard%3DABC123"
+        f"%26path%3D%252Fparty%253Fdashboard_id%253D{dashboard_id}%2526viewer_key%253DKEY"
         f"&dashboard_id={dashboard_id}"
     )
     player.async_launch_app.assert_awaited_once_with(expected)
-    assert controller._sessions[dashboard_id].player_id is None
+    (session,) = await controller.get_dashboard_sessions()
+    assert session.dashboard_id == dashboard_id
+    assert session.player_id is None
 
 
 async def test_on_show_wakes_before_launching() -> None:
@@ -359,11 +363,9 @@ async def test_on_hide_performs_no_device_action() -> None:
 
 async def test_launch_failure_leaves_no_controller_session() -> None:
     """A launch failure propagates through the real controller without leaving a session."""
-    controller = DashboardController.__new__(DashboardController)
-    controller.mass = MagicMock()
-    controller.logger = MagicMock()
-    controller._dashboards = {}
-    controller._sessions = {}
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.return_value = "INFO"
+    controller = DashboardController(mass)
     controller.resolve_dashboard_url = AsyncMock(  # type: ignore[method-assign]
         return_value="http://192.168.1.10:8095/?dashboard=ABC123&path=%2Fnow-playing%3Fplayer%3Dap"
     )
@@ -382,7 +384,7 @@ async def test_launch_failure_leaves_no_controller_session() -> None:
             dashboard_id, DashboardType.NOW_PLAYING, player_id=PLAYER_ID
         )
 
-    assert dashboard_id not in controller._sessions
+    assert await controller.get_dashboard_sessions() == []
 
 
 async def test_reconcile_after_unload_does_not_register() -> None:

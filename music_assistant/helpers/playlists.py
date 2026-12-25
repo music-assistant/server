@@ -7,13 +7,19 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
 
 from aiohttp import ClientTimeout, client_exceptions
-from music_assistant_models.enums import ContentType, ExternalID, ImageType, MediaType
+from music_assistant_models.enums import (
+    ContentType,
+    ExternalID,
+    ImageType,
+    MediaType,
+    ProviderType,
+)
 from music_assistant_models.errors import InvalidDataError
-from music_assistant_models.helpers import create_uri
+from music_assistant_models.helpers import create_uri, get_global_cache_value
 from music_assistant_models.media_items import (
     Artist,
     Audiobook,
@@ -30,6 +36,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 from music_assistant.helpers.external_ids import normalize_external_id
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
@@ -39,11 +46,18 @@ if TYPE_CHECKING:
     from aiohttp import StreamReader
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.music_provider import MusicProvider
 
 
 LOGGER = logging.getLogger(__name__)
 HLS_CONTENT_TYPES = ("application/vnd.apple.mpegurl",)
-PLAYLIST_CONTENT_TYPES = ("audio/x-mpegurl", "audio/x-scpls")
+# an m3u type carries a plain playlist or HLS: the playlist body tells them apart
+PLAYLIST_CONTENT_TYPES = (
+    "audio/x-mpegurl",
+    "audio/mpegurl",
+    "application/x-mpegurl",
+    "audio/x-scpls",
+)
 FIELD_SEPARATOR = "||"
 # every character str.splitlines() treats as a line boundary: one of these inside a
 # title, name or path splits the entry over two lines, and the tail is read back as a
@@ -730,9 +744,16 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             prov = mass.get_provider(prov_info.instance_id)
         if not prov:
             prov = mass.get_provider(prov_info.domain)
-            # item ids can differ per instance, so don't move this one onto an
-            # instance that has its own line in this entry
-            if prov and prov.instance_id in loaded_instances:
+            # item ids can differ per instance, so don't move this one onto an instance that
+            # has its own line in this entry, nor onto another file source unless it is the only one
+            if prov and (
+                prov.instance_id in loaded_instances
+                or (
+                    prov.type == ProviderType.MUSIC
+                    and not cast("MusicProvider", prov).is_streaming_provider
+                    and _count_configured_sources(mass, prov.domain) > 1
+                )
+            ):
                 prov = None
         audio_format = AudioFormat(
             content_type=ContentType.try_parse(prov_info.content_type),
@@ -750,6 +771,13 @@ def _resolve_provider_mappings(item: PlaylistItem, mass: MusicAssistant) -> set[
             )
         )
     return provider_mappings
+
+
+def _count_configured_sources(mass: MusicAssistant, domain: str) -> int:
+    """Return how many provider instances of the domain are configured, loaded or not."""
+    return sum(
+        conf.get("domain") == domain for conf in mass.config.get(CONF_PROVIDERS, {}).values()
+    )
 
 
 def _builtin_fallback_mappings(path: str, mass: MusicAssistant) -> set[ProviderMapping]:
@@ -778,6 +806,21 @@ def _collect_external_ids(metadata: dict[str, str]) -> set[tuple[ExternalID, str
     return external_ids
 
 
+def _artist_provider(info: ArtistInfo, item_provider: str, mass: MusicAssistant) -> str:
+    """Return the provider instance or domain an entry's artist is on."""
+    artist_provider = info.provider_domain or item_provider
+    provider = mass.get_provider(artist_provider, return_unavailable=True)
+    if (
+        provider
+        and provider.type == ProviderType.MUSIC
+        and cast("MusicProvider", provider).is_streaming_provider
+    ):
+        # accounts of a streaming service share its catalog, so an artist has the same uri
+        # in the entries of each of them
+        return provider.domain
+    return artist_provider
+
+
 def _construct_track(
     item: PlaylistItem,
     metadata: dict[str, str],
@@ -792,7 +835,7 @@ def _construct_track(
     """Construct a Track from playlist item data, including artists and album."""
     artists: UniqueList[Artist | ItemMapping] = UniqueList()
     for artist_info in item.artists:
-        artist_provider = artist_info.provider_domain or item_provider
+        artist_provider = _artist_provider(artist_info, item_provider, mass)
         artist_item_id = artist_info.item_id or artist_info.name
         artists.append(
             ItemMapping(
@@ -814,11 +857,13 @@ def _construct_track(
         ):
             album_provider = item.album.provider_domain
         album_item_id = item.album.item_id or item.album.name
+        album_year = metadata.get("album_year", "")
         album_mapping = ItemMapping(
             item_id=album_item_id,
             provider=album_provider,
             name=item.album.name,
             version=item.album.version,
+            year=int(album_year) if album_year.isdecimal() else None,
             media_type=MediaType.ALBUM,
         )
     track = Track(
@@ -871,6 +916,25 @@ def _select_provider_mapping(
     )
 
 
+def _reference_provider(
+    full_item: MediaItem, provider: str, preferred_instance: str | None
+) -> tuple[str, str]:
+    """Return the domain and instance to serialize for a reference without mappings of its own."""
+    # an account of a streaming service is found among the mappings of the item that holds the
+    # reference; a local source is only known by its instance, as no other one has its items
+    streaming = cast("set[str]", get_global_cache_value("streaming_providers") or set())
+    mapping = _select_provider_mapping(
+        {
+            mapping
+            for mapping in full_item.provider_mappings
+            if mapping.provider_domain in streaming
+            and provider in (mapping.provider_instance, mapping.provider_domain)
+        },
+        preferred_instance,
+    )
+    return (mapping.provider_domain, mapping.provider_instance) if mapping else (provider, provider)
+
+
 def collect_artist_infos(
     full_item: MediaItem, preferred_instance: str | None = None
 ) -> list[ArtistInfo]:
@@ -892,9 +956,10 @@ def collect_artist_infos(
             a_item_id = mapping.item_id
             a_instance = mapping.provider_instance
         else:
-            a_domain = artist.provider
+            a_domain, a_instance = _reference_provider(
+                full_item, artist.provider, preferred_instance
+            )
             a_item_id = artist.item_id
-            a_instance = artist.provider
         artist_infos.append(
             ArtistInfo(
                 name=artist.name,
@@ -926,9 +991,8 @@ def collect_album_info(
         al_item_id = mapping.item_id
         al_instance = mapping.provider_instance
     else:
-        al_domain = album.provider
+        al_domain, al_instance = _reference_provider(full_item, album.provider, preferred_instance)
         al_item_id = album.item_id
-        al_instance = album.provider
     return AlbumInfo(
         name=album.name,
         provider_domain=al_domain,
@@ -1007,6 +1071,8 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
         )
     if full_item.version:
         metadata["version"] = full_item.version
+    if isinstance(full_item, Track) and full_item.album and full_item.album.year:
+        metadata["album_year"] = str(full_item.album.year)
     if isrc := _unambiguous_external_id(full_item, ExternalID.ISRC):
         metadata["isrc"] = isrc
     if mbid := _unambiguous_external_id(full_item, ExternalID.MB_RECORDING):
@@ -1068,7 +1134,7 @@ def media_item_to_playlist_item(full_item: MediaItem) -> PlaylistItem:
     return PlaylistItem(
         path=primary_uri,
         title=title,
-        length=str(duration) if duration else None,
+        length=str(round(duration)) if duration else None,
         metadata=metadata,
         providers=prov_infos,
         images=images,
@@ -1142,7 +1208,8 @@ def _parse_extprov_line(line: str) -> ProviderMappingInfo | None:
             item_id=parts[1],
             instance_id=parts[2] if len(parts) > 2 else "",
             content_type=parts[3] if len(parts) > 3 else "",
-            sample_rate=int(parts[4]) if len(parts) > 4 and parts[4] else 0,
+            # older versions wrote a 44.1 kHz Qobuz rate as 44100.0
+            sample_rate=int(float(parts[4])) if len(parts) > 4 and parts[4] else 0,
             bit_depth=int(parts[5]) if len(parts) > 5 and parts[5] else 0,
             bit_rate=int(parts[6]) if len(parts) > 6 and parts[6] else 0,
         )

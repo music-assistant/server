@@ -6,9 +6,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import AudioError, MediaNotFoundError
 
 from music_assistant.providers.apple_music.streaming import (
+    EXPLICIT_CONTENT_RESTRICTED_HINT,
     AppleMusicStreamingManager,
     LicenseRefusedError,
 )
@@ -22,7 +23,7 @@ KEY_URI = "data:;base64,AAAAABep6CkAHStsI7gv/Q=="
 
 def _manager(monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any]) -> tuple[Any, MagicMock]:
     """Return a streaming manager whose license server gives the given answer."""
-    provider: Any = MagicMock(_music_app_token="app", _music_user_token="user")
+    provider: Any = MagicMock(music_app_token="app", music_user_token="user")
     response = MagicMock()
     response.json = AsyncMock(return_value=answer)
     provider.mass.http_session.post.return_value.__aenter__.return_value = response
@@ -162,6 +163,8 @@ async def test_library_track_with_key_server_uses_the_widevine_path() -> None:
     assert result.audio_format.content_type is ContentType.MP4
     # the cbcp256 asset at index 0 is FairPlay and has no usable key
     assert result.path == CTRP_URL
+    # without it ffmpeg fetches every fragment before the first output (support#7205)
+    assert result.extra_input_args == ["-fflags", "+ignidx"]
 
 
 async def test_library_track_is_licensed_under_the_purchase_adam_id() -> None:
@@ -184,6 +187,22 @@ async def test_catalog_track_still_licenses_under_its_own_id() -> None:
     assert get_content_key.await_args.args[2]["adamId"] == "1193701326"
 
 
+@pytest.mark.parametrize(
+    ("item_id", "is_library"), [("i.RBrMkdLF1QrMdE2", True), ("1719868224", False)]
+)
+async def test_the_license_request_says_whether_the_song_is_a_library_song(
+    item_id: str, is_library: bool
+) -> None:
+    """Apple refuses a library song whose catalog version was replaced unless isLibrary is set."""
+    # webPlayback answers the library song with the catalog ID Apple withdrew as songId
+    manager, get_content_key = _stream_manager(_metadata(key_server=True, song_id="1719868224"))
+
+    await manager.get_stream_details(item_id)
+
+    assert get_content_key.await_args is not None
+    assert get_content_key.await_args.args[2]["isLibrary"] is is_library
+
+
 async def test_library_track_without_key_server_is_served_clear() -> None:
     """Uploads and iTunes Match carry no key server and play without decryption."""
     manager, get_content_key = _stream_manager(_metadata(key_server=False))
@@ -203,3 +222,43 @@ async def test_missing_cdm_files_raise_for_an_encrypted_library_track() -> None:
 
     with pytest.raises(MediaNotFoundError):
         await manager.get_stream_details("i.AWPNG58CL3m51X")
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ({"failureType": "3061", "customerMessage": "Not allowed."}, "Not allowed."),
+        ({"failureType": "3061"}, "no reason given"),
+    ],
+)
+async def test_a_refused_song_names_apple_s_failure_type(
+    monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], reason: str
+) -> None:
+    """The error carries Apple's failure type and message, so the log shows why."""
+    manager, _ = _manager(monkeypatch, answer)
+
+    with pytest.raises(MediaNotFoundError) as err:
+        await manager._fetch_song_stream_metadata("1862804005")
+
+    assert str(err.value) == f"Apple Music refused song 1862804005 (failure type 3061): {reason}"
+
+
+async def test_an_explicit_content_restriction_tells_the_user_what_to_do(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The song exists, so it is an AudioError (kept available) that names the fix."""
+    apple_message = (
+        "To play this item, go to iTunes or your mobile device settings and remove "
+        "the explicit content restriction for Apple Music."
+    )
+    manager, _ = _manager(monkeypatch, {"failureType": "3082", "customerMessage": apple_message})
+
+    with pytest.raises(AudioError) as err:
+        await manager._fetch_song_stream_metadata("1862804005")
+
+    assert str(err.value) == (
+        f"Apple Music refused song 1862804005 (failure type 3082): {apple_message} "
+        f"{EXPLICIT_CONTENT_RESTRICTED_HINT}"
+    )
+    # an account restriction does not clear on a retry
+    assert manager.provider.mass.http_session.post.call_count == 1

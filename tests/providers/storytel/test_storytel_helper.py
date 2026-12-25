@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from music_assistant.providers.storytel.constants import URL_FRONTPAGE
 from music_assistant.providers.storytel.storytel_helper import StorytelAuth, StorytelHelper
 
 
@@ -257,3 +258,36 @@ async def test_revalidate_account_keeps_selection_when_still_fully_available(
     )
     await helper.revalidate_account()
     assert helper.languages == {"Swedish": "sv"}
+
+
+async def test_only_the_personal_recommendations_are_enabled_by_default(
+    helper: StorytelHelper,
+) -> None:
+    """The personal recommendations row is on by default, the podcast recommendations off."""
+    pages = {
+        URL_FRONTPAGE: {
+            "chips": [
+                {"id": "frontpage", "url": "https://frontpage"},
+                {"id": "podcasts", "url": "https://podcasts"},
+            ]
+        },
+        "https://frontpage": {
+            "contentBlocks": [{"id": "personal-recommendations_1", "items": [{}]}]
+        },
+        "https://podcasts": {
+            "contentBlocks": [{"id": "algorithmic-podcasts-for-you", "items": [{}]}]
+        },
+    }
+    helper._fetch_explore_page = AsyncMock(  # type: ignore[method-assign]
+        side_effect=lambda url: pages[url.split("?")[0]]
+    )
+    helper._parse_recommendation_items = AsyncMock(  # type: ignore[method-assign]
+        return_value=[MagicMock()]
+    )
+
+    folders = await helper.get_recommendations()
+
+    assert {folder.item_id: folder.enabled_by_default for folder in folders} == {
+        "storytel--test_recommendations": True,
+        "storytel--test_podcast_recommendations": False,
+    }

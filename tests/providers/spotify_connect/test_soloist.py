@@ -44,7 +44,10 @@ if TYPE_CHECKING:
 _CDN_URL = "https://soloist-builds.spotifycdn.com/soloist_release_{arch}.tar.gz"
 # build timestamp relative to now so the fake build never ages past the 90-day expiry
 _VERSION_OUTPUT = (
-    f"soloist version 1.2.3\nbuild {datetime.now(tz=UTC):%Y-%m-%dT%H:%M:%SZ} linux/x86_64"
+    f"soloist version 2.0.0.38\nbuild {datetime.now(tz=UTC):%Y-%m-%dT%H:%M:%SZ} linux/x86_64"
+).encode()
+_OUTDATED_VERSION_OUTPUT = (
+    f"soloist version 1.3.10.43\nbuild {datetime.now(tz=UTC):%Y-%m-%dT%H:%M:%SZ} linux/x86_64"
 ).encode()
 
 
@@ -184,6 +187,8 @@ async def _fake_check_output(*args: str, **_kwargs: Any) -> tuple[int, bytes]:
         return (10, b"soloist build expired")
     if b"BROKEN" in content:
         return (1, b"crash")
+    if b"OUTDATED" in content:
+        return (0, _OUTDATED_VERSION_OUTPUT)
     return (0, _VERSION_OUTPUT)
 
 
@@ -476,6 +481,55 @@ async def test_refresh_skipped_when_etag_unchanged(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("linux_platform", "fake_version_cmd")
+async def test_young_install_not_checked_for_updates(tmp_path: Path) -> None:
+    """A young build at or above the minimum version is kept without asking the CDN."""
+    archive = _build_archive(tmp_path / "a.tar.gz", {"soloist": _elf_binary("x86_64")})
+    manager, session = _make_manager(tmp_path, _serve_archive(archive, etag='"v1"'))
+    await manager.ensure_binary(consent=True)
+    session.requests.clear()
+
+    await manager.ensure_fresh(consent=True)
+
+    assert session.requests == []
+
+
+@pytest.mark.usefixtures("linux_platform", "fake_version_cmd")
+async def test_outdated_version_replaced_while_young(tmp_path: Path) -> None:
+    """A build older than the minimum version is replaced without waiting for its age."""
+    outdated = _build_archive(
+        tmp_path / "a.tar.gz", {"soloist": _elf_binary("x86_64", marker=b"OUTDATED")}
+    )
+    current = _build_archive(
+        tmp_path / "b.tar.gz", {"soloist": _elf_binary("x86_64", marker=b"GOOD-BUILD-B")}
+    )
+    manager, session = _make_manager(tmp_path, _serve_archive(outdated, etag='"v1"'))
+    await manager.ensure_binary(consent=True)
+    assert manager.diagnostics()["version"] == "1.3.10.43"
+    session.handler = _serve_archive(current, etag='"v2"')
+
+    path = await manager.ensure_fresh(consent=True)
+
+    assert b"GOOD-BUILD-B" in path.read_bytes()
+    assert manager.diagnostics()["version"] == "2.0.0.38"
+
+
+@pytest.mark.parametrize(
+    ("version", "outdated"),
+    [
+        ("1.3.10.43", True),
+        ("1.4.0", True),
+        ("2.0", False),
+        ("2.0.0.38", False),
+        ("10.1", False),
+        (None, False),
+    ],
+)
+def test_below_min_version(version: str | None, outdated: bool) -> None:
+    """Only a known version under the minimum counts as outdated, compared numerically."""
+    assert soloist._below_min_version(version) is outdated
+
+
+@pytest.mark.usefixtures("linux_platform", "fake_version_cmd")
 async def test_offline_refresh_returns_valid_binary(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -571,7 +625,7 @@ async def test_diagnostics_contains_no_secrets(tmp_path: Path) -> None:
     assert diag["installed"] is True
     assert diag["sha256"] == hashlib.sha256(archive).hexdigest()
     assert diag["etag"] == '"v1"'
-    assert diag["version"] == "1.2.3"
+    assert diag["version"] == "2.0.0.38"
     assert diag["expires_at"] == pytest.approx(diag["build_timestamp"] + 90 * 24 * 3600)
 
 

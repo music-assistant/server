@@ -46,5 +46,12 @@
   },
   "manifest": {
     "description": "Stream radio shows, news, and podcasts from ARD Sounds (Germany’s public broadcaster)."
+  },
+  "media": {
+    "folder": {
+      "categories": {
+        "name": "Categories"
+      }
+    }
   }
 }

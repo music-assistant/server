@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -47,9 +48,15 @@ from .constants import (
     CATALOGUE_CACHE_SECONDS,
     CHANNELS_CACHE_SECONDS,
     CLIPS_URL,
+    COUNTRY_CANADA,
+    COUNTRY_PARAM,
+    DEFAULT_HEADERS,
     DEFAULT_IMAGE_URL,
     FREE_TIER,
-    IMAGE_HEADERS,
+    GEOFENCE_CACHE_SECONDS,
+    GEOFENCE_PATTERN,
+    GEOFENCE_RETRY_SECONDS,
+    GEOFENCE_URL,
     MAX_PAGES,
     NOW_PLAYING_CACHE_SECONDS,
     PAGE_SIZE,
@@ -85,6 +92,7 @@ class CBCListenProvider(MusicProvider):
 
     throttler: ThrottlerManager
     _playlog_dates: dict[tuple[int, str, int, int], int | None]
+    _geofence_failed_at: float | None = None
 
     @property
     def max_concurrent_streams(self) -> None:
@@ -247,7 +255,7 @@ class CBCListenProvider(MusicProvider):
         """Return raw image bytes for ``url``, or ``None`` on a 4xx/5xx HTTP status."""
         try:
             async with self.mass.http_session.get(
-                url, headers=IMAGE_HEADERS, timeout=API_TIMEOUT
+                url, headers=DEFAULT_HEADERS, timeout=API_TIMEOUT
             ) as response:
                 if response.status >= HTTPStatus.BAD_REQUEST:
                     return None
@@ -397,12 +405,73 @@ class CBCListenProvider(MusicProvider):
         data = await self._get_data(url)
         return [CBCTrack.from_dict(item) for item in data]
 
+    async def _is_in_canada(self) -> bool:
+        """Return whether CBC Listen places this server in Canada."""
+        failed_at = self._geofence_failed_at
+        if failed_at is not None and time.monotonic() - failed_at < GEOFENCE_RETRY_SECONDS:
+            return False
+        try:
+            in_canada = await self._get_geofence()
+        except (ProviderUnavailableError, RetriesExhausted) as err:
+            self.logger.debug("Could not read the CBC Listen geofence: %s", err)
+            self._geofence_failed_at = time.monotonic()
+            return False
+        self._geofence_failed_at = None
+        return in_canada
+
+    @use_cache(GEOFENCE_CACHE_SECONDS, allow_bypass=False)
+    async def _get_geofence(self) -> bool:
+        """Return the geofence verdict CBC Listen hands to its own web player."""
+        match = GEOFENCE_PATTERN.search(await self._get_page(GEOFENCE_URL))
+        if match is None:
+            raise ProviderUnavailableError(f"No geofence state found at {GEOFENCE_URL}")
+        return match.group(1) == "true"
+
     @throttle_with_retries
-    async def _get_data(self, url: str) -> Any:
-        """Return the data payload at a URL of the CBC Listen API."""
+    async def _get_page(self, url: str) -> str:
+        """Return the HTML of a CBC Listen web page."""
         try:
             async with self.mass.http_session.get(
-                url, headers=API_HEADERS, timeout=API_TIMEOUT
+                url, headers=DEFAULT_HEADERS, timeout=API_TIMEOUT
+            ) as response:
+                if response.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    raise RateLimited(
+                        f"CBC Listen is rate limiting {url}",
+                        backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                    )
+                if response.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+                    raise ResourceTemporarilyUnavailable(
+                        f"CBC Listen server error {response.status} at {url}",
+                        backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                    )
+                if response.status >= HTTPStatus.BAD_REQUEST:
+                    raise ProviderUnavailableError(
+                        f"CBC Listen rejected {url} with status {response.status}"
+                    )
+                return await response.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise ResourceTemporarilyUnavailable(f"Could not load {url}: {err!r}") from err
+
+    async def _get_data(self, url: str) -> Any:
+        """Return the data payload at a URL of the CBC Listen API."""
+        # Mark the request the way the CBC Listen web player does for a listener in Canada.
+        # Without the marker the API answers as it does abroad and leaves Canada-only shows
+        # without episodes; the marker is only ever sent when CBC itself reports Canada.
+        params = {COUNTRY_PARAM: COUNTRY_CANADA} if await self._is_in_canada() else None
+        return await self._get_json(url, params)
+
+    @throttle_with_retries
+    async def _get_json(self, url: str, params: dict[str, str] | None) -> Any:
+        """
+        Return the data payload of a CBC Listen API request.
+
+        :param url: API URL to fetch.
+        :param params: Extra query parameters to send, if any.
+        """
+        kwargs: dict[str, Any] = {"params": params} if params else {}
+        try:
+            async with self.mass.http_session.get(
+                url, headers=API_HEADERS, timeout=API_TIMEOUT, **kwargs
             ) as response:
                 if response.status in (HTTPStatus.NOT_FOUND, HTTPStatus.BAD_REQUEST):
                     raise MediaNotFoundError(f"CBC Listen has nothing at {url}")

@@ -14,6 +14,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.helpers import CompareState
@@ -28,7 +29,7 @@ def _controller() -> PlayerQueuesController:
         QueueItem(queue_id=QUEUE_ID, queue_item_id=item_id, name=item_id, duration=240)
         for item_id in ("a", "b", "c")
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.streams.is_smart_fades_active.return_value = False
@@ -51,6 +52,7 @@ def _controller() -> PlayerQueuesController:
         PlayLogEntry("a", seconds_streamed=FIRST_TRACK_STREAMED),
         PlayLogEntry("b"),
     ]
+    queue_data.session_id = "session"
     ctrl._queue_data = {QUEUE_ID: queue_data}
     return ctrl
 
@@ -77,6 +79,7 @@ def _player(
         name="P",
         available=True,
         playback_state=state,
+        fake_paused=False,
         active_source=QUEUE_ID,
         corrected_elapsed_time=stream_elapsed,
         group_members=[],
@@ -103,6 +106,16 @@ def test_jump_within_the_same_track_keeps_it() -> None:
     queue = ctrl._queue_data[QUEUE_ID].queue
     assert queue.current_index == 1
     assert queue.elapsed_time == pytest.approx(30)
+
+
+def test_jump_into_a_track_takes_its_playback_speed() -> None:
+    """A jump into a track played at another speed gives the queue that track's speed."""
+    ctrl = _controller()
+    ctrl._queue_data[QUEUE_ID].items[0].extra_attributes["playback_speed"] = 1.5
+    ctrl.on_player_elapsed_time_corrected(_player(PlaybackState.PLAYING, 150))
+    queue = ctrl._queue_data[QUEUE_ID].queue
+    assert queue.current_index == 0
+    assert queue.playback_speed == 1.5
 
 
 def test_paused_player_position_does_not_move_the_queue() -> None:

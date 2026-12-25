@@ -14,6 +14,7 @@ from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import Artist, ProviderMapping, UniqueList
 
 from music_assistant.constants import DB_TABLE_FAVORITES
+from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.favorites import PENDING_USER_ID
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -406,3 +407,11 @@ async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks
             favorites[user_id] = playing.favorite
 
     assert favorites == {USER_A: True, USER_B: None}
+
+
+@pytest.mark.parametrize(
+    "method", ["set_item_favorite", "add_item_to_favorites", "remove_item_from_favorites"]
+)
+async def test_the_commands_accept_a_user(method: str) -> None:
+    """Home Assistant can set favorites as one of its users."""
+    assert getattr(getattr(MusicController, method), "api_allow_impersonation", False)

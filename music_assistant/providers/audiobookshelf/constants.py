@@ -34,6 +34,9 @@ CONF_HIDE_EMPTY_PODCASTS = "hide_empty_podcasts"
 CACHE_CATEGORY_LIBRARIES = 0
 CACHE_KEY_LIBRARIES = "libraries"
 
+# lets one pass over the library share the user's progress; cleared on every progress change
+MEDIA_PROGRESS_CACHE_SECONDS = 60
+
 # abs emits user_updated on every progress patch, so let a burst settle first
 USER_UPDATED_DEBOUNCE_SECONDS = 5
 
@@ -101,6 +104,11 @@ ABS_SHELF_ID_ICONS: dict[str, str] = {
     AbsShelfId.NEWEST_EPISODES: "mdi-plus-box-multiple-outline",
     AbsShelfId.DISCOVER: "mdi-magnify",
 }
+
+# shelves shown on the home screen by default, the others are off until the user turns them on
+ABS_SHELF_IDS_ENABLED_BY_DEFAULT: frozenset[str] = frozenset(
+    {AbsShelfId.CONTINUE_SERIES, AbsShelfId.RECENTLY_ADDED}
+)
 
 # for some keys there already is a good MA variant
 # note: recommendation keys are in a subdict

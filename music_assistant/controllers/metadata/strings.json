@@ -10,7 +10,7 @@
     },
     "link_providers_via_musicbrainz": {
       "label": "Link items to your other music services through MusicBrainz",
-      "description": "Use the links MusicBrainz keeps to find the artists, albums and tracks of your library on your other music services, instead of searching each service for them.\n\nWhen enabled, a background task works through your library in small batches, right after a library sync and once every hour, and items are also linked whenever their metadata is refreshed. Identifying items on MusicBrainz itself still happens on every metadata refresh, as the other metadata sources rely on it, so items refreshed while this was disabled are linked at their next metadata refresh."
+      "description": "Use the links MusicBrainz keeps to find the artists, albums and tracks of your library on your other music services, instead of searching each service for them. This runs in the background, after a library sync and once every hour."
     },
     "prefer_local_genres": {
       "label": "Use local genre metadata only when available",
@@ -30,7 +30,6 @@
     "scan_missing_metadata": "Scan missing metadata",
     "refresh_playlist_metadata": "Refresh playlist metadata",
     "cleanup_thumbnail_cache": "Cleanup thumbnail cache",
-    "reconcile_duplicate_albums": "Reconcile duplicate albums",
     "link_library_to_musicbrainz": "Link library to MusicBrainz",
     "link_artist_to_music_services": "Link {0} to your music services"
   },

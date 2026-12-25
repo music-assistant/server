@@ -88,7 +88,7 @@ async def test_get_my_wave_playlist_is_dynamic() -> None:
 
 
 @pytest.mark.asyncio
-async def test_browse_root_exposes_my_wave_as_playlist() -> None:
+async def test_browse_my_waves_hub_exposes_my_wave_as_playlist() -> None:
     """Playing My Wave from Browse preserves the dynamic playlist as the queue source."""
     provider = Mock(spec=YandexMusicProvider)
     provider.instance_id = "yandex_music_instance"
@@ -102,7 +102,7 @@ async def test_browse_root_exposes_my_wave_as_playlist() -> None:
     provider.get_playlist = AsyncMock(return_value=my_wave)
 
     provider._browse_router = _BrowseRouter(provider)
-    items = await YandexMusicProvider.browse(provider, f"{provider.instance_id}://")
+    items = await YandexMusicProvider.browse(provider, f"{provider.instance_id}://my_waves_hub")
 
     assert isinstance(items[0], Playlist)
     assert items[0].is_dynamic is True

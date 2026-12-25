@@ -11,13 +11,26 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientConnectorCertificateError, ClientConnectorSSLError
-from libopensonic.errors import DataNotFoundError
+from libopensonic.errors import DataNotFoundError, SonicError
 from libopensonic.media import PodcastChannel
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
-from music_assistant_models.errors import LoginFailed, MediaNotFoundError
+from music_assistant_models.errors import LoginFailed, MediaNotFoundError, MusicAssistantError
 
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.providers.opensubsonic.parsers import EP_CHAN_SEP
 from music_assistant.providers.opensubsonic.sonic_provider import CONF_BASE_URL, OpenSonicProvider
+
+
+async def test_resolve_image_translates_subsonic_error(provider: OpenSonicProvider) -> None:
+    """Artwork callers can handle a server error without depending on libopensonic."""
+    provider.conn = Mock()
+    error = SonicError("cover endpoint failed")
+    provider.conn.get_cover_art = AsyncMock(side_effect=error)
+
+    with pytest.raises(MusicAssistantError, match="could not retrieve cover art") as exc:
+        await provider.resolve_image("cover-id")
+
+    assert exc.value.__cause__ is error
 
 
 def _make_task_capturer() -> tuple[list[asyncio.Future[Any]], Mock]:
@@ -243,7 +256,7 @@ async def test_get_library_radios_returns_parsed_radios(provider: OpenSonicProvi
     provider.conn = Mock()
     provider.conn.get_internet_radio_stations = AsyncMock(return_value=[radio_station])
 
-    radios = [radio async for radio in provider.get_library_radios()]
+    radios = await collect_cooperatively(provider.get_library_radios())
 
     assert len(radios) == 1
     assert radios[0].item_id == "radio-1"
@@ -481,6 +494,7 @@ async def test_search_avoids_per_track_lyrics_fetch(
     provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Searching must not fetch lyrics per hit (avoids N+1 requests)."""
+    provider._music_folder_id = 1
     answer = Mock()
     answer.artist = None
     answer.album = None
@@ -501,9 +515,66 @@ async def test_search_avoids_per_track_lyrics_fetch(
     await asyncio.gather(*tasks)
 
     assert len(result.tracks) == 3
-    provider.conn.search3.assert_awaited_once()
+    provider.conn.search3.assert_awaited_once_with(
+        query="query",
+        artist_count=0,
+        artist_offset=0,
+        album_count=0,
+        album_offset=0,
+        song_count=3,
+        song_offset=0,
+        music_folder_id=1,
+    )
     provider.conn.get_lyrics.assert_not_awaited()
     provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_library_requests_use_music_folder(provider: OpenSonicProvider) -> None:
+    """Library listing requests include the configured music folder."""
+    provider._music_folder_id = 1
+    provider.conn = Mock()
+    provider.conn.get_artists = AsyncMock(return_value=Mock(index=[]))
+    provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
+    provider.conn.get_album_list2 = AsyncMock(return_value=[])
+    provider.conn.search3 = AsyncMock(return_value=Mock(song=[]))
+
+    await collect_cooperatively(provider.get_library_artists())
+    await collect_cooperatively(provider.get_library_albums())
+    await collect_cooperatively(provider.get_library_tracks())
+
+    provider.conn.get_artists.assert_awaited_once_with(music_folder_id="1")
+    provider.conn.get_indexes.assert_not_awaited()
+    provider.conn.get_album_list2.assert_awaited_once_with(
+        ltype="alphabeticalByArtist",
+        size=provider._pagination_size,
+        offset=0,
+        music_folder_id=1,
+    )
+    provider.conn.search3.assert_awaited_once_with(
+        query="",
+        artist_count=0,
+        album_count=0,
+        song_offset=0,
+        song_count=provider._pagination_size,
+        music_folder_id=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_library_artists_without_music_folder_use_get_artists(
+    provider: OpenSonicProvider,
+) -> None:
+    """The default artist listing uses the artist API."""
+    provider._music_folder_id = None
+    provider.conn = Mock()
+    provider.conn.get_indexes = AsyncMock(return_value=Mock(index=[]))
+    provider.conn.get_artists = AsyncMock(return_value=Mock(index=[]))
+
+    await collect_cooperatively(provider.get_library_artists())
+
+    provider.conn.get_indexes.assert_not_awaited()
+    provider.conn.get_artists.assert_awaited_once_with(music_folder_id=None)
 
 
 @pytest.mark.asyncio
@@ -534,6 +605,70 @@ async def test_get_artist_toptracks_avoids_per_track_lyrics_fetch(
     provider.conn.get_lyrics_by_song_id.assert_not_awaited()
 
 
+# ---------------------------------------------------------------------------
+# get_library_tracks / get_album_tracks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_library_tracks_avoids_per_track_lyrics_fetch(
+    provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A library sync must not fetch lyrics per track (avoids N+1 requests)."""
+    songs = [_make_sonic_item(item_id=f"tr-{i}") for i in range(3)]
+    for song in songs:
+        song.album_id = "al-1"
+    first_page = Mock(song=songs)
+    last_page = Mock(song=[])
+
+    provider.conn = Mock()
+    provider.conn.search3 = AsyncMock(side_effect=[first_page, last_page])
+    provider.conn.get_lyrics = AsyncMock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock()
+    get_album = AsyncMock(return_value=Mock(item_id="al-1"))
+    monkeypatch.setattr(provider, "get_album", get_album)
+    monkeypatch.setattr(
+        "music_assistant.providers.opensubsonic.sonic_provider.parse_track",
+        _parse_track_stub,
+    )
+
+    result = await collect_cooperatively(provider.get_library_tracks())
+
+    assert len(result) == 3
+    assert provider.conn.search3.await_count == 2
+    get_album.assert_awaited_once_with(prov_album_id="al-1")
+    provider.conn.get_lyrics.assert_not_awaited()
+    provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_album_tracks_avoids_per_track_lyrics_fetch(
+    provider: OpenSonicProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing an album's tracks must not fetch lyrics per track."""
+    sonic_album = Mock()
+    sonic_album.song = [_make_sonic_item(item_id=f"tr-{i}") for i in range(3)]
+
+    provider.conn = Mock()
+    provider.conn.get_album = AsyncMock(return_value=sonic_album)
+    provider.conn.get_lyrics = AsyncMock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock()
+
+    tasks = _force_cache_miss(provider)
+    monkeypatch.setattr(
+        "music_assistant.providers.opensubsonic.sonic_provider.parse_track",
+        _parse_track_stub,
+    )
+
+    result = await provider.get_album_tracks("al-1")
+    await asyncio.gather(*tasks)
+
+    assert len(result) == 3
+    provider.conn.get_album.assert_awaited_once_with("al-1")
+    provider.conn.get_lyrics.assert_not_awaited()
+    provider.conn.get_lyrics_by_song_id.assert_not_awaited()
+
+
 async def test_podcast_episodes_positioned_by_publish_date(provider: OpenSonicProvider) -> None:
     """The newest episode gets the highest position, whatever order the server lists them in."""
     fixture = pathlib.Path(__file__).parent / "fixtures" / "podcasts" / "gonic-sample.podcast.json"
@@ -542,7 +677,7 @@ async def test_podcast_episodes_positioned_by_publish_date(provider: OpenSonicPr
     provider.conn = Mock()
     provider.conn.get_podcasts = AsyncMock(return_value=[channel])
 
-    episodes = [ep async for ep in provider.get_podcast_episodes("chan-1")]
+    episodes = await collect_cooperatively(provider.get_podcast_episodes("chan-1"))
 
     # the fixture lists newest-first, so the positions run the other way
     positions = {ep.item_id.split(EP_CHAN_SEP)[1]: ep.position for ep in episodes}

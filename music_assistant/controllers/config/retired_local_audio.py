@@ -13,7 +13,7 @@ library and cache databases, so this runs from `MusicAssistant.start()` once the
 controllers are up - and before the providers load, so the tombstone never gets the chance
 to record an INCOMPATIBLE status.
 
-TODO: remove after 2.11 release
+TODO: remove once direct upgrades from 2.9 and earlier are unsupported
 """
 
 from __future__ import annotations
@@ -136,12 +136,17 @@ async def _find_playback_evidence(mass: MusicAssistant, player_ids: list[str]) -
     :param player_ids: The player ids to look for evidence of playback of.
     """
     # playback from before the stubs were promoted is still keyed to the universal
-    # player that wrapped them, which is not the player_id its settings ended up on
+    # player that wrapped them, which is not the player_id its settings ended up on; a
+    # queue with an id of its own has its saved queue moved there at the start
     queue_ids = list(
         dict.fromkeys(
             queue_id
             for player_id in player_ids
-            for queue_id in (player_id, _legacy_universal_player_id(player_id))
+            for queue_id in (
+                player_id,
+                _legacy_universal_player_id(player_id),
+                mass.player_queues.queue_id_for(player_id),
+            )
         )
     )
     if not queue_ids:

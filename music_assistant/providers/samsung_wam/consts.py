@@ -9,6 +9,7 @@ MANUFACTURER_NAME = "Samsung"
 COMMAND_RETRY_ATTEMPTS = 3
 COMMAND_RETRY_BACKOFF = 1.0
 
+# no ENQUEUE, so a queue plays in flow mode: native gapless queueing is unsupported
 PLAYER_FEATURES_BASE = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.PAUSE,

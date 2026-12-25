@@ -4,17 +4,18 @@ Tests for the Spotify provider's playback backend selection and wiring.
 The playback backend is an explicit per-instance choice stored in setup_data:
 configs predating the choice (key unset) must stay on librespot, "soloist"
 selects the Soloist backend. The concurrency budget (three librespot
-fetches, one soloist run) and librespot's URI translation are locked down here
-as well.
+fetches, one soloist run), librespot's URI translation and its response to
+refused audio keys are locked down here as well.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.errors import AudioError, LoginFailed
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
@@ -27,12 +28,13 @@ from music_assistant.providers.spotify.constants import (
     CONF_PLAYBACK_BACKEND,
     CONF_SPOTIFY_NORMALIZATION,
 )
+from music_assistant.providers.spotify.parsers import parse_album, parse_track
 from music_assistant.providers.spotify.provider import SpotifyProvider
 from music_assistant.providers.spotify_connect.base import AUDIO_QUALITY_LOSSLESS
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Collection
     from pathlib import Path
 
 
@@ -199,6 +201,39 @@ def test_librespot_hands_over_the_source_untouched() -> None:
     assert fmt.bit_rate == 320
 
 
+@pytest.mark.parametrize(
+    ("setup_data", "quality", "lossless"),
+    [
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, None, True),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, AUDIO_QUALITY_LOSSLESS, True),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}, "high", False),
+        ({CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}, AUDIO_QUALITY_LOSSLESS, False),
+        ({}, None, False),
+    ],
+)
+def test_tracks_and_albums_are_listed_at_the_quality_they_play_at(
+    setup_data: dict[str, Any], quality: str | None, lossless: bool
+) -> None:
+    """Soloist at the lossless quality lists music as CD-quality FLAC, else as Ogg 320."""
+    prov = _make_provider(setup_data)
+    cast("MagicMock", prov.config).get_value = MagicMock(return_value=quality)
+    expected = (
+        AudioFormat(
+            content_type=ContentType.FLAC,
+            codec_type=ContentType.FLAC,
+            sample_rate=44100,
+            bit_depth=16,
+            channels=2,
+        )
+        if lossless
+        else AudioFormat(content_type=ContentType.OGG, bit_rate=320)
+    )
+    track = parse_track(_TRACK_OBJ, prov)
+    album = parse_album(_ALBUM_OBJ, prov)
+    assert next(iter(track.provider_mappings)).audio_format == expected
+    assert next(iter(album.provider_mappings)).audio_format == expected
+
+
 def test_the_backend_streams_at_the_configured_quality() -> None:
     """The configured tier is what reaches the engine's prefs."""
     prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
@@ -234,6 +269,54 @@ async def test_librespot_seek_adds_start_position(
     assert args[args.index("--start-position") + 1] == "42"
 
 
+async def test_librespot_unloads_once_three_items_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spotify refusing the audio key of three different items in a row unloads the provider."""
+    backend = _make_librespot_backend(tmp_path)
+    _install_fake_librespot_process(monkeypatch, refused_ids={"a", "b", "c"})
+    unload = MagicMock()
+    monkeypatch.setattr(backend.provider, "unload_with_error", unload)
+
+    for track_id in ("a", "b", "c"):
+        assert not await _stream(backend, track_id)
+
+    unload.assert_called_once()
+    error = unload.call_args.args[0]
+    assert isinstance(error, LoginFailed)
+    assert error.translation_key == "librespot_account_refused"
+
+
+async def test_librespot_refusals_reset_once_an_item_plays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An item that plays in between keeps scattered refusals from unloading the provider."""
+    backend = _make_librespot_backend(tmp_path)
+    _install_fake_librespot_process(monkeypatch, refused_ids={"a", "b", "d", "e"})
+    unload = MagicMock()
+    monkeypatch.setattr(backend.provider, "unload_with_error", unload)
+
+    played = [await _stream(backend, track_id) for track_id in ("a", "b", "c", "d", "e")]
+
+    assert played == [False, False, True, False, False]
+    unload.assert_not_called()
+
+
+async def test_librespot_retrying_a_refused_item_counts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single item refused again on every retry does not unload the provider."""
+    backend = _make_librespot_backend(tmp_path)
+    _install_fake_librespot_process(monkeypatch, refused_ids={"a"})
+    unload = MagicMock()
+    monkeypatch.setattr(backend.provider, "unload_with_error", unload)
+
+    for _ in range(3):
+        assert not await _stream(backend, "a")
+
+    unload.assert_not_called()
+
+
 def _streamdetails(*, queue_id: str | None = None, item_id: str = "track-1") -> StreamDetails:
     """Return minimal stream details for the source-treatment hooks to answer about."""
     return StreamDetails(
@@ -250,8 +333,31 @@ def _session(*, queue_id: str, normalizes: bool = True) -> MagicMock:
     run = MagicMock()
     run.queue_id = queue_id
     run.engine_normalizes = normalizes
-    run.serves = lambda media_key: media_key == run.media_key
     return run
+
+
+_TRACK_OBJ: dict[str, Any] = {
+    "id": "track1",
+    "name": "A Track",
+    "duration_ms": 200000,
+    "external_urls": {"spotify": "https://open.spotify.com/track/track1"},
+    "is_local": False,
+    "is_playable": True,
+    "explicit": False,
+}
+_ALBUM_OBJ: dict[str, Any] = {
+    "id": "album1",
+    "name": "An Album",
+    "external_urls": {"spotify": "https://open.spotify.com/album/album1"},
+    "artists": [],
+    "album_type": "album",
+}
+# what librespot logs when Spotify refuses the audio key of an item
+_AUDIO_KEY_REFUSED_LINES: tuple[str, ...] = (
+    "[2026-01-02T11:49:48Z ERROR librespot_core::audio_key] error audio key 0 1",
+    "[2026-01-02T11:49:48Z ERROR librespot_playback::player] Unable to read audio file: "
+    "Passthrough Decoder Error: No Ogg capture pattern found",
+)
 
 
 def _make_provider(setup_data: dict[str, Any]) -> SpotifyProvider:
@@ -296,16 +402,20 @@ def _make_librespot_backend(tmp_path: Path) -> LibrespotBackend:
     return backend
 
 
-def _install_fake_librespot_process(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+def _install_fake_librespot_process(
+    monkeypatch: pytest.MonkeyPatch, refused_ids: Collection[str] = ()
+) -> list[list[str]]:
     """Replace AsyncProcess in the librespot backend, returning the captured argv lists."""
     captured: list[list[str]] = []
 
     class _FakeProcess:
-        """AsyncProcess stand-in yielding one ogg chunk and exiting cleanly."""
+        """AsyncProcess stand-in yielding one ogg chunk, or failing on a refused audio key."""
 
         def __init__(self, args: list[str], **_kwargs: Any) -> None:
             captured.append(args)
-            self.returncode = 0
+            track_id = args[args.index("--single-track") + 1].rpartition(":")[2]
+            self.refused = track_id in refused_ids
+            self.returncode = 1 if self.refused else 0
             self.proc = None
             self._stderr_task: asyncio.Task[None] | None = None
 
@@ -321,12 +431,13 @@ def _install_fake_librespot_process(monkeypatch: pytest.MonkeyPatch) -> list[lis
             self._stderr_task = task
 
         async def iter_stderr(self) -> AsyncGenerator[str]:
-            lines: tuple[str, ...] = ()
+            lines: tuple[str, ...] = _AUDIO_KEY_REFUSED_LINES if self.refused else ()
             for line in lines:
                 yield line
 
         async def iter_chunked(self, _n: int = 64000) -> AsyncGenerator[bytes]:
-            yield b"ogg"
+            if not self.refused:
+                yield b"ogg"
 
     monkeypatch.setattr(
         "music_assistant.providers.spotify.backends.librespot.AsyncProcess", _FakeProcess
@@ -334,40 +445,11 @@ def _install_fake_librespot_process(monkeypatch: pytest.MonkeyPatch) -> list[lis
     return captured
 
 
-def _details(media_type: MediaType, item_id: str) -> StreamDetails:
-    """Return stream details of a Spotify item for the hint tests."""
-    return StreamDetails(
-        provider="spotify--test",
-        item_id=item_id,
-        audio_format=AudioFormat(content_type=ContentType.PCM_S16LE),
-        media_type=media_type,
-    )
-
-
-@pytest.mark.parametrize(
-    ("media_type", "expected"),
-    [(MediaType.TRACK, "spotify:track:bbb"), (MediaType.PODCAST_EPISODE, "spotify:episode:bbb")],
-)
-async def test_a_hint_hands_the_backend_the_next_items_uri(
-    media_type: MediaType, expected: str
-) -> None:
-    """The backend learns which Spotify item follows the one being streamed."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    playing = _details(MediaType.TRACK, "aaa")
-    await prov.hint_next_item(playing, _details(media_type, "bbb"))
-    prov.backend.feed_next.assert_awaited_once_with(playing.uri, expected)
-
-
-@pytest.mark.parametrize("audiobook_side", ["playing", "upcoming"])
-async def test_an_audiobook_takes_no_hint(audiobook_side: str) -> None:
-    """An audiobook's next chapter follows it, so nothing is lined up around one."""
-    prov = _make_provider({CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST})
-    prov.backend = MagicMock(feed_next=AsyncMock())
-    book = _details(MediaType.AUDIOBOOK, "book")
-    track = _details(MediaType.TRACK, "bbb")
-    if audiobook_side == "playing":
-        await prov.hint_next_item(book, track)
-    else:
-        await prov.hint_next_item(track, book)
-    prov.backend.feed_next.assert_not_awaited()
+async def _stream(backend: LibrespotBackend, track_id: str) -> bool:
+    """Stream one track through the backend and return whether it played."""
+    try:
+        async for _chunk in backend.stream_spotify_uri(f"spotify:track:{track_id}"):
+            pass
+    except AudioError:
+        return False
+    return True

@@ -2,9 +2,10 @@
 Identifier matching: decides whether two sides stand for the same physical device.
 
 The matcher is a pure function over what each side reports about its device. It knows
-nothing about players, providers or config, and every veto and precedence rule lives in
-the one table below. One side can be made up of several parts: what each protocol of a
-player reported about the device.
+nothing about players, providers or config. The veto and precedence rule of every identifier
+type lives in the one table below; a shared IP address alone is the last resort, in
+matches_device. One side can be made up of several parts: what each protocol of a player
+reported about the device.
 """
 
 from __future__ import annotations

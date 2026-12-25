@@ -64,7 +64,7 @@ async def test_finite_source_recorded_even_while_linear(e2e_mass: MusicAssistant
     # ... and the whole album is enqueued linearly (no bounded pool yet)
     assert len(e2e_mass.player_queues.items(queue_id)) == 20
     # the finite source is recorded server-side and projected onto the wire `sources`
-    data = e2e_mass.player_queues._queue_data[queue_id]
+    data = e2e_mass.player_queues._queue_data[e2e_mass.player_queues.queue_id_for(queue_id)]
     assert [item.uri for item in data.source_items] == [album.uri]
     assert [mapping.uri for mapping in queue.sources] == [album.uri]
 
@@ -76,7 +76,7 @@ async def test_source_items_records_finite_and_dynamic(e2e_mass: MusicAssistant)
     album = await _play_finite_album(e2e_mass, queue_id)
     await _add_dynamic_playlist(e2e_mass, queue_id)
 
-    data = e2e_mass.player_queues._queue_data[queue_id]
+    data = e2e_mass.player_queues._queue_data[e2e_mass.player_queues.queue_id_for(queue_id)]
     source_uris = {item.uri for item in data.source_items}
     # the finite album is still a source, now mixed with the dynamic playlist
     assert album.uri in source_uris
