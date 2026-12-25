@@ -39,7 +39,7 @@
     },
     "create_users": {
       "label": "Create users",
-      "description": "Give everyone who signs in with this identity provider and has no Music Assistant user yet a new one. When this is off, only a user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can sign in."
+      "description": "Give everyone who signs in with this identity provider and has no Music Assistant user yet a new one. With a public service such as Google, that is anyone with an account there. When this is off, only a user who linked this sign-in, or whose email address an administrator stored and the identity provider verified, can sign in."
     },
     "default_role": {
       "label": "Role of new users",
