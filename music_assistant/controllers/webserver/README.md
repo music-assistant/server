@@ -179,7 +179,7 @@ Manages individual WebSocket connections:
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
-- One-time codes of verified sign-ins (`AuthorizationCodeStore`): 60 seconds each, single use, at
+- One-time codes of verified sign-ins (`AuthorizationCodeStore`): 5 minutes each, single use, at
   most 100 at once, stored hashed
 - What an auth provider returns: the verified identity (`ExternalIdentity`) or the reason the
   sign-in fails (`LoginFlowError`)
@@ -281,7 +281,9 @@ and trades it for its token. This works for every auth provider.
    with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
    or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
    added to its query: with a redirect when that URL is trusted, else from a page that names its
-   origin and asks first
+   origin and asks first. A sign-in to link is only redirected to this server itself (the address
+   of the callback, the base URL or the External URL) or to the mobile app, and asks first for
+   any other address
 3. **Failure**: When the identity provider returns an error or the sign-in can not be verified, a
    trusted `return_url` gets `error` (a translation key), `error_description` (the reason in
    English) and `state` instead. For any other the callback answers with its error page
@@ -291,7 +293,9 @@ and trades it for its token. This works for every auth provider.
    so an account is found, linked or created only for the client that started the sign-in. The
    answer and the throttling are those of the remote app below
 
-A client that sends no challenge gets the token as described above.
+The server adds its parameters to the query of the `return_url` as it was given, so a client
+keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as
+described above.
 
 ### Login Flow (Home Assistant OAuth, remote app)
 

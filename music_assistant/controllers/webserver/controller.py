@@ -85,6 +85,7 @@ from music_assistant.helpers.redirect_validation import (
     build_code_redirect_url,
     build_query_redirect_url,
     is_allowed_redirect_url,
+    is_own_redirect_url,
 )
 from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 from music_assistant.helpers.util import (
@@ -171,13 +172,18 @@ SIGN_IN_CONSENT_HTML: Final = """
 <html>
 <body>
     <h1>Authorization Required</h1>
-    <p>The application at <b>{origin}</b> is requesting access to your Music Assistant instance.</p>
+    <p>The application at <b>{origin}</b> {request}</p>
     <p>Only authorize if you trust this application.</p>
     <a href="{redirect_url}">Authorize &amp; Continue</a>
     <a href="/">Cancel</a>
 </body>
 </html>
 """
+SIGN_IN_CONSENT_REQUESTS: Final = {
+    "login": "is requesting access to your Music Assistant instance.",
+    "link": "wants to add the account you just signed in with to a Music Assistant user. "
+    "Continue only if you started this yourself.",
+}
 # A click on that page hands a sign-in over, so it is never shown inside another page, and the
 # address it links to does not learn the callback address
 SIGN_IN_CONSENT_HEADERS: Final = {
@@ -1580,9 +1586,7 @@ class WebserverController(CoreController):
                 return web.Response(text=SIGN_IN_TEST_DONE_HTML, content_type="text/html")
 
             if auth_result.success and auth_result.authorization_code:
-                return await self._hand_back_authorization_code(
-                    request, state, auth_result.authorization_code, auth_result.return_url or ""
-                )
+                return await self._hand_back_authorization_code(request, state, auth_result)
 
             if url := self._get_failure_redirect_url(request, state, auth_result):
                 return web.Response(status=302, headers={"Location": url})
@@ -1650,26 +1654,34 @@ class WebserverController(CoreController):
             return web.Response(text=error_html, content_type="text/html", status=500)
 
     async def _hand_back_authorization_code(
-        self, request: web.Request, state: str, code: str, return_url: str
+        self, request: web.Request, state: str, result: AuthResult
     ) -> web.Response:
         """
         Send the browser back to the client of a sign-in with its one-time code.
 
         :param request: The callback request.
         :param state: The state of the sign-in.
-        :param code: The one-time code.
-        :param return_url: The URL the client returns to.
+        :param result: The result of the sign-in, with its one-time code.
         """
+        return_url = result.return_url or ""
         is_valid, category = is_allowed_redirect_url(
             return_url, request, self.base_url, self.external_url
         )
-        if not is_valid:
+        if not is_valid or not result.authorization_code:
             return await self._render_error_page("Invalid return_url", status=400)
-        redirect_url = build_code_redirect_url(return_url, code, {"state": state})
-        if category == "trusted":
+        redirect_url = build_code_redirect_url(
+            return_url, result.authorization_code, {"state": state}
+        )
+        is_link = result.purpose == "link"
+        # a sign-in to link goes unasked only to this server itself or to the mobile app
+        if category == "trusted" and (
+            not is_link
+            or is_own_redirect_url(return_url, request, self.base_url, self.external_url)
+        ):
             return web.Response(status=302, headers={"Location": redirect_url})
         consent_html = SIGN_IN_CONSENT_HTML.format(
             origin=html.escape(str(URL(return_url).origin())),
+            request=SIGN_IN_CONSENT_REQUESTS["link" if is_link else "login"],
             redirect_url=html.escape(redirect_url),
         )
         return web.Response(

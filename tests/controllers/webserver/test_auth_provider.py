@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -57,6 +57,7 @@ INSTANCE_ID = f"{DOMAIN}--test"
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 # where a client on a direct connection returns to: a trusted address, and one of another site
 TRUSTED_RETURN_URL = "http://192.168.1.50:8095/?view=login#/home"
+APP_RETURN_URL = "musicassistant://auth/callback"
 EXTERNAL_RETURN_URL = 'https://other.example.com:8443/app?a=1&b="2"#/home'
 STORED_CONF = {"type": "auth", "domain": DOMAIN, "instance_id": INSTANCE_ID, "enabled": True}
 
@@ -1143,8 +1144,10 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
     assert response.headers["X-Frame-Options"] == "DENY"
     assert response.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
     assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Cache-Control"] == "no-store"
     page = response.text or ""
     assert "<b>https://other.example.com:8443</b>" in page
+    assert "is requesting access to your Music Assistant instance" in page
     assert "<script" not in page
     links = [html.unescape(link) for link in re.findall(r'href="([^"]*)"', page)]
     assert len(links) == 2
@@ -1194,8 +1197,14 @@ async def test_the_callback_does_not_return_to_a_blocked_address(
             "The identity provider refused",
             "The identity provider refused",
         ),
+        (
+            "code=%01",
+            "authentication_failed",
+            "Invalid authorization code",
+            "Invalid authorization code",
+        ),
     ],
-    ids=["error_of_the_idp", "not_verified"],
+    ids=["error_of_the_idp", "not_verified", "malformed_code"],
 )
 async def test_a_failed_callback_tells_the_client_why(
     idp: IdentityAuthProvider,
@@ -1363,7 +1372,7 @@ async def test_a_one_time_code_links_only_for_the_user_who_started_it(
     other = await auth.create_user(username="bob")
     idp.identity = _identity("sub-1")
     set_current_user(user)
-    state = await _start_direct_sign_in(idp, purpose="link")
+    state = await _start_direct_sign_in(idp, return_url=APP_RETURN_URL, purpose="link")
     set_current_user(None)
 
     code = _returned_code(await _callback(idp, state, "code=idp_code"))
@@ -1382,6 +1391,97 @@ async def test_a_one_time_code_links_only_for_the_user_who_started_it(
         )
         assert stored is None
     assert not auth.authorization_codes._codes
+
+
+@pytest.mark.parametrize(
+    ("return_url", "asks_first"),
+    [
+        (APP_RETURN_URL, False),
+        ("http://192.168.1.10:8095/#/settings", False),
+        ("https://ma.example.com/#/settings", False),
+        (TRUSTED_RETURN_URL, True),
+        ("http://localhost:3000/", True),
+    ],
+    ids=["mobile_app", "base_url", "external_url", "another_private_address", "localhost"],
+)
+async def test_a_sign_in_to_link_asks_before_it_returns_to_another_address(
+    idp: IdentityAuthProvider, return_url: str, asks_first: bool
+) -> None:
+    """
+    A sign-in to link is redirected to the server itself or the mobile app, any other asks first.
+
+    :param return_url: The URL the client returns to.
+    :param asks_first: Whether the callback answers with the page that asks.
+    """
+    auth = idp.mass.webserver.auth
+    set_current_user(await auth.create_user(username="alice"))
+    idp.identity = _identity("sub-1")
+
+    with (
+        patch.object(
+            WebserverController, "base_url", PropertyMock(return_value="http://192.168.1.10:8095")
+        ),
+        patch.object(
+            WebserverController, "external_url", PropertyMock(return_value="https://ma.example.com")
+        ),
+    ):
+        state = await _start_direct_sign_in(idp, return_url=return_url, purpose="link")
+        response = await _callback(idp, state, "code=idp_code")
+
+    if asks_first:
+        assert response.status == 200
+        assert "Location" not in response.headers
+        page = response.text or ""
+        assert "wants to add the account you just signed in with" in page
+        assert "is requesting access" not in page
+    else:
+        assert response.status == 302
+        assert _returned_code(response)
+
+
+@pytest.mark.parametrize("sign_in", ["without_a_challenge", "of_the_remote_app"])
+async def test_a_refused_sign_in_without_a_one_time_code_gets_the_error_page(
+    idp: IdentityAuthProvider, sign_in: str
+) -> None:
+    """
+    Only a sign-in that returns to the server with a one-time code is told why at its return URL.
+
+    :param sign_in: The sign-in the identity provider returns an error for.
+    """
+    auth = idp.mass.webserver.auth
+    if sign_in == "without_a_challenge":
+        started = await auth.get_auth_url("idp", TRUSTED_RETURN_URL)
+        state = started["state"]
+        assert state is not None
+    else:
+        state = auth.pending_logins.start(
+            INSTANCE_ID,
+            AuthTransport.REMOTE,
+            "https://app.music-assistant.io/auth/callback/",
+            "v" * 43,
+            redirect_target="app",
+            return_url=TRUSTED_RETURN_URL,
+            client_code_challenge=pkce_challenge(CLIENT_VERIFIER),
+        ).state
+
+    response = await _callback(idp, state, "error=access_denied")
+
+    assert response.status == 400
+    assert "Location" not in response.headers
+    assert "The sign-in was cancelled or refused" in (response.text or "")
+    assert not auth.pending_logins._pending
+
+
+async def test_a_malformed_code_never_reaches_the_provider(idp: IdentityAuthProvider) -> None:
+    """A code that no identity provider would issue fails before the provider is asked."""
+    state = await _start_direct_sign_in(idp)
+
+    with patch.object(idp, "complete_authorization", AsyncMock()) as complete_authorization:
+        response = await _callback(idp, state, "code=%01")
+
+    complete_authorization.assert_not_awaited()
+    assert response.status == 302
+    assert "code" not in parse_qs(urlsplit(response.headers["Location"]).query)
 
 
 async def _start_direct_sign_in(

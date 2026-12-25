@@ -170,6 +170,16 @@ def test_a_one_time_code_fails_alike_and_is_spent_by_any_attempt(
         assert store.redeem(issued, pending.state, RFC_7636_VERIFIER) is None
 
 
+def test_a_code_of_a_sign_in_without_a_challenge_is_never_redeemed() -> None:
+    """A sign-in that was started without a code challenge has nothing to check a verifier with."""
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in()
+    pending.client_code_challenge = None
+    code = store.issue(pending, identity)
+
+    assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is None
+
+
 def test_codes_beyond_the_limit_are_refused_until_some_expire() -> None:
     """Issuing a code at the limit is refused, and accepted again once the open ones expired."""
     store = AuthorizationCodeStore()

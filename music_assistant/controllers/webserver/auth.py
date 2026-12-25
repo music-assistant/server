@@ -1252,7 +1252,7 @@ class AuthenticationManager:
         :param provider_id: The provider ID (e.g., "hass").
         :param return_url: URL to redirect to after OAuth completes, with the result in its
             query. With a code_challenge that is a one-time code (code) and the state of the
-            sign-in (state), to complete it with auth/exchange within 60 seconds, or the
+            sign-in (state), to complete it with auth/exchange within 5 minutes, or the
             reason it failed (error, a translation key, and error_description) and the state.
             Without one, code is the access token.
         :param code_challenge: PKCE code challenge (unpadded base64url SHA-256) of the
@@ -1496,11 +1496,17 @@ class AuthenticationManager:
             params["iss"] = issuer
         if pending.purpose == "test":
             return await self._complete_sign_in_test(pending, code, params)
+        # the client of a sign-in with a one-time code is told at its return URL why it failed
+        failure_return_url = pending.return_url if pending.uses_one_time_code else None
         provider = self._get_auth_provider_by_instance_id(pending.provider_id)
         if not provider:
-            return AuthResult(success=False, error="Invalid provider")
+            return AuthResult(
+                success=False, error="Invalid provider", return_url=failure_return_url
+            )
         if not AUTH_CODE_RE.fullmatch(code):
-            return AuthResult(success=False, error="Invalid authorization code")
+            return AuthResult(
+                success=False, error="Invalid authorization code", return_url=failure_return_url
+            )
         if pending.uses_one_time_code:
             return await self._issue_authorization_code(provider, pending, params)
         try:

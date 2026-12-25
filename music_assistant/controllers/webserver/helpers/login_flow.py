@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 from music_assistant_models.errors import MusicAssistantError, RateLimited
 
 from music_assistant.helpers.pkce import pkce_challenge
+from music_assistant.helpers.redirect_validation import NATIVE_APP_SCHEME
 
 if TYPE_CHECKING:
     import asyncio
@@ -25,10 +26,8 @@ if TYPE_CHECKING:
 PENDING_LOGIN_TTL: Final = 600
 MAX_PENDING_LOGINS: Final = 100
 # Seconds a one-time code of a verified sign-in stays valid, and how many may be open at once
-AUTHORIZATION_CODE_TTL: Final = 60
+AUTHORIZATION_CODE_TTL: Final = 300
 MAX_AUTHORIZATION_CODES: Final = 100
-# URL scheme of the Music Assistant mobile app
-NATIVE_APP_SCHEME: Final = "musicassistant://"
 # base64url (unpadded) SHA-256 digest, the only code challenge form accepted
 PKCE_CHALLENGE_RE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 # a PKCE code verifier (RFC 7636: 43 to 128 unreserved characters)
