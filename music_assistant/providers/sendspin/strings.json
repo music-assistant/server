@@ -267,16 +267,16 @@
     },
     "awaiting_device": {
       "title": "Waiting for the device",
-      "description": "Waiting for the device to start pairing.",
       "progress_text": "Waiting for the device..."
     },
     "awaiting_gesture": {
       "title": "Put the device in pairing mode",
       "description": "Put the device in pairing mode so it can provide its pairing code.",
-      "progress_text": "Waiting for the pairing gesture on the device..."
+      "progress_text": "Waiting for the device..."
     },
     "enter_pin": {
-      "title": "Enter the pairing code"
+      "title": "Enter the pairing code",
+      "description": "This device has a fixed pairing code. Enter it to set up a secure connection."
     },
     "enter_dynamic_pin": {
       "title": "Enter the pairing code",
@@ -288,7 +288,6 @@
     },
     "confirming": {
       "title": "Finishing pairing",
-      "description": "Completing the secure pairing with the device.",
       "progress_text": "Completing pairing with the device..."
     },
     "abort": {

@@ -5,9 +5,12 @@
     },
     "password": {
       "label": "[%key:common::config_entries::password::label%]"
-    },
-    "intro": {
-      "label": "A BBC Sounds account is optional, but some UK-only content may not work without it"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to BBC Sounds (optional)",
+      "description": "BBC Sounds works without an account. Sign in to get your own programmes, and content that is only available in the UK. Leave both fields empty to continue without an account."
     }
   },
   "media": {

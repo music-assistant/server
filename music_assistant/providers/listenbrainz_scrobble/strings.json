@@ -8,6 +8,12 @@
       "description": "Base URL of the ListenBrainz API. Music Assistant appends /1 to API requests, do not include it. Leave blank to use the public ListenBrainz API."
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Enter your ListenBrainz token",
+      "description": "Music Assistant uses your personal token to add what you play to your ListenBrainz account.\n\n1. Open your [ListenBrainz settings](https://listenbrainz.org/settings/) and sign in. An account is free.\n\n2. Copy the user token you see there and paste it below."
+    }
+  },
   "errors": {
     "access_denied": "The server refused access. Check that your user token is correct. If the server is behind a proxy or another authentication layer, check that configuration as well.",
     "connection_failed": "Could not connect to the ListenBrainz server. Please check the Base URL and confirm that the server is running and reachable.",

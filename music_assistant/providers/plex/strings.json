@@ -103,6 +103,7 @@
   },
   "setup_flow": {
     "discovering": {
+      "title": "Find your Plex server",
       "progress_text": "Searching for Plex servers on your network..."
     },
     "server": {
@@ -118,9 +119,11 @@
       "description": "Sign in with your Plex account in the window that opens to authorize Music Assistant."
     },
     "finalizing_auth": {
+      "title": "Sign in to Plex",
       "progress_text": "Completing sign-in with Plex..."
     },
     "loading_libraries": {
+      "title": "Choose a library",
       "progress_text": "Loading libraries from your Plex server..."
     },
     "library": {

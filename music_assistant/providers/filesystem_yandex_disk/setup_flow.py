@@ -87,6 +87,7 @@ def _setup_entries(has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
             key=CONF_CLIENT_SECRET,
             type=ConfigEntryType.SECURE_STRING,
             required=not has_stored_secret,
+            translation_key="client_secret_saved" if has_stored_secret else None,
         ),
         ConfigEntry(
             key=CONF_FOLDER_ID, type=ConfigEntryType.STRING, required=False, default_value="root"

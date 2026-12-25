@@ -68,7 +68,8 @@
       "description": "Enter the issuer URL of your identity provider, for example `{0}`."
     },
     "check_issuer": {
-      "title": "Checking your identity provider"
+      "title": "Checking your identity provider",
+      "progress_text": "Reading the settings of your identity provider..."
     },
     "client": {
       "title": "Connect Music Assistant",

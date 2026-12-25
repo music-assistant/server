@@ -1,12 +1,10 @@
 {
   "config_entries": {
     "username": {
-      "label": "Email",
-      "description": "Storytel account email."
+      "label": "Email"
     },
     "password": {
-      "label": "Password",
-      "description": "Storytel account password."
+      "label": "Password"
     },
     "languages": {
       "label": "Content Languages",
@@ -15,6 +13,12 @@
     "kids_mode": {
       "label": "Enable Kids Mode",
       "description": "Hides non-children's books from search and recommendations."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to Storytel",
+      "description": "Enter the email address and password of your Storytel account. You need a Storytel subscription."
     }
   },
   "media": {

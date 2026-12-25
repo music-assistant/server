@@ -1,10 +1,17 @@
 {
   "config_entries": {
-    "intro": {
-      "label": "Create an application using the instruction in the provider page. Paste the Client ID for the application below."
-    },
     "client_id": {
       "label": "[%key:common::config_entries::client_id::label%]"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Create your own Yoto application",
+      "description": "Yoto lets other apps connect through an application that you create yourself.\n\n1. Sign in at the [Yoto Developer Dashboard](https://dashboard.yoto.dev/) and choose **Create New Application**.\n\n2. Choose **Public Client** as the application type.\n\n3. Enter this address as the allowed callback URL: `{0}`\n\n4. Select the scopes `family:library:view` and `offline_access`.\n\n5. Create the application and paste its Client ID below."
+    },
+    "authenticate": {
+      "title": "Sign in to Yoto",
+      "description": "Sign in with your Yoto account in the window that opens, and give Music Assistant access to your library."
     }
   },
   "manifest": {

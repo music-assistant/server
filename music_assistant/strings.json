@@ -1,16 +1,13 @@
 {
   "config_entries": {
     "username": {
-      "label": "Username",
-      "description": "The username to authenticate to the remote server."
+      "label": "Username"
     },
     "password": {
-      "label": "Password",
-      "description": "The password to authenticate to the remote server."
+      "label": "Password"
     },
     "email": {
-      "label": "Email",
-      "description": "The email address to authenticate to the remote server."
+      "label": "Email"
     },
     "max_num_episodes": {
       "label": "Maximum number of episodes (0 for unlimited)",
@@ -479,8 +476,7 @@
       "action_label": "Login with cookies"
     },
     "client_id": {
-      "label": "Client ID",
-      "description": "The OAuth application Client ID used for authentication"
+      "label": "Client ID"
     },
     "remember_session": {
       "label": "Remember session (auto-refresh token)",
@@ -497,7 +493,7 @@
     },
     "verify_ssl": {
       "label": "Verify SSL",
-      "description": "Whether or not to verify the certificate of SSL/TLS connections."
+      "description": "Check the certificate of the server. Only turn this off when the server uses a certificate that is not trusted, such as a self-signed one."
     },
     "child": {
       "label": "Device to set up",

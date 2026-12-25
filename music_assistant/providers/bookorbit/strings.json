@@ -16,12 +16,10 @@
       "description": "BookOrbit API key (Settings > You > API keys). Grant Read and write access so listening progress stays in sync."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "[%key:common::config_entries::username::description%]"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",

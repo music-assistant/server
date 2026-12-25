@@ -74,11 +74,6 @@ async def run_setup(session: SetupSession) -> None:
         values = await session.form(
             [
                 ConfigEntry(
-                    key="auth_link",
-                    type=ConfigEntryType.LABEL,
-                    translation_params=[login_url],
-                ),
-                ConfigEntry(
                     key=CONF_POST_LOGIN_URL,
                     type=ConfigEntryType.STRING,
                     required=True,
@@ -87,6 +82,7 @@ async def run_setup(session: SetupSession) -> None:
             step_id="authenticate",
             last_step=True,
             errors=errors,
+            translation_params=[login_url],
             copy_text=login_url,
         )
         post_login_url = str(values[CONF_POST_LOGIN_URL])
