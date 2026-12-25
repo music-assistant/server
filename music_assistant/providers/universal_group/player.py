@@ -941,6 +941,9 @@ class UniversalGroupPlayer(PlayerProtocol):
             filter_params=output_plan.filter_params if output_plan else None,
             head_start_s=head_start,
             member=self._member_name(child_player_id),
+            zero_wav_data_size=bool(
+                output_protocol and output_protocol.requires_zero_wav_data_size
+            ),
         ):
             try:
                 await resp.write(chunk)

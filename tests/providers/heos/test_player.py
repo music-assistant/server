@@ -495,6 +495,13 @@ def test_group_members_need_the_stream_of_their_leader() -> None:
     assert player.native_grouping_requires_own_stream is True
 
 
+def test_heos_requires_zero_wav_data_size() -> None:
+    """HEOS must not treat a continuous WAV stream as a finite track."""
+    player = HeosPlayer.__new__(HeosPlayer)
+
+    assert player.requires_zero_wav_data_size is True
+
+
 def test_a_player_defaults_to_lossless_uncompressed() -> None:
     """A player the user picked no playback quality for is streamed lossless, uncompressed."""
     player = HeosPlayer.__new__(HeosPlayer)
