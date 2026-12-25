@@ -7,12 +7,13 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import CollectionType, MediaType
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError, RetriesExhausted
 from music_assistant_models.media_items import (
     Album,
     Artist,
     ItemMapping,
+    MediaItemCollection,
     Playlist,
     ProviderMapping,
     Track,
@@ -882,6 +883,69 @@ async def test_get_library_playlists_without_date_added_stays_none() -> None:
 
     assert len(playlists) == 1
     assert playlists[0].date_added is None
+
+
+def _playlist_folder(folder_id: str, name: str) -> dict[str, Any]:
+    """Build a folder as listed by its parent folder."""
+    return {"id": folder_id, "type": "library-playlist-folders", "attributes": {"name": name}}
+
+
+def _folder_entry(title: str, parents: list[str], sequence: int) -> MediaItemCollection:
+    return MediaItemCollection(
+        title=title,
+        collection_type=CollectionType.FOLDER,
+        parents=parents,
+        provider_instance="apple_music--test",
+        sequence=sequence,
+    )
+
+
+@pytest.mark.parametrize(
+    ("live_folder", "live_collections"),
+    [
+        ([_library_playlist(4, has_catalog=False)], [_folder_entry("Live", ["Rock"], 1)]),
+        # the API client returns a folder that is not found as empty
+        ([], None),
+        (RetriesExhausted("boom"), None),
+    ],
+)
+async def test_get_library_playlists_sets_the_folders(
+    live_folder: list[dict[str, Any]] | Exception,
+    live_collections: list[MediaItemCollection] | None,
+) -> None:
+    """A playlist gets its folder, none at the top level, and None when it was not found."""
+    listing = [_library_playlist(idx, has_catalog=False) for idx in (1, 2, 3, 4)]
+    top_level, rock_1, rock_2, _ = listing
+    responses = {
+        "me/library/playlists": listing,
+        "me/library/playlist-folders/p.playlistsroot/children": [
+            _playlist_folder("p.rock", "Rock"),
+            top_level,
+        ],
+        "me/library/playlist-folders/p.rock/children": [
+            rock_2,
+            _playlist_folder("p.live", "Live"),
+            rock_1,
+        ],
+        "me/library/playlist-folders/p.live/children": live_folder,
+    }
+    manager, api = _make_playlists_manager([])
+    api.get_all_items = AsyncMock(side_effect=lambda endpoint, **_: _respond(responses[endpoint]))
+
+    playlists = [playlist async for playlist in manager.get_library_playlists()]
+
+    assert {playlist.item_id: playlist.metadata.collections for playlist in playlists} == {
+        "p.1": [],
+        "p.2": [_folder_entry("Rock", [], 3)],
+        "p.3": [_folder_entry("Rock", [], 1)],
+        "p.4": live_collections,
+    }
+
+
+def _respond(response: list[dict[str, Any]] | Exception) -> list[dict[str, Any]]:
+    if isinstance(response, Exception):
+        raise response
+    return response
 
 
 def _library_artist(idx: int, *, date_added: str | None = None) -> dict[str, Any]:

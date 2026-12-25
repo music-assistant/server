@@ -6,13 +6,15 @@ from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, cast
 
-from music_assistant_models.enums import MediaType
+from aiohttp import ClientError
+from music_assistant_models.enums import CollectionType, MediaType
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
-from music_assistant_models.media_items import Track
+from music_assistant_models.media_items import MediaItemCollection, Track, UniqueList
 
 from music_assistant.controllers.cache import use_cache
 
 from .constants import CACHE_CATEGORY_PURCHASE_ON_SALE, PURCHASE_ON_SALE_CACHE_EXPIRATION
+from .helpers.browse import ROOT_PLAYLIST_FOLDER_ID
 from .helpers.utils import is_catalog_id, is_library_id, translate_media_type_to_apple_type
 from .parsers import parse_album, parse_artist, parse_playlist, parse_track
 
@@ -130,6 +132,7 @@ class AppleMusicLibraryManager:
 
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
         """Retrieve playlists from the provider."""
+        folders = await self._get_playlist_folders()
         endpoint = "me/library/playlists"
         playlist_items = await self.api.get_all_items(endpoint, extend="dateAdded")
         playlist_library_item_ids = [
@@ -152,10 +155,12 @@ class AppleMusicLibraryManager:
                 )
                 # The catalog resource has no dateAdded, so carry it over from the listing row.
                 _set_date_added(playlist, item)
+                playlist.metadata.collections = folders.get(item["id"])
                 yield playlist
             elif item and item["id"]:
                 playlist = parse_playlist(self.provider, item, is_favourite)
                 _set_date_added(playlist, item)
+                playlist.metadata.collections = folders.get(item["id"])
                 yield playlist
 
     async def get_sync_marker(self, media_type: MediaType) -> str:
@@ -308,6 +313,42 @@ class AppleMusicLibraryManager:
             for mapping in track.provider_mappings:
                 if mapping.provider_instance == self.instance_id:
                     mapping.available = True
+
+    async def _get_playlist_folders(self) -> dict[str, UniqueList[MediaItemCollection]]:
+        """
+        Return the folder of each library playlist by its id, empty for one at the top level.
+
+        A playlist that was not found is left out, so its stored folder is kept.
+        """
+        result: dict[str, UniqueList[MediaItemCollection]] = {}
+        # a playlist does not name its folder, so list each folder, by its id and titles
+        pending: dict[str, list[str]] = {ROOT_PLAYLIST_FOLDER_ID: []}
+        try:
+            while pending:
+                folder_id, titles = pending.popitem()
+                children = await self.api.get_all_items(
+                    f"me/library/playlist-folders/{folder_id}/children"
+                )
+                for sequence, child in enumerate(children, start=1):
+                    if child.get("type") == "library-playlist-folders":
+                        name = (child.get("attributes") or {}).get("name") or "Folder"
+                        pending[child["id"]] = [*titles, name]
+                        continue
+                    collections = result.setdefault(child["id"], UniqueList())
+                    if titles:
+                        *parents, title = titles
+                        collections.append(
+                            MediaItemCollection(
+                                title=title,
+                                collection_type=CollectionType.FOLDER,
+                                parents=parents,
+                                provider_instance=self.instance_id,
+                                sequence=sequence,
+                            )
+                        )
+        except (MusicAssistantError, ClientError) as err:
+            self.logger.warning("Could not read all playlist folders: %s", err)
+        return result
 
     async def _flush_catalog_tracks(
         self, library_items_by_catalog_id: dict[str, dict[str, Any]]
