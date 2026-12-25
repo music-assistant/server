@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Final
 
 from aiohttp import ClientTimeout
@@ -60,6 +61,11 @@ BACKGROUND_POINTS_KEPT_FROM_AGGREGATES: Final = (
 )
 # the most points one aggregate costs, one per mirror request it fetched
 AGGREGATE_MAX_COST: Final = 12
+# the proxy's price for a new key, as the proxy charges it: a miss costs 4x until 24 hours after
+# the key's registration, 2x until 72 hours, then 1x; a key registered before the end of the
+# proxy's rollout pays 1x from the start
+NEW_KEY_PRICE_STEPS: Final = ((24 * 3600, 4), (72 * 3600, 2))
+NEW_KEY_PRICE_EXEMPT_BEFORE: Final = datetime(2027, 2, 1, tzinfo=UTC).timestamp()
 
 # one refused aggregate query is an item with a value the proxy does not take; this many in a
 # row are a bug on one side
