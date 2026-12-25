@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from music_assistant_models.auth import Scope
@@ -28,6 +29,7 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_CREATED_AT,
@@ -37,27 +39,30 @@ from music_assistant.constants import (
     CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
     CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_AUTO_PLAY,
+    CONF_ENTRY_BASS_MANAGEMENT,
+    CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
-    CONF_ENTRY_FLOW_MODE,
-    CONF_ENTRY_FLOW_MODE_SAMPLE_RATE,
     CONF_ENTRY_IDLE_POWER_OFF,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
     CONF_ENTRY_OUTPUT_CHANNELS,
-    CONF_ENTRY_OUTPUT_CODEC,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_ENTRY_PLAYER_ICON,
     CONF_ENTRY_PLAYER_ICON_GROUP,
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_STEREO_SOURCES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
     CONF_ICON,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
+    CONF_PLAYBACK_METHOD,
+    CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
     CONF_PLUGIN_KEY_SPLITTER,
@@ -67,13 +72,21 @@ from music_assistant.constants import (
     CONF_PROTOCOL_CATEGORY_PREFIX,
     CONF_PROTOCOL_EXPERIMENTAL_NOTE,
     CONF_PROTOCOL_KEY_SPLITTER,
+    CONF_PROTOCOL_OFF_BY_DEFAULT,
     CONF_PROVIDERS,
+    CONF_RADIO_PLAYBACK_QUALITY,
     CONF_SESSION_ONLY,
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
+    FOLLOW_THE_STATION,
+    MULTI_CHANNEL_LAYOUTS,
     NATIVE_PRIORITY,
-    NON_HTTP_PROVIDERS,
+    OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
+    SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
+    PlaybackMethod,
+    PlaybackQuality,
 )
 from music_assistant.controllers.config.constants import (
     BASE_KEYS,
@@ -86,11 +99,12 @@ from music_assistant.controllers.config.helpers import (
     _reject_encrypted_values,
     _with_translation_owner,
 )
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import validate_announcement_chime_url
+from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, get_device_name
-from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sync_group.constants import SGP_PREFIX
 from music_assistant.providers.universal_group.constants import UGP_PREFIX
 
@@ -103,6 +117,14 @@ if TYPE_CHECKING:
 
 
 LOGGER = logging.getLogger(__name__)
+
+# the entries that lead the settings of a protocol, in this order
+LEADING_PROTOCOL_ENTRY_KEYS = (
+    CONF_PLAYBACK_QUALITY,
+    CONF_RADIO_PLAYBACK_QUALITY,
+    CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_PLAYBACK_METHOD,
+)
 
 
 def _first_enabled_control_value(options: list[ConfigValueOption]) -> ConfigValueType:
@@ -258,7 +280,7 @@ class PlayerConfigMixin:
                     raw_conf["values"] = {}
                 raw_conf["values"].update(protocol_values)
             # ...and the (derived) values for the per-player plugin toggles
-            if plugin_values := self._get_plugin_provider_config_values(config_entries):
+            if plugin_values := self._get_audio_source_config_values(config_entries):
                 if "values" not in raw_conf:
                     raw_conf["values"] = {}
                 raw_conf["values"].update(plugin_values)
@@ -327,7 +349,7 @@ class PlayerConfigMixin:
         # plugin provider's own config
         player_entries = [
             *player_entries,
-            *self._create_plugin_provider_config_entries(player),
+            *self._create_audio_source_config_entries(player),
         ]
 
         player_entries_keys = {entry.key for entry in player_entries}
@@ -373,7 +395,7 @@ class PlayerConfigMixin:
         if isinstance(result, ConfigActionResult):
             # the strings belong to the provider that handled the action
             result.translation_owner = result.translation_owner or target.translation_owner
-            return result
+            return checked_action_result(target.provider, result, from_player_settings=True)
         # re-render the full player entries so injected protocol entries refresh
         return await self.get_player_config_entries(player_id)
 
@@ -813,6 +835,7 @@ class PlayerConfigMixin:
             saved = await self._save_player_config(player_id, values)
         except Exception:
             self.remove(f"{CONF_PLAYERS}/{player_id}")
+            self.mass.player_queues.drop_stored_queue_id_link(player_id)
             for protocol_id, record in previous.items():
                 if record is None:
                     self.remove_protocol_record(protocol_id)
@@ -824,13 +847,14 @@ class PlayerConfigMixin:
 
     async def save_protocol_config(
         self, protocol_id: str, values: dict[str, ConfigValueType]
-    ) -> None:
+    ) -> bool:
         """
         Save values of the config of one protocol of a player.
 
         :param protocol_id: ID of the protocol object.
         :param values: The values to store, by the key of their config entry; ``enabled``
             is whether the user wants the protocol used as an output of its player.
+        :return: Whether the config of the protocol changed.
         :raises KeyError: If no config is stored for the protocol.
         """
         conf_key = f"{CONF_PLAYER_PROTOCOLS}/{protocol_id}"
@@ -860,18 +884,22 @@ class PlayerConfigMixin:
                 elif new_values.get(key) != value:
                     new_values[key] = value
                     changed_keys.add(f"values/{key}")
+        if CONF_ENABLED in changed_keys:
+            # switched by a save, it is no default of its provider anymore
+            new_values.pop(CONF_PROTOCOL_OFF_BY_DEFAULT, None)
         if not changed_keys and new_values == stored_values:
-            return
+            return False
         new_raw["values"] = new_values
         self.set(conf_key, new_raw)
         if not changed_keys:
             # only the storage changed, not the config: nothing to apply
-            return
+            return False
         try:
             await self.mass.players.on_protocol_config_change(protocol_id, changed_keys)
         except Exception:
             self.set(conf_key, existing_raw)
             raise
+        return True
 
     @api_command("config/players/remove", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def remove_player_config(self, player_id: str) -> None:
@@ -946,8 +974,8 @@ class PlayerConfigMixin:
         :param values: The values to store, by the key of their config entry.
         """
         conf_key = f"{CONF_PLAYERS}/{player_id}"
-        values = await self._update_output_protocol_config(values)
-        values = await self._update_plugin_provider_config(player_id, values)
+        values, outputs_changed = await self._update_output_protocol_config(values)
+        values = await self._update_audio_source_config(player_id, values)
         existing_raw = self.get(conf_key) or {}
         existing_values = self._get_stored_player_values(player_id)
         if values.get(CONF_ICON) is None and CONF_ICON not in existing_values:
@@ -975,6 +1003,8 @@ class PlayerConfigMixin:
         _apply_raw_player_icon_value(config, new_values)
         if not changed_keys and new_values == existing_values:
             # no changes
+            if outputs_changed:
+                self._signal_player_config_updated(config)
             return config
         # store updated config first (to prevent issues with enabling/disabling players),
         # each value with the config of whoever declared its entry
@@ -986,6 +1016,8 @@ class PlayerConfigMixin:
             self.set(values_key, protocol_values)
         if not changed_keys:
             # only the storage changed, not the config: nothing to apply
+            if outputs_changed:
+                self._signal_player_config_updated(config)
             return config
         try:
             # validate/handle the update in the players controller
@@ -1000,14 +1032,21 @@ class PlayerConfigMixin:
                 else:
                     self.set(values_key, existing_protocol)
             raise
-        # send config updated event
+        self._signal_player_config_updated(config)
+        # return full player config (just in case)
+        return await self.get_player_config(player_id)
+
+    def _signal_player_config_updated(self, config: PlayerConfig) -> None:
+        """
+        Tell the listeners that a config of a player, or of one of its outputs, was saved.
+
+        :param config: The config of the player.
+        """
         self.mass.signal_event(
             EventType.PLAYER_CONFIG_UPDATED,
             object_id=config.player_id,
             data=config,
         )
-        # return full player config (just in case)
-        return await self.get_player_config(player_id)
 
     def _get_stored_player_values(self, player_id: str) -> dict[str, Any]:
         """
@@ -1114,6 +1153,8 @@ class PlayerConfigMixin:
             default_name=get_device_name(player.own_protocol, player.audio_protocols),
             values={CONF_SESSION_ONLY: True, CONF_CREATED_AT: time.time_ns()},
         )
+        # the player keeps its queue id, now that it has a stored config
+        self.mass.player_queues.store_queue_id_link(player_id)
         previous: dict[str, dict[str, Any] | None] = {}
         for protocol in player.attached_protocols.values():
             previous[protocol.protocol_id] = deepcopy(
@@ -1171,6 +1212,20 @@ class PlayerConfigMixin:
             "ConfigValueType",
             self.get(f"{conf_key}/values/{key}", self.get(f"{conf_key}/{key}", default)),
         )
+
+    def _get_value_of_protocol(self, protocol: PlayerProtocol, key: str) -> ConfigValueType:
+        """
+        Return the value of a key of the config of a protocol object, None when it has none.
+
+        The stored value, or the one the protocol holds in memory when nothing is stored of it.
+
+        :param protocol: The protocol object.
+        :param key: The key of a value of the protocol.
+        """
+        conf_key = f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}"
+        if self.get(conf_key) is not None:
+            return self._get_stored_value(conf_key, key, None)
+        return protocol.config.get_value(key)
 
     def _set_stored_value(self, conf_key: str, key: str, value: ConfigValueType) -> None:
         """
@@ -1258,12 +1313,12 @@ class PlayerConfigMixin:
         :param player: the protocol object
         """
         default_entries: list[ConfigEntry]
-        is_dedicated_group_player = (
-            player.type == PlayerType.GROUP
-            and not player.protocol_id.startswith((UGP_PREFIX, SGP_PREFIX))
+        # a universal or sync group plays through its members, which carry the audio settings
+        plays_through_members = player.type == PlayerType.GROUP and player.protocol_id.startswith(
+            (UGP_PREFIX, SGP_PREFIX)
         )
-        is_http_based_player_protocol = player.provider.domain not in NON_HTTP_PROVIDERS
-        if player.type == PlayerType.GROUP and not is_dedicated_group_player:
+        is_http_based_player_protocol = player.uses_http_streaming
+        if plays_through_members:
             # no audio related entries for universal group players or sync group players
             default_entries = []
         elif PlayerFeature.PLAY_MEDIA not in player.supported_features:
@@ -1271,38 +1326,67 @@ class PlayerConfigMixin:
             default_entries = []
         else:
             # default output/audio related entries
-            default_entries = [
-                # output channel is always configurable per player(protocol)
-                CONF_ENTRY_OUTPUT_CHANNELS
-            ]
+            default_entries = []
+            if not player.underlying_protocol_id:
+                # output channel is configurable per player(protocol), a protocol that rides
+                # on another one plays the output channels of that protocol
+                output_channels = _create_output_channels_config_entry(
+                    player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
+                )
+                default_entries.append(output_channels)
+                # how stereo sources play and where the bass plays matter only where 5.1 or
+                # 7.1 is a choice
+                if any(
+                    option.value in MULTI_CHANNEL_LAYOUTS.values()
+                    for option in output_channels.options
+                ):
+                    default_entries.extend(
+                        replace(entry, advanced=output_channels.advanced)
+                        for entry in (
+                            CONF_ENTRY_STEREO_SOURCES,
+                            CONF_ENTRY_BASS_MANAGEMENT,
+                            CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
+                        )
+                    )
+            if player.playback_quality_codecs:
+                default_entries.append(create_playback_quality_config_entry(player))
+            default_entries.append(_create_playback_method_config_entry(player))
             if is_http_based_player_protocol:
                 # for http based players we can add the http streaming related entries
-                default_entries += [
-                    CONF_ENTRY_OUTPUT_CODEC,
-                    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES,
-                    CONF_ENTRY_ENABLE_ICY_METADATA,
-                ]
+                live_source_codecs = player.live_source_codecs
+                # left out where it has one outcome only, the one format the player plays
+                if (
+                    len(live_source_codecs) > 1
+                    or live_source_codecs != player.playback_quality_codecs
+                ):
+                    default_entries.append(_create_live_source_quality_config_entry(player))
+                if len(player.playback_quality_codecs) > 1:
+                    default_entries.append(_create_radio_quality_config_entry(player))
+                if (default_icy_metadata := player.default_icy_metadata) is not None:
+                    default_entries.append(_create_icy_metadata_config_entry(default_icy_metadata))
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
-                # add flow mode entry for http-based players that do not already enforce it
-                if not player.requires_flow_mode:
-                    default_entries.append(CONF_ENTRY_FLOW_MODE)
-                    default_entries.append(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                else:
-                    # Flow mode is enforced for this player. Clear depends_on so the
-                    # UI doesn't visually disable sample rate when entry is omitted.
-                    forced_sample_rate_entry = deepcopy(CONF_ENTRY_FLOW_MODE_SAMPLE_RATE)
-                    forced_sample_rate_entry.depends_on = None
-                    default_entries.append(forced_sample_rate_entry)
-        if PlayerFeature.GAPLESS_PLAYBACK in player.supported_features:
+        if (
+            PlayerFeature.GAPLESS_PLAYBACK in player.supported_features
+            and not plays_through_members
+        ):
             default_entries.append(CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES)
         # request player specific entries
         player_entries = await player.get_config_entries()
         players_keys = {entry.key for entry in player_entries}
         # filter out any default entries that are already provided by the player
         default_entries = [entry for entry in default_entries if entry.key not in players_keys]
-        return [*player_entries, *default_entries]
+        entries = [*player_entries, *default_entries]
+        # the sort is stable, so every other entry keeps its place behind the leading ones
+        entries.sort(
+            key=lambda entry: (
+                LEADING_PROTOCOL_ENTRY_KEYS.index(entry.key)
+                if entry.key in LEADING_PROTOCOL_ENTRY_KEYS
+                else len(LEADING_PROTOCOL_ENTRY_KEYS)
+            )
+        )
+        return entries
 
     def _get_default_player_config_entries(self, player: Player) -> list[ConfigEntry]:
         """
@@ -1319,8 +1403,32 @@ class PlayerConfigMixin:
         )
         icon_entry.default_value = player.default_icon
         icon_entry.value = self.get_player_value(player.player_id, CONF_ICON)
+        # add entry to hide player in UI
+        hide_in_ui_entry = ConfigEntry(
+            key=CONF_HIDE_IN_UI,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=player.hidden_by_default,
+            category="generic",
+            advanced=False,
+        )
+        # add entry to expose player to HA
+        expose_to_ha_entry = ConfigEntry(
+            key=CONF_EXPOSE_PLAYER_TO_HA,
+            type=ConfigEntryType.BOOLEAN,
+            category="generic",
+            advanced=False,
+            default_value=player.expose_to_ha_by_default,
+        )
+        if player.type == PlayerType.SOURCE:
+            # an audio input is always hidden and never exposed; its entries are kept with
+            # these values, as Home Assistant reads a missing expose value as True
+            hide_in_ui_entry = _fixed_value_entry(hide_in_ui_entry, True)
+            expose_to_ha_entry = _fixed_value_entry(expose_to_ha_entry, False)
+        # announcements and player controls do not apply to a player that renders no audio
+        if player.type not in PLAYBACK_TARGET_TYPES:
+            return [hide_in_ui_entry, expose_to_ha_entry, icon_entry]
 
-        # some base entries for all player types
+        # some base entries for all player types that render audio
         # note that these may NOT be playback/audio related
         entries += [
             CONF_ENTRY_TTS_PRE_ANNOUNCE,
@@ -1328,6 +1436,7 @@ class PlayerConfigMixin:
                 key=CONF_PRE_ANNOUNCE_CHIME_URL,
                 type=ConfigEntryType.STRING,
                 category="announcements",
+                advanced=True,
                 required=False,
                 depends_on=CONF_ENTRY_TTS_PRE_ANNOUNCE.key,
                 depends_on_value=True,
@@ -1335,22 +1444,8 @@ class PlayerConfigMixin:
             ),
             # add player control entries
             *self._create_player_control_config_entries(player),
-            # add entry to hide player in UI
-            ConfigEntry(
-                key=CONF_HIDE_IN_UI,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=player.hidden_by_default,
-                category="generic",
-                advanced=False,
-            ),
-            # add entry to expose player to HA
-            ConfigEntry(
-                key=CONF_EXPOSE_PLAYER_TO_HA,
-                type=ConfigEntryType.BOOLEAN,
-                category="generic",
-                advanced=False,
-                default_value=player.expose_to_ha_by_default,
-            ),
+            hide_in_ui_entry,
+            expose_to_ha_entry,
         ]
         # group-player config entries
         if player.type == PlayerType.GROUP:
@@ -1362,7 +1457,10 @@ class PlayerConfigMixin:
         entries += [
             icon_entry,
             # add default entries for announce feature
-            CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+            replace(
+                CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
+                default_value=self.mass.players.get_default_announcement_volume_strategy(player),
+            ),
             CONF_ENTRY_ANNOUNCE_VOLUME,
             CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
             CONF_ENTRY_ANNOUNCE_VOLUME_MAX,
@@ -1398,16 +1496,18 @@ class PlayerConfigMixin:
                 disabled=PlayerFeature.VOLUME_MUTE not in own_features,
             )
         ]
-        # add audio protocols as volume controls if the native protocol has no volume control
+        # "follow protocol" hands the control to the protocol that renders. It comes after
+        # "native", so it is only the default for a player without a native control.
         for protocol in player.audio_protocols:
-            if has_native_volume_control:
-                break
             if not protocol.available_for_playback:
                 continue
             if protocol.supports_feature(PlayerFeature.VOLUME_SET):
                 if auto_option not in volume_options:
                     volume_options.append(auto_option)
-                if protocol.provider.domain in ("chromecast", "dlna"):
+                if not has_native_volume_control and protocol.provider.domain in (
+                    "chromecast",
+                    "dlna",
+                ):
                     # for chromecast/dlna we can use the protocol for volume control
                     # even if it is not the active protocol
                     volume_options.append(
@@ -1416,7 +1516,10 @@ class PlayerConfigMixin:
             if protocol.supports_feature(PlayerFeature.VOLUME_MUTE):
                 if auto_option not in mute_options:
                     mute_options.append(auto_option)
-                if protocol.provider.domain in ("chromecast", "dlna"):
+                if not has_native_volume_control and protocol.provider.domain in (
+                    "chromecast",
+                    "dlna",
+                ):
                     # for chromecast/dlna we can use the protocol for volume control
                     # even if it is not the active protocol
                     mute_options.append(
@@ -1555,7 +1658,7 @@ class PlayerConfigMixin:
                 )
             else:
                 title = protocol_name
-            value = "native" if protocol.is_native else protocol.output_protocol_id
+            value = OUTPUT_PROTOCOL_NATIVE if protocol.is_native else protocol.output_protocol_id
             options.append(
                 ConfigValueOption(
                     value,
@@ -1573,7 +1676,7 @@ class PlayerConfigMixin:
             has_native = has_native or (protocol.is_native and protocol.available)
 
         if has_native:
-            default_value = "native"
+            default_value = OUTPUT_PROTOCOL_NATIVE
         else:
             # Without a native output the entry default stays "auto": runtime selection
             # honours the player's default_output_protocol_domain (e.g. DLNA-first for a
@@ -1723,11 +1826,12 @@ class PlayerConfigMixin:
 
     async def _update_output_protocol_config(
         self, values: dict[str, ConfigValueType]
-    ) -> dict[str, ConfigValueType]:
+    ) -> tuple[dict[str, ConfigValueType], bool]:
         """
         Update output protocol related config for a player based on config values.
 
-        Returns updated values dict with output protocol related entries removed.
+        Returns updated values dict with output protocol related entries removed, and
+        whether the config of an output protocol changed.
         """
         protocol_values: dict[str, dict[str, ConfigValueType]] = {}
         for key, value in list(values.items()):
@@ -1744,6 +1848,14 @@ class PlayerConfigMixin:
         # contradictory request (for example, enabling a derived protocol while disabling its
         # underlying player) from becoming order-dependent or leaving a partial update behind.
         for protocol_player_id, proto_values in protocol_values.items():
+            record = self.get_protocol_record(protocol_player_id)
+            if (
+                record is not None
+                and CONF_ENABLED in proto_values
+                and bool(proto_values[CONF_ENABLED]) == bool(record.get(CONF_ENABLED, True))
+            ):
+                # An unchanged form switch must not override a default applied during this save.
+                proto_values.pop(CONF_ENABLED)
             if not proto_values.get(CONF_ENABLED):
                 continue
             underlying_player_id = self.get_protocol_value(
@@ -1772,8 +1884,10 @@ class PlayerConfigMixin:
                     f"for {underlying_player_id} is disabled"
                 )
 
+        changed = False
         for protocol_player_id, proto_values in protocol_values.items():
-            await self.save_protocol_config(protocol_player_id, proto_values)
+            if await self.save_protocol_config(protocol_player_id, proto_values):
+                changed = True
             if proto_values.get(CONF_ENABLED):
                 # wait max 10 seconds for protocol to become available
                 for _ in range(10):
@@ -1782,7 +1896,7 @@ class PlayerConfigMixin:
                         break
                     await asyncio.sleep(1)
             # wait max 10 seconds for protocol
-        return values
+        return values, changed
 
     async def _get_output_protocol_config_values(
         self,
@@ -1835,26 +1949,26 @@ class PlayerConfigMixin:
             return None
         return f"provider.{str(provider).split('--', maxsplit=1)[0]}"
 
-    def _create_plugin_provider_config_entries(self, player: Player) -> list[ConfigEntry]:
+    def _create_audio_source_config_entries(self, player: Player) -> list[ConfigEntry]:
         """
-        Create the per-player plugin toggle entries for a player.
+        Create the per-player audio source provider toggle entries for a player.
 
-        Each loaded plugin that binds its AudioSources to individual players (e.g.
-        Spotify Connect) renders as a single boolean toggle whose value reflects
-        whether the player is in that plugin's connected players, also by the id of a
+        Each loaded audio source provider that binds its AudioSources to individual players
+        (e.g. Spotify Connect) renders as a single boolean toggle whose value reflects
+        whether the player is in that provider's connected players, also by the id of a
         player that was merged into it.
 
-        :param player: The player to create the plugin toggle entries for.
+        :param player: The player to create the audio source provider toggle entries for.
         """
-        # only players a plugin can offer as playback target get the toggles
+        # only players a provider can offer as playback target get the toggles
         if player.type not in PLAYBACK_TARGET_TYPES:
             return []
         entries: list[ConfigEntry] = []
-        plugin_providers = (
-            provider for provider in self.mass.providers if isinstance(provider, PluginProvider)
+        audio_source_providers = (
+            provider for provider in self.mass.providers if isinstance(provider, AudioSourceMixin)
         )
-        for provider in sorted(plugin_providers, key=lambda prov: prov.name.lower()):
-            # a player-bound plugin returns a list for any player id, unbound returns None
+        for provider in sorted(audio_source_providers, key=lambda prov: prov.name.lower()):
+            # a player-bound provider returns a list for any player id, unbound returns None
             if provider.get_player_audio_sources(player.player_id) is None:
                 continue
             connected_players = cast(
@@ -1868,7 +1982,7 @@ class PlayerConfigMixin:
                 ConfigEntry(
                     key=f"{provider.instance_id}{CONF_PLUGIN_KEY_SPLITTER}{CONF_ENABLED}",
                     type=ConfigEntryType.BOOLEAN,
-                    # the key is per-plugin (dynamic), so pin a static catalog key
+                    # the key is per-provider (dynamic), so pin a static catalog key
                     translation_key="plugin_enable",
                     translation_params=[provider.name],
                     value=any(
@@ -1876,27 +1990,27 @@ class PlayerConfigMixin:
                         for connected_id in connected_players
                     ),
                     default_value=False,
-                    category="plugins",
+                    category="audio_sources",
                     requires_reload=False,
                 )
             )
         return entries
 
-    def _get_plugin_provider_config_values(
+    def _get_audio_source_config_values(
         self, entries: list[ConfigEntry]
     ) -> dict[str, ConfigValueType]:
-        """Extract the plugin toggle values for given (parent) player entries."""
+        """Extract the audio source provider toggle values for given (parent) player entries."""
         return {
             entry.key: entry.value for entry in entries if CONF_PLUGIN_KEY_SPLITTER in entry.key
         }
 
-    async def _update_plugin_provider_config(
+    async def _update_audio_source_config(
         self, player_id: str, values: dict[str, ConfigValueType]
     ) -> dict[str, ConfigValueType]:
         """
-        Update the connected players of per-player plugins from submitted toggle values.
+        Update the connected players of per-player audio source providers from submitted values.
 
-        Returns the updated values dict with the plugin toggle entries removed.
+        Returns the updated values dict with the audio source provider toggle entries removed.
         """
         for key in [key for key in values if CONF_PLUGIN_KEY_SPLITTER in key]:
             enabled = bool(values.pop(key))
@@ -1910,13 +2024,159 @@ class PlayerConfigMixin:
             resolve = self.mass.players.resolve_player_id
             if enabled == any(resolve(x) == player_id for x in connected_players):
                 continue
-            if enabled:
-                connected_players = [*connected_players, player_id]
-            else:
+            # the provider's config is the canonical store; updating it also
+            # reloads the provider so it picks up the new player set
+            if not enabled:
                 connected_players = [x for x in connected_players if resolve(x) != player_id]
-            # the plugin provider's config is the canonical store; updating it also
-            # reloads the plugin so it picks up the new player set
+                await self.mass.config._update_provider_config(
+                    instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                )
+                continue
+            player = self.mass.players.get_player(player_id)
+            if player is None or key not in {
+                entry.key for entry in self._create_audio_source_config_entries(player)
+            }:
+                msg = f"{instance_id} offers no audio source to player {player_id}"
+                raise InvalidDataError(msg)
+            # the player picker of the provider leaves browser and offline players out
+            option = ConfigValueOption(player_id, title=player.name)
             await self.mass.config._update_provider_config(
-                instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                instance_id,
+                {CONF_CONNECTED_PLAYERS: [*connected_players, player_id]},
+                also_offer={CONF_CONNECTED_PLAYERS: option},
             )
         return values
+
+
+def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback quality entry of a protocol, listing the levels it cannot play as disabled.
+
+    :param player: The protocol object.
+    """
+    codecs = player.playback_quality_codecs
+    return ConfigEntry(
+        key=CONF_PLAYBACK_QUALITY,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality
+        ],
+        default_value=player.default_playback_quality,
+        category="protocol_generic",
+        requires_reload=True,
+    )
+
+
+def _create_live_source_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback quality entry for live sources, with what the protocol cannot do disabled.
+
+    :param player: The protocol object.
+    """
+    codecs = player.live_source_codecs
+    default = player.default_live_source_quality
+    return ConfigEntry(
+        key=CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(
+                SAME_AS_PLAYBACK_QUALITY,
+                disabled=not player.live_sources_can_follow_playback_quality,
+            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
+        ],
+        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default,
+        category="protocol_generic",
+        advanced=True,
+        requires_reload=True,
+    )
+
+
+def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback quality entry for radio, with the levels the protocol cannot play disabled.
+
+    :param player: The protocol object.
+    """
+    codecs = player.playback_quality_codecs
+    return ConfigEntry(
+        key=CONF_RADIO_PLAYBACK_QUALITY,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(FOLLOW_THE_STATION),
+            ConfigValueOption(SAME_AS_PLAYBACK_QUALITY),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
+        ],
+        default_value=FOLLOW_THE_STATION,
+        category="protocol_generic",
+        advanced=True,
+        requires_reload=True,
+    )
+
+
+def _create_icy_metadata_config_entry(default: IcyMetadata) -> ConfigEntry:
+    """Return the ICY metadata entry of a protocol with the given default."""
+    return ConfigEntry.from_dict(
+        {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": default.value}
+    )
+
+
+def _create_output_channels_config_entry(
+    player: PlayerProtocol, stored_value: ConfigValueType
+) -> ConfigEntry:
+    """
+    Return the output channels config entry for a protocol.
+
+    :param player: The protocol the entry is for.
+    :param stored_value: The output channels stored for the protocol.
+    """
+    listed = {channels for playable in player.playable_formats for channels in playable.channels}
+    offered = [layout for channels, layout in MULTI_CHANNEL_LAYOUTS.items() if channels in listed]
+    # a stored layout stays a choice while the player lists stereo only (a client that is
+    # away), so saving the settings does not take it away
+    layouts = [
+        layout
+        for layout in MULTI_CHANNEL_LAYOUTS.values()
+        if layout in offered or layout == stored_value
+    ]
+    if not layouts:
+        return CONF_ENTRY_OUTPUT_CHANNELS
+    stereo, *single_channel = CONF_ENTRY_OUTPUT_CHANNELS.options
+    return replace(
+        CONF_ENTRY_OUTPUT_CHANNELS,
+        options=[stereo, *(ConfigValueOption(layout) for layout in layouts), *single_channel],
+        advanced=not offered,
+        # the texts of the setting with these choices in it
+        translation_key="output_channels_multi_channel",
+    )
+
+
+def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
+    """
+    Return the playback method entry of a protocol, listing the methods it cannot do as disabled.
+
+    :param player: The protocol object.
+    """
+    methods = player.playback_methods
+    return ConfigEntry(
+        key=CONF_PLAYBACK_METHOD,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(method, disabled=method not in methods) for method in PlaybackMethod
+        ],
+        default_value=player.default_playback_method,
+        category="protocol_generic",
+        requires_reload=True,
+    )
+
+
+def _fixed_value_entry(entry: ConfigEntry, value: bool) -> ConfigEntry:
+    """
+    Return a hidden copy of a boolean entry that always holds the given value.
+
+    A stored value falls back to it, and a save of another value is refused.
+
+    :param entry: The entry to copy.
+    :param value: The value the entry holds.
+    """
+    return replace(entry, hidden=True, default_value=value, validate=lambda val: val is value)

@@ -11,10 +11,10 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientError, ClientTimeout
 from music_assistant_models.enums import (
     ImageType,
     MediaType,
@@ -30,8 +30,12 @@ from music_assistant_models.media_items import (
 from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.datetime import now, utc
-from music_assistant.helpers.json import json_loads
-from music_assistant.helpers.plugin_engines import resolve_ai_engine, resolve_tts_engine
+from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.helpers.plugin_engines import (
+    resolve_ai_engine_setting,
+    resolve_tts_engine,
+    resolve_tts_engine_setting,
+)
 from music_assistant.helpers.uri import create_uri
 
 from .constants import (
@@ -40,7 +44,9 @@ from .constants import (
     ATTR_HOST_ID,
     ATTR_MAX_CHARS,
     ATTR_PROMPT,
+    ATTR_SECTION_IDS,
     ATTR_SESSION_ID,
+    ATTR_SLOT_WHEN,
     ATTR_STATION_ID,
     ATTR_WEATHER_REQUIRED,
     ATTR_WEB_SEARCH_MODE,
@@ -193,7 +199,6 @@ class AIRadioRuntimeMixin:
         history_state: dict[str, list[tuple[int, float]]],
         allowed_slot_when: list[str] | None,
         runtime_tokens: dict[str, str],
-        decided_next_item_ids: set[str] | None = None,
     ) -> tuple[list[PlannedSection], dict[str, list[tuple[int, float]]]]:
         """Evaluate section rules and produce planning entries."""
         sections = program.get("sections", [])
@@ -211,7 +216,6 @@ class AIRadioRuntimeMixin:
         slots = build_slots(tracks)
         history = {section_id: list(events) for section_id, events in history_state.items()}
         selected: list[tuple[str, Slot, dict[str, str]]] = []
-        rng = random.Random()  # noqa: S311 - track selection
 
         def slot_event(slot: Slot) -> tuple[int, float]:
             song_local = slot.next_index if slot.next_index is not None else len(tracks)
@@ -225,20 +229,18 @@ class AIRadioRuntimeMixin:
         for slot in slots:
             if allowed_slot_when and slot.when not in allowed_slot_when:
                 continue
-            if (
-                decided_next_item_ids
-                and slot.when == "between_songs"
-                and slot.next_index is not None
-                and str(tracks[slot.next_index].get("item_id", "")) in decided_next_item_ids
-            ):
-                # the caller settled this slot in an earlier run: re-evaluating it would
-                # consume a chance roll and register its event a second time
-                continue
             matching_rules = [
                 rule for rule in section_order if str(rule.get("when", "")).strip() == slot.when
             ]
             if not matching_rules:
                 continue
+            # seeded by the slot's track, so a repeated run rolls the same outcome for the slot;
+            # a None seed (no track id) draws from the system
+            anchor_index = slot.next_index if slot.next_index is not None else slot.prev_index
+            anchor_id = (
+                str(tracks[anchor_index].get("item_id") or "") if anchor_index is not None else ""
+            )
+            rng = random.Random(f"{slot.when}:{anchor_id}" if anchor_id else None)  # noqa: S311
             static, deferred = self._resolve_placeholders(
                 program=program,
                 tracks=tracks,
@@ -331,7 +333,6 @@ class AIRadioRuntimeMixin:
                     order=order_index,
                     section_by_id=section_by_id,
                     session_id=session_id,
-                    history_events=[(item[0], slot_event(item[1])) for item in grouped_items],
                     weather_guarded_ids=weather_guarded_ids,
                 )
                 planned.append(merged)
@@ -365,7 +366,7 @@ class AIRadioRuntimeMixin:
                     web_search_mode=self._resolve_web_search_mode(section, section_id),
                     weather_required=weather_required,
                     allow_post=bool(section.get("allow_post", False)),
-                    history_events=[(section_id, slot_event(slot))],
+                    section_ids=[section_id],
                 )
             )
             order_index += 1
@@ -385,7 +386,7 @@ class AIRadioRuntimeMixin:
     ) -> bool:
         """Evaluate OPTIONAL section guards."""
         min_gap_songs = coerce_int(guards.get("min_gap_songs"), 0)
-        max_per_60min = coerce_int(guards.get("max_per_60min"), 0)
+        min_gap_minutes = coerce_int(guards.get("min_gap_minutes"), 0)
         required_placeholders = guards.get("require_placeholders_present", [])
         events = history.get(section_id, [])
         song_local = slot.next_index if slot.next_index is not None else len(tracks)
@@ -395,9 +396,10 @@ class AIRadioRuntimeMixin:
         if min_gap_songs > 0 and events:
             if song_global - events[-1][0] < min_gap_songs:
                 return False
-        if max_per_60min > 0:
-            in_window = [event for event in events if (minute_global - event[1]) <= 60.0]
-            if len(in_window) >= max_per_60min:
+        # the queue DJ puts airings from outside the queue in front, so the last event is
+        # not always the latest
+        if min_gap_minutes > 0 and events:
+            if minute_global - max(event[1] for event in events) < min_gap_minutes:
                 return False
         if isinstance(required_placeholders, list):
             for token in required_placeholders:
@@ -413,7 +415,6 @@ class AIRadioRuntimeMixin:
         order: int,
         section_by_id: dict[str, dict[str, Any]],
         session_id: str,
-        history_events: list[tuple[str, tuple[int, float]]],
         weather_guarded_ids: set[str],
     ) -> PlannedSection:
         """Build a merged ai_meta section for one slot."""
@@ -472,7 +473,7 @@ class AIRadioRuntimeMixin:
             web_search_mode=max_web_mode,
             weather_required=all_weather_required,
             allow_post=all_allow_post,
-            history_events=history_events,
+            section_ids=section_ids,
         )
 
     def _section_to_clip_item(
@@ -505,7 +506,8 @@ class AIRadioRuntimeMixin:
                 )
             ]
         )
-        queue_item = build_queue_item(queue_id, clip)
+        # a sound effect is never recorded as played, so it plays for nobody
+        queue_item = build_queue_item(queue_id, clip, userid=None)
         # the section name already travels as the item's own name, so it is not duplicated here
         queue_item.extra_attributes.update(
             {
@@ -517,6 +519,8 @@ class AIRadioRuntimeMixin:
                 ATTR_WEB_SEARCH_MODE: section.web_search_mode,
                 ATTR_WEATHER_REQUIRED: section.weather_required,
                 ATTR_ALLOW_POST: section.allow_post,
+                ATTR_SECTION_IDS: json_dumps(section.section_ids),
+                ATTR_SLOT_WHEN: section.when,
             }
         )
         return queue_item
@@ -577,7 +581,8 @@ class AIRadioRuntimeMixin:
                 country=country,
                 timeout_seconds=timeout_seconds,
             )
-        except Exception as err:
+        except (MusicAssistantError, ClientError, TimeoutError, ValueError) as err:
+            # a failed request, a timeout or an unreadable answer: weather is optional
             self.logger.warning(
                 "Weather lookup failed for '%s, %s': %s",
                 city,
@@ -833,7 +838,7 @@ class AIRadioRuntimeMixin:
         try:
             # the host reads these out loud, where a decimal place only clutters the line
             numeric = round(float(value))
-        except Exception:
+        except TypeError, ValueError, OverflowError:
             return str(value)
         return str(numeric)
 
@@ -961,8 +966,9 @@ class AIRadioRuntimeMixin:
 
     async def _get_ai_engine(self) -> AIEngine:
         """Return the engine used for AI_QUERY tasks, honouring the configured selection."""
-        selected = cast("str | None", self.get_setup_value(CONF_AI_ENGINE))
-        if engine := await resolve_ai_engine(self.mass, selected):
+        if engine := await resolve_ai_engine_setting(
+            self.mass, self.get_setup_value(CONF_AI_ENGINE)
+        ):
             return engine
         raise MusicAssistantError(
             "No AI engine available. Set up a plugin that provides AI (for example Home "
@@ -978,8 +984,9 @@ class AIRadioRuntimeMixin:
                 "Host TTS engine %s is unavailable, falling back to the provider default",
                 engine_uid,
             )
-        selected = cast("str | None", self.get_setup_value(CONF_TTS_ENGINE))
-        if engine := await resolve_tts_engine(self.mass, selected):
+        if engine := await resolve_tts_engine_setting(
+            self.mass, self.get_setup_value(CONF_TTS_ENGINE)
+        ):
             return engine
         raise MusicAssistantError(
             "No text-to-speech engine available. Set up a plugin that provides text-to-speech "

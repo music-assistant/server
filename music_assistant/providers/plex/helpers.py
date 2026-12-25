@@ -48,6 +48,8 @@ SUPPORTED_FEATURES: set[ProviderFeature] = {
     ProviderFeature.LIBRARY_ALBUMS,
     ProviderFeature.LIBRARY_TRACKS,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.PLAYLIST_TRACKS_EDIT,
+    ProviderFeature.PLAYLIST_TRACKS_MOVE,
     ProviderFeature.FAVORITE_ALBUMS_EDIT,
     ProviderFeature.FAVORITE_TRACKS_EDIT,
     ProviderFeature.BROWSE,
@@ -123,7 +125,7 @@ def _library_tracks_progress(section: PlexLibrarySection) -> bool:
             "Library '%s' not flagged as resumable (enableTrackOffsets absent or disabled)",
             section_title,
         )
-    except Exception as err:
+    except (PlexApiException, requests.exceptions.RequestException) as err:
         LOGGER.warning(
             "Failed to read library settings for '%s': %s",
             getattr(section, "title", "<unknown>"),
@@ -146,6 +148,16 @@ def configure_plex_identity(client_id: str) -> None:
     plexapi.BASE_HEADERS["X-Plex-Product"] = APPLICATION_NAME
     plexapi.BASE_HEADERS["X-Plex-Device-Name"] = APPLICATION_NAME
     plexapi.BASE_HEADERS["X-Plex-Client-Identifier"] = client_id
+
+
+def disable_plexapi_auto_reload() -> None:
+    """
+    Make plexapi return a missing attribute as is, instead of requesting the item again.
+
+    Applies to every Plex object created afterwards. An explicit reload() still works.
+    """
+    # plexapi sends that request from a plain attribute read, so it would block the event loop
+    plexapi.CONFIG.data.setdefault("plexapi", {})["autoreload"] = "false"
 
 
 def compute_client_id(plex_provider_id: str, ma_player_id: str) -> str:
@@ -249,11 +261,13 @@ def resolve_server_auth_token(
         resources = account.resources()
     except PlexApiException as err:
         raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
     resource = next(
         (
             r
             for r in resources
-            if r.clientIdentifier == machine_id and "server" in (r.provides or "")
+            if r.clientIdentifier == machine_id
+            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
         ),
         None,
     )
@@ -292,6 +306,8 @@ async def get_section_info(
     :param local_server_port: Port of the Plex server.
     :param local_server_verify_cert: Whether to verify SSL certificate.
     :param instance_id: Provider instance ID to use for cache isolation.
+    :raises PlexServerAccessError: The signed-in account has no verified access to the server.
+    :raises requests.ConnectionError: The server could not be reached.
     """
     cache_key = "plex_section_info"
     cache_provider = instance_id or local_server_ip
@@ -314,7 +330,7 @@ async def get_section_info(
                 local_server_port,
                 err,
             )
-            return []
+            raise
 
     def _get_section_info() -> list[PlexSectionInfo]:
         plex_server: PlexServer
@@ -331,7 +347,7 @@ async def get_section_info(
                 local_server_port,
                 err,
             )
-            return []
+            raise
         results: list[PlexSectionInfo] = []
         for media_section in cast("list[PlexLibrarySection]", plex_server.library.sections()):
             if media_section.type != PlexMusicSection.TYPE:

@@ -1,5 +1,6 @@
 """Constants for the Jellyfin integration."""
 
+import re
 from typing import Final
 
 from aiojellyfin import ImageType as JellyImageType
@@ -7,6 +8,8 @@ from aiojellyfin import ItemFields
 from music_assistant_models.enums import ImageType
 
 DOMAIN: Final = "jellyfin"
+# every artwork path the provider stores, relative to the server: an image of a library item
+ARTWORK_PATH_PATTERN: Final = re.compile(r"/Items/[A-Za-z0-9-]+/Images/[A-Za-z]+(?:/[0-9]+)?")
 
 COLLECTION_TYPE_MUSIC: Final = "music"
 COLLECTION_TYPE_PLAYLISTS: Final = "playlists"
@@ -30,6 +33,7 @@ ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP: Final = "MusicBrainzReleaseGroup"
 ITEM_KEY_MUSICBRAINZ_ARTIST: Final = "MusicBrainzArtist"
 ITEM_KEY_MUSICBRAINZ_ALBUM: Final = "MusicBrainzAlbum"
 ITEM_KEY_MUSICBRAINZ_TRACK: Final = "MusicBrainzTrack"
+ITEM_KEY_MUSICBRAINZ_RECORDING: Final = "MusicBrainzRecording"
 ITEM_KEY_SORT_NAME: Final = "SortName"
 ITEM_KEY_ALBUM_ARTIST: Final = "AlbumArtist"
 ITEM_KEY_ALBUM_ARTISTS: Final = "AlbumArtists"
@@ -47,8 +51,6 @@ ITEM_KEY_ALBUM_NORMALIZATION_GAIN: Final = "AlbumNormalizationGain"
 USER_DATA_KEY_IS_FAVORITE: Final = "IsFavorite"
 
 MEDIA_TYPE_AUDIO: Final = "Audio"
-
-SUPPORTED_CONTAINER_FORMATS: Final = "ogg,flac,mp3,aac,mpeg,alac,wav,aiff,wma,m4a,m4b,dsf,opus,wv"
 
 ARTIST_FIELDS: Final = [
     ItemFields.Overview,

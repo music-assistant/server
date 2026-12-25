@@ -145,6 +145,7 @@ async def test_get_recommendations_static_row_without_backend_calls(
     assert folder.icon == "mdi-trending-up"
     assert folder.provider == "itunes_podcasts_test"
     assert all(len(folder.items) == 0 for folder in result)
+    assert all(folder.enabled_by_default for folder in result)
     mass_mock.http_session.get.assert_not_called()
     mass_mock.cache.get.assert_not_called()
 

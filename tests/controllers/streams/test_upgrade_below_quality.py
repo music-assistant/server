@@ -113,8 +113,8 @@ def _mass(
     mass.providers = providers
     mass.get_provider.side_effect = lambda instance, **_kwargs: by_instance.get(instance)
     mass.player_queues.queue_data_or_none.return_value = None
+    mass.webserver.auth.get_user = AsyncMock(return_value=None)
     if owned:
-        mass.player_queues.queue_data_or_none.return_value = MagicMock(userid=USER_ID)
         mass.webserver.auth.get_user = AsyncMock(
             return_value=User(user_id=USER_ID, username=USER_ID, role=UserRole.USER)
         )
@@ -185,6 +185,7 @@ def _queue_item(
         else None
     )
     return QueueItem(
+        userid=USER_ID,
         queue_id="q1",
         queue_item_id=queue_item_id,
         name="Song",
@@ -211,9 +212,29 @@ async def test_a_copy_below_the_upgrade_quality_plays_a_better_match() -> None:
     # strictness is what prevents ever playing the wrong track
     assert mass.music.tracks.match_provider.await_args.args[1] is tidal
     assert mass.music.tracks.match_provider.await_args.kwargs["strict"] is True
+    # a better copy may follow a lower quality match, so every match is kept
+    assert mass.music.tracks.match_provider.await_args.kwargs["first_match_only"] is False
     # stored for the next plays, without merging another library item into this one
     await asyncio.sleep(0)
     mass.music.tracks.add_unclaimed_provider_mappings.assert_awaited_once_with(LIBRARY_ID, [match])
+
+
+async def test_an_unplayable_better_match_does_not_end_the_search() -> None:
+    """A lossless match that can not be played leaves the search to the next service."""
+    qobuz = "qobuz--hires"
+    unplayable = _mapping(qobuz, "qobuz-1", FLAC)
+    unplayable.available = False
+    found = {qobuz: [unplayable], TIDAL: [_mapping(TIDAL, TIDAL_ID, FLAC)]}
+    mass = _mass([_provider(LOCAL, streaming=False), _provider(qobuz), _provider(TIDAL)])
+    mass.music.tracks.match_provider = AsyncMock(
+        side_effect=lambda _track, provider, **_kwargs: found[provider.instance_id]
+    )
+    audio = StreamsAudio(mass)
+
+    streamdetails = await audio.get_stream_details(_queue_item(_mapping(LOCAL, LOCAL_ID, MP3)))
+
+    assert (streamdetails.provider, streamdetails.item_id) == (TIDAL, TIDAL_ID)
+    assert mass.music.tracks.match_provider.await_count == 2
 
 
 async def test_the_search_runs_once_per_queue_item() -> None:
@@ -299,7 +320,9 @@ async def test_the_search_has_one_time_budget_for_all_services(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A service that uses up the time budget ends the search, and is not taken as a miss."""
-    monkeypatch.setattr("music_assistant.controllers.streams.audio.STREAM_SLOT_MATCH_TIMEOUT", 0.05)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.source_selection.STREAM_SLOT_MATCH_TIMEOUT", 0.05
+    )
     mass = _mass([_provider(LOCAL, streaming=False), _provider(SPOTIFY), _provider(TIDAL)])
 
     async def _never_done(*_args: Any, **_kwargs: Any) -> list[ProviderMapping]:
@@ -553,6 +576,7 @@ async def test_an_audiobook_or_episode_keeps_its_pin_below_the_upgrade_quality(
         )
     )
     queue_item = QueueItem(
+        userid=USER_ID,
         queue_id="q1",
         queue_item_id="qi1",
         name="Book",

@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_POWER_CONTROL,
     CONF_VOLUME_CONTROL,
 )
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -43,14 +44,14 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
     from music_assistant_models.enums import PlayerFeature, ProtocolRole, SourceControl
     from music_assistant_models.media_items import AudioSource
-    from music_assistant_models.player import OutputProtocol
+    from music_assistant_models.player import OutputProtocol, PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
 
+    from music_assistant.models.media_capabilities import AudioSourceMixin, SourceControlValue
     from music_assistant.models.player import PlayerMedia
     from music_assistant.models.player_protocol import PlayerProtocol
-    from music_assistant.models.plugin import PluginProvider, SourceControlValue
 
-    from .audio_sources import AudioSourceSession
+    from .audio_source_sessions import AudioSourceSessions
     from .constants import PlayerLockPurpose
     from .lifecycle import _Attach
     from .matching import DeviceIdentity
@@ -70,6 +71,7 @@ class _PlayerControllerBase(CoreController):
     _protocols: dict[str, PlayerProtocol]
     _unattached: weakref.WeakValueDictionary[str, PlayerProtocol]
     _attaching: dict[str, _Attach]
+    _registration_tokens: dict[str, object]
     _removing: set[str]
     _providers_loaded_at: dict[str, float]
     _last_polls: dict[str, float]
@@ -81,7 +83,9 @@ class _PlayerControllerBase(CoreController):
     _lock_holders: weakref.WeakValueDictionary[str, asyncio.Task[Any]]
     _register_lock: asyncio.Lock
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
-    _source_sessions: dict[str, AudioSourceSession]
+    audio_sources: AudioSourceSessions
+    _dsp_restarted_at: dict[str, float]
+    _dsp_follow_ups: dict[str, asyncio.Future[float]]
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]
     _power_on_waits: dict[str, _PowerOnWait]
     _power_cuts: dict[str, bool]
@@ -100,9 +104,9 @@ class _PlayerControllerBase(CoreController):
         lookups - which must stay correct no matter which user's command happened
         to trigger it. Use :meth:`all_players` for anything presented to a user.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
         """
         for player in list(self._players.values()):
             if not (player.available or return_unavailable):
@@ -140,9 +144,9 @@ class _PlayerControllerBase(CoreController):
         Note that this applies user filters for players (for non admin users),
         which makes it unsuitable for internal logic - use :meth:`iter_players` there.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
 
         :return: List of Player objects.
         """
@@ -167,9 +171,9 @@ class _PlayerControllerBase(CoreController):
         """
         Return PlayerState for all players.
 
-        :param return_unavailable [bool]: Include unavailable players.
-        :param return_disabled [bool]: Include disabled players.
-        :param provider_filter [str]: Optional filter by the provider (instance) a player names.
+        :param return_unavailable: Include unavailable players.
+        :param return_disabled: Include disabled players.
+        :param provider_filter: Optional filter by the provider (instance) a player names.
 
         :return: List of PlayerState objects.
         """
@@ -190,8 +194,8 @@ class _PlayerControllerBase(CoreController):
         """
         Return Player by player_id.
 
-        :param player_id [str]: ID of the player, or one of its legacy ids.
-        :param raise_unavailable [bool]: Raise if player is unavailable.
+        :param player_id: ID of the player, or one of its legacy ids.
+        :param raise_unavailable: Raise if player is unavailable.
 
         :raises PlayerUnavailableError: If player is unavailable and raise_unavailable is True.
         :return: Player object or None.
@@ -199,7 +203,12 @@ class _PlayerControllerBase(CoreController):
         if player := self._players.get(self.resolve_player_id(player_id)):
             if (not player.available or not player.enabled) and raise_unavailable:
                 msg = f"Player {player_id} is not available"
-                raise PlayerUnavailableError(msg)
+                raise PlayerUnavailableError(
+                    msg,
+                    translation_key="player_not_available",
+                    translation_owner=self.translation_owner,
+                    translation_args=[player.name],
+                )
             return player
         if raise_unavailable:
             msg = f"Player {player_id} is not available"
@@ -238,27 +247,45 @@ class _PlayerControllerBase(CoreController):
         Return the protocol that renders the audio a stream is asked for under a protocol id.
 
         A protocol fetches its stream under its own id. An id that names no attached
-        protocol is taken as that of a player: the protocol that renders for it now.
-        Code that holds a player id asks the player instead
-        (``get_player(player_id).resolve_output_protocol()``): a player id that is not
+        protocol is taken as that of a queue or a player. A queue's id stands for the own
+        protocol of the queue's player, whichever output the player has selected; a player's id
+        gives the protocol that renders now for the player. The queue of a removed player, or
+        one its player no longer has, gets None. Code that holds a player id asks the player
+        instead (``get_player(player_id).resolve_output_protocol()``): a player id that is not
         minted can be the id of one of its protocols, which this returns also while another
         of its protocols renders.
 
-        :param protocol_or_player_id: ID of an attached protocol, else of a player or one
-            of the legacy ids of a player.
+        A protocol whose streams another protocol renders, such as a group whose leader plays
+        its stream, answers with that protocol (`PlayerProtocol.resolve_output_protocol`), so
+        a stream asked for under the id of a group, or of its queue, follows a change of its
+        leader.
+
+        :param protocol_or_player_id: ID of an attached protocol, else of a queue, a player or
+            one of the legacy ids of a player.
         """
-        if protocol := self._protocols.get(protocol_or_player_id):
-            return protocol
-        if player := self.get_player(protocol_or_player_id):
-            return player.resolve_output_protocol()
-        return None
+        protocol = self._protocols.get(protocol_or_player_id)
+        if protocol is None:
+            queues = self.mass.player_queues
+            player_id = queues.player_id_for(protocol_or_player_id)
+            if player_id != protocol_or_player_id:
+                # a queue, which stands for the own protocol of its player
+                player = self.get_player(player_id)
+                if player and queues.queue_id_for(player.player_id) == protocol_or_player_id:
+                    protocol = player.own_protocol
+            # an id shaped like a queue's that no queue has is no player's either
+            elif not QUEUE_ID_PATTERN.fullmatch(protocol_or_player_id) and (
+                player := self.get_player(protocol_or_player_id)
+            ):
+                protocol = player.resolve_output_protocol()
+        return protocol.resolve_output_protocol() if protocol else None
 
     def get_player_by_protocol(self, protocol_or_player_id: str) -> Player | None:
         """
         Return the player an id names: the one a protocol is attached to, or the player itself.
 
         For the ids protocols report, such as their group members: protocols of one
-        provider name each other by protocol id, a group names its members by player id.
+        provider name each other by protocol id, a ProtocolRole.VIRTUAL protocol (a group
+        player) names its members by player id.
 
         :param protocol_or_player_id: ID of an attached protocol or of a player, or one
             of the legacy ids of a player.
@@ -312,11 +339,11 @@ class _PlayerControllerBase(CoreController):
         """
         Return PlayerState by player_id.
 
-        :param player_id [str]: ID of the player.
-        :param raise_unavailable [bool]: Raise if player is unavailable.
+        :param player_id: ID of the player.
+        :param raise_unavailable: Raise if player is unavailable.
 
         :raises PlayerUnavailableError: If player is unavailable and raise_unavailable is True.
-        :return: Player object or None.
+        :return: The state of the player, or None when no player has the given id.
         """
         current_user = get_current_user()
         if current_user and not has_player_access(
@@ -502,10 +529,46 @@ class _PlayerControllerBase(CoreController):
             if group_player := self.get_player(player.active_group):
                 return self.get_active_queue(group_player)
         # active_source may be filled queue id (or None)
-        active_source = player.active_source or player.player_id
-        if active_queue := self.mass.player_queues.get(active_source):
+        if active_queue := self.mass.player_queues.get(
+            self.queue_id_for_source(player.player_id, player.active_source)
+        ):
             return active_queue
         return None
+
+    def queue_id_for_source(self, player_id: str, source: str | None) -> str:
+        """
+        Return the id of the queue that a source of a player stands for.
+
+        No source, or the player's own id as its source, stands for the player's own queue.
+        Any other source is returned as it is: the id of a queue, or of a source that is no
+        queue.
+
+        :param player_id: The id of the player.
+        :param source: A source of the player, such as its active source.
+        """
+        if not source or source == player_id:
+            return self.mass.player_queues.queue_id_for(player_id)
+        return source
+
+    def get_playback_owner(self, player: Player) -> Player:
+        """
+        Return the player that owns the given player's playback.
+
+        That is its sync leader, or the group player that holds that leader or the player.
+        A player that is not synced or grouped owns its own playback.
+
+        :param player: The player to resolve the playback owner for.
+        """
+        owner = player
+        if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
+            owner = sync_leader
+        # a captured sync leader hands its playback on to its group, whose lock has
+        # to be taken first (see get_group_and_player_lock). Around a leader switch the
+        # new leader reports that group a moment later than its members do
+        group_id = owner.active_group or player.active_group
+        if group_id and (group := self.get_player(group_id)):
+            owner = group
+        return owner
 
     def iter_group_members(
         self,
@@ -570,14 +633,19 @@ class _PlayerControllerBase(CoreController):
         assert player is not None  # for type checking
         if player.offline_by_power_control:
             msg = f"Player {player.name} is switched off"
-            raise PlayerUnavailableError(msg)
+            raise PlayerUnavailableError(
+                msg,
+                translation_key="player_switched_off",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
         return player
 
     def _get_player_with_redirect(self, player_id: str) -> Player:
         """Get player with check if playback related command should be redirected."""
         player = self.get_player(player_id, True)
         assert player is not None  # for type checking
-        target = self._resolve_playback_owner(player)
+        target = self.get_playback_owner(player)
         if target is not player:
             self.logger.info(
                 "Player %s is synced or grouped and can not accept playback related "
@@ -586,24 +654,6 @@ class _PlayerControllerBase(CoreController):
                 target.name,
             )
         return target
-
-    def _resolve_playback_owner(self, player: Player) -> Player:
-        """
-        Return the player that owns the given player's playback.
-
-        That is its sync leader, or the group player capturing that leader.
-        A player that is not synced or grouped owns its own playback.
-
-        :param player: The player to resolve the playback owner for.
-        """
-        owner = player
-        if owner.synced_to and (sync_leader := self.get_player(owner.synced_to)):
-            owner = sync_leader
-        # a captured sync leader hands its playback on to its group, whose lock has
-        # to be taken first (see get_group_and_player_lock)
-        if owner.active_group and (group := self.get_player(owner.active_group)):
-            owner = group
-        return owner
 
     def _playback_owner_id(self, player_id: str) -> str:
         """
@@ -614,7 +664,7 @@ class _PlayerControllerBase(CoreController):
         """
         if (player := self.get_player(player_id)) is None:
             return player_id
-        return self._resolve_playback_owner(player).player_id
+        return self.get_playback_owner(player).player_id
 
     def _get_player_groups(self, player: Player) -> Iterator[Player]:
         """
@@ -663,6 +713,7 @@ class _PlayerControllerBase(CoreController):
         def get_group_and_player_lock(
             self, player_id: str
         ) -> AbstractAsyncContextManager[None]: ...
+        def get_playback_locks(self, *player_ids: str) -> AbstractAsyncContextManager[None]: ...
         def _playback_owner_locks(
             self, player_id: str, *, hold_player: bool
         ) -> AbstractAsyncContextManager[None]: ...
@@ -676,7 +727,7 @@ class _PlayerControllerBase(CoreController):
         async def _run_attach(self, protocol: PlayerProtocol, final: bool = False) -> None: ...
         def _schedule_protocol_roles(self, player_id: str) -> None: ...
         async def _get_protocol_config(self, protocol: PlayerProtocol) -> PlayerConfig: ...
-        async def _hold_derived_protocols_without_place(self, protocol_id: str) -> None: ...
+        async def _hold_derived_protocols_without_place(self, player: Player) -> None: ...
         async def _settle_player(self, player: Player) -> None: ...
         async def _unbind(self, protocol: PlayerProtocol) -> Player | None: ...
         def _create_player(
@@ -702,6 +753,7 @@ class _PlayerControllerBase(CoreController):
         def _has_other_protocol_of_domain(
             self, protocol: PlayerProtocol, player_id: str, include_away: bool = False
         ) -> bool: ...
+        def _rides_on_another(self, protocol_id: str) -> bool: ...
         def _get_protocol_ids(self, player_id: str) -> set[str]: ...
         def _identity_of(self, protocol: PlayerProtocol) -> DeviceIdentity: ...
         def _identity_parts(
@@ -773,20 +825,24 @@ class _PlayerControllerBase(CoreController):
         # playback
         async def cmd_stop(self, player_id: str) -> None: ...
         async def cmd_play(self, player_id: str) -> None: ...
-        async def _stop_player_or_its_queue(self, player: Player) -> None: ...
+        async def _stop_player_or_its_queue(self, player: Player, pause: bool = False) -> None: ...
         async def _handle_cmd_resume(
             self, player_id: str, source: str | None = None, media: PlayerMedia | None = None
         ) -> None: ...
         async def _handle_play_media(self, player_id: str, media: PlayerMedia) -> None: ...
         async def _handle_cmd_stop(self, player_id: str) -> None: ...
+        async def _handle_fake_pause(self, player_id: str) -> None: ...
         async def cmd_resume(
             self, player_id: str, source: str | None = None, media: PlayerMedia | None = None
         ) -> None: ...
         # sources
         async def select_source(self, player_id: str, source: str | None) -> None: ...
+        def get_audio_source_name(
+            self, source: AudioSource | PlayerSource, player_id: str | None = None
+        ) -> str: ...
         def _get_active_audio_source(
             self, player: Player
-        ) -> tuple[AudioSource, PluginProvider] | None: ...
+        ) -> tuple[AudioSource, AudioSourceMixin] | None: ...
         def _is_ma_managed_source(self, player: Player, source: str | None) -> bool: ...
         async def _notify_source_volume_change(self, player: Player, volume_level: int) -> None: ...
         def _resolve_command_target(self, player: Player, source_id: str | None) -> str: ...
@@ -823,6 +879,7 @@ class _PlayerControllerBase(CoreController):
             self, owner: Player, member_ids: Iterable[str] | None = None
         ) -> list[Player]: ...
         def _cancel_power_on(self, player: Player) -> None: ...
+        def _has_waiting_start(self, player: Player) -> bool: ...
         def _cancel_member_power_ons(self, *players: Player) -> None: ...
         # volume
         def _enforce_volume_limits(self, player: Player) -> bool: ...
@@ -843,6 +900,8 @@ class _PlayerControllerBase(CoreController):
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None: ...
         async def cmd_ungroup(self, player_id: str) -> None: ...
         def _handle_membership_cleanup_on_state_change(
@@ -856,6 +915,7 @@ class _PlayerControllerBase(CoreController):
             player_ids_to_remove: list[str] | None = None,
             *,
             new_content: bool = False,
+            on_request: bool = False,
         ) -> tuple[PlayerProtocol, object] | None: ...
         async def _transfer_ad_hoc_leadership(
             self, leader: Player, remaining_members: list[str]

@@ -28,10 +28,8 @@ from music_assistant_models.errors import (
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import (
-    CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-    CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
-    create_output_codec_config_entry,
+    PlaybackQuality,
 )
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
@@ -43,6 +41,7 @@ from .constants import (
     CONF_INTERCEPT_ENABLED,
     CONF_INTERCEPT_FEATURE_ENABLED,
     CONF_INTERCEPT_MIRROR_VOLUME,
+    CONF_INTERCEPT_MUTE_STATION,
     CONF_INTERCEPT_TARGET,
     CONF_VOICE_CONTROL,
 )
@@ -300,18 +299,29 @@ class YandexStationPlayer(PlayerProtocol):
         if device_id := device_info.get("quasar_info", {}).get("device_id"):
             self._attr_device_info.add_identifier(IdentifierType.UUID, device_id)
 
+    @property
+    def requires_content_length(self) -> bool:
+        """Return if the Station needs a Content-Length on a stream that has no length."""
+        return True
+
     async def async_setup(self) -> None:
         """Set up the Glagol WebSocket connection."""
         self.glagol.update_handler = self._on_glagol_update
         await self.glagol.start()
 
-    async def get_config_entries(self) -> list[ConfigEntry]:
-        """
-        Return player-specific config entries.
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality level to use when the user picked none."""
+        # WAV for prompt queue playback
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
-        Default to WAV for prompt queue and live-source playback, with the
-        fixed content length required by the Station.
-        """
+    @property
+    def default_live_source_quality(self) -> PlaybackQuality:
+        """Return the uncompressed level, which plays a live source with the shortest delay."""
+        return PlaybackQuality.LOSSLESS_UNCOMPRESSED
+
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return player-specific config entries."""
         # List players that can receive a redirected track.  We dispatch
         # the handoff via ``mass.player_queues.play_media(queue_id=...)``
         # which routes through the per-player queue and works on any
@@ -336,9 +346,6 @@ class YandexStationPlayer(PlayerProtocol):
             key=lambda o: (o.title or "").lower(),
         )
         return [
-            create_output_codec_config_entry(default_value="wav"),
-            CONF_ENTRY_PREFER_WAV_FOR_LIVE_SOURCES_DEFAULT_ENABLED,
-            CONF_ENTRY_REQUIRES_FIXED_CONTENT_LENGTH_ENFORCED,
             CONF_ENTRY_VOICE_CONTROL,
             ConfigEntry(
                 key=CONF_INTERCEPT_ENABLED,
@@ -350,6 +357,12 @@ class YandexStationPlayer(PlayerProtocol):
                 key=CONF_INTERCEPT_TARGET,
                 type=ConfigEntryType.STRING,
                 options=target_options,
+                required=False,
+            ),
+            ConfigEntry(
+                key=CONF_INTERCEPT_MUTE_STATION,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
                 required=False,
             ),
             ConfigEntry(
@@ -402,7 +415,9 @@ class YandexStationPlayer(PlayerProtocol):
             # queue now instead of waiting for her answer or the scheduled resume.
             source = self._voice.source or self._queue_id
             self._end_voice_interruption()
-            await self.mass.players.cmd_resume(self._queue_id, source=source)
+            await self.mass.players.cmd_resume(
+                self.mass.player_queues.player_id_for(self._queue_id), source=source
+            )
             return
         # The user's command supersedes an auto-resume after Alice, whatever its outcome.
         self._end_voice_interruption()
@@ -637,7 +652,11 @@ class YandexStationPlayer(PlayerProtocol):
         """Return the id of the queue of the Station's player, which its resumes target."""
         # Glagol reports, and so Music Assistant playback runs, only while the protocol is
         # attached: the protocol id only stands in for the moment it is detached
-        return self.player.player_id if self.player is not None else self.protocol_id
+        return (
+            self.mass.player_queues.queue_id_for(self.player.player_id)
+            if self.player is not None
+            else self.protocol_id
+        )
 
     @property
     def _voice_control_enabled(self) -> bool:
@@ -666,6 +685,11 @@ class YandexStationPlayer(PlayerProtocol):
     def _intercept_mirror_volume(self) -> bool:
         """Whether Station volume changes are copied to the intercept target."""
         return bool(self._config.get_value(CONF_INTERCEPT_MIRROR_VOLUME, True))
+
+    @property
+    def _intercept_mute_station(self) -> bool:
+        """Whether the Station is muted while the intercept target plays."""
+        return bool(self._config.get_value(CONF_INTERCEPT_MUTE_STATION, True))
 
     @property
     def _voice_resume_task_id(self) -> str:
@@ -775,7 +799,9 @@ class YandexStationPlayer(PlayerProtocol):
         if (source := self._voice.start_resume()) is None:
             return
         try:
-            await self.mass.players.cmd_resume(self._queue_id, source=source)
+            await self.mass.players.cmd_resume(
+                self.mass.player_queues.player_id_for(self._queue_id), source=source
+            )
         except (PlayerCommandFailed, PlayerUnavailableError) as exc:
             _LOGGER.warning("[%s] Resume after voice command failed: %s", self.protocol_id, exc)
             if (
@@ -854,13 +880,15 @@ class YandexStationPlayer(PlayerProtocol):
                     alice.ended == AliceActivity.REQUEST
                     or (alice.ended == AliceActivity.PHRASE and self._station_unmuted_for_phrase)
                 )
+                and self._intercept_mute_station
+                and self._saved_station_volume is not None
                 and not self._station_muted_by_intercept
             ):
                 try:
                     result = await self.glagol.send({"command": "setVolume", "volume": 0.0})
                     _raise_if_failed(result, "alice-remute")
                     self._station_muted_by_intercept = True
-                except Exception as exc:
+                except PlayerCommandFailed as exc:
                     _LOGGER.debug("[%s] alice-remute failed: %s", self.protocol_id, exc)
             if alice.ended is not None:
                 self._station_unmuted_for_phrase = False
@@ -907,7 +935,7 @@ class YandexStationPlayer(PlayerProtocol):
                 {"command": "setVolume", "volume": self._saved_station_volume / 100}
             )
             _raise_if_failed(result, "alice-unmute")
-        except Exception as exc:
+        except PlayerCommandFailed as exc:
             _LOGGER.debug("[%s] alice-unmute failed: %s", self.protocol_id, exc)
             return False
         self._station_muted_by_intercept = False
@@ -988,7 +1016,7 @@ class YandexStationPlayer(PlayerProtocol):
                 item_id=parsed_id,
                 provider_instance_id_or_domain="yandex_music",
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any lookup failure leaves the station playing
             _LOGGER.warning(
                 "[%s] intercept resolve failed for %r: %s",
                 self.protocol_id,
@@ -1009,23 +1037,28 @@ class YandexStationPlayer(PlayerProtocol):
                 await self._pause_target(clear_session=True, clear_debounce=False)
             return
 
-        # Silence the Station via setVolume(0) only — no `stop` command.
-        # Crucial difference from one-shot intercept: a stopped Station
-        # halts its own queue and stops emitting playerState updates, so
-        # we'd never see the next track Alice queued.  Keeping it muted
-        # but playing means Glagol keeps ticking with each new track ID,
-        # which we forward to the target → continuous handoff for the
-        # whole Alice session.  Saved volume is captured ONCE at session
-        # start and restored only when the session actually ends.
+        # Silence the Station via setVolume(0) only when muting is enabled —
+        # no `stop` command.  Crucial difference from one-shot intercept: a
+        # stopped Station halts its own queue and stops emitting playerState
+        # updates, so we'd never see the next track Alice queued.  Keeping it
+        # (muted but) playing means Glagol keeps ticking with each new track
+        # ID, which we forward to the target → continuous handoff for the
+        # whole Alice session.  Saved volume is captured once before the first
+        # mute of a session and restored only when the session was muted and
+        # actually ends.
         is_session_start = not self._intercept_active
         if is_session_start:
-            self._saved_station_volume = getattr(self, "_attr_volume_level", None)
+            self._saved_station_volume = (
+                getattr(self, "_attr_volume_level", None) if self._intercept_mute_station else None
+            )
         try:
             # Mute only when not already muted: skips redundant WS traffic
             # for back-to-back track handoffs in the same session, but does
             # re-mute after an alice-active unmute brought the Station
             # back to its saved volume.
-            if not self._station_muted_by_intercept:
+            if self._intercept_mute_station and not self._station_muted_by_intercept:
+                if self._saved_station_volume is None:
+                    self._saved_station_volume = getattr(self, "_attr_volume_level", None)
                 # YandexGlagol.send() returns {"error": ...} on transport
                 # failures (timeout / disconnected / etc.) instead of
                 # raising.  Without _raise_if_failed we'd start the target
@@ -1036,11 +1069,11 @@ class YandexStationPlayer(PlayerProtocol):
                 _raise_if_failed(mute_result, "intercept-mute")
                 self._station_muted_by_intercept = True
             await self.mass.player_queues.play_media(
-                queue_id=target_id,
+                queue_id=self.mass.player_queues.queue_id_for(target_id),
                 media=track_uri,
                 option=QueueOption.REPLACE,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failed handoff must clean up the session
             _LOGGER.warning(
                 "[%s] intercept handoff failed for %r: %s",
                 self.protocol_id,
@@ -1077,7 +1110,7 @@ class YandexStationPlayer(PlayerProtocol):
         try:
             result = await self.glagol.send({"command": "setVolume", "volume": vol_pct / 100})
             _raise_if_failed(result, "restore_volume")
-        except Exception as exc:
+        except PlayerCommandFailed as exc:
             _LOGGER.warning(
                 "[%s] failed to restore Station volume to %s%%: %s",
                 self.protocol_id,
@@ -1119,18 +1152,19 @@ class YandexStationPlayer(PlayerProtocol):
         relaxed-feature contract: only PLAY_MEDIA is required, the rest
         gracefully degrade).
 
-        During an active session the Station is held at vol=0 by us, so
-        we skip mirroring that — otherwise the self-induced mute would
-        silence the target.  A user-initiated unmute (vol > 0 via the
-        Yandex app or "Алиса, громче") clears the self-mute flag and
-        updates the saved baseline so we don't restore a stale volume
-        when the session ends.
+        During an active session where we muted the Station it is held at
+        vol=0 by us, so we skip mirroring that — otherwise the self-induced
+        mute would silence the target.  With muting disabled, volume changes
+        (including 0) mirror like any other user action.  A user-initiated
+        unmute (vol > 0 via the Yandex app or "Алиса, громче") clears the
+        self-mute flag and updates the saved baseline so we don't restore a
+        stale volume when the session ends.
         """
         target_id = self._intercept_target_player_id
         if vol is None or not target_id:
             return
         target_vol = round(vol * 100)
-        if self._intercept_active and target_vol == 0:
+        if self._intercept_active and self._station_muted_by_intercept and target_vol == 0:
             return
         # Differentiate "stale pre-mute volume reading from the WS update
         # we're processing" (target_vol == saved_station_volume) from
@@ -1140,8 +1174,8 @@ class YandexStationPlayer(PlayerProtocol):
         # changes as a user action that should clear the self-mute flag.
         if (
             self._intercept_active
-            and target_vol > 0
             and self._station_muted_by_intercept
+            and target_vol > 0
             and target_vol != self._saved_station_volume
         ):
             self._station_muted_by_intercept = False
@@ -1211,7 +1245,7 @@ class YandexStationPlayer(PlayerProtocol):
             return
         try:
             await self.mass.players.cmd_pause(target_id)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - target player errors vary, state is reset after
             _LOGGER.warning(
                 "[%s] intercept: cmd_pause(%s) failed: %s",
                 self.protocol_id,
@@ -1390,7 +1424,7 @@ class YandexStationPlayer(PlayerProtocol):
             self.update_state()
             return
 
-        player_state = state.get("playerState", {})
+        player_state = state.get("playerState") or {}
         playing = state.get("playing", False)
         extra = player_state.get("extra", {})
 

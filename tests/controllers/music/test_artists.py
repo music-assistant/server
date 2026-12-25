@@ -21,6 +21,7 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
+from music_assistant.constants import DB_TABLE_ALBUM_ARTISTS
 from music_assistant.controllers.music.media.artists import ArtistsController
 
 from .helpers import create_album, create_track
@@ -449,6 +450,26 @@ async def test_album_artists_only_needs_an_album_in_the_library(mass: MusicAssis
 
     assert [artist.name for artist in album_artists] == ["Album Artist"]
     assert await artists.library_count(album_artists_only=True) == 1
+
+
+async def test_album_artists_only_reads_the_album_credits_by_artist(mass: MusicAssistant) -> None:
+    """The album artist filter finds the albums of each artist through the index on the artist."""
+    database = mass.music.database
+    with patch.object(
+        database, "get_rows_from_query", wraps=database.get_rows_from_query
+    ) as get_rows:
+        await mass.music.artists.library_items(album_artists_only=True)
+    query, params = get_rows.call_args.args
+
+    # the test database has no table statistics, as on a new install
+    plan = await database.get_rows_from_query(f"EXPLAIN QUERY PLAN {query}", params, limit=0)
+
+    album_credit_reads = [row["detail"] for row in plan if DB_TABLE_ALBUM_ARTISTS in row["detail"]]
+    assert album_credit_reads
+    assert all(
+        f"{DB_TABLE_ALBUM_ARTISTS}_artist_id_idx (artist_id=?)" in detail
+        for detail in album_credit_reads
+    ), album_credit_reads
 
 
 @pytest.mark.parametrize(

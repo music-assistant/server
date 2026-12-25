@@ -17,13 +17,14 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
 
 def _controller(*, with_items: bool = True) -> tuple[PlayerQueuesController, PlayerQueue]:
     """Build a bare controller owning a single idle queue."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=0)
     items = (
         [QueueItem(queue_id=QUEUE_ID, queue_item_id="first", name="first", duration=100)]

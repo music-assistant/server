@@ -40,10 +40,10 @@ class FakeMPDClient:
         """Return the status of the server."""
         return {"state": "stop", "volume": "40"}
 
-    async def idle(self) -> AsyncIterator[str]:
+    async def idle(self, subsystems: tuple[str, ...] = ()) -> AsyncIterator[list[str]]:
         """Wait for changes of the server, which never come."""
         await asyncio.Event().wait()
-        yield "player"
+        yield ["player"]
 
     def disconnect(self) -> None:
         """Disconnect from the server."""

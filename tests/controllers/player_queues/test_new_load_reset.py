@@ -11,8 +11,8 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 TRACKS = ["t0", "t1", "t2", "t3", "t4"]
 
@@ -35,7 +35,7 @@ def _track(item_id: str) -> Track:
 
 def _controller(current_index: int = 0) -> Any:
     """Build a bare controller holding queue "q1" loaded with TRACKS at the given position."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.offline_by_power_control = False
@@ -59,7 +59,6 @@ async def test_a_new_load_drops_what_the_old_one_fetched() -> None:
     data = ctrl._queue_data["q1"]
     data.last_served_item_id = data.items[2].queue_item_id
     ctrl._preload_next_item = Mock()
-    ctrl._cleanup_stale_queue_buffers = Mock()
     ctrl._load_item = AsyncMock()
     ctrl._check_player_permission = Mock()
     ctrl._set_transitioning = Mock()

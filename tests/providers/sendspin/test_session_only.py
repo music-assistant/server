@@ -11,6 +11,7 @@ from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from music_assistant_models.enums import IdentifierType, PlayerType, ProtocolRole
 from music_assistant_models.player import DeviceInfo
 
+from music_assistant.providers.sendspin.constants import BUILTIN_CLIENT_ROLE
 from music_assistant.providers.sendspin.player import (
     SendspinBasePlayer,
     SendspinPlayer,
@@ -31,6 +32,7 @@ def _refreshed_player(
     product_name: str | None,
     manufacturer: str | None = None,
     *,
+    supported_roles: list[str] | None = None,
     virtual: bool = False,
 ) -> SendspinPlayer:
     """
@@ -38,6 +40,7 @@ def _refreshed_player(
 
     :param product_name: Product name the client reports, None for no device info at all.
     :param manufacturer: Manufacturer the client reports.
+    :param supported_roles: Roles the client announces.
     :param virtual: Whether the player is a virtual player of the provider.
     """
     player = SendspinPlayer.__new__(SendspinPlayer)
@@ -58,7 +61,12 @@ def _refreshed_player(
     client = cast(
         "SendspinClient",
         SimpleNamespace(
-            info=SimpleNamespace(name="Client", device_info=device_info, player_support=None)
+            info=SimpleNamespace(
+                name="Client",
+                device_info=device_info,
+                supported_roles=supported_roles or ["player@v1"],
+                player_support=None,
+            )
         ),
     )
     player._refresh_client_info(client)
@@ -67,18 +75,27 @@ def _refreshed_player(
 
 @pytest.mark.parametrize(
     ("product_name", "manufacturer"),
-    [
-        ("Web Browser", None),
-        ("Web Player", None),
-        ("Mobile Application", None),
-        ("PWA", None),
-        ("Companion", "Music Assistant"),
-    ],
+    [("Companion", "Some Vendor"), (None, None)],
 )
-def test_a_web_or_app_player_is_session_only(product_name: str, manufacturer: str | None) -> None:
-    """A browser tab or an app is a player only while it is connected."""
-    player = _refreshed_player(product_name, manufacturer)
+def test_a_builtin_client_is_session_only(
+    product_name: str | None, manufacturer: str | None
+) -> None:
+    """A client that announces itself as a built-in client is a player only while connected."""
+    player = _refreshed_player(
+        product_name, manufacturer, supported_roles=["player@v1", BUILTIN_CLIENT_ROLE]
+    )
 
+    assert player.is_builtin_client is True
+    assert player.session_only is True
+    assert player.type is PlayerType.PLAYER
+
+
+@pytest.mark.parametrize("product_name", ["Web Browser", "Web Player", "Mobile Application"])
+def test_a_builtin_client_without_the_role_is_session_only(product_name: str) -> None:
+    """A browser tab or an app that does not announce the role is recognised by its name."""
+    player = _refreshed_player(product_name)
+
+    assert player.is_builtin_client is True
     assert player.session_only is True
     assert player.type is PlayerType.PLAYER
 
@@ -90,7 +107,12 @@ def test_a_virtual_player_is_session_only() -> None:
 
 @pytest.mark.parametrize(
     ("product_name", "manufacturer"),
-    [("ESP32 Speaker", "Espressif"), (None, None)],
+    [
+        ("ESP32 Speaker", "Espressif"),
+        (None, None),
+        ("PWA", None),
+        ("Companion", "Music Assistant"),
+    ],
 )
 def test_a_device_with_a_sendspin_client_is_not_session_only(
     product_name: str | None, manufacturer: str | None
@@ -98,6 +120,7 @@ def test_a_device_with_a_sendspin_client_is_not_session_only(
     """A client on a device is that device's Sendspin protocol, which is kept track of."""
     player = _refreshed_player(product_name, manufacturer)
 
+    assert player.is_builtin_client is False
     assert player.session_only is False
     assert player.type is PlayerType.PLAYER
 

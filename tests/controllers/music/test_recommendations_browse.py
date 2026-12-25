@@ -16,6 +16,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.media_items import (
     BrowseFolder,
     ItemMapping,
+    PodcastEpisode,
     RecommendationFolder,
     UniqueList,
 )
@@ -243,6 +244,122 @@ async def test_browse_a_library_row_asks_for_the_full_browse_limit(
         limit=RECOMMENDATIONS_BROWSE_LIMIT,
         random_seed=ANY,
     )
+
+
+async def test_browse_a_row_applies_the_filters_of_its_discover_row(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The filters at the end of a row path reach the row, which keeps its own id."""
+    builtin = mass.get_provider("recommendations")
+    assert isinstance(builtin, LibraryRecommendationsProvider)
+    spy = AsyncMock(return_value=UniqueList())
+    monkeypatch.setattr(builtin, "get_recommendation_items", spy)
+
+    items = await mass.music.browse(
+        "discover://recommendations/recently_added_albums?providers=prov_a,prov%26b"
+    )
+    await mass.music.browse("discover://recommendations/recently_added_albums")
+
+    assert _folders(items)[0].path == "discover://recommendations"
+    filtered, unfiltered = spy.await_args_list
+    assert filtered.args == ("recently_added_albums",)
+    assert filtered.kwargs["providers"] == ["prov_a", "prov&b"]
+    assert filtered.kwargs["limit"] == RECOMMENDATIONS_BROWSE_LIMIT
+    # the filters leave the order of a random row as it is
+    assert filtered.kwargs["random_seed"] == unfiltered.kwargs["random_seed"]
+
+
+async def test_browse_a_row_with_every_source_hidden_keeps_none(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty providers filter hides every source, as on the Discover row."""
+    builtin = mass.get_provider("recommendations")
+    assert isinstance(builtin, LibraryRecommendationsProvider)
+    spy = AsyncMock(return_value=UniqueList())
+    monkeypatch.setattr(builtin, "get_recommendation_items", spy)
+
+    await mass.music.browse("discover://recommendations/recently_added_albums?providers=")
+
+    assert spy.await_args is not None
+    assert spy.await_args.kwargs["providers"] == []
+
+
+async def test_browse_a_row_can_hide_fully_played_items(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row path asking to hide played items leaves out the fully played episodes."""
+    builtin = mass.get_provider("recommendations")
+    assert isinstance(builtin, LibraryRecommendationsProvider)
+    played = Mock(spec=PodcastEpisode, fully_played=True)
+    unplayed = Mock(spec=PodcastEpisode, fully_played=False)
+    monkeypatch.setattr(
+        builtin,
+        "get_recommendation_items",
+        AsyncMock(return_value=UniqueList([played, unplayed])),
+    )
+
+    items = await mass.music.browse("discover://recommendations/latest_episodes?hide_played=true")
+    both = await mass.music.browse(
+        "discover://recommendations/latest_episodes?providers=prov_a&hide_played=true"
+    )
+
+    assert items[1:] == [unplayed]
+    assert both[1:] == [unplayed]
+
+
+class _QuestionRowProvider(MusicProvider):
+    """A fake provider whose row ids end in a question mark of their own."""
+
+    async def get_recommendations(self) -> list[RecommendationFolder]:
+        return [
+            RecommendationFolder(item_id=row_id, provider=self.instance_id, name=row_id)
+            for row_id in ("New to you?", "Why?mix=1")
+        ]
+
+    async def get_recommendation_items(
+        self, item_id: str
+    ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+        if item_id not in ("New to you?", "Why?mix=1"):
+            return UniqueList()
+        return UniqueList([_item(self.instance_id, "question_item")])
+
+
+async def test_browse_a_row_keeps_a_question_mark_in_the_row_id(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a suffix of row filters is split off, never a question mark of the row id."""
+    builtin = mass.get_provider("recommendations")
+    assert isinstance(builtin, LibraryRecommendationsProvider)
+    prov_a = _build(_QuestionRowProvider, instance_id="prov_a")
+    monkeypatch.setattr(
+        mass, "get_providers_supporting_feature", lambda *_a, **_k: [builtin, prov_a]
+    )
+    _serve(mass, monkeypatch, prov_a=prov_a)
+
+    for path in (
+        "discover://prov_a/New to you?",
+        "discover://prov_a/New to you??hide_played=true",
+        "discover://prov_a/Why?mix=1",
+    ):
+        items = await mass.music.browse(path)
+        assert [item.item_id for item in items[1:]] == ["question_item"], path
+
+
+async def test_browse_an_external_row_applies_only_the_played_filter(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider row gets its own id, and the sources filter does not apply to it."""
+    builtin = mass.get_provider("recommendations")
+    assert isinstance(builtin, LibraryRecommendationsProvider)
+    prov_a = _build(_RowsProvider, instance_id="prov_a")
+    monkeypatch.setattr(
+        mass, "get_providers_supporting_feature", lambda *_a, **_k: [builtin, prov_a]
+    )
+    _serve(mass, monkeypatch, prov_a=prov_a)
+
+    items = await mass.music.browse("discover://prov_a/row1?providers=&hide_played=true")
+
+    assert [item.item_id for item in items[1:]] == ["row1_item1", "row1_item2"]
 
 
 async def test_browse_an_unknown_provider_or_row_lists_nothing(

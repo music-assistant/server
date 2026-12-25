@@ -1,11 +1,19 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Please provide the address of your BookOrbit server and your username and password."
+    "auth_method": {
+      "label": "Sign-in method",
+      "options": {
+        "api_key": "API key (BookOrbit 3.8+)",
+        "password": "Username and password"
+      }
     },
     "url": {
       "label": "Server",
       "description": "The URL of the BookOrbit server to connect to. For example https://bookorbit.domain.tld/ or http://192.168.1.4:3000/"
+    },
+    "api_key": {
+      "label": "API Key",
+      "description": "BookOrbit API key (Settings > You > API keys). Grant Read and write access so listening progress stays in sync."
     },
     "username": {
       "label": "[%key:common::config_entries::username::label%]",
@@ -20,6 +28,20 @@
       "description": "[%key:common::config_entries::verify_ssl::description%]"
     }
   },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Choose sign-in method",
+      "description": "Sign in with a scoped BookOrbit API key (BookOrbit 3.8+, works with OIDC/SSO) or a local username and password."
+    },
+    "api_key": {
+      "title": "Connect to BookOrbit with an API key",
+      "description": "Provide the address of your BookOrbit server and your API key."
+    },
+    "user": {
+      "title": "Connect to BookOrbit",
+      "description": "Provide the address of your BookOrbit server and your username and password."
+    }
+  },
   "media": {
     "folder": {
       "authors": { "name": "Authors" },
@@ -31,5 +53,8 @@
   },
   "manifest": {
     "description": "Stream audiobooks from your personal BookOrbit server."
+  },
+  "errors": {
+    "credentials_required": "Provide either an API key or both a username and password."
   }
 }

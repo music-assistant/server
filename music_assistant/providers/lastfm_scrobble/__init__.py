@@ -209,7 +209,7 @@ class LastFMEventHandler(ScrobblerHelper):
             report.artist,
             self.get_name(report),
             report.album,
-            duration=report.duration,
+            duration=round(report.duration),
             mbid=report.mbid,
         )
 
@@ -225,7 +225,7 @@ class LastFMEventHandler(ScrobblerHelper):
             self.get_name(report),
             int(time.time()),
             report.album,
-            duration=report.duration,
+            duration=round(report.duration),
             mbid=report.mbid,
         )
 

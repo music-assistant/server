@@ -15,6 +15,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -47,7 +48,7 @@ def _track() -> QueueItem:
 
 
 def _controller(item: QueueItem) -> PlayerQueuesController:
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Member", available=True, items=1
@@ -92,6 +93,7 @@ def _member(state: PlaybackState, elapsed: float, *, synced_to: str | None = Non
         name="Member",
         available=True,
         playback_state=state,
+        fake_paused=False,
         corrected_elapsed_time=elapsed,
         group_members=[],
         active_source=source,

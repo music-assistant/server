@@ -22,6 +22,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 # the library book has two copies and streams from the second one
@@ -89,7 +90,7 @@ def _queue_item(media_item: PodcastEpisode | Audiobook) -> QueueItem:
 def _controller(
     details: PodcastEpisode | Audiobook, queue_item: QueueItem
 ) -> tuple[PlayerQueuesController, Mock]:
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     signal_update = Mock()
     ctrl.signal_update = signal_update  # type: ignore[method-assign]
     ctrl.logger = Mock()
@@ -111,7 +112,7 @@ def _controller(
 
 @pytest.mark.parametrize("build", [_episode, _audiobook], ids=["episode", "audiobook"])
 async def test_loading_the_item_fills_in_the_chapters_of_the_full_item(build: Any) -> None:
-    """An audiobook played from a listing used to stay without chapters, unlike an episode."""
+    """An audiobook played from a listing gets the chapters of its full item, as an episode does."""
     chapters = [MediaItemChapter(position=1, name="Intro", start=0)]
     queue_item = _queue_item(build())
     ctrl, signal_update = _controller(build(chapters), queue_item)

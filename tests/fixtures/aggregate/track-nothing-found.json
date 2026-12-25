@@ -1,0 +1,37 @@
+{
+  "_synthetic": true,
+  "_about": "Track whose Spotify URL and ISRC MusicBrainz does not know. Complete, no entity: MA skips the URL and ISRC steps (their answers are here) and runs only its own name search.",
+  "request": {
+    "path": "/v1/aggregate/track",
+    "query": "url=https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI3&isrc=QZFZ22512345&services=spotify,tidal"
+  },
+  "answer": {
+    "version": 1,
+    "kind": "track",
+    "complete": true,
+    "retry_after": null,
+    "musicbrainz": {
+      "id": null,
+      "via": null,
+      "responses": {
+        "url?inc=recording-rels&resource=https://open.spotify.com/track/7qiZfU4dY1lWllzX7mPBI3": {
+          "status": 404,
+          "body": null
+        },
+        "isrc/QZFZ22512345?inc=isrcs+artist-credits+url-rels": {
+          "status": 404,
+          "body": null
+        }
+      }
+    },
+    "services": {
+      "spotify": {
+        "status": "evidence",
+        "id": "7qiZfU4dY1lWllzX7mPBI3"
+      },
+      "tidal": {
+        "status": "not_linked"
+      }
+    }
+  }
+}

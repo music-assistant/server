@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+from music_assistant_models.enums import ProviderTier
 from music_assistant_models.errors import (
     AuthenticationFailed,
     AuthenticationRequired,
@@ -15,7 +18,9 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
 )
 
-from music_assistant.mass import PROVIDER_RETRY_JITTER, MusicAssistant
+from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.mass import PROVIDER_RETRY_JITTER, PROVIDERS_PATH, MusicAssistant
+from music_assistant.providers._demo_music_provider import MyDemoMusicprovider
 
 
 def _mass_with_load_error(error: MusicAssistantError) -> MusicAssistant:
@@ -88,3 +93,28 @@ async def test_retries_are_jittered() -> None:
     assert all(
         10 - PROVIDER_RETRY_JITTER <= delay <= 10 + PROVIDER_RETRY_JITTER for delay in delays
     )
+
+
+async def test_connection_failure_is_retried_without_traceback(
+    mass_minimal: MusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A provider that can not reach its service yet is loaded again later."""
+    domain = "_demo_music_provider"
+    instance = f"{domain}--test"
+    await mass_minimal.register_provider_manifest(
+        os.path.join(PROVIDERS_PATH, domain), ProviderTier.CORE
+    )
+    mass_minimal.config.set(
+        f"{CONF_PROVIDERS}/{instance}",
+        {"domain": domain, "type": "music", "instance_id": instance, "enabled": True},
+    )
+    unreachable = aiohttp.ClientConnectionError("Cannot connect to host example.com:443")
+    with (
+        patch.object(mass_minimal, "unload_provider", AsyncMock()),
+        patch.object(MyDemoMusicprovider, "handle_async_init", AsyncMock(side_effect=unreachable)),
+    ):
+        await mass_minimal.load_provider(instance, allow_retry=True)
+
+    assert f"load_provider_{instance}" in mass_minimal._tracked_timers
+    assert "will be retried" in caplog.text
+    assert "Traceback" not in caplog.text

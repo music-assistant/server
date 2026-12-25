@@ -54,7 +54,9 @@ async def test_a_stopped_player_keeps_its_source_for_5_seconds(scenario: Scenari
     assert _active_source(scenario, player_id) == "group_queue"
 
     await scenario.advance(0.1)
-    assert _active_source(scenario, player_id) == player_id
+    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
+        player_id
+    )
 
 
 @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
@@ -85,21 +87,37 @@ async def test_stopping_again_starts_the_5_seconds_over(scenario: Scenario) -> N
     assert _active_source(scenario, player_id) == "group_queue"
 
     await scenario.advance(0.1)
-    assert _active_source(scenario, player_id) == player_id
+    assert _active_source(scenario, player_id) == scenario.mass.player_queues.queue_id_for(
+        player_id
+    )
 
 
 async def test_a_source_selected_while_stopped_is_kept(scenario: Scenario) -> None:
-    """A source selected after the player stopped is not forgotten 5 s after that stop."""
+    """
+    A source selected after the player stopped is not forgotten 5 s after that stop.
+
+    The paused queue of the kitchen is selected, which moves it to the player: the player names
+    its own queue, which holds that queue's music now, as its source at once and after the 5 s.
+    """
     _speaker, player_id = await _stopped_player(scenario)
     kitchen = scenario.provider("sonos").protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
     await scenario.register(kitchen)
-    other_queue = scenario.single_player(kitchen).player_id
+    kitchen_id = scenario.single_player(kitchen).player_id
+    queues = scenario.mass.player_queues
+    await scenario.play(kitchen_id)
+    await queues.pause(kitchen_id)
+    kitchen_queue_id = queues.queue_id_for(kitchen_id)
 
     await scenario.advance(1)
-    await scenario.mass.players.select_source(player_id, other_queue)
-    await scenario.idle()
+    assert _active_source(scenario, player_id) == "group_queue"
+    # a client names the queue of the kitchen by the id of its player
+    await scenario.mass.players.select_source(player_id, kitchen_id)
+    await scenario.settle()
 
-    assert _active_source(scenario, player_id) == other_queue
+    assert queues.queue_id_for(player_id) == kitchen_queue_id
+    assert _active_source(scenario, player_id) == kitchen_queue_id
+    await scenario.idle()
+    assert _active_source(scenario, player_id) == kitchen_queue_id
 
 
 @pytest.mark.parametrize("device", ["is back", "never came"])
@@ -110,7 +128,7 @@ async def test_a_stop_calls_off_a_power_on_that_waits_for_the_startup(
     A stop while a switched-off player is being powered on calls the power on off.
 
     While the power on waits for the player to start up, the player shows available and
-    powered on. The stop makes the waiting power on fail as switched off, and the plug stays
+    powered on. The stop makes the waiting power on fail as called off, and the plug stays
     on: the player keeps starting up, idle, and gets no command. Once its start-up time is
     over it is on and idle when its device is back, and unavailable when the device never
     came.
@@ -136,7 +154,7 @@ async def test_a_stop_calls_off_a_power_on_that_waits_for_the_startup(
 
     await scenario.mass.players.cmd_stop(player_id)
     await scenario.settle()
-    with pytest.raises(PlayerUnavailableError, match="is switched off"):
+    with pytest.raises(PlayerUnavailableError, match="power on of player Bathroom was called off"):
         await power_on
 
     if device == "is back":

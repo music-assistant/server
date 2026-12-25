@@ -33,8 +33,7 @@ from music_assistant.controllers.streams.smart_fades.planner.context import (
 )
 from music_assistant.controllers.streams.smart_fades.vocal import COLLISION_SECONDS_LIMIT
 from music_assistant.models.audio_analysis import AudioAnalysisData
-
-from .conftest import _analysis_with_bands
+from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,8 +81,8 @@ def _bands_pair(
         rest = ((1.0 - f_low) / (3.0 * f_low)) ** 0.5 * low
         return low, rest, rest, rest
 
-    out = _analysis_with_bands(*_levels(f_low_out), duration=240.0)
-    inc = _analysis_with_bands(*_levels(f_low_in), duration=240.0, bpm=bpm_in)
+    out = analysis_with_bands(*_levels(f_low_out), duration=240.0)
+    inc = analysis_with_bands(*_levels(f_low_in), duration=240.0, bpm=bpm_in)
     return out, inc
 
 
@@ -92,23 +91,23 @@ def _mastered_fade_pair(bpm_in: float = 120.0) -> tuple[AudioAnalysisData, Audio
     t = np.linspace(0.0, 240.0, 1800)
     gain_db = np.where(t < 210.0, 0.0, -(t - 210.0) / 30.0 * 14.0)
     band = (0.3 * 10.0 ** (gain_db / 20.0)).astype(np.float32)
-    out = _analysis_with_bands(band, band, band, band, duration=240.0)
+    out = analysis_with_bands(band, band, band, band, duration=240.0)
     inc = _analysis(bpm_in, duration=240.0)
     return out, inc
 
 
 def _rich_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     """Mirrors test_planner.py's ``_rich_pair``: bass-rich AND mid-heavy on both sides."""
-    out = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
-    inc = _analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    out = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
+    inc = analysis_with_bands(1.0, 0.3, 1.0, 0.3, duration=240.0)
     return out, inc
 
 
 def _wash_mid_stack_pair() -> tuple[AudioAnalysisData, AudioAnalysisData]:
     """Mirrors test_planner.py's ``_wash_mid_stack_pair``: triggers mid-depth dip-guard remediation."""
     amps = (0.065**0.5, 0.065**0.5, 0.42**0.5, 0.45**0.5)
-    out = _analysis_with_bands(*amps, duration=240.0)
-    inc = _analysis_with_bands(*amps, duration=240.0)
+    out = analysis_with_bands(*amps, duration=240.0)
+    inc = analysis_with_bands(*amps, duration=240.0)
     t = np.linspace(0, 240.0, 1800)
     inc.rms_energy = np.where(t < 14.0, 0.05, 0.5).astype(np.float32).tolist()
     return out, inc
@@ -177,6 +176,62 @@ class TestFinalizeEqSelfConsistency:
         assert reference_plan.eq_plan.low_in is not None
         assert new_plan.eq_plan.low_in is not None
         assert new_plan.eq_plan.low_in.steps == pytest.approx(reference_plan.eq_plan.low_in.steps)
+
+
+class TestBassHandover:
+    """Keep the incoming pulse audible when the outgoing drums finish before the swap."""
+
+    def test_only_incoming_bass_opens_at_the_last_stretched_kick(self) -> None:
+        """Kick runs use outgoing buffer time and incoming track time, before the trim."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45, 123.0))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        candidate = replace(candidate, plan=replace(candidate.plan, fadein_trim_start=2.0))
+        normal = PlanAssembler(ctx, LOGGER).finalize(candidate).eq_plan
+        # The overlap starts at 27 s. Stretching 4.1 input seconds takes 4 s,
+        # where the incoming deck has played from its 2 s cue to 6 s.
+        early = replace(ctx, kick_out=((0.0, 31.1),), kick_in=((5.4, 12.0),))
+        plan = PlanAssembler(early, LOGGER).finalize(candidate)
+        assert plan.style is TransitionStyle.BASS_BLEND
+        handover = plan.eq_plan
+        assert normal.low_in is not None
+        assert handover.low_in is not None
+        assert normal.low_in.gain_at(4.0) < -20
+        assert handover.low_in.steps[-1] == pytest.approx((4.0, 0.0))
+        assert handover.low_in.gain_at(0.0) == normal.low_in.gain_at(0.0)
+        assert replace(handover, low_in=normal.low_in) == normal
+
+    def test_move_before_swap_by_a_beat_and_keep_ramp_width(self) -> None:
+        """Move the existing eight-second release, keeping its initial hold separate."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        early = replace(ctx, kick_out=((0.0, 36.5), (43.0, 45.0)))
+        eq = PlanAssembler(early, LOGGER).finalize(candidate).eq_plan
+        assert eq.swap_at == 10.0
+        assert eq.low_in is not None
+        assert eq.low_in.steps[1][0] == 1.5
+        assert eq.low_in.steps[-1][0] == 9.5
+
+    @pytest.mark.parametrize(
+        ("outgoing", "incoming"),
+        [
+            (((0.0, 31.0),), None),
+            (((0.0, 31.0),), ((0.0, 5.0), (7.0, 12.0))),
+            (((0.0, 31.0), (36.0, 42.0)), ((0.0, 12.0),)),
+            (((0.0, 27.5),), ((0.0, 12.0),)),
+            (((0.0, 36.6),), ((0.0, 12.0),)),
+        ],
+    )
+    def test_preserve_swap_without_a_clear_handover(
+        self,
+        outgoing: tuple[tuple[float, float], ...],
+        incoming: tuple[tuple[float, float], ...] | None,
+    ) -> None:
+        """Require room for the ramp and continuous support until the planned swap."""
+        ctx = _ctx(*_bands_pair(0.45, 0.45))
+        candidate = _first_fitting_candidate(ctx, CandidateFactory(ctx, LOGGER))
+        normal = PlanAssembler(ctx, LOGGER).finalize(candidate)
+        partial = replace(ctx, kick_out=outgoing, kick_in=incoming)
+        assert PlanAssembler(partial, LOGGER).finalize(candidate).eq_plan == normal.eq_plan
 
 
 class TestFinalizeCarriesMetrics:

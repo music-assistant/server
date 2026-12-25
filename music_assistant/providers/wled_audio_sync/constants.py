@@ -20,7 +20,7 @@ CONF_SCALING_MODE: Final[str] = "scaling_mode"
 
 DEFAULT_PORT: Final[int] = 11988
 DEFAULT_LATENCY_MS: Final[int] = 100
-# The extractor is calibrated against a full-scale sine, which real program material never reaches.
+# The extractor is calibrated against full-scale test signals, which real program material never reaches.
 DEFAULT_GAIN_DB: Final[float] = 6.0
 DEFAULT_SCALING_MODE: Final = ScalingMode.SQUARE_ROOT
 
@@ -32,6 +32,10 @@ SPECTRUM_BINS: Final[int] = 16
 SPECTRUM_SCALE: Final = "log"
 SPECTRUM_F_MIN: Final[int] = 43
 SPECTRUM_F_MAX: Final[int] = 9259
+
+# Weight of the newest frame in the loudness and spectrum EMAs, as visualizer frames arrive unsmoothed.
+LOUDNESS_SMOOTHING: Final[float] = 0.7
+SPECTRUM_SMOOTHING: Final[float] = 0.4
 
 # Onset strength (0-255) below this is not reported as a WLED samplePeak hit.
 PEAK_MIN_STRENGTH: Final[int] = 100

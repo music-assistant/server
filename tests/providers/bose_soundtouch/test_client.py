@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -10,7 +11,8 @@ import pytest
 from aiohttp import ClientError, WSMsgType
 from defusedxml import ElementTree as DefusedET
 
-from music_assistant.providers.bose_soundtouch.client import SoundtouchDevice
+from music_assistant.providers.bose_soundtouch.client import SessionConfiguration, SoundtouchDevice
+from music_assistant.providers.bose_soundtouch.client import client as client_module
 from music_assistant.providers.bose_soundtouch.client.client import (
     create_notification_xml,
     create_zone_xml,
@@ -240,16 +242,18 @@ async def test_websocket_notification_loop_reconnects() -> None:
     on_connect = Mock()
     connections = [
         _ws_connection(
-            (WSMsgType.TEXT, "a"),
+            (WSMsgType.TEXT, b"a"),
             (WSMsgType.BINARY, "é".encode("latin-1")),
             (WSMsgType.CLOSE, None),
         ),
         ClientError(),
-        _ws_connection((WSMsgType.TEXT, "c")),
+        _ws_connection((WSMsgType.TEXT, "ç".encode("latin-1"))),
     ]
     messages: list[str] = []
     with (
-        patch.object(client.session_config.session, "ws_connect", side_effect=connections),
+        patch.object(
+            client.session_config.session, "ws_connect", side_effect=connections
+        ) as ws_connect,
         patch("asyncio.sleep", new_callable=AsyncMock),
     ):
         async with contextlib.aclosing(
@@ -260,7 +264,8 @@ async def test_websocket_notification_loop_reconnects() -> None:
                 if len(messages) == 3:
                     break
 
-    assert messages == ["a", "é", "c"]
+    assert messages == ["a", "é", "ç"]
+    assert ws_connect.call_args.kwargs["decode_text"] is False
     assert on_connect.call_count == 2
 
 
@@ -310,3 +315,35 @@ def test_extract_preset_id_invalid_xml() -> None:
 def test_extract_preset_id_non_numeric() -> None:
     """A non-numeric preset id returns None instead of raising."""
     assert extract_preset_id('<preset id="abc"/>') is None
+
+
+async def test_websocket_reconnect_backs_off_on_repeated_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The notification channel retries quickly, then backs off while the speaker is gone."""
+    session = MagicMock()
+    session.ws_connect = MagicMock(side_effect=ClientError("speaker gone"))
+    device = SoundtouchDevice(
+        session_configuration=SessionConfiguration(session=session, ip="192.168.1.2")
+    )
+    delays: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 3:
+            raise asyncio.CancelledError
+
+    # the loop sleeps through its module's asyncio between reconnect attempts
+    monkeypatch.setattr(f"{client_module.__name__}.asyncio.sleep", _sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        async for _message in device.websocket_notification_loop():
+            pass
+
+    assert delays == [1, 2, 4]
+
+
+def test_decode_notification_accepts_latin1() -> None:
+    """Latin-1 bytes in a text frame are decoded instead of dropping the connection."""
+    assert client_module.decode_notification("<t>Síndico</t>".encode()) == "<t>Síndico</t>"
+    assert client_module.decode_notification("<t>Síndico</t>".encode("latin-1")) == "<t>Síndico</t>"

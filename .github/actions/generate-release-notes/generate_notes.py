@@ -10,7 +10,9 @@ import re
 import sys
 from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +33,36 @@ BUMP_TITLE_PATTERN = re.compile(r"^(?:⬆️\s*)?(?:Update|Bump)\s+`?([^\s`]+)`?
 # that use them.
 INLINED_BUMP_DEPS = {"music-assistant-frontend", "music-assistant-models"}
 
+FRONTEND_REPO = "music-assistant/frontend"
+
+# Changes with these labels are listed first, and are the last to go when the notes are too long
+NOTEWORTHY_LABEL = "noteworthy-change"
+NEW_FEATURE_LABEL = "new-feature"
+
+# Stands for the "Other Changes" section, which has no category in the config
+OTHER_CHANGES = "Other Changes"
+
+# The most that GitHub returns per request: of a list, and of the commits in a comparison
+MAX_PER_PAGE = 100
+MAX_COMMITS_PER_PAGE = 1000
+
+# The last few PRs of a release can be far back in the list of closed PRs. Up to this
+# number of PRs, fetching them one by one is quicker than reading on.
+MAX_SINGLE_PR_LOOKUPS = 10
+
 # Match the PR a commit was merged through against its title: GitHub merge commits
 # ("Merge pull request #123 from ...") and squash commits ("Fix thing (#123)").
 MERGE_COMMIT_PR_PATTERN = re.compile(r"Merge pull request #(\d+)")
 SQUASH_COMMIT_PR_PATTERN = re.compile(r"\(#(\d+)\)\s*$")
+
+
+@dataclass
+class FrontendChange:
+    """A change listed in the body of a frontend bump PR."""
+
+    line: str
+    number: int | None
+    labels: list[Any] = field(default_factory=list)
 
 
 def load_config() -> dict[str, Any]:
@@ -75,12 +103,29 @@ def get_pr_number_from_commit_message(message: str) -> int | None:
 def get_released_pr_numbers(repo, merge_base_sha, previous_tag) -> set[int]:
     """Get PR numbers that already shipped on the previous tag's (diverged) branch."""
     released = set()
-    comparison = repo.compare(merge_base_sha, previous_tag)
+    comparison = repo.compare(
+        merge_base_sha, previous_tag, comparison_commits_per_page=MAX_COMMITS_PER_PAGE
+    )
     for commit in comparison.commits:
         pr_number = get_pr_number_from_commit_message(commit.commit.message)
         if pr_number is not None:
             released.add(pr_number)
     return released
+
+
+def list_closed_prs(repo, pr_numbers) -> dict[int, Any]:
+    """
+    Return the given PRs by their number, without fetching each of them.
+
+    Up to MAX_SINGLE_PR_LOOKUPS of them can be missing from the result.
+    """
+    prs: dict[int, Any] = {}
+    for pr in repo.get_pulls(state="closed", sort="created", direction="desc"):
+        if len(pr_numbers) - len(prs) <= MAX_SINGLE_PR_LOOKUPS:
+            break
+        if pr.number in pr_numbers:
+            prs[pr.number] = pr
+    return prs
 
 
 def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
@@ -95,7 +140,9 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
         commits = commits[:100]
     else:
         print(f"Finding PRs between {previous_tag} and {head_sha}")  # noqa: T201
-        comparison = repo.compare(previous_tag, head_sha)
+        comparison = repo.compare(
+            previous_tag, head_sha, comparison_commits_per_page=MAX_COMMITS_PER_PAGE
+        )
         commits = comparison.commits
         print(f"Found {comparison.total_commits} commits")  # noqa: T201
         if comparison.behind_by:
@@ -137,6 +184,7 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
     # and PRs that already shipped in patch releases on the previous (stable) branch
     prs = []
     skipped = 0
+    listed_prs = list_closed_prs(repo, pr_numbers - released_pr_numbers)
     for pr_num in sorted(pr_numbers):
         if pr_num in released_pr_numbers:
             skipped += 1
@@ -145,9 +193,10 @@ def get_prs_between_tags(repo, previous_tag, head_sha) -> list[Any]:
             )
             continue
         try:
-            pr = repo.get_pull(pr_num)
-            if pr.merged:
-                if cutoff_date and pr.merged_at and pr.merged_at <= cutoff_date:
+            pr = listed_prs.get(pr_num) or repo.get_pull(pr_num)
+            # A listed PR has no "merged" field: reading that would fetch the PR after all
+            if pr.merged_at:
+                if cutoff_date and pr.merged_at <= cutoff_date:
                     skipped += 1
                     print(  # noqa: T201
                         f"  Skipping PR #{pr_num}: merged at {pr.merged_at}, before cutoff {cutoff_date}"
@@ -206,6 +255,20 @@ def filter_dependency_bumps(prs, drop_all=False) -> list[Any]:
     return filtered
 
 
+def get_section_titles(config) -> list[str]:
+    """Return the titles of the change sections, most important first."""
+    categories = config.get("categories", [])
+    regular = [c.get("title", "Other") for c in categories if not c.get("after-other", False)]
+    deferred = [c.get("title", "Other") for c in categories if c.get("after-other", False)]
+    return [*regular, OTHER_CHANGES, *deferred]
+
+
+def get_priority(change) -> tuple[bool, bool]:
+    """Return a key that sorts the changes of one section, the most important one highest."""
+    labels = {label.name for label in change.labels}
+    return NOTEWORTHY_LABEL in labels, NEW_FEATURE_LABEL in labels
+
+
 def categorize_prs(prs, config) -> tuple[dict[str, list[Any]], list[Any]]:
     """Categorize PRs based on their labels using the config."""
     categories = defaultdict(list)
@@ -251,6 +314,9 @@ def categorize_prs(prs, config) -> tuple[dict[str, list[Any]], list[Any]]:
         if not categorized:
             uncategorized.append(pr)
 
+    for section in (*categories.values(), uncategorized):
+        section.sort(key=get_priority, reverse=True)
+
     return categories, uncategorized
 
 
@@ -286,14 +352,16 @@ def format_change_line(pr, config) -> str:
     return result.replace("$URL", pr.html_url)
 
 
-def extract_frontend_changes(prs) -> tuple[list[str], set[str]]:
+def extract_frontend_changes(prs, config) -> tuple[dict[str, list[FrontendChange]], set[str]]:
     """
-    Extract frontend changes from frontend update PRs.
+    Extract the frontend changes, by section title, and their authors from frontend update PRs.
 
-    Returns tuple of (frontend_changes_list, frontend_contributors_set)
+    A change that several update PRs list is returned once.
     """
-    frontend_changes = []
+    section_titles = get_section_titles(config)
+    frontend_changes = defaultdict(list)
     frontend_contributors = set()
+    seen = set()
 
     # Pattern to match frontend update PRs
     frontend_pr_pattern = re.compile(r"^⬆️ Update music-assistant-frontend to \d")
@@ -307,13 +375,18 @@ def extract_frontend_changes(prs) -> tuple[list[str], set[str]]:
         if not pr.body:
             continue
 
-        # Extract bullet points from PR body, excluding headers and dependabot lines
+        section = OTHER_CHANGES
+        # Extract bullet points from PR body, excluding dependabot lines
         for body_line in pr.body.split("\n"):
             stripped_line = body_line.strip()
+            # The frontend uses the same section titles in its own release notes
+            if stripped_line.startswith("#"):
+                title = stripped_line.lstrip("# ")
+                section = title if title in section_titles else OTHER_CHANGES
             # Check if it's a bullet point
-            if stripped_line.startswith(("- ", "* ", "• ")):
+            elif stripped_line.startswith(("- ", "* ", "• ")):
                 # Skip thank you lines and dependency updates
-                if "🙇" in stripped_line:
+                if "🙇" in stripped_line or "@[dependabot[bot]]" in stripped_line:
                     continue
                 if re.match(r"^[•\-\*]\s*Chore\(deps", stripped_line, re.IGNORECASE):
                     continue
@@ -324,18 +397,44 @@ def extract_frontend_changes(prs) -> tuple[list[str], set[str]]:
                 if re.match(r"^[•\-\*]\s*Lokalise", stripped_line, re.IGNORECASE):
                     continue
 
+                # The PR reference comes last, after any issue number in the title
+                references = re.findall(r"#(\d+)", stripped_line)
+                number = int(references[-1]) if references else None
+                if (number or stripped_line) in seen:
+                    continue
+                seen.add(number or stripped_line)
+
                 # Add the change
-                frontend_changes.append(stripped_line)
+                frontend_changes[section].append(FrontendChange(stripped_line, number))
 
-                # Extract contributors mentioned in this line
-                contributors_in_line = re.findall(r"@([a-zA-Z0-9_-]+)", stripped_line)
-                frontend_contributors.update(contributors_in_line)
-
-                # Limit to 20 changes per PR
-                if len(frontend_changes) >= 20:
-                    break
+                # Extract the author; a title can hold an @ too, as in @types/node
+                frontend_contributors.update(re.findall(r"\(by @([a-zA-Z0-9_-]+)", stripped_line))
 
     return frontend_changes, frontend_contributors
+
+
+def prioritize_frontend_changes(github, frontend_changes) -> None:
+    """Put the most important frontend changes first in their section, by their PR's labels."""
+    labels: dict[int, list[Any]] = {}
+    try:
+        repo = github.get_repo(FRONTEND_REPO)
+        # A query per label, as GitHub only returns the PRs that have all requested labels
+        for label in (NOTEWORTHY_LABEL, NEW_FEATURE_LABEL):
+            for issue in repo.get_issues(state="closed", labels=[label]):
+                labels[issue.number] = issue.labels
+    except GithubException as e:
+        print(f"Warning: Could not fetch the labels of the frontend PRs: {e}")  # noqa: T201
+
+    for changes in frontend_changes.values():
+        for change in changes:
+            change.labels = labels.get(change.number, [])
+        changes.sort(key=get_priority, reverse=True)
+
+
+def get_repo_url() -> str:
+    """Return the web address of the repository being released."""
+    server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    return f"{server_url}/{os.environ['GITHUB_REPOSITORY']}"
 
 
 def generate_release_notes(  # noqa: PLR0915
@@ -346,6 +445,7 @@ def generate_release_notes(  # noqa: PLR0915
     previous_tag,
     frontend_changes=None,
     important_notes=None,
+    version=None,
 ) -> str:
     """Generate the formatted release notes."""
     lines = []
@@ -363,17 +463,17 @@ def generate_release_notes(  # noqa: PLR0915
 
     # Add header if previous tag exists
     if previous_tag:
-        repo_url = (
-            os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-            + "/"
-            + os.environ["GITHUB_REPOSITORY"]
-        )
+        repo_url = get_repo_url()
         channel_raw = os.environ.get("CHANNEL", "")
         channel = "RC" if channel_raw == "rc" else channel_raw.title()
         if channel:
             lines.append(f"## 📦 {channel} Release")
             lines.append("")
-        lines.append(f"_Changes since [{previous_tag}]({repo_url}/releases/tag/{previous_tag})_")
+        changes_since = f"Changes since [{previous_tag}]({repo_url}/releases/tag/{previous_tag})"
+        if version:
+            compare_url = f"{repo_url}/compare/{previous_tag}...{version}"
+            changes_since += f" · [See all commits]({compare_url})"
+        lines.append(f"_{changes_since}_")
         lines.append("")
 
     # Add categorized PRs - first pass: categories without "after-other" flag
@@ -411,10 +511,17 @@ def generate_release_notes(  # noqa: PLR0915
         lines.append("")
 
     # Add frontend changes if any (before "Other Changes")
-    if frontend_changes and len(frontend_changes) > 0:
+    if frontend_changes and any(frontend_changes.values()):
         lines.append("### 🎨 Frontend Changes")
         lines.append("")
-        lines.extend(frontend_changes)
+        changes = [
+            change
+            for title in get_section_titles(config)
+            for change in frontend_changes.get(title, [])
+        ]
+        # One list holds all sections here, so a noteworthy fix goes above a regular feature
+        changes.sort(key=lambda change: get_priority(change)[0], reverse=True)
+        lines.extend(change.line for change in changes)
         lines.append("")
 
     # Add uncategorized PRs if any
@@ -466,6 +573,25 @@ def generate_release_notes(  # noqa: PLR0915
     return "\n".join(lines)
 
 
+def get_drop_order(config, categories, uncategorized, frontend_changes) -> list[list[Any]]:
+    """
+    Return the order in which to shorten the lists of changes, one last change at a time.
+
+    The least important changes go first; of equally important ones, the server and the
+    frontend lose the same share.
+    """
+    ranked = []
+    for level, title in enumerate(reversed(get_section_titles(config))):
+        server_changes = uncategorized if title == OTHER_CHANGES else categories.get(title, [])
+        for changes in (server_changes, frontend_changes.get(title, [])):
+            for position, change in enumerate(changes, start=1):
+                noteworthy, new_feature = get_priority(change)
+                rank = (noteworthy, level, new_feature, -position / len(changes))
+                ranked.append((rank, changes))
+    ranked.sort(key=itemgetter(0))
+    return [changes for _, changes in ranked]
+
+
 def shrink_notes_to_limit(
     render: Callable[[], str],
     config,
@@ -473,50 +599,36 @@ def shrink_notes_to_limit(
     uncategorized,
     previous_tag,
     version,
+    frontend_changes=None,
 ) -> str:
     """
-    Trim the least important sections until the notes fit the release body limit.
+    Leave out the least important changes until the notes fit the release body limit.
 
     The render callable regenerates the notes from the section lists, which are
-    trimmed in place from the bottom up.
+    trimmed in place.
     """
     footer_lines = ["", "---", "", "_Some changes were omitted to fit these notes on the release._"]
     if previous_tag:
-        repo_url = (
-            os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-            + "/"
-            + os.environ["GITHUB_REPOSITORY"]
-        )
         footer_lines[-1] = (
             "_Some changes were omitted to fit these notes on the release. "
-            f"See the [full changelog]({repo_url}/compare/{previous_tag}...{version}) "
+            f"See the [full changelog]({get_repo_url()}/compare/{previous_tag}...{version}) "
             "for the complete list._"
         )
     footer = "\n".join(footer_lines)
     budget = MAX_BODY_CHARS - len(footer) - 1
 
-    # Drop entries from the bottom up: deferred (maintenance) sections first,
-    # then "Other Changes", then the regular categories in reverse order
-    category_configs = config.get("categories", [])
-    deferred = [c.get("title", "Other") for c in category_configs if c.get("after-other", False)]
-    regular = [c.get("title", "Other") for c in category_configs if not c.get("after-other", False)]
-    drop_lists = (
-        [categories[title] for title in deferred if title in categories]
-        + [uncategorized]
-        + [categories[title] for title in reversed(regular) if title in categories]
-    )
-
+    drop_order = get_drop_order(config, categories, uncategorized, frontend_changes or {})
     notes = render()
     dropped = 0
-    for entries in drop_lists:
-        while entries and len(notes) > budget:
-            # Drop a chunk proportional to the overflow before re-rendering
-            count = min(len(entries), max(1, (len(notes) - budget) // 100))
-            del entries[-count:]
-            dropped += count
-            notes = render()
-        if len(notes) <= budget:
-            break
+    while dropped < len(drop_order) and len(notes) > budget:
+        # Drop a chunk proportional to the overflow before re-rendering, small enough
+        # not to overshoot: hardly any line is longer than 200 characters
+        count = max(1, (len(notes) - budget) // 200)
+        for changes in drop_order[dropped : dropped + count]:
+            # Every list has its most important changes first
+            changes.pop()
+            dropped += 1
+        notes = render()
 
     print(f"Omitted {dropped} changes to fit the release body limit")  # noqa: T201
     return notes + "\n" + footer
@@ -543,7 +655,7 @@ def main() -> None:
     print(f"Previous tag: {previous_tag or 'None (first release)'}")  # noqa: T201
 
     # Initialize GitHub API
-    g = Github(github_token)
+    g = Github(github_token, per_page=MAX_PER_PAGE)
     repo = g.get_repo(repo_name)
 
     # Load configuration
@@ -570,9 +682,11 @@ def main() -> None:
         print(f"Categorized into {len(categories)} categories, {len(uncategorized)} uncategorized")  # noqa: T201
 
         # Extract frontend changes and contributors
-        frontend_changes_list, frontend_contributors_set = extract_frontend_changes(prs)
+        frontend_changes, frontend_contributors_set = extract_frontend_changes(prs, config)
+        if frontend_changes:
+            prioritize_frontend_changes(g, frontend_changes)
         print(  # noqa: T201
-            f"Found {len(frontend_changes_list)} frontend changes "
+            f"Found {sum(map(len, frontend_changes.values()))} frontend changes "
             f"from {len(frontend_contributors_set)} contributors"
         )
 
@@ -594,8 +708,9 @@ def main() -> None:
                 uncategorized,
                 contributors_list,
                 previous_tag,
-                frontend_changes_list,
+                frontend_changes,
                 important_notes,
+                version,
             )
 
         notes = render_notes()
@@ -607,6 +722,7 @@ def main() -> None:
                 uncategorized,
                 previous_tag,
                 version,
+                frontend_changes,
             )
 
     write_outputs(notes, contributors_list)

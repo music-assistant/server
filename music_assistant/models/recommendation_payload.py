@@ -31,9 +31,10 @@ else:
 _T = TypeVar("_T")
 
 # Key of the persistent payload cache entry (stored with provider=instance_id).
-# Kept identical to the key the previous @use_cache-based implementation produced,
-# so payloads persisted before the redesign still warm cold instances.
 _PAYLOAD_CACHE_KEY = "_cached_recommendation_payload"
+# Stored in the checksum of every provider's payload, next to its recommendation_payload_version:
+# bump it to ignore the payloads all providers persisted with older code (e.g. other row defaults).
+_PAYLOAD_CACHE_VERSION = 1
 
 
 class RecommendationPayloadMixin(_MixinBase):
@@ -173,7 +174,7 @@ class RecommendationPayloadMixin(_MixinBase):
             data, is_fresh, found = await self.mass.cache.get_with_freshness(
                 _PAYLOAD_CACHE_KEY,
                 provider=self.instance_id,
-                checksum=self.recommendation_payload_version,
+                checksum=self._recommendation_payload_checksum(),
                 base_class=RecommendationFolder,
                 include_expired=True,
             )
@@ -206,12 +207,16 @@ class RecommendationPayloadMixin(_MixinBase):
                 data=cast("SerializableType", payload),
                 expiration=self.recommendation_payload_ttl,
                 provider=self.instance_id,
-                checksum=self.recommendation_payload_version,
+                checksum=self._recommendation_payload_checksum(),
                 persistent=True,
                 allow_expired_cache=True,
             )
         )
         return payload
+
+    def _recommendation_payload_checksum(self) -> str:
+        """Return the checksum a persisted payload must carry to be served."""
+        return f"{_PAYLOAD_CACHE_VERSION}-{self.recommendation_payload_version}"
 
     def _start_recommendation_task(
         self, coro: Coroutine[Any, Any, _T], task_id: str | None = None

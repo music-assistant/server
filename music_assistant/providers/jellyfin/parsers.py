@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from logging import Logger
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiojellyfin import ImageType as JellyImageType
@@ -23,6 +23,8 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import UNKNOWN_ARTIST
+from music_assistant.helpers.lyrics import convert_to_lrc_lyrics
+from music_assistant.helpers.tags import clean_mbid
 from music_assistant.helpers.util import parse_title_and_version
 
 from .const import (
@@ -45,6 +47,7 @@ from .const import (
     ITEM_KEY_MEDIA_STREAMS,
     ITEM_KEY_MUSICBRAINZ_ALBUM,
     ITEM_KEY_MUSICBRAINZ_ARTIST,
+    ITEM_KEY_MUSICBRAINZ_RECORDING,
     ITEM_KEY_MUSICBRAINZ_RELEASE_GROUP,
     ITEM_KEY_MUSICBRAINZ_TRACK,
     ITEM_KEY_NAME,
@@ -196,6 +199,8 @@ def audio_format(track: JellyTrack) -> AudioFormat:
     sources = track.get(ITEM_KEY_MEDIA_SOURCES, [])
     container = sources[0].get(ITEM_KEY_CONTAINER) if sources else None
     codec = audio_stream.get(ITEM_KEY_MEDIA_CODEC)
+    if container and container.lower() == "asf" and (codec or "").lower().startswith("wma"):
+        container = "wma"
 
     return AudioFormat(
         content_type=(ContentType.try_parse(container) if container else ContentType.UNKNOWN),
@@ -273,19 +278,33 @@ def parse_track(
         track.duration = int(
             jellyfin_track[ITEM_KEY_RUNTIME_TICKS] / 10000000
         )  # 10000000 ticks per second
-    if ITEM_KEY_MUSICBRAINZ_TRACK in jellyfin_track[ITEM_KEY_PROVIDER_IDS]:
-        track_mbid = jellyfin_track[ITEM_KEY_PROVIDER_IDS][ITEM_KEY_MUSICBRAINZ_TRACK]
-        try:
-            track.mbid = track_mbid
-        except InvalidDataError as error:
-            logger.warning(
-                "Jellyfin has an invalid musicbrainz id for track %s",
-                track.name,
-                exc_info=error if logger.isEnabledFor(logging.DEBUG) else None,
-            )
+    # MusicBrainzTrack is the id of the release track. Jellyfin reports the id of the
+    # recording separately, and only since 10.11
+    for provider_id_key, external_id_type in (
+        (ITEM_KEY_MUSICBRAINZ_TRACK, ExternalID.MB_TRACK),
+        (ITEM_KEY_MUSICBRAINZ_RECORDING, ExternalID.MB_RECORDING),
+    ):
+        if mbid := clean_mbid(
+            jellyfin_track[ITEM_KEY_PROVIDER_IDS].get(provider_id_key),
+            f"track {track.name}",
+            logger,
+        ):
+            track.add_external_id(external_id_type, mbid)
     user_data = jellyfin_track.get(ITEM_KEY_USER_DATA, {})
     track.favorite = True if user_data.get(USER_DATA_KEY_IS_FAVORITE) else None
     return track
+
+
+def parse_lyrics(raw: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (plain_lyrics, lrc_lyrics) from a Jellyfin lyrics response."""
+    cues = raw.get("Lyrics") or []
+    if not cues:
+        return None, None
+    plain = "\n".join(cue.get("Text") or "" for cue in cues)
+    if not all(cue.get("Start") is not None for cue in cues):
+        return plain, None
+    lrc = convert_to_lrc_lyrics([(cue.get("Text") or "", cue["Start"] // 10_000) for cue in cues])
+    return plain, lrc or None
 
 
 def parse_playlist(

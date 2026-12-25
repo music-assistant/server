@@ -3,25 +3,31 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock, Mock
+
+import pytest
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import RateLimited
 
 from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.providers.pandora import provider as provider_module
 from music_assistant.providers.pandora.constants import (
+    ADD_FEEDBACK_ENDPOINT,
     API_RATE_LIMIT,
     API_RATE_PERIOD,
+    DELETE_FEEDBACK_ENDPOINT,
+    NO_STREAM_TAKEOVER,
     PLAYBACK_RESUMED_ENDPOINT,
+    PLAYLIST_FRAGMENT_ENDPOINT,
+    RATE_LIMIT_COOLDOWN,
     STATIONS_ENDPOINT,
 )
 from music_assistant.providers.pandora.provider import PandoraProvider
 
 from .test_provider import _provider
-
-if TYPE_CHECKING:
-    import pytest
 
 
 class _CountingThrottler(ThrottlerManager):
@@ -41,8 +47,11 @@ class _CountingThrottler(ThrottlerManager):
 class _Response:
     """Stand-in for an aiohttp response, used as its own context manager."""
 
-    def __init__(self, status: int, payload: dict[str, Any]) -> None:
+    def __init__(
+        self, status: int, payload: dict[str, Any] | None, headers: dict[str, str] | None = None
+    ) -> None:
         self.status = status
+        self.headers = headers or {}
         self._payload = payload
 
     async def __aenter__(self) -> Self:
@@ -51,7 +60,7 @@ class _Response:
     async def __aexit__(self, *args: object) -> None:
         return None
 
-    async def json(self) -> dict[str, Any]:
+    async def json(self) -> dict[str, Any] | None:
         return self._payload
 
 
@@ -154,3 +163,84 @@ async def test_a_relogin_and_retry_go_out_without_waiting(monkeypatch: pytest.Mo
     assert result == {"ok": True}
     assert throttler.grants == 4
     assert time.monotonic() - start < API_RATE_PERIOD / 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "headers", "expected"),
+    [
+        ({"errorString": "SLOW_DOWN"}, {"Retry-After": "12"}, 12),
+        ({"errorString": "SLOW_DOWN"}, {}, RATE_LIMIT_COOLDOWN),
+        (None, {}, RATE_LIMIT_COOLDOWN),
+    ],
+)
+async def test_a_rate_limit_holds_every_request_back(
+    payload: dict[str, Any] | None, headers: dict[str, str], expected: int
+) -> None:
+    """A 429 that is not a stream violation arms the cooldown for the whole instance."""
+    throttler = _CountingThrottler()
+    provider = _real_provider([_Response(429, payload, headers)], throttler)
+    with pytest.raises(RateLimited) as exc_info:
+        await provider._api_request("POST", STATIONS_ENDPOINT, data={})
+    assert exc_info.value.backoff_time == expected
+    assert expected - 1 < throttler.cooldown_remaining <= expected
+
+
+async def test_only_a_station_asked_for_takes_the_stream_over() -> None:
+    """Listing stations and rating a track must not stop playback on another device."""
+    provider = _real_provider([], _CountingThrottler())
+    reasons: dict[str, Any] = {}
+
+    async def _record(method: str, url: str, **kwargs: Any) -> dict[str, Any]:  # noqa: ARG001
+        reasons[url] = kwargs.get("exhausted_retry_reasons", frozenset())
+        return {
+            "stations": [{"stationId": "station", "name": "Rock Radio"}],
+            "tracks": [{"pandoraId": "TR:1", "audioURL": "u", "trackToken": "t"}],
+        }
+
+    async def _stations_reasons(call: Awaitable[Any]) -> Any:
+        """Return the reasons the stations request of one caller was sent with."""
+        reasons.pop(STATIONS_ENDPOINT, None)
+        await call
+        return reasons.pop(STATIONS_ENDPOINT)
+
+    async def _sync_library() -> None:
+        assert [station.item_id async for station in provider.get_library_radios()] == ["station"]
+
+    provider._api_request = _record  # type: ignore[method-assign, assignment]
+    provider._remember_feedback = AsyncMock()  # type: ignore[method-assign]
+    provider._get_kept_feedback = AsyncMock(  # type: ignore[method-assign]
+        return_value=[{"feedbackId": "f", "isPositive": True}]
+    )
+    provider.mass = Mock()
+    provider.mass.cache.delete = AsyncMock()
+    assert await _stations_reasons(_sync_library()) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.browse("pandora://")) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.search("rock", [MediaType.RADIO])) == NO_STREAM_TAKEOVER
+    assert await _stations_reasons(provider.get_radio("station")) == frozenset()
+    await provider.get_dynamic_radio_tracks("station")
+    await provider.set_favorite("TR:1", MediaType.TRACK, True)
+    await provider.set_favorite("TR:1", MediaType.TRACK, None)
+    assert reasons == {
+        PLAYLIST_FRAGMENT_ENDPOINT: frozenset(),
+        ADD_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
+        DELETE_FEEDBACK_ENDPOINT: NO_STREAM_TAKEOVER,
+    }
+
+
+async def test_a_later_fragment_does_not_take_the_stream_over() -> None:
+    """Only the first fragment of a station is a start the user asked for."""
+    provider = _provider()
+    request = AsyncMock(
+        side_effect=lambda *_, **__: {"tracks": [{"pandoraId": "TR:1", "audioURL": "u"}]}
+    )
+    provider._api_request = request  # type: ignore[method-assign]
+    await provider.get_dynamic_radio_tracks("station")
+    await provider.get_stream_details("TR:1", MediaType.TRACK)
+    await provider.get_dynamic_radio_tracks("station")
+    reasons = [call.kwargs["exhausted_retry_reasons"] for call in request.await_args_list]
+    assert reasons == [frozenset(), NO_STREAM_TAKEOVER]
+
+
+def test_an_account_streams_once_at_a_time() -> None:
+    """Pandora allows one stream per account."""
+    assert _provider().max_concurrent_streams == 1

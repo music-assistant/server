@@ -31,6 +31,7 @@ from music_assistant.providers.sendspin.constants import (
 )
 from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.provider import SendspinProvider
+from music_assistant.providers.sendspin.sources import SendspinSources
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry
@@ -56,12 +57,17 @@ _CLIENT_CODE = (
     "hold_bridge_client",
     "get_bridge_holder",
     "release_bridge_client",
+    "wait_for_bridge_client",
+    "stop_waiting_for_bridge_client",
+    "wake_bridge_waiters",
     "refresh_bridge_client",
+    "bridge_lock",
     "_begin_client_event",
     "_finish_client_event",
     "_is_current_client_event",
     "_await_client_hello",
     "_apply_hass_esphome_enrichment",
+    "_look_for_set_of",
 )
 
 
@@ -91,8 +97,11 @@ def _sendspin(scenario: Scenario) -> Any:
     for name in _CLIENT_CODE:
         setattr(provider, name, getattr(SendspinProvider, name).__get__(provider))
     provider.clients = {}
-    provider.server_api = SimpleNamespace(get_client=provider.clients.get)
+    provider.server_api = SimpleNamespace(
+        get_client=provider.clients.get, allow_noncompliant_clients=True
+    )
     provider.is_virtual_player = lambda _client_id: False
+    provider.sources = SendspinSources(provider)
     provider.is_held_unapproved = lambda _client_id: False
     provider.is_held_elsewhere = lambda _client_id: False
     provider._auto_trust_guest_access = AsyncMock()
@@ -100,11 +109,15 @@ def _sendspin(scenario: Scenario) -> Any:
     provider._pending_unregisters = {}
     provider._client_event_versions = {}
     provider._client_event_task_counts = {}
+    provider._clients_to_add_after_event = set()
     provider._bridge_identifiers = {}
     provider._bridge_underlying_protocols = {}
     provider._bridge_static_delay_defaults = {}
     provider._bridge_player_types = {}
     provider._bridge_holders = {}
+    provider._bridge_waiters = {}
+    provider._bridge_locks = {}
+    provider._multi_channel_speakers = {}
     return provider
 
 

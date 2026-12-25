@@ -147,16 +147,15 @@ class PendingLoginStore:
             return None
         return pending
 
-    def drop_provider(self, provider_id: str) -> int:
+    def drop_provider(self, provider_id: str) -> None:
         """
-        Remove the pending sign-ins of a login provider and return how many were removed.
+        Remove the pending sign-ins of a login provider.
 
         :param provider_id: The id of the login provider.
         """
         states = [key for key, entry in self._pending.items() if entry.provider_id == provider_id]
         for state in states:
             del self._pending[state]
-        return len(states)
 
 
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:

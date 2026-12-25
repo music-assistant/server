@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from json import JSONDecodeError
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 from uuid import UUID
 
 from music_assistant_models.enums import AlbumType
@@ -24,6 +25,7 @@ from music_assistant_models.errors import InvalidDataError
 if TYPE_CHECKING:
     from mutagen._vorbis import VCommentDict
     from mutagen.apev2 import APEv2
+    from mutagen.asf import ASFTags
     from mutagen.id3 import ID3Tags
     from mutagen.mp4 import MP4Tags
 
@@ -67,6 +69,71 @@ _ALBUM_DATE_TAGS = ("date", "originaldate", "tdor", "originalyear", "tory")
 # ffprobe surfaces these but keeps only the first value, so we read them with mutagen instead.
 _NARRATOR_TAGS = ("narrator", "narratedby")
 _WRITER_TAGS = ("writers", "writer")
+
+# ASF attributes ffprobe leaves under their raw name or cuts down to their first value:
+# (attribute, result key)
+_ASF_SINGLE_ATTRIBUTES = (
+    ("WM/Year", "date"),
+    ("WM/OriginalReleaseTime", "originaldate"),
+    ("WM/OriginalReleaseYear", "originalyear"),
+    ("WM/Lyrics", "lyrics"),
+    ("WM/TitleSortOrder", "titlesort"),
+    ("WM/AlbumSortOrder", "albumsort"),
+    ("WM/SetSubTitle", "discsubtitle"),
+)
+_ASF_LIST_ATTRIBUTES = (
+    ("WM/ARTISTS", "artists"),
+    ("WM/ALBUMARTISTS", "albumartists"),
+    ("WM/Genre", "genre"),
+    ("MusicBrainz/Artist Id", "musicbrainzartistid"),
+    ("MusicBrainz/Album Artist Id", "musicbrainzalbumartistid"),
+    ("WM/Barcode", "barcode"),
+    ("WM/ISRC", "isrc"),
+    ("WM/ArtistSortOrder", "artistsort"),
+    ("WM/AlbumArtistSortOrder", "albumartistsort"),
+)
+
+# MP4 atoms copied straight into the result: (atom, result key)
+_MP4_SINGLE_ATOMS = (
+    ("©nam", "title"),
+    ("©ART", "artist"),
+    ("aART", "albumartist"),
+    ("©alb", "album"),
+    ("sonm", "titlesort"),
+    ("soal", "albumsort"),
+    ("©day", "date"),
+    ("©lyr", "lyrics"),
+)
+# multi-value to match ID3 behavior
+_MP4_LIST_ATOMS = (
+    ("©gen", "genre"),
+    ("soar", "artistsort"),
+    ("soaa", "albumartistsort"),
+)
+# iTunes freeform tags, named without the _MP4_FREEFORM_PREFIX: (name, result key)
+_MP4_FREEFORM_PREFIX = "----:com.apple.iTunes:"
+_MP4_FREEFORM_SINGLE_TAGS = (
+    ("DISCSUBTITLE", "discsubtitle"),
+    ("MusicBrainz Album Id", "musicbrainzalbumid"),
+    ("MusicBrainz Release Group Id", "musicbrainzreleasegroupid"),
+    ("MusicBrainz Track Id", "musicbrainztrackid"),
+    ("MusicBrainz Recording Id", "musicbrainzrecordingid"),
+    ("MusicBrainz Release Track Id", "musicbrainzreleasetrackid"),
+    ("Acoustid Id", "acoustidid"),
+    ("REPLAYGAIN_TRACK_GAIN", "replaygaintrackgain"),
+    ("REPLAYGAIN_ALBUM_GAIN", "replaygainalbumgain"),
+)
+# multi-value to match ID3 behavior
+_MP4_FREEFORM_LIST_TAGS = (
+    ("MusicBrainz Artist Id", "musicbrainzartistid"),
+    ("MusicBrainz Album Artist Id", "musicbrainzalbumartistid"),
+    ("ARTISTS", "artists"),
+    ("ALBUMARTISTS", "albumartists"),
+    ("BARCODE", "barcode"),
+    ("ISRC", "tsrc"),
+)
+# _parse_mp4_tags reports cover art under this key, which _parse_tags_output takes out again
+_MP4_COVER_KEY = "covr"
 
 
 def clean_tuple(values: Iterable[str]) -> tuple[str, ...]:
@@ -118,6 +185,9 @@ def split_items(
             final_items.extend(split_items(item, allow_unsafe_splitters))
         return tuple(final_items)
     org_str = org_str.strip()
+    if "\x00" in org_str:
+        # NUL is the ID3v2.4 multi-value separator, some taggers also write it into other formats
+        return split_items(org_str.split("\x00"), allow_unsafe_splitters)
     if TAG_SPLITTER in org_str:
         return clean_tuple(org_str.split(TAG_SPLITTER))
     if allow_unsafe_splitters and "/" in org_str:
@@ -295,6 +365,29 @@ def split_artists(
     return tuple(final_artists) if final_artists else artists
 
 
+def track_from_file_name(name: str) -> int | None:
+    """
+    Return the track number a file name starts or ends with, if any.
+
+    :param name: The name of the file, without its extension.
+    """
+    # this can be in the form of 01 - title.mp3
+    # or 01-title.mp3
+    # or 01.title.mp3
+    # or 01 title.mp3
+    # or 1. title.mp3
+    for splitpos in (4, 3, 2, 1):
+        firstpart = name[:splitpos].strip()
+        if firstpart.isnumeric():
+            return try_parse_int(firstpart, None)
+    # fallback to parsing from last part of filename (if present)
+    # this can be in the form of title 01.mp3
+    lastpart = name.rsplit(" ", maxsplit=1)[-1]
+    if lastpart.isnumeric():
+        return try_parse_int(lastpart, None)
+    return None
+
+
 @dataclass
 class AudioTagsChapter:
     """Chapter data from an audio file."""
@@ -326,7 +419,7 @@ class AudioTags:
         if tag := self.tags.get("title"):
             return str(tag)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -381,7 +474,7 @@ class AudioTags:
                 return split_items(tag)
             return split_artists(tag, expected_count=mb_id_count or None)
         # fallback to parsing from filename
-        title = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
+        title = self._filename_stem
         if " - " in title:
             title_parts = title.split(" - ")
             if len(title_parts) >= 2:
@@ -477,27 +570,22 @@ class AudioTags:
         return None
 
     @property
+    def disc_subtitle(self) -> str | None:
+        """Return the disc subtitle (ID3v2.4 TSST or DISCSUBTITLE), if present."""
+        for key in ("discsubtitle", "tsst"):
+            value = self.tags.get(key)
+            if isinstance(value, list | tuple):
+                value = next((x for x in value if isinstance(x, str) and x.strip()), None)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    @property
     def track(self) -> int | None:
         """Return track tag if present."""
         if tag := self.tags.get("track"):
             return try_parse_int(tag.split("/")[0], None)
-        # fallback to parsing from filename (if present)
-        # this can be in the form of 01 - title.mp3
-        # or 01-title.mp3
-        # or 01.title.mp3
-        # or 01 title.mp3
-        # or 1. title.mp3
-        filename = self.filename.rsplit(os.sep, 1)[-1].split(".")[0]
-        for splitpos in (4, 3, 2, 1):
-            firstpart = filename[:splitpos].strip()
-            if firstpart.isnumeric():
-                return try_parse_int(firstpart, None)
-        # fallback to parsing from last part of filename (if present)
-        # this can be in the form of title 01.mp3
-        lastpart = filename.split(" ")[-1]
-        if lastpart.isnumeric():
-            return try_parse_int(lastpart, None)
-        return None
+        return track_from_file_name(self._filename_stem)
 
     @property
     def year(self) -> int | None:
@@ -576,9 +664,14 @@ class AudioTags:
         return split_items(self.tags.get("albumartistsort"), False)
 
     @property
+    def is_compilation(self) -> bool:
+        """Return whether the file is flagged as part of a compilation."""
+        return bool(self.tags.get("compilation", "") == "1")
+
+    @property
     def album_type(self) -> AlbumType:
         """Return albumtype tag if present."""
-        if self.tags.get("compilation", "") == "1":
+        if self.is_compilation:
             return AlbumType.COMPILATION
 
         tag = (
@@ -612,6 +705,11 @@ class AudioTags:
                 # sometimes the field contains multiple values
                 return split_items(tag, True)
         return ()
+
+    @property
+    def acoustid(self) -> str | None:
+        """Return the AcoustID tag if present (never the AcoustID fingerprint)."""
+        return self.tags.get("acoustidid")
 
     @property
     def barcode(self) -> str | None:
@@ -749,6 +847,15 @@ class AudioTags:
     def get(self, key: str, default: Any | None = None) -> Any:
         """Get tag by key."""
         return self.tags.get(key, default)
+
+    @property
+    def _filename_stem(self) -> str:
+        """Return the name of the file without its extension, the fallback for missing tags."""
+        name = self.filename
+        if "://" in name:
+            # a stream: the last part of its path, without the query that may hold dots
+            name = urlparse(name).path.rstrip("/").rsplit("/", 1)[-1]
+        return Path(name).stem
 
 
 async def async_parse_tags(
@@ -896,6 +1003,9 @@ def _parse_tags_output(
         # but we also try to extract some extra tags for local files using mutagen
         if not input_file.startswith("http") and Path(source).is_file():
             extra_tags = parse_tags_mutagen(input_file, fd)
+            # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+            if extra_tags.pop(_MP4_COVER_KEY, False):
+                tags.has_cover_image = True
             if extra_tags:
                 tags.tags.update(extra_tags)
             # APEv2 cover art is not exposed as video streams by FFmpeg
@@ -1080,7 +1190,7 @@ def _first_present(
     return None
 
 
-def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
+def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
     """
     Parse MP4/M4A/AAC tags from mutagen MP4Tags object.
 
@@ -1090,127 +1200,40 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:  # noqa: C901, PLR0912, PL
     """
     result: dict[str, Any] = {}
 
-    # Basic text tags (single value - extract first element)
-    if "©nam" in tags:
-        result["title"] = tags["©nam"][0]
-    if "©ART" in tags:
-        result["artist"] = tags["©ART"][0]
-    if "aART" in tags:
-        result["albumartist"] = tags["aART"][0]
-    if "©alb" in tags:
-        result["album"] = tags["©alb"][0]
+    for atom, key in _MP4_SINGLE_ATOMS:
+        if atom in tags:
+            result[key] = tags[atom][0]
+    for atom, key in _MP4_LIST_ATOMS:
+        if atom in tags:
+            result[key] = list(tags[atom])
+    for name, key in _MP4_FREEFORM_SINGLE_TAGS:
+        if (atom := _MP4_FREEFORM_PREFIX + name) in tags:
+            result[key] = _decode_mp4_freeform_single(tags[atom])
+    for name, key in _MP4_FREEFORM_LIST_TAGS:
+        if (atom := _MP4_FREEFORM_PREFIX + name) in tags:
+            result[key] = _decode_mp4_freeform_list(tags[atom])
 
-    # Genre can have multiple values
-    if "©gen" in tags:
-        result["genre"] = list(tags["©gen"])
-
-    # Sort tags (single value)
-    if "sonm" in tags:
-        result["titlesort"] = tags["sonm"][0]
-    if "soal" in tags:
-        result["albumsort"] = tags["soal"][0]
-    # Sort tags (multi-value to match ID3 behavior)
-    if "soar" in tags:
-        result["artistsort"] = list(tags["soar"])
-    if "soaa" in tags:
-        result["albumartistsort"] = list(tags["soaa"])
-
-    # iTunes freeform tags for MusicBrainz IDs
-    # Single value tags
-    if "----:com.apple.iTunes:MusicBrainz Album Id" in tags:
-        result["musicbrainzalbumid"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:MusicBrainz Album Id"]
-        )
-    if "----:com.apple.iTunes:MusicBrainz Release Group Id" in tags:
-        result["musicbrainzreleasegroupid"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:MusicBrainz Release Group Id"]
-        )
-    if "----:com.apple.iTunes:MusicBrainz Track Id" in tags:
-        result["musicbrainztrackid"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:MusicBrainz Track Id"]
-        )
-    if "----:com.apple.iTunes:MusicBrainz Recording Id" in tags:
-        result["musicbrainzrecordingid"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:MusicBrainz Recording Id"]
-        )
-    if "----:com.apple.iTunes:MusicBrainz Release Track Id" in tags:
-        result["musicbrainzreleasetrackid"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:MusicBrainz Release Track Id"]
-        )
-
-    # Multi-value tags (return as list to match ID3 behavior)
-    if "----:com.apple.iTunes:MusicBrainz Artist Id" in tags:
-        result["musicbrainzartistid"] = _decode_mp4_freeform_list(
-            tags["----:com.apple.iTunes:MusicBrainz Artist Id"]
-        )
-    if "----:com.apple.iTunes:MusicBrainz Album Artist Id" in tags:
-        result["musicbrainzalbumartistid"] = _decode_mp4_freeform_list(
-            tags["----:com.apple.iTunes:MusicBrainz Album Artist Id"]
-        )
-
-    # Additional freeform tags
-    if "----:com.apple.iTunes:ARTISTS" in tags:
-        result["artists"] = _decode_mp4_freeform_list(tags["----:com.apple.iTunes:ARTISTS"])
-    if "----:com.apple.iTunes:ALBUMARTISTS" in tags:
-        result["albumartists"] = _decode_mp4_freeform_list(
-            tags["----:com.apple.iTunes:ALBUMARTISTS"]
-        )
-    if "----:com.apple.iTunes:BARCODE" in tags:
-        result["barcode"] = _decode_mp4_freeform_list(tags["----:com.apple.iTunes:BARCODE"])
-    if "----:com.apple.iTunes:ISRC" in tags:
-        result["tsrc"] = _decode_mp4_freeform_list(tags["----:com.apple.iTunes:ISRC"])
-
-    # Track and disc numbers (MP4 stores as tuple: [(number, total)])
-    # NOTE: type ignores needed because MP4Tags from mutagen uses an untyped get() internally
-    if tags.get("trkn"):  # type: ignore[no-untyped-call]
-        track_info = tags["trkn"][0]
-        if track_info[0]:
-            result["track"] = str(track_info[0])
-        if len(track_info) > 1 and track_info[1]:
-            result["tracktotal"] = str(track_info[1])
-    if tags.get("disk"):  # type: ignore[no-untyped-call]
-        disc_info = tags["disk"][0]
-        if disc_info[0]:
-            result["disc"] = str(disc_info[0])
-        if len(disc_info) > 1 and disc_info[1]:
-            result["disctotal"] = str(disc_info[1])
-
-    # Date
-    if "©day" in tags:
-        result["date"] = tags["©day"][0]
-
-    # Lyrics
-    if "©lyr" in tags:
-        result["lyrics"] = tags["©lyr"][0]
+    _parse_mp4_number_pair(tags, "trkn", "track", "tracktotal", result)
+    _parse_mp4_number_pair(tags, "disk", "disc", "disctotal", result)
 
     # Compilation flag
     if tags.get("cpil"):  # type: ignore[no-untyped-call]
         result["compilation"] = "1" if tags["cpil"] else "0"
 
     # album type may be multi-value; join them
-    if "----:com.apple.iTunes:MusicBrainz Album Type" in tags:
-        albumtypes = _decode_mp4_freeform_list(tags["----:com.apple.iTunes:MusicBrainz Album Type"])
+    if (atom := _MP4_FREEFORM_PREFIX + "MusicBrainz Album Type") in tags:
+        albumtypes = _decode_mp4_freeform_list(tags[atom])
         if albumtypes:
             result["musicbrainzalbumtype"] = ";".join(albumtypes)
-
-    # ReplayGain tags
-    if "----:com.apple.iTunes:REPLAYGAIN_TRACK_GAIN" in tags:
-        result["replaygaintrackgain"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:REPLAYGAIN_TRACK_GAIN"]
-        )
-    if "----:com.apple.iTunes:REPLAYGAIN_ALBUM_GAIN" in tags:
-        result["replaygainalbumgain"] = _decode_mp4_freeform_single(
-            tags["----:com.apple.iTunes:REPLAYGAIN_ALBUM_GAIN"]
-        )
 
     # the original release date and the audiobook credits have no atom of their own, so taggers
     # store them as freeform tags in whatever casing they favour, and ffprobe keeps only the
     # first value of a freeform tag
     freeform: dict[str, list[str]] = {}
     for atom, values in tags.items():  # type: ignore[no-untyped-call]
-        if not atom.startswith("----:com.apple.iTunes:"):
+        if not atom.startswith(_MP4_FREEFORM_PREFIX):
             continue
-        name = _normalize_tag_key(atom.removeprefix("----:com.apple.iTunes:"))
+        name = _normalize_tag_key(atom.removeprefix(_MP4_FREEFORM_PREFIX))
         freeform[name] = _decode_mp4_freeform_list(values)
     for name in ("originaldate", "originalyear"):
         if values := freeform.get(name):
@@ -1225,7 +1248,33 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:  # noqa: C901, PLR0912, PL
     )
     _store_series_tags(result, freeform)
 
+    if tags.get("covr"):  # type: ignore[no-untyped-call]
+        result[_MP4_COVER_KEY] = True
+
     return result
+
+
+def _parse_mp4_number_pair(
+    tags: MP4Tags, atom: str, number_key: str, total_key: str, result: dict[str, Any]
+) -> None:
+    """
+    Parse an MP4 track or disc number atom into result dict.
+
+    :param tags: The MP4Tags object from mutagen.
+    :param atom: The atom holding the number, "trkn" or "disk".
+    :param number_key: Result key for the number.
+    :param total_key: Result key for the total.
+    :param result: Dictionary to store parsed tags.
+    """
+    # MP4 stores these as tuple: [(number, total)]
+    # NOTE: type ignore needed because MP4Tags from mutagen uses an untyped get() internally
+    if not tags.get(atom):  # type: ignore[no-untyped-call]
+        return
+    info = tags[atom][0]
+    if info[0]:
+        result[number_key] = str(info[0])
+    if len(info) > 1 and info[1]:
+        result[total_key] = str(info[1])
 
 
 def _id3_get_tag_text(tags: ID3Tags, key: str) -> Any | None:
@@ -1241,7 +1290,40 @@ def _id3_get_tag_text(tags: ID3Tags, key: str) -> Any | None:
     return None
 
 
-def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0912, PLR0915
+def _parse_id3_artist_tags(tags: ID3Tags, result: dict[str, Any]) -> None:
+    """
+    Parse artist-related tags from ID3 frames into result dict.
+
+    Handles ID3v2.4 null-separated multi-value TPE1/TPE2 frames, as well as the
+    explicit TXXX:ARTISTS and TXXX:ALBUMARTISTS frames which take precedence.
+
+    :param tags: The ID3Tags object from mutagen.
+    :param result: Dictionary to store parsed tags.
+    """
+    # Artist tags - support ID3v2.4 null-separated multi-value
+    if artist_values := _id3_get_tag_text(tags, "TPE1"):
+        if len(artist_values) > 1:
+            result["artists"] = list(artist_values)
+        else:
+            result["artist"] = artist_values[0]
+    if albumartist_values := _id3_get_tag_text(tags, "TPE2"):
+        if len(albumartist_values) > 1:
+            result["albumartists"] = list(albumartist_values)
+        else:
+            result["albumartist"] = albumartist_values[0]
+
+    # Explicit multi-value artist tags (take precedence)
+    if artists := _id3_get_tag_text(tags, "TXXX:ARTISTS"):
+        result["artists"] = artists
+    # Picard 3.0+ writes TXXX:ALBUMARTISTS and renames an existing TXXX:Album Artists to it
+    # on save. TXXX descriptions are case-sensitive, so accept the older spelling as well.
+    if albumartists := _id3_get_tag_text(tags, "TXXX:ALBUMARTISTS") or _id3_get_tag_text(
+        tags, "TXXX:Album Artists"
+    ):
+        result["albumartists"] = albumartists
+
+
+def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     """
     Parse ID3 tags (MP3 files) from mutagen ID3Tags object.
 
@@ -1257,26 +1339,15 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0912, PLR0915
         result["title"] = title[0]
     if album := _id3_get_tag_text(tags, "TALB"):
         result["album"] = album[0]
+    if disc_subtitle := _id3_get_tag_text(tags, "TSST"):
+        result["discsubtitle"] = disc_subtitle[0]
 
-    # Artist tags - support ID3v2.4 null-separated multi-value
-    if artist_values := _id3_get_tag_text(tags, "TPE1"):
-        if len(artist_values) > 1:
-            result["artists"] = list(artist_values)
-        else:
-            result["artist"] = artist_values[0]
-    if albumartist_values := _id3_get_tag_text(tags, "TPE2"):
-        if len(albumartist_values) > 1:
-            result["albumartists"] = list(albumartist_values)
-        else:
-            result["albumartist"] = albumartist_values[0]
+    # Artist tags (handles ID3v2.4 multi-value TPE1/TPE2 and the explicit ARTISTS tags)
+    _parse_id3_artist_tags(tags, result)
 
     # Genre, can hold multiple values
     if genre := _id3_get_tag_text(tags, "TCON"):
         result["genre"] = genre
-
-    # Explicit multi-value artist tag (takes precedence)
-    if artists := _id3_get_tag_text(tags, "TXXX:ARTISTS"):
-        result["artists"] = artists
 
     # MusicBrainz tags (single value)
     if albumid := _id3_get_tag_text(tags, "TXXX:MusicBrainz Album Id"):
@@ -1306,7 +1377,7 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0912, PLR0915
     # Additional tags
     if barcode := _id3_get_tag_text(tags, "TXXX:BARCODE"):
         result["barcode"] = barcode
-    if tsrc := _id3_get_tag_text(tags, "TXXX:TSRC"):
+    if tsrc := _id3_get_tag_text(tags, "TSRC"):
         result["tsrc"] = tsrc
 
     # Sort tags (multi-value to support multiple artists)
@@ -1425,6 +1496,8 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
         result["title"] = title
     if album := _vorbis_get_single(tags, "ALBUM"):
         result["album"] = album
+    if disc_subtitle := _vorbis_get_single(tags, "DISCSUBTITLE"):
+        result["discsubtitle"] = disc_subtitle
 
     # Artist tags (handles multiple ARTIST/ALBUMARTIST fields per Vorbis spec)
     _parse_vorbis_artist_tags(tags, result)
@@ -1541,7 +1614,61 @@ def _apev2_get_multi(tags: APEv2, key: str) -> list[str] | None:
     return values or None
 
 
-def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:  # noqa: C901, PLR0912, PLR0915
+def _parse_apev2_artist_tags(tags: APEv2, result: dict[str, Any]) -> None:
+    """
+    Parse artist-related tags from APEv2 tags into result dict.
+
+    Handles null-separated multi-value Artist/Album Artist fields, as well as the
+    explicit ARTISTS and ALBUMARTISTS tags which take precedence.
+
+    :param tags: APEv2 tags object from mutagen.
+    :param result: Dictionary to store parsed tags.
+    """
+    # Artist tags - support null-separated multi-value
+    if artist_values := _apev2_get_multi(tags, "Artist"):
+        if len(artist_values) > 1:
+            result["artists"] = artist_values
+        else:
+            result["artist"] = artist_values[0]
+    if albumartist_values := _apev2_get_multi(tags, "Album Artist"):
+        if len(albumartist_values) > 1:
+            result["albumartists"] = albumartist_values
+        else:
+            result["albumartist"] = albumartist_values[0]
+
+    # Explicit multi-artist support (ARTISTS/ALBUMARTISTS tags take precedence)
+    if artists := _apev2_get_multi(tags, "Artists"):
+        result["artists"] = artists
+    if albumartists := _apev2_get_multi(tags, "ALBUMARTISTS"):
+        result["albumartists"] = albumartists
+
+
+def _parse_apev2_musicbrainz_tags(tags: APEv2, result: dict[str, Any]) -> None:
+    """
+    Parse MusicBrainz ID tags from APEv2 tags into result dict.
+
+    :param tags: APEv2 tags object from mutagen.
+    :param result: Dictionary to store parsed tags.
+    """
+    # MusicBrainz IDs - single value
+    if mb_albumid := _apev2_get_single(tags, "MUSICBRAINZ_ALBUMID"):
+        result["musicbrainzalbumid"] = mb_albumid
+    if mb_releasegroupid := _apev2_get_single(tags, "MUSICBRAINZ_RELEASEGROUPID"):
+        result["musicbrainzreleasegroupid"] = mb_releasegroupid
+    if mb_trackid := _apev2_get_single(tags, "MUSICBRAINZ_TRACKID"):
+        # MUSICBRAINZ_TRACKID in APEv2 is actually the recording ID
+        result["musicbrainzrecordingid"] = mb_trackid
+    if mb_releasetrackid := _apev2_get_single(tags, "MUSICBRAINZ_RELEASETRACKID"):
+        result["musicbrainzreleasetrackid"] = mb_releasetrackid
+
+    # MusicBrainz IDs - multi-value (can have multiple artist IDs)
+    if mb_artistid := _apev2_get_multi(tags, "MUSICBRAINZ_ARTISTID"):
+        result["musicbrainzartistid"] = mb_artistid
+    if mb_albumartistid := _apev2_get_multi(tags, "MUSICBRAINZ_ALBUMARTISTID"):
+        result["musicbrainzalbumartistid"] = mb_albumartistid
+
+
+def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
     r"""
     Parse APEv2 tags into a normalized dictionary.
 
@@ -1560,42 +1687,14 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:  # noqa: C901, PLR0912, PL
     if album := _apev2_get_single(tags, "Album"):
         result["album"] = album
 
-    # Artist tags - support null-separated multi-value
-    if artist_values := _apev2_get_multi(tags, "Artist"):
-        if len(artist_values) > 1:
-            result["artists"] = artist_values
-        else:
-            result["artist"] = artist_values[0]
-    if albumartist_values := _apev2_get_multi(tags, "Album Artist"):
-        if len(albumartist_values) > 1:
-            result["albumartists"] = albumartist_values
-        else:
-            result["albumartist"] = albumartist_values[0]
+    # Artist tags (handles null-separated multi-value and the explicit ARTISTS tags)
+    _parse_apev2_artist_tags(tags, result)
 
     # Genre (can be multi-value)
     if genre := _apev2_get_multi(tags, "Genre"):
         result["genre"] = genre
 
-    # Explicit multi-artist support (ARTISTS tag takes precedence)
-    if artists := _apev2_get_multi(tags, "Artists"):
-        result["artists"] = artists
-
-    # MusicBrainz IDs - single value
-    if mb_albumid := _apev2_get_single(tags, "MUSICBRAINZ_ALBUMID"):
-        result["musicbrainzalbumid"] = mb_albumid
-    if mb_releasegroupid := _apev2_get_single(tags, "MUSICBRAINZ_RELEASEGROUPID"):
-        result["musicbrainzreleasegroupid"] = mb_releasegroupid
-    if mb_trackid := _apev2_get_single(tags, "MUSICBRAINZ_TRACKID"):
-        # MUSICBRAINZ_TRACKID in APEv2 is actually the recording ID
-        result["musicbrainzrecordingid"] = mb_trackid
-    if mb_releasetrackid := _apev2_get_single(tags, "MUSICBRAINZ_RELEASETRACKID"):
-        result["musicbrainzreleasetrackid"] = mb_releasetrackid
-
-    # MusicBrainz IDs - multi-value (can have multiple artist IDs)
-    if mb_artistid := _apev2_get_multi(tags, "MUSICBRAINZ_ARTISTID"):
-        result["musicbrainzartistid"] = mb_artistid
-    if mb_albumartistid := _apev2_get_multi(tags, "MUSICBRAINZ_ALBUMARTISTID"):
-        result["musicbrainzalbumartistid"] = mb_albumartistid
+    _parse_apev2_musicbrainz_tags(tags, result)
 
     # Additional tags
     if barcode := _apev2_get_single(tags, "Barcode"):
@@ -1608,6 +1707,8 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:  # noqa: C901, PLR0912, PL
         result["track"] = track
     if disc := _apev2_get_single(tags, "Disc"):
         result["disc"] = disc
+    if disc_subtitle := _apev2_get_single(tags, "DiscSubtitle"):
+        result["discsubtitle"] = disc_subtitle
 
     # Date
     if date := _apev2_get_single(tags, "Year"):
@@ -1657,12 +1758,59 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:  # noqa: C901, PLR0912, PL
     return result
 
 
+def _asf_get_values(tags: ASFTags, name: str) -> list[str]:
+    """
+    Get the values of an ASF attribute as text.
+
+    :param tags: ASFTags from mutagen.
+    :param name: Attribute name (case sensitive).
+    """
+    values = tags.get(name, [])  # type: ignore[no-untyped-call]
+    return [text for value in values if (text := str(value))]
+
+
+def _parse_asf_tags(tags: ASFTags) -> dict[str, Any]:
+    """
+    Parse ASF tags (WMA files) from mutagen ASFTags object.
+
+    Only the tags ffprobe does not read in full are parsed here.
+    See: https://picard-docs.musicbrainz.org/en/appendices/tag_mapping.html
+
+    :param tags: The ASFTags object from mutagen.
+    """
+    result: dict[str, Any] = {}
+
+    # Author and WM/AlbumArtist may hold one value per artist, of which ffprobe keeps the first
+    if len(artists := _asf_get_values(tags, "Author")) > 1:
+        result["artists"] = artists
+    if len(albumartists := _asf_get_values(tags, "WM/AlbumArtist")) > 1:
+        result["albumartists"] = albumartists
+
+    # the explicit WM/ARTISTS and WM/ALBUMARTISTS take precedence over these
+    for name, key in _ASF_LIST_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values
+    for name, key in _ASF_SINGLE_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values[0]
+
+    # Compilation flag, which Picard writes as text instead of a bool
+    if compilation := _asf_get_values(tags, "WM/IsCompilation"):
+        result["compilation"] = "1" if compilation[0] in ("1", "True") else "0"
+
+    # album type may be multi-value; join them
+    if albumtypes := _asf_get_values(tags, "MusicBrainz/Album Type"):
+        result["musicbrainzalbumtype"] = ";".join(albumtypes)
+
+    return result
+
+
 def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]:
     """
     Parse tags from an audio file using Mutagen.
 
     Supports Vorbis comments (FLAC, OGG), ID3 tags (MP3), MP4 tags (AAC/M4A/ALAC),
-    and APEv2 tags (WavPack, Musepack, Monkey's Audio).
+    APEv2 tags (WavPack, Musepack, Monkey's Audio) and ASF tags (WMA).
 
     :param input_file: Path to the audio file.
     :param fd: An open descriptor of the audio file to read it through instead of its path.
@@ -1670,6 +1818,7 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
     import mutagen  # noqa: PLC0415
     from mutagen._vorbis import VCommentDict  # noqa: PLC0415
     from mutagen.apev2 import APEv2  # noqa: PLC0415
+    from mutagen.asf import ASFTags  # noqa: PLC0415
     from mutagen.id3 import ID3Tags  # noqa: PLC0415
     from mutagen.mp4 import MP4Tags  # noqa: PLC0415
 
@@ -1696,9 +1845,12 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
         # Check if ID3 tags (MP3, AIFF, WAV, etc.)
         elif isinstance(audio.tags, ID3Tags):
             result = _parse_id3_tags(audio.tags)
+        # Check if ASF tags (WMA)
+        elif isinstance(audio.tags, ASFTags):
+            result = _parse_asf_tags(audio.tags)
 
         return result
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.debug("Error parsing mutagen tags for %s: %s", input_file, err)
         return result
 
@@ -1803,6 +1955,11 @@ async def _get_embedded_image(
         if _format_uses_apev2(ext):
             if img_data := await asyncio.to_thread(get_apev2_image, source):
                 return img_data
+        # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+        if ext in ("m4a", "m4b", "mp4") and (
+            img_data := await asyncio.to_thread(_get_mp4_image, source)
+        ):
+            return img_data
 
     # Use FFmpeg for all other cases (URLs, ID3 tags, Vorbis comments, etc.)
     args = [
@@ -1856,7 +2013,7 @@ def _write_replaygain_track_gain_sync(path: str, track_gain_db: float) -> bool:
 
     try:
         audio = mutagen.File(path)
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.debug("mutagen could not open %s: %s", path, err)
         return False
     if audio is None:
@@ -1865,7 +2022,7 @@ def _write_replaygain_track_gain_sync(path: str, track_gain_db: float) -> bool:
     if audio.tags is None:
         try:
             audio.add_tags()
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
             LOGGER.debug("could not initialise tags on %s: %s", path, err)
             return False
 
@@ -1896,7 +2053,7 @@ def _write_replaygain_track_gain_sync(path: str, track_gain_db: float) -> bool:
     except (OSError, PermissionError) as err:
         LOGGER.debug("could not write replaygain tag to %s: %s", path, err)
         return False
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure writing replaygain tag to %s: %s", path, err)
         return False
 
@@ -1941,7 +2098,7 @@ def _open_mutagen_for_write(path: str) -> Any | None:
         audio = mutagen.File(path)
     # Broad: mutagen.File can raise format-specific parse errors, struct errors,
     # and IOError variants whose hierarchy is not stable across mutagen versions.
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.debug("mutagen could not open %s: %s", path, err)
         return None
     if audio is None:
@@ -1950,7 +2107,7 @@ def _open_mutagen_for_write(path: str) -> Any | None:
         try:
             audio.add_tags()
         # Broad: add_tags() can raise per-format exceptions that don't share a base class.
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
             LOGGER.debug("could not initialise tags on %s: %s", path, err)
             return None
     return audio
@@ -1990,7 +2147,7 @@ def _write_identifier_tags_sync(
         return False
     # Broad boundary: mutagen's save() can raise per-format exceptions; logged as
     # warning so unexpected surprises are visible but never crash the scan.
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure saving identifier tags to %s: %s", path, err)
         return False
 
@@ -2024,7 +2181,7 @@ def _apply_mbid_tag(tags: Any, mbid: str) -> bool:
             return False
         return True
     # Broad: mutagen's tag APIs are untyped and per-format exceptions don't share a base.
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure applying MusicBrainz Recording Id: %s", err)
         return False
 
@@ -2055,7 +2212,7 @@ def _apply_acoustid_tag(tags: Any, acoustid: str) -> bool:
         else:
             return False
         return True
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure applying Acoustid Id: %s", err)
         return False
 
@@ -2083,7 +2240,7 @@ def _apply_isrc_tag(tags: Any, isrcs: list[str]) -> bool:
         else:
             return False
         return True
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure applying ISRC: %s", err)
         return False
 
@@ -2114,7 +2271,7 @@ def _apply_artist_mbid_tag(tags: Any, artist_mbids: list[str]) -> bool:
         else:
             return False
         return True
-    except Exception as err:
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
         LOGGER.warning("unexpected failure applying MusicBrainz Artist Id: %s", err)
         return False
 
@@ -2149,3 +2306,16 @@ def _parse_release_date(value: str) -> datetime | None:
         with suppress(ValueError):
             return datetime(year, 1, 1, tzinfo=UTC)
     return None
+
+
+def _get_mp4_image(path: str) -> bytes | None:
+    """Return the first cover image of an MP4 file, or None when it has none or cannot be read."""
+    from mutagen.mp4 import MP4  # noqa: PLC0415
+
+    try:
+        audio = MP4(path)  # type: ignore[no-untyped-call]
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
+        LOGGER.debug("Error reading cover art from %s: %s", path, err)
+        return None
+    covers = audio.tags.get("covr") if audio.tags else None
+    return bytes(covers[0]) if covers else None

@@ -10,17 +10,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
-from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, QueueOption
 from music_assistant_models.errors import (
     InsufficientPermissions,
-    MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
     ResourceBusyError,
+    UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import AudioSource
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
-from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player import PlayerMedia, PlayerSource
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues.constants import DEFAULT_PAUSE_TIMEOUT
@@ -30,6 +30,7 @@ from music_assistant.controllers.streams.announcements import (
     ANNOUNCEMENT_PCM_FORMAT,
     AnnouncementRender,
 )
+from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.plugin import PluginProvider
 from tests.common import as_user, record_lock_waits
 
@@ -227,9 +228,6 @@ async def test_a_member_that_does_not_come_online_is_left_out(
     assert plug.commands == [True]
     await _stop(scenario, group_id)
 
-    if group == "dynamic sync group":
-        # it let go of the member that is unavailable
-        return
     await scenario.switch(plug, False)
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
@@ -313,6 +311,8 @@ async def test_a_stop_of_the_group_calls_off_the_start_that_waits(
     play = await _play(scenario, group_id)
     assert not play.done(), play.exception()
     assert plug.commands == [True]
+    if call_off == "power off":
+        assert _state(scenario, group_id).powered is False
     players, queues = scenario.mass.players, scenario.mass.player_queues
 
     command = await scenario.command(
@@ -829,18 +829,25 @@ async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_m
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
-@pytest.mark.parametrize("after", ["its members played out", "a member plays something else"])
+@pytest.mark.parametrize(
+    ("group", "after"),
+    [
+        ("fixed sync group", "its members played out"),
+        ("fixed sync group", "a member plays something else"),
+        # a universal group whose members played out is idle at once
+        ("universal group", "a member plays something else"),
+    ],
+)
 async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members(
     scenario: Scenario, group: str, after: str
 ) -> None:
     """
     A resume of a group that reads as playing while its queue does not play waits for its members.
 
-    The group plays on Kitchen and Office, without Den. Kitchen and Office play the track
-    out, or Kitchen plays something of its own instead: the group still reads as playing. A
-    resume of its queue starts it: Den's plug is switched on, and the group plays its queue
-    on all three once Den has started up.
+    The group plays on Kitchen and Office, without Den. Kitchen plays something of its own
+    instead, or, for a sync group, Kitchen and Office play the track out: the group still reads
+    as playing. A resume of its queue starts it: Den's plug is switched on, and the group plays
+    its queue on all three once Den has started up.
 
     :param after: What happened to the playback of the group.
     """
@@ -870,32 +877,41 @@ async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_mem
     await _stop(scenario, group_id)
 
 
-async def test_a_universal_group_that_started_without_a_member_waits_for_them_at_its_next_start(
-    scenario: Scenario,
+@pytest.mark.parametrize("group", GROUPS)
+async def test_a_group_none_of_whose_members_can_play_fails_and_waits_for_them_at_its_next_start(
+    scenario: Scenario, group: str
 ) -> None:
     """
-    A universal group that started on no member waits for its members when it is played again.
+    A play of a group none of whose members can play fails, and the next play waits for them.
 
-    Kitchen, Office and Den are switched off and their plugs do not answer: the play starts
-    on no member, and the group reads as playing all the same. The plugs work again and the
-    user plays another track: the plugs are switched on, and the group plays on all three
-    once they have started up.
+    Kitchen, Office and Den are switched off and their plugs do not answer: the play fails, and
+    Downstairs and its queue stay idle with all three as members. The plugs work again and the
+    user plays another track: the plugs are switched on, and the group plays on all three once
+    they have started up.
     """
-    group_id, speakers, player_ids = await _downstairs(
-        scenario, "universal group", "Kitchen", "Office", "Den"
-    )
+    group_id, speakers, player_ids = await _downstairs(scenario, group, "Kitchen", "Office", "Den")
     plugs = [await _switch_off(scenario, speaker) for speaker in speakers]
     controls = [scenario.mass.players.get_player_control(plug.control_id) for plug in plugs]
     power_ons = [control.power_on for control in controls if control is not None]
     for plug in plugs:
         _refuse_to_switch_on(scenario, plug)
-    await scenario.play(group_id)
+    _expect_the_form_without(scenario, group)
+
+    play = await _play(scenario, group_id)
+    with pytest.raises((PlayerUnavailableError, PlayerCommandFailed)):
+        await play
+    await scenario.idle()
+
+    assert [_starts(speaker) for speaker in speakers] == [0, 0, 0]
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    assert list(_state(scenario, group_id).group_members) == player_ids
+    queue = scenario.queue(group_id)
+    assert queue is not None
+    assert queue.state == PlaybackState.IDLE
+
     for control, power_on in zip(controls, power_ons, strict=True):
         assert control is not None
         control.power_on = power_on
-    assert [_starts(speaker) for speaker in speakers] == [0, 0, 0]
-    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
-
     play = await scenario.command(scenario.mass.player_queues.play_media(group_id, OTHER_TRACK_URI))
     await scenario.advance(1)
 
@@ -908,7 +924,6 @@ async def test_a_universal_group_that_started_without_a_member_waits_for_them_at
     await scenario.idle()
 
     assert [_plays_along(scenario, group_id, player_id) for player_id in player_ids] == [True] * 3
-    assert [_starts(speaker) for speaker in speakers] == [1, 1, 1]
     await _stop(scenario, group_id)
 
 
@@ -1249,7 +1264,7 @@ def _live_source(scenario: Scenario, monkeypatch: pytest.MonkeyPatch) -> str:
     provider = MagicMock(spec=PluginProvider, instance_id=instance_id)
     resolve = scenario.mass.players._resolve_audio_source_uri
 
-    async def _resolve(uri: str) -> tuple[AudioSource, PluginProvider] | None:
+    async def _resolve(uri: str) -> tuple[AudioSource, AudioSourceMixin] | None:
         return (source, provider) if uri == SOURCE_URI else await resolve(uri)
 
     monkeypatch.setattr(scenario.mass.players, "_resolve_audio_source_uri", _resolve)
@@ -1280,17 +1295,24 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     scenario: Scenario, group: str, state: str, source: str
 ) -> None:
     """
-    A queue that is selected as the source of a group starts nothing and switches no member on.
+    A queue that does not play starts nothing as the source of a group: no member is switched on.
 
     Den is switched off at its plug, and the group plays on Kitchen and Office or is idle.
-    Its own queue, or the queue of Bedroom, is selected as its source. That only names what
-    the group plays next: Den's plug stays off and nothing waits.
+    Its own queue, or the paused queue of Bedroom, which moves to the group, is selected as its
+    source. Neither starts anything: Den's plug stays off and nothing waits.
 
     :param state: Whether the group plays or is idle.
     :param source: The queue that is selected.
     """
     group_id, _, player_ids, plug = await _group_with_den_switched_off(scenario, group, state)
     bedroom_id = await _bedroom(scenario)
+    queues = scenario.mass.player_queues
+    selected_queue_id = queues.queue_id_for(group_id)
+    if source == "the queue of another player":
+        await scenario.play(bedroom_id)
+        await queues.pause(bedroom_id)
+        await scenario.advance(1)
+        selected_queue_id = queues.queue_id_for(bedroom_id)
 
     select = await scenario.command(
         scenario.mass.players.select_source(
@@ -1301,6 +1323,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
 
     assert select.done()
     await select
+    assert queues.queue_id_for(group_id) == selected_queue_id
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)
@@ -1353,6 +1376,165 @@ async def test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_gro
     await scenario.advance(AUDIO_SOURCE_CLAIM_TIMEOUT)
     await stop
     await scenario.idle()
+
+
+async def test_an_idle_group_offers_the_inputs_of_the_first_member_that_is_on(
+    scenario: Scenario,
+) -> None:
+    """
+    The source menu of an idle sync group follows the member that would lead it.
+
+    Kitchen, the first member, is switched off at its plug, so the menu offers the TV input of
+    Office. Once Kitchen is switched on again and has started up, it offers that of Kitchen.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+
+    def _offered_by() -> list[str | None]:
+        return [x.owner_player_id for x in _state(scenario, group_id).source_list if x.is_input]
+
+    plug = await _switch_off(scenario, kitchen)
+    assert _offered_by() == [office_id]
+    await scenario.switch(plug, True)
+    await _come_back(scenario, kitchen)
+    assert _offered_by() == [kitchen_id]
+
+
+@pytest.mark.parametrize("group", ["dynamic sync group", "fixed sync group"])
+@pytest.mark.parametrize("kitchen_input", ["tv", "line_in"])
+@pytest.mark.parametrize("meanwhile", ["nothing", "its own queue", "the input again"])
+async def test_an_input_selected_on_a_group_is_that_of_the_member_that_offered_it(
+    scenario: Scenario, group: str, kitchen_input: str, meanwhile: str
+) -> None:
+    """
+    An input of an idle sync group plays on the member that offered it, whoever is switched on.
+
+    Kitchen, the first member, is switched off at its plug, so the group offers the TV input of
+    Office. A user without access to Kitchen selects it. Kitchen is switched on for it and could
+    lead the group again, but joins Office, which plays its TV.
+
+    :param kitchen_input: The input that Kitchen has.
+    :param meanwhile: What the user selects on the group while Kitchen starts up.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, group, "Kitchen", "Office"
+    )
+    for speaker, source_id in ((kitchen, kitchen_input), (office, "tv")):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id=source_id, name=source_id, is_input=True)]
+        )
+    plug = await _switch_off(scenario, kitchen)
+    menu = _state(scenario, group_id).source_list
+    assert [(x.id, x.owner_player_id) for x in menu if x.is_input] == [("tv", office_id)]
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    async def _select(source: str | None) -> asyncio.Task[None]:
+        with as_user([group_id, office_id]):
+            return await scenario.command(scenario.mass.players.select_source(group_id, source))
+
+    selects = [await _select("tv")]
+    await scenario.advance(5)
+    if meanwhile != "nothing":
+        selects.append(await _select("tv" if meanwhile == "the input again" else None))
+        await scenario.advance(1)
+    assert not selects[0].done()
+    assert plug.commands == [True]
+    await _come_back(scenario, kitchen)
+    await asyncio.gather(*selects)
+    await scenario.report(office, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+
+    assert office.commands[:2] == [
+        ("set_members", ["sonos_kitchen"], None),
+        ("select_source", "tv"),
+    ]
+    assert kitchen.commands == []
+    assert _state(scenario, kitchen_id).synced_to == office_id
+    assert _state(scenario, group_id).active_source == "tv"
+    await _stop(scenario, group_id)
+
+
+async def test_an_input_is_refused_when_its_member_is_taken_out_meanwhile(
+    scenario: Scenario,
+) -> None:
+    """
+    An input of an idle sync group is refused when the member that offered it is taken out.
+
+    Kitchen, the first member, is switched off at its plug, so the group offers the TV input of
+    Office. The user selects it, and takes Office out while Kitchen starts up. The TV input of
+    Kitchen is not what was selected, so it does not play either.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker in (kitchen, office):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id="tv", name="TV", is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    select = await scenario.command(scenario.mass.players.select_source(group_id, "tv"))
+    await scenario.advance(5)
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_remove=[office_id])
+    await _come_back(scenario, kitchen)
+
+    with pytest.raises(UnsupportedFeaturedException):
+        await select
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [kitchen_id]
+    assert kitchen.commands == []
+    assert office.commands == []
+
+
+@pytest.mark.parametrize("access", [True, False], ids=["access", "no access"])
+async def test_an_input_that_a_power_on_brings_needs_access_to_its_member(
+    scenario: Scenario, access: bool
+) -> None:
+    """
+    An input that a member offers once it started up is refused to a user without access to it.
+
+    Kitchen, the first member of an idle sync group, has a line-in and is switched off at its
+    plug. The menu of the group does not offer that input yet, but a client can name it. Kitchen
+    is switched on and leads the group again. Its line-in plays for a user who may use Kitchen.
+
+    :param access: Whether the user may use Kitchen.
+    """
+    group_id, (kitchen, office), (kitchen_id, office_id) = await _downstairs(
+        scenario, "dynamic sync group", "Kitchen", "Office"
+    )
+    for speaker, source_id in ((kitchen, "line_in"), (office, "tv")):
+        await scenario.report(
+            speaker, source_list=[PlayerSource(id=source_id, name=source_id, is_input=True)]
+        )
+    await _switch_off(scenario, kitchen)
+    for speaker in (kitchen, office):
+        speaker.commands.clear()
+
+    with as_user([group_id, office_id, *([kitchen_id] if access else [])]):
+        select = await scenario.command(scenario.mass.players.select_source(group_id, "line_in"))
+    await scenario.advance(5)
+    await _come_back(scenario, kitchen)
+
+    if access:
+        await select
+        await scenario.report(kitchen, playback_state=PlaybackState.PLAYING)
+        await scenario.idle()
+        assert ("select_source", "line_in") in kitchen.commands
+        await _stop(scenario, group_id)
+        return
+    with pytest.raises(InsufficientPermissions, match="line_in"):
+        await select
+    await scenario.idle()
+    assert kitchen.commands == []
+    assert office.commands == []
 
 
 async def _halted_with_three_tracks(
@@ -1865,7 +2047,7 @@ async def test_a_play_on_a_speaker_that_a_group_took_meanwhile_switches_no_membe
 
     async def _slow_load(item: QueueItem, *args: Any, **kwargs: Any) -> None:
         """Load an item of the queue of Office only once the music is there."""
-        if item.queue_id == office_id:
+        if item.queue_id == queues.queue_id_for(office_id):
             loads.set()
             await loaded.wait()
         await load_item(item, *args, **kwargs)
@@ -1919,7 +2101,8 @@ async def test_a_restart_for_a_changed_setting_switches_no_member_on(
             if entry.requires_reload and entry.options
         )
         value = next(o.value for o in entry.options if o.value != entry.default_value)
-        await scenario.mass.config.save_player_queue_config(group_id, {entry.key: value})
+        queue_id = scenario.mass.player_queues.queue_id_for(group_id)
+        await scenario.mass.config.save_player_queue_config(queue_id, {entry.key: value})
     assert _state(scenario, group_id).playback_state != PlaybackState.PLAYING
     await scenario.advance(CONFIG_CHANGE_RESUME_DELAY + 5)
 
@@ -1955,14 +2138,14 @@ async def test_a_restart_for_changed_dsp_settings_switches_no_member_on(
     control.power_on = power_on
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
 
+    # a group that plays no queue may fail to play again, with or without a member that is
+    # switched off
+    scenario.expect_log("Could not restart playback of Player")
     restart = await scenario.command(players.on_player_dsp_change(group_id))
     await scenario.advance(5)
 
     assert restart.done()
-    with contextlib.suppress(MusicAssistantError):
-        # a group that plays no queue may fail to play again, with or without a member that
-        # is switched off
-        await restart
+    await restart
     assert plug.commands == []
     assert _state(scenario, player_ids[2]).powered is False
     await _stop(scenario, group_id)
@@ -2219,7 +2402,7 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     assert queue is not None
     assert queue.current_item is not None
     if continuation == "music added while idle":
-        queues.mark_item_served(group_id, queue.current_item.queue_item_id)
+        queues.mark_item_served(queue.queue_id, queue.current_item.queue_item_id)
         await scenario.report(
             kitchen, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time()
         )
@@ -2250,6 +2433,11 @@ async def test_a_queue_that_the_server_plays_on_switches_no_member_on(
     await scenario.advance(SETTLE_SECONDS + 2)
 
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    assert [_plays_along(scenario, group_id, player_id) for player_id in player_ids] == [
+        True,
+        True,
+        False,
+    ]
     assert queue.current_index == 1
     assert _starts(kitchen) == 1
     assert plug.commands == []
@@ -2384,7 +2572,7 @@ async def test_a_new_start_after_a_stop_waits_for_what_is_left_of_the_startup(
 
 
 async def _paused_without_den(
-    scenario: Scenario,
+    scenario: Scenario, can_pause: bool = True
 ) -> tuple[str, list[FakeProtocol], list[str], FakePowerControl]:
     """
     Let the sync group Downstairs be paused on Kitchen and Office, with Den switched off.
@@ -2394,9 +2582,16 @@ async def _paused_without_den(
     to start up, and the queue has the default pause timeout. Two seconds have passed since
     the pause.
 
+    :param can_pause: Whether the speakers have a pause of their own; without one the pause
+        stops them, and the group shows the pause until the pause timeout.
     :return: The id of the group, the speakers, the ids of their players and the plug of Den.
     """
     group_id, speakers, player_ids, plug = await _playing_without_den(scenario, "fixed sync group")
+    if not can_pause:
+        for speaker in speakers:
+            await scenario.report(
+                speaker, supported_features=speaker.supported_features - {PlayerFeature.PAUSE}
+            )
     await _halt(scenario, group_id, "paused")
     assert _state(scenario, group_id).playback_state == PlaybackState.PAUSED
     for speaker in speakers:
@@ -2404,8 +2599,9 @@ async def _paused_without_den(
     return group_id, speakers, player_ids, plug
 
 
+@pytest.mark.parametrize("can_pause", [True, False], ids=["has a pause", "stops to pause"])
 async def test_a_play_of_a_paused_group_that_waits_for_a_member_outlasts_the_pause_timeout(
-    scenario: Scenario,
+    scenario: Scenario, can_pause: bool
 ) -> None:
     """
     A play of a paused group waits for its member past the pause timeout, and then starts.
@@ -2415,8 +2611,10 @@ async def test_a_play_of_a_paused_group_that_waits_for_a_member_outlasts_the_pau
     takes longer than what is left of the pause timeout. The group is not stopped when that
     timeout ends: it stays paused and the play keeps waiting. Once Den has started up the
     group starts once, on all three, and it is not stopped afterwards either.
+
+    :param can_pause: Whether the speakers have a pause of their own.
     """
-    group_id, speakers, player_ids, plug = await _paused_without_den(scenario)
+    group_id, speakers, player_ids, plug = await _paused_without_den(scenario, can_pause)
     await scenario.advance(8)
 
     play = await scenario.command(scenario.mass.players.cmd_play(group_id))
@@ -2439,8 +2637,9 @@ async def test_a_play_of_a_paused_group_that_waits_for_a_member_outlasts_the_pau
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("can_pause", [True, False], ids=["has a pause", "stops to pause"])
 async def test_a_paused_group_that_nobody_plays_is_stopped_at_the_pause_timeout(
-    scenario: Scenario,
+    scenario: Scenario, can_pause: bool
 ) -> None:
     """
     A paused group that gets no play is stopped when the pause timeout ends.
@@ -2448,8 +2647,10 @@ async def test_a_paused_group_that_nobody_plays_is_stopped_at_the_pause_timeout(
     The sync group is paused on Kitchen and Office, without Den. Nobody plays it: it is
     still paused a second before the pause timeout ends and stopped after it, and Den's plug
     stays off.
+
+    :param can_pause: Whether the speakers have a pause of their own.
     """
-    group_id, _, _, plug = await _paused_without_den(scenario)
+    group_id, _, _, plug = await _paused_without_den(scenario, can_pause)
 
     await scenario.advance(DEFAULT_PAUSE_TIMEOUT - 3)
     assert _state(scenario, group_id).playback_state == PlaybackState.PAUSED
@@ -2512,7 +2713,7 @@ async def _rendered_clip(render: AnnouncementRender) -> None:
 
 
 async def _announce(
-    scenario: Scenario, player_id: str, group_id: str, speakers: list[FakeProtocol]
+    scenario: Scenario, player_id: str, group_id: str | None, speakers: list[FakeProtocol]
 ) -> None:
     """
     Play an announcement on a player with the real controller, and let the clip play out.
@@ -2521,7 +2722,7 @@ async def _announce(
     it was told to play while the announcement of the group or of the player runs.
 
     :param player_id: The player the announcement is sent to.
-    :param group_id: The group player of the speakers.
+    :param group_id: The group player of the speakers, None when they have none.
     :param speakers: The speakers that may play the clip.
     """
 
@@ -2530,7 +2731,7 @@ async def _announce(
 
         async def _play(media: PlayerMedia) -> None:
             await play_media(media)
-            group = scenario.mass.players.get_player(group_id)
+            group = scenario.mass.players.get_player(group_id) if group_id else None
             if media.media_type == MediaType.ANNOUNCEMENT or (
                 group is not None and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
             ):
@@ -2584,10 +2785,27 @@ async def test_an_announcement_to_a_group_switches_no_member_on(
         await scenario.advance(1)
         await pause
 
+    kitchen, office = speakers[:2]
+    kitchen.commands.clear()
+    office.commands.clear()
+
     await _announce(scenario, group_id, group_id, speakers)
 
     assert plug.commands == []
     assert den.commands == []
+    plays_on = before == "playing"
+    if GROUPS[group][0] == "sync_group":
+        # Kitchen leads: it plays the clip with Office in its group, then the track it played
+        played = [
+            command[1].media_type for command in kitchen.commands if command[0] == "play_media"
+        ]
+        assert played == [MediaType.ANNOUNCEMENT, *([MediaType.TRACK] if plays_on else [])]
+        assert _starts(office) == 0
+        clip_at = [command[0] for command in kitchen.commands].index("play_media")
+        assert ("set_members", ["sonos_office"], None) in kitchen.commands[:clip_at]
+    else:
+        # each member plays the stream of the group: the clip, then what the group played
+        assert [_starts(kitchen), _starts(office)] == [2 if plays_on else 1] * 2
     await _stop(scenario, group_id)
 
 
@@ -2637,10 +2855,10 @@ async def test_media_that_is_only_added_by_default_switches_nothing_on(
     :param target: Whether the request names Den or its group.
     :param default: The user's default option for tracks.
     """
-    await scenario.mass.config.save_core_config(
-        "player_queues", {"default_enqueue_option_track": default}
+    # Add and Next can be stored defaults but are not offered for new selections.
+    scenario.mass.config.set_raw_core_config_value(
+        "player_queues", "default_enqueue_option_track", default
     )
-    await scenario.settle()
     group_id, speakers, player_ids = await _downstairs(
         scenario, "universal group", "Kitchen", "Den"
     )

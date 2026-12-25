@@ -41,6 +41,7 @@
     "music_quiz_answer_duration_max": "The answer duration must be at most {0} seconds.",
     "music_quiz_source_required": "At least one source is required.",
     "music_quiz_sources_unavailable": "None of the configured sources could be loaded.",
+    "music_quiz_sources_not_shared": "None of the selected music is on a music source shared with Everyone, including guests.",
     "music_quiz_source_count_max": "Music Quiz supports at most {0} sources.",
     "music_quiz_invalid_difficulty": "The selected difficulty is not valid.",
     "music_quiz_invalid_language": "The selected Trivia language is not valid.",
@@ -56,6 +57,10 @@
     "music_quiz_unknown_quiz_type": "This quiz type is not available.",
     "music_quiz_unknown_player": "This Music Quiz player is not in the game.",
     "music_quiz_unknown_suggestion": "This answer option is not available.",
-    "music_quiz_invalid_answer": "This answer is not valid for the current game."
+    "music_quiz_invalid_answer": "This answer is not valid for the current game.",
+    "music_quiz_too_many_attempts": "You used all your guesses for this round.",
+    "music_quiz_guess_too_fast": "Please wait a moment before guessing again.",
+    "music_quiz_invalid_hint_speed": "The selected hint speed is not valid.",
+    "music_quiz_invalid_typo_tolerance": "The selected typo tolerance is not valid."
   }
 }

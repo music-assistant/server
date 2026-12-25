@@ -14,9 +14,11 @@ from aiosonos.const import GroupCoordinatorChangedEvent, SessionErrorEvent
 from aiosonos.exceptions import FailedCommand
 from music_assistant_models.enums import MediaType, PlaybackState
 
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.models.player import Player
 from music_assistant.providers.sonos import player as player_module
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from aiosonos.api.models import GroupCoordinatorChanged, SessionError
@@ -84,13 +86,12 @@ class _Household:
         self.scheduled: list[Coroutine[Any, Any, None]] = []
         self.task_ids: list[str] = []
         self.listeners: list[Callable[..., None]] = []
+        # Office's queue, which goes to the new coordinator with the music
         self.queue = MagicMock()
         self.queue.state = PlaybackState.IDLE
-        # the new coordinator's queue once the queue was transferred to it
-        self.target_queue = MagicMock()
-        self.target_queue.current_item.queue_item_id = "track0"
-        self.target_queue.current_item.media_type = MediaType.TRACK
-        self.target_queue.resume_pos = 25.4
+        self.queue.current_item.queue_item_id = "track0"
+        self.queue.current_item.media_type = MediaType.TRACK
+        self.queue.resume_pos = 25.4
 
         def _create_task(coro: Coroutine[Any, Any, None], **kwargs: Any) -> MagicMock:
             self.scheduled.append(coro)
@@ -101,15 +102,27 @@ class _Household:
             self.listeners.append(callback)
             return MagicMock()
 
+        async def _transfer_queue(source_queue_id: str, target_queue_id: str, **_: object) -> None:
+            # a move swaps the queues of the two players
+            queues = self.mass.player_queues
+            source_player_id = queues.player_id_for(source_queue_id)
+            queues._bind_queue_id(queues.player_id_for(target_queue_id), source_queue_id)
+            queues._bind_queue_id(source_player_id, target_queue_id)
+
         self.mass.create_task.side_effect = _create_task
         self.mass.subscribe.side_effect = _subscribe
         self.mass.player_queues.get.side_effect = {
             OFFICE_QUEUE: self.queue,
             SYNC_GROUP: self.queue,
-            BATHROOM_QUEUE: self.target_queue,
+            # Bathroom's own queue, which the move gives to Office emptied
+            BATHROOM_QUEUE: MagicMock(current_item=None),
         }.get
-        self.mass.player_queues.transfer_queue = AsyncMock()
+        self.mass.player_queues.transfer_queue = AsyncMock(side_effect=_transfer_queue)
         self.mass.player_queues.play_index = AsyncMock()
+        use_queue_id_binding(self.mass.player_queues)
+        # a track not served in parts: the new coordinator can not play it on by itself, so
+        # the queue is loaded there again
+        self.mass.streams.serves_in_parts.return_value = False
         self.office = self._player(OFFICE, OFFICE_QUEUE, _subscribe)
         self.office.cloud_queue_id = OFFICE_QUEUE
         self.bathroom = self._player(BATHROOM, BATHROOM_QUEUE, _subscribe)
@@ -124,6 +137,7 @@ class _Household:
     ) -> SonosPlayer:
         """Create a connected SonosPlayer with a mocked client, attached to a player."""
         player = SonosPlayer.__new__(SonosPlayer)
+        player._stream_position = StreamPositionCounter()
         player.mass = self.mass
         player._provider = MagicMock(get_protocol=player.mass.players.get_protocol)
         player.logger = logging.getLogger("test.sonos.player")
@@ -135,15 +149,25 @@ class _Household:
         player._config.name = None
         player.connected = True
         player.cloud_queue_id = None
+        player.cloud_queue_path_tag = None
+        player._loaded_session_id = None
+        player._renders_group_queue = False
         player._flow_queue_id = None
+        player._flow_media = None
+        player.cloud_queue_version = 1.0
         player.cloud_queue_item_generation = 1
         player._window_item_ids = {}
+        player._window_open_end = None
         player._served_bindings = {}
         player._evicted_cloud_queue = None
         player._queue_session_id = "session1"
         player._hand_over_tasks = set()
+        player._stepping_out = False
+        player._taken_over_item_id = None
         player.client = MagicMock()
         player.client.subscribe.side_effect = subscribe
+        # what a speaker that is asked for its groups answers is not read here
+        player.client.api.groups.get_groups = AsyncMock()
         group = player.client.player.group
         # the group it coordinates plays the moved copy of our queue, not a session of its own
         group.active_service = MusicService.MUSIC_ASSISTANT
@@ -195,7 +219,7 @@ async def test_a_moved_group_hands_our_queue_to_the_new_coordinator() -> None:
     home.transfer.assert_awaited_once_with(OFFICE_QUEUE, BATHROOM_QUEUE, auto_play=False)
     # started at the transferred position: core's resume would read the clock of the new
     # coordinator's queue, which reads as playing while its speaker plays the moved copy
-    home.play_index.assert_awaited_once_with(BATHROOM_QUEUE, "track0", 25)
+    home.play_index.assert_awaited_once_with(OFFICE_QUEUE, "track0", 25)
     cast("AsyncMock", home.bathroom.stop).assert_not_awaited()
     assert home.office.cloud_queue_id is None
 
@@ -218,19 +242,19 @@ async def test_a_paused_group_hands_over_its_queue_without_playing() -> None:
 async def test_a_moved_radio_stream_starts_from_the_live_edge() -> None:
     """A radio stream cannot be started part way in, as core's resume knows too."""
     home = _Household()
-    home.target_queue.current_item.media_type = MediaType.RADIO
+    home.queue.current_item.media_type = MediaType.RADIO
 
     home.office._on_group_coordinator_changed(_moved())
     await home.scheduled.pop()
 
-    home.play_index.assert_awaited_once_with(BATHROOM_QUEUE, "track0", 0)
+    home.play_index.assert_awaited_once_with(OFFICE_QUEUE, "track0", 0)
 
 
 @pytest.mark.asyncio
 async def test_a_transferred_queue_without_a_current_item_is_not_started() -> None:
     """A queue that moved without a current item has nothing to start."""
     home = _Household()
-    home.target_queue.current_item = None
+    home.queue.current_item = None
 
     home.office._on_group_coordinator_changed(_moved())
     await home.scheduled.pop()
@@ -253,6 +277,28 @@ async def test_the_hand_over_waits_for_the_new_coordinator_to_report_the_role() 
     home.report_coordinator(True)
     home.deliver()
     await hand_over
+
+    home.transfer.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.asyncio
+async def test_a_new_coordinator_that_does_not_report_the_role_by_itself_is_asked() -> None:
+    """The groups event of the new coordinator can be seconds late, so its groups are asked for."""
+    home = _Household()
+    home.report_coordinator(False)
+
+    async def _answer(*_args: object, **_kwargs: object) -> MagicMock:
+        # its connection learns of the role from the answer
+        home.report_coordinator(True)
+        home.deliver()
+        return MagicMock()
+
+    cast("MagicMock", home.bathroom.client).api.groups.get_groups.side_effect = _answer
+
+    with patch.object(player_module, "MOVED_GROUP_TIMEOUT", 1):
+        home.office._on_group_coordinator_changed(_moved())
+        await home.scheduled.pop()
 
     home.transfer.assert_awaited_once()
 
@@ -420,7 +466,10 @@ async def test_a_moved_group_of_a_group_players_queue_stops_playback() -> None:
     """Only a player's own queue is handed over; a group player's stops, as core dissolves it."""
     home = _Household()
     home.office.cloud_queue_id = SYNC_GROUP
+    home.office._renders_group_queue = True
     home.serve(f"mass:{SYNC_GROUP}")
+    # no track the speaker that took over plays on by itself: it is not served as a file
+    home.mass.streams.serves_in_parts.return_value = False
     # the group player's queue does not follow this player's report
     home.queue.state = PlaybackState.PLAYING
 
@@ -576,6 +625,48 @@ def test_a_move_long_after_an_eviction_is_left_alone() -> None:
     home.office._on_group_coordinator_changed(_moved())
 
     assert home.scheduled == []
+
+
+@pytest.mark.parametrize(
+    ("state", "plays_on"),
+    [
+        ("plays its own queue", True),
+        ("plays the queue as one stream", False),
+        ("plays a queue that is not its player's own", False),
+        ("released its queue on an eviction just before", False),
+        ("loads its queue again", False),
+    ],
+)
+def test_only_an_own_queue_the_new_coordinator_holds_plays_on_without_a_reload(
+    monkeypatch: pytest.MonkeyPatch, state: str, plays_on: bool
+) -> None:
+    """Only the player's own queue, loaded and named by the group, is handed over at the move."""
+    monkeypatch.setattr(SonosPlayer, "flow_mode", property(lambda _self: False))
+    home = _Household()
+    # the group plays an item of the current load, served in parts
+    home.mass.streams.serves_in_parts.return_value = True
+    group = cast("MagicMock", home.office.client).player.group
+    group.playback_item_id = "track0@1"
+    group.playback_metadata = {"currentItem": {"id": "track0@1"}}
+    if state == "plays the queue as one stream":
+        home.office.cloud_queue_id = None
+        home.office._flow_queue_id = OFFICE_QUEUE
+    elif state == "plays a queue that is not its player's own":
+        home.office.cloud_queue_id = SYNC_GROUP
+    elif state == "released its queue on an eviction just before":
+        home.office._on_session_error(_evicted())
+    elif state == "loads its queue again":
+        # what play_media does first: the group still names the item of the load it replaces
+        home.office.cloud_queue_item_generation += 1
+
+    home.office._on_group_coordinator_changed(_moved())
+    for coro in home.scheduled:
+        coro.close()
+
+    assert len(home.scheduled) == 1
+    # the speaker asks the new coordinator for the rest of the track at once
+    assert home.office._stepping_out is plays_on
+    assert (home.bathroom.cloud_queue_id is not None) is plays_on
 
 
 def test_a_move_to_a_speaker_waiting_for_its_player_is_only_logged() -> None:

@@ -242,3 +242,44 @@ async def test_completed_sync_without_a_reported_change_does_not_check_the_libra
 
     provider._plex_server.query.assert_not_called()
     provider.mass.music.start_sync.assert_not_awaited()
+
+
+async def test_hub_rows_are_refreshed_once_the_change_is_synced() -> None:
+    """The hub rows are cached for hours and would otherwise miss the change."""
+    provider = _make_provider(content_changed_at="101")
+    provider._content_changed_at = "100"
+    provider._schedule_recommendation_refresh = MagicMock()
+
+    await provider._sync_if_library_changed()
+
+    provider._schedule_recommendation_refresh.assert_not_called()
+
+    await provider._on_music_sync_completed(MagicMock())
+    await provider._on_music_sync_completed(MagicMock())
+
+    provider._schedule_recommendation_refresh.assert_called_once()
+
+
+async def test_hub_rows_are_kept_after_a_sync_without_a_change() -> None:
+    """A scheduled or manual sync says nothing about the hub rows having changed."""
+    provider = _make_provider()
+    provider._schedule_recommendation_refresh = MagicMock()
+
+    await provider._on_music_sync_completed(MagicMock())
+
+    provider._schedule_recommendation_refresh.assert_not_called()
+
+
+async def test_hub_rows_are_refreshed_after_a_change_made_during_a_sync() -> None:
+    """A change held back by a running sync still refreshes the rows once that sync ends."""
+    provider = _make_provider(content_changed_at="101")
+    provider._content_changed_at = "100"
+    provider._schedule_recommendation_refresh = MagicMock()
+    provider.mass.music.active_sync_tasks = [_sync_task("plex_instance_1")]
+
+    await provider._sync_if_library_changed()
+    provider.mass.music.active_sync_tasks = []
+    await provider._on_music_sync_completed(MagicMock())
+
+    provider._schedule_recommendation_refresh.assert_called_once()
+    provider.mass.music.start_sync.assert_awaited_once_with(providers=["plex_instance_1"])

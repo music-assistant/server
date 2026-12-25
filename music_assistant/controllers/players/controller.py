@@ -23,7 +23,7 @@ The controller is composed of one mixin per concern, over the registry in base.p
 - config_changes.py: what a changed player, protocol or DSP config does
 - locks.py: the player command locks
 - playback.py, outputs.py, audio_sources.py, power.py, volume.py, group_commands.py,
-  sleep_timer.py and announcements.py: the player commands
+  multi_channel.py, sleep_timer.py and announcements.py: the player commands
 """
 
 from __future__ import annotations
@@ -42,17 +42,23 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_VOLUME_STEP,
 )
-from music_assistant.helpers.plugin_engines import create_tts_engine_config_entries
+from music_assistant.helpers.plugin_engines import (
+    EngineKind,
+    EngineSetting,
+    create_tts_engine_config_entries,
+)
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .announcements import AnnouncementsMixin
-from .audio_sources import AudioSourceMixin, AudioSourceSession
+from .audio_source_sessions import AudioSourceSessions
+from .audio_sources import PlayerAudioSourcesMixin
 from .config_changes import ConfigChangesMixin
 from .group_commands import GroupCommandsMixin
 from .lifecycle import PlayerLifecycleMixin, _Attach
 from .locks import PlayerLocksMixin
 from .merging import PlayerMergingMixin
+from .multi_channel import MultiChannelCommandsMixin
 from .outputs import OutputsMixin
 from .playback import PlaybackMixin
 from .power import PowerMixin, _PowerOnWait
@@ -80,16 +86,18 @@ class PlayerController(
     PlayerLocksMixin,
     PlaybackMixin,
     OutputsMixin,
-    AudioSourceMixin,
+    PlayerAudioSourcesMixin,
     PowerMixin,
     VolumeMixin,
     GroupCommandsMixin,
+    MultiChannelCommandsMixin,
     SleepTimerMixin,
     AnnouncementsMixin,
 ):
     """Controller holding all logic to control the players it owns."""
 
     domain: str = "players"
+    engine_settings = (EngineSetting(EngineKind.SPEECH, CONF_ANNOUNCE_TTS_ENGINE),)
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize core controller."""
@@ -105,6 +113,9 @@ class PlayerController(
         )
         # the attach that is setting up a protocol, by protocol id
         self._attaching: dict[str, _Attach] = {}
+        # a token per registered protocol id that an unregister takes away: a registration
+        # that waits for the register lock is called off when its token is gone
+        self._registration_tokens: dict[str, object] = {}
         # the ids of the players that are being removed, which no protocol attaches to
         self._removing: set[str] = set()
         # when each player provider was last loaded (monotonic), by instance id
@@ -134,8 +145,11 @@ class PlayerController(
         self._register_lock = asyncio.Lock()
         # the end of the wait of every held protocol whose identifiers may still arrive
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
-        # Live external AudioSource playing on a player, keyed on player_id
-        self._source_sessions: dict[str, AudioSourceSession] = {}
+        # the live external AudioSource playing on each player
+        self.audio_sources = AudioSourceSessions(mass)
+        self._dsp_restarted_at: dict[str, float] = {}
+        # what waits for the follow-up of a DSP change made during a restart, by player id
+        self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}
         # the wait of each command for the switched-off members of a player, with the id
         # of that player and of those members: cancelling it calls the wait off
         self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}
@@ -244,11 +258,9 @@ class PlayerController(
 
     @property
     def providers(self) -> list[PlayerProvider]:
-        """Return all loaded/running MusicProviders."""
+        """Return all loaded/running PlayerProviders."""
         return cast("list[PlayerProvider]", self.mass.get_providers(ProviderType.PLAYER))
 
     def __iter__(self) -> Iterator[Player]:
         """Iterate over all players."""
         return iter(self._players.values())
-
-    # Protocol linking methods are provided by ProtocolLinkingMixin (protocol_linking.py)

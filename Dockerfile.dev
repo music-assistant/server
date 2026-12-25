@@ -2,7 +2,8 @@
 #
 # Development image, for developers only: the nightly server image + the tooling to run the
 # server from a branch, PR or fork, the frontend from a branch and providers from their own
-# repository (see the development image section of DEVELOPMENT.md)
+# repository, see:
+# https://contributors.music-assistant.io/server/test/#try-a-branch-or-pull-request-without-a-development-setup
 #
 ARG BASE_IMAGE=ghcr.io/music-assistant/server:nightly
 FROM $BASE_IMAGE

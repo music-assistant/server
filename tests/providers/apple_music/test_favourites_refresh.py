@@ -11,7 +11,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import RetriesExhausted
 
 from music_assistant.models.music_provider import MusicProvider, NothingToSync
-from music_assistant.providers.apple_music.constants import LIBRARY_FULL_SYNC_INTERVAL
+from music_assistant.providers.apple_music.constants import FAVOURITES_MARKER_KEY
 from music_assistant.providers.apple_music.library import AppleMusicLibraryManager
 from music_assistant.providers.apple_music.provider import AppleMusicProvider
 
@@ -19,31 +19,54 @@ MARKER = "10|abc"
 
 
 def _provider(
-    state: dict[str, object], favourites: str
+    media_type: MediaType, stored_favourites: str | None, favourites: str | Exception
 ) -> tuple[AppleMusicProvider, AsyncMock, AsyncMock]:
-    """Return a bare provider plus its cache.set and refresh_favourites mocks."""
+    """Return a bare provider with an unchanged library, plus its cache.set and refresh mocks."""
     cache_set = AsyncMock()
     refresh = AsyncMock()
+    # an album marker carries the album tracks setting
+    stored_marker = f"{MARKER}|False" if media_type == MediaType.ALBUM else MARKER
+    cache = {
+        f"library_sync_state.{media_type.value}": {
+            "marker": stored_marker,
+            "full_sync_at": time.time(),
+        },
+        FAVOURITES_MARKER_KEY: stored_favourites,
+    }
     provider = object.__new__(AppleMusicProvider)
-    provider.mass = MagicMock(cache=Mock(get=AsyncMock(return_value=state), set=cache_set))
+    provider.mass = MagicMock(
+        cache=Mock(
+            get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)),
+            set=cache_set,
+            delete=AsyncMock(),
+        )
+    )
     provider.logger = MagicMock()
+    provider.library_sync_album_tracks_enabled = Mock(  # type: ignore[method-assign]
+        return_value=False
+    )
+    favourites_mock = (
+        AsyncMock(side_effect=favourites)
+        if isinstance(favourites, Exception)
+        else AsyncMock(return_value=favourites)
+    )
     provider.library_manager = Mock(
         get_sync_marker=AsyncMock(return_value=MARKER),
-        get_favourites_marker=AsyncMock(return_value=favourites),
+        get_favourites_marker=favourites_mock,
         refresh_favourites=refresh,
     )
     return provider, cache_set, refresh
 
 
 @contextmanager
-def _patched() -> Iterator[AsyncMock]:
+def _patched(user_id: str | None = None) -> Iterator[AsyncMock]:
     super_sync = AsyncMock()
     with (
-        patch.object(MusicProvider, "sync_library", super_sync),
+        patch.object(MusicProvider, "_run_library_sync", super_sync),
         patch.object(AppleMusicProvider, "instance_id", "apple_music--test"),
         patch(
-            "music_assistant.providers.apple_music.provider.get_current_task",
-            return_value=Mock(last_run_user_id=None),
+            "music_assistant.models.music_provider.get_current_task",
+            return_value=Mock(last_run_user_id=user_id),
         ),
     ):
         yield super_sync
@@ -68,24 +91,47 @@ async def test_favourites_marker_takes_automatic_playlists() -> None:
 
 
 async def test_moved_favourites_refresh_tracks_on_skip() -> None:
-    """A moved favourites marker refreshes track ratings and stores it, keeping full_sync_at."""
-    full_sync_at = time.time()
-    state = {"marker": MARKER, "full_sync_at": full_sync_at, "favourites": "old"}
-    provider, cache_set, refresh = _provider(state, "new")
+    """A moved favourites marker refreshes track ratings and stores only the new marker."""
+    provider, cache_set, refresh = _provider(MediaType.TRACK, "old", "new")
     with _patched() as super_sync, pytest.raises(NothingToSync):
         await provider.sync_library(MediaType.TRACK)
     super_sync.assert_not_awaited()
     refresh.assert_awaited_once_with(MediaType.TRACK)
     cache_set.assert_awaited_once()
     kwargs = cache_set.call_args.kwargs
-    assert kwargs["data"] == {"marker": MARKER, "full_sync_at": full_sync_at, "favourites": "new"}
-    assert kwargs["expiration"] == LIBRARY_FULL_SYNC_INTERVAL
+    assert kwargs["key"] == FAVOURITES_MARKER_KEY
+    assert kwargs["data"] == "new"
+
+
+@pytest.mark.parametrize("stored_favourites", ["old", None])
+async def test_failed_favourites_check_refreshes_tracks_on_skip(
+    stored_favourites: str | None,
+) -> None:
+    """A failing favourites check refreshes track ratings on a skip and stores no marker."""
+    provider, cache_set, refresh = _provider(
+        MediaType.TRACK, stored_favourites, RetriesExhausted("throttled")
+    )
+    with _patched() as super_sync, pytest.raises(NothingToSync):
+        await provider.sync_library(MediaType.TRACK)
+    super_sync.assert_not_awaited()
+    refresh.assert_awaited_once_with(MediaType.TRACK)
+    cache_set.assert_not_awaited()
+
+
+async def test_full_track_sync_stores_favourites_marker() -> None:
+    """A full track sync stores the favourites marker read before it."""
+    provider, cache_set, _ = _provider(MediaType.TRACK, "old", "new")
+    with _patched(user_id="user") as super_sync:
+        await provider.sync_library(MediaType.TRACK)
+    super_sync.assert_awaited_once_with(MediaType.TRACK)
+    assert {c.kwargs["key"]: c.kwargs["data"] for c in cache_set.await_args_list}[
+        FAVOURITES_MARKER_KEY
+    ] == "new"
 
 
 async def test_unchanged_favourites_skip_without_refresh() -> None:
     """An unchanged favourites marker refreshes nothing and writes no cache."""
-    state = {"marker": MARKER, "full_sync_at": time.time(), "favourites": "same"}
-    provider, cache_set, refresh = _provider(state, "same")
+    provider, cache_set, refresh = _provider(MediaType.TRACK, "same", "same")
     with _patched(), pytest.raises(NothingToSync):
         await provider.sync_library(MediaType.TRACK)
     refresh.assert_not_awaited()
@@ -94,7 +140,7 @@ async def test_unchanged_favourites_skip_without_refresh() -> None:
 
 async def test_skipped_album_check_refreshes_ratings() -> None:
     """A skipped album check refreshes the album ratings."""
-    provider, _, refresh = _provider({"marker": MARKER, "full_sync_at": time.time()}, "")
+    provider, _, refresh = _provider(MediaType.ALBUM, None, "")
     with _patched(), pytest.raises(NothingToSync):
         await provider.sync_library(MediaType.ALBUM)
     refresh.assert_awaited_once_with(MediaType.ALBUM)
@@ -102,8 +148,7 @@ async def test_skipped_album_check_refreshes_ratings() -> None:
 
 async def test_failed_refresh_still_skips() -> None:
     """A failed refresh keeps the skip and stores nothing, so the next check retries."""
-    state = {"marker": MARKER, "full_sync_at": time.time(), "favourites": "old"}
-    provider, cache_set, refresh = _provider(state, "new")
+    provider, cache_set, refresh = _provider(MediaType.TRACK, "old", "new")
     refresh.side_effect = RetriesExhausted("throttled")
     with _patched(), pytest.raises(NothingToSync):
         await provider.sync_library(MediaType.TRACK)

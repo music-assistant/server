@@ -253,9 +253,7 @@ def _with_musicbrainz(
         if error is not None
         else lambda artist, track: (name_years or {}).get((artist, track))
     )
-    mass.get_provider = MagicMock(
-        side_effect=lambda domain: provider if domain == "musicbrainz" else None
-    )
+    mass.metadata.musicbrainz = provider
     return provider
 
 
@@ -1036,7 +1034,7 @@ async def test_library_years_are_kept_without_musicbrainz() -> None:
         _with_isrc(_track("two", "Genesis", "Justice", album_year=2007), "ISRC-TWO"),
     ]
     quiz, mass = _quiz(tracks)
-    mass.get_provider = MagicMock(return_value=None)
+    mass.metadata.musicbrainz = None
 
     await quiz.initialize()
     game_round = await _prepare_round_with_tracks(quiz, tracks)

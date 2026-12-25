@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -292,6 +293,43 @@ async def test_serialize_twice_hashes_once_and_persists_once(
     assert sorted(persist_calls) == expected_ids
 
 
+async def test_proxy_id_only_for_images_the_server_can_serve(
+    metadata_controller: MetaDataController, tmp_path: Path
+) -> None:
+    """A local image gets a proxy_id only while its provider is loaded and available."""
+    loaded = _fake_image_provider("filesystem_local--loaded", str(tmp_path / "cover.jpg"))
+    unavailable = _fake_image_provider("filesystem_local--down", str(tmp_path / "cover.jpg"))
+    unavailable.available = False
+    metadata_controller.mass._providers[loaded.instance_id] = loaded
+    metadata_controller.mass._providers[unavailable.instance_id] = unavailable
+    images = {
+        "loaded": MediaItemImage(type=ImageType.THUMB, path="a.jpg", provider=loaded.instance_id),
+        "unavailable": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider=unavailable.instance_id
+        ),
+        "not_loaded": MediaItemImage(
+            type=ImageType.THUMB, path="a.jpg", provider="filesystem_local--gone"
+        ),
+        "remote": MediaItemImage(
+            type=ImageType.THUMB,
+            path="https://example.com/a.jpg",
+            provider="filesystem_local--gone",
+            remotely_accessible=True,
+        ),
+    }
+    token = IMAGE_PROXY_ID_RESOLVER.set(metadata_controller.get_image_proxy_id)
+    try:
+        proxy_ids = {key: image.to_dict()["proxy_id"] for key, image in images.items()}
+    finally:
+        IMAGE_PROXY_ID_RESOLVER.reset(token)
+    assert proxy_ids == {
+        "loaded": create_thumb_hash(loaded.instance_id, "a.jpg"),
+        "unavailable": None,
+        "not_loaded": None,
+        "remote": create_thumb_hash("filesystem_local--gone", "https://example.com/a.jpg"),
+    }
+
+
 async def test_persist_skipped_when_row_already_fresh(
     metadata_controller: MetaDataController, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -530,6 +568,29 @@ def test_is_svg_data() -> None:
     assert not is_svg_data(b'<?xml version="1.0"?><rss></rss>')
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"\xef\xbb\xbf<?xml version='1.0'?>\n<!-- logo -->\n<svg viewBox='0 0 1 1'/>", True),
+        (b'<!DOCTYPE svg [\n<!ENTITY ns "http://www.w3.org/2000/svg">\n]>\n<svg>', True),
+        (b"<!DOCTYPE html><html><head><svg></svg>", False),
+        (b"<!-- icon --><html><svg></svg>", False),
+        (b"<svgfoo></svgfoo>", False),
+    ],
+)
+def test_is_svg_data_requires_an_svg_root(data: bytes, expected: bool) -> None:
+    """Only a document whose root element is <svg> counts as SVG data."""
+    assert is_svg_data(data) is expected
+
+
+@pytest.mark.parametrize("data", [b"<!---->" * 146, b"<!--" + b"a" * 5000])
+def test_is_svg_data_is_fast_on_adversarial_prologs(data: bytes) -> None:
+    """A prolog that never reaches an <svg> root is rejected without backtracking."""
+    start = time.perf_counter()
+    assert not is_svg_data(data)
+    assert time.perf_counter() - start < 0.5
+
+
 def test_detect_image_content_format() -> None:
     """Image format is sniffed from leading magic bytes (png/jpg/svg)."""
     assert detect_image_content_format(b"\x89PNG\r\n\x1a\n....") == "png"
@@ -605,6 +666,30 @@ async def test_serve_thumbnail_sets_csp_for_svg(
     jpg_resp = await metadata_controller._serve_thumbnail("p", "builtin", 256, "jpeg")
     assert "Content-Security-Policy" not in jpg_resp.headers
     assert "X-Content-Type-Options" not in jpg_resp.headers
+
+
+async def test_serve_thumbnail_svg_only_serves_svg_data(
+    metadata_controller: MetaDataController, tmp_path: Any
+) -> None:
+    """An svg request serves the source only when it really is an SVG image."""
+    mass = metadata_controller.mass
+    source_path = tmp_path / "source"
+    provider = _fake_image_provider("filesystem_local--svg12345", str(source_path))
+    mass._providers[provider.instance_id] = provider
+
+    svg_data = b'\xef\xbb\xbf<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    source_path.write_bytes(svg_data)
+    resp = await metadata_controller._serve_thumbnail("logo.svg", provider.instance_id, 0, "svg")
+    assert resp.status == 200
+    assert resp.body == svg_data
+
+    for path, not_svg in (
+        ("data.svg", b'{"not": "an image"}'),
+        ("page.svg", b"<!DOCTYPE html><html><svg></svg></html>"),
+    ):
+        source_path.write_bytes(not_svg)
+        resp = await metadata_controller._serve_thumbnail(path, provider.instance_id, 0, "svg")
+        assert resp.status == 404
 
 
 async def test_serve_thumbnail_logs_an_upstream_outage_without_a_trace(
