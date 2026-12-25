@@ -239,12 +239,12 @@ def test_a_speaker_defaults_to_lossless_uncompressed(sonos_player: SonosPlayer) 
 
 def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
     """A speaker is built around files, so it gets a track as a file where that is possible."""
-    assert PlaybackQuirk.FETCHES_FILES in sonos_player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in sonos_player.declared_playback_quirks
 
 
 def test_a_speaker_gets_complete_files(sonos_player: SonosPlayer) -> None:
     """A file that ends short of the length it declared is filled up with silence for a speaker."""
-    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES in sonos_player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES in sonos_player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])

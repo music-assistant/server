@@ -190,7 +190,7 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
 
 def test_a_room_fetches_files() -> None:
     """A room gets a track as a file where that is possible, so no setting has to tell."""
-    assert PlaybackQuirk.FETCHES_FILES in _flow_player().playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in _flow_player().declared_playback_quirks
 
 
 def test_a_room_plays_flac_by_default() -> None:

@@ -83,6 +83,40 @@
         "report": "Report the problem to the Music Assistant team."
       }
     },
+    "troubleshoot_delivery_action": {
+      "label": "How do you want to go on?",
+      "options": {
+        "report": "Report the problem",
+        "try": "Try other delivery options",
+        "reset": "Stop trying"
+      },
+      "option_descriptions": {
+        "report": "Report the problem to the Music Assistant team.",
+        "try": "Change how this player gets its music, for a temporary test. Only do this when a maintainer of Music Assistant asked you to.",
+        "reset": "Go back to how this player normally gets its music."
+      }
+    },
+    "troubleshoot_delivery_leader_note": {
+      "label": "This player is synced to {0}, which fetches the music for the group. To try other delivery options, open the troubleshooter of {0}, or take this player out of the group first."
+    },
+    "troubleshoot_delivery_hint": {
+      "label": "Only change the options a maintainer of Music Assistant asked you to change. The ones this player uses now are already selected.\n\nThis is a temporary test. Nothing is saved, and it ends when Music Assistant restarts or when you stop it in the troubleshooter. A player that is playing stops for a moment and starts again."
+    },
+    "troubleshoot_delivery_options": {
+      "label": "Delivery options",
+      "options": {
+        "fetches_files": "Tracks as files",
+        "requires_complete_files": "Files of the full length",
+        "requires_content_length": "A length on every stream",
+        "requires_zero_wav_data_size": "WAV with size zero"
+      },
+      "option_descriptions": {
+        "fetches_files": "fetches_files: the player gets each track as a file with a known length, instead of as a stream.",
+        "requires_complete_files": "requires_complete_files: a track that ends too early is filled up with silence, so the player always gets the length it was told.",
+        "requires_content_length": "requires_content_length: the player is told a length for everything it plays, also for radio.",
+        "requires_zero_wav_data_size": "requires_zero_wav_data_size: a WAV stream without a known length starts with size zero, instead of the largest possible size."
+      }
+    },
     "troubleshoot_media_type": {
       "label": "What is missing?",
       "options": {
@@ -230,6 +264,20 @@
     "helped": {
       "title": "Glad it helps",
       "description": "Does the problem come back? Open the troubleshooter again."
+    },
+    "report_or_try": {
+      "title": "Report the problem, or try something"
+    },
+    "delivery_options": {
+      "title": "Try other delivery options"
+    },
+    "delivery_options_tried": {
+      "title": "Ready to try",
+      "description": "Play again what went wrong before. Then open the troubleshooter again, pick \"My problem is not listed, or nothing helped\" and report whether it helped, also when it did. Your report then says which options you tried.\n\nWant to go back to normal? Pick \"Stop trying\" in the same place, or restart Music Assistant."
+    },
+    "delivery_options_reset": {
+      "title": "Back to normal",
+      "description": "This player gets its music the normal way again."
     },
     "provider_saved": {
       "title": "Saved",

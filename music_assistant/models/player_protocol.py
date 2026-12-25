@@ -135,8 +135,8 @@ class PlaybackQuirk(Enum):
     """
     Server-side traits of how a player wants its audio delivered.
 
-    Read by the streams controller and by providers that serve a stream themselves. Never
-    sent to clients.
+    Read by the streams controller and by providers that serve a stream themselves. The
+    troubleshooter offers them by their value, to try others until the server restarts.
     """
 
     FETCHES_FILES = "fetches_files"
@@ -422,7 +422,19 @@ class PlayerProtocol(ABC):
     @property
     @final
     def playback_quirks(self) -> set[PlaybackQuirk]:
-        """Return the quirks to deliver the audio of the player by."""
+        """
+        Return the quirks to deliver the audio of the player by.
+
+        Those are the ones its provider declares, or the ones the user tries instead until the
+        server restarts, see `PlayerController.override_playback_quirks`.
+        """
+        override = self.mass.players.get_playback_quirks_override(self.protocol_id)
+        return self.declared_playback_quirks if override is None else override
+
+    @property
+    @final
+    def declared_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks the provider declares for the player."""
         return self.default_playback_quirks | {
             # read for a provider that still overrides a deprecated property
             quirk

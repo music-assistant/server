@@ -74,7 +74,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.json import SerializableType
-    from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 
 class PlayerController(
@@ -147,6 +147,9 @@ class PlayerController(
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
         # the live external AudioSource playing on each player
         self.audio_sources = AudioSourceSessions(mass)
+        # the playback quirks the user tries instead of the declared ones, by protocol id:
+        # only held in memory, so a restart ends the try
+        self._playback_quirks_overrides: dict[str, frozenset[PlaybackQuirk]] = {}
         self._dsp_restarted_at: dict[str, float] = {}
         # what waits for the follow-up of a DSP change made during a restart, by player id
         self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}

@@ -10,4 +10,4 @@ def test_a_speaker_requires_a_content_length() -> None:
     """A WAM speaker gets a content length on every stream."""
     player = WamPlayer.__new__(WamPlayer)
 
-    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.declared_playback_quirks

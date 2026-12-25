@@ -14,6 +14,7 @@ from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_GROUP
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.chromecast.helpers import ChromecastInfo
 from music_assistant.providers.chromecast.player import ChromecastPlayer
+from tests.common import mock_player_mass
 
 _BASE_URL = "http://192.168.1.124:8097"
 _HLS_CONTENT_TYPE = "application/vnd.apple.mpegurl"
@@ -134,7 +135,8 @@ def _player(model_name: str, cast_type: str, manufacturer: str) -> ChromecastPla
         cast_type=cast_type,
         manufacturer=manufacturer,
     )
-    return ChromecastPlayer(MagicMock(domain="chromecast"), str(cast_info.uuid), cast_info)
+    provider = MagicMock(domain="chromecast", mass=mock_player_mass())
+    return ChromecastPlayer(provider, str(cast_info.uuid), cast_info)
 
 
 def _media_item(media: PlayerMedia, stream_url: str) -> dict[str, Any]:

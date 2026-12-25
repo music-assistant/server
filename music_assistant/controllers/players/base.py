@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
     from music_assistant.models.media_capabilities import AudioSourceMixin, SourceControlValue
     from music_assistant.models.player import PlayerMedia
-    from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
     from .audio_source_sessions import AudioSourceSessions
     from .constants import PlayerLockPurpose
@@ -84,6 +84,7 @@ class _PlayerControllerBase(CoreController):
     _register_lock: asyncio.Lock
     _pending_protocol_evaluations: dict[str, asyncio.TimerHandle]
     audio_sources: AudioSourceSessions
+    _playback_quirks_overrides: dict[str, frozenset[PlaybackQuirk]]
     _dsp_restarted_at: dict[str, float]
     _dsp_follow_ups: dict[str, asyncio.Future[float]]
     _member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]]

@@ -277,6 +277,7 @@ class _Household:
         )
         self.mass = MagicMock()
         self.mass.create_task.side_effect = self._create_task
+        self.mass.players.get_playback_quirks_override.return_value = None
         # the sync group whose queue plays, which follows any speaker its session moves to
         self.sync_group = MagicMock()
         self.sync_group.on_session_moved = AsyncMock(return_value=True)

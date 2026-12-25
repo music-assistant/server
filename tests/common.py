@@ -412,6 +412,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players._players = {}
     players._protocols = {}
     players._legacy_ids = {}
+    players._playback_quirks_overrides = {}
     for lookup in (
         "get_player",
         "resolve_player_id",
@@ -425,6 +426,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
+        "get_playback_quirks_override",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
     players.audio_sources.get = MagicMock(return_value=None)

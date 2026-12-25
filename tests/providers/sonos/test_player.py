@@ -2182,7 +2182,7 @@ def test_a_speaker_fetches_files() -> None:
     """Test a speaker asks for a track as a file, where the stream server has one."""
     player, _ = _make_player()
 
-    assert PlaybackQuirk.FETCHES_FILES in player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -2223,4 +2223,4 @@ def test_a_speaker_needs_no_content_length() -> None:
     """Test a stream that is not a file reaches a speaker without a made-up length."""
     player, _ = _make_player()
 
-    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks

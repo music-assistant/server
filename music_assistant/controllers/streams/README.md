@@ -368,7 +368,7 @@ Any other stream carries none, and neither does a live HLS stream (see [A Stream
 
 ### The Length of a Stream
 
-An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
+An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a setting: a user can only try others for a while, see [Players by Trait](#players-by-trait):
 
 - A player that is built around files (`PlaybackQuirk.FETCHES_FILES`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
   - A player whose playable formats name HLS for a codec (for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist.
@@ -382,6 +382,8 @@ An HTTP stream declares no `Content-Length`: it ends when its audio does. Two tr
 #### Players by Trait
 
 The traits are properties of a player's protocol (`PlayerProtocol`, `PlaybackQuirk`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`. It declares the quirks of a player in `default_playback_quirks`, and the server reads them from `playback_quirks`.
+
+None of the quirks is a setting, as a user can not tell which ones a player needs. On the advice of a maintainer a user can try others in the troubleshooter of the player (under the problem that is not listed): the players controller keeps those in memory only (`override_playback_quirks`), `playback_quirks` returns them instead of the declared ones, and they are gone when the server restarts. What helps then goes into `default_playback_quirks` for that model.
 
 | Trait | What the player gets | Players |
 |-------|----------------------|---------|
