@@ -3329,6 +3329,30 @@ class TestPresetMembersInDynamicGroup:
 
         assert "solo_only" not in sgp.can_group_with
 
+    @pytest.mark.parametrize(
+        ("protocol_can_group_with", "offered"),
+        [({"kitchen"}, True), (set(), False)],
+        ids=["protocols_can_group", "protocols_can_not_group"],
+    )
+    async def test_can_group_with_offers_a_player_on_its_own_input_its_protocols_can_group(
+        self, protocol_can_group_with: set[str], offered: bool
+    ) -> None:
+        """
+        A player that plays a source of its own is offered while its audio protocols can group.
+
+        Its source, such as a TV input, keeps what they can group with out of can_group_with.
+        """
+        mass = _make_mock_mass()
+        sgp = _make_sync_group(mass)
+        await sgp.on_config_updated()
+        receiver = _make_member(
+            mass, "receiver", audio=("airplay",), playback_state=PlaybackState.PLAYING
+        )
+        receiver.state.active_source = "tv"
+        receiver._protocol_can_group_with = protocol_can_group_with
+
+        assert ("receiver" in sgp.can_group_with) is offered
+
     async def test_can_group_with_ignores_a_member_that_is_still_slaved(self) -> None:
         """
         A member that is still slaved must not narrow down what the group offers.
@@ -3379,6 +3403,27 @@ class TestGetConfigEntriesMemberPicker:
 
         # the options name players, never their protocols
         assert option_ids == {"leader", "follower"}
+
+    async def test_a_player_on_its_own_input_is_offered_while_its_protocols_can_group(
+        self,
+    ) -> None:
+        """A player that plays a source of its own stays selectable if its protocols can group."""
+        mass = _make_mock_mass()
+        players = []
+        for player_id, protocol_can_group_with in (("receiver", {"kitchen"}), ("solo", set())):
+            player = _make_member(
+                mass, player_id, audio=("airplay",), playback_state=PlaybackState.PLAYING
+            )
+            player.state.active_source = "tv"
+            player._protocol_can_group_with = protocol_can_group_with
+            players.append(player)
+        sgp = _make_sync_group(mass)
+        mass.players.all_players = MagicMock(return_value=[*players, sgp.player])
+
+        entries = await sgp.get_config_entries()
+        members_entry = next(x for x in entries if x.key == CONF_GROUP_MEMBERS)
+
+        assert {option.value for option in members_entry.options} == {"receiver"}
 
 
 class TestIsActiveSession:

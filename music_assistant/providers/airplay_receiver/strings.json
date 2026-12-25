@@ -8,6 +8,10 @@
       "label": "[%key:common::config_entries::publish_name_template::label%]",
       "description": "How each receiver shown in the AirPlay device list is named, based on the connected player's name."
     },
+    "airplay2": {
+      "label": "Receive AirPlay 2",
+      "description": "Show your players as AirPlay 2 speakers, so you can pick several of them at once on your iPhone or Mac, also together with other AirPlay 2 speakers. If another AirPlay 2 receiver runs on the same machine as Music Assistant, your players stay AirPlay 1."
+    },
     "lip_sync_correction": {
       "label": "Lip sync correction for {0} (ms)",
       "description": "Increase this when you AirPlay a video to this player and the sound comes after the picture. The sound then plays this many milliseconds earlier. A player that lags further behind than the maximum stays a little late. Saving a new value disconnects the device that is playing to this player."

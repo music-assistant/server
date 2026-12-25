@@ -455,7 +455,7 @@ replaces the layout its audio is made in.
   the two stay aligned through the queue, the history, a join and an announcement.
 - **What a member plays.** A member with a layout has a pipeline of its own, as a member with
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
-  places it by its "Stereo sources" setting (the front speakers by default). From a 5.1 or
+  places it by its "Stereo upmix" setting (the front speakers by default). From a 5.1 or
   7.1 item it takes the pulled audio, converted by the core where the layouts differ: a 7.1
   item on a 5.1 member is the core's mix-down, with the item's side pair as the surround pair
   and its rear pair mixed into it, a 5.1 item on a 7.1 member plays its surround pair on the
@@ -519,7 +519,7 @@ Limits that are accepted:
 - A continuous stream (flow mode) is one stream, so it has a layout only when every member
   has the same one. A group of members with and without a layout plays it in stereo, and it
   starts again when a member that joins changes which of the two it is. In a continuous 5.1
-  or 7.1 stream the core places the stereo items, by the "Stereo sources" setting of the
+  or 7.1 stream the core places the stereo items, by the "Stereo upmix" setting of the
   player that leads the group.
 - A pipeline in a layout takes no DSP change while it plays: a changed filter chain starts
   playback again. Loudness on such a member keeps the bass boost of the volume its pipeline
@@ -527,12 +527,12 @@ Limits that are accepted:
   an item in another layout or at another sample rate, or an announcement.
 - A member that joins hears what was sent ahead of an item pulled in another layout than the
   session pulls now as that audio converted by the core: a stereo stretch on its front pair
-  whatever its "Stereo sources" setting, a 5.1 or 7.1 stretch as its stereo mix.
+  whatever its "Stereo upmix" setting, a 5.1 or 7.1 stretch as its stereo mix.
 - A member with a layout that joins once all audio of the last item of a queue was sent, in
   the seconds that are left of it, hears nothing until the next start: a join is finished
   with the next chunk the session sends. A member with DSP has the same.
 - A member with a layout that joins a live input that was opened in stereo plays it in
-  stereo, placed by its "Stereo sources" setting, until the input starts again.
+  stereo, placed by its "Stereo upmix" setting, until the input starts again.
 - A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
   twice: the first time in stereo, before its members are grouped.
 
@@ -616,6 +616,13 @@ changes them.
   layout: a subwoofer goes into a stereo pair and out again, but stays with a single speaker. Adding takes the speaker as combining
   does; removing lets it go as taking apart does, and the speakers after it move up a number with
   all their `speaker_<n>_*` values, so the numbers stay without a gap.
+- Both commands take an optional second speaker, for two speakers that only together leave a
+  layout. The players controller refuses a call that names a speaker twice or one channel for
+  both speakers, then hands the provider the channels of each speaker in one mapping for an
+  addition (`add_multi_channel_speakers()`) and the numbers for a removal
+  (`remove_multi_channel_speakers()`). What one speaker can play is the provider's to judge. The
+  whole result is checked before anything is stored, so both speakers go in or out, or none
+  does. A removal stores the group again on the speakers that stay.
 - Taking a set apart is removing its player: its speakers register as clients of their own again,
   one that is away once it connects again. A speaker belongs to one set; a second request for it
   is refused.

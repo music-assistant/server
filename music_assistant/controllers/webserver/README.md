@@ -625,10 +625,17 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    provider decides whether to link or create a user, and refuses with `AuthenticationFailed`
 4. Override the optional members where needed: `sign_in_method_id`, `sign_in_label` and `icon`
    (the button), `login_provider_type` (the type clients know it by), `uses_nonce`,
-   `sign_in_available` and `unavailable_reason`, and `supports_remote_app()`
+   `sign_in_available` and `unavailable_reason`, and `supports_remote_app()`.
+   `get_sign_in_method()` describes the sign-in method to clients from these
 5. The provider is not registered anywhere: the authentication manager works with every loaded
    auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
    asks it to start or complete a sign-in, so the user gets its reason
+
+An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
+depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
+loaded, ahead of its other dependents, and unloads with it. An auth provider that fails to load
+does not stop the start. Every load and unload sends `AUTH_SIGNIN_METHODS_UPDATED`, and an unload
+drops the pending sign-ins of that provider.
 
 The built-in username/password sign-in is a `LoginProvider` in
 [helpers/auth_providers.py](helpers/auth_providers.py), registered in

@@ -62,6 +62,10 @@ without an ETag or a count gives no marker. Saved shows and playlists have none,
 or a playlist edit leaves their listing unchanged, and neither do the followed artists, as the
 start of that listing shows only part of them, in an order Spotify does not document.
 
+A sync in which items failed stores its marker only when the same items failed in the sync
+before it: an item that failed once is tried again by the next sync, while one that keeps
+failing does not make every sync run in full.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a

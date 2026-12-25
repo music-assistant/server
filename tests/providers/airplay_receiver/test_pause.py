@@ -29,6 +29,7 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     monkeypatch.setattr(provider_module, "FLUSH_PAUSE_DELAY", 0.05)
     mock = MagicMock()
     mock.instance_id = "airplay_receiver"
+    mock.mass.loop = asyncio.get_running_loop()
     mock.mass.players.pause_audio_source = AsyncMock()
     mock.mass.player_queues.play_media = AsyncMock()
     use_queue_id_binding(mock.mass.player_queues)
@@ -40,6 +41,7 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     daemon.pending_start_task = None
     daemon.pending_pause_task = None
     daemon.paused_player_id = None
+    daemon.resumed_at = None
     daemon.audio_source.uri = "airplay_receiver://audio_source/receiver1"
     mock.daemon = daemon
 
@@ -110,6 +112,26 @@ async def test_a_seek_of_the_client_does_not_pause_the_player(provider: MagicMoc
 
     provider.mass.players.pause_audio_source.assert_not_awaited()
     provider.mass.player_queues.play_media.assert_not_awaited()
+
+
+async def test_a_flush_reported_after_its_resume_does_not_pause_the_player(
+    provider: MagicMock,
+) -> None:
+    """A start whose flush and resume are reported in reverse order keeps playing."""
+    _handle(provider, "resumed")
+    await asyncio.sleep(0.06)
+    _handle(provider, "flushed")
+    await asyncio.sleep(1)
+
+    provider.mass.players.pause_audio_source.assert_not_awaited()
+
+
+async def test_a_pause_soon_after_a_resume_pauses_the_player(provider: MagicMock) -> None:
+    """A client that pauses a second after it resumed shows the player as paused."""
+    _handle(provider, "resumed")
+    await asyncio.sleep(1)
+
+    await _paused(provider)
 
 
 async def test_a_resume_of_the_client_plays_on_the_paused_player(provider: MagicMock) -> None:
