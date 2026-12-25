@@ -79,7 +79,7 @@ async def run_setup(session: SetupSession) -> None:
                     required=True,
                 ),
             ],
-            step_id="authenticate",
+            step_id="sign_in",
             last_step=True,
             errors=errors,
             translation_params=[login_url],

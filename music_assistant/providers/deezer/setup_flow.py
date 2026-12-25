@@ -56,6 +56,9 @@ async def run_setup(session: SetupSession) -> None:
             expires_in=60,
         )
         if error:
+            if error == "arl_rejected":
+                # an empty field must not retry the rejected token
+                setup_data[CONF_ARL_TOKEN] = session.context.setup_data.get(CONF_ARL_TOKEN)
             errors = {"base": error}
             continue
         setup_data[CONF_FAMILY_PROFILE] = await _select_profile(session, profiles, setup_data)

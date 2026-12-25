@@ -25,7 +25,7 @@
       "title": "Choose your Audible marketplace",
       "description": "Pick the marketplace where you have your Audible account. In the next step you sign in there."
     },
-    "authenticate": {
+    "sign_in": {
       "title": "Sign in to Audible",
       "description": "1. Open the [Audible sign-in page]({0}) and sign in.\n\n2. You then land on a page that says the page is not found. That is expected.\n\n3. Copy the full address of that page from the address bar of your browser and paste it below."
     }

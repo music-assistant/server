@@ -59,7 +59,7 @@ async def run_setup(session: SetupSession) -> None:
             replace(entry, value=setup_data.get(entry.key, entry.value))
             for entry in _setup_entries(bool(stored_secret))
         ]
-        setup_data.update(await session.form(entries, step_id="user", errors=errors))
+        setup_data.update(await session.form(entries, step_id="oauth_client", errors=errors))
         client_id = str(setup_data.get(CONF_CLIENT_ID) or "")
         client_secret = str(setup_data.get(CONF_CLIENT_SECRET) or "") or stored_secret
         setup_data[CONF_CLIENT_SECRET] = client_secret

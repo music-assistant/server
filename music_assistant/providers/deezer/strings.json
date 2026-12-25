@@ -5,7 +5,7 @@
     },
     "arl_token_saved": {
       "label": "[%key:provider.deezer::config_entries::arl_token::label%]",
-      "description": "Leave this empty to keep the saved token."
+      "description": "Leave this empty to keep the token you entered before."
     },
     "family_profile": {
       "label": "Deezer profile",

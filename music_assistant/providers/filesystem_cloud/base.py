@@ -94,7 +94,7 @@ async def run_cloud_setup(
         ]
         submitted = await session.form(
             entries,
-            step_id="user",
+            step_id="oauth_client",
             errors=errors,
             translation_params=[HOSTED_CALLBACK_URL],
             copy_text=HOSTED_CALLBACK_URL,
