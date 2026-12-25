@@ -257,6 +257,7 @@ class TracksController(MediaControllerBase[Track]):
     item_cls = Track
     summary_item_cls = TrackSummary
     not_available_translation_key = "track_not_available_on_music_services"
+    artist_link = (DB_TABLE_TRACK_ARTISTS, "track_id")
     # a track found by its recording id is kept under it, for later lookups and top tracks
     stored_external_id_types = frozenset({ExternalID.MB_RECORDING})
 
@@ -713,7 +714,11 @@ class TracksController(MediaControllerBase[Track]):
         # of this track, including those already mapped in the library
         search_providers = ["library", *self.mass.music.get_unique_providers()]
         search_results = await self.mass.music.search(
-            search_query, [MediaType.TRACK], providers=search_providers
+            search_query,
+            [MediaType.TRACK],
+            providers=search_providers,
+            # a track with a name that only comes close is another track
+            tolerant=False,
         )
         for prov_item in search_results.tracks:
             if not isinstance(prov_item, Track):  # for type checking

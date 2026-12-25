@@ -5162,7 +5162,10 @@ class TestGetCurrentlyPlayingTrack:
 
         assert result == track
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=providers
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=providers,
+            tolerant=False,
         )
 
     @pytest.mark.parametrize(
@@ -5186,7 +5189,10 @@ class TestGetCurrentlyPlayingTrack:
 
         assert result == track
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=providers
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=providers,
+            tolerant=False,
         )
         mock_mass.streams.audio_analysis.shown_stream_metadata.assert_called_once_with(
             queue.current_item.streamdetails
@@ -5199,7 +5205,10 @@ class TestGetCurrentlyPlayingTrack:
 
         assert await self._get(mock_mass, MagicMock(), _queue(_radio(), "Artist - Title"))
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=None
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=None,
+            tolerant=False,
         )
 
     @pytest.mark.parametrize(
@@ -5259,7 +5268,10 @@ class TestGetCurrentlyPlayingTrack:
 
         assert await self._get(mock_mass, player, None, library_only=True) == track
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=["library"]
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=["library"],
+            tolerant=False,
         )
 
     @pytest.mark.parametrize("library_only", [True, False])
@@ -5276,6 +5288,7 @@ class TestGetCurrentlyPlayingTrack:
             search_query="Artist - Title",
             media_types=[MediaType.TRACK],
             providers=["library"] if library_only else None,
+            tolerant=False,
         )
 
     @pytest.mark.parametrize("library_only", [True, False])
@@ -5313,7 +5326,10 @@ class TestAddCurrentlyPlayingToFavoritesResolution:
 
         mock_mass.music.add_item_to_favorites.assert_awaited_once_with(track)
         search.assert_awaited_once_with(
-            search_query="Artist - Title", media_types=[MediaType.TRACK], providers=None
+            search_query="Artist - Title",
+            media_types=[MediaType.TRACK],
+            providers=None,
+            tolerant=False,
         )
 
     async def test_recognised_radio_song(self, mock_mass: MagicMock) -> None:
