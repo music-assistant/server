@@ -155,7 +155,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
     assert await auth_manager.get_auth_url("homeassistant") == {
         "authorization_url": None,
         "error": "Home Assistant is not reachable",
-        "translation_key": "authentication_failed",
+        "translation_key": "idp_unreachable",
     }
     # the refused start leaves no sign-in behind
     assert list(auth_manager.pending_logins._pending) == [pending.state]

@@ -43,7 +43,8 @@ if TYPE_CHECKING:
 
 # the id clients start a Home Assistant sign-in with
 SIGN_IN_METHOD_ID: Final = "homeassistant"
-# the errors keep the generic sign-in failure the clients show for them
+IDP_UNREACHABLE: Final = "idp_unreachable"
+# the other errors keep the generic sign-in failure the clients show for them
 SIGN_IN_FAILED: Final = "authentication_failed"
 # an authorization code as Home Assistant issues them (URL safe characters only)
 HA_AUTH_CODE_RE: Final = re.compile(r"[A-Za-z0-9._~-]{1,512}")
@@ -122,7 +123,7 @@ class HomeAssistantAuthProvider(AuthProvider):
         else:
             ha_url = await self._get_server_target_ha_url()
         if not ha_url:
-            raise LoginFlowError(SIGN_IN_FAILED, "Home Assistant is not reachable")
+            raise LoginFlowError(IDP_UNREACHABLE, "Home Assistant is not reachable")
         # Use base_url of callback as client_id (same as HA provider does)
         return cast(
             "str",
