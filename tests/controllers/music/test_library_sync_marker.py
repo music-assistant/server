@@ -176,7 +176,12 @@ async def test_incomplete_sync_leaves_no_marker(
     with _patched(user_id=user_id, run=skip_an_item) as run_sync:
         await provider.sync_library(MediaType.TRACK)
     run_sync.assert_awaited_once_with(MediaType.TRACK)
-    assert all(call.kwargs["data"]["marker"] is None for call in cache_set.await_args_list)
+    if isinstance(marker, Exception):
+        cache_set.assert_not_awaited()
+        return
+    cache_set.assert_awaited_once()
+    stored = cache_set.await_args_list[0].kwargs["data"]
+    assert (stored["marker"], stored["failed_items"]) == (None, ["track_1"])
 
 
 class FakeCache:
@@ -242,7 +247,8 @@ async def _sync(
         except NothingToSync:
             return True
         except RuntimeError:
-            pass
+            if not crash:
+                raise
     run_sync.assert_awaited_once_with(MediaType.TRACK)
     return False
 
