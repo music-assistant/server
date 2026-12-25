@@ -14,7 +14,15 @@ import os
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -205,6 +213,7 @@ from music_assistant.helpers.dsp import (
     lfe_limiter_filter,
     room_correction_params,
     speaker_delays,
+    speaker_distances,
     speaker_pick_filter,
 )
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
@@ -1649,6 +1658,7 @@ class StreamsAudio:
         queue_item_id: str | None = None,
         channels: Sequence[SpeakerChannel] | None = None,
         wire_channels: int | None = None,
+        player_channels: Collection[SpeakerChannel] | None = None,
         with_subwoofer: bool = False,
         stereo_source: bool = False,
         publish: bool = True,
@@ -1672,6 +1682,9 @@ class StreamsAudio:
             puts out those channels alone.
         :param wire_channels: The channel count a speaker on one channel is sent from a 5.1
             or 7.1 `input_format`, with its channel in each of them. None for one.
+        :param player_channels: Every channel that multi-channel player has a speaker for. Of
+            the speaker distances only those of its speakers count then. None for a player
+            that plays every channel of `input_format`.
         :param with_subwoofer: Whether the subwoofer of that multi-channel player plays along,
             which takes over the bass of this speaker.
         :param stereo_source: Whether a 5.1 or 7.1 `input_format` of that multi-channel player
@@ -1764,6 +1777,12 @@ class StreamsAudio:
                         filter_params.extend(loudness_params(loudness_bass))
                     continue
                 if isinstance(dsp_filter, SpeakerDistanceFilter):
+                    if player_channels is not None:
+                        # a distance stays stored for a speaker the player no longer has
+                        dsp_filter = replace(  # noqa: PLW2901
+                            dsp_filter,
+                            distances=speaker_distances(dsp_filter, player_channels),
+                        )
                     # reported apart from the filters, which older models fail to read with it
                     for name, samples in speaker_delays(dsp_filter, input_format).items():
                         speaker_delays_ms[AudioChannel(name)] = round(

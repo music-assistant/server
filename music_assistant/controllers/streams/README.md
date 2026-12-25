@@ -1111,6 +1111,9 @@ stream in this order:
   a gain.
 - The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
   speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
+  The plan names the channels the player has a speaker for (`player_channels=`), and only the
+  distances of those count: a distance that is still stored for a speaker the player lost
+  would otherwise make the others wait for it.
 - The pick of the channels of the speaker.
 - For the subwoofer a limiter at full scale, last. The LFE of the audio and the bass of the
   main speakers together pass full scale, measured up to +12.2 dBFS in 5.1 and +14.1 dBFS in

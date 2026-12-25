@@ -96,6 +96,7 @@ def _plan(
     filters: list[DSPFilter] | None = None,
     with_subwoofer: bool = False,
     wire_channels: int | None = None,
+    player_channels: Sequence[SpeakerChannel] | None = None,
     stereo_source: bool = False,
     sent_channels: int = 2,
     sample_rate: int = RATE,
@@ -110,6 +111,7 @@ def _plan(
     :param with_subwoofer: Whether the subwoofer of the player plays along.
     :param wire_channels: The channel count a speaker on one channel of a 5.1 or 7.1 stream
         is sent.
+    :param player_channels: Every channel the player has a speaker for, None for all.
     :param stereo_source: Whether a 5.1 or 7.1 stream holds a mono or stereo source.
     :param sent_channels: Channel count of the audio the speaker is sent.
     :param sample_rate: Sample rate of the stream.
@@ -133,6 +135,7 @@ def _plan(
         handoff_format=_pcm_format(sent_channels, sample_rate),
         channels=channels,
         wire_channels=wire_channels,
+        player_channels=player_channels,
         with_subwoofer=with_subwoofer,
         stereo_source=stereo_source,
     )
@@ -850,3 +853,48 @@ def test_a_distance_of_the_subwoofer_delays_all_it_plays() -> None:
 
     assert not delayed[:140].any()
     np.testing.assert_array_equal(delayed[140:], plain)
+
+
+def test_a_distance_of_a_speaker_the_player_no_longer_has_delays_no_other() -> None:
+    """A player that lost its centre keeps that distance stored, and waits for it no more."""
+    source = speaker_tones(6, {"FL": (40, 0.5), "LFE": (55, 0.25)})
+    # the centre was the farthest: with it the front left waits 420 samples at 48 kHz and
+    # the subwoofer 560, without it the front left is the farthest and the subwoofer waits 140
+    distances: list[DSPFilter] = [
+        SpeakerDistanceFilter(
+            enabled=True,
+            distances={AudioChannel.FC: 6.0, AudioChannel.FL: 3.0, AudioChannel.LFE: 2.0},
+        )
+    ]
+    speakers = (C.FRONT_LEFT, C.FRONT_RIGHT, C.LFE, C.SIDE_LEFT, C.SIDE_RIGHT)
+    plain = _play(_plan(6, (C.LFE,), with_subwoofer=True).filter_params, source, 1)
+
+    subwoofer = _plan(6, (C.LFE,), filters=distances, with_subwoofer=True, player_channels=speakers)
+    front_left = _plan(
+        6, (C.FRONT_LEFT,), filters=distances, wire_channels=1, player_channels=speakers
+    )
+
+    assert subwoofer.output_details.dsp.speaker_delays_ms == {AudioChannel.LFE: 2.92}
+    delayed = _play(subwoofer.filter_params, source, 1)
+    assert not delayed[:140].any()
+    np.testing.assert_array_equal(delayed[140:], plain)
+    # the delay of the subwoofer makes the stream of every speaker that much longer
+    undelayed = _play(front_left.filter_params, source, 1)[: len(source), 0]
+    np.testing.assert_array_equal(undelayed, source[:, 0])
+
+
+def test_every_stored_distance_counts_for_a_player_that_names_no_speakers() -> None:
+    """A single player plays every channel of its stream, so each stored distance counts."""
+    distances: list[DSPFilter] = [
+        SpeakerDistanceFilter(
+            enabled=True,
+            distances={AudioChannel.FC: 6.0, AudioChannel.FL: 3.0, AudioChannel.LFE: 2.0},
+        )
+    ]
+
+    plan = _plan(6, None, filters=distances, sent_channels=6)
+
+    assert plan.output_details.dsp.speaker_delays_ms == {
+        AudioChannel.FL: 8.75,
+        AudioChannel.LFE: 11.67,
+    }

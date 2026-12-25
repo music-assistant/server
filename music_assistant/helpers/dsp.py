@@ -2,7 +2,7 @@
 
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -621,6 +621,23 @@ def speaker_delays(dsp_filter: SpeakerDistanceFilter, input_format: AudioFormat)
         for name, distance in distances.items()
     }
     return {name: samples for name, samples in delays.items() if samples}
+
+
+def speaker_distances(
+    dsp_filter: SpeakerDistanceFilter, speaker_channels: Collection[SpeakerChannel]
+) -> dict[AudioChannel, float]:
+    """
+    Return the speaker distances of the speakers a multi-channel player has.
+
+    :param dsp_filter: The speaker distance filter.
+    :param speaker_channels: Every channel the player has a speaker for.
+    """
+    speakers = {SPEAKER_CHANNEL_SPEAKERS.get(channel) for channel in speaker_channels}
+    return {
+        channel: distance
+        for channel, distance in dsp_filter.distances.items()
+        if channel.value in speakers
+    }
 
 
 def bass_to_lfe_filter(
