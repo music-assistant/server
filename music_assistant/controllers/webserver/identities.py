@@ -130,17 +130,21 @@ class IdentityManager:
         except IntegrityError as err:
             raise InvalidDataError("This identity is already linked to a user") from err
 
-    async def update_identity_snapshot(self, identity_id: str, identity: ExternalIdentity) -> None:
+    async def update_identity_snapshot(
+        self, identity_id: str, provider_id: str, identity: ExternalIdentity
+    ) -> None:
         """
         Store what the identity provider returned for a linked identity at its latest sign-in.
 
         :param identity_id: The ID of the stored identity.
+        :param provider_id: The instance ID of the auth provider that verified the identity.
         :param identity: The verified identity as the provider returned it.
         """
         await self._auth.database.update(
             "user_identities",
             {"identity_id": identity_id},
             {
+                "provider_id": provider_id,
                 "email": identity.email,
                 "email_verified": identity.email_verified,
                 "display_name": identity.display_name,
@@ -183,7 +187,9 @@ class IdentityManager:
                 if user:
                     if not user.enabled:
                         raise _user_disabled_error()
-                    await self.update_identity_snapshot(stored.identity_id, identity)
+                    await self.update_identity_snapshot(
+                        stored.identity_id, pending.provider_id, identity
+                    )
                     return user
                 await self.delete_identity(stored.identity_id)
             user = await self._get_user_by_verified_email(identity)

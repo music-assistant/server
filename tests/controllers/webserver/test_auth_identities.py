@@ -95,7 +95,9 @@ async def test_an_identity_is_stored_read_updated_and_deleted(
     refreshed = ExternalIdentity(
         AuthProviderType.OIDC, ISSUER, "sub-1", email=None, display_name="Renamed"
     )
-    await auth_manager.identities.update_identity_snapshot(stored.identity_id, refreshed)
+    await auth_manager.identities.update_identity_snapshot(
+        stored.identity_id, "oidc--main", refreshed
+    )
 
     updated = await auth_manager.identities.get_identity(ISSUER, "sub-1")
     assert updated is not None

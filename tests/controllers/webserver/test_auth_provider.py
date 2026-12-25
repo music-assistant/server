@@ -355,7 +355,8 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     auth = idp.mass.webserver.auth
     user = await auth.create_user(username="alice", display_name="Alice")
     idp.identity = _identity("sub-alice", username="alice", display_name="Alice at the IdP")
-    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    # stored by an earlier instance of the provider
+    await auth.identities.add_identity(user.user_id, "idp--removed", idp.identity)
 
     started = await auth.get_authorization_url("idp")
     assert started is not None
@@ -375,6 +376,7 @@ async def test_redirect_sign_in_dispatches_to_the_auth_provider(
     stored = await auth.identities.get_identity(ISSUER, "sub-alice")
     assert stored is not None
     assert stored.display_name == "Alice at the IdP"
+    assert stored.provider_id == INSTANCE_ID
     assert stored.last_login_at is not None
 
 
