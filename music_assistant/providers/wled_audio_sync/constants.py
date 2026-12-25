@@ -41,3 +41,7 @@ SPECTRUM_SMOOTHING: Final[float] = 0.4
 PEAK_MIN_STRENGTH: Final[int] = 100
 
 SEND_RATE_HZ: Final[int] = 40
+
+# Cached features are dropped once no frame has been due for this long, so a stream that stops
+# delivering frames without ending does not leave the lights repeating its last values.
+STALE_FEATURES_US: Final[int] = 2_000_000
