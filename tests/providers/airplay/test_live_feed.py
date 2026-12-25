@@ -64,6 +64,7 @@ class _Member:
             playback_state=PlaybackState.PLAYING,
             renders_audio=True,
             owner=None,
+            synced_to=None,
             speakers=[],
             _lock=asyncio.Lock(),
         )
@@ -405,16 +406,18 @@ async def test_a_flush_a_member_does_not_confirm_stops_the_player() -> None:
 
 async def test_a_flush_waits_for_a_change_of_the_group() -> None:
     """A member that joins maps its audio on a timeline that is not being restarted."""
-    session, (member,), sender = _make_group(0.0)
+    session, (follower, leader), sender = _make_group(0.0, 0.0)
+    follower.player.synced_to = leader.player.protocol_id
 
     async with _playing(session, _flushing_source(sender)):
-        async with member.player._lock:
+        async with leader.player._lock:
             await asyncio.sleep(4)
-            member.player.stream.flush.assert_not_awaited()
+            leader.player.stream.flush.assert_not_awaited()
         await asyncio.sleep(5)
 
-    member.player.stream.flush.assert_awaited_once()
-    assert np.abs(sender.lateness_ms(*member.heard(), 1)).max() < 0.2
+    for member in (follower, leader):
+        member.player.stream.flush.assert_awaited_once()
+        assert np.abs(sender.lateness_ms(*member.heard(), 1)).max() < 0.2
 
 
 async def test_a_source_that_takes_over_a_playing_session_is_on_time_as_well() -> None:

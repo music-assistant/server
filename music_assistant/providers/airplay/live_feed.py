@@ -127,7 +127,8 @@ class LiveFeed:
         if self._end_us <= cli_clock_time(self._clock) * 1e6 or not session.sync_clients:
             return
         self._end_us = 0.0
-        leader = session.sync_clients[0].owner or session.sync_clients[0]
+        players = [member.owner or member for member in session.sync_clients]
+        leader = next((player for player in players if not player.synced_to), players[0])
         resync = session.mass.create_task(
             leader.resync_live_source(lambda: session.media.elapsed_time or 0)
         )
