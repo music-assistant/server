@@ -79,6 +79,7 @@ def _setup_entries(has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
     return (
         replace(
             CONF_ENTRY_CONTENT_TYPE,
+            translation_key="setup_content_type",
             options=[ConfigValueOption(value) for value in SUPPORTED_CONTENT_TYPES],
             validate=lambda value: value in SUPPORTED_CONTENT_TYPES,
         ),

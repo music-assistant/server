@@ -25,7 +25,7 @@
     },
     "folder_id": {
       "label": "OneDrive folder to scan",
-      "description": "Path of the OneDrive folder to scan, e.g. 'Music' or 'Documents/Music'. Leave as 'root' to scan the whole drive."
+      "description": "Path of the OneDrive folder to scan, for example `Music` or `Documents/Music`. Keep `root` to scan the whole drive."
     }
   },
   "setup_flow": {

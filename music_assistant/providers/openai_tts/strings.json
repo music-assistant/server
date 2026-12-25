@@ -6,7 +6,7 @@
     },
     "api_key": {
       "label": "API key",
-      "description": "The API key to authenticate with. Required for the OpenAI cloud API, most self-hosted servers need no key at all."
+      "description": "Required for the OpenAI cloud API. Most self-hosted servers need no key."
     },
     "model": {
       "label": "Model",

@@ -138,7 +138,7 @@ def read_setup_value(
 def _cloud_setup_entries(*, has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
     """Return the config entries collected by the shared cloud setup form."""
     return (
-        CONF_ENTRY_CONTENT_TYPE,
+        replace(CONF_ENTRY_CONTENT_TYPE, translation_key="setup_content_type"),
         ConfigEntry(key=CONF_CLIENT_ID, type=ConfigEntryType.STRING, required=True),
         ConfigEntry(
             key=CONF_CLIENT_SECRET,

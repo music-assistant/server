@@ -2,7 +2,7 @@
   "config_entries": {
     "api_base_url": {
       "label": "API base URL",
-      "description": "Base URL of your local NeteaseCloudMusicApi-compatible service."
+      "description": "For example `http://192.168.1.10:3000`."
     },
     "quality": {
       "label": "Preferred quality",

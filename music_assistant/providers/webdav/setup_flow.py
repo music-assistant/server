@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 _ENTRIES = (
     ConfigEntry(
         key=CONF_CONTENT_TYPE,
+        translation_key="setup_content_type",
         type=ConfigEntryType.STRING,
         options=[
             ConfigValueOption("music"),
@@ -30,7 +31,9 @@ _ENTRIES = (
     ConfigEntry(key=CONF_URL, type=ConfigEntryType.STRING, required=True),
     ConfigEntry(key=CONF_USERNAME, type=ConfigEntryType.STRING, required=False),
     ConfigEntry(key=CONF_PASSWORD, type=ConfigEntryType.SECURE_STRING, required=False),
-    ConfigEntry(key=CONF_VERIFY_SSL, type=ConfigEntryType.BOOLEAN, default_value=False),
+    ConfigEntry(
+        key=CONF_VERIFY_SSL, type=ConfigEntryType.BOOLEAN, default_value=False, advanced=True
+    ),
 )
 
 

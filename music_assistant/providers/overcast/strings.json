@@ -1,8 +1,7 @@
 {
   "config_entries": {
     "username": {
-      "label": "[%key:common::config_entries::email::label%]",
-      "description": "Your Overcast account email address."
+      "label": "[%key:common::config_entries::email::label%]"
     },
     "password": {
       "label": "[%key:common::config_entries::password::label%]"

@@ -42,7 +42,7 @@ async def run_setup(session: SetupSession) -> None:
     :param session: The setup session driving the flow.
     """
     setup_data = dict(session.context.setup_data)
-    client_id_default = str(setup_data.get(CONF_CLIENT_ID) or "")
+    client_id_default = str(setup_data.get(CONF_CLIENT_ID) or "") or None
     errors: dict[str, str | SetupFlowError] | None = None
 
     while True:

@@ -25,7 +25,7 @@
     },
     "folder_id": {
       "label": "Drive folder ID to scan",
-      "description": "The ID of the Drive folder to scan, i.e. the part after /folders/ in the URL when the folder is opened in the Google Drive web app (not the folder name). Leave as 'root' to scan the whole drive."
+      "description": "The ID of the Drive folder to scan, i.e. the part after /folders/ in the URL when the folder is opened in the Google Drive web app (not the folder name). Keep `root` to scan the whole drive."
     }
   },
   "setup_flow": {

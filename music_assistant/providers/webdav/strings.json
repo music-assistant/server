@@ -1,7 +1,8 @@
 {
   "config_entries": {
     "content_type": {
-      "label": "What do you want to add?",
+      "label": "Content type",
+      "description": "The type of content stored on this WebDAV server",
       "options": {
         "music": "[%key:common::config_entries::content_type::options::music%]",
         "audiobooks": "[%key:common::config_entries::content_type::options::audiobooks%]",
@@ -19,8 +20,8 @@
       "label": "[%key:common::config_entries::password::label%]"
     },
     "verify_ssl": {
-      "label": "Verify SSL certificate",
-      "description": "Verify SSL certificates when connecting to HTTPS WebDAV servers"
+      "label": "[%key:common::config_entries::verify_ssl::label%]",
+      "description": "[%key:common::config_entries::verify_ssl::description%]"
     }
   },
   "setup_flow": {

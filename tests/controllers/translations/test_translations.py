@@ -588,6 +588,23 @@ def test_setup_flow_finish_library_sync_is_shared() -> None:
     )
 
 
+@pytest.mark.parametrize("reason", ["timed_out", "replaced", "internal_error"])
+def test_setup_flow_abort_reasons_are_shared(reason: str) -> None:
+    """A setup that the engine ends says why, for a provider without texts for it."""
+    ctrl = _make_controller()
+    ctrl._source = build_translations_source()
+    step = SetupFlowStep(
+        flow_id="test",
+        step_id="abort",
+        type=FlowStepType.ABORT,
+        reason=reason,
+        translation_owner="provider.qobuz",
+    )
+    with _active_resolver(ctrl, None):
+        serialized = step.to_dict()
+    assert serialized["reason"] == ctrl._source[f"common.setup_flow.abort.{reason}"]
+
+
 def test_setup_flow_field_errors_are_shared() -> None:
     """
     A form field the setup flow engine rejects reads as a message instead of its error slug.

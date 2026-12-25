@@ -444,6 +444,15 @@
         "sound_effects": "Sound effects"
       }
     },
+    "setup_content_type": {
+      "label": "What do you want to add?",
+      "options": {
+        "audiobooks": "[%key:common::config_entries::content_type::options::audiobooks%]",
+        "music": "[%key:common::config_entries::content_type::options::music%]",
+        "podcasts": "[%key:common::config_entries::content_type::options::podcasts%]",
+        "sound_effects": "[%key:common::config_entries::content_type::options::sound_effects%]"
+      }
+    },
     "mass_player_id": {
       "label": "Connected Music Assistant player"
     },
@@ -1516,6 +1525,11 @@
     },
     "finish_silent": {
       "title": "Done"
+    },
+    "abort": {
+      "timed_out": "This step took too long. Start the setup again to retry.",
+      "replaced": "The setup was started again somewhere else.",
+      "internal_error": "Something went wrong. Start the setup again. If it keeps failing, the log of Music Assistant shows why."
     }
   },
   "page": {

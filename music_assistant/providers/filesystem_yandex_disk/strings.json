@@ -12,7 +12,7 @@
     },
     "folder_id": {
       "label": "Root folder to scan",
-      "description": "Yandex Disk path to scan, for example disk:/Music. Leave as 'root' to scan the whole disk."
+      "description": "Yandex Disk path to scan, for example `disk:/Music`. Keep `root` to scan the whole disk."
     },
     "content_type": {
       "label": "[%key:common::config_entries::content_type::label%]",
