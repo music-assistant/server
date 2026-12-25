@@ -106,6 +106,7 @@ from music_assistant.controllers.music.constants import (
     SEARCH_CACHE_EXPIRATION_COMBINED,
     SEARCH_CACHE_EXPIRATION_LOCAL_PROVIDER,
     SEARCH_CACHE_EXPIRATION_STREAMING_PROVIDER,
+    SEARCH_MEDIA_TYPES,
     SEARCH_PROVIDER_HARD_TIMEOUT,
     SEARCH_PROVIDER_SOFT_TIMEOUT,
     TRACK_RECONCILIATION_BATCH_SIZE,
@@ -738,7 +739,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     async def search(
         self,
         search_query: str,
-        media_types: list[MediaType] = MediaType.ALL,
+        media_types: list[MediaType] = SEARCH_MEDIA_TYPES,
         limit: int = 25,
         library_only: bool = False,
         providers: list[str] | None = None,
@@ -760,7 +761,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # several providers reject an empty query with a hard error
             return SearchResults()
         if not media_types:
-            media_types = MediaType.ALL
+            media_types = SEARCH_MEDIA_TYPES
         if library_only and providers is None:
             # handle deprecated library_only flag
             providers = ["library"]
@@ -859,10 +860,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 # skip media types for which the library already holds a (near)
                 # exact match that is mapped to this provider: searching the
                 # provider again for that media type will not add anything new
-                prov_media_types = [
+                # (collections are in the library only)
+                prov_media_types: list[MediaType] = [
                     mt
                     for mt in media_types
-                    if (mt, prov.domain) not in covered_media_types
+                    if mt != MediaType.COLLECTION
+                    and (mt, prov.domain) not in covered_media_types
                     and (mt, prov.instance_id) not in covered_media_types
                 ]
                 if not prov_media_types:
@@ -946,6 +949,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for item in sublist
                 if item is not None
             ][:limit],
+            collections=library_results.collections,
         )
 
         # the search results should already be sorted by relevance
@@ -961,6 +965,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             "audiobooks",
             "podcasts",
             "sound_effects",
+            "collections",
         ):
             setattr(result, field, sort_search_result(search_query, getattr(result, field)))
         # only cache the combined result if all providers contributed,
@@ -1083,6 +1088,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for media_type, items in zip(searchable_media_types, search_results, strict=True):
             if items:
                 setattr(result, result_fields[media_type], items)
+        if MediaType.COLLECTION in media_types:
+            of_audiobooks = await self.audiobooks.search_collections(search_query, limit)
+            of_playlists = await self.playlists.search_collections(search_query, limit)
+            result.collections = [
+                x
+                for pair in zip_longest(of_audiobooks, of_playlists)
+                for x in pair
+                if x is not None
+            ][:limit]
         return result
 
     @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
@@ -3981,6 +3995,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=self.domain
             )
         )
+        for ctrl in (self.audiobooks, self.playlists):
+            self.mass.create_task(ctrl.refresh_collection_search_entries())
         # freshly synced content is the only source of new duplicates, so the reconciliation
         # pass owes the library another walk; it starts once the current one reaches the end,
         # since rewinding right now would keep re-examining the same prefix forever

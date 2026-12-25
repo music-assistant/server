@@ -197,6 +197,8 @@ def _bare_controller(candidate_rows: list[dict[str, int]]) -> MusicController:
     ctrl.logger = Mock()
     ctrl._database = Mock(get_rows_from_query=AsyncMock(return_value=candidate_rows))
     ctrl.mass = Mock(tasks=Mock(get_tasks_by_metadata=Mock(return_value=[])))
+    ctrl.audiobooks = Mock()
+    ctrl.playlists = Mock()
     return ctrl
 
 

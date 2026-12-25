@@ -25,6 +25,15 @@ class CollectionPath(NamedTuple):
     provider_instance: str | None = None
 
 
+class CollectionSearchEntry(NamedTuple):
+    """A collection of the library, as the search looks it up by name."""
+
+    search_name: str
+    path: CollectionPath
+    # the library ids of the items in the collection and its subfolders
+    item_ids: set[int]
+
+
 def get_collection_item_id(
     collection_name: str,
     item_media_type: MediaType,

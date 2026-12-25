@@ -71,6 +71,9 @@ MATCH_SEARCH_LIMIT: Final[int] = 10
 # how many of an artist's tracks, and of its albums, are searched for to match the artist
 MATCH_REFERENCE_LIMIT: Final[int] = 10
 
+# what a global search looks for when no media types are given
+SEARCH_MEDIA_TYPES: Final[list[MediaType]] = [*MediaType.ALL, MediaType.COLLECTION]
+
 # max time to wait for a single provider's search results before
 # contributing empty results for it, so one slow provider can never block
 # the whole search; the provider search itself continues in the background

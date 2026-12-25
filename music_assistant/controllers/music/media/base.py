@@ -115,6 +115,7 @@ from music_assistant.controllers.music.sorting import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.collections import (
     CollectionPath,
+    CollectionSearchEntry,
     collections_changed,
     get_collection_item_id,
     get_collection_path_from_item_id,
@@ -133,7 +134,7 @@ from music_assistant.helpers.external_ids import (
     parse_external_item_id,
 )
 from music_assistant.helpers.images import replace_provider_images
-from music_assistant.helpers.json import json_loads, serialize_to_json
+from music_assistant.helpers.json import json_dumps, json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import (
     exact_provider,
     has_visible_source,
@@ -380,6 +381,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         """Initialize class."""
         self.mass = mass
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.music.{self.media_type.value}")
+        # filled by the first search and after each library sync
+        self._collection_search_entries: list[CollectionSearchEntry] | None = None
         # register (base) api handlers
         self.api_base = api_base = f"{self.media_type}s"
         self.mass.register_api_command(
@@ -970,49 +973,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param favorite: Only include the items the current user likes (True) or dislikes (False).
         """
         path = get_collection_path_from_item_id(item_id, self.mass.config.get(CONF_PROVIDERS, {}))
-        query_params: dict[str, Any] = {}
-        query_parts: list[str] = []
-        provider_filter = self._ensure_provider_filter(None)
-        if provider_filter:
-            query_parts.append(
-                self._provider_filter_clause(query_params, provider_filter, in_library_only=True)
-            )
-        query_parts.extend(self.listing_filter(query_params))
-        sql_query, base_query_params = self._build_final_query(query_parts, [], summary=False)
-        for key, value in base_query_params.items():
-            query_params.setdefault(key, value)
-        sql_query = await self._adapt_query_for_collections(
-            sql_query,
-            query_params,
-            summary=False,
-            collection=path,
-            provider_filter=provider_filter,
-        )
-        db_rows = await self.mass.music.database.get_rows_from_query(
-            sql_query, query_params, limit=0
-        )
-        if not db_rows:
-            raise MediaNotFoundError(f"Collection {path.titles[-1]} not found.")
-
-        hidden_sources = self._hidden_sources()
-        items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
-        metadata = MediaCollectionMetadata()
-        collection_type = CollectionType(db_rows[0]["collection_type"])
-        for db_row in db_rows:
-            if db_row["type"] == "total":
-                metadata = self._parse_collection_metadata(db_row, hidden_sources)
-                continue
-            row_items = self._parse_collection_items(db_row, hidden_sources, summary=False)
-            if favorite is not None:
-                row_items = UniqueList(x for x in row_items if x.favorite is favorite)
-            if db_row["name"] is None:
-                items.extend(row_items)
-            elif row_items:
-                items.append(
-                    self._parse_collection_row(
-                        db_row, row_items, hidden_sources, parents=path.titles
-                    )
-                )
+        collection = await self._load_collection(path, summary=False, favorite=favorite)
+        items = collection.items
         if search:
             normalized_search = create_safe_string(search, True, True)
             items = UniqueList(
@@ -1022,15 +984,66 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             )
         if offset or limit:
             items = UniqueList(items[offset : offset + limit] if limit else items[offset:])
-        return MediaCollection[ItemCls | MediaCollection[ItemCls]](
-            item_id=item_id,
-            name=path.titles[-1],
-            provider="library",
-            provider_mappings=set(),
-            items=items,
-            metadata=metadata,
-            collection_type=collection_type,
+        collection.items = items
+        return collection
+
+    async def search_collections(
+        self, search_query: str, limit: int = 25
+    ) -> list[MediaCollection[ItemCls | MediaCollection[ItemCls]]]:
+        """
+        Search the collections in the library by name, those inside another one included.
+
+        A collection added since the last library sync may be missing.
+
+        :param search_query: Search query.
+        :param limit: Maximum number of collections to return.
+        """
+        if not (search := create_safe_string(search_query, True, True)):
+            return []
+        if self._collection_search_entries is None:
+            await self.refresh_collection_search_entries()
+        matches = [x for x in self._collection_search_entries or [] if search in x.search_name]
+        matches.sort(key=lambda x: (x.search_name != search, x.search_name))
+        collections: list[MediaCollection[ItemCls | MediaCollection[ItemCls]]] = []
+        for match in matches:
+            if len(collections) == limit:
+                break
+            # not found when it is gone by now, or not visible to the user
+            with suppress(MediaNotFoundError):
+                collections.append(
+                    await self._load_collection(match.path, summary=True, item_ids=match.item_ids)
+                )
+        return collections
+
+    async def refresh_collection_search_entries(self) -> None:
+        """Read the names of all collections in the library, for the search."""
+        query_params: dict[str, Any] = {}
+        db_rows = await self.mass.music.database.get_rows_from_query(
+            f"""
+            SELECT
+                json_extract(iter_coll.value, '$.title') AS title,
+                json_extract(iter_coll.value, '$.parents') AS parents,
+                json_extract(iter_coll.value, '$.provider_instance') AS provider_instance,
+                json_group_array(item_id) AS item_ids
+            FROM {self.db_table}, json_each(json_extract(metadata, '$.collections')) AS iter_coll
+            WHERE {self._provider_filter_clause(query_params, None, in_library_only=True)}
+            GROUP BY title, parents, provider_instance
+            """,
+            query_params,
+            limit=0,
         )
+        item_ids: dict[CollectionPath, set[int]] = {}
+        for db_row in db_rows:
+            account = db_row["provider_instance"]
+            parents = json_loads(db_row["parents"] or "[]") if account else []
+            titles = (*parents, db_row["title"])
+            for level in range(1, len(titles) + 1):
+                path = CollectionPath(titles[:level], account)
+                item_ids.setdefault(path, set()).update(json_loads(db_row["item_ids"]))
+        self._collection_search_entries = [
+            CollectionSearchEntry(create_safe_string(path.titles[-1], True, True), path, ids)
+            for path, ids in item_ids.items()
+        ]
 
     async def get_library_item(self, item_id: int | str) -> ItemCls:
         """Get single library item by id."""
@@ -4289,6 +4302,82 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             items=items,
             metadata=self._parse_collection_metadata(db_row, hidden_sources),
             collection_type=CollectionType(db_row["collection_type"]),
+        )
+
+    async def _load_collection(
+        self,
+        path: CollectionPath,
+        summary: bool,
+        favorite: bool | None = None,
+        item_ids: set[int] | None = None,
+    ) -> MediaCollection[ItemCls | MediaCollection[ItemCls]]:
+        """
+        Load a collection from the library.
+
+        :param path: Where the collection is.
+        :param summary: Return slim summary items instead of fully hydrated ones.
+        :param favorite: Only include the items the current user likes (True) or dislikes (False).
+        :param item_ids: Library ids of the items in the collection, when known: spares the
+            query from looking through the whole library.
+        """
+        query_params: dict[str, Any] = {}
+        query_parts: list[str] = []
+        if item_ids is not None:
+            query_params["item_ids"] = json_dumps(list(item_ids))
+            query_parts.append(
+                f"{self.db_table}.item_id IN (SELECT value FROM json_each(:item_ids))"
+            )
+        provider_filter = self._ensure_provider_filter(None)
+        if provider_filter:
+            query_parts.append(
+                self._provider_filter_clause(query_params, provider_filter, in_library_only=True)
+            )
+        query_parts.extend(self.listing_filter(query_params))
+        sql_query, base_query_params = self._build_final_query(query_parts, [], summary=summary)
+        for key, value in base_query_params.items():
+            query_params.setdefault(key, value)
+        sql_query = await self._adapt_query_for_collections(
+            sql_query,
+            query_params,
+            summary=summary,
+            collection=path,
+            provider_filter=provider_filter,
+        )
+        db_rows = await self.mass.music.database.get_rows_from_query(
+            sql_query, query_params, limit=0
+        )
+        if not db_rows:
+            raise MediaNotFoundError(f"Collection {path.titles[-1]} not found.")
+
+        hidden_sources = self._hidden_sources()
+        items: UniqueList[ItemCls | MediaCollection[ItemCls]] = UniqueList()
+        metadata = MediaCollectionMetadata()
+        collection_type = CollectionType(db_rows[0]["collection_type"])
+        for db_row in db_rows:
+            if db_row["type"] == "total":
+                metadata = self._parse_collection_metadata(db_row, hidden_sources)
+                continue
+            row_items = self._parse_collection_items(db_row, hidden_sources, summary)
+            if favorite is not None:
+                row_items = UniqueList(x for x in row_items if x.favorite is favorite)
+            if db_row["name"] is None:
+                items.extend(row_items)
+            elif row_items:
+                items.append(
+                    self._parse_collection_row(
+                        db_row, row_items, hidden_sources, parents=path.titles
+                    )
+                )
+        return MediaCollection[ItemCls | MediaCollection[ItemCls]](
+            item_id=get_collection_item_id(
+                path.titles[-1], self.media_type, path.provider_instance, path.titles[:-1]
+            ),
+            name=path.titles[-1],
+            provider="library",
+            provider_mappings=set(),
+            items=items,
+            metadata=metadata,
+            collection_type=collection_type,
         )
 
     def _collection_entry_clause(
