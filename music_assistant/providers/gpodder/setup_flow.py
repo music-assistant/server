@@ -63,6 +63,7 @@ async def run_setup(session: SetupSession) -> None:
                     ConfigValueOption(value=METHOD_GPODDER),
                     ConfigValueOption(value=METHOD_NEXTCLOUD),
                 ],
+                expanded_options=True,
             )
         ],
         step_id="user",

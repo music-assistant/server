@@ -2228,9 +2228,13 @@ async def test_opensubsonic_error_with_translation_args_is_formatted(
         patch.object(flow_mass, "load_provider_config", load_mock),
     ):
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
-        retry_step = await flow_mass.config.submit_setup_flow(
-            step.flow_id, {CONF_BASE_URL: address}
-        )
+        await flow_mass.config.submit_setup_flow(step.flow_id, {"auth_method": "password"})
+        login: dict[str, ConfigValueType] = {
+            CONF_BASE_URL: address,
+            "username": "listener",
+            "password": "secret",
+        }
+        retry_step = await flow_mass.config.submit_setup_flow(step.flow_id, login)
         assert retry_step.type == FlowStepType.FORM
         assert retry_step.errors == {"base": str(error)}
         for locale, template in (
@@ -2248,12 +2252,12 @@ async def test_opensubsonic_error_with_translation_args_is_formatted(
             assert serialized["errors"] == {"base": template.format(address)}
             assert "error_translations" not in serialized
             assert retry_step.errors == {"base": str(error)}
-        invalid_step = await flow_mass.config.submit_setup_flow(step.flow_id, {CONF_BASE_URL: None})
+        invalid_step = await flow_mass.config.submit_setup_flow(
+            step.flow_id, {**login, CONF_BASE_URL: None}
+        )
         assert invalid_step.errors == {CONF_BASE_URL: "required"}
         assert not invalid_step.error_translations
-        finish_step = await flow_mass.config.submit_setup_flow(
-            step.flow_id, {CONF_BASE_URL: address}
-        )
+        finish_step = await flow_mass.config.submit_setup_flow(step.flow_id, login)
     assert finish_step.type == FlowStepType.FINISH
 
 

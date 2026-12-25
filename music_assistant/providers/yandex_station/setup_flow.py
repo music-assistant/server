@@ -115,6 +115,7 @@ async def _run_own(session: SetupSession) -> None:
                         ConfigValueOption(value=METHOD_QR),
                         ConfigValueOption(value=METHOD_COOKIES),
                     ],
+                    expanded_options=True,
                 ),
                 ConfigEntry(
                     key=CONF_REMEMBER_SESSION,
