@@ -62,7 +62,8 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 
 ```
 airplay/
-├── provider.py           # Main provider class, MDNS discovery, DACP server, PTP daemon
+├── provider.py           # Main provider class, MDNS discovery, DACP server
+├── ptp_daemon.py        # PtpDaemon: the one PTP clock daemon of the server
 ├── player.py             # AirPlayPlayer implementation
 ├── speaker.py            # AirPlaySpeaker: a speaker of a set that plays as one player
 ├── stream_session.py     # Manages streaming sessions for synchronized playback
@@ -697,11 +698,14 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
 Native AirPlay 2 receivers that advertise `SupportsPTP` are timed via PTP
 (IEEE 1588/gPTP). Only one process per host can bind the privileged PTP ports
 (UDP 319/320) and every receiver in a sync group must lock to the same
-grandmaster, so the provider runs **one** `cliairplay --ptp-daemon` for its
-whole lifetime (spawned at setup, terminated at unload, restarted once if it
-crashes). AirPlay 2-capable streams are started with `--ptp-shared` once the
-daemon reports it is serving, attaching them to its elected clock via shared
-memory. A sync group resolves that choice once and applies it to every member,
+grandmaster, so a server runs **one** `cliairplay --ptp-daemon`: the shared
+`PtpDaemon`. A provider that needs it acquires it at setup and releases it at
+unload. It runs while anyone holds it and is restarted once if it crashes, and
+also when a holder needs it on another network address. Every start and stop
+happens under one lock, so there is never a second daemon, nor one that nobody
+holds. AirPlay 2-capable streams are started with `--ptp-shared` once the daemon
+reports it is serving, attaching them to its elected clock via shared memory. A
+sync group resolves that choice once and applies it to every member,
 so a group never mixes members on the shared clock with members off it.
 
 Sendspin-bridged players hold the same line across their Sendspin group. Their
@@ -716,6 +720,12 @@ grant the binary `CAP_NET_BIND_SERVICE` (for example,
 `setcap cap_net_bind_service=+ep <path-to-cliairplay>`) and retain that capability
 in the container's bounding set. UDP 319/320 must also be free on the container's
 network namespace.
+
+A holder can ask the daemon to stand in for nqptp as well (`--nqptp-compat`), so a
+shairport-sync on the same host can receive AirPlay 2 without a second program on
+those ports. That also takes UDP 9000. When only that port is in use, the daemon does
+without that part and playback to AirPlay speakers keeps its clock. A real nqptp on
+the host holds all three ports, so the daemon cannot bind next to it.
 
 If the daemon cannot bind, the provider logs a warning and native AirPlay 2
 streams fall back to NTP timing. Playback keeps working, but native AirPlay 2
