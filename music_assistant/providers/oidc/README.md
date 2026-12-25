@@ -55,7 +55,7 @@ the [webserver README](../../controllers/webserver/README.md)). In short:
 
 A username never links, and a disabled user is refused. The role mapping counts when the user is
 created; later sign-ins do not change the role. A user who is signed in links a sign-in to their own
-account by starting it with the purpose `link`.
+account by starting it with the purpose `link`, which only the remote app offers.
 
 An entry of `role_mapping` is `group=role`. The role is the name of a role (`Administrator`,
 `User`, or a custom role; case does not matter) or its id; the part after the last `=` is the

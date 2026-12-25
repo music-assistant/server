@@ -49,6 +49,8 @@ if TYPE_CHECKING:
 ISSUER = "https://idp.example"
 DOMAIN = "fake_auth"
 INSTANCE_ID = f"{DOMAIN}--test"
+# the PKCE code verifier of a remote app
+CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 STORED_CONF = {"type": "auth", "domain": DOMAIN, "instance_id": INSTANCE_ID, "enabled": True}
 
 
@@ -779,25 +781,19 @@ async def test_two_sign_ins_of_a_new_identity_create_one_user(idp: IdentityAuthP
 async def test_a_sign_in_to_link_adds_the_identity_to_the_user_who_started_it(
     idp: IdentityAuthProvider,
 ) -> None:
-    """A user links a sign-in over its own connection, and the callback signs nobody in."""
-    mass = idp.mass
-    auth = mass.webserver.auth
+    """A user links a sign-in over its own connection, which signs nobody in."""
+    auth = idp.mass.webserver.auth
     user = await auth.create_user(username="alice", display_name="Alice")
     idp.identity = _identity("sub-1", username="someone-else", display_name="Somebody")
     set_current_user(user)
 
-    started = await auth.get_auth_url("idp", purpose="link")
+    started = await _start_app_sign_in(idp, purpose="link")
     state = started["state"]
     assert state is not None
-    request = make_mocked_request(
-        "GET", f"/auth/callback?code=idp_code&state={state}", app=web.Application()
-    )
-    set_current_user(None)
     with patch.object(auth, "create_token", AsyncMock(return_value="token")) as create_token:
-        response = await mass.webserver._handle_auth_callback(request)
+        result = await auth.exchange_authorization_code(state, "idp_code", CLIENT_VERIFIER)
 
-    assert response.status == 200
-    assert "linked to your account" in (response.text or "")
+    assert result == {"success": True}
     create_token.assert_not_awaited()
     assert [
         identity.subject for identity in await auth.identities.get_user_identities(user.user_id)
@@ -809,6 +805,30 @@ async def test_a_sign_in_to_link_adds_the_identity_to_the_user_who_started_it(
     signed_in = await _sign_in(idp, idp.identity)
     assert signed_in.user is not None
     assert signed_in.user.user_id == user.user_id
+
+
+async def test_a_sign_in_to_link_is_not_completed_by_a_browser(
+    idp: IdentityAuthProvider,
+) -> None:
+    """A link needs the connection of its user, so the callback of the server never completes one."""
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user(username="alice")
+    idp.identity = _identity("sub-1")
+    set_current_user(user)
+
+    refused = await auth.get_auth_url("idp", purpose="link")
+    set_current_user(None)
+    started = await auth.get_authorization_url("idp", link_user_id=user.user_id)
+    assert started is not None
+    result = await auth.handle_oauth_callback("idp_code", started[1].state)
+
+    assert refused == {
+        "authorization_url": None,
+        "error": "purpose link requires a code_challenge",
+    }
+    assert not result.success
+    assert await auth.identities.get_identity(ISSUER, "sub-1") is None
+    assert not auth.pending_logins._pending
 
 
 @pytest.mark.parametrize("starter", [None, UserRole.GUEST, "unknown_purpose"])
@@ -827,11 +847,16 @@ async def test_a_sign_in_to_link_needs_a_user_who_can_link(
     elif starter == "unknown_purpose":
         set_current_user(await auth.create_user(username="alice"))
 
-    started = await auth.get_auth_url(
-        "idp", purpose="test" if starter == "unknown_purpose" else "link"
+    started = await _start_app_sign_in(
+        idp, purpose="test" if starter == "unknown_purpose" else "link"
     )
 
-    assert started["authorization_url"] is None
+    assert started == {
+        "authorization_url": None,
+        "error": "Invalid purpose"
+        if starter == "unknown_purpose"
+        else "purpose link requires the connection of a user who can link a sign-in",
+    }
     assert not auth.pending_logins._pending
 
 
@@ -853,19 +878,21 @@ async def test_a_sign_in_to_link_keeps_the_identity_of_another_user(
     if linked_to == "a_deleted_user":
         # a user that is gone without its identities, as a restored database can hold
         await auth.database.delete("users", {"user_id": other.user_id})
-    started = await auth.get_authorization_url("idp", link_user_id=user.user_id)
-    assert started is not None
+    set_current_user(user)
+    started = await _start_app_sign_in(idp, purpose="link")
+    state = started["state"]
+    assert state is not None
 
-    result = await auth.handle_oauth_callback("idp_code", started[1].state)
+    result = await auth.exchange_authorization_code(state, "idp_code", CLIENT_VERIFIER)
 
     stored = await auth.identities.get_identity(ISSUER, "sub-1")
     assert stored is not None
     if linked_to == "another_user":
-        assert result == AuthResult(success=False, error="This sign-in is linked to another user")
+        assert isinstance(result, AuthFailure)
+        assert result.translation_key == "login_identity_linked_elsewhere"
         assert stored.user_id == other.user_id
     else:
-        assert result.success
-        assert result.purpose == "link"
+        assert result == {"success": True}
         assert stored.user_id == user.user_id
 
 
@@ -1039,6 +1066,28 @@ async def _sign_in(idp: IdentityAuthProvider, identity: ExternalIdentity) -> Aut
     idp.identity = identity
     pending = _start_pending(idp.mass, INSTANCE_ID)
     return await idp.mass.webserver.auth.handle_oauth_callback("idp_code", pending.state)
+
+
+async def _start_app_sign_in(idp: IdentityAuthProvider, purpose: str) -> dict[str, str | None]:
+    """
+    Start a sign-in as the remote app does, over the connection of the current user.
+
+    :param idp: The identity provider.
+    :param purpose: What the sign-in is for.
+    """
+    auth = idp.mass.webserver.auth
+    client = MagicMock(auth_transport=AuthTransport.REMOTE, request_host="127.0.0.1:8095")
+    with (
+        patch.object(auth, "_get_calling_client", return_value=client),
+        patch.object(idp, "supports_remote_app", AsyncMock(return_value=True)),
+    ):
+        return await auth.get_auth_url(
+            "idp",
+            code_challenge=pkce_challenge(CLIENT_VERIFIER),
+            code_challenge_method="S256",
+            redirect_target="app",
+            purpose=purpose,
+        )
 
 
 async def _get_email(auth: AuthenticationManager, user: User) -> str | None:

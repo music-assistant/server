@@ -1251,7 +1251,8 @@ class AuthenticationManager:
             for the remote app, which is only allowed over Remote Access, requires a
             code_challenge and is completed with auth/exchange.
         :param purpose: What the sign-in is for: "login" (default) signs a user in, "link"
-            adds the identity to the user of this (authenticated) connection.
+            adds the identity to the user of this (authenticated) connection, which requires
+            a code_challenge and is completed with auth/exchange on a connection of that user.
         :return: Dictionary with authorization_url, the state of the sign-in and when it
             expires (ISO 8601), or authorization_url None plus an error when the request is
             invalid or the provider does not support it. A sign-in that can not be started
@@ -1274,6 +1275,8 @@ class AuthenticationManager:
             return {"authorization_url": None, "error": "Invalid redirect_target"}
         if purpose not in ("login", "link"):
             return {"authorization_url": None, "error": "Invalid purpose"}
+        if purpose == "link" and not code_challenge:
+            return {"authorization_url": None, "error": "purpose link requires a code_challenge"}
         link_user = get_current_user() if purpose == "link" else None
         if purpose == "link" and not (link_user and can_have_identities(link_user)):
             return {
@@ -1459,8 +1462,9 @@ class AuthenticationManager:
         :param issuer: The issuer the identity provider names itself with (RFC 9207), if any.
         """
         pending = self.pending_logins.pop(state)
-        # a sign-in that returns to the app is completed by the app itself (auth/exchange)
-        if not pending or pending.redirect_target != "server":
+        # a sign-in that returns to the app is completed by the app itself (auth/exchange), as
+        # is one to link: nothing here tells whether the browser is that of the user to link to
+        if not pending or pending.redirect_target != "server" or pending.purpose == "link":
             return AuthResult(success=False, error="Invalid or expired state parameter")
         params = {"code": code}
         if issuer is not None:
@@ -1481,7 +1485,6 @@ class AuthenticationManager:
             user=user,
             return_url=pending.return_url,
             provider_id=provider.sign_in_method_id,
-            purpose=pending.purpose,
         )
 
     @api_command("auth/exchange", authenticated=False)

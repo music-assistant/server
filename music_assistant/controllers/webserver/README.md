@@ -342,10 +342,10 @@ carries to the callback:
 - `login` (default) signs the user in
 - `link` adds the identity to a user that is signed in already. That user starts it with
   `auth/authorization_url(..., purpose="link")` on its authenticated connection; a guest or service
-  account can not. The callback links the identity to the user who started it, hands out no token
-  and answers with a page that closes itself. An identity that another user holds is refused
-  (`login_identity_linked_elsewhere`). Over the remote app, `auth/exchange` completes the link
-  only on a connection of the user who started it, and answers with `{"success": true}`
+  account can not. It needs a `code_challenge`, so it only works in the remote app:
+  `auth/exchange` completes the link, only on a connection of the user who started it, and answers
+  with `{"success": true}` instead of a token. The callback of the server refuses a sign-in to
+  link. An identity that another user holds is refused (`login_identity_linked_elsewhere`)
 - `test` is started by a setup flow (`AuthenticationManager.start_sign_in_test`), before its
   provider exists. The callback hands the verified identity to the flow that waits for it, or the
   reason the sign-in failed; nobody is signed in and nothing is stored. The flow ends the test
@@ -661,10 +661,10 @@ Sendspin server directly is bound to nothing.
   identity provider: one that lets its users set a verified address of their choice lets them
   sign in as the user who holds that address, as long as that user has no identity of that issuer
   and is no administrator
-- **Linking a sign-in**: A sign-in to link is bound to the user who started it, not to the browser
-  that completes it. Whoever completes it at the identity provider gets their identity linked to
-  that user, so a link URL is only for the one who started it. An identity that a user holds
-  already is never moved to another user
+- **Linking a sign-in**: A sign-in to link is completed on a connection of the user who started it,
+  which also proves with its code verifier that it started this sign-in. In the setup flow of a
+  provider, the administrator sees which account signed in before linking it. An identity that a
+  user holds already is never moved to another user
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization

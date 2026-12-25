@@ -273,19 +273,16 @@ async def test_ha_login_to_link_adds_the_ha_account_to_the_user_who_started_it(
     """A user links a Home Assistant account with another name, which signs it in from then on."""
     user = await _create_user(auth_manager, "alice")
 
-    linked = await _ha_login_callback(
-        auth_manager, provider, "ha_bob", ("bob", "Bob", None), link_user=user
-    )
-    signed_in = await _ha_login_callback(auth_manager, provider, "ha_bob", ("bob", None, None))
-
-    assert linked.success
-    assert linked.purpose == "link"
-    assert linked.user is not None
+    linked = await _link_ha_account(auth_manager, provider, "ha_bob", ("bob", "Bob", None), user)
+    assert linked == {"success": True}
     # linking leaves the profile alone, as it is no sign-in
-    assert linked.user.display_name == "Old name"
+    linked_user = await auth_manager.get_user(user.user_id)
+    assert linked_user is not None
+    assert linked_user.display_name == "Old name"
     ha_link = await _get_ha_link(auth_manager, "ha_bob")
     assert ha_link is not None
     assert ha_link["user_id"] == user.user_id
+    signed_in = await _ha_login_callback(auth_manager, provider, "ha_bob", ("bob", None, None))
     assert signed_in.user is not None
     assert signed_in.user.user_id == user.user_id
     assert len(await auth_manager.list_users()) == 1
@@ -298,11 +295,10 @@ async def test_ha_login_to_link_keeps_the_ha_account_of_another_user(
     user = await _create_user(auth_manager, "alice")
     other = await _create_user(auth_manager, "bob", ha_user_id="ha_bob")
 
-    result = await _ha_login_callback(
-        auth_manager, provider, "ha_bob", ("bob", None, None), link_user=user
-    )
+    result = await _link_ha_account(auth_manager, provider, "ha_bob", ("bob", None, None), user)
 
-    assert result == AuthResult(success=False, error="This sign-in is linked to another user")
+    assert isinstance(result, AuthFailure)
+    assert result.translation_key == "login_identity_linked_elsewhere"
     ha_link = await _get_ha_link(auth_manager, "ha_bob")
     assert ha_link is not None
     assert ha_link["user_id"] == other.user_id
@@ -888,7 +884,6 @@ async def _ha_login_callback(
     details: tuple[str | None, str | None, str | None],
     *,
     admin: bool = False,
-    link_user: User | None = None,
 ) -> AuthResult:
     """
     Complete a Home Assistant login for the given HA user and return its result.
@@ -898,10 +893,9 @@ async def _ha_login_callback(
     :param ha_user_id: The Home Assistant user id the login resolves to.
     :param details: The (username, display_name, avatar_url) Home Assistant returns for the user.
     :param admin: Whether the Home Assistant account is an admin.
-    :param link_user: The user who links the Home Assistant account, None to sign in.
     """
     _set_hass_provider(auth_manager.mass, ha_user_id=ha_user_id, admin=admin, details=details)
-    pending = _start_pending(auth_manager, provider, link_user)
+    pending = _start_pending(auth_manager, provider)
     with (
         patch.object(hass_auth, "get_token", AsyncMock(return_value={"access_token": "ha_token"})),
         patch.object(
@@ -909,6 +903,51 @@ async def _ha_login_callback(
         ),
     ):
         return await auth_manager.handle_oauth_callback("ha_code", pending.state)
+
+
+async def _link_ha_account(
+    auth_manager: AuthenticationManager,
+    provider: HomeAssistantAuthProvider,
+    ha_user_id: str,
+    details: tuple[str | None, str | None, str | None],
+    user: User,
+) -> dict[str, Any] | AuthFailure:
+    """
+    Link a Home Assistant account to a user over the remote app and return the answer.
+
+    :param auth_manager: The authentication manager the user is signed in with.
+    :param provider: The Home Assistant sign-in provider.
+    :param ha_user_id: The Home Assistant user id the login resolves to.
+    :param details: The (username, display_name, avatar_url) Home Assistant returns for the user.
+    :param user: The user who links the Home Assistant account.
+    """
+    _set_hass_provider(auth_manager.mass, ha_user_id=ha_user_id, details=details)
+    verifier = "client-verifier-" + "v" * 40
+    pending = auth_manager.pending_logins.start(
+        provider.instance_id,
+        AuthTransport.REMOTE,
+        "https://app.music-assistant.io/auth/callback/",
+        idp_code_verifier="login_verifier",
+        purpose="link",
+        link_user_id=user.user_id,
+        redirect_target="app",
+        client_code_challenge=pkce_challenge(verifier),
+    )
+    set_current_user(user)
+    try:
+        with (
+            patch.object(
+                hass_auth, "get_token", AsyncMock(return_value={"access_token": "ha_token"})
+            ),
+            patch.object(
+                provider, "_fetch_ha_user_id_via_websocket", AsyncMock(return_value=ha_user_id)
+            ),
+        ):
+            return await auth_manager.exchange_authorization_code(
+                pending.state, "ha_code", verifier
+            )
+    finally:
+        set_current_user(None)
 
 
 async def _add_on_ha_login_callback(
@@ -957,22 +996,18 @@ def _ha_unreachable() -> ClientConnectorError:
 def _start_pending(
     auth_manager: AuthenticationManager,
     provider: HomeAssistantAuthProvider,
-    link_user: User | None = None,
 ) -> login_flow.PendingLogin:
     """
     Start a Home Assistant sign-in that returns to the server and return it.
 
     :param auth_manager: The authentication manager to start the sign-in on.
     :param provider: The Home Assistant sign-in provider.
-    :param link_user: The user who links the Home Assistant account, None to sign in.
     """
     return auth_manager.pending_logins.start(
         provider.instance_id,
         AuthTransport.DIRECT,
         "http://ma.local:8095/auth/callback",
         idp_code_verifier="login_verifier",
-        purpose="link" if link_user else "login",
-        link_user_id=link_user.user_id if link_user else None,
     )
 
 

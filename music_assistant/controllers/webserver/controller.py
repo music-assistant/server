@@ -156,21 +156,15 @@ SETUP_TIMED_OUT_MESSAGE = (
     f"Setup was not completed within {SETUP_WINDOW_MINUTES} minutes of Music Assistant "
     "starting. Restart Music Assistant to try again."
 )
-# The page that ends a sign-in that signs nobody in, by its purpose
-SIGN_IN_DONE_HTML: Final = {
-    purpose: f"""
-    <html>
-    <body onload="window.close();">
-        <h1>{title}</h1>
-        <p>You may now close this window.</p>
-    </body>
-    </html>
-    """
-    for purpose, title in (
-        ("link", "This sign-in is now linked to your account"),
-        ("test", "The sign-in worked"),
-    )
-}
+# The page that ends a sign-in test, which signs nobody in
+SIGN_IN_TEST_DONE_HTML: Final = """
+<html>
+<body onload="window.close();">
+    <h1>The sign-in worked</h1>
+    <p>You may now close this window.</p>
+</body>
+</html>
+"""
 
 
 def _get_publish_addresses(
@@ -1556,9 +1550,8 @@ class WebserverController(CoreController):
                 code, state, request.query.get("iss")
             )
 
-            if auth_result.success and auth_result.purpose != "login":
-                done_html = SIGN_IN_DONE_HTML[auth_result.purpose]
-                return web.Response(text=done_html, content_type="text/html")
+            if auth_result.success and auth_result.purpose == "test":
+                return web.Response(text=SIGN_IN_TEST_DONE_HTML, content_type="text/html")
 
             if not auth_result.success or not auth_result.user:
                 # Return error page
