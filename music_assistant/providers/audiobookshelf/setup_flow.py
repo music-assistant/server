@@ -82,14 +82,7 @@ async def _connect(
     form_entries: tuple[ConfigEntry, ...],
     unused: dict[str, None],
 ) -> None:
-    """
-    Collect the connection details for one way to sign in and create the provider.
-
-    :param session: The setup session driving the flow.
-    :param step_id: The form step that asks for the details.
-    :param form_entries: The fields of the form.
-    :param unused: The credentials of the other way to sign in, without a value.
-    """
+    """Create the provider with one way to sign in, dropping the credentials of the other way."""
     errors: dict[str, str | SetupFlowError] | None = None
     setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
     while True:

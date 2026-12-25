@@ -60,14 +60,7 @@ async def run_setup(session: SetupSession) -> None:
 async def _connect(
     session: SetupSession, step_id: str, *, secret_key: str, unused_key: str
 ) -> None:
-    """
-    Collect the connection details for one way to sign in and create the provider.
-
-    :param session: The setup session driving the flow.
-    :param step_id: The form step that asks for the details.
-    :param secret_key: The secret this way to sign in needs.
-    :param unused_key: The secret of the other way to sign in, which is dropped.
-    """
+    """Create the provider with one way to sign in, dropping the secret of the other way."""
     errors: dict[str, str | SetupFlowError] | None = None
     setup_data: dict[str, ConfigValueType] = dict(session.context.setup_data)
     address = _join_address(setup_data)
@@ -96,13 +89,7 @@ async def _connect(
 def _connection_entries(
     setup_data: Mapping[str, ConfigValueType], address: str | None, secret_key: str
 ) -> list[ConfigEntry]:
-    """
-    Return the form fields for one way to sign in.
-
-    :param setup_data: The values collected so far, for prefill.
-    :param address: The address of the server, for prefill.
-    :param secret_key: The secret to ask for: the password (with a username) or the API key.
-    """
+    """Return the form fields for signing in with the given secret, prefilled where known."""
     has_secret = bool(setup_data.get(secret_key))
     with_password = secret_key == CONF_PASSWORD
     entries = [
@@ -151,11 +138,7 @@ def _join_address(setup_data: Mapping[str, ConfigValueType]) -> str | None:
 
 
 def _split_address(address: str) -> dict[str, ConfigValueType] | None:
-    """
-    Return the server address, port and path the provider is stored with.
-
-    :param address: The address as entered, returns None when it is not a full web address.
-    """
+    """Return the address, port and path to store, or None when it is no full web address."""
     try:
         url = URL(address.strip())
         if url.scheme not in ("http", "https") or not url.host:
