@@ -125,6 +125,7 @@ class OIDCSignIn:
             claim_names.display_name,
             claim_names.groups,
             "email",
+            "email_verified",
         } - {""}
         try:
             # the remote app only hands over the code, so its sign-ins name no issuer to check

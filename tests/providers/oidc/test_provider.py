@@ -435,6 +435,22 @@ async def test_a_verified_email_signs_in_the_user_that_holds_it(
     assert not (await _sign_in(auth_manager, idp)).success
 
 
+@pytest.mark.usefixtures("provider")
+async def test_an_email_is_verified_by_the_profile_when_the_id_token_does_not_say(
+    auth_manager: AuthenticationManager, idp: IdentityProvider
+) -> None:
+    """An ID token that has the email address but not whether it is verified reads the profile."""
+    idp.claim_overrides = {"email": "listener@example.com", "groups": ["family"]}
+    started = await auth_manager.get_authorization_url(INSTANCE_ID)
+    assert started is not None
+
+    identity = await _complete(auth_manager, idp.authorize(started[0]))
+
+    assert identity is not None
+    assert idp.userinfo_requests == 1
+    assert (identity.email, identity.email_verified) == ("listener@example.com", True)
+
+
 @pytest.mark.parametrize(
     ("options", "expected"),
     [
