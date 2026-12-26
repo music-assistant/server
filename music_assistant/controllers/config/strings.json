@@ -108,13 +108,15 @@
         "fetches_files": "Tracks as files",
         "requires_complete_files": "Files of the full length",
         "requires_content_length": "A length on every stream",
-        "requires_zero_wav_data_size": "WAV with size zero"
+        "requires_zero_wav_data_size": "WAV with size zero",
+        "reads_streams_in_blocks": "Radio and live sources in parts"
       },
       "option_descriptions": {
         "fetches_files": "fetches_files: the player gets each track as a file with a known length, instead of as a stream.",
         "requires_complete_files": "requires_complete_files: a track that ends too early is filled up with silence, so the player always gets the length it was told.",
         "requires_content_length": "requires_content_length: the player is told a length for everything it plays, also for radio.",
-        "requires_zero_wav_data_size": "requires_zero_wav_data_size: a WAV stream without a known length starts with size zero, instead of the largest possible size."
+        "requires_zero_wav_data_size": "requires_zero_wav_data_size: a WAV stream without a known length starts with size zero, instead of the largest possible size.",
+        "reads_streams_in_blocks": "reads_streams_in_blocks: a player that asks for a radio station or a live source one part at a time gets those parts of one continuous stream, instead of a new stream for every part."
       }
     },
     "troubleshoot_media_type": {

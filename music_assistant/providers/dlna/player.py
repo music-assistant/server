@@ -125,7 +125,8 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def default_playback_quirks(self) -> set[PlaybackQuirk]:
         """Return the quirks of the renderer in how it wants its audio delivered."""
-        quirks = {PlaybackQuirk.FETCHES_FILES}
+        # some renderers read every url as a file, in parts of a fixed size
+        quirks = {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.READS_STREAMS_IN_BLOCKS}
         if self.device is None:
             return quirks
         # most renderers take a file that ends early as the end of the track and play on

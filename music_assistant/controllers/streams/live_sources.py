@@ -7,6 +7,7 @@ Every stream of a source selects it on its plugin, and releases it when the stre
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from contextlib import aclosing, suppress
 from functools import partial
 from typing import TYPE_CHECKING
@@ -17,6 +18,13 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
+from music_assistant.controllers.streams.block_stream import (
+    BlockStream,
+    asked_block,
+    declared_block_stream_size,
+    declared_wav_data_size,
+    serve_block,
+)
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
     LIVE_SOURCE_INPUT_BURST,
@@ -82,7 +90,11 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
+    audio_input: AsyncGenerator[bytes],
+    output_format: AudioFormat,
+    *,
+    zero_wav_data_size: bool,
+    wav_data_size: int | None,
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -94,10 +106,14 @@ async def _pcm_passthrough_stream(
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
     :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
+    :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares, None
+        for a stream of unknown length.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
+            yield create_streaming_wave_header(
+                output_format, wav_data_size, zero_wav_data_size=zero_wav_data_size
+            )
         async for chunk in audio_input:
             yield chunk
 
@@ -207,6 +223,11 @@ class LiveSources:
         self.mass = streams.mass
         # The live HLS streams players fetch of live sources
         self._live_source_streams: KeptStreams[LiveHlsStream] = KeptStreams()
+        # The streams of live sources that their players read in blocks
+        self._block_streams: KeptStreams[BlockStream] = KeptStreams()
+        # Per player, held while such a stream starts: the player asks for its next part
+        # while the source of the first one is still being opened
+        self._block_stream_starts: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def serve_audio_source_stream(self, request: web.Request) -> web.StreamResponse:
         """Stream a live AudioSource playing on a player."""
@@ -222,6 +243,8 @@ class LiveSources:
         # disallowed switch), so answer it without touching the plugin.
         if request.method != "GET":
             return await self._serve_audio_source_head(request, session, player)
+        if (part := asked_block(request, player)) is not None:
+            return await self._serve_audio_source_blocks(request, session, player, part)
 
         source_stream = await self._open_audio_source_for_request(session, player)
         try:
@@ -294,11 +317,14 @@ class LiveSources:
 
     def release_live_source_streams(self, player_id: str) -> None:
         """
-        Release the live HLS streams of the live source of a player, which unselects it.
+        Release the kept streams of the live source of a player, which unselects it.
+
+        Those are its live HLS streams and the streams its players read in blocks.
 
         :param player_id: The player whose live source streams to release.
         """
         self._live_source_streams.release(player_id, None)
+        self._block_streams.release(player_id, None)
 
     def get_live_audio_source_session(self, media: PlayerMedia) -> AudioSourceSession | None:
         """Return the session of the live source ``media`` plays on a player, if it is one."""
@@ -470,12 +496,38 @@ class LiveSources:
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
         await resp.prepare(request)
+        audio_bytes = self._encode_audio_source(
+            player, session, streamdetails, stream_session_id, pcm_format, output_format
+        )
+        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
+    def _encode_audio_source(
+        self,
+        player: PlayerProtocol,
+        session: AudioSourceSession,
+        streamdetails: StreamDetails,
+        stream_session_id: str,
+        pcm_format: AudioFormat,
+        output_format: AudioFormat,
+        wav_data_size: int | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Return the audio of a live source as a player gets it.
+
+        :param player: The player consuming the stream.
+        :param session: The session whose source is being streamed.
+        :param streamdetails: The stream details resolved for that source.
+        :param stream_session_id: Token of the stream request that claimed the session.
+        :param pcm_format: PCM format the source is read in.
+        :param output_format: Format the stream is sent in.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
+        """
         audio_input = self.streams.audio.get_audio_source_stream(
             streamdetails=streamdetails,
             pcm_format=pcm_format,
             raise_on_error=False,
-            display_name=source_name,
+            display_name=self._audio_source_name(session, player),
             source_session=session,
             stream_session_id=stream_session_id,
         )
@@ -507,6 +559,7 @@ class LiveSources:
                 output_format,
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
@@ -525,8 +578,9 @@ class LiveSources:
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
-        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
+        return audio_bytes
 
     async def _audio_source_formats(
         self, request: web.Request, player: PlayerProtocol, streamdetails: StreamDetails
@@ -753,6 +807,130 @@ class LiveSources:
                 )
             )
         return await self.streams._serve_live_part(request, live)
+
+    async def _serve_audio_source_blocks(
+        self,
+        request: web.Request,
+        session: AudioSourceSession,
+        player: PlayerProtocol,
+        part: range,
+    ) -> web.StreamResponse:
+        """
+        Answer a request for a part of a live source from a player that reads it in blocks.
+
+        The stream starts with a request for its first bytes, which selects the source for as
+        long as the stream runs. Such a request for a stream that ended, or that no longer
+        keeps its first bytes, is another play of the source, which gets a new stream.
+
+        :param request: The request of the player.
+        :param session: The session whose source is streamed.
+        :param player: The player that fetches the stream.
+        :param part: The bytes asked for.
+        """
+        url_player_id = request.match_info["player_id"]
+        key = KeptStreamKey(session.playback_session_id, session.player_id, session.source_id, 0)
+        async with self._block_stream_starts[url_player_id]:
+            blocks = self._block_streams.get(url_player_id, key)
+            if part.start == 0 and (blocks is None or not blocks.serves(0)):
+                if blocks is not None:
+                    blocks.close()
+                source_stream = await self._open_audio_source_for_request(session, player)
+                try:
+                    pcm_format, output_format = await self._audio_source_formats(
+                        request, player, source_stream.streamdetails
+                    )
+                except BaseException:
+                    await source_stream.aclose()
+                    raise
+                blocks = BlockStream(
+                    declared_block_stream_size(output_format),
+                    _audio_source_headers(
+                        self._audio_source_name(session, player), output_format.output_format_str
+                    ),
+                    source_stream.owns_session,
+                    lambda: self.mass.create_task(
+                        self._select_read_out_source_again(source_stream, session)
+                    ),
+                    self.streams.logger,
+                )
+                self._block_streams.add(url_player_id, key, blocks)
+                self.streams.logger.info(
+                    "%s reads the stream of %s in blocks: it gets the parts it asks for of "
+                    "one stream, which declares %s bytes",
+                    player.display_name,
+                    session.source.name,
+                    blocks.size,
+                )
+                blocks.start(
+                    self._encode_audio_source_blocks(
+                        source_stream, session, player, pcm_format, output_format
+                    )
+                )
+        return await serve_block(request, blocks, part, self.streams.logger)
+
+    async def _encode_audio_source_blocks(
+        self,
+        source_stream: AudioSourceStream,
+        session: AudioSourceSession,
+        player: PlayerProtocol,
+        pcm_format: AudioFormat,
+        output_format: AudioFormat,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Encode a live source for a player that reads it in blocks, for as long as the stream runs.
+
+        :param source_stream: The selected source, released when the stream ends.
+        :param session: The session whose source is streamed.
+        :param player: The player that fetches the stream.
+        :param pcm_format: PCM format the source is read in.
+        :param output_format: Format of the stream.
+        """
+        source_stream.mark_served()
+        encode = self.streams._count_as_output_stream(
+            self._encode_audio_source(
+                player,
+                session,
+                source_stream.streamdetails,
+                source_stream.stream_session_id,
+                pcm_format,
+                output_format,
+                wav_data_size=declared_wav_data_size(output_format),
+            )
+        )
+        try:
+            async with aclosing(encode) as encoded:
+                async for chunk in encoded:
+                    if not source_stream.owns_session():
+                        # a newer request took the source over, and reads it from here on
+                        break
+                    yield chunk
+        except AudioError as err:
+            self.streams.logger.error(
+                "Error streaming %s to %s: %s",
+                session.source.name,
+                player.display_name,
+                root_cause(err),
+            )
+        finally:
+            await source_stream.aclose()
+
+    async def _select_read_out_source_again(
+        self, source_stream: AudioSourceStream, session: AudioSourceSession
+    ) -> None:
+        """
+        Select a live source again on its player, which read the stream of it out.
+
+        The source goes on where the stream of it ends. As a play command does for a player
+        that stopped on a live source, and only while the stream still owns its session.
+
+        :param source_stream: The source as selected for the stream that was read out.
+        :param session: The session whose source was streamed.
+        """
+        players = self.mass.players
+        async with players.get_group_and_player_lock(session.player_id):
+            # a command that held or waited for the lock (stop, another source) went first
+            if source_stream.owns_session():
+                await players._handle_select_source(session.player_id, session.active_source)
 
     async def _open_audio_source_for_request(
         self, session: AudioSourceSession, player: PlayerProtocol
