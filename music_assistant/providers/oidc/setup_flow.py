@@ -192,6 +192,7 @@ async def _ask_client(
     errors: FormErrors = None
     client_id = str(setup_data.get(CONF_CLIENT_ID) or "")
     redirect_uris = _get_redirect_uris(session.mass, preset, metadata["issuer"])
+    only_uri = redirect_uris[0] if len(redirect_uris) == 1 else None
     while True:
         submitted = await session.form(
             [
@@ -204,9 +205,11 @@ async def _ask_client(
             ],
             step_id="client",
             errors=errors,
-            translation_params=["\n".join(f"- `{uri}`" for uri in redirect_uris)],
-            # one text to copy can not hold several addresses
-            copy_text=redirect_uris[0] if len(redirect_uris) == 1 else None,
+            # one text to copy can not hold several addresses, so the description lists those
+            translation_params=[
+                "" if only_uri else "\n".join(f"- `{uri}`" for uri in redirect_uris)
+            ],
+            copy_text=only_uri,
         )
         client_id = str(submitted[CONF_CLIENT_ID]).strip()
         if not client_id:
@@ -283,13 +286,17 @@ async def _test_and_finish(
         )
         identity: ExternalIdentity | None = None
         link_to_user = None
+        session.finish_step_id = "finish"
         try:
             if submitted[CONF_TEST_SIGN_IN]:
                 claim_names = _get_claim_names(session, options)
                 sign_in = _get_sign_in(session, setup_data, options, claim_names)
                 identity = await _test_sign_in(session, preset, sign_in)
-                if await _ask_to_link(session, identity, claim_names):
+                wants_link = await _ask_to_link(session, identity, claim_names)
+                if wants_link:
                     link_to_user = session.context.user
+                if wants_link is not None:
+                    session.finish_step_id = "finish_linked" if wants_link else "finish_not_linked"
             result = await session.finish(setup_data, options)
         except StepExpiredError:
             errors = {"base": "test_timed_out"}
@@ -341,9 +348,11 @@ async def _test_sign_in(
 
 async def _ask_to_link(
     session: SetupSession, identity: ExternalIdentity, claim_names: ClaimNames
-) -> bool:
+) -> bool | None:
     """
     Show what a test returned and return whether to link it to the user of the flow.
+
+    The answer is None when that user can not link it, or holds it already.
 
     :param session: The setup session driving the flow.
     :param identity: The identity that signed in.
@@ -364,7 +373,7 @@ async def _ask_to_link(
         last_step=True,
         translation_params=[_describe_identity(identity, claim_names)],
     )
-    return bool(submitted.get(CONF_LINK_TO_MY_ACCOUNT))
+    return bool(submitted.get(CONF_LINK_TO_MY_ACCOUNT)) if can_link else None
 
 
 def _get_claim_names(session: SetupSession, options: dict[str, ConfigValueType]) -> ClaimNames:
