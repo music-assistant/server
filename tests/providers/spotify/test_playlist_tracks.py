@@ -256,12 +256,12 @@ async def test_changed_snapshot_refetches_cached_pages() -> None:
 
 
 @pytest.mark.parametrize(
-    ("dev_session_active", "use_global_session", "playlist"),
+    ("dev_session_active", "use_global_session", "playlist", "checksum"),
     [
-        (True, False, {"snapshot_id": "snapshot-1", "items": {"total": 51}}),
-        (True, True, {"snapshot_id": "snapshot-1"}),
-        (True, True, {"snapshot_id": "snapshot-1", "items": None}),
-        (False, False, {"snapshot_id": "snapshot-1"}),
+        (True, False, {"snapshot_id": "snapshot-1", "items": {"total": 51}}, "snapshot-1.51"),
+        (True, True, {"snapshot_id": "snapshot-1"}, "snapshot-1.0"),
+        (True, True, {"snapshot_id": "snapshot-1", "items": None}, "snapshot-1.0"),
+        (False, False, {"snapshot_id": "snapshot-1"}, "snapshot-1.0"),
     ],
     ids=[
         "developer-session",
@@ -271,7 +271,7 @@ async def test_changed_snapshot_refetches_cached_pages() -> None:
     ],
 )
 async def test_playlist_snapshot_request(
-    dev_session_active: bool, use_global_session: bool, playlist: dict[str, Any]
+    dev_session_active: bool, use_global_session: bool, playlist: dict[str, Any], checksum: str
 ) -> None:
     """
     The snapshot is read from the playlist itself, and a missing item total does not block pages.
@@ -295,7 +295,7 @@ async def test_playlist_snapshot_request(
     )
     harness.get_page.assert_awaited_once_with(
         f"playlists/{PLAYLIST_ID}/items",
-        "snapshot-1",
+        checksum,
         limit=50,
         offset=50,
         additional_types="track,episode",
@@ -339,7 +339,7 @@ async def test_playlist_items_hidden_from_developer_session_are_read_globally() 
 
     harness.get_page.assert_awaited_once_with(
         f"playlists/{PLAYLIST_ID}/items",
-        "s1",
+        "s1.100",
         limit=50,
         offset=50,
         additional_types="track,episode",
@@ -836,6 +836,25 @@ async def test_an_edit_shows_while_spotify_returns_the_old_snapshot_id(edit: str
     else:
         await harness.provider.move_playlist_track(PLAYLIST_ID, 1, 3)
         assert await listed() == ["b", "c", "a"]
+
+
+@pytest.mark.parametrize("now", [["new", "a", "b"], ["b"]], ids=["added", "removed"])
+async def test_an_edit_made_elsewhere_shows_while_the_snapshot_id_is_old(now: list[str]) -> None:
+    """The pages kept of a playlist are not used once Spotify counts another number of tracks."""
+    harness = _make_provider()
+    playlist = ["a", "b"]
+
+    async def get_data(endpoint: str, **_kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        items = [{"item": _spotify_track(track_id)} for track_id in playlist]
+        return {"total": len(playlist), "items": items}
+
+    _use_real_page_cache(harness, get_data)
+    await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    playlist[:] = now
+    tracks = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    assert [track.item_id for track in tracks] == now
 
 
 async def test_a_page_from_before_an_edit_is_not_listed_after_it() -> None:

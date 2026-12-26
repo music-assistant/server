@@ -152,8 +152,6 @@ class _PlaylistPaginationState:
 
     lock: asyncio.Lock
     snapshot: dict[str, Any] | None = None
-    # how often Music Assistant changed the playlist
-    edits: int = 0
 
 
 class SpotifyProvider(MusicProvider):
@@ -1222,8 +1220,6 @@ class SpotifyProvider(MusicProvider):
         """Drop the kept pages of a playlist, so the next read fetches them anew."""
         # Spotify still hands out the old snapshot id up to a minute after an edit, so that id
         # does not tell that the pages kept under it are outdated
-        if state := self._playlist_pagination_states.get(prov_playlist_id):
-            state.edits += 1
         await self.mass.cache.delete_prefix(
             f"playlists/{prov_playlist_id}/items.", provider=self.instance_id
         )
@@ -2025,10 +2021,6 @@ class SpotifyProvider(MusicProvider):
                 meta = await self._get_playlist_snapshot(
                     prov_playlist_id, use_global_session=use_global_session
                 )
-                if state.edits:
-                    # a page requested before an edit can come in after it, while Spotify still
-                    # hands out the old snapshot id
-                    meta = {**meta, "checksum": f"{meta['checksum']}.{state.edits}"}
             state.snapshot = meta
             return meta
 
@@ -2036,13 +2028,11 @@ class SpotifyProvider(MusicProvider):
         self, prov_playlist_id: str, use_global_session: bool
     ) -> dict[str, Any]:
         """
-        Return the current snapshot id and item total of a Spotify playlist.
-
-        The snapshot id changes on every edit of the playlist.
+        Return the page cache checksum and item total of a Spotify playlist as it is now.
 
         :param prov_playlist_id: The Spotify playlist ID.
         :param use_global_session: Whether the global Spotify session is required.
-        :returns: A dict with the snapshot id as ``checksum`` and the item ``total``.
+        :returns: A dict with the page cache ``checksum`` and the item ``total``.
         :raises MediaNotFoundError: If the developer session may not read the playlist's items.
         """
         playlist = await self._get_data(
@@ -2057,10 +2047,9 @@ class SpotifyProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Items of playlist {prov_playlist_id} need the global session"
             )
-        return {
-            "checksum": playlist.get("snapshot_id"),
-            "total": (items or {}).get("total", 0),
-        }
+        total = (items or {}).get("total", 0)
+        # the snapshot id changes on every edit, but up to a minute late; the total is right at once
+        return {"checksum": f"{playlist.get('snapshot_id')}.{total}", "total": total}
 
     async def _playlist_requires_global_token(self, prov_playlist_id: str) -> bool:
         """
