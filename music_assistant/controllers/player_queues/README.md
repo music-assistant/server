@@ -380,11 +380,6 @@ derives the current index and item, and recomputes elapsed time (bridging media-
 stream-time). It diffs the incoming state against the previous-state snapshot to detect transitions
 — a track played to completion on idle, the end of the queue — and emits queue and time events.
 
-While an item starts, the queue ignores its player's updates. A start is done once the player
-reports to play, or when it has not done so `PLAYBACK_START_TIMEOUT` seconds after it took the item.
-A player that plays can report a stop on its way to another item (DLNA speakers do), which is no
-start yet, so the queue does not show it.
-
 **Flow mode** is the special case here: instead of one stream per track, the whole queue is a
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats

@@ -1610,16 +1610,6 @@ whose music service is still looking it up at the clear does not go to Den at al
   - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
   - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
 
-### BUSY-21 · A queue shows no stop of its speaker on the way to another track
-
-Den plays, and stops for a moment before it plays the next track it is sent, as DLNA speakers do.
-The user starts another track of the queue. The queue plays all the time, for everyone who looks at
-it. A stop shortly after Den plays that track shows on the queue as well.
-
-- End-to-end: **yes**, with a DLNA speaker. Send the stop within a second of the start.
-- Proven by:
-  `test_commands.py::test_a_queue_shows_what_a_speaker_does_that_stops_before_it_plays_another_track`
-
 ## What a stopped player keeps for a moment
 
 A player that stops still names what it played for a moment, so a playback that is replaced, and

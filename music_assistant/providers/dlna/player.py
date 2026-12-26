@@ -30,6 +30,7 @@ from .constants import (
     CONF_FULL_TRACK_INFO_IN_TITLE,
     FILE_START_CHECK_INTERVAL,
     FILE_START_CHECK_TIMEOUT,
+    MEDIA_START_TIMEOUT,
     PLAYER_CONFIG_ENTRIES,
 )
 
@@ -108,6 +109,8 @@ class DLNAPlayer(PlayerProtocol):
         self.force_poll = False  # used, if connection is lost
 
         self._observed_playback_state: PlaybackState | None = None
+        # until when a stopped device is taken to be starting the media it was handed
+        self._start_expected_until = 0.0
         self._playing_since: float | None = None
         # the first position the device reported for this track, and whether it moved since
         self._first_position: float | None = None
@@ -247,7 +250,7 @@ class DLNAPlayer(PlayerProtocol):
             self._playing_since = None
         elif prev_playback_state not in (None, PlaybackState.PLAYING):
             self._playing_since = time.time()
-        self._attr_playback_state = _playback_state
+        self._attr_playback_state = self._playback_state_to_show(_playback_state)
 
         _device_uri = self.device.current_track_uri or ""
         prev_uri = self._attr_current_media.uri if self._attr_current_media else None
@@ -324,6 +327,7 @@ class DLNAPlayer(PlayerProtocol):
         """Send STOP command to given player."""
         assert self.device is not None  # for type checking
         self._cancel_file_start_check()
+        self._start_expected_until = 0.0
         if self.device.can_stop:
             await self.device.async_stop()
         else:
@@ -347,8 +351,9 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
-        # a state read back from before the renderer plays would show it idle while it starts
-        self._cancel_state_refresh()
+        # the renderer reports that stop (and some do so for the new media as well) at any
+        # moment until it plays
+        self._start_expected_until = time.time() + MEDIA_START_TIMEOUT
         # a renderer keeps the next track it was handed, also after a stop, and would go on
         # into that one when this media ends
         await self._clear_next_media()
@@ -373,12 +378,14 @@ class DLNAPlayer(PlayerProtocol):
             await self.device.async_wait_for_can_play(10)
             await self.device.async_play()
         except Exception:
+            self._start_expected_until = 0.0
             self._attr_playback_state = prev_state
             raise
         if serves_as_file and self._runs_linkplay_firmware():
             self._file_start_check = self.mass.create_task(
                 self._check_file_start(url, title, didl_metadata, sent_at)
             )
+        self._schedule_state_refresh()
         self.update_state()
 
     @catch_request_errors
@@ -897,6 +904,18 @@ class DLNAPlayer(PlayerProtocol):
 
         return PlaybackState.IDLE
 
+    def _playback_state_to_show(self, reported: PlaybackState) -> PlaybackState:
+        """
+        Return the playback state of the player, which plays while its device starts new media.
+
+        :param reported: The playback state the device reports.
+        """
+        if reported != PlaybackState.IDLE:
+            self._start_expected_until = 0.0
+        elif time.time() < self._start_expected_until:
+            return PlaybackState.PLAYING
+        return reported
+
     async def _poll_volume_state(self) -> None:
         """
         Poll the device for current volume/mute state and update player.
@@ -926,11 +945,6 @@ class DLNAPlayer(PlayerProtocol):
             self.mass.call_later(
                 delay, self._refresh_state, task_id=f"dlna_refresh_{index}_{self.protocol_id}"
             )
-
-    def _cancel_state_refresh(self) -> None:
-        """Call off the pending reads of the transport state after a transport command."""
-        for index in range(len(COMMAND_REFRESH_DELAYS)):
-            self.mass.cancel_timer(f"dlna_refresh_{index}_{self.protocol_id}")
 
     async def _refresh_state(self) -> None:
         """Poll the full device state and update the player."""
