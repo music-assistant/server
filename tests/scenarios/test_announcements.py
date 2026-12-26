@@ -480,6 +480,6 @@ async def test_a_member_of_an_idle_group_returns_to_its_source_after_the_announc
 
 def _elapsed(scenario: Scenario, player_id: str) -> float:
     """Return how far the queue of a player is in its track."""
-    queue = scenario.queue(scenario.mass.player_queues.queue_id_for(player_id))
+    queue = scenario.queue(player_id)
     assert queue is not None
     return queue.corrected_elapsed_time

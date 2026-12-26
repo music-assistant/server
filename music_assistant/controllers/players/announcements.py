@@ -107,11 +107,6 @@ class _RestorePoint:
     volumes: dict[str, int] = field(default_factory=dict)
     muted: set[str] = field(default_factory=set)
 
-    @property
-    def followed_player_id(self) -> str | None:
-        """Return the id of the sync leader or group whose playback the player was part of."""
-        return self.synced_to or (self.group.player_id if self.group else None)
-
 
 class AnnouncementsMixin(_PlayerControllerBase):
     """
@@ -474,12 +469,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
         )
         await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
 
-    def _release_announced_player(self, player: Player, held_queue_id: str | None) -> None:
+    def _release_announced_player(self, player: Player, held_queue_id: str | None = None) -> None:
         """
         Let a player and its queue go on after an announcement.
 
         :param player: The player that played the announcement.
-        :param held_queue_id: The queue the announcement held, if any.
+        :param held_queue_id: The queue the player was published as playing for, if any.
         """
         # Cleared after restore finishes: a resume during the announcement still needs the
         # position the queue was stopped at while this is set.
@@ -890,14 +885,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 if freed_members:
                     await self._restore_members_after_announcement(player, freed_members)
             finally:
-                for member, member_restore_point in freed_members:
-                    # the queue of a player it followed was left alone
-                    held_queue_id = (
-                        self.queue_id_for_source(member.player_id, member_restore_point.source)
-                        if member_restore_point.followed_player_id is None
-                        else None
-                    )
-                    self._release_announced_player(member, held_queue_id)
+                for member, _ in freed_members:
+                    self._release_announced_player(member)
 
     def _capture_restore_point(self, player: Player) -> _RestorePoint:
         """Return the state of the player that is restored after an announcement."""
@@ -1242,7 +1231,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # it notices with a delay that the group let it go, and its commands go there until then
             member.update_state()
             # a member that followed a player or a group is restored by a command on that one
-            owner_id = restore_point.followed_player_id or member.player_id
+            owner_id = restore_point.synced_to or (
+                restore_point.group.player_id if restore_point.group else member.player_id
+            )
             try:
                 async with self.get_player_lock(owner_id, PlayerLockPurpose.PLAYBACK):
                     await self._restore_after_announcement(member, restore_point)

@@ -1096,11 +1096,12 @@ A command holds the lock of the player it works on, and of no player it only pas
   out of its group, the queue play actions and the restart that applies a changed DSP setting
   (the resume of the player's queue, or the stop and play of a player without one) use it, and so
   does the queue controller where it stops, resumes or moves on a queue by itself.
-- An announcement that a group plays as media takes, under the lock of that group, those same locks
-  for each member that plays something of its own, while it frees and while it restores that member.
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
+- An announcement that a group plays as media takes, under the lock of that group, the group's and the
+  player's lock of each member that plays something of its own, while it frees and while it
+  restores that member.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
