@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -18,6 +19,11 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# How long a long poll is held without a change, as in Plex's own player (Plex Home Theater).
+# Playback moves the position without an event, so a playing player answers every second.
+POLL_HOLD_SECONDS = 10
+POLL_HOLD_SECONDS_PLAYING = 1
+
 
 class TimelineMixin:
     """Mixin providing timeline building and broadcasting."""
@@ -30,6 +36,9 @@ class TimelineMixin:
         play_queue_version: int
         play_queue_item_ids: dict[int, int]
         _ma_player_id: str | None
+        _timeline_changed: asyncio.Event
+        _timeline_revision: int
+        _polled_revisions: dict[str | None, int]
 
     def _resolve_plex_state(self, player: Any, queue: Any) -> str:
         """
@@ -255,8 +264,38 @@ class TimelineMixin:
             }
         return {}
 
+    def _signal_timeline_change(self) -> None:
+        """Answer the long polls that wait for a timeline change."""
+        self._timeline_revision += 1
+        self._timeline_changed.set()
+        self._timeline_changed = asyncio.Event()
+
+    async def _wait_for_timeline_change(self, controller: str | None) -> None:
+        """
+        Wait until there is a timeline to answer a long poll with.
+
+        Returns at once when the timeline changed since the last long poll of the controller.
+
+        :param controller: Identifies the controller that polls.
+        """
+        if self._polled_revisions.get(controller) == self._timeline_revision:
+            player = (
+                self.provider.mass.players.get_player(self._ma_player_id)
+                if self._ma_player_id
+                else None
+            )
+            queue = self.provider.mass.players.get_active_queue(player) if player else None
+            playing = self._resolve_plex_state(player, queue) == "playing"
+            with suppress(TimeoutError):
+                await asyncio.wait_for(
+                    self._timeline_changed.wait(),
+                    POLL_HOLD_SECONDS_PLAYING if playing else POLL_HOLD_SECONDS,
+                )
+        self._polled_revisions[controller] = self._timeline_revision
+
     async def _broadcast_timeline(self) -> None:
-        """Send timeline to all subscribed controllers."""
+        """Send timeline to all controllers, subscribed or waiting in a long poll."""
+        self._signal_timeline_change()
         current_time = time.time()
         stale_clients = []
         for client_id, sub in self.subscriptions.items():
