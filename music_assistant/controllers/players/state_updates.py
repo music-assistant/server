@@ -302,8 +302,8 @@ class StateUpdatesMixin(_PlayerControllerBase):
         Subscribes to player state updates on entry, runs the body (typically
         the action that triggers the expected update), then waits for a
         matching update on exit. If ``attribute_name`` and ``attribute_value``
-        are both provided and the current value already matches at entry, the
-        wait is skipped.
+        are both provided and the value matches at entry and still does after the
+        body, the wait is skipped.
 
         Example::
 
@@ -338,19 +338,25 @@ class StateUpdatesMixin(_PlayerControllerBase):
             if new_val == attribute_value:
                 update_event.set()
 
-        # short-circuit when the desired value is already the current state
-        already_satisfied = (
-            attribute_name is not None
-            and attribute_value is not _SENTINEL
-            and (player := self.get_player(player_id)) is not None
-            and getattr(player.state, attribute_name, getattr(player, attribute_name, _SENTINEL))
-            == attribute_value
-        )
+        def _has_wanted_value() -> bool:
+            return (
+                attribute_name is not None
+                and attribute_value is not _SENTINEL
+                and (player := self.get_player(player_id)) is not None
+                and getattr(
+                    player.state, attribute_name, getattr(player, attribute_name, _SENTINEL)
+                )
+                == attribute_value
+            )
 
+        # short-circuit when the desired value is already the current state
+        already_satisfied = _has_wanted_value()
         unsub = self.subscribe_player_state_update(_on_state_update)
         try:
             yield
-            if already_satisfied:
+            # the body can end that state for a moment, such as a player that plays and
+            # stops before it starts something else
+            if already_satisfied and _has_wanted_value():
                 return
             try:
                 async with asyncio.timeout(timeout):
