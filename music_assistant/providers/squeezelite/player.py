@@ -29,6 +29,7 @@ from music_assistant.constants import (
     CONF_ENTRY_SYNC_ADJUST,
     CONF_SYNC_ADJUST,
     VERBOSE_LOG_LEVEL,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -146,6 +147,11 @@ class SqueezelitePlayer(PlayerProtocol):
         if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
             return PlaybackQuality.COMPRESSED
         return PlaybackQuality.LOSSLESS_COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: its titles go to its display over the SlimProto connection."""
+        return None
 
     @property
     def reads_wav_header(self) -> bool:

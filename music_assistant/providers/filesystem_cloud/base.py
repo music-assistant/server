@@ -25,6 +25,7 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.controllers.tasks.context import update_current_task_progress_text
+from music_assistant.helpers.oauth import HOSTED_CALLBACK_URL
 from music_assistant.helpers.tags import AudioTags, async_parse_tags, get_embedded_image
 from music_assistant.models.setup_flow import SetupFlowError
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
@@ -91,7 +92,13 @@ async def run_cloud_setup(
             replace(entry, value=setup_data.get(entry.key, entry.value))
             for entry in _cloud_setup_entries(has_stored_secret=bool(stored_secret))
         ]
-        submitted = await session.form(entries, step_id="user", errors=errors)
+        submitted = await session.form(
+            entries,
+            step_id="oauth_client",
+            errors=errors,
+            translation_params=[HOSTED_CALLBACK_URL],
+            copy_text=HOSTED_CALLBACK_URL,
+        )
         setup_data.update(submitted)
         client_id = str(setup_data.get(CONF_CLIENT_ID) or "")
         client_secret = str(setup_data.get(CONF_CLIENT_SECRET) or "") or stored_secret
@@ -131,13 +138,14 @@ def read_setup_value(
 def _cloud_setup_entries(*, has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
     """Return the config entries collected by the shared cloud setup form."""
     return (
-        CONF_ENTRY_CONTENT_TYPE,
+        replace(CONF_ENTRY_CONTENT_TYPE, translation_key="setup_content_type"),
         ConfigEntry(key=CONF_CLIENT_ID, type=ConfigEntryType.STRING, required=True),
         ConfigEntry(
             key=CONF_CLIENT_SECRET,
             type=ConfigEntryType.SECURE_STRING,
             # optional on reconfigure (a stored secret can be reused), required on first setup
             required=not has_stored_secret,
+            translation_key="client_secret_saved" if has_stored_secret else None,
         ),
         ConfigEntry(
             key=CONF_FOLDER_ID, type=ConfigEntryType.STRING, required=False, default_value="root"

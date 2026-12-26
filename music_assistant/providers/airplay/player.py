@@ -107,6 +107,7 @@ from .helpers import (
     get_decoded_property,
     get_protocol_id,
     get_sync_offset_ms,
+    is_homepod,
     is_macos_device,
     parse_airplay_features,
     parse_set_membership,
@@ -172,6 +173,9 @@ class AirPlayPlayer(PlayerProtocol):
         # Audio formats the receiver advertises, learned from its /info response;
         # zero until that lands (or when the device publishes no format tables).
         self.advertised_audio_formats = 0
+        # Whether the receiver can be sent AAC: what its /info response lists, then what the
+        # binary reports of the streams it played. None while neither told.
+        self.aac_supported: bool | None = None
         self._attr_enabled_by_default = not is_macos_device(manufacturer, model)
         super().__init__(provider, protocol_id)
         self.address = address
@@ -197,6 +201,9 @@ class AirPlayPlayer(PlayerProtocol):
         self._rejoin_group_id: str | None = None
         # set when the device announces itself on the network
         self._announced = asyncio.Event()
+        # the streaming mode in which the device did not answer the PTP clock of its last stream,
+        # so it played silence; None when it answered
+        self.ptp_clock_stalled_mode: str | None = None
         # Set (static) player attributes
         self._attr_name = display_name
         self._attr_available = True
@@ -323,21 +330,23 @@ class AirPlayPlayer(PlayerProtocol):
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
-        # the cliairplay binary always encodes ALAC
+        """
+        Return ALAC, in its 24 bit sample rates while hi-res playback is enabled, and AAC.
+
+        AAC only when every device the player is heard on can be sent it.
+        """
+        base_pair = (AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
-        if self.hires_playback_enabled:
-            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
-        return [
-            PlayableFormat(
-                ContentType.ALAC,
-                (AIRPLAY_PCM_FORMAT.sample_rate,),
-                (AIRPLAY_PCM_FORMAT.bit_depth,),
-            )
-        ]
+        formats = playable_formats_for(
+            (ContentType.ALAC,),
+            AIRPLAY_HIRES_SAMPLE_RATES if self.hires_playback_enabled else [base_pair],
+        )
+        if (endpoints := self.endpoints) and all(endpoint._takes_aac for endpoint in endpoints):
+            formats += playable_formats_for((ContentType.AAC,), [base_pair])
+        return formats
 
     @property
     def declares_supported_sample_rates(self) -> bool:
@@ -353,6 +362,11 @@ class AirPlayPlayer(PlayerProtocol):
     def uses_http_streaming(self) -> bool:
         """Return False: the audio is pushed to it over RAOP or AirPlay 2."""
         return False
+
+    @property
+    def follows_source_play_times(self) -> bool:
+        """Return True: a live source plays at the play times it gives."""
+        return True
 
     @property
     def needs_setup(self) -> bool:
@@ -671,6 +685,7 @@ class AirPlayPlayer(PlayerProtocol):
                 hidden=len(mode_options) < 2,
                 category="protocol_generic",
                 advanced=True,
+                requires_reload=True,
             )
         )
 
@@ -744,8 +759,18 @@ class AirPlayPlayer(PlayerProtocol):
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
         """Return the problems the troubleshooter offers for a player playing through AirPlay."""
         problems = [TroubleshootProblem(PROBLEM_OUT_OF_SYNC, settings={CONF_SYNC_ADJUST: None})]
+        if len(self.streaming_mode_options) > 1 and any(
+            # the speakers of a set play with the streaming mode of their set
+            endpoint.ptp_clock_stalled_mode == endpoint.streaming_mode
+            for endpoint in self.endpoints
+        ):
+            # no buffer helps a speaker that does not follow the clock; which other streaming
+            # mode works depends on the device, so the user picks it
+            problems.append(
+                TroubleshootProblem("ptp_clock_stalled", settings={CONF_STREAMING_MODE: None})
+            )
         # the buffer depth applies to the AirPlay 2 route only
-        if (
+        elif (
             self.protocol == StreamingProtocol.AIRPLAY2
             and (deeper_depth := self._deeper_buffer_depth) is not None
         ):
@@ -1035,6 +1060,11 @@ class AirPlayPlayer(PlayerProtocol):
                             await session.remove_client(
                                 endpoint, reason="leader removed from group"
                             )
+                        # the members that play on got no play command for this session,
+                        # so they take its media from the session itself
+                        for member_id in remaining_members:
+                            if member := self.provider.get_protocol(member_id):
+                                member._attr_current_media = session.media
                     elif stream_session:
                         # The whole group is being removed, tear the session down
                         await stream_session.stop()
@@ -1260,6 +1290,7 @@ class AirPlayPlayer(PlayerProtocol):
                 continue
             if receiver.audio_formats:
                 self.advertised_audio_formats = receiver.audio_formats
+                self.aac_supported = receiver.lists_aac
             if address != self.address:
                 self._take_address(address)
                 self.update_state()
@@ -1307,10 +1338,23 @@ class AirPlayPlayer(PlayerProtocol):
         self.update_state()
 
     @property
+    def stream_codec(self) -> ContentType:
+        """Return the codec this player is to be sent, that of its set for a speaker of one."""
+        # the Apple TV of a set is not heard, so it keeps the default
+        if not self.renders_audio or (owner := self.owner) is None:
+            return ContentType.ALAC
+        return owner.output_codec
+
+    @property
     def stream_pcm_formats(self) -> list[AudioFormat]:
         """Return the PCM formats this player's cliairplay process takes, its default first."""
+        # AAC goes out in the base format, whatever the 24-bit toggle says, and
         # the Apple TV of a set is not heard, so it keeps the base format
-        if not self.hires_playback_enabled or not self.renders_audio:
+        if (
+            not self.hires_playback_enabled
+            or not self.renders_audio
+            or self.stream_codec == ContentType.AAC
+        ):
             return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
@@ -2325,6 +2369,20 @@ class AirPlayPlayer(PlayerProtocol):
             self.protocol == StreamingProtocol.AIRPLAY2
             and self.streaming_mode != STREAMING_MODE_AP2_COMPAT
         )
+
+    @property
+    def _takes_aac(self) -> bool:
+        """Return whether this device can be sent AAC on its current streaming route."""
+        # only the native AirPlay 2 flow with PTP timing carries it
+        if self.protocol != StreamingProtocol.AIRPLAY2 or self.streaming_mode in (
+            STREAMING_MODE_AP2_COMPAT,
+            STREAMING_MODE_AP2_NTP,
+        ):
+            return False
+        if self.aac_supported is None:
+            # a HomePod takes it, but does not answer the /info probe
+            return is_homepod(self.device_info.manufacturer or "", self.device_info.model or "")
+        return self.aac_supported
 
     @property
     def _hires_default_enabled(self) -> bool:

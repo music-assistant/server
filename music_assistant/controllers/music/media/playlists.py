@@ -31,6 +31,7 @@ from music_assistant_models.errors import (
     InvalidDataError,
     InvalidProviderURI,
     MediaNotFoundError,
+    ProviderPermissionDenied,
     ProviderUnavailableError,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
@@ -59,6 +60,7 @@ from music_assistant.controllers.music.listing_cache import (
     Listing,
     cached_listing,
     invalidate_listings,
+    kept_listing,
 )
 from music_assistant.controllers.streams.stream_sources import (
     StreamSourceMode,
@@ -88,6 +90,7 @@ from music_assistant.helpers.playlists import (
 from music_assistant.helpers.provider_access import access_allows, visible_music_sources
 from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.helpers.uri import create_uri, parse_uri
+from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.media_capabilities import MediaCatalogMixin
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -116,6 +119,16 @@ _PLAYLIST_DETAILS_ERRORS: Final[tuple[type[Exception], ...]] = (
     *PROVIDER_FETCH_ERRORS,
     NotImplementedError,
 )
+# the items of a playlist that can't be listed for the user are looked up one by one instead;
+# a service that is unreachable or asks to wait ends the add, as each lookup would hit it too
+_PARENT_LISTING_ERRORS: Final[tuple[type[Exception], ...]] = (
+    InsufficientPermissions,
+    InvalidDataError,
+    MediaNotFoundError,
+    NotImplementedError,
+    ProviderPermissionDenied,
+)
+_ALREADY_IN_PLAYLIST: Final[str] = "Already in the playlist"
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -461,34 +474,39 @@ class PlaylistController(MediaControllerBase[Playlist]):
         return await self.add_item_to_library(playlist, False)
 
     async def add_playlist_tracks(
-        self, db_playlist_id: str | int, uris: list[str]
+        self, db_playlist_id: str | int, uris: list[str], parent_uri: str | None = None
     ) -> BackgroundTask:
         """
         Queue adding items to a playlist.
 
         :param db_playlist_id: Library playlist id.
         :param uris: Item URIs to add to the playlist.
+        :param parent_uri: URI of the playlist the items were picked from, if any.
+            Saves looking up each of them for a playlist of Music Assistant itself.
         :return: Managed background task for the requested playlist update.
         """
-        playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
-        user = get_current_user()
-        user_id = user.user_id if user else None
-        return self.mass.tasks.run_background_task(
-            name=f"Add items to playlist {playlist_name}",
-            handler=lambda: self._handle_add_playlist_tracks(db_playlist_id, uris, user_id),
-            translation_key="add_playlist_tracks",
-            translation_owner=self.translation_owner,
-            translation_args=[playlist_name],
-            user_id=user.user_id if user else None,
-            metadata={
-                "task_domain": "playlist_add_tracks",
-                "playlist_id": str(db_playlist_id),
-                "playlist_name": playlist_name,
-                "item_count": len(uris),
-            },
-            allow_retry=True,
-            priority=True,
-        )
+        return await self._queue_adding_items(db_playlist_id, uris, parent_uri=parent_uri)
+
+    async def add_playlist_items(
+        self, db_playlist_id: str | int, items: Sequence[PlaylistPlayableItem]
+    ) -> BackgroundTask:
+        """
+        Queue adding items to a playlist of which the details are already at hand.
+
+        Saves looking up each of them for a playlist of Music Assistant itself.
+
+        :param db_playlist_id: Library playlist id.
+        :param items: The items to add to the playlist.
+        :return: Managed background task for the requested playlist update.
+        """
+        known_items: dict[str, PlaylistPlayableItem] = {}
+        uris: list[str] = []
+        for item in items:
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.uri:
+                known_items[item.uri] = item
+                uris.append(item.uri)
+        return await self._queue_adding_items(db_playlist_id, uris, known_items=known_items)
 
     async def add_playlist_track(self, db_playlist_id: str | int, track_uri: str) -> None:
         """Add (single) track to playlist."""
@@ -1950,8 +1968,51 @@ class PlaylistController(MediaControllerBase[Playlist]):
         for track, track_metadata in zip(tracks, metadata, strict=True):
             track.audio_metadata = track_metadata
 
+    async def _queue_adding_items(
+        self,
+        db_playlist_id: str | int,
+        uris: list[str],
+        *,
+        parent_uri: str | None = None,
+        known_items: dict[str, PlaylistPlayableItem] | None = None,
+    ) -> BackgroundTask:
+        """Queue adding items to a playlist, as the current user."""
+        playlist_name = (await self._get_editable_library_item(db_playlist_id)).name
+        user = get_current_user()
+        user_id = user.user_id if user else None
+
+        async def _add_items() -> None:
+            await self._handle_add_playlist_tracks(
+                db_playlist_id, uris, user_id, parent_uri, known_items
+            )
+            if known_items:
+                # a finished task stays in the history and only needs its items for a retry
+                known_items.clear()
+
+        return self.mass.tasks.run_background_task(
+            name=f"Add items to playlist {playlist_name}",
+            handler=_add_items,
+            translation_key="add_playlist_tracks",
+            translation_owner=self.translation_owner,
+            translation_args=[playlist_name],
+            user_id=user.user_id if user else None,
+            metadata={
+                "task_domain": "playlist_add_tracks",
+                "playlist_id": str(db_playlist_id),
+                "playlist_name": playlist_name,
+                "item_count": len(uris),
+            },
+            allow_retry=True,
+            priority=True,
+        )
+
     async def _handle_add_playlist_tracks(  # noqa: C901, PLR0912
-        self, db_playlist_id: str | int, uris: list[str], user_id: str | None
+        self,
+        db_playlist_id: str | int,
+        uris: list[str],
+        user_id: str | None,
+        parent_uri: str | None = None,
+        known_items: Mapping[str, PlaylistPlayableItem] | None = None,
     ) -> None:
         """Handle adding playlist items inside a managed task."""
         # ruff: noqa: PLR0915
@@ -1967,13 +2028,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
             msg = f"Playlist {playlist.name} is not editable"
             raise InvalidDataError(msg)
         # Validate uris to prevent code injection
-        for index, uri in enumerate(uris, start=1):
+        uris_to_validate = [*uris, parent_uri] if parent_uri else uris
+        for index, uri in enumerate(uris_to_validate, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
-                total_requested,
+                len(uris_to_validate),
                 0,
                 10,
-                f"Validating request {index}/{total_requested}",
+                f"Validating request {index}/{len(uris_to_validate)}",
             )
             # Prevent code injection via newlines in URIs
             if "\n" in uri or "\r" in uri:
@@ -1992,9 +2055,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             msg = f"Provider {playlist_prov.name} does not support editing playlists"
             raise InvalidDataError(msg)
 
-        # sets to track existing tracks
+        # track the existing items by id and by uri
         cur_playlist_track_ids: set[str] = set()
-        cur_playlist_track_uris: set[str] = set()
+        cur_playlist_items: dict[str, PlaylistPlayableItem] = {}
 
         # collect current track IDs and URIs
         update_current_task_progress_text("Loading current playlist items")
@@ -2002,11 +2065,23 @@ class PlaylistController(MediaControllerBase[Playlist]):
             if item.item_id:
                 cur_playlist_track_ids.add(item.item_id)
             if item.uri:
-                cur_playlist_track_uris.add(item.uri)
+                cur_playlist_items[item.uri] = item
+            await asyncio.sleep(0)  # yield to eventloop
+
+        # the items as given, or as their playlist lists them, by uri
+        listed_items: dict[str, PlaylistPlayableItem] = dict(known_items or {})
+        # the items that are not added, each with the reason
+        left_out: list[tuple[str, str]] = []
+
+        def leave_out(uri: str, reason: str, item: PlaylistPlayableItem | None = None) -> None:
+            """Note an item that is not added, by its name when that is known."""
+            item = item or listed_items.get(uri)
+            left_out.append((self._playlist_item_label(item) if item else uri, reason))
 
         # unwrap URIs to individual track URIs
         unwrapped_uris: list[str] = []
         for index, uri in enumerate(uris, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
                 total_requested,
@@ -2020,6 +2095,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 self.logger.warning(
                     "Not adding %s to playlist %s - not a valid uri", uri, playlist.name
                 )
+                leave_out(uri, "Not a valid uri")
                 continue
             # music assistant-style uri
             # provider://media_type/item_id
@@ -2037,6 +2113,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 async for item in self.iter_tracks(item_id, provider_instance_id_or_domain):
                     if item.uri is not None:
                         unwrapped_uris.append(item.uri)
+                        listed_items[item.uri] = item
+                    await asyncio.sleep(0)  # yield to eventloop
             elif media_type in PLAYLIST_MEDIA_TYPES:
                 unwrapped_uris.append(uri)
             else:
@@ -2045,7 +2123,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Media type not supported in playlists")
                 continue
+
+        if parent_uri and len(uris) > 1 and playlist_prov.domain == "builtin":
+            listed_items.update(await self._list_parent(parent_uri))
 
         # work out the track id's that need to be added
         # filter out duplicates and items that not exist on the provider.
@@ -2053,6 +2135,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         hidden_sources = self._hidden_sources()
         total_candidates = len(unwrapped_uris)
         for index, uri in enumerate(unwrapped_uris, start=1):
+            await asyncio.sleep(0)  # yield to eventloop
             _update_stage_progress(
                 index,
                 total_candidates,
@@ -2061,12 +2144,13 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 f"Matching item {index}/{total_candidates}",
             )
             # skip if item already in the playlist
-            if uri in cur_playlist_track_uris:
+            if uri in cur_playlist_items:
                 self.logger.info(
                     "Not adding %s to playlist %s - it already exists",
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, _ALREADY_IN_PLAYLIST, cur_playlist_items[uri])
                 continue
 
             # special: the builtin provider can handle uri's from all providers (with uri as id)
@@ -2080,6 +2164,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                         uri,
                         playlist.name,
                     )
+                    leave_out(uri, "Not on one of your music sources")
                     continue
                 ids_to_add.append(uri)
                 continue
@@ -2094,6 +2179,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Media type not supported by this playlist")
                 continue
 
             # skip if item already in the playlist
@@ -2103,6 +2189,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, _ALREADY_IN_PLAYLIST)
                 continue
 
             # if target playlist is an exact provider match, we can add it
@@ -2118,6 +2205,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     uri,
                     playlist.name,
                 )
+                leave_out(uri, "Podcast episodes must be added to a provider-specific playlist")
                 continue
 
             # not exact match - try to get a match for the item on the playlist's provider
@@ -2136,6 +2224,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 except MediaNotFoundError as err:
                     self.logger.warning("Can't add %s to playlist %s - %s", uri, playlist.name, err)
                     report_current_task_failure(f"Can't add {uri} to playlist: {err}")
+                    leave_out(uri, str(err))
                     continue
                 full_item = looked_up
             elif media_type == MediaType.TRACK:
@@ -2183,6 +2272,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 if not item_mapping.available:
                     continue
                 if item_mapping.item_id in cur_playlist_track_ids:
+                    leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
                     break  # already existing in the playlist
                 item_prov = self.mass.music.get_visible_provider(item_mapping.provider_instance)
                 if not item_prov:
@@ -2192,17 +2282,20 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     item_prov.instance_id,
                     item_mapping.item_id,
                 )
-                if track_version_uri in cur_playlist_track_uris:
+                if track_version_uri in cur_playlist_items:
                     self.logger.warning(
                         "Not adding %s to playlist %s - it already exists",
                         full_item.name,
                         playlist.name,
                     )
+                    leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
                     break  # already existing in the playlist
                 # Add item to provider-specific playlist
                 if item_prov.instance_id == playlist_prov.instance_id:
-                    if item_mapping.item_id not in ids_to_add:
-                        ids_to_add.append(item_mapping.item_id)
+                    if item_mapping.item_id in ids_to_add:
+                        leave_out(uri, _ALREADY_IN_PLAYLIST, full_item)
+                        break
+                    ids_to_add.append(item_mapping.item_id)
                     self.logger.info(
                         "Adding %s to playlist %s",
                         full_item.name,
@@ -2216,23 +2309,101 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     playlist.name,
                     playlist_prov.name,
                 )
+                leave_out(uri, f"Not available on {playlist_prov.name}", full_item)
 
         if not ids_to_add:
-            update_current_task_progress(100, "No new playlist items to add")
+            self._report_added_items(playlist, 0, left_out)
             return
 
         # actually add the tracks to the playlist on the provider
         update_current_task_progress(90, f"Adding {len(ids_to_add)} item(s) to playlist")
         task = get_current_task()
         failures_before = task.failure_count if task else 0
+        added = len(ids_to_add)
+        refused = 0
         try:
-            await playlist_prov.add_playlist_tracks(playlist_prov_item_id, ids_to_add)
+            if playlist_prov.domain == "builtin":
+                not_added = await cast("BuiltinProvider", playlist_prov).add_playlist_items(
+                    playlist_prov_item_id, ids_to_add, listed_items
+                )
+                for name, reason in not_added:
+                    leave_out(name, reason)
+                    await asyncio.sleep(0)  # yield to eventloop
+                added -= len(not_added)
+            else:
+                await playlist_prov.add_playlist_tracks(playlist_prov_item_id, ids_to_add)
+                # the provider reports each item it could not add as a task failure
+                refused = task.failure_count - failures_before if task else 0
+                added -= refused
         finally:
             # an add that fails or is cancelled part way can leave some of the items added
             await self._after_tracks_change(playlist, playlist_prov, playlist_prov_item_id)
-        # the provider reports each item it could not add as a task failure
-        skipped = task.failure_count - failures_before if task else 0
-        update_current_task_progress(100, f"Added {len(ids_to_add) - skipped} item(s) to playlist")
+        self._report_added_items(playlist, added, left_out, refused)
+
+    async def _list_parent(self, parent_uri: str) -> dict[str, PlaylistPlayableItem]:
+        """Return the items of a playlist as it lists them, by uri, none when it can't be listed."""
+        listed_items: dict[str, PlaylistPlayableItem] = {}
+        media_type, provider_instance_id_or_domain, item_id = await parse_uri(parent_uri)
+        if media_type != MediaType.PLAYLIST:
+            return listed_items
+        try:
+            # the user picked the items from the listing, so it is usually still there
+            items = await self._kept_tracks(item_id, provider_instance_id_or_domain)
+            if items is None:
+                # tracks() would serve a part of the playlist when one of its pages fails
+                items = await collect_cooperatively(
+                    self.iter_tracks(item_id, provider_instance_id_or_domain)
+                )
+        except _PARENT_LISTING_ERRORS as err:
+            self.logger.warning("Unable to list %s: %s", parent_uri, err)
+            return listed_items
+        for item in items:
+            if item.uri is not None:
+                listed_items[item.uri] = item
+            await asyncio.sleep(0)  # yield to eventloop
+        return listed_items
+
+    async def _kept_tracks(
+        self, item_id: str, provider_instance_id_or_domain: str
+    ) -> list[PlaylistPlayableItem] | None:
+        """Return the items of a playlist listed a short while ago, None when it was not."""
+        strict_provider_instance = provider_instance_id_or_domain == "library"
+        item_id, provider_instance_id_or_domain, _ = await self._playlist_source(
+            item_id, provider_instance_id_or_domain
+        )
+        provider = self._playlist_provider(provider_instance_id_or_domain, strict_provider_instance)
+        if provider is None:
+            return None
+        return await kept_listing(
+            self.mass,
+            ListingType.PLAYLIST_TRACKS,
+            create_uri(MediaType.PLAYLIST, provider.instance_id, item_id),
+            item_type=PlaylistPlayableItem,
+        )
+
+    @classmethod
+    def _report_added_items(
+        cls, playlist: Playlist, added: int, left_out: list[tuple[str, str]], refused: int = 0
+    ) -> None:
+        """Report on the task how many items were added, and which were left out."""
+        # refused: items the provider itself reported as failed, it does not say which
+        text = f"Added {added} item(s) to playlist" if added else "No new playlist items to add"
+        if total_left_out := len(left_out) + refused:
+            text += f", {total_left_out} left out"
+            lines = [
+                f"Added **{added}** item(s) to **{escape_markdown(playlist.name)}**, "
+                f"**{total_left_out}** left out."
+            ]
+            if refused:
+                lines.extend(("", f"{refused} item(s) could not be added, see the task log."))
+            cls._add_report_table(lines, "Items left out", ("Item", "Reason"), left_out)
+            set_current_task_report("\n".join(lines))
+        update_current_task_progress(100, text)
+
+    @classmethod
+    def _playlist_item_label(cls, item: PlaylistPlayableItem) -> str:
+        """Return a readable label for a playlist item."""
+        return cls._migration_track_label(item) if isinstance(item, Track) else item.name
 
     async def _handle_remove_playlist_tracks(
         self, db_playlist_id: str | int, positions_to_remove: tuple[int, ...], user_id: str | None

@@ -13,7 +13,7 @@ are kept by AudioSourceSessions, reached as ``mass.players.audio_sources``.
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
 from music_assistant_models.auth import Scope
@@ -192,8 +192,15 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         """
         Handle SELECT SOURCE command on given player.
 
+        A source that names the queue of another player, by the id of that player or of its
+        queue, moves that queue to this player first, as transfer_queue does: its music plays on
+        here when it played there, and the other player is left with an empty queue. The player
+        then has its own queue, which holds that music now, as its source.
+
         :param player_id: player_id of the player to handle the command.
         :param source: The ID of the source that needs to be activated/selected.
+        :raises InsufficientPermissions: When the source belongs to a player the user may not use.
+        :raises QueueEmpty: When the queue of the other player has no items.
         """
         if source is None:
             source = player_id  # default to MA queue source
@@ -201,17 +208,18 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         assert player is not None  # for type checking
         # an input of another player, such as the line-in of another speaker, belongs to that
         # player: refused before anything happens to the player
-        entry = next((x for x in player.source_list if x.id == source), None)
-        if entry is not None and not self.may_use_audio_source(entry):
-            source_name = self.get_audio_source_name(entry, player.player_id)
-            msg = f"No access to the player that {source_name} belongs to"
+        if msg := self._source_refusal(player, source):
             raise InsufficientPermissions(msg)
-        is_queue = (
-            self.mass.player_queues.get(
-                self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
-            )
-            is not None
+        named_queue = self.mass.player_queues.get(
+            self.mass.player_queues.queue_id_for(self.resolve_player_id(source))
         )
+        own_queue_id = self.mass.player_queues.queue_id_for(player_id)
+        if named_queue is not None and named_queue.queue_id != own_queue_id:
+            # the move locks both players itself, and powers this one on for music that
+            # plays on: it goes before both below
+            await self.mass.player_queues.transfer_queue(named_queue.queue_id, own_queue_id)
+            source = player_id
+        is_queue = named_queue is not None
         if not is_queue:
             # a source that plays takes the place of a step (next, previous) that has not
             # played yet within the queue the player plays
@@ -221,29 +229,34 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
         # no lock while a player starts up: a switched-off player is powered on first,
         # and so are the switched-off members of a group player for a source that plays.
         # A queue that is selected only becomes the source: that starts nothing
-        if player.offline_by_power_control:
-            player = await self._power_on_switched_off_player(player_id)
-        elif player.type == PlayerType.GROUP and not is_queue:
-            await self._power_on_members(player)
-        # taking the player out of its group acts on the group, so the group's lock is
-        # taken before the player's own and both are held until the source is selected
-        async with self.get_group_and_player_lock(player_id):
-            # If player is currently grouped, handle it so the source switch can proceed.
-            # This allows external sources (e.g. Spotify Connect, AirPlay) to take over a
-            # grouped player.
-            if player.active_group and (group_player := self.get_player(player.active_group)):
-                if player_id in group_player.static_group_members:
-                    # player is a static member of a permanent group - stop the group
-                    # and power it off if supported, rather than removing the member
-                    await self._handle_cmd_stop(group_player.player_id)
-                    if group_player.power_control != PLAYER_CONTROL_NONE:
-                        await self._handle_cmd_power(group_player.player_id, False)
-                else:
+        own = player.own_protocol
+        async with own.prepare_select_source(source) if own else nullcontext():
+            if player.offline_by_power_control:
+                player = await self._power_on_switched_off_player(player_id)
+            elif player.type == PlayerType.GROUP and not is_queue:
+                await self._power_on_members(player)
+            # taking the player out of its group acts on the group, so the group's lock is
+            # taken before the player's own and both are held until the source is selected
+            async with self.get_group_and_player_lock(player_id):
+                # a player that powered on can bring an input that was not offered before
+                if msg := self._source_refusal(player, source):
+                    raise InsufficientPermissions(msg)
+                # If player is currently grouped, handle it so the source switch can proceed.
+                # This allows external sources (e.g. Spotify Connect, AirPlay) to take over a
+                # grouped player.
+                if player.active_group and (group_player := self.get_player(player.active_group)):
+                    if player_id in group_player.static_group_members:
+                        # player is a static member of a permanent group - stop the group
+                        # and power it off if supported, rather than removing the member
+                        await self._handle_cmd_stop(group_player.player_id)
+                        if group_player.power_control != PLAYER_CONTROL_NONE:
+                            await self._handle_cmd_power(group_player.player_id, False)
+                    else:
+                        await self.cmd_ungroup(player_id)
+                elif player.synced_to:
                     await self.cmd_ungroup(player_id)
-            elif player.synced_to:
-                await self.cmd_ungroup(player_id)
-            # Delegate to internal handler for actual implementation
-            await self._handle_select_source(player_id, source)
+                # Delegate to internal handler for actual implementation
+                await self._handle_select_source(player_id, source)
 
     async def deselect_source(
         self,
@@ -708,6 +721,14 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             session.playback_session_id,
             task_id=f"release_unclaimed_audio_source_{player.player_id}",
         )
+
+    def _source_refusal(self, player: Player, source: str) -> str | None:
+        """Return why the calling user may not select a source of a player, None when it may."""
+        entry = next((x for x in player.source_list if x.id == source), None)
+        if entry is None or self.may_use_audio_source(entry):
+            return None
+        source_name = self.get_audio_source_name(entry, player.player_id)
+        return f"No access to the player that {source_name} belongs to"
 
     async def _handle_select_source(self, player_id: str, source: str | None) -> None:
         """

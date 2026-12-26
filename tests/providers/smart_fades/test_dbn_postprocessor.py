@@ -243,6 +243,24 @@ def test_empty_activations() -> None:
     assert num_beats == 0
 
 
+@pytest.mark.parametrize("activation", [0.0, 0.001])
+def test_activations_below_threshold(activation: float) -> None:
+    """Return no beats or meter when every frame is below the threshold."""
+    tracker = DBNDownBeatTracker()
+    result, num_beats = tracker(np.full((1500, 2), activation))
+    assert result.shape == (0, 2)
+    assert num_beats == 0
+
+
+def test_single_downbeat_at_threshold() -> None:
+    """Keep a lone qualifying downbeat at its original time."""
+    tracker = DBNDownBeatTracker(threshold=0.1)
+    activations = np.full((1500, 2), 0.001)
+    activations[750, 1] = tracker.threshold
+    result, _ = tracker(activations)
+    np.testing.assert_array_equal(result, [[750 / tracker.fps, 1]])
+
+
 def _activations(
     num_frames: int,
     bpm_start: float,
@@ -292,9 +310,10 @@ def _reference_track(
     first = 0
     if tracker.threshold:
         above = np.nonzero(activations.max(axis=1) >= tracker.threshold)[0]
-        if len(above) > 0:
-            first = int(above[0])
-            activations = activations[first : int(above[-1]) + 1]
+        if len(above) == 0:
+            return np.empty((0, 2), dtype=np.float64), 0
+        first = int(above[0])
+        activations = activations[first : int(above[-1]) + 1]
     log_dens = DBNDownBeatTracker._compute_log_densities(activations, tracker.observation_lambda)
 
     best: tuple[NDArray[np.int64], dict[str, Any]] | None = None

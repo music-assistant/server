@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -55,6 +56,16 @@ def test_mp3_content_length_uses_encoder_bitrate() -> None:
         AudioFormat(content_type=ContentType.MP3),
         seconds,
     ) == int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
+
+
+@pytest.mark.parametrize("data_size", [0, 12000, 2**32])
+def test_known_wav_sizes_ignore_the_streaming_quirk(data_size: int) -> None:
+    """A known size, even zero, always describes a file rather than an open-ended stream."""
+    wav = AudioFormat(content_type=ContentType.WAV, sample_rate=48000, bit_depth=24)
+    header = create_streaming_wave_header(wav, data_size, zero_wav_data_size=True)
+
+    assert int.from_bytes(header[4:8], "little") == min(data_size + 36, 0xFFFFFFFF)
+    assert int.from_bytes(header[40:44], "little") == min(data_size, 0xFFFFFFFF)
 
 
 def test_wav_content_length_counts_its_header() -> None:
@@ -185,12 +196,12 @@ def test_build_concat_filelist_starts_the_first_part_at_the_inpoint() -> None:
 
 
 def test_no_code_builds_a_loudnorm_filter() -> None:
-    """Loudness is measured with ebur128 only, so no source names the loudnorm filter."""
+    """Reject FFmpeg's loudnorm filter, not the Python package pyloudnorm."""
     package = Path(audio_helper.__file__).parents[1]
     offenders = [
         str(path.relative_to(package))
         for path in sorted(package.rglob("*.py"))
-        if "loudnorm" in path.read_text(encoding="utf-8")
+        if re.search(r"\bloudnorm\b", path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
 
@@ -370,6 +381,68 @@ async def test_an_error_of_the_source_reaches_the_stream_consumer() -> None:
     assert await anext(stream) == _audio(0.05)
     with pytest.raises(RuntimeError, match="source failed"):
         await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_holds_after_the_burst_until_its_start_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a later start time the head start passes at once and the rest waits for it."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(4):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    received = 0
+    # the chunks received when the pacer waits, and how long it waits
+    waits: list[tuple[int, float]] = []
+
+    async def _sleep(delay: float) -> None:
+        waits.append((received, delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    start_time = asyncio.get_running_loop().time() + 1000
+    async for _ in realtime_pcm_pacer(
+        _instant_producer(), pcm_format, initial_burst_s=0.2, start_time=start_time
+    ):
+        received += 1
+
+    # the chunk that crosses the burst passes before the pacer waits, for its start time
+    assert waits[0][0] == 3
+    assert waits[0][1] > 999
+
+
+@pytest.mark.asyncio
+async def test_realtime_pcm_pacer_makes_up_a_stall_no_faster_than_its_catchup() -> None:
+    """Output that fell behind after a slow read passes at the catch-up speed, not at once."""
+    pcm_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE,
+        sample_rate=8000,
+        bit_depth=16,
+        channels=1,
+    )
+
+    async def _instant_producer() -> AsyncGenerator[bytes]:
+        for _ in range(20):
+            yield b"\x00" * 1600  # 0.1s of audio per chunk, produced instantly
+
+    loop = asyncio.get_running_loop()
+    paced = realtime_pcm_pacer(_instant_producer(), pcm_format, initial_burst_s=0, catchup=2)
+    await anext(paced)
+    await asyncio.sleep(0.6)
+    resumed = loop.time()
+    for _ in range(6):
+        await anext(paced)
+    await paced.aclose()
+
+    # 0.5s behind, the six chunks take about 0.25s at 2x instead of passing at once
+    assert loop.time() - resumed > 0.15
 
 
 _CD_QUALITY = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16)
@@ -559,8 +632,11 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.FIXED_GAIN,
             id="fixed, album known",
         ),
-        # until the album has a value, Automatic plays each track on its own
-        pytest.param(_AUTOMATIC, -12.0, None, _MEASURED, id="automatic, track known"),
+        # until the album has a value, every method treats all of its tracks alike, also one with
+        # a value of its own
+        pytest.param(
+            _AUTOMATIC, -12.0, None, VolumeNormalizationMode.DYNAMIC, id="automatic, track known"
+        ),
         pytest.param(
             _AUTOMATIC, None, None, VolumeNormalizationMode.DYNAMIC, id="automatic, none known"
         ),
@@ -568,10 +644,9 @@ _FALLBACK_FIXED = VolumeNormalizationMode.FALLBACK_FIXED_GAIN
             VolumeNormalizationMode.DYNAMIC,
             -12.0,
             None,
-            _MEASURED,
+            VolumeNormalizationMode.DYNAMIC,
             id="stored dynamic, track known",
         ),
-        # the other methods treat the whole album alike, also a track with a value of its own
         pytest.param(
             _MEASURED, -12.0, None, VolumeNormalizationMode.DISABLED, id="measured, track known"
         ),

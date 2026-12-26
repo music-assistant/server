@@ -1,4 +1,4 @@
-"""Tests for loading a Hue Lights Sync instance that streams to ZHA lamps."""
+"""Tests for loading a Hue Lights Sync instance that streams to ZHA or Zigbee2MQTT lamps."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from music_assistant.providers.hue_entertainment import provider as provider_module
 from music_assistant.providers.hue_entertainment.constants import (
     BACKEND_ZHA,
+    BACKEND_ZIGBEE2MQTT,
     CONF_BACKEND,
+    CONF_Z2M_URL,
     CONF_ZIGBEE_LIGHTS,
     CONF_ZIGBEE_NAME,
 )
@@ -60,6 +62,47 @@ async def test_zha_instance_loads_one_target_without_home_assistant() -> None:
 async def test_zha_instance_without_lamps_is_unavailable() -> None:
     """A ZHA instance without stored lamps has no player to offer."""
     provider = _provider({CONF_BACKEND: BACKEND_ZHA})
+
+    with patch.object(provider_module, "HueEntertainmentBridgeManager") as manager_class:
+        await provider.loaded_in_mass()
+
+    manager_class.assert_not_called()
+    assert not provider.available
+
+
+async def test_zigbee2mqtt_instance_streams_to_its_extension() -> None:
+    """A Zigbee2MQTT instance gets one player that looks its lamps up on the stored extension."""
+    provider = _provider(
+        {
+            CONF_BACKEND: BACKEND_ZIGBEE2MQTT,
+            CONF_Z2M_URL: "ws://192.168.1.37:9999",
+            CONF_ZIGBEE_NAME: "Cuisine",
+            CONF_ZIGBEE_LIGHTS: [f"{_LAMP}/1"],
+        }
+    )
+    manager = MagicMock(setup_bridges=AsyncMock())
+    lookup = AsyncMock(return_value=("ws://192.168.1.37:9999", {}))
+
+    with (
+        patch.object(provider_module, "HueEntertainmentBridgeManager", return_value=manager),
+        patch.object(provider_module, "z2m_stream_info", lookup),
+    ):
+        await provider.loaded_in_mass()
+
+    (targets,) = manager.setup_bridges.await_args.args
+    (target,) = targets
+    assert isinstance(target, ZigbeeTarget)
+    assert target.product_name == "Hue Lights (Zigbee2MQTT)"
+    assert target.client_id == "hue-zb-AbCd1234"
+    assert provider.available
+    assert target._lookup is not None
+    await target._lookup(provider.mass)
+    lookup.assert_awaited_once_with(provider.mass, url="ws://192.168.1.37:9999")
+
+
+async def test_zigbee2mqtt_instance_without_url_is_unavailable() -> None:
+    """A Zigbee2MQTT instance that lost its extension address has no player to offer."""
+    provider = _provider({CONF_BACKEND: BACKEND_ZIGBEE2MQTT, CONF_ZIGBEE_LIGHTS: [f"{_LAMP}/1"]})
 
     with patch.object(provider_module, "HueEntertainmentBridgeManager") as manager_class:
         await provider.loaded_in_mass()

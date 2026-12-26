@@ -180,10 +180,10 @@ class PartyPlugin(PluginProvider):
                 key=CONF_PARTY_MODE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                default_value=SharedPlaybackMode.VENUE.value,
+                default_value=SharedPlaybackMode.VENUE,
                 options=[
-                    ConfigValueOption(SharedPlaybackMode.VENUE.value),
-                    ConfigValueOption(SharedPlaybackMode.REMOTE.value),
+                    ConfigValueOption(SharedPlaybackMode.VENUE),
+                    ConfigValueOption(SharedPlaybackMode.REMOTE),
                 ],
             ),
             ConfigEntry(
@@ -192,7 +192,7 @@ class PartyPlugin(PluginProvider):
                 required=False,
                 default_value=CONF_PARTY_PLAYER_AUTO,
                 depends_on=CONF_PARTY_MODE,
-                depends_on_value=SharedPlaybackMode.VENUE.value,
+                depends_on_value=SharedPlaybackMode.VENUE,
                 options=[
                     ConfigValueOption(CONF_PARTY_PLAYER_AUTO),
                     *[

@@ -706,6 +706,32 @@ async def test_release_tracks_that_gain_nothing_are_not_rewritten() -> None:
     harness.tracks.update_item_in_library.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("library_flag", "provider_flag", "isrcs", "linked"),
+    [
+        (True, False, [], False),
+        (True, None, [], True),
+        (True, True, [], True),
+        (False, True, [], True),
+        (None, False, [], True),
+        # one ISRC is one recording, whatever the services flag it as
+        (True, False, ["GBSTK0700001"], True),
+    ],
+)
+async def test_an_explicit_track_is_not_linked_to_the_clean_one_at_its_position(
+    library_flag: bool | None, provider_flag: bool | None, isrcs: list[str], linked: bool
+) -> None:
+    """A provider track that is not explicit is not the explicit library track by position."""
+    db_track = _library_track("t1", 1, isrcs=isrcs)
+    db_track.metadata.explicit = library_flag
+    provider_track = _provider_track("sp1", 1, isrcs=isrcs)
+    provider_track.metadata.explicit = provider_flag
+    with _album_harness({"sp-album": [provider_track]}) as harness:
+        await harness.ctrl.link_album_tracks(_library_album("1", SPOTIFY_ALBUM), [db_track], None)
+
+    assert harness.linked() == ([("t1", {"sp1"})] if linked else [])
+
+
 SPOTIFY_TRACK = ProviderMapping(
     item_id="sp", provider_domain="spotify", provider_instance="spotify_1"
 )

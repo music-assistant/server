@@ -49,6 +49,7 @@ from music_assistant.providers.snapcast.constants import (
     DEFAULT_SNAPSERVER_PORT,
     DEFAULT_SNAPSTREAM_IDLE_THRESHOLD,
     MASS_ANNOUNCEMENT_POSTFIX,
+    MASS_GROUP_POSTFIX,
     MASS_STREAM_PREFIX,
     SHIPPED_SNAPSERVER_CONFIG_FILE,
     SNAPCAST_BIT_DEPTHS,
@@ -578,7 +579,8 @@ class SnapCastProvider(PlayerProvider):
         Behavior:
         - Announcement and generic media streams use a hashed name.
         - Plugin and queue-backed sources reuse a stable stream name.
-        - Queue-backed streams may persist across playback sessions.
+        - Queue-backed streams may persist across playback sessions; a reused one plays
+          with the DSP settings of `filter_settings_owner`.
         - If `existing_only` is True, no new stream will be created.
 
         Newly created streams are registered with the Snapcast server and fully
@@ -617,6 +619,8 @@ class SnapCastProvider(PlayerProvider):
             source_id = media.source_id
         elif media.source_id and await self._is_shared_group_stream(media):
             stream_name += media.source_id
+            # apart from the stream of the queue itself, which a player of its own plays
+            name_suffix = MASS_GROUP_POSTFIX
         elif media.source_id and media.queue_item_id:
             stream_name += media.source_id
             queue_id = media.source_id
@@ -644,6 +648,9 @@ class SnapCastProvider(PlayerProvider):
                 self._snapcast_ma_streams[stream_name] = stream
             else:
                 stream.update_media(media)
+                # a stream shared by players at once (group, announcement) keeps its first settings
+                if queue_id and filter_settings_owner != stream.filter_settings_owner:
+                    stream.update_filter_settings(from_player=filter_settings_owner)
         await stream.setup()
         return stream
 

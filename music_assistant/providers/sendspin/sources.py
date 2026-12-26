@@ -376,7 +376,7 @@ class SendspinSources:
         the client's drifting capture stream to it and pads silence on underrun,
         so the stream keeps playing through gaps (an unplugged line-in is silent,
         not stopped) until SOURCE_TIMEOUT_S passes without source audio. Pulling at
-        the output rate here makes the controller's own realtime pacer a no-op.
+        the output rate here holds the stream to playback speed.
         """
         session = self._get_session(streamdetails.item_id)
         if session is None:

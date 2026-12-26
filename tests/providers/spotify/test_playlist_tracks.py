@@ -103,10 +103,18 @@ def _use_real_page_cache(
     ) -> None:
         page_cache[(key, checksum)] = data
 
+    async def cache_delete_prefix(prefix: str, **_kwargs: Any) -> None:
+        for entry in [entry for entry in page_cache if entry[0].startswith(prefix)]:
+            del page_cache[entry]
+
     cache_get_mock = AsyncMock(side_effect=cache_get)
     cache_set_mock = AsyncMock(side_effect=cache_set)
     harness.provider.mass.cache.get = cache_get_mock  # type: ignore[method-assign]
     harness.provider.mass.cache.set = cache_set_mock  # type: ignore[method-assign]
+    harness.provider.mass.cache.delete = AsyncMock()  # type: ignore[method-assign]
+    harness.provider.mass.cache.delete_prefix = AsyncMock(  # type: ignore[method-assign]
+        side_effect=cache_delete_prefix
+    )
     get_data_mock = AsyncMock(side_effect=get_data)
     harness.provider._get_data = get_data_mock  # type: ignore[method-assign]
     return get_data_mock, cache_get_mock, cache_set_mock
@@ -793,3 +801,39 @@ async def test_remove_playlist_items_uses_episode_uri_for_episodes() -> None:
             ]
         },
     )
+
+
+@pytest.mark.parametrize("edit", ["remove", "move"])
+async def test_an_edit_shows_while_spotify_returns_the_old_snapshot_id(edit: str) -> None:
+    """The tracks after an edit are listed at once, also when the snapshot id lags behind it."""
+    harness = _make_provider()
+    playlist = ["a", "b", "c"]
+
+    async def get_data(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        offset = kwargs["offset"]
+        items = [
+            {"item": _spotify_track(track_id)}
+            for track_id in playlist[offset : offset + kwargs["limit"]]
+        ]
+        return {"total": len(playlist), "items": items}
+
+    async def put_data(_endpoint: str, data: dict[str, int]) -> None:
+        playlist.insert(data["insert_before"] - 1, playlist.pop(data["range_start"]))
+
+    _use_real_page_cache(harness, get_data)
+    harness.provider._put_data = AsyncMock(side_effect=put_data)  # type: ignore[method-assign]
+
+    async def listed() -> list[str]:
+        tracks = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+        return [track.item_id for track in tracks]
+
+    assert await listed() == ["a", "b", "c"]
+    if edit == "remove":
+        playlist.remove("a")
+        await harness.provider.forget_playlist_tracks(PLAYLIST_ID)
+        assert await listed() == ["b", "c"]
+    else:
+        await harness.provider.move_playlist_track(PLAYLIST_ID, 1, 3)
+        assert await listed() == ["b", "c", "a"]

@@ -27,7 +27,6 @@ from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.pulse_capture import (
     CAPTURE_CHANNELS,
@@ -255,6 +254,8 @@ class SoloistBackend(SpotifyConnectBackend):
         self._device_active: bool | None = None
         # the device became active and no snapshot has reported the session's position since
         self._session_position_pending: bool = False
+        # a playback_changed announced the next position_sync
+        self._position_announced: bool = False
         # the activation play() runs, shared by a play() made while it is still under way
         self._activation: asyncio.Task[SoloistPlaybackState | None] | None = None
         # resolved with the first session state reported after play() activated this device
@@ -380,9 +381,8 @@ class SoloistBackend(SpotifyConnectBackend):
         read here — (re)creation is owned by the daemon supervisor and the
         generation watcher.
 
-        ffmpeg reads the FIFO directly and is the single pacing owner:
-        ``-readrate 1`` paces the read to realtime with a small initial burst
-        as jitter headroom — nothing else may sleep-pace this audio path.
+        The streams controller reads the FIFO at playback speed, as the provider's
+        stream details set ``needs_pacing``; nothing else may pace this audio path.
 
         :raises AudioError: No usable capture sink is currently available.
         """
@@ -390,16 +390,7 @@ class SoloistBackend(SpotifyConnectBackend):
         server = self._server
         if sink is None or server is None or self._sink_generation != server.generation:
             raise AudioError("Spotify Connect capture sink is not available")
-        return BackendStreamSource(
-            stream_type=StreamType.NAMED_PIPE,
-            path=str(sink.fifo_path),
-            extra_input_args=[
-                "-readrate",
-                "1",
-                "-readrate_initial_burst",
-                str(LIVE_SOURCE_INPUT_BURST),
-            ],
-        )
+        return BackendStreamSource(stream_type=StreamType.NAMED_PIPE, path=str(sink.fifo_path))
 
     async def discard_unread_audio(self) -> None:
         """Empty the capture sink's FIFO of the audio left from before this stream."""
@@ -1103,13 +1094,20 @@ class SoloistBackend(SpotifyConnectBackend):
         if isinstance(data, SoloistPlaybackState):
             # covers both the playback_state snapshot and the playback_changed delta
             self._cache_uris(track=data.item, context=data.context)
+            if event.type == "playback_changed":
+                self._position_announced = True
             return self._make_event(_STATUS_EVENTS.get(data.status, BackendEventType.OTHER))
         if isinstance(data, SoloistTrackChanged) and data.item is not None:
             self._cache_uris(track=data.item)
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
+            # a seek changes the playback state first; a position sent on its own corrects an
+            # earlier one, such as a track a Spotify Mix transition started seconds in
+            announced, self._position_announced = self._position_announced, False
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms / 1000
+                BackendEventType.POSITION,
+                position=data.position.position_ms / 1000,
+                correction=not announced,
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)

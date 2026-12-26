@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
@@ -10,14 +11,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
+from music_assistant_models.auth import AuthProviderType
 from music_assistant_models.errors import RateLimited
 
 from music_assistant.controllers.webserver import websocket_client
 from music_assistant.controllers.webserver.helpers import login_flow
 from music_assistant.controllers.webserver.helpers.login_flow import (
+    AUTHORIZATION_CODE_TTL,
+    MAX_AUTHORIZATION_CODES,
     MAX_PENDING_LOGINS,
     PENDING_LOGIN_TTL,
+    AuthorizationCodeStore,
     AuthTransport,
+    ExternalIdentity,
+    PendingLogin,
     PendingLoginStore,
     verify_pkce,
 )
@@ -116,6 +123,92 @@ def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
     assert list(store._pending) == [pending.state]
 
 
+def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
+    """A code is good for one exchange with its state and verifier, and is stored hashed."""
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in()
+    code = store.issue(pending, identity)
+
+    assert len(code) >= 43
+    assert list(store._codes) == [hashlib.sha256(code.encode()).hexdigest()]
+    entry = store.redeem(code, pending.state, RFC_7636_VERIFIER)
+    assert entry is not None
+    assert entry.pending is pending
+    assert entry.identity is identity
+    assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is None
+
+
+@pytest.mark.parametrize(
+    ("code", "state", "verifier", "age"),
+    [
+        (None, None, "x" * 43, 0),
+        (None, "w.other", RFC_7636_VERIFIER, 0),
+        ("unknown-code", None, RFC_7636_VERIFIER, 0),
+        (None, None, RFC_7636_VERIFIER, AUTHORIZATION_CODE_TTL),
+    ],
+    ids=["wrong_verifier", "wrong_state", "unknown_code", "expired"],
+)
+def test_a_one_time_code_fails_alike_and_is_spent_by_any_attempt(
+    code: str | None, state: str | None, verifier: str, age: float
+) -> None:
+    """
+    A wrong verifier or state, an unknown code and an expired one fail, and spend the code.
+
+    :param code: The code presented, None for the one that was issued.
+    :param state: The state presented with the code, None for the one of the sign-in.
+    :param verifier: The code verifier presented with the code.
+    :param age: How many seconds after the code was issued it is presented.
+    """
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in()
+    issued = store.issue(pending, identity)
+
+    with _monotonic_after(age):
+        assert store.redeem(code or issued, state or pending.state, verifier) is None
+    if code is None:
+        # a later attempt with the right state and verifier no longer works
+        assert store.redeem(issued, pending.state, RFC_7636_VERIFIER) is None
+
+
+def test_a_code_of_a_sign_in_without_a_challenge_is_never_redeemed() -> None:
+    """A sign-in that was started without a code challenge has nothing to check a verifier with."""
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in()
+    pending.client_code_challenge = None
+    code = store.issue(pending, identity)
+
+    assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is None
+
+
+def test_codes_beyond_the_limit_are_refused_until_some_expire() -> None:
+    """Issuing a code at the limit is refused, and accepted again once the open ones expired."""
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in()
+    for _ in range(MAX_AUTHORIZATION_CODES):
+        store.issue(pending, identity)
+
+    with pytest.raises(RateLimited):
+        store.issue(pending, identity)
+    with _monotonic_after(AUTHORIZATION_CODE_TTL):
+        code = store.issue(pending, identity)
+        assert len(store._codes) == 1
+        assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is not None
+
+
+def test_the_codes_of_a_provider_are_dropped_with_it() -> None:
+    """Dropping a provider removes its open codes and leaves those of another provider."""
+    store = AuthorizationCodeStore()
+    pending, identity = _verified_sign_in("oidc--gone")
+    other_pending, other_identity = _verified_sign_in("oidc--other")
+    code = store.issue(pending, identity)
+    other_code = store.issue(other_pending, other_identity)
+
+    store.drop_provider("oidc--gone")
+
+    assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is None
+    assert store.redeem(other_code, other_pending.state, RFC_7636_VERIFIER) is not None
+
+
 @pytest.mark.parametrize(
     ("dialed_from", "connected_from", "session_id", "expected"),
     [
@@ -198,12 +291,29 @@ def _ws_client(
     return WebsocketClientHandler(webserver, request)
 
 
+def _verified_sign_in(provider_id: str = "oidc--test") -> tuple[PendingLogin, ExternalIdentity]:
+    """
+    Return a sign-in that was started with the RFC 7636 challenge, and its identity.
+
+    :param provider_id: The id of the login provider the sign-in is for.
+    """
+    pending = PendingLoginStore().start(
+        provider_id,
+        AuthTransport.DIRECT,
+        "http://ma.local/cb",
+        "verifier",
+        client_code_challenge=RFC_7636_CHALLENGE,
+    )
+    identity = ExternalIdentity(AuthProviderType.OIDC, "https://idp.example", "sub-1")
+    return pending, identity
+
+
 @contextmanager
 def _monotonic_after(seconds: float) -> Iterator[None]:
     """
-    Make the pending sign-ins see a clock the given number of seconds ahead.
+    Make the stores of the sign-in flow see a clock the given number of seconds ahead.
 
-    :param seconds: How far ahead of the real clock the pending sign-ins' clock runs.
+    :param seconds: How far ahead of the real clock the clock of the stores runs.
     """
     clock = MagicMock(monotonic=MagicMock(return_value=time.monotonic() + seconds))
     with patch.object(login_flow, "time", clock):

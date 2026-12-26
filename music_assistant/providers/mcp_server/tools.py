@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any, Literal
 
 from music_assistant_models.auth import Scope
@@ -281,6 +282,29 @@ async def get_playlists(mass: MusicAssistant) -> dict[str, Any]:
     }
 
 
+@mcp_tool("get_playlist_items", Scope.LIBRARY_READ)
+async def get_playlist_items(
+    mass: MusicAssistant,
+    playlist: str,
+    search: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """
+    List the items of a playlist in the library, in playlist order.
+
+    :param playlist: The uri or name of the playlist.
+    :param search: Only return items whose name, album or artist contains this text.
+    :param limit: The maximum number of items to return, at most 50.
+    :param offset: The number of items to skip, to read on when limit items were returned.
+    """
+    target = await _resolve_playlist(mass, playlist)
+    items = await mass.music.playlists.tracks(
+        target.item_id, "library", search=search, limit=_clamp_limit(limit), offset=max(0, offset)
+    )
+    return {"playlist": target.name, "items": [_compact_item(item) for item in items]}
+
+
 @mcp_tool("add_to_playlist", Scope.LIBRARY_WRITE)
 async def add_to_playlist(mass: MusicAssistant, playlist: str, uris: list[str]) -> dict[str, Any]:
     """
@@ -293,6 +317,44 @@ async def add_to_playlist(mass: MusicAssistant, playlist: str, uris: list[str]) 
     await mass.music.playlists.add_playlist_tracks(target.item_id, uris)
     # the items are added by a background task, which also expands albums and skips duplicates
     return {"playlist": target.name, "requested": len(uris), "status": "adding in the background"}
+
+
+@mcp_tool("remove_from_playlist", Scope.LIBRARY_WRITE)
+async def remove_from_playlist(
+    mass: MusicAssistant, playlist: str, uris: list[str]
+) -> dict[str, Any]:
+    """
+    Remove items from a playlist in the library, every time they occur in it.
+
+    :param playlist: The uri or name of the playlist.
+    :param uris: The uris of the items to remove, as returned by get_playlist_items.
+    """
+    target = await _resolve_playlist(mass, playlist)
+    if isinstance(target, Playlist) and not target.is_editable:
+        raise ToolError(f"Playlist {target.name} is not editable")
+    wanted = set(uris)
+    to_remove: dict[int, str] = {}
+    for item in await mass.music.playlists.tracks(target.item_id, "library", limit=0):
+        await asyncio.sleep(0)  # yield to eventloop
+        if item.uri in wanted and item.position is not None:
+            to_remove[item.position] = item.uri
+    if missing := wanted - set(to_remove.values()):
+        raise ToolError(
+            f"No item of {target.name} has the uri {', '.join(sorted(missing))}. "
+            "Use the uris get_playlist_items returns, they can differ from those of a search."
+        )
+    if not to_remove:
+        raise ToolError(f"Nothing to remove from the playlist {target.name}")
+    # the uris make the removal fail when the playlist changed since it was listed
+    await mass.music.playlists.remove_playlist_tracks(
+        target.item_id, tuple(to_remove), list(to_remove.values())
+    )
+    # the items are removed by a background task
+    return {
+        "playlist": target.name,
+        "removing": len(to_remove),
+        "status": "removing in the background",
+    }
 
 
 @mcp_tool("group_players", Scope.PLAYERS_CONTROL)

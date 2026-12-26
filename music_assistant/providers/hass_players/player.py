@@ -18,9 +18,9 @@ from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
-    CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN,
     EXTERNAL_PAUSE_IDLE_TIMEOUT,
     MASS_LOGO_ONLINE,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.helpers.datetime import from_iso_string
@@ -170,6 +170,11 @@ class HomeAssistantPlayer(PlayerProtocol):
         return self._esphome_codec() is not None
 
     @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None for an ESPHome media player, which has no use for it."""
+        return None if self._esphome_codec() is not None else super().default_icy_metadata
+
+    @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         if (codec := self._esphome_codec()) is not None:
@@ -185,9 +190,6 @@ class HomeAssistantPlayer(PlayerProtocol):
             or self._has_native_duplicate()
         ):
             base_entries.append(CONF_ENTRY_WARN_HASS_INTEGRATION)
-        if self._esphome_codec() is not None:
-            # optimized config for new ESPHome mediaplayer
-            return [*base_entries, CONF_ENTRY_ENABLE_ICY_METADATA_HIDDEN]
         return base_entries
 
     async def play(self) -> None:

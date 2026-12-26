@@ -392,9 +392,11 @@ class SlotRig:
 
     async def transfer_to(self, target_id: str) -> None:
         """
-        Hand the playing queue over to another player with the queue's own transfer.
+        Move the playing queue to another player with the queue's own transfer.
 
-        :param target_id: The queue of the player the items move to.
+        The other player holds the playing queue afterwards, in a session that has not started.
+
+        :param target_id: The player the queue moves to, which has a queue of that id until then.
         """
         self.queues._queue_data[target_id] = PlayerQueueData(
             queue=PlayerQueue(
@@ -408,6 +410,7 @@ class SlotRig:
             offline_by_power_control=False,
             fake_paused=False,
             extra_data={},
+            active_source=None,
         )
         self.mass.players.get_playback_locks = lambda *_player_ids: nullcontext()
         self.mass.players._handle_cmd_stop = AsyncMock()

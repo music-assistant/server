@@ -1183,4 +1183,6 @@ async def test_sync_the_protocols_report_in_their_own_ids_is_one_of_players() ->
 
     await controller.cmd_set_members("a", player_ids_to_remove=["b"])
 
-    cast("AsyncMock", controller._handle_set_members).assert_awaited_once_with(leader, None, ["b"])
+    cast("AsyncMock", controller._handle_set_members).assert_awaited_once_with(
+        leader, None, ["b"], on_request=False
+    )

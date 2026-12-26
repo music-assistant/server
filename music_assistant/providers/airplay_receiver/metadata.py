@@ -55,6 +55,8 @@ class MetadataReader:
         self._current_metadata: dict[str, Any] = {}
         self._fd: int | None = None
         self._buffer = ""
+        # the rate RTP timestamps count at: that of the audio the client sends
+        self._rtp_rate = 44100
         self.cover_art_bytes: bytes | None = None
 
     async def start(self) -> None:
@@ -391,6 +393,8 @@ class MetadataReader:
             # Send progress updates immediately (not batched with mden)
             if self.on_metadata and "elapsed_time" in self._current_metadata:
                 self.on_metadata({"elapsed_time": self._current_metadata["elapsed_time"]})
+        elif code == "sdsc":  # Format of the audio the client sends
+            self._parse_source_format(data)
         elif code == "svrg":  # mDNS service to publish (mdns_backend = "metadata")
             if self.on_metadata and (service := self._parse_mdns_service(data)):
                 self.on_metadata({"mdns_service": service})
@@ -432,10 +436,25 @@ class MetadataReader:
                 start_rtp = int(parts[0])
                 current_rtp = int(parts[1])
                 elapsed_frames = current_rtp - start_rtp
-                elapsed_seconds = elapsed_frames / 44100
+                elapsed_seconds = elapsed_frames / self._rtp_rate
                 self._current_metadata["elapsed_time"] = elapsed_seconds
         except (ValueError, IndexError) as err:
             self.logger.debug("Error parsing progress: %s", err)
+
+    def _parse_source_format(self, data: str) -> None:
+        """
+        Parse the format of the audio the client sends.
+
+        :param data: Codec, sample rate, sample format and channels, e.g. "ALAC/48000/S24_LE/2".
+        """
+        codec, _, rest = data.partition("/")
+        sample_rate = rest.partition("/")[0]
+        if not sample_rate.isdecimal():
+            # no audio yet
+            return
+        self._rtp_rate = int(sample_rate)
+        if self.on_metadata:
+            self.on_metadata({"source_codec": codec})
 
     def _parse_mdns_service(self, data: str) -> MdnsService | None:
         """

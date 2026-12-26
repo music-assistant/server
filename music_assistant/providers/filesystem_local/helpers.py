@@ -20,7 +20,12 @@ from music_assistant.helpers.json import make_utf8_safe
 from music_assistant.helpers.security import is_safe_path, real_path_of_fd
 from music_assistant.helpers.util import disc_folder_number, has_disc_marker, try_parse_int
 
-from .constants import IMAGE_EXTENSIONS, METADATA_IMAGE_STEMS, NFO_FILENAMES
+from .constants import (
+    IMAGE_EXTENSIONS,
+    LYRICS_FILE_EXTENSION,
+    METADATA_IMAGE_STEMS,
+    NFO_FILENAMES,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -64,6 +69,7 @@ class ScanErrors:
       files are missing from the scan result too, so they block deletions as well.
     - failed_paths: The first few paths that could not be read, named in the summary
       so the user can find them without turning on debug logging.
+    - failed_folders: Every folder that could not be read, or that holds a file that could not.
     - consecutive_failures: Directories that failed since the last one read
       successfully, excluding failures that do not point at unreachable storage.
     """
@@ -73,6 +79,7 @@ class ScanErrors:
     failed_entries: int = 0
     consecutive_failures: int = 0
     failed_paths: list[str] = field(default_factory=list)
+    failed_folders: set[str] = field(default_factory=set)
 
     @property
     def aborted(self) -> bool:
@@ -123,6 +130,8 @@ class ScanErrors:
             return
         self.failed_dirs += 1
         self._remember_path(path)
+        if path:
+            self.failed_folders.add(path)
         if not counts_toward_abort:
             return
         self.consecutive_failures += 1
@@ -142,6 +151,8 @@ class ScanErrors:
             return
         self.failed_entries += 1
         self._remember_path(path)
+        if path:
+            self.failed_folders.add(os.path.dirname(path))
 
     def _remember_path(self, path: str | None) -> None:
         """Keep the first few failed paths as examples for the user."""
@@ -247,9 +258,34 @@ class FileSystemItem:
         )
 
 
+@dataclass
+class AudiobookFolder:
+    """
+    An audiobook folder with files the library sync has to read.
+
+    - path: Relative path of the folder.
+    - signature: Signature of the audio files and artwork in the folder and its disc folders.
+    - files: All audio files in the folder and its disc folders.
+    - changed: Stored checksum of every file to read again, None for a file without library item.
+    - stored: Stored checksum of every file with a library item.
+    - library_ids: Library item id of every file with a library item.
+    - missing: Files with a library item that are no longer in the folder.
+    - incomplete: True if the scan could not read all of the folder.
+    """
+
+    path: str
+    signature: str
+    files: list[FileSystemItem]
+    changed: dict[str, str | None]
+    stored: dict[str, str]
+    library_ids: dict[str, int]
+    missing: list[str]
+    incomplete: bool = False
+
+
 def is_metadata_file(item: FileSystemItem) -> bool:
     """
-    Return True for a recognized local metadata file (album/artist NFO or a folder image).
+    Return True for a recognized local metadata file (album/artist NFO, folder image, lyrics file).
 
     Metadata files are never imported as media: they carry no provider mapping of their own
     and are only used to detect a change worth reparsing their representative track.
@@ -263,7 +299,7 @@ def is_metadata_file(item: FileSystemItem) -> bool:
         return item.filename.lower() in NFO_FILENAMES
     if ext in IMAGE_EXTENSIONS:
         return item.name.lower() in METADATA_IMAGE_STEMS
-    return False
+    return ext == LYRICS_FILE_EXTENSION
 
 
 def is_image_file(item: FileSystemItem) -> bool:

@@ -65,6 +65,8 @@ async def _play_item(
     mass = cast("MagicMock", player.mass)
     mass.player_queues = queues
     mass.players.get_player.return_value.offline_by_power_control = False
+    # the speaker lost the stream before all of its audio went out
+    mass.streams.served_to_end.return_value = False
     await player.play_media(_media(media_types[0]))
     # a lossless stream without an end is an item of the cloud queue, as a track is
     group.play_cloud_queue.assert_awaited_once()
@@ -118,6 +120,19 @@ async def test_a_station_the_speaker_played_out_restarts(monkeypatch: pytest.Mon
     _queues(player)._restart_lost_flow_stream.assert_called_once_with(
         QUEUE_ID, SESSION_ID, only_while_playing=False, queue_item_id="item0"
     )
+
+
+async def test_a_station_whose_source_ended_restarts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A station whose audio all went out to the speaker ended, so it is not restarted."""
+    player, _ = await _play_item(monkeypatch, MediaType.RADIO)
+    ended = (QUEUE_ID, SESSION_ID, "item0")
+    cast("MagicMock", player.mass).streams.served_to_end.side_effect = lambda *args: args == ended
+
+    _play_out(player)
+
+    _queues(player)._restart_lost_flow_stream.assert_not_called()
 
 
 async def test_the_end_of_a_track_restarts_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

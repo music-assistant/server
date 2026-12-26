@@ -39,7 +39,7 @@ from music_assistant.controllers.player_queues.helpers import (
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players.constants import SwitchedOffAction
-from tests.common import UnlinkedQueueIds
+from tests.common import UnlinkedQueueIds, use_queue_id_binding
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -283,13 +283,20 @@ class _FakePlayers:
         self._players = {player_id: _FakePlayer(player_id) for player_id in player_ids}
         self.translation_owner = "core.players"
         self.locks_held = 0
+        # the player of every lock that was asked for
+        self.locked: list[str] = []
         # (player_id, whether a lock was held) for every power on
         self.powered_on: list[tuple[str, bool]] = []
         # runs while a power on waits for the player (or the members of the group) to start up
         self.during_wait: Callable[[str], Awaitable[None]] | None = None
+        # runs while a command waits for the lock of a player
+        self.during_lock_wait: Callable[[str], Awaitable[None]] | None = None
 
     @contextlib.asynccontextmanager
-    async def get_group_and_player_lock(self, queue_id: str) -> AsyncIterator[None]:
+    async def get_group_and_player_lock(self, player_id: str) -> AsyncIterator[None]:
+        self.locked.append(player_id)
+        if self.during_lock_wait is not None:
+            await self.during_lock_wait(player_id)
         self.locks_held += 1
         try:
             yield
@@ -404,6 +411,14 @@ async def _record_while_playing(
     """Stand in for an action that starts playback, recording the flag and refcount of its queue."""
     sink.append((_flag_value(self, queue_id), self._queue_data[queue_id].play_action_refcount))
     return "playing"
+
+
+@handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
+async def _record_queue(
+    self: PlayerQueuesController, queue_id: str, sink: list[tuple[str, dict[str, bool]]]
+) -> None:
+    """Stand in for an action that starts playback, recording its queue and where it shows."""
+    sink.append((queue_id, {other: _flag_value(self, other) for other in self._queue_data}))
 
 
 @handle_play_action(starts_unless_playing=True)
@@ -723,6 +738,46 @@ class TestHandlePlayAction:
 
         assert players.powered_on == []
         assert ctrl.calls == ["signal:q1", "refresh:q1", "signal:q1"]
+
+    @pytest.mark.parametrize("wait", ["power on", "lock"])
+    async def test_an_action_runs_on_the_queue_its_player_holds_after_its_wait(
+        self, wait: str
+    ) -> None:
+        """
+        An action waits on the player of its queue and runs on the queue that player holds then.
+
+        :param wait: What the action waits for while the two players exchange their queues.
+        """
+        ctrl = _FakeController({"mq_a": _FakeQueue(), "mq_b": _FakeQueue()}, with_players=False)
+        players = ctrl.mass.players
+        players._players = {player_id: _FakePlayer(player_id) for player_id in ("a", "b")}
+        use_queue_id_binding(ctrl)
+        host = cast("PlayerQueuesController", ctrl)
+        host._bind_queue_id("a", "mq_a")
+        host._bind_queue_id("b", "mq_b")
+
+        async def _exchange_queues(_player_id: str) -> None:
+            host._bind_queue_id("a", "mq_b")
+            host._bind_queue_id("b", "mq_a")
+
+        if wait == "power on":
+            players._players["a"].offline_by_power_control = True
+            players.during_wait = _exchange_queues
+        else:
+            players.during_lock_wait = _exchange_queues
+        sink: list[tuple[str, dict[str, bool]]] = []
+
+        await _record_queue(host, "mq_a", sink)
+
+        assert sink == [("mq_b", {"mq_a": False, "mq_b": True})], (
+            f"the action did not run on, or show on, the queue player a holds now: {sink}"
+        )
+        assert players.locked == ["a"], f"the action locked another player: {players.locked}"
+        if wait == "power on":
+            assert players.powered_on == [("a", False)]
+        for queue_id, queue_data in ctrl._queue_data.items():
+            assert not _flag_value(host, queue_id)
+            assert queue_data.play_action_refcount == 0
 
 
 class TestSpaceByArtist:

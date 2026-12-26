@@ -38,6 +38,7 @@ import logging
 import time
 from collections.abc import Coroutine
 from contextlib import nullcontext, suppress
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -46,7 +47,9 @@ import pytest
 from aiosendspin.clock import ManualClock
 from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
@@ -3750,6 +3753,195 @@ async def test_leaving_a_solo_group_has_nothing_to_rejoin() -> None:
         await bridge._leave_sendspin_session()
 
     rejoin.assert_not_called()
+
+
+def _make_failed_bridge(
+    *,
+    synced_to: str | None = None,
+    group_members: list[str] | None = None,
+    active_group: str | None = None,
+    handed_over: bool = True,
+) -> tuple[SendspinAirPlayBridge, MagicMock, MagicMock]:
+    """
+    Return a bridge that gave up on its stream, plus the players mock and its Sendspin client.
+
+    :param synced_to: The Sendspin protocol id of the leader the client follows.
+    :param group_members: The members of the group the client leads.
+    :param active_group: The group player the speaker plays in.
+    :param handed_over: Whether that group player hands the session over to a member.
+    """
+    bridge, players = _make_taken_over_bridge(synced_to=synced_to, group_members=group_members)
+    cast("MagicMock", bridge.airplay_player).player.active_group = active_group
+    group = players.get_player.return_value
+    group.own_protocol.on_session_leader_lost = AsyncMock(return_value=handed_over)
+    players.handle_session_leader_loss = partial(
+        PlayerController.handle_session_leader_loss, players
+    )
+    client = _make_grouped_client()
+    bridge._sendspin_client = client
+    bridge._release_streaming()
+    return bridge, players, client
+
+
+async def test_a_failed_leader_of_a_group_player_hands_the_session_to_a_member() -> None:
+    """
+    The members of a group player play on when the speaker that leads them fails.
+
+    Leaving the Sendspin group directly would end the session for every member.
+    """
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    players.get_group_and_player_lock.assert_called_once_with("own_player")
+    players.get_player.assert_called_once_with("group_player")
+    on_session_leader_lost = players.get_player.return_value.own_protocol.on_session_leader_lost
+    on_session_leader_lost.assert_awaited_once_with(players.get_protocol.return_value)
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+@pytest.mark.parametrize(
+    ("active_group", "handed_over"),
+    [(None, True), ("group_player", False)],
+    ids=["ad-hoc group", "group player that keeps its leader"],
+)
+async def test_a_failed_leader_leaves_its_group_through_the_controller(
+    active_group: str | None, handed_over: bool
+) -> None:
+    """The controller hands the group of a failed leader to a remaining member."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"],
+        active_group=active_group,
+        handed_over=handed_over,
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    own_player = bridge.airplay_player.player
+    players.get_group_and_player_lock.assert_called_once_with("own_player")
+    players._handle_set_members.assert_awaited_once_with(
+        own_player, player_ids_to_remove=["own_player"]
+    )
+    client.quiesce_to_solo_stopped.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+async def test_a_failed_leader_whose_stream_restarted_meanwhile_keeps_its_group() -> None:
+    """A command that came first and started the stream again keeps the speaker leading."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    bridge._is_streaming = True
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session()
+
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_not_called()
+
+
+def _lock_that_fails(error: Exception) -> MagicMock:
+    """
+    Return a lock whose acquisition fails.
+
+    :param error: The error the acquisition raises.
+    """
+    lock = MagicMock()
+    lock.__aenter__ = AsyncMock(side_effect=error)
+    lock.__aexit__ = AsyncMock(return_value=False)
+    return lock
+
+
+@pytest.mark.parametrize("failure", ["lock timed out", "hand-over failed"])
+async def test_a_failed_leader_whose_hand_over_fails_leaves_its_session_itself(
+    failure: str,
+) -> None:
+    """A leader that cannot hand its session over still leaves it and lines up its return."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    if failure == "lock timed out":
+        players.get_group_and_player_lock.return_value = _lock_that_fails(
+            ResourceBusyError("still held")
+        )
+    else:
+        players.get_player.return_value.own_protocol.on_session_leader_lost.side_effect = (
+            PlayerCommandFailed("member gone")
+        )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    rejoin.assert_called_once_with(left_group)
+
+
+async def test_a_failed_leader_whose_group_broke_up_meanwhile_leaves_its_session_itself() -> None:
+    """A speaker left alone while it waited for the group lock has nothing to hand over."""
+    bridge, players, client = _make_failed_bridge(
+        group_members=["ss_bridge_client", "ss_member_client"], active_group="group_player"
+    )
+    session = players.get_protocol.return_value
+
+    async def _break_up() -> None:
+        session.group_members = ["ss_bridge_client"]
+
+    lock = MagicMock()
+    lock.__aenter__ = AsyncMock(side_effect=_break_up)
+    lock.__aexit__ = AsyncMock(return_value=False)
+    players.get_group_and_player_lock.return_value = lock
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session()
+
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+
+
+async def test_a_failed_member_leaves_its_sendspin_group_by_itself() -> None:
+    """A member that fails leaves the group it follows, which plays on without it."""
+    bridge, players, client = _make_failed_bridge(
+        synced_to="ss_leader_client", active_group="group_player"
+    )
+    left_group = client.group
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()) as rejoin:
+        await bridge._leave_sendspin_session()
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    players.get_group_and_player_lock.assert_not_called()
+    players._handle_set_members.assert_not_called()
+    players.get_player.return_value.own_protocol.on_session_leader_lost.assert_not_called()
+    rejoin.assert_called_once_with(left_group)
+
+
+@pytest.mark.parametrize(
+    ("group_members", "rejoin"),
+    [(["ss_bridge_client"], True), (["ss_bridge_client", "ss_member_client"], False)],
+    ids=["solo speaker that failed", "leader the user stopped"],
+)
+async def test_a_speaker_without_a_group_to_hand_over_leaves_its_session_itself(
+    group_members: list[str], rejoin: bool
+) -> None:
+    """A solo speaker stops by leaving its session, and a stop ends the group it leads."""
+    bridge, players, client = _make_failed_bridge(group_members=group_members)
+
+    with patch.object(bridge, "_rejoin_attempts", MagicMock()):
+        await bridge._leave_sendspin_session(rejoin=rejoin)
+
+    client.quiesce_to_solo_stopped.assert_awaited_once_with()
+    players._handle_set_members.assert_not_called()
 
 
 async def test_a_speaker_that_fails_again_right_after_a_rejoin_stays_out() -> None:

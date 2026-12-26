@@ -458,3 +458,23 @@ async def test_a_failing_forget_leaves_a_cancelled_add_cancelled(mass: MusicAssi
         add.cancel()
         with pytest.raises(asyncio.CancelledError):
             await add
+
+
+async def test_an_add_to_a_playlist_on_a_service_names_what_it_left_out(
+    mass: MusicAssistant,
+) -> None:
+    """The songs left out are counted and named, the ones the service refused are counted."""
+    provider = _EditablePlaylistProvider(mass, ["t1", "t2"])
+    provider.refused = {"t4"}
+    with _with_provider(mass, provider):
+        playlist = await _library_playlist(mass)
+        task = await mass.music.playlists.add_playlist_tracks(
+            playlist.item_id, _uris("t1", "t3", "t4")
+        )
+        await _wait_for(lambda: mass.tasks.get_task(task.id).status == TaskStatus.PARTIAL_SUCCESS)
+    task = mass.tasks.get_task(task.id)
+    assert provider.track_ids == ["t1", "t2", "t3"]
+    assert task.progress_text == "Added 1 item(s) to playlist, 2 left out"
+    assert task.report is not None
+    assert "| Test Artist - Test Track | Already in the playlist |" in task.report
+    assert "1 item(s) could not be added" in task.report

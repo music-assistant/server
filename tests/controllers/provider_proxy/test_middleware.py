@@ -195,7 +195,7 @@ async def test_caller_timeout_ends_the_request(registered: Rig) -> None:
         ("POST", "/api/get", {}),
         ("GET", "/api/get", {"data": b"body"}),
         ("GET", "/api/get", {"headers": {"Range": "bytes=0-"}}),
-        ("GET", "/api/get", {"headers": {"client_key": "personal"}}),
+        ("GET", "/api/get", {"headers": {"client-key": "personal"}}),
         ("GET", "/api/get?user_token=personal", {}),
         ("GET", "/api/get?USER_TOKEN=personal", {}),
         ("GET", "/api/get?access_token=user", {}),

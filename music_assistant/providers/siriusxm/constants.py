@@ -28,6 +28,11 @@ STREAM_EXPIRATION = 300
 # How often MA polls us for fresh now-playing data during playback.
 STREAM_METADATA_UPDATE_INTERVAL = 15
 
+# Seconds a listener hears a channel later than where MA starts its HLS stream: the CDN's
+# live edge and the player's buffer. Not measured for SiriusXM. BBC Sounds and ARD Sounds
+# measured about 7 for their own streams.
+LIVE_EDGE_LATENCY = 7
+
 # -- Item ids --
 
 # Entity types that return a queue of discrete tracks rather than a broadcast.

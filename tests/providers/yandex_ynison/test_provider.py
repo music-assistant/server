@@ -4990,6 +4990,14 @@ class TestPrefetchFlowsThroughToStreamDetails:
         assert sd1.audio_format == sd2.audio_format  # value-equal
         assert sd1.audio_format is not sd2.audio_format  # not the same instance
 
+    async def test_streamdetails_ask_to_be_paced(self) -> None:
+        """Each track is decoded faster than it plays, so the core must pace the source."""
+        provider = _make_provider()
+
+        sd = await provider.get_stream_details("main", MediaType.AUDIO_SOURCE)
+
+        assert sd.needs_pacing
+
 
 class TestAudioStreamPausedReturn:
     """`get_audio_stream` exits immediately when Ynison reports paused."""

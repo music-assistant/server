@@ -10,6 +10,7 @@ import pytest
 from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_CHROMECAST, CAST_TYPE_GROUP
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackQuality
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.chromecast.helpers import ChromecastInfo
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 
@@ -47,7 +48,7 @@ def test_no_content_length_required(model_name: str, cast_type: str) -> None:
     """Cast receivers play fine without a content length, so their streams declare none."""
     player = _player(model_name, cast_type)
 
-    assert player.requires_content_length is False
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -57,7 +58,7 @@ def test_no_content_length_required(model_name: str, cast_type: str) -> None:
 )
 def test_a_cast_player_fetches_files(model_name: str, cast_type: str) -> None:
     """Every Cast receiver is built around files, so no setting has to tell."""
-    assert _player(model_name, cast_type).fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in _player(model_name, cast_type).declared_playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -67,7 +68,10 @@ def test_a_cast_player_fetches_files(model_name: str, cast_type: str) -> None:
 )
 def test_a_cast_player_requires_complete_files(model_name: str, cast_type: str) -> None:
     """A receiver stops with an error on a file that ends early, so its files never do."""
-    assert _player(model_name, cast_type).requires_complete_files is True
+    assert (
+        PlaybackQuirk.REQUIRES_COMPLETE_FILES
+        in _player(model_name, cast_type).declared_playback_quirks
+    )
 
 
 @pytest.mark.parametrize(

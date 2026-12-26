@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from types import MethodType
 from typing import TYPE_CHECKING, cast
@@ -64,7 +65,7 @@ from music_assistant.models.troubleshoot import TroubleshootProblem
 from scripts.build_translations import build_translations_source
 from tests.common import use_player_registry
 
-from .helpers import AI_ENGINE_NAME, attach_on_config, use_ai_engine
+from .helpers import AI_ENGINE_NAME, attach_on_config, use_ai_engine, use_diagnostics
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
@@ -504,12 +505,15 @@ async def test_other_error_reloads_and_is_fixed(mass: MusicAssistant) -> None:
 
 async def test_other_error_that_stays_reports_the_provider(mass: MusicAssistant) -> None:
     """A provider that still fails after the reload is reported, without personal details."""
+    use_diagnostics(mass)
     _add_provider(mass, loaded=False, last_error=ProviderError(error_code=999, message="Timed out"))
 
     async def _load(_config: ProviderConfig) -> None:
         mass.config.update_provider_last_error(
             INSTANCE_ID,
-            ProviderError(error_code=999, message="Account alice@example.com is blocked"),
+            ProviderError(
+                error_code=999, message=f"Account alice@example.com of {INSTANCE_NAME} is blocked"
+            ),
         )
         raise RuntimeError("blocked")
 
@@ -712,7 +716,7 @@ async def test_describe_sends_no_personal_data(
     assert DESCRIPTION in prompt
     assert "Provider: Test Music" in prompt
     assert "- RuntimeError, 1 times, at " in prompt
-    assert "Lost the session of <provider>" in prompt
+    assert f"Lost the session of <{INSTANCE_ID}>" in prompt
     assert '- key "delay" (delay): 0, default 0, range 0 to 99' in prompt
     # options without strings of their own can be built from personal data
     assert '"quality"' not in prompt
@@ -949,7 +953,7 @@ async def test_describe_leaves_out_what_is_private(
     prompt = _sent_prompt(ai_query)
     assert '- key "delay"' in prompt
     # the server the provider connects to is masked like a name
-    assert "No access for <provider> at <host>:8096" in prompt
+    assert re.search(r"No access for <account-\w{8}> at <host-\w{8}>:8096", prompt)
     assert ('- key "power_control"' in prompt) is listed
     for private in ('"account"', "hunter2", '"hidden"', '"fixed"', "switch.alices_plug", "alice"):
         assert private not in prompt
@@ -976,7 +980,7 @@ async def test_describe_hides_names_the_user_may_not_see(
 
     await _describe_at_provider(mass)
 
-    assert "<player> and <provider> lost the session" in _sent_prompt(ai_query)
+    assert re.search(r"<player-\w{8}> and <account-\w{8}> lost the session", _sent_prompt(ai_query))
 
 
 async def test_describe_shortens_a_long_prompt(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, suppress
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -44,6 +45,7 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import sanitize_http_header_value
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -78,7 +80,7 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat
+    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -89,10 +91,11 @@ async def _pcm_passthrough_stream(
 
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format)
+            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
         async for chunk in audio_input:
             yield chunk
 
@@ -442,13 +445,8 @@ class LiveSources:
         """
         pcm_format, output_format = await self._audio_source_formats(request, player, streamdetails)
         source_name = self._audio_source_name(session, player)
-        # a player that shows the titles inside a stream follows what the source plays
-        icy = (
-            self.streams._icy_title_framing(
-                request, lambda: _audio_source_title(session, source_name)
-            )
-            if player.shows_stream_titles
-            else None
+        icy = self.streams._icy_framing(
+            request, player, lambda: _audio_source_track_info(session, source_name)
         )
         resp = web.StreamResponse(
             status=200,
@@ -458,7 +456,7 @@ class LiveSources:
                 **_audio_source_headers(source_name, output_format.output_format_str),
             },
         )
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -474,14 +472,17 @@ class LiveSources:
         )
         if head_start := player.live_stream_head_start(output_format.content_type):
             audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
-        filter_params = self.streams.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.streams.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=pcm_format,
             output_format=output_format,
             shared_player_ids=player.group_members,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
-        ).filter_params
+        )
+        output_plan = get_output_plan()
+        filter_params = output_plan.filter_params
         if (
             pcm_format.content_type.is_pcm()
             and output_format.content_type in (ContentType.WAV, pcm_format.content_type)
@@ -492,8 +493,19 @@ class LiveSources:
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send the raw bytes, after a WAV header for a WAV
-            audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
+            audio_bytes = _pcm_passthrough_stream(
+                audio_input,
+                output_format,
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
+            )
         else:
+            audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
+                audio_input,
+                output_plan,
+                get_output_plan,
+                heard_at=partial(self.streams._heard_at, player, None),
+            )
             audio_bytes = get_ffmpeg_stream(
                 audio_input=audio_input,
                 input_format=pcm_format,
@@ -502,6 +514,8 @@ class LiveSources:
                 # keep the encode stage from reading further ahead than it needs to: a live
                 # source's latency is whatever is buffered between it and the player
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
             )
         return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
@@ -520,6 +534,7 @@ class LiveSources:
             streamdetails=streamdetails,
             crossfade_enabled=False,
             overlay_active=False,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
         output_format = await self.streams.audio.get_output_format(
             output_format_str=request.match_info["fmt"],
@@ -793,6 +808,7 @@ class LiveSources:
             output_format,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
+            live_source=True,
         )
         try:
             async with aclosing(encode) as encoded:
@@ -830,17 +846,20 @@ class LiveSources:
         )
 
 
-def _audio_source_title(session: AudioSourceSession, source_name: str) -> str:
+def _audio_source_track_info(
+    session: AudioSourceSession, source_name: str
+) -> tuple[str, str | None]:
     """
-    Return the title a stream shows for what a live source plays now.
+    Return the title and the image url (if any) a stream shows for what a live source plays now.
 
     :param session: The session whose source is streamed.
     :param source_name: The name of the source, shown while it reports no title.
     """
     metadata = session.stream_metadata
     if metadata is None or not metadata.title:
-        return source_name
-    return f"{metadata.artist} - {metadata.title}" if metadata.artist else metadata.title
+        return source_name, None
+    title = f"{metadata.artist} - {metadata.title}" if metadata.artist else metadata.title
+    return title, metadata.image_url
 
 
 async def _with_stream_titles(

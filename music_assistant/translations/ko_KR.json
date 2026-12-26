@@ -2692,7 +2692,6 @@
   "provider.sendspin.setup_flow.source_autostart.title": "라인 입력 자동 재생",
   "provider.snapcast.config_entries.snapcast_external_server_buffer_size.description": "외부 Snapserver에 설정된 스트림 버퍼(ms)입니다. Music Assistant는 서버에서 이 값을 읽어 올 수 없지만 재생과 안내 방송의 타이밍을 맞추는 데 필요합니다. snapserver.conf에서 버퍼를 변경한 경우에만 바꾸세요. 기본값은 1000입니다.",
   "provider.snapcast.config_entries.snapcast_external_server_buffer_size.label": "외부 Snapserver 버퍼 크기",
-  "provider.bookorbit.config_entries.label.label": "BookOrbit 서버 주소와 사용자 이름, 비밀번호를 입력하세요.",
   "provider.bookorbit.config_entries.url.description": "연결할 BookOrbit 서버의 URL입니다. 예: https:\/\/bookorbit.domain.tld\/ 또는 http:\/\/192.168.1.4:3000\/",
   "provider.bookorbit.config_entries.url.label": "서버",
   "provider.bookorbit.manifest.description": "개인 BookOrbit 서버의 오디오북을 스트리밍합니다.",

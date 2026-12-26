@@ -922,12 +922,12 @@ async def test_a_music_assistant_playlist_takes_no_uri_of_a_hidden_source(
 ) -> None:
     """The builtin provider stores the uri as given, so one naming a hidden source is left out."""
     target = await _add(playlists, _playlist("Target", PlaylistAccess(owner=MEMBER.user_id)))
-    provider = MagicMock(spec=MusicProvider)
+    provider = MagicMock(spec=BuiltinProvider)
     provider.domain = provider.instance_id = "builtin"
     provider.type, provider.available = ProviderType.MUSIC, True
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.get_playlist_tracks = AsyncMock(return_value=[])
-    provider.add_playlist_tracks = AsyncMock()
+    provider.add_playlist_items = AsyncMock(return_value=[])
     sources = {
         "builtin": None,
         "spotify_theirs": ProviderAccess(owner=OWNER.user_id, sharing=ProviderSharing.PRIVATE),
@@ -949,9 +949,10 @@ async def test_a_music_assistant_playlist_takes_no_uri_of_a_hidden_source(
                 ],
                 MEMBER.user_id,
             )
-        provider.add_playlist_tracks.assert_awaited_once_with(
+        provider.add_playlist_items.assert_awaited_once_with(
             next(iter(target.provider_mappings)).item_id,
             ["spotify_mine://track/t1", "library://track/1"],
+            {},
         )
     finally:
         for instance_id in sources:
@@ -962,9 +963,9 @@ async def test_add_task_does_not_count_items_the_provider_skipped(
     playlists: PlaylistController, music_mass_module: MusicAssistant
 ) -> None:
     """Items the provider reports as skipped are not counted as added."""
-    target = await _add(playlists, _playlist("Partial add", PlaylistAccess(owner=MEMBER.user_id)))
+    target = await _add(playlists, _playlist("Partial add", provider_domain="deezer"))
     provider = MagicMock()
-    provider.domain = provider.instance_id = "builtin"
+    provider.domain = provider.instance_id = "deezer"
     provider.available = True
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.get_playlist_tracks = AsyncMock(return_value=[])
@@ -997,13 +998,13 @@ async def test_add_task_does_not_count_items_the_provider_skipped(
         ):
             await playlists._handle_add_playlist_tracks(
                 target.item_id,
-                ["deezer://track/1", "deezer://track/2", "bandcamp://track/3"],
+                ["deezer://track/1", "deezer://track/2", "deezer://track/3"],
                 MEMBER.user_id,
             )
     finally:
         ACTIVE_TASK_CONTEXT.reset(token)
 
-    assert progress_texts[-1] == "Added 2 item(s) to playlist"
+    assert progress_texts[-1] == "Added 2 item(s) to playlist, 1 left out"
 
 
 async def test_library_add_command_ignores_a_supplied_record(

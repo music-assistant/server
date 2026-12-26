@@ -411,7 +411,8 @@ def parse_value(
         raise KeyError(msg)
 
     try:
-        if issubclass(value_type, Enum):
+        # an enum that falls back to a member for an unknown value would take a list or a dict
+        if issubclass(value_type, Enum) and not isinstance(value, list | dict):
             return value_type(value)
         if issubclass(value_type, datetime):
             assert isinstance(value, str)  # for type checking

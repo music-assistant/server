@@ -144,6 +144,12 @@
       }
     },
     "recommendations": {
+      "new_releases": {
+        "name": "New Releases"
+      },
+      "genres_and_moods": {
+        "name": "Genres & Moods"
+      },
       "recently_played": {
         "name": "Recently played on Spotify"
       },

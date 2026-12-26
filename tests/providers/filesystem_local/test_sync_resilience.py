@@ -48,6 +48,7 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
     provider.config = mock_config
     provider.media_content_type = "music"
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.logger = MagicMock()
     provider.available = True
     provider.base_path = "/media"
@@ -66,12 +67,12 @@ def _create_provider(reread_all_files_due: bool = False) -> LocalFileSystemProvi
         )
     )
     provider.mass.storage.get_unavailable_locations = AsyncMock(return_value=[])
-    # no folder was read for its album before
-    provider.cache = MagicMock(get=AsyncMock(return_value=None))
+    # no folder was read for its album before, and no lyrics file for its track
+    provider.cache = MagicMock(get=AsyncMock(return_value=None), get_all=AsyncMock(return_value={}))
     provider.mass.music.database.get_rows_from_query = AsyncMock(
         return_value=[
-            {"provider_item_id": FOUND_FILE, "details": "1"},
-            {"provider_item_id": MISSING_FILE, "details": "1"},
+            {"provider_item_id": FOUND_FILE, "details": "1", "available": 1},
+            {"provider_item_id": MISSING_FILE, "details": "1", "available": 1},
         ]
     )
     provider._process_deletions = AsyncMock()  # type: ignore[method-assign]
@@ -354,17 +355,9 @@ async def test_reading_all_files_again_is_done_after_the_sync(failed_dirs: int) 
     await provider.sync_library(MediaType.TRACK)
 
     provider._drop_stale_album_artist_caches.assert_awaited_once()
-    # the rating fingerprint may be written alongside; filter to the reread flag
-    calls = [
-        call
-        for call in cast(
-            "MagicMock", provider.mass.config
-        ).set_raw_provider_config_value.call_args_list
-        if len(call.args) > 1 and call.args[1] == CONF_REREAD_ALL_FILES_DUE
-    ]
-    assert len(calls) == 1
-    assert calls[0].args[2] is False
-    assert calls[0].kwargs == {"encrypted": False, "immediate": True}
+    cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_called_once_with(
+        provider.instance_id, CONF_REREAD_ALL_FILES_DUE, False, encrypted=False, immediate=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -384,7 +377,6 @@ async def test_reading_all_files_again_stays_due_after_an_aborted_sync(
 
     await provider.sync_library(MediaType.TRACK)
 
-    # no config value is persisted after an aborted sync (fingerprint included)
     cast("MagicMock", provider.mass.config).set_raw_provider_config_value.assert_not_called()
 
 

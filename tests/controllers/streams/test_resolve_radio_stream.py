@@ -287,6 +287,73 @@ async def test_failed_connection_streams_directly_without_caching(
     assert cast("MagicMock", radio.mass).cache.set.called is cached
 
 
+_UNSUPPORTED_URL = "unsupported://radio.example.com/stream"
+
+
+@pytest.mark.asyncio
+async def test_playlist_entry_without_a_stream_scheme_is_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A playlist entry that is not a stream URL is passed over for the next one."""
+    radio = _radio_streams()
+    body = f"#EXTM3U\n{_UNSUPPORTED_URL}\nhttp://radio.example.com/stream\n".encode()
+    responses = {
+        "http://radio.example.com/station.m3u": _FakeConnCtx(
+            {"content-type": "audio/x-mpegurl"}, body
+        ),
+        "http://radio.example.com/stream": _FakeConnCtx({"icy-metaint": "16000"}),
+    }
+    requested: list[str] = []
+
+    def _fake_connect(url: str, **_kwargs: Any) -> _FakeConnCtx:
+        requested.append(url)
+        return responses[url]
+
+    monkeypatch.setattr(radio, "_connect_radio_stream", _fake_connect)
+
+    result = await radio.resolve_radio_stream("http://radio.example.com/station.m3u")
+
+    assert result == ("http://radio.example.com/stream", StreamType.ICY)
+    assert _UNSUPPORTED_URL not in requested
+
+
+@pytest.mark.asyncio
+async def test_direct_stream_is_refused_without_a_stream_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A URL that is not a stream URL is never handed on to be streamed directly."""
+    radio = _radio_streams()
+    monkeypatch.setattr(
+        radio,
+        "_connect_radio_stream",
+        lambda url, **_kwargs: _FailingConnCtx(aiohttp.NonHttpUrlClientError(url)),
+    )
+    validate_shoutcast = AsyncMock(return_value=False)
+    monkeypatch.setattr(radio, "_validate_shoutcast_stream", validate_shoutcast)
+
+    with pytest.raises(InvalidDataError):
+        await radio.resolve_radio_stream(_UNSUPPORTED_URL)
+
+    validate_shoutcast.assert_not_called()
+    cast("MagicMock", radio.mass).cache.set.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rtsp_station_still_streams_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An rtsp station, which the HTTP probe can not open, is still streamed directly."""
+    radio = _radio_streams()
+    monkeypatch.setattr(
+        radio,
+        "_connect_radio_stream",
+        lambda url, **_kwargs: _FailingConnCtx(aiohttp.NonHttpUrlClientError(url)),
+    )
+    monkeypatch.setattr(radio, "_validate_shoutcast_stream", AsyncMock(return_value=False))
+
+    result = await radio.resolve_radio_stream("rtsp://radio.example.com/live")
+
+    assert result == ("rtsp://radio.example.com/live", StreamType.HTTP)
+
+
 _RADIO_URL = "http://radio.example.com/stream"
 
 

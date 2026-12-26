@@ -85,6 +85,15 @@ def isolate_models_global_cache() -> Generator[None]:
     models_helpers._global_cache.clear()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def keep_hosted_provider_proxy_off() -> Generator[None]:
+    """Keep the hosted provider proxy off, so that no test reaches it."""
+    # for the whole session: a server shared by a class or module is made before its first test
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("music_assistant.controllers.provider_proxy.controller.PROXY_BASE_URL", "")
+        yield
+
+
 @pytest.fixture(autouse=True)
 def isolate_matching_options() -> Generator[None]:
     """

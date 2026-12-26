@@ -245,6 +245,72 @@ async def test_add_to_playlist(mass: MusicAssistant, admin_token: str) -> None:
             add_tracks.assert_awaited_once_with("5", uris)
 
 
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({}, {"search": None, "limit": 50, "offset": 0}),
+        (
+            {"search": "song", "limit": 1000, "offset": 50},
+            {"search": "song", "limit": 50, "offset": 50},
+        ),
+        ({"limit": -1, "offset": -1}, {"search": None, "limit": 1, "offset": 0}),
+    ],
+)
+async def test_get_playlist_items(
+    mass: MusicAssistant, admin_token: str, arguments: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """get_playlist_items lists the items of a playlist, with the paging kept within bounds."""
+    playlist = Playlist(item_id="5", provider="library", name="Mix", provider_mappings=set())
+    list_items = AsyncMock(return_value=[_track("1", "Song A"), _track("2", "Song B")])
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=playlist)),
+        patch.object(mass.music.playlists, "tracks", list_items),
+    ):
+        response = await _post(
+            mass, _call("get_playlist_items", {"playlist": playlist.uri, **arguments}), admin_token
+        )
+    result = _body(response)["result"]
+    assert not result["isError"]
+    items = json_loads(result["content"][0]["text"])["items"]
+    assert [item["uri"] for item in items] == ["library://track/1", "library://track/2"]
+    list_items.assert_awaited_once_with("5", "library", **expected)
+
+
+@pytest.mark.parametrize(
+    ("uris", "positions"),
+    [
+        (["library://track/2"], (2,)),
+        # an item that is in the playlist twice is removed at both positions
+        (["library://track/1"], (1, 3)),
+    ],
+)
+async def test_remove_from_playlist(
+    mass: MusicAssistant, admin_token: str, uris: list[str], positions: tuple[int, ...]
+) -> None:
+    """remove_from_playlist removes every occurrence of the items."""
+    result, remove_tracks = await _remove_from_playlist(mass, admin_token, uris)
+    assert not result["isError"]
+    remove_tracks.assert_awaited_once_with("5", positions, uris * len(positions))
+
+
+@pytest.mark.parametrize(
+    ("uris", "is_editable", "error"),
+    [
+        (["library://track/2", "library://track/99"], True, "library://track/99"),
+        ([], True, "Nothing to remove"),
+        (["library://track/2"], False, "not editable"),
+    ],
+)
+async def test_remove_from_playlist_refused(
+    mass: MusicAssistant, admin_token: str, uris: list[str], is_editable: bool, error: str
+) -> None:
+    """remove_from_playlist removes nothing when it can not remove all of the items."""
+    result, remove_tracks = await _remove_from_playlist(mass, admin_token, uris, is_editable)
+    assert result["isError"]
+    assert error in result["content"][0]["text"]
+    remove_tracks.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("limit", "expected"), [(None, 20), (-1, 1), (1000, 50)])
 async def test_get_queue(
     mass: MusicAssistant, admin_token: str, limit: int | None, expected: int
@@ -625,6 +691,35 @@ def _body(response: web.Response) -> dict[str, Any]:
     assert response.text is not None
     body: dict[str, Any] = json_loads(response.text)
     return body
+
+
+async def _remove_from_playlist(
+    mass: MusicAssistant, token: str, uris: list[str], is_editable: bool = True
+) -> tuple[dict[str, Any], AsyncMock]:
+    """Call remove_from_playlist on a playlist that holds its first track twice."""
+    playlist = Playlist(
+        item_id="5",
+        provider="library",
+        name="Mix",
+        provider_mappings=set(),
+        is_editable=is_editable,
+    )
+    items = [_track("1", "Song A"), _track("2", "Song B"), _track("1", "Song A")]
+    for position, item in enumerate(items, start=1):
+        item.position = position
+    with (
+        patch.object(mass.music, "get_item_by_uri", AsyncMock(return_value=playlist)),
+        patch.object(mass.music.playlists, "tracks", AsyncMock(return_value=items)) as tracks,
+        patch.object(mass.music.playlists, "remove_playlist_tracks", AsyncMock()) as remove_tracks,
+    ):
+        response = await _post(
+            mass,
+            _call("remove_from_playlist", {"playlist": playlist.uri, "uris": uris}),
+            token,
+        )
+    if is_editable:
+        tracks.assert_awaited_once_with("5", "library", limit=0)
+    return _body(response)["result"], remove_tracks
 
 
 def _track(item_id: str, name: str) -> Track:

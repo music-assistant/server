@@ -30,7 +30,6 @@ from music_assistant_models.enums import IdentifierType, ProtocolRole
 from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.constants import (
-    CONF_ENABLE_ICY_METADATA,
     CONF_IP_ADDRESS,
     CONF_PORT,
     CONF_PROTOCOL_IDENTIFIERS,
@@ -690,16 +689,12 @@ class RaumfeldPlayerProvider(PlayerProvider):
                         existing.set_line_in(self.line_in(renderer_uuid))
                         await existing.set_renderer(renderer_uuid, renderer_ip)
                         existing.set_available(True)
-                    self._ensure_icy_default(protocol_id)
                     continue
                 if not self.mass.players.wants_protocol(protocol_id):
                     continue
                 player = RaumfeldPlayer(provider=self, protocol_id=protocol_id, room=room)
                 await self.mass.players.register(player)
-                # attaching creates the record; a room that did not attach (e.g. while the
-                # provider unloads) has no record to store the default in
                 if self.get_protocol(protocol_id) is player:
-                    self._ensure_icy_default(protocol_id)
                     self.logger.debug("Registered Raumfeld room '%s' as %s", room, protocol_id)
             await self._let_go_of_moved_speakers(rooms, ids)
 
@@ -1663,20 +1658,6 @@ class RaumfeldPlayerProvider(PlayerProvider):
         except (*HOST_ERRORS, UpnpError) as err:
             self.logger.debug("Failed to read the software version of %s: %r", room, err)
             return None
-
-    def _ensure_icy_default(self, protocol_id: str) -> None:
-        """
-        Store the ICY-metadata default for a player that has none stored yet.
-
-        :param protocol_id: The protocol of the room whose stored config to check.
-        """
-        # Flow mode and the chunked profile come from the player and its config entries.
-        # The ICY preference, however, is read straight from stored config with the base
-        # entry's own default ("disabled"), so the "basic" default this provider's entry
-        # declares would only take effect once the user saves the player's settings. Store
-        # it once - only while nothing is stored, so a value the user picks later stays.
-        if self.mass.config.get_protocol_value(protocol_id, CONF_ENABLE_ICY_METADATA) is None:
-            self.mass.config.set_protocol_value(protocol_id, CONF_ENABLE_ICY_METADATA, "basic")
 
     def _zone_rooms_leader_first(self, zone_rooms: list[str]) -> list[str]:
         """Return the zone's rooms ordered with the coordinator (leader) first."""

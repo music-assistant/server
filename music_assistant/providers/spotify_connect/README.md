@@ -61,6 +61,9 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
 - **Stream teardown → release**: stopping the MA player or clearing the queue releases
   the Spotify session (`deactivate`), so the Spotify app drops the device as its
   playback target instead of staying tethered to it.
+- **Announcements**: before a clip replaces the music, the provider pauses Spotify and drops
+  the old stream's claim. Ending that stream leaves the Connect device selected. A transfer
+  or a new play from the Spotify app takes precedence over automatic resume.
 - **Session inactive → bounded stop**: when the user deselects the device in the Spotify
   app, the active MA player is stopped (bounded, so a slow player cannot wedge it).
 - **Live metadata**: title/artist/album/artwork/position are pushed into the active queue
@@ -72,7 +75,10 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   ignore it. A seek made while paused needs none (the resume plays a new stream from
   Spotify's position), and a start is never re-synced, so a track plays from its start. A
   position reported right after one reported while buffering is no seek: Soloist reports
-  a new track at 0 while buffering, and with crossfade on it then plays seconds in.
+  a new track at 0 while buffering, and with crossfade on it then plays seconds in. Nor is a
+  position the backend marks as a correction: Soloist announces a seek with a
+  `playback_changed`, and corrects a track a Spotify Mix transition started seconds in
+  with a bare `position_sync`.
 - **Volume dedupe/grace**: Spotify-side volume events are de-duplicated and ignored briefly
   after a session becomes active, so the player's own volume wins on (re)connect.
 

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aiohttp import ClientConnectionError
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
@@ -575,6 +576,39 @@ async def test_library_artist_ranking_missing_a_source_that_is_not_loaded_is_ass
             )
             assert _names(listing) == list(NAMES)
     assert provider_fetch.await_count == 2
+
+
+async def test_top_albums_leave_out_a_source_that_fails(mass: MusicAssistant) -> None:
+    """The other sources still rank a library artist's albums, but the listing is not kept."""
+    artist = _artist()
+    artist.provider_mappings.add(
+        ProviderMapping(
+            item_id="artist1", provider_domain="tidal", provider_instance="tidal_1", in_library=True
+        )
+    )
+    library_artist = await mass.music.artists.add_item_to_library(artist)
+
+    async def _fetch(_item_id: str, instance_id: str) -> list[Any]:
+        if instance_id == "tidal_1":
+            raise ClientConnectionError("offline")
+        return _items("album")
+
+    with (
+        patch.object(
+            mass,
+            "get_provider",
+            side_effect=lambda instance, *_args, **_kwargs: SimpleNamespace(
+                instance_id=instance,
+                domain=instance.split("_")[0],
+                is_streaming_provider=True,
+                supported_features={ProviderFeature.ARTIST_TOPALBUMS},
+            ),
+        ),
+        patch.object(mass.music.artists, "get_provider_artist_topalbums", side_effect=_fetch),
+    ):
+        listing = await mass.music.artists.get_library_artist_topalbums(library_artist.item_id)
+    assert _names(listing.items) == list(NAMES)
+    assert not listing.complete
 
 
 async def test_similar_artists_page_the_listing_the_providers_are_asked_for(

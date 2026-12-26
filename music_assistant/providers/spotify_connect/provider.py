@@ -413,6 +413,7 @@ class SpotifyConnectProvider(PluginProvider):
             stream_metadata=daemon.stream_metadata,
             extra_input_args=stream_source.extra_input_args,
             expiration=0,
+            needs_pacing=True,
         )
 
     async def get_audio_stream(
@@ -622,6 +623,8 @@ class SpotifyConnectProvider(PluginProvider):
             return
         # a stop still waiting for the player would hit what it plays next
         self._cancel_pending_pause_stop(daemon)
+        if daemon.pending_play_media_task is not asyncio.current_task():
+            self._cancel_pending_play_media(daemon)
         if not daemon.spotify_session_active:
             return
         # Released whether or not a stream is still winding down: a paused source
@@ -638,6 +641,33 @@ class SpotifyConnectProvider(PluginProvider):
             await asyncio.shield(daemon.backend.deactivate())
         except Exception as err:  # noqa: BLE001 - releasing the session is best effort
             self.logger.debug("Failed to release Spotify session: %s", err)
+
+    async def pause_for_announcement(self, source_id: str, player_id: str) -> None:
+        """Pause Spotify while the player replaces its stream with a clip."""
+        daemon = self._daemons.get(source_id)
+        if not daemon or daemon.active_player_id != player_id or not daemon.spotify_session_active:
+            return
+        stream_id = daemon.active_session_id
+        await self.on_source_control(source_id, SourceControl.PAUSE)
+        # Soloist can report PAUSED after the player closes the stream. Its teardown
+        # must not deactivate Spotify while that event is still on the way.
+        if daemon.active_session_id == stream_id:
+            daemon.active_session_id = None
+            daemon.in_use_by_player = None
+
+    async def resume_after_announcement(self, source_id: str, player_id: str) -> bool:
+        """Resume only a session that still belongs to this player."""
+        daemon = self._daemons.get(source_id)
+        if not daemon or daemon.active_player_id != player_id or not daemon.spotify_session_active:
+            return True
+        self._cancel_pending_pause_stop(daemon)
+        # Let the playing event start the stream. A renderer may open and abandon
+        # its first request while the backend is still resuming.
+        if not daemon.playing and not daemon.buffering:
+            await self.on_source_control(source_id, SourceControl.PLAY)
+        else:
+            self._schedule_play_media(daemon)
+        return True
 
     async def on_source_control(
         self,
@@ -1351,7 +1381,7 @@ class SpotifyConnectProvider(PluginProvider):
         elif event.type is BackendEventType.POSITION and event.position is not None:
             # measured against the last position or track metadata (a track that starts
             # over under the same uri, as a repeated one does, reports its metadata)
-            if not daemon.position_reported_buffering:
+            if not daemon.position_reported_buffering and not event.correction:
                 self._track_position(daemon, event.position)
             daemon.position_reported_buffering = daemon.buffering
             daemon.stream_metadata.elapsed_time = event.position

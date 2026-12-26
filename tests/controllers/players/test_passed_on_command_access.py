@@ -184,7 +184,7 @@ class _Setup:
         players.get_player_audio_source = Mock(return_value=None)  # type: ignore[method-assign]
         players.wait_for_player_update = _no_wait  # type: ignore[method-assign]
         players._handle_set_members = AsyncMock(  # type: ignore[method-assign]
-            side_effect=lambda parent, *args: self.calls.append(
+            side_effect=lambda parent, *args, **_kwargs: self.calls.append(
                 ("members", parent.player_id, *args)
             )
         )

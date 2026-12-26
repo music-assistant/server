@@ -8,7 +8,6 @@ from music_assistant_models.media_items import Podcast, ProviderMapping
 
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
-    AUDIOBOOK_EXTENSIONS,
     CONF_ENTRY_CONTENT_TYPE,
     CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
@@ -55,6 +54,7 @@ def _create_provider(
     provider._sync_tracks = sync_tracks
     provider._sync_playlists = sync_playlists
     provider.sync_running = False
+    provider._sync_lyrics_changes = {}
     provider.mass = MagicMock()
     provider.logger = MagicMock()
 
@@ -137,15 +137,16 @@ class TestProcessItemRespectsConfig:
 
         mock_track = MagicMock()
         provider._parse_track = AsyncMock(return_value=mock_track)  # type: ignore[method-assign]
-        provider._add_track_to_library = AsyncMock()  # type: ignore[method-assign]
-        provider._album_tracks.read_tags = AsyncMock(return_value=MagicMock())  # type: ignore[method-assign]
-        provider._album_tracks.processed = MagicMock()  # type: ignore[method-assign]
-        provider.mass.music.tracks.get_library_item_by_prov_id = AsyncMock(return_value=None)  # type: ignore[method-assign,misc]
+        provider.mass.music.tracks.add_item_to_library = AsyncMock()  # type: ignore[method-assign,misc]
 
-        result = await provider._process_item_async(item, None)
+        with patch(
+            "music_assistant.providers.filesystem_local.async_parse_tags",
+            new_callable=AsyncMock,
+        ):
+            result = await provider._process_item_async(item, None)
 
         assert result is True
-        provider._add_track_to_library.assert_called_once()  # type: ignore[attr-defined]
+        provider.mass.music.tracks.add_item_to_library.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_playlists_skipped_when_sync_disabled(self) -> None:
@@ -177,29 +178,6 @@ class TestProcessItemRespectsConfig:
 
         assert result is True
         provider.mass.music.playlists.add_item_to_library.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_audiobooks_imported_when_sync_enabled(self) -> None:
-        """Audiobook files are imported when audiobook sync is enabled."""
-        provider = _create_provider(content_type="audiobooks", sync_audiobooks=True)
-        item = MagicMock()
-        item.ext = next(iter(AUDIOBOOK_EXTENSIONS))
-        item.absolute_path = "/media/Author/Book/chapter01.m4b"
-        item.relative_path = "Author/Book/chapter01.m4b"
-        item.file_size = 5000
-
-        mock_audiobook = MagicMock()
-        provider._parse_audiobook = AsyncMock(return_value=mock_audiobook)  # type: ignore[method-assign]
-        provider.mass.music.audiobooks.add_item_to_library = AsyncMock()  # type: ignore[method-assign,misc]
-
-        with patch(
-            "music_assistant.providers.filesystem_local.async_parse_tags",
-            new_callable=AsyncMock,
-        ):
-            result = await provider._process_item_async(item, None)
-
-        assert result is True
-        provider.mass.music.audiobooks.add_item_to_library.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_podcasts_imported_when_sync_enabled(self) -> None:

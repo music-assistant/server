@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 BRIDGE_PREFIX = "spb_"
+# the application role the built-in Music Assistant clients (web player, mobile app) announce
+BUILTIN_CLIENT_ROLE = "_ma_builtin_client@v1"
 VIRTUAL_PLAYER_ID_PREFIX = "sendspin_virtual_"
 MULTI_CHANNEL_ID_PREFIX = "sendspin_mc_"
 

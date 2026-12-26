@@ -62,6 +62,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     SoloistTrackChanged,
     SoloistVolumeChanged,
 )
+from tests.common import hold_loop_clock
 
 TRACK_A = "spotify:track:aaa"
 TRACK_B = "spotify:track:bbb"
@@ -2026,6 +2027,7 @@ def _install_build(monkeypatch: pytest.MonkeyPatch, version: str = "1.2.3") -> M
 
 def _run_that_got_to(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     stage: str,
     *,
     waited: float = 30.0,
@@ -2035,10 +2037,14 @@ def _run_that_got_to(
     """
     Return a run spawned `waited` seconds ago that reached the given startup stage.
 
+    The loop's clock holds still until the run is stopped, so it ends `waited` after its spawn.
+
+    :param monkeypatch: Holds the event loop's clock.
     :param stage: The last stage reached: spawned, endpoint, signed_in, started or audio.
     """
     run = _make_run(tmp_path, backend=backend)
     run.logger = MagicMock()
+    hold_loop_clock(monkeypatch, until=lambda: run._stopped)
     spawned = asyncio.get_running_loop().time() - waited
     run._spawned_at = spawned
     stages = ["spawned", "endpoint", "signed_in", "started", "audio"]
@@ -2095,7 +2101,7 @@ async def test_a_run_ending_without_audio_warns_how_far_it_got(
 ) -> None:
     """The queue gives up with a plain timeout; the run's own warning says where it stuck."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, stage, exit_code=exit_code)
+    run = _run_that_got_to(tmp_path, monkeypatch, stage, exit_code=exit_code)
     await run.stop()
     assert _no_audio_warnings(run) == [
         f"Spotify Soloist gave no audio for {TRACK_A}: {progress} (Soloist build 1.2.3)"
@@ -2107,7 +2113,7 @@ async def test_the_warning_names_the_known_engine_messages(
 ) -> None:
     """The engine's own known lines are named, never the lines themselves."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "endpoint", waited=1.0)
+    run = _run_that_got_to(tmp_path, monkeypatch, "endpoint", waited=1.0)
     _swallow_tasks(run)
     await run._log_output(
         _daemon_saying(
@@ -2128,7 +2134,7 @@ async def test_a_start_that_failed_early_warns(
 ) -> None:
     """A failure is reported however soon it came."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "spawned", waited=0.5, exit_code=1)
+    run = _run_that_got_to(tmp_path, monkeypatch, "spawned", waited=0.5, exit_code=1)
     await run.stop(start_error=AudioError("Spotify stopped right after it started (exit code 1)"))
     assert len(_no_audio_warnings(run)) == 1
     assert run.backend._finished_runs[-1]["error"] == (
@@ -2142,7 +2148,7 @@ async def test_an_item_that_ended_without_audio_soon_after_its_start_warns(
 ) -> None:
     """A refused item, or an engine that died or gave up on it, failed however soon it ended."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "started", waited=1.0)
+    run = _run_that_got_to(tmp_path, monkeypatch, "started", waited=1.0)
     _end_with(run, b"", returncode=returncode)
     with pytest.raises(AudioError) as raised:
         await _collect(run)
@@ -2158,7 +2164,7 @@ async def test_a_run_stopped_soon_after_its_spawn_does_not_warn(
 ) -> None:
     """A skip or a stop right after the spawn is no failure, also when it cut the start short."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "signed_in", waited=1.0)
+    run = _run_that_got_to(tmp_path, monkeypatch, "signed_in", waited=1.0)
     await run.stop(start_error=start_error)
     assert _no_audio_warnings(run) == []
     assert run.backend._finished_runs[-1]["outcome"] == "stopped early"
@@ -2169,7 +2175,7 @@ async def test_a_run_that_played_does_not_warn(
 ) -> None:
     """Audio arrived: whatever ended the run afterwards is not a failed start."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "audio", waited=200.0, exit_code=0)
+    run = _run_that_got_to(tmp_path, monkeypatch, "audio", waited=200.0, exit_code=0)
     await run.stop()
     assert _no_audio_warnings(run) == []
     assert run.backend._finished_runs[-1]["outcome"] == "played"
@@ -2187,7 +2193,7 @@ async def test_a_second_teardown_records_the_run_only_once(
 ) -> None:
     """A teardown cut short is finished by a second stop, which reports nothing again."""
     _install_build(monkeypatch)
-    run = _run_that_got_to(tmp_path, "endpoint")
+    run = _run_that_got_to(tmp_path, monkeypatch, "endpoint")
     _sink(run).unload.side_effect = asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         await run.stop()
@@ -2203,8 +2209,8 @@ async def test_the_diagnostics_describe_the_last_runs_without_uris_or_engine_out
     _install_build(monkeypatch)
     backend = _make_backend(tmp_path)
     for _ in range(5):
-        await _run_that_got_to(tmp_path, "audio", exit_code=0, backend=backend).stop()
-    run = _run_that_got_to(tmp_path, "started", backend=backend)
+        await _run_that_got_to(tmp_path, monkeypatch, "audio", exit_code=0, backend=backend).stop()
+    run = _run_that_got_to(tmp_path, monkeypatch, "started", backend=backend)
     run._error = "Spotify stopped sending audio"
     _swallow_tasks(run)
     await run._log_output(_daemon_saying("login failed: make sure --api-key is valid"))

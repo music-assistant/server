@@ -128,6 +128,15 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
   of its protocols renders the audio, and a player whose protocols are all detached keeps its queue.
+  A move of the music to another player (`transfer_queue`) swaps the queues of the two players: the
+  target gets the queue that holds the music, with its items, position and play settings, and the
+  source gets the target's queue, emptied. A queue keeps its id; only the links change. A player
+  that took the source's playback session over gets the queue the same way while it plays
+  (`move_playing_queue`): the queue keeps its session, play state and position, and the source's
+  new queue is idle. Within `changing_hands` neither queue follows a report of any player, so the
+  stop of the player that steps out never reaches the moved queue; at the end each follows its
+  player again. A room correction session holds the queue of its player the same way while a test
+  signal plays, which the queue would take for its own item.
 - **Active means active-source.** A queue is considered active only when the player's active source
   is this queue's id (or none); when inactive with no prior state it is forced idle.
 - **Transitioning queues are skipped.** While a `queue_id` is marked as transitioning, incoming
@@ -177,8 +186,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   with it. Items that enter a shuffled queue get the place `load` would give them without
   shuffle: the items of a *next* or a *play* stay in front of what was still to play, those of an
   *add* in front of the Autoplay items still to play, and those of a refill or Autoplay behind
-  everything, in the order they were handed in. A transfer and a snapshot take the numbers along
-  with the items.
+  everything, in the order they were handed in. A move to another player and a snapshot keep the
+  numbers with the items.
 
 ## State and Persistence
 
@@ -276,6 +285,12 @@ cost is one `get_expiration` per registering player with nothing under its playe
 lookups of the items rows when there is a state row), and one awaited save of `settings.json` per
 player that gets a stored link, once.
 
+**A move.** `transfer_queue` and `move_playing_queue` store the link of both players, also for a
+player without a stored config, whose queue is no longer the one its id derives from. They exchange
+their settings nodes `player_queues/<queue id>`, each written with its `queue_id` rewritten, so
+every player keeps its own queue settings; when only one of the two has a node, it moves to the
+other key. The saved rows stay under their queue id, so they go with the queue.
+
 **Removal.** A player removed for good loses its saved queue under its queue id and its player id
 (`purge_saved_queue_of_player`), and its queue settings under both ids and its link
 (`forget_queue_config`). A merge saves the config change before it deletes the absorbed queue's
@@ -328,8 +343,8 @@ when the player moved on in the meantime, the index follows that item to where i
 
 A next or previous moves the queue's current item at once, so clients show the new item, and
 plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+ignores its player's updates until then. Media that starts to play meanwhile drops the pending
+step; media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -433,8 +448,16 @@ stream counts as lost is described in
 [A Request for a Queue Stream](../streams/README.md#a-request-for-a-queue-stream)). A session
 restarts once, and a queue at most `LOST_FLOW_RESTART_LIMIT` times within
 `LOST_FLOW_RESTART_WINDOW` seconds; a queue halted by a command, a step or start that has not
-played yet, a fully generated flow stream and a player switched off at its power control do not
-restart. The restart waits for the playback lock and gives up when a command went first.
+played yet, a fully generated flow stream, an item whose audio already went out in full and a
+player switched off at its power control do not restart. The restart waits for the playback lock and gives up when a command went first.
+
+When a player asks again for a radio item whose audio already went out to it in full in the
+session, such as a station whose source ended, the streams controller refuses the request and asks
+the queue to move past the item (`move_past_ended_item`). The queue starts the next item, or stops
+the player when there is none: the item stays the current one and the queue is not ended, as a
+station can be played again. Repeated requests share one move. The move waits for the playback
+lock and gives up when a command went first, a step or start has not played yet, or the queue
+moved to another item or session.
 
 A queue stops once `SOURCE_FAILURE_LIMIT` of its items in a row got no audio from their source
 (`report_source_failure`) without audio of an item reaching the player in between, so it does not
@@ -464,6 +487,11 @@ enqueue path — it is triggered by the Streams Controller near the end of the s
 once a realtime source delivered all of its audio, via a callback into the queue controller, and
 always targets the item after the streamed one.
 
+Loading the next item marks each item that fails as unavailable and tries the one after it;
+looking up the next item passes over unavailable items. Both stop `_NEXT_ITEM_LOOKAHEAD` items after
+the current one, so the handover finds the item the load settled on. A handover that finds no
+playable item after the current one hands nothing over and logs why.
+
 A player that can replace the next item it was handed (`replaces_enqueued_media` in the players
 controller) keeps it replaceable until `NEXT_ITEM_REPLACE_MARGIN` seconds before it plays, unless
 a fade already goes into it or the queue plays a flow stream: until then an edit of the queue can
@@ -492,8 +520,8 @@ A buffer that still fills holds one of its provider's stream slots. Who uses a b
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
 its item only for the playback session its stream is part of: once the queue stopped or started
-over, or was transferred to another player (which gets the same items and plays them in a session
-of its own), a stream that is still open from before holds nothing of the playback that followed.
+over, or moved to another player that starts it again (in a session of its own), a stream that is
+still open from before holds nothing of the playback that followed.
 The buffer such a stream still reads keeps it as a user. A queue keeps the
 audio that is in its scope and gives the rest up. A buffer is in scope while a stream reads it or
 holds it to read it. Otherwise it is in scope while it is still the buffer of its item and that item
@@ -611,8 +639,8 @@ Two refill paths share the same "running low" trigger:
   from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
   is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
-  (`retired_source_items`) and a snapshot or transfer takes them along with its sources. Adding a
-  used-up item again meanwhile counts as adding it more than once.
+  (`retired_source_items`) and a snapshot or a move to another player keeps them with its sources.
+  Adding a used-up item again meanwhile counts as adding it more than once.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix

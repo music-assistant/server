@@ -64,6 +64,8 @@ Unlike the feature extraction (which runs incrementally per block), model infere
 
 The DBN postprocessor, a reimplementation of madmom's `DBNDownBeatTrackingProcessor` using Viterbi decoding over a bar-pointer HMM, then converts the stitched frame-level logits to beat/downbeat timestamps in a single offload. Its Viterbi decoding needs the whole sequence and cannot be windowed.
 
+If no beat or downbeat activation reaches the threshold, the decoder returns no beats. The provider reports `no rhythmic beat detected` whenever it finds fewer than two beats.
+
 Inside a beat the HMM state advances one position per frame with no choice to make, so the decoder (a numba kernel) works one beat at a time instead of one state at a time. Prefix sums of the observation log densities give a whole beat's score in constant time, and only the tempo change at each beat boundary takes a max. The result matches frame-by-frame Viterbi over the same model up to floating-point rounding on exact ties. The kernel is compiled without a disk cache when the models load, so the first analyzed track does not wait for the compiler.
 
 #### 5. Musical key detection (S-KEY)
