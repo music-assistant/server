@@ -216,7 +216,7 @@ The Kitchen speaker plays its queue as one continuous stream through Home Assist
 restarts. The speaker plays on, and is found again playing, without a position. The queue goes on
 at the track the speaker plays by then, not at the first track of the stream.
 
-- End-to-end: **no**. No virtual player plays on while its provider is away.
+- End-to-end: **no**: no virtual player plays on while its provider is away.
 - Proven by:
   `test_attach_detach.py::test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue`
 
