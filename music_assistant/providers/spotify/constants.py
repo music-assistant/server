@@ -127,3 +127,6 @@ CACHE_KEY_LIKED_SONG_ORIGINALS = "liked_song_originals"
 
 # Item types requested from a playlist, so episodes come back as episode objects
 PLAYLIST_ITEM_TYPES = "track,episode"
+
+# Most items Spotify returns per request for a playlist
+PLAYLIST_PAGE_SIZE = 50

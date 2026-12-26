@@ -119,6 +119,7 @@ from .constants import (
     PLAYING_ELSEWHERE_TAKE_OVER,
     PLAYING_ELSEWHERE_TIMEOUT,
     PLAYLIST_ITEM_TYPES,
+    PLAYLIST_PAGE_SIZE,
     SOLOIST_DATA_DIR_NAME,
     SOLOIST_DEVICE_NAME,
 )
@@ -1016,7 +1017,7 @@ class SpotifyProvider(MusicProvider):
             await self.get_playlist(prov_playlist_id)
             use_global = await self._playlist_requires_global_token(prov_playlist_id)
 
-        page_size = 50
+        page_size = PLAYLIST_PAGE_SIZE
         offset = page * page_size
         known_global = use_global
         spotify_result: dict[str, Any] = {}
@@ -1185,27 +1186,32 @@ class SpotifyProvider(MusicProvider):
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
     ) -> None:
         """Remove track(s) from playlist."""
-        track_uris = []
-        for pos in positions_to_remove:
-            uri = f"playlists/{prov_playlist_id}/items"
+        endpoint = f"playlists/{prov_playlist_id}/items"
+        track_uris: list[dict[str, str]] = []
+        remaining = sorted(positions_to_remove)
+        while remaining:
+            # look up the positions that fit on one page of the playlist in one request
+            first = remaining[0]
+            page = [pos for pos in remaining if pos < first + PLAYLIST_PAGE_SIZE]
+            remaining = remaining[len(page) :]
             # With a market Spotify replaces a track that is unavailable there by a playable
             # copy, and silently ignores a removal that names the copy.
             spotify_result = await self._get_data(
-                uri,
-                limit=1,
-                offset=pos - 1,
+                endpoint,
+                limit=page[-1] - first + 1,
+                offset=first - 1,
                 additional_types=PLAYLIST_ITEM_TYPES,
                 market=None,
                 country=None,
             )
-            for item in spotify_result["items"]:
+            wanted = {pos - first for pos in page}
+            for index, item in enumerate(spotify_result["items"]):
                 item_data = item and (item.get("item") or item.get("track"))
-                if not (item_data and item_data.get("id")):
+                if index not in wanted or not (item_data and item_data.get("id")):
                     continue
                 item_type = "episode" if item_data.get("type") == "episode" else "track"
                 track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
-        data = {"items": track_uris}
-        await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
+        await self._delete_data(endpoint, data={"items": track_uris})
 
     async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
         """Drop the kept pages of a playlist, so the next read fetches them anew."""

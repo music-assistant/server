@@ -773,13 +773,12 @@ async def test_playlist_episodes_are_parsed_as_episodes() -> None:
 async def test_remove_playlist_items_uses_episode_uri_for_episodes() -> None:
     """Removing an episode from a playlist sends an episode URI, not a track URI."""
     harness = _make_provider()
-    pages = {
-        0: {"items": [{"item": _spotify_episode("episode-1")}]},
-        1: {"items": [{"track": _spotify_track("track-1")}]},
-    }
+    items = [{"item": _spotify_episode("episode-1")}, {"track": _spotify_track("track-1")}]
 
-    async def get_data(_endpoint: str, *, offset: int, **_kwargs: Any) -> dict[str, Any]:
-        return pages[offset]
+    async def get_data(
+        _endpoint: str, *, limit: int, offset: int, **_kwargs: Any
+    ) -> dict[str, Any]:
+        return {"items": items[offset : offset + limit]}
 
     get_data_mock = AsyncMock(side_effect=get_data)
     delete_data_mock = AsyncMock()

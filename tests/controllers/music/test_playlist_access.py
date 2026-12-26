@@ -694,7 +694,7 @@ async def test_editing_the_items_needs_the_owner_unless_collaborative(
     ):
         if allowed:
             await playlists.add_playlist_tracks(added.item_id, ["library://track/1"])
-            await playlists.remove_playlist_tracks(added.item_id, (1,))
+            await playlists.remove_playlist_tracks(added.item_id, (1,), ["library://track/1"])
             assert run_task.call_count == 2
         else:
             with pytest.raises(expected_error):
@@ -1109,8 +1109,9 @@ async def test_collaborator_edit_completes_its_bookkeeping(
     with (
         patch.object(music_mass_module, "get_provider", return_value=provider),
         patch("music_assistant.controllers.music.media.playlists.MusicProvider", MagicMock),
+        patch.object(playlists, "tracks", AsyncMock(return_value=[MagicMock(position=1, uri="a")])),
     ):
-        await playlists._handle_remove_playlist_tracks(added.item_id, (1,), MEMBER.user_id)
+        await playlists._handle_remove_playlist_tracks(added.item_id, {(1, "a")}, MEMBER.user_id)
 
     provider.remove_playlist_tracks.assert_awaited_once()
     assert (await playlists.get_library_item(added.item_id)).metadata.last_refresh is None
