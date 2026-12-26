@@ -498,19 +498,24 @@ class SpotifyConnectProvider(PluginProvider):
         )
 
         # A second stream request for the same selection is the renderer reopening its
-        # stream on its own, as Sonos does with a radio stream. While Spotify is paused it
-        # gets the silent stream but no claim: it must not resume or take back playback,
-        # and its teardown must not release anything. Every selection from MA starts a new
-        # playback session. Read before any await, while the session is still this one.
+        # stream on its own, as Sonos does with a radio stream. A first one can come after
+        # the pause that already ended the start, as a Cast loads the stream before it
+        # requests it. While Spotify is paused both get the silent stream but no claim: they
+        # must not resume or take back playback, and their teardown must not release
+        # anything. Every selection from MA starts a new playback session.
+        # Read before any await, while the session is still this one.
         source_session = self.mass.players.audio_sources.get(owner_player_id)
         playback_session_id = source_session.playback_session_id if source_session else None
         reopened = (
             playback_session_id is not None
             and playback_session_id == daemon.streamed_playback_session_id
         )
-        if reopened and not daemon.playing and not daemon.buffering:
+        paused = source_session is not None and source_session.paused
+        was_active = daemon.playing or daemon.buffering
+        if (reopened or paused) and not was_active:
             self.logger.debug(
-                "Not resuming Spotify for %s: the player reopened its stream", active_player_id
+                "Not resuming Spotify for %s: the player requested this stream after the pause",
+                active_player_id,
             )
             return
 
@@ -556,8 +561,9 @@ class SpotifyConnectProvider(PluginProvider):
 
         # Externally triggered: the backend is already playing, or buffering until this
         # stream reads its audio → nothing to do (waiting for 'playing' here would hold up
-        # that stream). Otherwise acquire playback, then confirm it actually started.
-        if not daemon.playing and not daemon.buffering:
+        # that stream). A pause that came during this request stands. Otherwise acquire
+        # playback, then confirm it actually started.
+        if not was_active and not daemon.playing and not daemon.buffering:
             try:
                 if daemon.spotify_session_active:
                     # Still the active Spotify device (just paused) → resume.
@@ -1350,7 +1356,8 @@ class SpotifyConnectProvider(PluginProvider):
             # not grab MA players in a loop.
             self._schedule_play_media(daemon)
         elif event.type in (BackendEventType.PAUSED, BackendEventType.STOPPED):
-            was_playing = daemon.playing
+            # the player already plays, or starts to, while Spotify is still buffering
+            was_active = daemon.playing or daemon.buffering
             self._set_play_state(daemon, playing=False)
             # A pause/stop is the definitive "don't start": cancel a deferred fire
             # from a now-stale 'playing'. On a backend whose stream ends on pause the
@@ -1363,10 +1370,10 @@ class SpotifyConnectProvider(PluginProvider):
             # by itself to play out what the player buffered; a backend without a stream
             # end never signals EOF, so there the player must be stopped actively. The
             # active player is kept, so the next 'playing' event resumes playback on it.
-            # Only the playing→paused transition fires it: the backend reports a pause
+            # Only the active→paused transition fires it: the backend reports a pause
             # through multiple events (state delta + snapshot).
             if (
-                was_playing
+                was_active
                 and (
                     event.type is BackendEventType.PAUSED or not daemon.backend.stream_ends_on_pause
                 )

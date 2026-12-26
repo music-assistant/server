@@ -52,6 +52,11 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   the daemon's own connected player). When that player is not available (and no power
   control wakes it), the Spotify session is released instead, so the app does not show
   playback on a silent speaker.
+- **Pause → paused player**: a `PAUSED` event silences the active player at once and leaves
+  it paused on the source, also when Spotify is still `BUFFERING`. A player that was idle and
+  has not started yet is only stopped; the source stays selected on it. A stream that the
+  player requests only after the pause (a Cast loads it first) stays silent and claims nothing,
+  so the next `PLAYING` event starts a new one.
 - **Taking playback back**: when the session is on another device (moved away in the
   Spotify app, or on the Connect device of another player) and the user presses play or
   selects this source in MA, the last seen context is played on this device — the

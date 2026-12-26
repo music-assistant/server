@@ -367,8 +367,8 @@ class AirPlayStreamSession:
             # so the binary keeps its stdin reader alive across the seek.
             if self._audio_source_task and not self._audio_source_task.done():
                 self._audio_source_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._audio_source_task
+                # unlike suppressing the error, this lets a cancellation of this start through
+                await asyncio.gather(self._audio_source_task, return_exceptions=True)
             unflushed = await self._restart_member_feeds(media)
             await self._remove_unflushed_silent_members(unflushed)
             self.media = media
@@ -526,13 +526,16 @@ class AirPlayStreamSession:
             # a join that fails ends a session that has nobody left to play
             if task is not asyncio.current_task():
                 task.cancel()
-        if self._audio_source_task and not self._audio_source_task.done():
-            self._audio_source_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._audio_source_task
-        await asyncio.gather(
-            *[self.remove_client(x, reason="session stop") for x in self.sync_clients],
-        )
+        try:
+            if self._audio_source_task and not self._audio_source_task.done():
+                self._audio_source_task.cancel()
+                # unlike suppressing the error, this lets a cancellation of the caller through,
+                # such as a pause that ends the start this session makes way for
+                await asyncio.gather(self._audio_source_task, return_exceptions=True)
+        finally:
+            await asyncio.gather(
+                *[self.remove_client(x, reason="session stop") for x in self.sync_clients],
+            )
 
     async def remove_client(
         self, airplay_player: AirPlayPlayer, reason: str = "client removed"
@@ -1711,13 +1714,12 @@ class AirPlayStreamSession:
 
         :param live_feed: The feed of the source.
         :raises AudioSourceRefusedError: When the source refuses to play.
-        :raises PlayerCommandFailed: When the source ended without any audio.
+        :raises PlayerCommandFailed: When the source gave no audio.
         """
         await self._wait_feed_reached(live_feed.opened)
         if self._source_refusal is not None:
             raise self._source_refusal
-        task = self._audio_source_task
-        if task and task.done() and not live_feed.opened.is_set():
+        if not live_feed.opened.is_set():
             raise PlayerCommandFailed("the live source handed over no audio")
 
     async def _wait_feed_reached(self, reached: asyncio.Event) -> None:

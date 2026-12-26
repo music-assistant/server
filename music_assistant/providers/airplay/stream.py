@@ -2259,7 +2259,9 @@ class AirPlayStream:
         async with self._metadata_lock:
             if generation != self._anchor_generation or not self.running or not self.connected:
                 return
-            progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
+            position = self._start_position + max(0, cli_clock_time(clock) - audible)
+            # it is below zero while a source that jumped back to its start is not heard yet
+            progress = max(0, int(position))
             if await self.send_cli_command(f"PROGRESS={progress}"):
                 self._last_progress_sent = progress
 
