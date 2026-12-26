@@ -22,13 +22,17 @@ from music_assistant.helpers.throttle_retry import RequestPriority, current_prio
 from .test_playlist_edits import (
     _EditablePlaylistProvider,
     _library_playlist,
+    _listed,
     _uris,
     _wait_for,
     _with_provider,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant_models.background_task import BackgroundTask
+    from music_assistant_models.media_items import Track
 
     from music_assistant.mass import MusicAssistant
 
@@ -133,10 +137,13 @@ async def test_a_removal_that_waited_takes_the_picked_entry_of_a_song(mass: Musi
 
 async def test_a_song_that_moved_is_removed_where_it_is_now(mass: MusicAssistant) -> None:
     """A removal from an outdated listing takes the song that was picked, not its successor."""
-    provider = _SlowPlaylistProvider(mass, ["new", "t1", "t2"])
+    provider = _SlowPlaylistProvider(mass, ["t1", "t2"])
     provider.resume_edit.set()
     with _with_provider(mass, provider):
         playlist = await _library_playlist(mass)
+        assert await _listed(mass, playlist) == ["t1", "t2"]
+        # changed in the app of the service, so the kept listing does not know
+        provider.track_ids.insert(0, "new")
         task = await mass.music.playlists.remove_playlist_tracks(
             playlist.item_id, (1,), _uris("t1")
         )
@@ -164,6 +171,32 @@ async def test_a_song_that_is_gone_is_reported(mass: MusicAssistant) -> None:
     assert task.status is TaskStatus.PARTIAL_SUCCESS
     assert provider.track_ids == ["t2"]
     assert provider.removals == [(1,)]
+
+
+async def test_a_playlist_that_can_not_be_read_to_its_end_is_left_alone(
+    mass: MusicAssistant,
+) -> None:
+    """A song on a page that fails to load is not taken for gone, nor for its other entry."""
+    provider = _SlowPlaylistProvider(mass, ["t1", "t2", "t1"])
+    provider.resume_edit.set()
+    get_page = provider.get_playlist_tracks
+
+    async def _fail_after_the_first_page(prov_playlist_id: str, page: int = 0) -> list[Track]:
+        if page:
+            raise ResourceTemporarilyUnavailable("the service is down")
+        return await get_page(prov_playlist_id, page)
+
+    with (
+        _with_provider(mass, provider),
+        patch.object(provider, "get_playlist_tracks", _fail_after_the_first_page),
+    ):
+        playlist = await _library_playlist(mass)
+        task = await mass.music.playlists.remove_playlist_tracks(
+            playlist.item_id, (3,), _uris("t1")
+        )
+        await _settled(task)
+    assert task.status is TaskStatus.FAILED
+    assert provider.track_ids == ["t1", "t2", "t1"]
 
 
 async def test_a_removal_waits_for_a_move(mass: MusicAssistant) -> None:
@@ -320,9 +353,13 @@ async def test_uris_that_do_not_match_the_positions_are_refused(mass: MusicAssis
         pytest.param("ba", {(1, "a"), (3, "a")}, (2,), id="two wanted, one left"),
     ],
 )
-def test_current_positions(
+async def test_current_positions(
     listed: str, wanted: set[tuple[int, str]], expected: tuple[int, ...]
 ) -> None:
     """Each item is found at the nearest position that holds it, and each entry is used once."""
-    items = [MagicMock(position=index, uri=uri) for index, uri in enumerate(listed, start=1)]
-    assert PlaylistController._current_positions(items, wanted) == expected
+
+    async def _listing() -> AsyncGenerator[MagicMock]:
+        for index, uri in enumerate(listed, start=1):
+            yield MagicMock(position=index, uri=uri)
+
+    assert await PlaylistController._current_positions(_listing(), wanted) == expected

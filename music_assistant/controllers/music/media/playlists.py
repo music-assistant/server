@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -2474,8 +2474,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
             raise InvalidDataError(msg)
         # more items may be added to the set from here on, those are for the next round
         wanted = set(items)
-        listed = await self.tracks(playlist.item_id, "library", force_refresh=True, limit=0)
-        positions = self._current_positions(listed, wanted)
+        # a page that can not be read ends the removal here, before an item on it counts as gone
+        positions = await self._current_positions(
+            self.iter_tracks(playlist.item_id, "library", force_refresh=True), wanted
+        )
         if missing := len(wanted) - len(positions):
             report_current_task_failure(
                 f"{missing} of the items to remove are no longer in playlist {playlist.name}"
@@ -2493,8 +2495,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         items.update((position - bisect_left(gone, position), uri) for position, uri in added)
 
     @staticmethod
-    def _current_positions(
-        listed: Sequence[PlaylistPlayableItem], wanted: set[tuple[int, str]]
+    async def _current_positions(
+        listed: AsyncIterable[PlaylistPlayableItem], wanted: set[tuple[int, str]]
     ) -> tuple[int, ...]:
         """
         Return the positions at which a playlist holds the given items now, lowest first.
@@ -2505,9 +2507,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param wanted: The position and uri of each item, as listed earlier.
         """
         positions_by_uri: defaultdict[str | None, list[int]] = defaultdict(list)
-        for item in listed:
+        async for item in listed:
             if item.position is not None:
                 positions_by_uri[item.uri].append(item.position)
+            await asyncio.sleep(0)  # yield to eventloop
         current: list[int] = []
         for position, uri in sorted(wanted):
             if not (candidates := positions_by_uri[uri]):
@@ -2526,10 +2529,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param positions: The positions to look up, 1-based.
         :raises InvalidDataError: The playlist has no item at one of the positions.
         """
-        listed = {
-            item.position: item.uri
-            for item in await self.tracks(playlist.item_id, "library", limit=0)
-        }
+        listed: dict[int | None, str | None] = {}
+        for item in await self.tracks(playlist.item_id, "library", limit=0):
+            listed[item.position] = item.uri
+            await asyncio.sleep(0)  # yield to eventloop
         uris = [uri for position in positions if (uri := listed.get(position))]
         if len(uris) != len(positions):
             msg = f"Playlist {playlist.name} has no item at one of the given positions"

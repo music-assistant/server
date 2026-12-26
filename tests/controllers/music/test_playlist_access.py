@@ -1105,11 +1105,13 @@ async def test_collaborator_edit_completes_its_bookkeeping(
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.remove_playlist_tracks = AsyncMock()
     provider.forget_playlist_tracks = AsyncMock()
+    listing = MagicMock()
+    listing.__aiter__.return_value = [MagicMock(position=1, uri="a")]
 
     with (
         patch.object(music_mass_module, "get_provider", return_value=provider),
         patch("music_assistant.controllers.music.media.playlists.MusicProvider", MagicMock),
-        patch.object(playlists, "tracks", AsyncMock(return_value=[MagicMock(position=1, uri="a")])),
+        patch.object(playlists, "iter_tracks", return_value=listing),
     ):
         await playlists._handle_remove_playlist_tracks(added.item_id, {(1, "a")}, MEMBER.user_id)
 
