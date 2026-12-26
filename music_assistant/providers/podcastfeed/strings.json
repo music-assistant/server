@@ -2,7 +2,22 @@
   "config_entries": {
     "feed_url": {
       "label": "RSS Feed URL"
+    },
+    "username": {
+      "label": "Username",
+      "description": "Only needed for a feed that asks for a login."
+    },
+    "password": {
+      "label": "Password",
+      "description": "Only needed for a feed that asks for a login."
     }
+  },
+  "errors": {
+    "login_in_feed_url": "Enter the username and password in their own fields, not in the feed URL.",
+    "password_needed_for_new_site": "The feed URL now points to a different site. Enter the password again.",
+    "username_has_colon": "The username cannot contain a colon.",
+    "login_rejected": "The feed rejected the username or password.",
+    "feed_unavailable": "The feed could not be loaded. Check the URL and try again."
   },
   "setup_flow": {
     "user": {

@@ -10,10 +10,15 @@ from urllib.parse import urljoin
 from xml.etree.ElementTree import ParseError as XMLParseError
 
 import podcastparser
+from aiohttp import hdrs
 from aiohttp.client import ClientError, ClientResponseError, ClientTimeout
 from defusedxml.ElementTree import fromstring as parse_xml
 from music_assistant_models.enums import ContentType, ImageType, LinkType, MediaType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    LoginFailed,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+)
 from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
@@ -26,6 +31,7 @@ from music_assistant_models.media_items import (
     ProviderMapping,
     UniqueList,
 )
+from yarl import URL
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.transcripts import (
@@ -87,14 +93,33 @@ CACHE_CATEGORY_PODCAST_TRANSCRIPT = 1
 PODCAST_TRANSCRIPT_CACHE_EXPIRATION = 3600 * 24 * 180
 
 
+def may_receive_feed_login(url: str | URL, feed_url: str) -> bool:
+    """
+    Return whether a host that asks for a podcast's login may receive it.
+
+    Only the feed's own site and hosts reached over https may.
+
+    :param url: The address that asks for the login.
+    :param feed_url: The podcast's feed url, as entered by the user.
+    """
+    url = URL(url)
+    return url.scheme == "https" or url.origin() == URL(feed_url).origin()
+
+
 async def get_podcastparser_dict(
-    *, session: aiohttp.ClientSession, feed_url: str, max_episodes: int = 0
+    *,
+    session: aiohttp.ClientSession,
+    feed_url: str,
+    max_episodes: int = 0,
+    authorization: str | None = None,
 ) -> dict[str, Any]:
     """
     Get feed parsed by podcastparser by providing the url.
 
     max_episodes = 0 does not limit the returned episodes.
 
+    :param authorization: Authorization header value for a feed that needs a login.
+    :raises LoginFailed: The feed rejected the given login.
     :raises MediaNotFoundError: The feed is gone or returns invalid RSS data.
     :raises ProviderUnavailableError: The feed could not be retrieved right now.
     """
@@ -109,8 +134,13 @@ async def get_podcastparser_dict(
         # connection is never left open when a feed fails midway. TimeoutError (raised on
         # total-timeout) is not a ClientError, so it is caught explicitly.
         try:
-            async with session.get(feed_url, headers=headers, raise_for_status=True) as response:
-                feed_data = await response.read()
+            if authorization is None:
+                async with session.get(
+                    feed_url, headers=headers, raise_for_status=True
+                ) as response:
+                    feed_data = await response.read()
+            else:
+                feed_data = await _read_feed_with_login(session, feed_url, headers, authorization)
         except (ClientError, TimeoutError) as err:
             last_error = err
             if isinstance(err, ClientResponseError) and err.status in _FEED_GONE_STATUSES:
@@ -140,6 +170,7 @@ async def get_cached_podcast(
     max_episodes: int = 0,
     cache_category: int = CACHE_CATEGORY_PODCAST_FEED,
     cache_expiration: int = PODCAST_FEED_CACHE_EXPIRATION,
+    authorization: str | None = None,
 ) -> dict[str, Any]:
     """
     Return a podcast's parsed feed, retrieving and caching it when not cached yet.
@@ -150,6 +181,8 @@ async def get_cached_podcast(
     :param max_episodes: Maximum number of episodes to parse, 0 for unlimited.
     :param cache_category: Cache category to store the parsed feed under.
     :param cache_expiration: Time in seconds the cached feed stays valid.
+    :param authorization: Authorization header value for a feed that needs a login.
+    :raises LoginFailed: The feed rejected the given login.
     :raises MediaNotFoundError: The feed is gone or returns invalid RSS data.
     :raises ProviderUnavailableError: The feed could not be retrieved right now.
     """
@@ -167,6 +200,7 @@ async def get_cached_podcast(
             max_episodes=max_episodes,
             cache_category=cache_category,
             cache_expiration=cache_expiration,
+            authorization=authorization,
         )
     # this is a dictionary from podcastparser
     return parsed_feed  # type: ignore[no-any-return]
@@ -180,6 +214,7 @@ async def refresh_cached_podcast(
     max_episodes: int = 0,
     cache_category: int = CACHE_CATEGORY_PODCAST_FEED,
     cache_expiration: int = PODCAST_FEED_CACHE_EXPIRATION,
+    authorization: str | None = None,
 ) -> dict[str, Any]:
     """
     Retrieve a podcast's feed and store it in the cache, replacing any cached copy.
@@ -193,11 +228,16 @@ async def refresh_cached_podcast(
     :param max_episodes: Maximum number of episodes to parse, 0 for unlimited.
     :param cache_category: Cache category to store the parsed feed under.
     :param cache_expiration: Time in seconds the cached feed stays valid.
+    :param authorization: Authorization header value for a feed that needs a login.
+    :raises LoginFailed: The feed rejected the given login.
     :raises MediaNotFoundError: The feed is gone or returns invalid RSS data.
     :raises ProviderUnavailableError: The feed could not be retrieved right now.
     """
     parsed_feed = await get_podcastparser_dict(
-        session=mass.http_session, feed_url=feed_url, max_episodes=max_episodes
+        session=mass.http_session,
+        feed_url=feed_url,
+        max_episodes=max_episodes,
+        authorization=authorization,
     )
     await mass.cache.set(
         key=feed_url,
@@ -796,3 +836,40 @@ def _podcastparser_guid(feed_url: str, item: Element) -> str | None:
     if enclosure is not None and (url := enclosure.get("url")):
         return str(podcastparser.parse_url(urljoin(feed_url, url.lstrip())))
     return None
+
+
+async def _read_feed_with_login(
+    session: aiohttp.ClientSession, feed_url: str, headers: dict[str, str], authorization: str
+) -> bytes:
+    """Return the body of a feed behind a login, raising LoginFailed when the login is rejected."""
+    # aiohttp refuses a login in both the url and the header, so the header replaces it
+    request_url = URL(feed_url, encoded="%" in feed_url).with_user(None)
+    request_headers = {**headers, hdrs.AUTHORIZATION: authorization}
+    try:
+        async with session.get(
+            request_url, headers=request_headers, raise_for_status=True
+        ) as response:
+            return await response.read()
+    except ClientResponseError as err:
+        if err.status != 401:
+            raise
+        moved_url = err.request_info.real_url
+        challenge = err.headers.get(hdrs.WWW_AUTHENTICATE, "") if err.headers else ""
+        if moved_url.origin() == request_url.origin() or not challenge.lower().startswith("basic"):
+            raise LoginFailed("The podcast feed rejected the username or password.") from err
+        if not may_receive_feed_login(moved_url, feed_url):
+            raise LoginFailed(
+                "The podcast feed moved to a host that asks for the login without https.",
+                translation_key="login_needs_https",
+            ) from err
+    # aiohttp drops the login when a redirect leaves the feed's origin, so the address the
+    # feed moved to is asked once more with the login
+    try:
+        async with session.get(
+            moved_url, headers=request_headers, raise_for_status=True
+        ) as response:
+            return await response.read()
+    except ClientResponseError as err:
+        if err.status == 401:
+            raise LoginFailed("The podcast feed rejected the username or password.") from err
+        raise
