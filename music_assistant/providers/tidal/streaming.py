@@ -161,7 +161,7 @@ class TidalStreamingManager:
                 "playbackmode": "STREAM",
                 "assetpresentation": "FULL",
                 "audioquality": quality,
-                # MA has no surround pipeline, so never ask for the Atmos asset.
+                # Never ask for the Atmos asset: Tidal has not said this client may receive it.
                 "immersiveaudio": "false",
             },
         )
