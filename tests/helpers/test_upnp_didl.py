@@ -19,6 +19,28 @@ def _seeked_track() -> PlayerMedia:
     )
 
 
+@pytest.mark.parametrize("duration", [198, None], ids=["track", "stream"])
+def test_text_goes_out_as_plain_characters(duration: int | None) -> None:
+    """Some renderers cut a numeric character reference down to one byte, so none is sent."""
+    media = PlayerMedia(
+        uri="library://track/1",
+        title="Grüße & 高中正義",
+        artist="Björk",
+        album="Öl",
+        duration=duration,
+        queue_item_id="q2",
+    )
+
+    didl = create_didl_metadata(media, f"{_BASE_URL}/single/session1/queue1/q2/player1.flac")
+
+    assert "<dc:title>Grüße &amp; 高中正義</dc:title>" in didl
+    assert "&#" not in didl
+    if duration:
+        assert "<dc:creator>Björk</dc:creator>" in didl
+        assert "<upnp:artist>Björk</upnp:artist>" in didl
+        assert "<upnp:album>Öl</upnp:album>" in didl
+
+
 @pytest.mark.parametrize(
     ("url", "duration"),
     [
