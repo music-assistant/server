@@ -36,7 +36,7 @@ from music_assistant.helpers.util import format_ip_for_url
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
-from .client import RECONNECT_DELAY, STRING_ENCODING
+from .client import RECONNECT_DELAY
 from .client.schema.enums import Key, PlayStatus, SourceStatus
 from .client.schema.models import Info, NowPlaying, Zone, ZoneMember
 from .const import (
@@ -351,7 +351,6 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             client=self.mass.http_session,
             ctrl_url=f"http://{format_ip_for_url(self.ip_address)}:{UPNP_PORT}/{UPNP_CONTROL_ENDPOINT}",
             user_agent=MASS_USER_AGENT,
-            encoding=STRING_ENCODING,
         )
 
     def update_ip_address(self, ip_address: str) -> None:
