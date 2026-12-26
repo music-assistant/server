@@ -166,10 +166,11 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   is the only media type known before the items are resolved. Switching shuffle on or off goes
   through `set_shuffle`, so the items that stay in the queue are reshuffled or restored to their
   original order rather than left contradicting the queue's flag. Clearing the queue switches
-  shuffle off with it. A dynamic queue is an always-on smart mix and forces shuffle on: *add* and
-  *next* keep it on, and the options that can take the dynamic source away (*play*, *replace*,
-  *replace next*) switch it off unless the command asks for shuffle, which `_enter_dynamic_mode`
-  turns back on if the new media leaves the queue dynamic.
+  shuffle off with it. A dynamic track queue is an always-on smart mix and forces shuffle on:
+  *add* and *next* keep it on, and the options that can take the dynamic source away (*play*,
+  *replace*, *replace next*) switch it off unless the command asks for shuffle, which
+  `_enter_dynamic_mode` turns back on if the new media leaves the queue dynamic. An album feed
+  instead keeps shuffle off to preserve the albums' track order.
 - **Shuffle only reorders the items it is meant to.** With the queue's shuffle on, *replace* and
   *replace next* shuffle their items, *play* shuffles only its own items (the upcoming items stay
   behind them in their order) and *add* mixes its items into the upcoming ones behind the
@@ -638,7 +639,18 @@ it topped up as it nears its end by fetching additional tracks and appending the
 as an Endless Mix (a playlist of the `radio_playlist` provider), or a provider station. The
 deprecated `radio_mode` argument of `play_media` is translated into Endless Mix playlists.
 
-Two refill paths share the same "running low" trigger:
+An album feed is a dynamic playlist that selects complete albums rather than individual tracks.
+It is the queue's only source; each selected album is appended in its own track order, outside the
+managed pool. Starting one with *play* replaces the old upcoming tail, while keeping the queue
+history and held items. On a finished queue, *replace next* starts the album feed immediately;
+*play next* stages it without starting playback, keeping the feed active for later refills.
+Play-next items can still be inserted without becoming sources. When a
+refill races another refill at the end of the queue, playback resumes from an album already added.
+If the album-feed check cannot find the playlist or its provider, playback logs the failure and tries
+the normal track feed, which checks access again. A confirmed album feed's selection and resolution
+errors do not fall back, nor do permission or provider-wait errors during detection.
+
+The refill paths share the same "running low" trigger:
 
 - A queue with **dynamic sources** is kept as a small bounded **managed pool** (`managed_pool.py`).
   Each source contributes candidates by its fill mode — a dynamic playlist or station yields its
@@ -721,12 +733,13 @@ repeat is on is refused. The queue keeps its saved Autoplay preference — eithe
 override or the current global default — so turning repeat back off restores that preference
 instead of changing it. Turning repeat on removes the Autoplay items still to play, as a user
 delete would, so they do not loop along: the current item, what the player holds and what played
-stay. A dynamic queue plays with shuffle on and repeat off, and both are locked while it is
-dynamic; it keeps its own refill behaviour.
+stay. A dynamic track queue plays with shuffle on and repeat off; an album feed keeps both off.
+Both settings are locked while the queue is dynamic.
 
-Data flow: dynamic `sources` → managed pool (per-source fetch + weighted, recency-gated allocation)
-→ appended `QueueItem`s; Autoplay flag → media-type dispatch → `Autoplay` (mode-based selection) or
-the next episode/book → appended `QueueItem`s.
+Data flow: dynamic track `sources` → managed pool (per-source fetch + weighted, recency-gated
+allocation) → appended `QueueItem`s; dynamic album feed → album resolution → appended `QueueItem`s;
+Autoplay flag → media-type dispatch → `Autoplay` (mode-based selection) or the next episode/book
+→ appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
@@ -747,9 +760,9 @@ before. The batch end is saved with the queue; once playback has passed it, the 
 keeps the regular Smart Shuffle order until the next shuffle. The last fixed track is used as the
 starting point.
 
-On a dynamic queue the managed pool picks the refill tracks. Smart Fades ordering then sorts that
-accepted batch from the existing queue tail. Both order one batch at a time and consider every
-track in it.
+On a dynamic track queue the managed pool picks the refill tracks. Smart Fades ordering then sorts
+that accepted batch from the existing queue tail. Both order one batch at a time and consider every
+track in it. Album feeds keep the selected album's order instead.
 
 No analysis is started for this. Unknown data stays neutral. The score uses tempo, graded Camelot
 key affinity and end-to-start RMS energy. These are ranking signals, not filters. A silent outgoing

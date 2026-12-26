@@ -384,6 +384,47 @@ class PlaylistController(MediaControllerBase[Playlist]):
         ):
             yield track
 
+    async def has_dynamic_album_feed(self, playlist: Playlist) -> bool:
+        """
+        Return whether a playlist selects whole albums for dynamic playback.
+
+        :param playlist: The playlist to check.
+        """
+        if not playlist.is_dynamic:
+            return False
+        item_id, provider = await self._dynamic_album_provider(playlist)
+        return await provider.has_dynamic_playlist_album_feed(item_id)
+
+    async def dynamic_album(
+        self, playlist: Playlist, *, fallback_to_tracks: bool = False
+    ) -> tuple[bool, Album | None]:
+        """
+        Return whether a playlist has an album feed and its next selected album.
+
+        :param playlist: The dynamic playlist to request a selection from.
+        :param fallback_to_tracks: On a missing or unavailable feed during detection, log the
+            failure and let playback try the normal track path.
+        """
+        if not playlist.is_dynamic:
+            raise InvalidDataError("Only dynamic playlists can supply albums")
+        # Detection adds a failure point for track feeds; their normal path checks access again.
+        # Once a feed is confirmed, its albums must not fall back to a mix of individual tracks.
+        try:
+            item_id, provider = await self._dynamic_album_provider(playlist)
+            is_album_feed = await provider.has_dynamic_playlist_album_feed(item_id)
+        except (MediaNotFoundError, ProviderUnavailableError) as err:
+            if not fallback_to_tracks or is_rate_limit_error(err):
+                raise
+            self.logger.warning(
+                "Unable to determine album feed for playlist %s; trying tracks: %s",
+                playlist.name,
+                err,
+            )
+            return False, None
+        if not is_album_feed:
+            return False, None
+        return True, await provider.get_dynamic_playlist_album(item_id)
+
     async def get(
         self,
         item_id: str,
@@ -1825,6 +1866,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
         )
         await self.set_provider_mappings(db_id, provider_mappings, overwrite)
         self.logger.debug("updated %s in database: (id %s)", update.name, db_id)
+
+    async def _dynamic_album_provider(self, playlist: Playlist) -> tuple[str, MediaCatalogMixin]:
+        """Resolve the visible provider and provider-scoped id of a dynamic playlist."""
+        strict = playlist.provider == "library"
+        item_id, provider_id, _ = await self._playlist_source(playlist.item_id, playlist.provider)
+        provider = self._playlist_provider(provider_id, strict)
+        if provider is None:
+            raise ProviderUnavailableError(f"Provider {provider_id} does not serve playlists")
+        return item_id, provider
 
     async def _playlist_source(
         self, item_id: str, provider_instance_id_or_domain: str

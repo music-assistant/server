@@ -41,6 +41,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.helpers.collections import get_collection_item_id
+from music_assistant.helpers.provider_access import playback_user_or_stand_in
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -425,7 +426,9 @@ async def test_dynamic_refill_bails_when_the_queue_is_removed(reregistered: bool
     loader.load = AsyncMock()
     if reregistered:
         loader._queue_data = {
-            "q1": SimpleNamespace(userid=None, queue=SimpleNamespace(current_index=None))
+            "q1": SimpleNamespace(
+                userid=None, queue=SimpleNamespace(current_index=None), source_items=[]
+            )
         }
 
         async def _fill_and_replace_queue(*_args: Any, **_kwargs: Any) -> list[Track]:
@@ -566,9 +569,12 @@ def _stop_states(prev_item: Any) -> tuple[CompareState, CompareState]:
 def _tracker() -> Any:
     """Build a playback tracker stand-in for a single non-flow queue."""
     tracker = MagicMock()
+    tracker._append_dynamic_album = AsyncMock(return_value=None)
+    tracker.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)
     # the item the player stopped on ("i1" in the stop states) had its audio served
     tracker._queue_data = {
         "q1": SimpleNamespace(
+            source_items=[],
             flow_mode_stream_log=[],
             served_item_ids={"i1": None},
             sleep_timer_stopped_target=None,
@@ -767,3 +773,101 @@ async def test_the_end_of_queue_refill_plays_the_tracks_from_their_source() -> N
     assert origin is not None
     assert origin.container == ItemMapping.from_item(source)
     assert (origin.provider_instance, origin.item_id) == ("spotify--1", "fresh")
+
+
+@pytest.mark.parametrize("still_at_end", [True, False])
+async def test_album_feed_resumes_only_if_queue_is_still_at_its_end(
+    still_at_end: bool,
+) -> None:
+    """An album refill must not resume a queue that was stopped or replaced while fetching."""
+    tracker = _tracker()
+    queue_data = tracker._queue_data["q1"]
+    queue_data.userid = None
+    queue = SimpleNamespace(queue_id="q1", current_index=0, display_name="Q1")
+    source = _dynamic_playlist()
+    queue_data.source_items = [source]
+    tracker.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    selected_as: list[User | None] = []
+
+    async def append_album(_queue_id: str, _source: Playlist) -> bool:
+        selected_as.append(get_current_user())
+        return True
+
+    tracker._append_dynamic_album.side_effect = append_album
+    tracker._still_at_its_end = AsyncMock(return_value=still_at_end)
+    tracker.get_next_item.return_value.queue_item_id = "next"
+    tracker.index_by_id.return_value = 1
+    tracker.play_index = AsyncMock()
+
+    with patch(
+        "music_assistant.controllers.player_queues.playback_tracker.find_dynamic_source",
+        return_value=source,
+    ):
+        assert await tracker._continue_from_dynamic_source(queue, queue_data, None)
+
+    tracker._append_dynamic_album.assert_awaited_once_with("q1", source)
+    assert selected_as == [playback_user_or_stand_in(None)]
+    if still_at_end:
+        tracker.play_index.assert_awaited_once_with("q1", 1)
+    else:
+        tracker.play_index.assert_not_awaited()
+
+
+async def test_mixed_dynamic_sources_refill_tracks_at_end_of_queue() -> None:
+    """A mixed queue falls back to its dynamic track source."""
+    tracker = _tracker()
+    queue_data = tracker._queue_data["q1"]
+    queue_data.userid = None
+    source = _dynamic_playlist()
+    queue_data.source_items = [source, _dynamic_playlist()]
+    queue = SimpleNamespace(queue_id="q1", current_index=0, display_name="Q1")
+    track = _prov_track("fresh")
+    tracker._append_dynamic_album.return_value = False
+    tracker._media_resolver.get_dynamic_source_tracks = AsyncMock(return_value=[track])
+    tracker._still_at_its_end = AsyncMock(return_value=True)
+    tracker.load = AsyncMock()
+    tracker.index_by_id.return_value = 1
+    tracker.play_index = AsyncMock()
+
+    with (
+        patch(
+            "music_assistant.controllers.player_queues.playback_tracker.find_dynamic_source",
+            return_value=source,
+        ),
+        patch(
+            "music_assistant.controllers.player_queues.playback_tracker.without_disliked_tracks",
+            AsyncMock(return_value=[track]),
+        ),
+    ):
+        assert await tracker._continue_from_dynamic_source(queue, queue_data, None)
+
+    tracker._append_dynamic_album.assert_not_awaited()
+    tracker._media_resolver.get_dynamic_source_tracks.assert_awaited_once_with(source)
+    tracker.play_index.assert_awaited_once_with("q1", 1)
+
+
+@pytest.mark.parametrize("has_next", [True, False])
+async def test_album_refill_resumes_items_added_by_another_refill(has_next: bool) -> None:
+    """Resume a concurrently appended album even when this refill added nothing."""
+    tracker = _tracker()
+    queue_data = tracker._queue_data["q1"]
+    queue_data.userid = None
+    source = _dynamic_playlist()
+    queue_data.source_items = [source]
+    queue = SimpleNamespace(queue_id="q1", current_index=0, display_name="Q1")
+    tracker._append_dynamic_album.return_value = False
+    tracker._still_at_its_end = AsyncMock(return_value=True)
+    tracker.get_next_item.return_value = SimpleNamespace(queue_item_id="next") if has_next else None
+    tracker.index_by_id.return_value = 1
+    tracker.play_index = AsyncMock()
+
+    with patch(
+        "music_assistant.controllers.player_queues.playback_tracker.find_dynamic_source",
+        return_value=source,
+    ):
+        assert await tracker._continue_from_dynamic_source(queue, queue_data, None) is has_next
+
+    if has_next:
+        tracker.play_index.assert_awaited_once_with("q1", 1)
+    else:
+        tracker.play_index.assert_not_awaited()
