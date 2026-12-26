@@ -77,7 +77,7 @@ and long-lived tokens, the 90-day cap of short-lived ones); the row adds the sli
 and revocation. Older non-JWT tokens are still accepted through their hash.
 
 **Security Features:**
-- Rate limiting on login attempts (progressive delays)
+- Rate limiting on login attempts and password changes (progressive delays)
 - Password hashing with PBKDF2-HMAC-SHA256 (100,000 iterations) and user- and server specific salts
 - Tokens signed with a random per-server secret
 - WebSocket disconnect on token revocation
@@ -392,6 +392,30 @@ take `email`, which needs the `users.manage` scope). It is returned with the use
 itself (`auth/me`) and to a caller with the `users.read` scope (`auth/user`, `auth/users`). Other
 members only get a `UserSummary`, which has no email address.
 
+**Users without a password.** A user has a password when it has a `builtin` row in
+`user_auth_providers`; `User.has_password` tells clients so, wherever a user is returned.
+`auth/user/create` without a `password` creates a user without that row, who signs in at an identity
+provider only:
+
+- It needs an email address (`email_or_password_required`): the first sign-in for which an identity
+  provider verified that address is linked to the user (step 2 above), later ones find the identity
+- An administrator, a guest and a service account are never found by their email address, so none
+  of them is created without a password (`role_requires_password`). A role change follows the same
+  rule: a user gets one of these roles only when it has a password or a linked identity whose auth
+  provider is loaded
+- The user can set a password later, and an administrator can set one for it (`auth/user/update`)
+
+`User.login_methods` lists the ways a user can sign in: `password`, then for each linked identity
+whose auth provider is loaded, by the same rule as the last way in below, the id a client starts
+the sign-in with (`AuthProvider.sign_in_method_id`, the `provider_id` in `auth/providers`). It is
+only filled by `auth/user` and `auth/users`.
+
+**Changing a password.** Users who have a password, administrators included, pass it as
+`current_password` when they change it for themselves with `auth/user/update`; without it or with a
+wrong one the change is refused (`current_password_required`, `current_password_incorrect`) and
+nothing else in the same call is changed. Wrong ones are throttled per user like failed logins are
+per username. A caller with the `users.manage` scope sets the password of another user without it.
+
 **Listing and unlinking.** `auth/user/identities` lists what a user signs in with next to a
 password: its rows in `user_identities` and its Home Assistant links in one shape
 (`UserIdentity`), without the subject and the claims. `auth/user/identity/unlink` removes one of
@@ -403,6 +427,10 @@ unlinking the `users.manage` scope.
   provider is not loaded does not count as another one; in the Home Assistant add-on a Home
   Assistant account always counts. An administrator can unlink the last one of another user.
   The password itself is never unlinked this way
+- `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
+  of another user, the password (`builtin`) included. It refuses the own account
+  (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
+  above
 - An identity that is not of the given user is refused as not found (`identity_not_found`), also
   when another user has it
 - Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user
@@ -734,7 +762,7 @@ Sendspin server directly is bound to nothing.
   few public commands marked `authenticated=False` (such as `auth/login`)
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
-- **Rate limiting**: Progressive delays on failed login attempts
+- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them
