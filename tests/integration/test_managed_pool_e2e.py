@@ -9,6 +9,7 @@ Boots a hermetic MusicAssistant (fake `test` music provider + demo players) and 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from itertools import pairwise
@@ -17,10 +18,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import MediaType, QueueOption
+from music_assistant_models.config_entries import ProviderAccess, ProviderConfig
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import Album, Playlist, ProviderMapping, Track
+from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
@@ -32,6 +34,7 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.metadata_provider import MetadataProvider
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.radio_playlist import radio_playlist_uri
 from tests.common import set_music_source_access
@@ -179,6 +182,100 @@ async def test_track_mix_without_similar_tracks_holds_the_seed(
 
     assert await _play_through(e2e_mass, queue_id, user, 1) == [0]
     assert _queued_ids(e2e_mass, queue_id) == ["0_0_0"]
+
+
+async def _add_similar_tracks_source(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, item_ids: list[str]
+) -> AsyncMock:
+    """Add a metadata provider that lists tracks of the music service, returning its lookup."""
+    provider = MetadataProvider(
+        mass,
+        ProviderManifest(
+            type=ProviderType.METADATA,
+            domain="fake_similar",
+            name="Fake similar tracks",
+            description="Fake similar tracks",
+            codeowners=["@music-assistant"],
+        ),
+        ProviderConfig(
+            values={},
+            type=ProviderType.METADATA,
+            domain="fake_similar",
+            instance_id="fake_similar",
+            name="Fake similar tracks",
+        ),
+        {ProviderFeature.SIMILAR_TRACKS},
+    )
+    provider.available = True
+    test_prov = cast("MusicProvider", mass.get_provider("test"))
+    lookup = AsyncMock(return_value=[await test_prov.get_track(item_id) for item_id in item_ids])
+    monkeypatch.setattr(provider, "get_similar_tracks", lookup)
+    monkeypatch.setitem(mass._providers, "fake_similar", provider)
+    return lookup
+
+
+@pytest.mark.asyncio
+async def test_track_mix_with_few_similar_tracks_is_topped_up(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mix with one similar track starts without the extra ones, and its refills add them."""
+    extra_ids = [f"2_0_{index}" for index in range(10)]
+    lookup = await _add_similar_tracks_source(e2e_mass, monkeypatch, extra_ids)
+    extra_tracks, answer = lookup.return_value, asyncio.Event()
+
+    async def _answer_later(*_args: object, **_kwargs: object) -> list[Track]:
+        await answer.wait()
+        return cast("list[Track]", extra_tracks)
+
+    lookup.side_effect = _answer_later
+
+    # the lookup has no answer yet, so a start or a refill that waits for it never returns
+    async with asyncio.timeout(20):
+        queue_id, user = await _start_track_mix(
+            e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], extra_ids[:5]
+        )
+        assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+        await e2e_mass.player_queues._fill_dynamic_tracks(queue_id)
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+    # the refill joined the lookup that was running
+    assert lookup.await_count == 1
+    (task_id,) = [task_id for task_id in e2e_mass._tracked_tasks if "top_up" in task_id]
+    answer.set()
+    await e2e_mass._tracked_tasks[task_id]
+
+    upcoming = await _play_through(e2e_mass, queue_id, user, 30)
+
+    ids = _queued_ids(e2e_mass, queue_id)
+    assert min(upcoming) > 0
+    assert set(ids) == {"0_0_0", "1_0_0", *extra_ids}
+    # the extra tracks the listener heard before come after the ones that are new to them
+    assert set(ids[2:7]) == set(extra_ids[5:])
+    assert lookup.await_count == 1
+
+
+@pytest.mark.parametrize("failure", [None, ResourceTemporarilyUnavailable("down")])
+@pytest.mark.asyncio
+async def test_track_mix_goes_on_without_a_top_up(
+    e2e_mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception | None,
+) -> None:
+    """A mix whose extra lookup finds nothing or fails alternates its two songs, without a log."""
+    lookup = await _add_similar_tracks_source(e2e_mass, monkeypatch, [])
+    lookup.side_effect = failure
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], [])
+
+    assert await _play_through(e2e_mass, queue_id, user, 10) == [1] * 10
+
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+    assert lookup.await_count >= 1
+    if failure is None:
+        assert lookup.await_count == 1
+    assert "similar" not in caplog.text
+    assert "top_up" not in caplog.text
 
 
 @pytest.mark.asyncio
