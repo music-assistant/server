@@ -23,8 +23,8 @@ airplay_receiver/
 The provider has a single instance. Every player picked in its settings gets a receiver of its own:
 a shairport-sync process with its own port, configuration file, audio pipe and metadata pipe. These
 follow from the player id as it was stored when the player was picked, so they stay the same after a
-restart, a rename of the player or a merge of it into another one. When two picked players are merged
-into one, a single receiver stays.
+restart, a rename of the player or a merge of it into another one. When two picked players are
+merged into one, a single receiver stays.
 
 - **Start and stop.** Players become available after the plugin has loaded, so receivers start and
   stop on player events, one reconcile at a time. A receiver stays up while its player is
@@ -33,7 +33,7 @@ into one, a single receiver stays.
   sync correction restarts that one receiver and disconnects its client.
 - **Failure.** A shairport-sync that exits is started again, five times at most. After that only
   that receiver is given up, until its player comes back or the provider reloads. One that exits
-  without a word can't run on this machine at all, so that unloads the provider with an error.
+  without any output can't run on this machine at all, so that unloads the provider with an error.
 - **Announcing.** shairport-sync announces nothing itself. It hands its mDNS services to the
   metadata pipe and Music Assistant publishes them, with the address the server is reached on and a
   host name of its own. The AirPlay provider recognizes that host name, so Music Assistant does not
@@ -72,9 +72,9 @@ shairport-sync → audio pipe → BlockAudioReader ─┬─ get_audio_stream():
 
 - **Play times.** Blocks of audio carry the time they have to be heard, on the raw clock of the
   host. A block without one fills a gap and follows on, or is silence before the first audio, which
-  is dropped. Players that follow the play times of a live source (AirPlay and Sendspin) play in step
-  with the client's other speakers and its picture. Any other player plays the audio as it arrives.
-  See [Live Sources](../../controllers/streams/README.md#live-sources).
+  is dropped. Players that follow the play times of a live source (AirPlay and Sendspin) play in
+  step with the client's other speakers and its picture. Any other player plays the audio as it
+  arrives. See [Live Sources](../../controllers/streams/README.md#live-sources).
 - **Each stream has a `LiveTiming` of its own**, also when it has the stream details of the one
   before. The silence the server adds while a client sends nothing is counted in it, or all audio
   after that would play at the wrong time.
@@ -113,6 +113,6 @@ threads of shairport-sync, so they can arrive in the wrong order.
 - **A player that cannot play yet** (its device is off) gets the source once it can. The client only
   tells once that it starts, so the receiver has to wait for the player itself.
 - **Volume.** The volume of the client goes to the player that plays the source. The first one after
-  a start is skipped, as the client sends it by itself and it would replace the volume of the player.
+  a start is skipped, as the client sends it by itself and it would change the volume of the player.
 - **Titles and artwork** show on the player while it plays the source. The artwork is served from
   memory, under a path with a hash of the image.
