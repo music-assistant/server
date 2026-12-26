@@ -91,10 +91,10 @@ async def test_search_matches_station_names(provider: FipProvider) -> None:
     assert not (await provider.search("metal", [MediaType.TRACK])).radio
 
 
-async def test_browse_lists_all_thirteen_stations(provider: FipProvider) -> None:
+async def test_browse_lists_all_fourteen_stations(provider: FipProvider) -> None:
     """Browsing lists FIP and its twelve webradios."""
     items = await provider.browse("fip://")
-    assert len(items) == 13
+    assert len(items) == 14
     assert items[0].name == "FIP"
     assert [item.item_id for item in items] == list(FIP_STATIONS)
 
