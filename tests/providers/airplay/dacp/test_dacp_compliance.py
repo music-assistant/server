@@ -348,6 +348,30 @@ async def test_denon_transient_prevent_playback_pair_keeps_stream(
     assert player.stream.prevent_playback is False
 
 
+async def test_group_member_that_returns_from_an_outage_keeps_its_stream(
+    airplay_provider: AirPlayProvider, mock_mass: MagicMock
+) -> None:
+    """
+    A prevent-playback=1/=0 pair between connecting and starting leaves a member in its group.
+
+    A Sonos Port sends it when it still holds the session it lost the network on. The same
+    message counts from the moment the member plays.
+    """
+    player = make_player(mock_mass, synced_to="parent", stream_started=False)
+
+    await replay(airplay_provider, build_dacp_request(_PREVENT_1))
+    await replay(airplay_provider, build_dacp_request(_PREVENT_0))
+
+    mock_mass.players.cmd_ungroup.assert_not_called()
+    assert player.stream.prevent_playback is False
+
+    player.stream.started = True
+    await replay(airplay_provider, build_dacp_request(_PREVENT_1))
+
+    mock_mass.players.cmd_ungroup.assert_called_once_with(player.player.player_id)
+    assert player.stream.prevent_playback is True
+
+
 async def test_empty_request_returns_early(
     airplay_provider: AirPlayProvider, mock_mass: MagicMock
 ) -> None:

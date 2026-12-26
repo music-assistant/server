@@ -1463,13 +1463,15 @@ class AirPlayProvider(PlayerProvider):
                     # Already handling a prevent-playback for this stream
                     # (duplicate message while ungroup/stop is still in progress)
                     self.logger.debug("Ignoring duplicate prevent-playback for %s", player.name)
-                elif not player.stream.connected:
+                elif not player.stream.started:
                     # Some devices (e.g. Denon AVR-X2700H) emit a transient
-                    # prevent-playback=1/=0 pair during RAOP session setup.
-                    # A real "device switched off / source switched" event only happens
-                    # once the stream is actually established, so ignore these.
+                    # prevent-playback=1/=0 pair during RAOP session setup. A Sonos Port can
+                    # send one just after it connected, when it still holds the session it
+                    # lost the network on.
+                    # A real "device switched off / source switched" event only counts
+                    # once playback on the stream has started, so ignore these.
                     self.logger.debug(
-                        "Ignoring prevent-playback for %s - stream not yet established",
+                        "Ignoring prevent-playback for %s - stream not yet started",
                         player.name,
                     )
                 else:
