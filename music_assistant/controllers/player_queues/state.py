@@ -79,11 +79,13 @@ class QueueStep(Enum):
 
 
 class DetachedPosition(NamedTuple):
-    """The position in a stream session that a player last reported before its protocol detached."""
+    """Where a player is in a stream session, for when it comes back from a detach without a position."""
 
     session_id: str
     elapsed_time: float
     elapsed_time_last_updated: float
+    # a paused player stays where it is
+    paused: bool
 
 
 @dataclass(slots=True)

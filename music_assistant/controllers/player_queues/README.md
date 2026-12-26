@@ -386,7 +386,8 @@ position must be mapped back to a per-track index and per-track elapsed time. A 
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
 end of a stream that was streamed to its end stays at the end of its last item. A device can play
 on while its protocol is detached and come back without a position, such as a Home Assistant media
-player after a restart of Home Assistant: the queue then counts on from the position it had.
+player after a restart of Home Assistant: the queue then counts on from the position it had, while
+the player is not paused.
 
 Outside flow mode the player reports the time of its play of the current item, which is added to
 the position that play started at (`current_play_start`). A track that repeats itself shares its

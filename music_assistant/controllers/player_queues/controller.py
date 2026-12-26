@@ -2031,7 +2031,8 @@ class PlayerQueuesController(
         self._cancel_pending_playback(queue_id)
         self._set_transitioning(queue_id, False)
         if (queue_data := self._queue_data.get(queue_id)) is not None:
-            self._keep_detached_position(queue_data, player_id)
+            if player := self.mass.players.get_player(player_id):
+                self._keep_detached_position(queue_data, player)
             self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:

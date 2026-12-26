@@ -600,31 +600,38 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue_data.flow_log_entry_playing = playing_entry
         return queue_index, track_time
 
-    def _keep_detached_position(self, queue_data: PlayerQueueData, player_id: str) -> None:
+    def _keep_detached_position(self, queue_data: PlayerQueueData, player: Player) -> None:
         """
-        Keep the position in the flow stream that a player had when its protocol detached.
+        Keep where a player is in the flow stream, to count on from when it reports no position.
 
         :param queue_data: The data of the queue of the player.
-        :param player_id: The player, before its state is updated for the detach.
+        :param player: The player, on a detach before its state is updated for it.
         """
-        player = self.mass.players.get_player(player_id)
-        if (
-            player is None
-            or not queue_data.queue.flow_mode
-            or queue_data.session_id is None
-            or player.elapsed_time is None
-            or player.elapsed_time_last_updated is None
-        ):
+        session_id = queue_data.session_id
+        if session_id is None or not queue_data.queue.flow_mode:
             return
-        queue_data.detached_position = DetachedPosition(
-            queue_data.session_id, player.elapsed_time, player.elapsed_time_last_updated
-        )
+        position = queue_data.detached_position
+        if position is not None and position.session_id != session_id:
+            position = None
+        now = time.time()
+        elapsed_time = player.corrected_elapsed_time
+        if position is not None and (
+            elapsed_time is None or player.playback_state != PlaybackState.PLAYING
+        ):
+            # what a player that does not play reports can be from long before it paused
+            elapsed_time = position.elapsed_time
+            if not position.paused:
+                elapsed_time += now - position.elapsed_time_last_updated
+        if elapsed_time is not None:
+            paused = player.playback_state == PlaybackState.PAUSED
+            queue_data.detached_position = DetachedPosition(session_id, elapsed_time, now, paused)
 
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
         if self._queue_data[queue.queue_id].session_id is None:
             # without a session the queue has no flow stream a report could be a position in
             return queue.current_index, queue.elapsed_time
+        self._keep_detached_position(self._queue_data[queue.queue_id], player)
         current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
         if self._flow_started_over(queue, player, current_index):
             return queue.current_index, queue.elapsed_time
@@ -1518,8 +1525,7 @@ def _flow_stream_elapsed_time(queue_data: PlayerQueueData, player: Player) -> fl
     position = queue_data.detached_position
     if position is None or position.session_id != queue_data.session_id:
         return 0
-    # the device played on while its protocol was away
-    return position.elapsed_time + time.time() - position.elapsed_time_last_updated
+    return position.elapsed_time
 
 
 def _last_playing_elapsed_time(

@@ -214,11 +214,13 @@ the queue still has that item at that position. A resume plays the item from the
 
 The Kitchen speaker plays its queue as one continuous stream through Home Assistant, which
 restarts. The speaker plays on, and is found again playing, without a position. The queue goes on
-at the track the speaker plays by then, not at the first track of the stream.
+at the track the speaker plays by then, not at the first track of the stream. A pause of the
+speaker, before the restart or after it, is not counted: the queue holds its position.
 
 - End-to-end: **no**: no virtual player plays on while its provider is away.
 - Proven by:
-  `test_attach_detach.py::test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue`
+  - `test_attach_detach.py::test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue`
+  - `test_attach_detach.py::test_a_pause_is_not_counted_for_a_device_that_returns_without_a_position`
 
 ### AWAY-3 · A command to a player whose device is gone fails, except power on
 

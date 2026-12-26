@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
 from unittest.mock import ANY
 
 import pytest
 from music_assistant_models.enums import EventType, IdentifierType, PlaybackState, QueueOption
 from music_assistant_models.player_queue import PlayLogEntry
 
-from .harness import TEST_TRACK_URI, Event, Scenario, VisiblePlayer
+from .harness import TEST_TRACK_URI, Event, FakeProtocol, Scenario, VisiblePlayer
+
+if TYPE_CHECKING:
+    from music_assistant_models.player_queue import PlayerQueue
 
 KITCHEN = {
     IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
@@ -225,6 +229,37 @@ async def test_a_new_device_whose_setup_is_called_off_leaves_nothing_behind(
     assert [player.name for player in scenario.players_carrying(found_again)] == ["Kitchen"]
 
 
+async def _play_flow_stream(
+    scenario: Scenario, protocol: FakeProtocol, started_at: float
+) -> PlayerQueue:
+    """
+    Let a device play the first of two tracks of 60 s of a flow stream, and return its queue.
+
+    :param scenario: The scenario.
+    :param protocol: The protocol object of the device.
+    :param started_at: The wall time the device started the stream at.
+    """
+    await scenario.register(protocol)
+    player_id = scenario.single_player(protocol).player_id
+    await scenario.play(player_id)
+    await scenario.command(
+        scenario.mass.player_queues.play_media(player_id, TEST_TRACK_URI, option=QueueOption.ADD)
+    )
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    queue_data = scenario.mass.player_queues.queue_data(queue.queue_id)
+    first, second = queue_data.items
+    # no audio is streamed here: the stream sent 60 s of the first track and sends the second one
+    queue.flow_mode = True
+    queue_data.flow_mode_stream_log = [
+        PlayLogEntry(first.queue_item_id, seconds_streamed=60),
+        PlayLogEntry(second.queue_item_id),
+    ]
+    await scenario.report(protocol, elapsed_time=0, elapsed_time_last_updated=started_at)
+    assert queue.current_index == 0
+    return queue
+
+
 async def _stored_name(scenario: Scenario, player_id: str) -> str | None:
     """Return the default name stored on the record of a player."""
     config = await scenario.player_config(player_id)
@@ -321,25 +356,8 @@ async def test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue(
     """
     hass_players = await scenario.add_provider("hass_players")
     satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
-    await scenario.register(satellite)
-    player_id = scenario.single_player(satellite).player_id
-    await scenario.play(player_id)
-    await scenario.command(
-        scenario.mass.player_queues.play_media(player_id, TEST_TRACK_URI, option=QueueOption.ADD)
-    )
-    queue = scenario.queue(player_id)
-    assert queue is not None
-    queue_data = scenario.mass.player_queues.queue_data(queue.queue_id)
-    first, second = queue_data.items
-    # no audio is streamed here: the stream sent 60 s of the first track and sends the second one
-    queue.flow_mode = True
-    queue_data.flow_mode_stream_log = [
-        PlayLogEntry(first.queue_item_id, seconds_streamed=60),
-        PlayLogEntry(second.queue_item_id),
-    ]
     started_at = scenario.wall_time() - 50
-    await scenario.report(satellite, elapsed_time=0, elapsed_time_last_updated=started_at)
-    assert queue.current_index == 0
+    queue = await _play_flow_stream(scenario, satellite, started_at)
 
     for _ in range(2):
         await scenario.unregister(satellite)
@@ -357,3 +375,41 @@ async def test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue(
         assert queue.current_index == 1
         played = scenario.wall_time() - started_at
         assert queue.corrected_elapsed_time == pytest.approx(played - 60, abs=1)
+
+
+@pytest.mark.parametrize("pauses", ["after_the_return", "before_the_detach"])
+async def test_a_pause_is_not_counted_for_a_device_that_returns_without_a_position(
+    scenario: Scenario, pauses: str
+) -> None:
+    """
+    A device that comes back without a position plays on from where it paused.
+
+    It pauses after it came back, or was paused already when its provider went away. A resume in
+    the same stream goes on at the position the queue held, not at one the pause moved it to.
+    """
+    hass_players = await scenario.add_provider("hass_players")
+    satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
+    queue = await _play_flow_stream(scenario, satellite, scenario.wall_time() - 45)
+    state = PlaybackState.PLAYING
+    if pauses == "before_the_detach":
+        state = PlaybackState.PAUSED
+        await scenario.report(satellite, playback_state=state)
+        await scenario.advance(2)
+        await scenario.report(satellite, volume_level=20)
+        await scenario.advance(2)
+
+    await scenario.unregister(satellite)
+    satellite = hass_players.protocol(
+        "media_player.kitchen", "Kitchen", identifiers=KITCHEN, playback_state=state
+    )
+    await scenario.register(satellite)
+    await scenario.report(satellite, playback_state=PlaybackState.PAUSED)
+    # shorter than the pause timeout, after which the queue stops its player
+    await scenario.advance(20)
+    assert queue.state == PlaybackState.PAUSED
+
+    await scenario.report(satellite, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(10)
+
+    assert queue.current_index == 0
+    assert queue.corrected_elapsed_time == pytest.approx(55, abs=2)
