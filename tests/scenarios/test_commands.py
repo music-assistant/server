@@ -1642,12 +1642,15 @@ async def test_a_queue_shows_what_a_speaker_does_that_stops_before_it_plays_anot
     monkeypatch.setattr(den, "stop", _report_later)
     play = await scenario.command(queues.play_index(den_id, 2))
     await scenario.advance(0.5)
+    assert _started(scenario, den, den_id) == [2]
+    assert den.playback_state == PlaybackState.IDLE
     await scenario.report(den, playback_state=PlaybackState.PLAYING)
     await play
     assert set(told) == {PlaybackState.PLAYING}
 
     await scenario.advance(0.2)
     await scenario.mass.players.cmd_stop(den_id)
+    assert _names(den) == ["play_media", "stop"]
     await scenario.report(den, playback_state=PlaybackState.IDLE)
     await scenario.idle()
     assert told[-1] == PlaybackState.IDLE
