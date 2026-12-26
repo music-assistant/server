@@ -17,7 +17,10 @@ from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.storage import StorageController, StorageKind, StorageUsage
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.setup_flow import SetupFlowContext, SetupSession
-from music_assistant.providers.filesystem_local.constants import CONF_CONTENT_TYPE
+from music_assistant.providers.filesystem_local.constants import (
+    CONF_CONTENT_TYPE,
+    CONF_ENTRY_RATINGS_AS_LIKES,
+)
 from music_assistant.providers.filesystem_local.setup_flow import run_setup
 from tests.controllers.storage.conftest import make_location, set_locations, store_source
 
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
 MEMBER_AND_ADMIN = pytest.mark.parametrize(
     "manages_all_sources", [False, True], ids=["member", "admin"]
 )
+CONF_RATINGS_AS_LIKES = CONF_ENTRY_RATINGS_AS_LIKES.key
 # the source a flow creates, or sets up again
 INSTANCE_ID = "filesystem_local--test"
 # the user who starts the flow of a caller that does not manage every source
@@ -50,6 +54,7 @@ class _Flow:
             new source.
         """
         self.finished_with: dict[str, Any] | None = None
+        self.finished_options: dict[str, Any] | None = None
         context = SetupFlowContext(
             kind="reconfigure" if setup_data else "setup",
             reason="user",
@@ -71,15 +76,22 @@ class _Flow:
         assert step.type == FlowStepType.FORM
         return step
 
-    async def submit(self, path: Path | str, content_type: str = "music") -> SetupFlowStep:
+    async def submit(
+        self, path: Path | str, content_type: str = "music", **settings: ConfigValueType
+    ) -> SetupFlowStep:
         """
         Submit the form and return the step the flow shows next.
 
         :param path: The folder to submit.
         :param content_type: The content type to submit.
+        :param settings: The settings to submit along with them.
         """
         await self.form()
-        values: dict[str, ConfigValueType] = {CONF_CONTENT_TYPE: content_type, "path": str(path)}
+        values: dict[str, ConfigValueType] = {
+            CONF_CONTENT_TYPE: content_type,
+            "path": str(path),
+            **settings,
+        }
         assert self.session.handle_submit(values) is None
         await self.session.wait_for_step_change(5)
         step = self.session.current_step
@@ -99,9 +111,10 @@ class _Flow:
         assert step is not None
         return step
 
-    async def _finish(self, _session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
+    async def _finish(self, session: SetupSession, values: dict[str, Any]) -> dict[str, str]:
         """Keep the values the flow finished with, in place of creating the source."""
         self.finished_with = dict(values)
+        self.finished_options = dict(session.finish_options)
         return {"instance_id": INSTANCE_ID}
 
 
@@ -734,3 +747,63 @@ async def test_reconfigure_leaves_out_the_source_itself(
 
     assert step.type == FlowStepType.FINISH
     assert flow.finished_with == {CONF_CONTENT_TYPE: "music", "path": str(tree / "media")}
+
+
+@pytest.mark.parametrize(
+    ("content_type", "submitted", "options"),
+    [
+        ("music", {}, {CONF_RATINGS_AS_LIKES: False}),
+        ("music", {CONF_RATINGS_AS_LIKES: True}, {CONF_RATINGS_AS_LIKES: True}),
+        ("audiobooks", {CONF_RATINGS_AS_LIKES: True}, {}),
+    ],
+    ids=["left_off", "on", "not_music"],
+)
+async def test_a_new_music_source_can_start_with_its_ratings_as_likes(
+    start_flow: Callable[..., Awaitable[_Flow]],
+    tree: Path,
+    content_type: str,
+    submitted: dict[str, bool],
+    options: dict[str, bool],
+) -> None:
+    """
+    The switch for the ratings is handed over as a setting, for a music source only.
+
+    :param content_type: The submitted content type.
+    :param submitted: The submitted switch, if any.
+    :param options: The settings the source is created with.
+    """
+    flow = await start_flow()
+
+    step = await flow.submit(tree / "media" / "Music", content_type, **submitted)
+
+    assert step.type == FlowStepType.FINISH
+    assert flow.finished_options == options
+    assert flow.finished_with == {
+        CONF_CONTENT_TYPE: content_type,
+        "path": str(tree / "media" / "Music"),
+    }
+
+
+async def test_the_ratings_switch_survives_a_refused_folder(
+    start_flow: Callable[..., Awaitable[_Flow]], tree: Path
+) -> None:
+    """The form that shows a refused folder again keeps the switch as it was submitted."""
+    flow = await start_flow()
+
+    refused = await flow.submit(tree / "outside" / "Music", ratings_as_likes=True)
+
+    assert _error_key(refused) == "folder_not_allowed"
+    assert next(e for e in refused.entries if e.key == CONF_RATINGS_AS_LIKES).value is True
+
+
+async def test_the_ratings_switch_is_not_offered_for_an_existing_source(
+    start_flow: Callable[..., Awaitable[_Flow]], tree: Path
+) -> None:
+    """Setting up an existing source again leaves the switch to its settings page."""
+    folder = str(tree / "media" / "Music")
+    flow = await start_flow(setup_data={CONF_CONTENT_TYPE: "music", "path": folder})
+
+    assert CONF_RATINGS_AS_LIKES not in {entry.key for entry in (await flow.form()).entries}
+    await flow.submit(folder)
+
+    assert flow.finished_options == {}

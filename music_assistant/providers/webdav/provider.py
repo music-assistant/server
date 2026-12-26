@@ -44,6 +44,7 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
 
     # WebDAV servers often struggle with 16 parallel tag-parse GETs
     _SYNC_CONCURRENCY = 4
+    _READS_RATINGS = False
 
     def __init__(
         self,

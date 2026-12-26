@@ -158,6 +158,7 @@ class CloudFileSystemProvider(LocalFileSystemProvider):
 
     # cloud APIs generally struggle with the default 16 parallel tag-parse downloads
     _SYNC_CONCURRENCY = 4
+    _READS_RATINGS = False
     # how long a folder listing may be served from cache; keeps interactive
     # browsing snappy (no API round trip per click). Library syncs always fetch
     # fresh listings, so new cloud content is never missed because of this.

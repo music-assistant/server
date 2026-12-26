@@ -257,6 +257,62 @@ async def test_provider_favorite_never_overrides_the_users_own_choice(
     assert rows == {USER_A: None}
 
 
+async def test_a_replaced_provider_favorite_overrides_the_owner_only(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A state that changed at an owned source replaces the owner's own choice, nobody else's."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Replaced Owned Favorite")
+    set_music_source_access(
+        mass, {PROV_OWNED: ProviderAccess(owner=USER_A, sharing=ProviderSharing.EVERYONE)}
+    )
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+    await mass.music.tracks.set_favorite(track.item_id, True, [USER_A, USER_B])
+
+    await mass.music.favorites.replace_from_provider(
+        PROV_OWNED, MediaType.TRACK, int(track.item_id), False
+    )
+
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
+    assert rows == {USER_A: 0, USER_B: 1}
+
+
+async def test_a_replaced_provider_favorite_of_a_household_source_goes_to_everyone(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A state that changed at a source of the whole home replaces that of every user."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Replaced Household Favorite", PROV_HOUSEHOLD)
+    set_music_source_access(mass, {PROV_HOUSEHOLD: None})
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+    await mass.music.tracks.set_favorite(track.item_id, False, [USER_A])
+
+    await mass.music.favorites.replace_from_provider(
+        PROV_HOUSEHOLD, MediaType.TRACK, int(track.item_id), True
+    )
+
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
+    assert rows == {USER_A: 1, USER_B: 1}
+
+
+async def test_a_provider_favorite_replaced_by_none_is_cleared(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clearing a state holds against other sources, and leaves a user without one alone."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Cleared Household Favorite", PROV_HOUSEHOLD)
+    set_music_source_access(mass, {PROV_HOUSEHOLD: None})
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+    await mass.music.tracks.set_favorite(track.item_id, True, [USER_A])
+
+    await mass.music.favorites.replace_from_provider(
+        PROV_HOUSEHOLD, MediaType.TRACK, int(track.item_id), None
+    )
+
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
+    assert rows == {USER_A: None}
+
+
 async def _park_favorite(mass: MusicAssistant, item_id: int, timestamp: int) -> None:
     """Park a like the way the library migration does, for settle_pending to hand out."""
     await mass.music.database.insert(

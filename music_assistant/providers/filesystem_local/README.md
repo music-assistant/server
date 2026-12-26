@@ -32,6 +32,26 @@ changed file is written to the library once per album, after the sync has read a
 A track whose file is not found when it plays is marked unavailable. The next sync that finds the
 file marks it available again, also when the file itself did not change.
 
+The star rating in the tags of a music file is stored on its track (`metadata.rating`, 0.5 to 5.0
+in half stars). When the source is set to use the ratings, a sync also turns them into a like, a
+dislike or, for a rating in between, nothing, for the owner of the source or else every user it
+serves. Only a sync does this, never reading a single file to show or play it:
+
+- a rating only fills in a state for a user who has none, so it never overrides what a user chose;
+- a changed file whose rating differs from the one stored on its track is the exception: whoever
+  rated the file changed their mind, so the state follows the new rating, also over a like set in
+  Music Assistant, and a rating in between clears it;
+- a file without a rating, or one whose rating was removed, changes nothing;
+- a track with more than one local file keeps to filling in, as it can not be told which of the
+  files gave the stored rating;
+- reading a single file that changed since the last sync, as a refresh of its library track does,
+  keeps the stored rating and checksum when the file is rated otherwise. The next sync then reads
+  the file as changed and brings the new rating in together with its like.
+
+CUE sheet tracks have no rating, since the rating in the tags is that of the whole audio file.
+Neither have the tracks of the cloud sources and WebDAV: ratings are read with mutagen, which needs
+the file itself.
+
 A `.lrc` file with the same name as a music file gives the track its synced lyrics, ahead of
 synced lyrics in the tags. Adding, changing or removing one reads its track again.
 
