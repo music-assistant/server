@@ -225,6 +225,20 @@ Manages individual WebSocket connections:
 4. **Response**: Token and user info returned to frontend
 5. **Subsequent Requests**: Token included in Authorization header or WebSocket auth command
 
+A client that is not the web app opens the sign-in page of the server,
+`/login?return_url=<its callback>` ([login.html](../../helpers/resources/login.html)), which posts
+the `return_url` along with the credentials. Once these are verified, the address decides (see
+`is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)):
+
+- **Trusted**: the answer also holds `redirect_to`, the `return_url` with the token added as `code`
+- **Valid but not trusted**: the answer is `success` with `confirm_return_url: true`, and no token is
+  made. The page then asks the question of the redirect sign-in below
+  ([sign_in_consent_card.html](../../helpers/resources/sign_in_consent_card.html)). Continue posts
+  the credentials again with `return_url_confirmed: true`, which is answered as for a trusted
+  address. Cancel returns to the `return_url` with `error=access_denied` and `error_description`.
+  A page that can ask this is never shown in a frame
+- **Invalid**: the login is refused (HTTP 400) and no token is made
+
 ### Login Flow (Home Assistant OAuth)
 
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the

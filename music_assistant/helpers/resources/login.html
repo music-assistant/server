@@ -46,6 +46,7 @@
     </style>
 </head>
 <body>
+{CONSENT_CARD}
     <div class="login-container">
         <div class="logo">
             <img src="logo.png" alt="Music Assistant">
@@ -86,6 +87,25 @@
         const returnUrl = urlParams.get('return_url');
         const deviceName = urlParams.get('device_name');
         const joinCode = urlParams.get('join');
+
+        // The question about the return address, only on the page when the server has to ask it
+        const loginContainer = document.querySelector('.login-container');
+        const consentCard = document.getElementById('consentCard');
+
+        // Show the question about the return address in place of the form, or the form again
+        function showConsentCard(show) {
+            consentCard.classList.toggle('hidden', !show);
+            loginContainer.classList.toggle('hidden', show);
+        }
+
+        if (consentCard) {
+            showConsentCard(false);
+            document.getElementById('consentContinue').addEventListener('click', (e) => {
+                e.preventDefault();
+                showConsentCard(false);
+                signIn(true);
+            });
+        }
 
         // Show error message
         function showError(message) {
@@ -147,8 +167,13 @@
         }
 
         // Handle form submission
-        document.getElementById('loginForm').addEventListener('submit', async (e) => {
+        document.getElementById('loginForm').addEventListener('submit', (e) => {
             e.preventDefault();
+            signIn(false);
+        });
+
+        // Sign in with the credentials of the form
+        async function signIn(returnUrlConfirmed) {
             hideError();
             setLoading(true);
 
@@ -171,6 +196,11 @@
                     requestBody.return_url = returnUrl;
                 }
 
+                // Tell that the user agreed to the return address
+                if (returnUrlConfirmed) {
+                    requestBody.return_url_confirmed = true;
+                }
+
                 const response = await fetch(`${API_BASE}/auth/login`, {
                     method: 'POST',
                     headers: {
@@ -182,7 +212,9 @@
                 const data = await response.json();
 
                 if (data.success) {
-                    if (data.redirect_to) {
+                    if (data.confirm_return_url) {
+                        showConsentCard(true);
+                    } else if (data.redirect_to) {
                         window.location.href = data.redirect_to;
                     } else {
                         window.location.href = `/?code=${encodeURIComponent(data.token)}`;
@@ -195,7 +227,7 @@
             } finally {
                 setLoading(false);
             }
-        });
+        }
 
         // Initiate OAuth flow
         async function initiateOAuth(providerId) {
