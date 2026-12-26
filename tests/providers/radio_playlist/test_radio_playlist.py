@@ -437,3 +437,58 @@ async def test_single_track_walk_drops_least_popular_quarter() -> None:
         *(f"rated{popularity}" for popularity in range(6, 21)),
         "unrated",
     }
+
+
+@pytest.mark.parametrize("seed_heard", [False, True])
+@pytest.mark.asyncio
+async def test_track_mix_lists_heard_tracks_behind_the_others(seed_heard: bool) -> None:
+    """The playlist of a single track seed fills up with the tracks the filter rejects."""
+    heard = {"heard", "s1"} if seed_heard else {"heard"}
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("heard"), _track("fresh")])
+    cast("Any", prov.mass.music).get_item_by_uri = AsyncMock(
+        return_value=_seed(MediaType.TRACK, "s1")
+    )
+
+    with track_filter(lambda track: track.item_id not in heard):
+        result = await prov.get_playlist_tracks("test://track/s1")
+
+    ids = [track.item_id for track in result]
+    assert ids == (["fresh", "s1", "heard"] if seed_heard else ["s1", "fresh", "heard"])
+
+
+@pytest.mark.asyncio
+async def test_rejected_tracks_only_fill_the_room_that_is_left() -> None:
+    """Tracks the filter rejects never push out others or make the batch larger."""
+    seed = _seed(MediaType.TRACK, "s1")
+    similar = [_track(f"{state}{index}") for index in range(8) for state in ("fresh", "heard")]
+    prov = _make_provider({"s1": [_track("s1")]}, similar)
+
+    with track_filter(lambda track: track.item_id.startswith("fresh")):
+        full = await prov.get_dynamic_tracks([seed], target_size=8, fill_with_rejected=True)
+        short = await prov.get_dynamic_tracks([seed], target_size=10, fill_with_rejected=True)
+
+    fresh_ids = {f"fresh{index}" for index in range(8)}
+    assert {track.item_id for track in full} == fresh_ids
+    assert len(full) == 8
+    assert {track.item_id for track in short[:8]} == fresh_ids
+    assert len(short) == 10
+
+
+@pytest.mark.parametrize(
+    ("media_type", "fill_with_rejected"),
+    [(MediaType.TRACK, False), (MediaType.ALBUM, True)],
+)
+@pytest.mark.asyncio
+async def test_rejected_tracks_stay_out_of_other_batches(
+    media_type: MediaType, fill_with_rejected: bool
+) -> None:
+    """Without the option, or for a seed that is not a track, rejected tracks are left out."""
+    seed = _seed(media_type, "s1")
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("heard"), _track("fresh")])
+
+    with track_filter(lambda track: track.item_id == "fresh"):
+        result = await prov.get_dynamic_tracks(
+            [seed], include_base_tracks=True, fill_with_rejected=fill_with_rejected
+        )
+
+    assert [track.item_id for track in result] == ["fresh"]

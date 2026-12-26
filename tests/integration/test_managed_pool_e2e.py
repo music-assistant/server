@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import logging
 import time
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import Album, Playlist, ProviderMapping, Track
 from music_assistant_models.queue_item import QueueItem
@@ -81,6 +82,103 @@ async def _insert_play(mass: MusicAssistant, item_id: str, timestamp: int, useri
             "user_initiated": True,
         },
     )
+
+
+async def _start_track_mix(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, similar_ids: list[str], heard: list[str]
+) -> tuple[str, User]:
+    """
+    Start an Endless Mix from track 0_0_0 on a queue, without starting its audio.
+
+    :param mass: The MusicAssistant instance.
+    :param monkeypatch: The fixture that stubs the similar tracks and the start of the audio.
+    :param similar_ids: The tracks the music service lists as similar to any track.
+    :param heard: The tracks the listener heard a day ago.
+    :return: The id of the queue and the listener.
+    """
+    test_prov = cast("MusicProvider", mass.get_provider("test"))
+    user = await mass.webserver.auth.create_user("listener")
+    set_current_user(user)
+    for item_id in heard:
+        await _insert_play(mass, item_id, int(time.time()) - DAY, user.user_id)
+    similar = [await test_prov.get_track(item_id) for item_id in similar_ids]
+    monkeypatch.setattr(test_prov, "get_similar_tracks", AsyncMock(return_value=similar))
+    monkeypatch.setattr(mass.player_queues, "_start_queue", AsyncMock())
+    queue = mass.player_queues.get_active_queue(demo_players(mass)[0].player_id)
+    assert queue is not None
+    seed = await test_prov.get_track("0_0_0")
+    await mass.player_queues.play_media(
+        queue.queue_id, radio_playlist_uri(seed), option=QueueOption.REPLACE
+    )
+    return queue.queue_id, user
+
+
+def _queued_ids(mass: MusicAssistant, queue_id: str) -> list[str]:
+    """Return the item ids of the tracks on a queue."""
+    return [
+        item.media_item.item_id for item in mass.player_queues.items(queue_id) if item.media_item
+    ]
+
+
+async def _play_through(mass: MusicAssistant, queue_id: str, user: User, songs: int) -> list[int]:
+    """Play songs of a queue to their end, returning how many were upcoming after each refill."""
+    queue = mass.player_queues.get(queue_id)
+    assert queue is not None
+    upcoming: list[int] = []
+    for index in range(songs):
+        item = mass.player_queues.items(queue_id)[index]
+        assert item.media_item is not None
+        queue.current_index, queue.current_item = index, item
+        await mass.player_queues._fill_dynamic_tracks(queue_id)
+        upcoming.append(len(mass.player_queues.items(queue_id)) - index - 1)
+        if not upcoming[-1]:
+            break
+        await mass.music.mark_item_played(
+            item.media_item, fully_played=True, userid=user.user_id, queue_id=queue_id
+        )
+    return upcoming
+
+
+@pytest.mark.parametrize("heard", [[], ["1_0_0"], ["0_0_0"], ["0_0_0", "1_0_0"]])
+@pytest.mark.asyncio
+async def test_track_mix_with_one_similar_track_goes_on(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, heard: list[str]
+) -> None:
+    """A track mix with one similar track alternates the two songs, heard before or not."""
+    songs = 30
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], heard)
+
+    upcoming = await _play_through(e2e_mass, queue_id, user, songs)
+
+    # there is always one song to go on with, and never more
+    assert upcoming == [1] * songs
+    ids = _queued_ids(e2e_mass, queue_id)
+    assert set(ids) == {"0_0_0", "1_0_0"}
+    assert all(current != following for current, following in pairwise(ids))
+
+
+@pytest.mark.asyncio
+async def test_track_mix_leaves_heard_tracks_out_while_it_has_others(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track mix with enough unheard similar tracks queues none of the heard ones."""
+    unheard = [f"1_0_{index}" for index in range(20)]
+    heard = [f"2_0_{index}" for index in range(20)]
+
+    queue_id, _user = await _start_track_mix(e2e_mass, monkeypatch, unheard + heard, heard)
+
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", *unheard}
+
+
+@pytest.mark.asyncio
+async def test_track_mix_without_similar_tracks_holds_the_seed(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track mix without any similar track queues its seed once."""
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, [], [])
+
+    assert await _play_through(e2e_mass, queue_id, user, 1) == [0]
+    assert _queued_ids(e2e_mass, queue_id) == ["0_0_0"]
 
 
 @pytest.mark.asyncio
