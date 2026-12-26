@@ -546,7 +546,8 @@ that is published, the controller ([state_updates.py](state_updates.py)):
 1. schedules the update of the queue of the player;
 2. runs its reactions: the palette of what it plays, the DSP of a leader whose members changed,
    membership cleanup and an external power off when availability, reachability or power changed,
-   the idle power off count, the volume limits, a check for a source takeover;
+   the idle power off count, the volume limits, telling a live source the new volume of its group,
+   a check for a source takeover;
 3. calls the internal subscribers (`subscribe_player_state_update`);
 4. emits the events;
 5. forwards the change to the related players: the members of a group or sync leader, the groups
@@ -638,6 +639,9 @@ the own protocol back in reach ends that; the own protocol's level counts again 
 The group volume of a group player or sync leader is set on its powered members together, keeping
 their balance. It has a lock purpose of its own, so it runs next to the volume commands of the
 members.
+
+A live source that plays on a group player, such as Spotify Connect, is told the group volume, also
+when that changed because of a single member, whether by a command or on the device itself.
 
 ### Power
 

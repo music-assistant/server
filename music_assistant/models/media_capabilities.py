@@ -566,8 +566,9 @@ class AudioSourceMixin(AudioStreamMixin):
         device's volume slider with MA (e.g. Spotify Connect updating the
         Spotify app's volume display, Yandex Ynison forwarding the new
         level back to the Yandex device). Fired only on the direct queue
-        owner — group volume changes fire once at the group level, not
-        per child.
+        owner — on a group with the volume of the group, also when a single
+        child changed it, never with the volume of a child. The same volume
+        can be passed more than once.
 
         :param source_id: The AudioSource.item_id currently streaming.
         :param volume: The new volume level (0-100).
