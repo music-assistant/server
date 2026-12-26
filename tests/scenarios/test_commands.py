@@ -19,6 +19,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import (
     InvalidCommand,
+    MediaNotFoundError,
     PlayerCommandFailed,
     RateLimited,
     ResourceBusyError,
@@ -1460,3 +1461,45 @@ async def test_a_clear_right_after_a_next_leaves_nothing_to_play(
     await scenario.advance(5)
     assert _names(den) == []
     assert _plays(scenario, den_id)[0] == PlaybackState.IDLE
+
+
+@pytest.mark.parametrize("den_plays", [True, False], ids=["playing", "stopped"])
+async def test_a_clear_while_a_track_still_loads_starts_nothing(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, den_plays: bool
+) -> None:
+    """
+    A clear while the music service still looks up the track of a play keeps it off the speaker.
+
+    The play fails, as nothing is left to play, and the empty queue does not show the track.
+
+    :param den_plays: Whether Den plays its first track at that moment, or is stopped.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    queues = scenario.mass.player_queues
+    if not den_plays:
+        await queues.stop(den_id)
+        await scenario.idle()
+    provider = scenario.mass.get_provider(MUSIC_PROVIDER)
+    assert isinstance(provider, MusicProvider)
+    get_stream_details = provider.get_stream_details
+
+    async def _look_up_slowly(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(3)
+        return await get_stream_details(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "get_stream_details", _look_up_slowly)
+    den.commands.clear()
+    play = await scenario.command(queues.play_index(den_id, 2))
+    await scenario.advance(1)
+    assert not play.done()
+
+    queues.clear(den_id)
+    scenario.expect_log("No playable item found")
+    await scenario.advance(5)
+    with pytest.raises(MediaNotFoundError):
+        await play
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert (queue.items, queue.current_index, queue.current_item) == (0, None, None)
+    assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
+    assert "play_media" not in _names(den)

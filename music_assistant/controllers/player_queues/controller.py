@@ -3949,6 +3949,9 @@ class PlayerQueuesController(
                         seek_position=seek_position if index == requested_index else 0,
                         fade_in=fade_in if index == requested_index else False,
                     )
+                    if self.index_by_id(queue_id, queue_item.queue_item_id) is None:
+                        # the queue was cleared while the item loaded
+                        break
                     self._make_start_item_current(
                         queue_id,
                         queue_data,

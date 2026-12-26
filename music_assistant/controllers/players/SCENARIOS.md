@@ -1594,10 +1594,13 @@ and the queue is idle.
 
 Den plays or is stopped, and takes a few seconds to start a track. The user presses Next, or plays
 another track of the queue, and clears the queue before that track plays. Den is stopped, the queue
-is empty and shows no track, and tracks that are added after that do not start by themselves.
+is empty and shows no track, and tracks that are added after that do not start by themselves. A track
+whose music service is still looking it up at the clear does not go to Den at all.
 
 - End-to-end: **yes**. Send the clear within a second of the Next.
-- Proven by: `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
+- Proven by:
+  - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
+  - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
 
 ## What a stopped player keeps for a moment
 
