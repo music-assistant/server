@@ -220,7 +220,7 @@ async def _responses_completion(
         mass, "post", f"{api_root}{RESPONSES_SUFFIX}", api_key, timeout=timeout, json=request
     )
     if payload.get("status") != "completed":
-        msg = f"Model {model} did not complete its response"
+        msg = f"Model {model} did not complete its response{_incomplete_reason(payload)}"
         raise InvalidDataError(msg)
     output = payload.get("output")
     searched = False
@@ -456,6 +456,20 @@ async def _request(
         msg = "The endpoint returned an unexpected response"
         raise InvalidDataError(msg)
     return payload
+
+
+def _incomplete_reason(payload: dict[str, Any]) -> str:
+    """Return what the service says about a response it did not complete, as a suffix."""
+    details = payload.get("incomplete_details")
+    error = payload.get("error")
+    parts = [
+        payload.get("status"),
+        details.get("reason") if isinstance(details, dict) else None,
+        error.get("code") if isinstance(error, dict) else None,
+        error.get("message") if isinstance(error, dict) else None,
+    ]
+    reason = ", ".join(part for part in parts if isinstance(part, str) and part)
+    return f" ({reason[:200]})" if reason else ""
 
 
 def _error_detail(body: bytes) -> str:

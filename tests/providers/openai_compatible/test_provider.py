@@ -1326,6 +1326,33 @@ async def test_a_forced_search_that_did_not_complete_is_rejected_without_a_retry
 
 
 @pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (
+            {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+            " (incomplete, content_filter)",
+        ),
+        (
+            {"status": "failed", "error": {"code": "server_error", "message": "Try again"}},
+            " (failed, server_error, Try again)",
+        ),
+        ({"status": "incomplete", "incomplete_details": "odd", "error": ["odd"]}, " (incomplete)"),
+        ({"status": None}, ""),
+    ],
+)
+async def test_an_incomplete_responses_reply_names_the_reason(
+    mass: AsyncMock, extra: dict[str, Any], expected: str
+) -> None:
+    """The error says what the service reported about the response it did not complete."""
+    _answer_with(mass, 200, {**_responses_reply(_message("Cut off")), **extra})
+
+    with pytest.raises(InvalidDataError) as raised:
+        await helpers.chat_completion(mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30)
+
+    assert str(raised.value) == f"Model m did not complete its response{expected}"
+
+
+@pytest.mark.parametrize(
     "reply",
     [
         _responses_reply(_message("Cut off"), status="incomplete"),
