@@ -148,7 +148,7 @@ class TestHandleAsyncInit:
         prov._client = None
         cast("Any", prov.mass.config.get).return_value = {
             CONF_MEDIA_PROVIDER: MEDIA_PROVIDER,
-            CONF_BASE_URL: "http://audiomuse:8000",
+            CONF_BASE_URL: "http://user:secret-password@audiomuse:8000",
         }
         error = AudioMuseError("GET /api/health failed")
         error.__cause__ = cause
@@ -158,6 +158,9 @@ class TestHandleAsyncInit:
             await prov.handle_async_init()
         assert exc_info.value.translation_key == translation_key
         assert exc_info.value.__cause__ is error
+        logged = str(cast("Any", prov.logger).mock_calls)
+        assert ("GET /api/health failed" in logged) == (cause is None)
+        assert "secret-password" not in f"{exc_info.value} {logged}"
 
 
 class TestSeedItemId:

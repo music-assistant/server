@@ -664,16 +664,14 @@ async def test_uncaught_finish_error_localizes_abort(flow_mass: MusicAssistant) 
         assert abort_step.reason == str(error)
 
 
-def _connect_error(
-    error_type: type[ClientConnectorError] = ClientConnectorError, host: str = "127.0.0.1"
-) -> Exception:
+def _connect_error(error_type: type[ClientConnectorError] = ClientConnectorError) -> Exception:
     """Return the error of a connection that could not be made."""
-    return error_type(MagicMock(host=host, port=9, ssl=True), OSError("refused"))
+    return error_type(MagicMock(host="127.0.0.1", port=9, ssl=True), OSError("refused"))
 
 
 def _http_error(status: int) -> Exception:
     """Return the error of an http request that the server refused, with credentials in its url."""
-    url = URL("http://127.0.0.1:9/rest/ping.view?u=marcel&t=secret-token")
+    url = URL("http://127.0.0.1:9/rest/ping.view?u=O'Brien&t=secret-token")
     request_info = RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
     return ClientResponseError(request_info, (), status=status, message="Nope")
 
@@ -691,7 +689,7 @@ def _caused_by(error: Exception, cause: Exception) -> Exception:
         pytest.param(TimeoutError(), "server_not_responding", id="timeout"),
         pytest.param(
             ConnectionTimeoutError(
-                "Connection timeout to host http://127.0.0.1:9/rest/ping?t=secret-token"
+                "Connection timeout to host http://127.0.0.1:9/rest/ping?u=O'Brien&t=secret-token"
             ),
             "server_not_responding",
             id="timeout with credentials in the url",
@@ -766,6 +764,34 @@ async def test_failed_server_connection_says_what_to_check(
     assert "secret-token" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("error", "logged_reason"),
+    [
+        (_connect_error(), "Cannot connect to host 127.0.0.1:9"),
+        (_http_error(404), "HTTP status 404"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+)
+async def test_failed_server_connection_logs_the_technical_reason(
+    flow_mass: MusicAssistant,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    logged_reason: str,
+) -> None:
+    """The log says what went wrong technically, next to the text for the user."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        await flow_mass.config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:9"})
+    assert f"({logged_reason}" in caplog.text
+
+
 @pytest.mark.parametrize("address", ["192.168.1.4", "192.168.1.4:8096", "jellyfin:8096"])
 async def test_address_without_scheme_asks_for_full_address(
     flow_mass: MusicAssistant, caplog: pytest.LogCaptureFixture, address: str
@@ -791,22 +817,24 @@ async def test_address_without_scheme_asks_for_full_address(
     assert "secret-token" not in caplog.text
 
 
+@pytest.mark.parametrize("cause", [_connect_error(), TimeoutError()])
 async def test_failed_connection_to_bare_hostname_says_what_to_check(
-    flow_mass: MusicAssistant,
+    flow_mass: MusicAssistant, cause: Exception
 ) -> None:
     """A hostname without http:// is an address as well for a provider that asks for one."""
 
     async def run_setup(session: SetupSession) -> None:
-        await session.finish(await session.form([URL_ENTRY]))
+        entry = ConfigEntry(key="host", type=ConfigEntryType.STRING, required=True)
+        await session.finish(await session.form([entry]))
 
-    error = _caused_by(SetupFailedError("x"), _connect_error(host="amplipi.local"))
+    error = _caused_by(SetupFailedError("x"), cause)
     with (
         _use_flow(flow_mass, run_setup),
         patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
     ):
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
         abort_step = await flow_mass.config.submit_setup_flow(
-            step.flow_id, {"url": "AmpliPi.local"}
+            step.flow_id, {"host": "amplipi.local"}
         )
     assert abort_step.reason_translation is not None
     assert abort_step.reason_translation.key == "server_not_responding"
