@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -1050,6 +1050,8 @@ class TracksController(MediaControllerBase[Track]):
         saved_sources = {(x.provider_domain, x.item_id) for x in kept_mappings if x.in_library}
         # the files that also have the new recording id
         copies: dict[tuple[str, str], Track] = {}
+        # what is left on the track when all files with the new recording id are gone
+        remaining: list[Track] = []
         # the albums of what is kept, by provider domain and item id
         kept_albums: set[tuple[str, str]] = set()
         # the providers of streaming matches that can not be read, whose album is not known
@@ -1076,6 +1078,8 @@ class TracksController(MediaControllerBase[Track]):
                 kept_tracks.append(kept)
                 if self._recording_ids(kept) & prov_recordings:
                     copies[source] = kept
+            if source not in copies:
+                remaining.append(kept)
             if kept.album:
                 kept_albums.add((mapping.provider_domain, kept.album.item_id))
         matching_track = next(
@@ -1110,28 +1114,26 @@ class TracksController(MediaControllerBase[Track]):
             await self.remove_provider_mapping(
                 sync_details.item_id, mapping.provider_instance, mapping.item_id
             )
-        if matching_track is not None:
-            # what the detached file added can not be told apart from the rest, so rebuild the
-            # track from a file that still has its recording id, with all the sources it has left
-            library_track = await self.get_library_item(sync_details.item_id)
-            await self._update_library_item_from_provider(
-                int(sync_details.item_id),
-                replace(matching_track, provider_mappings=library_track.provider_mappings),
-            )
-        else:
+        # what the detached file added can not be told apart from the rest, so rebuild the track
+        # from a source that still has its recording, with all the sources it has left
+        await self._rebuild_track(
+            int(sync_details.item_id),
+            matching_track
+            or min(
+                remaining,
+                key=lambda x: bool(self._recording_ids(x) - sync_details.recording_ids),
+                default=None,
+            ),
+            kept_tracks,
+            kept_albums,
+            unread_domains,
+        )
+        if matching_track is None:
             # a file that is left was retagged too, so keep the old id until that file is synced
             await self._replace_recording_ids(
                 int(sync_details.item_id),
                 {(ExternalID.MB_RECORDING, x) for x in sync_details.recording_ids},
             )
-        # the track is still on the detached file's album, or at its position on a shared one
-        for album in await self.get_library_track_albums(
-            sync_details.item_id, in_library_only=False
-        ):
-            album_keys = {(x.provider_domain, x.item_id) for x in album.provider_mappings}
-            if not album_keys & kept_albums and not unread_domains & {x[0] for x in album_keys}:
-                await self.remove_album_link(sync_details.item_id, album.item_id)
-        await self._set_file_albums(int(sync_details.item_id), kept_tracks)
         return True
 
     async def correct_recording_ids(self, prov_tracks: Iterable[Track]) -> None:
@@ -2451,17 +2453,37 @@ class TracksController(MediaControllerBase[Track]):
             )
         # a merge keeps play counts, favorites and playlists, but would also pass on the artists
         # and albums of the old recording, so replace those first
-        library_track = await self.get_library_item(db_id)
-        await self._update_library_item_from_provider(
-            db_id, replace(files[0], provider_mappings=library_track.provider_mappings)
-        )
-        for album in await self.get_library_track_albums(db_id, in_library_only=False):
-            await self.remove_album_link(db_id, album.item_id)
-        await self._set_file_albums(db_id, files)
+        await self._rebuild_track(db_id, files[0], files)
         await self.merge_library_items(holder_id, db_id)
 
-    async def _set_file_albums(self, db_id: int, files: Iterable[Track]) -> None:
-        """Store the album of each file, with its position on it, for a library track."""
+    async def _rebuild_track(
+        self,
+        db_id: int,
+        source: Track | None,
+        files: Iterable[Track],
+        kept_albums: Collection[tuple[str, str]] = (),
+        unread_domains: Collection[str] = (),
+    ) -> None:
+        """
+        Replace the details and albums of a library track by those of the sources it has left.
+
+        :param db_id: The library item id of the track.
+        :param source: The source to take the details from, or None to keep the stored ones.
+        :param files: The files whose album, and position on it, is stored for the track.
+        :param kept_albums: Provider domain and item id of the albums the track stays on.
+        :param unread_domains: Provider domains of which the track stays on every album.
+        """
+        if source is not None:
+            library_track = await self.get_library_item(db_id)
+            await self._update_library_item_from_provider(
+                db_id, replace(source, provider_mappings=library_track.provider_mappings)
+            )
+        for album in await self.get_library_track_albums(db_id, in_library_only=False):
+            if not any(
+                (x.provider_domain, x.item_id) in kept_albums or x.provider_domain in unread_domains
+                for x in album.provider_mappings
+            ):
+                await self.remove_album_link(db_id, album.item_id)
         for file in files:
             if file.album:
                 await self._set_track_album(

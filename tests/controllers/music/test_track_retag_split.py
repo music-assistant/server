@@ -604,9 +604,11 @@ async def test_sync_joins_only_the_retagged_file(mass: MusicAssistant, other_sou
     second = "spotify--test" if streaming else "plex--test"
     mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
     mass._providers[second] = _FilesStub(mass, streaming, instance=second)
-    await _sync(mass, {1: RECORDING_A})
+    # the retagged file is the first one synced, so the old track gets its details
+    artists = {1: "Other Band"}
+    await _sync(mass, {1: RECORDING_A}, artists=artists)
     await _sync(mass, {2: RECORDING_A}, instance=second)
-    await _sync(mass, {1: RECORDING_A, 3: RECORDING_B})
+    await _sync(mass, {1: RECORDING_A, 3: RECORDING_B}, artists=artists)
     assert len(await _library_tracks(mass)) == 2
     if other_source == "unloaded provider":
         del mass._providers[second]
@@ -616,14 +618,21 @@ async def test_sync_joins_only_the_retagged_file(mass: MusicAssistant, other_sou
         mapping.in_library = False
         await mass.music.tracks.add_provider_mappings(shared.item_id, [mapping])
 
-    await _sync(mass, dict.fromkeys((1, 3), RECORDING_B))
+    await _sync(mass, dict.fromkeys((1, 3), RECORDING_B), artists=artists)
 
     by_recording = {
-        recording: _file_ids(track)
+        recording: track
         for track in await _library_tracks(mass)
         for recording in _recording_ids(track)
     }
-    assert by_recording == {RECORDING_A: {"file-2"}, RECORDING_B: {"file-1", "file-3"}}
+    assert {recording: _file_ids(track) for recording, track in by_recording.items()} == {
+        RECORDING_A: {"file-2"},
+        RECORDING_B: {"file-1", "file-3"},
+    }
+    if other_source != "unloaded provider":
+        old = by_recording[RECORDING_A]
+        assert (old.name, old.duration) == ("Song 2", 202)
+        assert [artist.name for artist in old.artists] == ["Some Band"]
 
 
 @pytest.mark.parametrize("left_behind", ["unsaved match", "deleted file"])
