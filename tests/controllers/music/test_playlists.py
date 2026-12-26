@@ -92,3 +92,68 @@ class TestPlaylistTranslationKey:
         )
         fetched = await playlist_ctrl.get_library_item(int(created.item_id))
         assert fetched.translation_key == "recently_played"
+
+
+def _folder_playlist(name: str, folder: str | None = None) -> Playlist:
+    """Build a builtin playlist ready to be added to the library, filed in a folder."""
+    return Playlist(
+        item_id=name,
+        provider="builtin",
+        name=name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=name,
+                provider_domain="builtin",
+                provider_instance="builtin",
+                in_library=True,
+            )
+        },
+        owner="Music Assistant",
+        is_editable=True,
+        folder=folder,
+    )
+
+
+async def test_folder_survives_the_library_round_trip(
+    playlist_ctrl: PlaylistController,
+) -> None:
+    """A playlist filed in a folder keeps its folder in the library and in listings."""
+    created = await playlist_ctrl.add_item_to_library(_folder_playlist("Trips Mix", "Trips"))
+    fetched = await playlist_ctrl.get_library_item(created.item_id)
+    assert fetched.folder == "Trips"
+
+    summaries = await playlist_ctrl.library_items()
+    mine = next(item for item in summaries if item.item_id == created.item_id)
+    assert mine.folder == "Trips"
+
+
+async def test_set_folder_files_and_unfiles_a_playlist(
+    playlist_ctrl: PlaylistController,
+) -> None:
+    """set_folder files a playlist, and an empty name unfiles it again."""
+    created = await playlist_ctrl.add_item_to_library(_folder_playlist("Road Mix"))
+    assert created.folder is None
+
+    filed = await playlist_ctrl.set_folder(created.item_id, "Road")
+    assert filed.folder == "Road"
+    assert (await playlist_ctrl.get_library_item(created.item_id)).folder == "Road"
+
+    unfiled = await playlist_ctrl.set_folder(created.item_id, "")
+    assert unfiled.folder is None
+
+
+async def test_library_items_filter_by_folder(playlist_ctrl: PlaylistController) -> None:
+    """The listing filter returns only the playlists filed under the given folder."""
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Folder Mix A", "Shared"))
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Folder Mix B", "Shared"))
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Other Mix", "Other"))
+
+    names = {item.name for item in await playlist_ctrl.library_items(folder="Shared")}
+    assert names == {"Folder Mix A", "Folder Mix B"}
+
+
+async def test_folder_names_lists_distinct_folders(playlist_ctrl: PlaylistController) -> None:
+    """The folder listing names every folder in use, unfiled excluded."""
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Named Mix", "Trips"))
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Plain Mix"))
+    assert await playlist_ctrl.folder_names() == ["Trips"]

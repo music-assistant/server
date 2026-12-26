@@ -1480,6 +1480,12 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
         # the length of each play, so listening time covers tracks outside the library too
         await _add_play_history_duration(database, logger)
 
+    if prev_version <= 77:
+        # playlists gain a folder name (nullable free text; None means unfiled)
+        existing = await _table_columns(database, DB_TABLE_PLAYLISTS)
+        if existing and "folder" not in existing:
+            await database.execute(f"ALTER TABLE {DB_TABLE_PLAYLISTS} ADD COLUMN [folder] TEXT")
+
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
     # repairs them after any migration that rewrote rows without the sync triggers active
