@@ -29,7 +29,12 @@ from music_assistant.controllers.players.audio_source_sessions import (
 from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
+from music_assistant.controllers.streams.constants import (
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
+    PacingProfile,
+    output_pacing_args,
+)
 from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.helpers.audio import calculate_content_length, get_mime_type
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
@@ -978,6 +983,33 @@ async def test_direct_pcm_setup_stops_when_the_session_is_reselected() -> None:
         await anext(stream)
 
     ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("keeps_reserve", "burst"),
+    [(True, LIVE_SOURCE_NO_INPUT_BURST), (False, LIVE_SOURCE_INPUT_BURST)],
+)
+async def test_direct_pcm_stream_gives_a_player_with_a_reserve_no_head_start(
+    keeps_reserve: bool, burst: float
+) -> None:
+    """The output that plays the stream decides how far its source may run ahead."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, _provider, _player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+
+    async def chunks() -> AsyncGenerator[bytes]:
+        yield b"audio"
+
+    ctrl.audio.get_audio_source_stream = MagicMock(return_value=chunks())
+    ctrl.mass.players.get_output_protocol = MagicMock(
+        return_value=MagicMock(keeps_live_source_reserve=keeps_reserve)
+    )
+    stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
+
+    assert [chunk async for chunk in stream] == [b"audio"]
+    ctrl.mass.players.get_output_protocol.assert_called_once_with(CONSUMER_ID)
+    assert ctrl.audio.get_audio_source_stream.call_args.kwargs["input_burst"] == burst
 
 
 async def test_direct_pcm_stream_stops_when_the_session_is_reselected() -> None:

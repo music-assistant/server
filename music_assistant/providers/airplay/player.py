@@ -369,6 +369,11 @@ class AirPlayPlayer(PlayerProtocol):
         return True
 
     @property
+    def keeps_live_source_reserve(self) -> bool:
+        """Return True: the session keeps a live source at a fixed lead."""
+        return True
+
+    @property
     def needs_setup(self) -> bool:
         """Return if the player needs setup."""
         # A stored password satisfies password protection on its own (the binary
@@ -862,7 +867,7 @@ class AirPlayPlayer(PlayerProtocol):
 
     async def resync_live_source(self, get_position: Callable[[], float | None]) -> None:
         """
-        Drop the audio queued for a live source and re-anchor on a short lead.
+        Play on from what a live source delivers now, at its new position.
 
         A player that cannot re-anchor after dropping the queued audio is stopped:
         it would otherwise stay silent while it reports playing.

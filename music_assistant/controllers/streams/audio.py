@@ -1481,6 +1481,7 @@ class StreamsAudio:
         source_wait_timeout: float | None = STREAM_SLOT_WAIT_TIMEOUT,
         slot_holder: AudioBuffer | None = None,
         channel_conform: bool = True,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Get audio stream for given media details as raw PCM.
@@ -1504,13 +1505,15 @@ class StreamsAudio:
             gets no audio: its source is not opened.
         :param channel_conform: Widen or fold the channel count before the filters.
             False when those filters already place the channels.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         :raises ProviderStreamLimitError: If the provider has no free slot within the timeout.
         """
         media_args = (streamdetails, pcm_format, seek_position, filter_params, chunk_seconds)
         media_stream = (
             self._get_restarting_radio_media_stream(*media_args)
             if streamdetails.media_type == MediaType.RADIO
-            else self._get_media_stream(*media_args, slot_holder, channel_conform)
+            else self._get_media_stream(*media_args, slot_holder, channel_conform, input_burst)
         )
         # resolve the exact owning instance (even when flagged unavailable) so the
         # slot is charged to the account that issued the streamdetails
@@ -2260,6 +2263,7 @@ class StreamsAudio:
         display_name: str | None = None,
         source_session: AudioSourceSession | None = None,
         stream_session_id: str | None = None,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Get the realtime PCM stream for a live AudioSource.
@@ -2285,6 +2289,7 @@ class StreamsAudio:
             analysis providers that may analyse the source follow while it streams.
         :param stream_session_id: Token of the stream request that claimed source_session
             for this stream; its analysis follows only that claim.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         logger = self.logger.getChild("audio_source_stream")
         name = display_name or streamdetails.uri
@@ -2307,6 +2312,7 @@ class StreamsAudio:
                     streamdetails,
                     pcm_format,
                     source_session.player_id if source_session is not None else None,
+                    input_burst,
                 )
             ) as pcm:
                 async for chunk in pcm:
@@ -5427,6 +5433,7 @@ class StreamsAudio:
         chunk_seconds: float,
         audio_buffer: AudioBuffer | None = None,
         channel_conform: bool = True,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Stream one provider source as raw PCM.
@@ -5438,6 +5445,8 @@ class StreamsAudio:
         :param chunk_seconds: Size of each yielded chunk in seconds of audio.
         :param audio_buffer: The audio buffer this stream fills, which is told the length
             an earlier stream of the item measured, or the one its source reports.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         """
         mass = self.mass
         logger = self.logger.getChild("media_stream")
@@ -5458,7 +5467,7 @@ class StreamsAudio:
 
         # work out audio source for these streamdetails
         audio_source, seek_position, extra_input_args = await self._resolve_media_stream_source(
-            streamdetails, seek_position, extra_input_args
+            streamdetails, seek_position, extra_input_args, input_burst
         )
 
         # hold what ffmpeg reads of a live source to playback speed: alone it paces a named
@@ -5471,7 +5480,7 @@ class StreamsAudio:
                 "-readrate",
                 "1",
                 "-readrate_initial_burst",
-                str(LIVE_SOURCE_INPUT_BURST),
+                str(input_burst),
             ]
 
         # skip a remote MP3's ID3 tag on every launch and handle seek support
@@ -6082,6 +6091,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         seek_position: int,
         extra_input_args: list[str],
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> tuple[str | AsyncGenerator[bytes], int, list[str]]:
         """
         Resolve the input consumed by ffmpeg for the given stream details.
@@ -6089,6 +6099,8 @@ class StreamsAudio:
         :param streamdetails: Details of the stream to fetch.
         :param seek_position: Requested seek offset in seconds.
         :param extra_input_args: Provider-supplied ffmpeg input arguments.
+        :param input_burst: Seconds a live AudioSource that needs pacing may run ahead of
+            playback speed.
         :return: The ffmpeg input, the remaining seek offset and the ffmpeg input arguments.
         """
         stream_type = streamdetails.stream_type
@@ -6097,6 +6109,7 @@ class StreamsAudio:
                 audio_source = self._open_audio_source_generator(
                     streamdetails,
                     seek_position=seek_position if streamdetails.can_seek else 0,
+                    input_burst=input_burst,
                 )
             else:
                 stream_prov = self._issuing_stream_provider(streamdetails)
@@ -6177,6 +6190,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         pcm_format: AudioFormat,
         player_id: str | None = None,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Yield PCM for an AudioSource, bypassing ffmpeg when formats match.
@@ -6185,12 +6199,15 @@ class StreamsAudio:
         :param pcm_format: Output PCM format the consumer wants.
         :param player_id: The player the source plays on, whose stereo sources setting
             places a stereo source in a 5.1 or 7.1 stream.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         # deliberately the advertised format: an AudioSource provider states the
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
         if streamdetails.audio_format == pcm_format:
-            async with aclosing(self._open_audio_source_generator(streamdetails)) as pcm:
+            async with aclosing(
+                self._open_audio_source_generator(streamdetails, input_burst=input_burst)
+            ) as pcm:
                 async for chunk in pcm:
                     yield chunk
             return
@@ -6209,6 +6226,7 @@ class StreamsAudio:
                 filter_params=[stereo_source_filter] if stereo_source_filter else None,
                 chunk_seconds=AUDIO_SOURCE_CHUNK_SECONDS,
                 channel_conform=stereo_source_filter is None,
+                input_burst=input_burst,
             )
         ) as media_stream:
             async for chunk in media_stream:
@@ -6218,12 +6236,14 @@ class StreamsAudio:
         self,
         streamdetails: StreamDetails,
         seek_position: int = 0,
+        input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
         Open the raw PCM generator for an AudioSource, held to playback speed if it needs pacing.
 
         :param streamdetails: Details of the AudioSource to stream.
         :param seek_position: Requested seek offset in seconds.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
         arriving_format = arriving_audio_format(streamdetails)
         if streamdetails.stream_type == StreamType.CUSTOM:
@@ -6250,9 +6270,7 @@ class StreamsAudio:
         # -readrate limits how fast ffmpeg reads, not how fast the pipe in front of it
         # fills: unpaced, a producer that writes faster than realtime (librespot's pipe
         # backend) fills every buffer behind it with audio that a skip has to play out.
-        return realtime_pcm_pacer(
-            audio_source, arriving_format, initial_burst_s=LIVE_SOURCE_INPUT_BURST
-        )
+        return realtime_pcm_pacer(audio_source, arriving_format, initial_burst_s=input_burst)
 
     def _issuing_stream_provider(self, streamdetails: StreamDetails) -> AudioStreamMixin:
         """

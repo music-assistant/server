@@ -506,6 +506,16 @@ class PlayerProtocol(ABC):
         return False
 
     @property
+    def keeps_live_source_reserve(self) -> bool:
+        """
+        Return if the player keeps a reserve of its own of the raw PCM of a live source.
+
+        A source that can deliver faster than it plays is then read at playback speed from the
+        start. Any other player gets the first half second of it at once, as its reserve.
+        """
+        return False
+
+    @property
     @final
     def playback_quality_codecs(self) -> dict[PlaybackQuality, ContentType]:
         """
@@ -1360,12 +1370,10 @@ class PlayerProtocol(ABC):
         self, get_position: Callable[[], float | None]
     ) -> None:
         """
-        Drop the audio queued for a live source and play on from what the source delivers now.
+        Play on from what a live source delivers now, at the position it jumped to.
 
-        A live source (such as Spotify Connect) counts audio as played when it is
-        read, so audio the player still has queued is audio the source's clock
-        already ran past. A player that queues a long lead can drop it here, after
-        a seek, so what is heard matches the source's position.
+        What the player still has queued is the audio from before the jump. A player that
+        queues a long lead can drop it here, so the new position is heard sooner.
 
         :param get_position: Returns the source's position now, in seconds, or None
             when the source does not play; read at the moment the re-sync starts.

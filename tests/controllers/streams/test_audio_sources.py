@@ -34,7 +34,10 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant.constants import CONF_VOLUME_NORMALIZATION_TARGET
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
+from music_assistant.controllers.streams.constants import (
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
+)
 from music_assistant.controllers.streams.live_sources import AudioSourceStream
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
@@ -1004,8 +1007,9 @@ class TestAudioSourceSilenceKeepalive:
         assert chunks == [b"one"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("burst", [LIVE_SOURCE_INPUT_BURST, LIVE_SOURCE_NO_INPUT_BURST])
     async def test_custom_audio_source_path_applies_wrapper(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, burst: float
     ) -> None:
         """A CUSTOM AudioSource that needs pacing is paced in the format its bytes arrive in."""
         decoded_format = _audio_format()
@@ -1055,7 +1059,7 @@ class TestAudioSourceSilenceKeepalive:
         )
 
         source, seek_position, extra_input_args = await controller._resolve_media_stream_source(
-            streamdetails, seek_position=0, extra_input_args=[]
+            streamdetails, seek_position=0, extra_input_args=[], input_burst=burst
         )
 
         assert not isinstance(source, str)
@@ -1063,13 +1067,14 @@ class TestAudioSourceSilenceKeepalive:
         assert wrapped_formats == [decoded_format]
         # -readrate does not stop the pipe into ffmpeg from filling, so the source is
         # paced before it
-        assert paced == [(decoded_format, LIVE_SOURCE_INPUT_BURST)]
+        assert paced == [(decoded_format, burst)]
         assert seek_position == 0
         assert extra_input_args == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("burst", [LIVE_SOURCE_INPUT_BURST, LIVE_SOURCE_NO_INPUT_BURST])
     async def test_source_read_without_ffmpeg_is_paced(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, burst: float
     ) -> None:
         """A source that needs pacing is paced when it delivers the format the stream reads."""
         pcm_format = _audio_format()
@@ -1102,11 +1107,14 @@ class TestAudioSourceSilenceKeepalive:
         )
 
         chunks = [
-            chunk async for chunk in controller._iter_audio_source_pcm(streamdetails, pcm_format)
+            chunk
+            async for chunk in controller._iter_audio_source_pcm(
+                streamdetails, pcm_format, input_burst=burst
+            )
         ]
 
         assert chunks == [b"audio"]
-        assert paced == [(pcm_format, LIVE_SOURCE_INPUT_BURST)]
+        assert paced == [(pcm_format, burst)]
 
     @pytest.mark.asyncio
     async def test_custom_audio_source_without_needs_pacing_is_not_paced(

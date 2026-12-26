@@ -379,6 +379,11 @@ class AirPlayStream:
         return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
 
     @property
+    def queue_depth_ms(self) -> int:
+        """Return the receiver queue depth this stream was started with, 0 for the default (ms)."""
+        return self._queue_depth_ms
+
+    @property
     def delivery_lead_ms(self) -> int:
         """
         Return how far ahead of the audible position audio is sent to the receiver (ms).
@@ -984,6 +989,19 @@ class AirPlayStream:
         self._start_position = position_ms / 1000
         self._pending_content_cut_ms = 0
         self.player.set_state_from_stream(elapsed_time=self._start_position, stream=self)
+
+    def move_position(self, seconds: float) -> None:
+        """
+        Move the reported position, for a source that jumped to another position.
+
+        :param seconds: How much further in the source the audio is than was reported.
+        """
+        # what the binary reports counts from the start of this stream, so the base moves
+        self._start_position += seconds
+        elapsed_time = (self.player.corrected_elapsed_time or 0) + seconds
+        self.player.set_state_from_stream(elapsed_time=elapsed_time, stream=self)
+        if self._start_ack:
+            self.announce_position_at(self._start_ack[1])
 
     def reset_reanchor_shift(self) -> None:
         """Clear the accumulated re-anchor shift."""

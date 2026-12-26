@@ -1,4 +1,4 @@
-"""Tests for playing a live source on AirPlay members at the play times the source gives."""
+"""Tests for playing a live source on AirPlay members, with and without play times of its own."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, PlaybackState
+from music_assistant_models.errors import AudioError, PlayerCommandFailed
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.live_timing import LiveTiming
@@ -23,6 +24,9 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_LIVE_LEAD_BUFFERED_MS,
     AIRPLAY_LIVE_LEAD_MS,
     AIRPLAY_LIVE_MEMBER_WRITE_GRACE,
+    AIRPLAY_LIVE_MIN_RESERVE_MS,
+    AIRPLAY_LIVE_SOLO_LEAD_MS,
+    AIRPLAY_MEMBER_WRITE_GRACE,
     AIRPLAY_START_LEAD_MS,
     ClockReadiness,
     StreamingProtocol,
@@ -77,6 +81,7 @@ class _Member:
             accepts_audio=True,
             start_pending=False,
             buffered_route=False,
+            queue_depth_ms=0,
             warm_lead_ms=0,
             flushed_head_unix_ms=0,
             cumulative_shift_seconds=0.0,
@@ -183,6 +188,50 @@ class _Sender:
         return (times[inside] - asked) * 1000
 
 
+class _LineIn:
+    """A live source without play times, which hands over its audio as it comes in."""
+
+    def __init__(self, session: AirPlayStreamSession, *, ppm: float = 0) -> None:
+        self.session = session
+        self.piece = _CHUNK / _RATE * (1 + ppm * 1e-6)
+        # when each piece of 20 ms was handed over, and when the next one comes in
+        self.handed_over: list[float] = []
+        self.next_at = 0.0
+
+    async def play(self, seconds: float) -> AsyncIterator[bytes]:
+        """Yield audio from now or from where it left off, its frames numbered as `_Sender` does."""
+        self.next_at = self.next_at or session_now(self.session)
+        for _ in range(round(seconds * _RATE / _CHUNK)):
+            if (wait := self.next_at - session_now(self.session)) > 0:
+                await asyncio.sleep(wait)
+            self.next_at += self.piece
+            frames = np.ones((_CHUNK, 2), np.float32)
+            first = len(self.handed_over) * _CHUNK
+            frames[:, 0] = np.arange(first, first + _CHUNK)
+            self.handed_over.append(session_now(self.session))
+            yield frames.tobytes()
+
+    async def silence(self, seconds: float) -> AsyncIterator[bytes]:
+        """Yield the silence the server inserts for a source that is quiet."""
+        for _ in range(round(seconds / 0.1)):
+            await asyncio.sleep(0.1)
+            yield bytes(_RATE // 10 * _FRAME_SIZE)
+        self.next_at = 0.0
+
+    def delay_ms(self, frames: np.ndarray, times: np.ndarray) -> np.ndarray:
+        """
+        Return how long after it came in each frame is heard, without those at an edge.
+
+        :param frames: The numbers of the frames that are heard.
+        :param times: The instants they are heard.
+        """
+        inside = (frames >= _EDGE) & (frames < len(self.handed_over) * _CHUNK - _EDGE)
+        piece, frame = np.divmod(frames[inside], _CHUNK)
+        came_in = np.array(self.handed_over)[piece.astype(int)] + frame / _RATE
+        delays: np.ndarray = (times[inside] - came_in) * 1000
+        return delays
+
+
 def _frames(pcm: bytes | bytearray) -> tuple[np.ndarray, np.ndarray]:
     """Return the two channels of PCM audio."""
     left, right = np.frombuffer(bytes(pcm), np.float32).reshape(-1, 2).T.astype(np.float64)
@@ -195,14 +244,18 @@ def session_now(session: AirPlayStreamSession) -> float:
 
 
 @pytest.fixture(autouse=True)
-async def _virtual_time(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
-    """Let the time of the loop, and of the timeline with it, pass without waiting for it."""
-    with virtual_loop_clock():
+async def stall_loop(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Callable[[float], None]]:
+    """
+    Let the time of the loop, and of the timeline with it, pass without waiting for it.
+
+    Yields a function that stalls the loop for the given seconds, as a blocking call does.
+    """
+    with virtual_loop_clock() as advance:
         loop = asyncio.get_running_loop()
         monkeypatch.setattr(
             "music_assistant.helpers.timeline_clock.raw_clock_ns", lambda: round(loop.time() * 1e9)
         )
-        yield
+        yield advance
 
 
 def _make_group(
@@ -606,15 +659,20 @@ async def test_a_source_that_ends_ends_the_stream() -> None:
 @pytest.mark.parametrize(
     ("media_type", "timed"),
     [
-        pytest.param(MediaType.AUDIO_SOURCE, False, id="live_source_without_play_times"),
-        pytest.param(MediaType.TRACK, True, id="queue_music"),
-        pytest.param(MediaType.FLOW_STREAM, True, id="queue_music_in_flow_mode"),
-        pytest.param(MediaType.RADIO, True, id="radio"),
+        pytest.param(media_type, timed, id=f"{media_type.value}-{timed}")
+        for media_type in (
+            MediaType.TRACK,
+            MediaType.FLOW_STREAM,
+            MediaType.RADIO,
+            MediaType.AUDIOBOOK,
+            MediaType.PODCAST_EPISODE,
+        )
+        for timed in (False, True)
     ],
 )
 async def test_anything_else_plays_as_it_arrives(media_type: MediaType, timed: bool) -> None:
     """
-    Only a source with play times starts on silence and has its audio placed.
+    Only a live source starts on silence and has its audio placed.
 
     Any other audio is what the members are started on, on the leads of a queue, and reaches
     them byte for byte.
@@ -643,7 +701,9 @@ async def test_anything_else_plays_as_it_arrives(media_type: MediaType, timed: b
         await asyncio.gather(session._audio_source_task, return_exceptions=True)
         await sender_again.aclose()
 
+    assert session._write_grace == AIRPLAY_MEMBER_WRITE_GRACE
     for member in members:
+        member.player.stream.move_position.assert_not_called()
         assert member.starts[0] / 1000 - began == pytest.approx(
             first_audio_in + AIRPLAY_COLD_GROUP_START_LEAD_MS / 1000, abs=0.01
         )
@@ -688,3 +748,304 @@ async def test_a_member_that_stops_taking_a_live_source_does_not_silence_the_oth
     assert np.diff(times).max() < 1.5 / _RATE
     assert np.abs(sender.lateness_ms(frames, times)).max() < 0.2
     assert min(write_leads) > 0.4
+
+
+@pytest.mark.parametrize(
+    ("members", "buffered", "depths_ms", "lead_ms"),
+    [
+        pytest.param(1, False, [0], AIRPLAY_LIVE_SOLO_LEAD_MS, id="one_member"),
+        pytest.param(2, False, [0, 0], AIRPLAY_LIVE_LEAD_MS, id="group"),
+        pytest.param(1, True, [0], AIRPLAY_LIVE_LEAD_BUFFERED_MS, id="one_buffered_member"),
+        pytest.param(2, True, [0, 0], AIRPLAY_LIVE_LEAD_BUFFERED_MS, id="group_with_a_buffered"),
+        # a depth that is set counts when it is the largest, the automatic one (0) never does
+        pytest.param(2, False, [0, 1500], 1500, id="deeper_buffer"),
+        pytest.param(1, True, [500], AIRPLAY_LIVE_LEAD_BUFFERED_MS, id="buffer_under_the_lead"),
+    ],
+)
+async def test_a_source_without_play_times_is_heard_a_fixed_time_later(
+    members: int, buffered: bool, depths_ms: list[int], lead_ms: int
+) -> None:
+    """It is opened once the members play, and all of it is heard after the same short time."""
+    session, group, _ = _make_group(*[0.3] * members, timed=False)
+    group[-1].player.stream.buffered_route = buffered
+    for member, depth in zip(group, depths_ms, strict=True):
+        member.player.stream.queue_depth_ms = depth
+    line = _LineIn(session)
+    began = session_now(session)
+
+    async with _playing(session, _then_quiet(line.play(5))):
+        await asyncio.sleep(8)
+
+    for member in group:
+        frames, times = member.heard()
+        # the 0.3 s its clock takes, the lead on that and the silence it is started on
+        assert times[0] - began == pytest.approx(max(0.3 + 0.5 + 0.1, lead_ms / 1000), abs=0.01)
+        assert len(frames) == pytest.approx(5 * _RATE, abs=_CHUNK)
+        assert line.delay_ms(frames, times) == pytest.approx(lead_ms, abs=1)
+
+
+@pytest.mark.parametrize(
+    ("depth_ms", "lead_ms"), [(0, AIRPLAY_LIVE_LEAD_MS), (1500, 1500)], ids=["automatic", "deeper"]
+)
+async def test_a_member_that_plays_earlier_has_the_same_reserve(
+    depth_ms: int, lead_ms: int
+) -> None:
+    """The lead counts from when each member itself plays, which a sync adjustment moves."""
+    session, (first, second), _ = _make_group(0.0, 0.0, timed=False)
+    second.player.sync_offset_ms = -300
+    second.player.stream.queue_depth_ms = depth_ms
+    line = _LineIn(session)
+
+    async with _playing(session, _then_quiet(line.play(5))):
+        await asyncio.sleep(9)
+
+    assert line.delay_ms(*second.heard()) == pytest.approx(lead_ms, abs=1)
+    assert line.delay_ms(*first.heard()) == pytest.approx(lead_ms + 300, abs=1)
+
+
+async def test_audio_that_is_late_within_the_reserve_is_heard_without_a_break() -> None:
+    """A source that catches up after a short stall leaves no silence and no extra delay."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    line = _LineIn(session)
+
+    async def _source() -> AsyncGenerator[bytes]:
+        async for chunk in line.play(3):
+            yield chunk
+        await asyncio.sleep(0.14)
+        async for chunk in line.play(3):
+            yield chunk
+        await asyncio.Event().wait()
+
+    async with _playing(session, _source()):
+        await asyncio.sleep(9)
+
+    frames, times = member.heard()
+    assert len(frames) == pytest.approx(6 * _RATE, abs=_CHUNK)
+    assert np.diff(times).max() < 1.5 / _RATE
+    assert line.delay_ms(frames, times)[-1] == pytest.approx(AIRPLAY_LIVE_SOLO_LEAD_MS, abs=1)
+
+
+@pytest.mark.parametrize("earlier_ms", [0, 300])
+@pytest.mark.parametrize(("lost", "silent"), [(0.1, 0), (0.2, 0.2), (2.0, 2.0)])
+async def test_a_source_that_lost_audio_gets_its_reserve_back(
+    lost: float, silent: float, earlier_ms: int, write_leads: list[float]
+) -> None:
+    """Silence brings the delay back as soon as the reserve is too small, and once."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    member.player.sync_offset_ms = -earlier_ms
+    line = _LineIn(session)
+
+    async def _source() -> AsyncGenerator[bytes]:
+        async for chunk in line.play(3):
+            yield chunk
+        line.next_at += lost
+        async for chunk in line.play(3):
+            yield chunk
+        await asyncio.Event().wait()
+
+    async with _playing(session, _source()):
+        await asyncio.sleep(12)
+
+    frames, times = member.heard()
+    assert len(frames) == pytest.approx(6 * _RATE, abs=2 * _EDGE)
+    assert np.diff(times).max() == pytest.approx(silent, abs=0.005)
+    delay = line.delay_ms(frames, times)[-1]
+    kept = AIRPLAY_LIVE_SOLO_LEAD_MS - (0 if silent else lost * 1000)
+    assert delay == pytest.approx(kept, abs=2)
+    assert min(write_leads) * 1000 > AIRPLAY_LIVE_MIN_RESERVE_MS + earlier_ms - 60
+
+
+async def test_audio_that_comes_after_a_stall_of_the_loop_is_heard_whole(
+    stall_loop: Callable[[float], None],
+) -> None:
+    """No silence was fed meanwhile, so the audio itself has to wait for its reserve."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    line = _LineIn(session)
+
+    async def _source() -> AsyncGenerator[bytes]:
+        async for chunk in line.play(3):
+            yield chunk
+        stall_loop(1)
+        line.next_at = session_now(session)
+        async for chunk in line.play(3):
+            yield chunk
+        await asyncio.Event().wait()
+
+    async with _playing(session, _source()):
+        await asyncio.sleep(9)
+
+    frames, times = member.heard()
+    assert len(frames) == pytest.approx(6 * _RATE, abs=2 * _EDGE)
+    off = np.abs(line.delay_ms(frames, times) - AIRPLAY_LIVE_SOLO_LEAD_MS) > 1
+    # only the few frames that the resampler held back during the stall
+    assert np.count_nonzero(off) < 2 * _EDGE
+
+
+async def test_silence_is_left_out_while_the_delay_is_over_the_lead() -> None:
+    """What the server inserted does not add to the delay, and no audio is lost for it."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    line = _LineIn(session)
+
+    async def _source() -> AsyncGenerator[bytes]:
+        async for chunk in line.play(3):
+            yield chunk
+        # audio that is held up for longer than the reserve
+        await asyncio.sleep(0.5)
+        async for chunk in line.play(3):
+            yield chunk
+        async for chunk in line.silence(2):
+            yield chunk
+        async for chunk in line.play(3):
+            yield chunk
+        await asyncio.Event().wait()
+
+    async with _playing(session, _source()):
+        await asyncio.sleep(15)
+
+    frames, times = member.heard()
+    assert len(frames) == pytest.approx(9 * _RATE, abs=2 * _EDGE)
+    delay = line.delay_ms(frames, times)
+    assert delay[5 * _RATE] > AIRPLAY_LIVE_SOLO_LEAD_MS + 400
+    # as far as the blocks ffmpeg reads in allow
+    assert AIRPLAY_LIVE_SOLO_LEAD_MS - 1 < delay[-1] < AIRPLAY_LIVE_SOLO_LEAD_MS + 101
+
+
+@pytest.mark.parametrize("ppm", [-150, 150])
+async def test_the_delay_stays_the_same_when_the_clock_of_the_source_is_off(ppm: float) -> None:
+    """Neither a slow nor a fast source changes the delay, or causes a break."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    line = _LineIn(session, ppm=ppm)
+
+    async with _playing(session, _then_quiet(line.play(300))):
+        await asyncio.sleep(303)
+
+    frames, times = member.heard()
+    off = line.delay_ms(frames, times)[:-_CHUNK] - AIRPLAY_LIVE_SOLO_LEAD_MS
+    # the clock error alone makes 45 ms in this time
+    assert np.abs(off).max() < 11
+    assert np.diff(times).max() < 1.5 / _RATE
+
+
+async def test_the_reserve_is_kept_for_the_audio_that_comes_in_latest(
+    write_leads: list[float],
+) -> None:
+    """A source with jitter gets that much more delay, and not less reserve."""
+    session, _, _ = _make_group(0.0, timed=False)
+    line = _LineIn(session)
+
+    async def _source() -> AsyncGenerator[bytes]:
+        while True:
+            async for chunk in line.play(1.9):
+                yield chunk
+            await asyncio.sleep(0.06)
+
+    async with _playing(session, _source()):
+        await asyncio.sleep(300)
+
+    late = write_leads[len(write_leads) // 2 :]
+    assert min(late) * 1000 == pytest.approx(AIRPLAY_LIVE_SOLO_LEAD_MS, abs=10)
+
+
+async def test_a_seek_of_the_source_is_heard_without_a_break() -> None:
+    """The audio plays on with the same delay, at the new position."""
+    session, members, _ = _make_group(0.0, 0.0, timed=False)
+    line = _LineIn(session)
+
+    async with _playing(session, _then_quiet(line.play(6))):
+        await asyncio.sleep(3)
+        await session.resync_live(120_000)
+        fed = session.seconds_streamed
+        await asyncio.sleep(6)
+
+    for member in members:
+        member.player.stream.flush.assert_not_awaited()
+        frames, times = member.heard()
+        assert len(frames) == pytest.approx(6 * _RATE, abs=_CHUNK)
+        assert np.diff(times).max() < 1.5 / _RATE
+        assert line.delay_ms(frames, times) == pytest.approx(AIRPLAY_LIVE_LEAD_MS, abs=1)
+        # the audio that is fed next is the first at the new position
+        member.player.stream.move_position.assert_called_once()
+        moved = member.player.stream.move_position.call_args.args[0]
+        assert moved == pytest.approx(120 - fed, abs=0.001)
+    # which is what a member that joins later counts from
+    assert session.media.elapsed_time == pytest.approx(120 - fed, abs=0.001)
+
+
+@pytest.mark.parametrize(
+    ("buffered", "depth_ms", "lead_ms", "silent"),
+    [
+        (True, 0, AIRPLAY_LIVE_LEAD_BUFFERED_MS, 0.2),
+        (False, 1500, 1500, 1.0),
+        # not worth a break
+        (False, 500, AIRPLAY_LIVE_LEAD_MS, 0),
+    ],
+)
+async def test_the_delay_follows_the_members_of_the_moment(
+    buffered: bool, depth_ms: int, lead_ms: int, silent: float
+) -> None:
+    """A member that needs more is given it when it joins."""
+    session, (first, second, joiner), _ = _make_group(0.0, 0.0, 0.0, timed=False)
+    session.sync_clients.remove(joiner.player)
+    joiner.player.stream.buffered_route = buffered
+    joiner.player.stream.queue_depth_ms = depth_ms
+    line = _LineIn(session)
+
+    async with _playing(session, _then_quiet(line.play(6))):
+        await asyncio.sleep(3)
+        joiner.open()
+        session.sync_clients.append(joiner.player)
+        await asyncio.sleep(6)
+
+    for member in (first, second):
+        frames, times = member.heard()
+        assert len(frames) == pytest.approx(6 * _RATE, abs=_CHUNK)
+        assert np.diff(times).max() == pytest.approx(silent, abs=0.005)
+        assert line.delay_ms(frames, times)[-1] == pytest.approx(lead_ms, abs=1)
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [
+        (AudioSourceRefusedError("Not the active device"), AudioSourceRefusedError),
+        (AudioError("Failed to acquire the source"), PlayerCommandFailed),
+        (None, PlayerCommandFailed),
+    ],
+)
+async def test_a_source_that_does_not_play_fails_the_start(
+    failure: Exception | None, raised: type[Exception]
+) -> None:
+    """It is only opened once the members play, and the start waits for its answer."""
+    session, (member,), _ = _make_group(0.0, timed=False)
+    member.player.stream.write_audio_eof = AsyncMock()
+
+    async def _source() -> AsyncGenerator[bytes]:
+        await asyncio.sleep(1)
+        if failure:
+            raise failure
+        for chunk in list[bytes]():
+            yield chunk
+
+    with pytest.raises(raised):
+        await session.start(_source())
+
+    member.player.stream.stop.assert_awaited_once_with(force=True)
+    assert not session.sync_clients
+
+
+async def test_a_source_that_takes_over_from_queue_music_has_the_short_delay() -> None:
+    """A warm start plays a live source as its cold start does."""
+    session, (member,), sender = _make_group(0.0, media_type=MediaType.TRACK, timed=False)
+    line = _LineIn(session)
+    live = PlayerMedia(uri="live", media_type=MediaType.AUDIO_SOURCE, source_id="player")
+
+    async with _playing(session, _then_quiet(sender.play(20, lead=0))):
+        await asyncio.sleep(3)
+        assert await session.replace(_then_quiet(line.play(3)), live)
+        assert session._audio_source_task is not None
+        await asyncio.sleep(5)
+        session._audio_source_task.cancel()
+        await asyncio.gather(session._audio_source_task, return_exceptions=True)
+
+    frames, times = member.heard()
+    assert len(frames) == pytest.approx(3 * _RATE, abs=_CHUNK)
+    assert line.delay_ms(frames, times) == pytest.approx(AIRPLAY_LIVE_SOLO_LEAD_MS, abs=1)
