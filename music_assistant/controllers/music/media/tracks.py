@@ -2448,6 +2448,7 @@ class TracksController(MediaControllerBase[Track]):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
             recording_ids=frozenset(

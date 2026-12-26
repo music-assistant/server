@@ -36,6 +36,7 @@ from music_assistant_models.media_items import (
     Audiobook,
     BrowseFolder,
     ItemMapping,
+    MediaItem,
     MediaItemBookmark,
     MediaItemImage,
     MediaItemTranscriptCue,
@@ -2617,7 +2618,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             # provider mapping doesn't match the library item
             return True
         # the item's date_added changed on the provider
-        return bool(prov_item.date_added and library_item.date_added != prov_item.date_added)
+        if prov_item.date_added and library_item.date_added != prov_item.date_added:
+            return True
+        # the item's rating changed on the provider. An item the provider holds no rating for
+        # keeps the stored one, which may be that of another provider
+        stored_rating = (
+            library_item.metadata.rating
+            if isinstance(library_item, MediaItem)
+            else library_item.rating
+        )
+        return prov_item.metadata.rating not in (None, stored_rating)
 
     async def _sync_provider_images(
         self,

@@ -91,6 +91,7 @@ def _make_sonic_item(
     item.genre = None
     item.genres = None
     item.moods = None
+    item.user_rating = None
     item.contributors = None
     item.disc_number = None
     item.starred = False
