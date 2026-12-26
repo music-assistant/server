@@ -33,6 +33,7 @@ from music_assistant_models.media_items import (
     MediaItemType,
     Podcast,
     PodcastEpisode,
+    Radio,
 )
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
@@ -1008,7 +1009,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self.mark_ended(queue.queue_id)
 
     def _update_listening_session(self, queue: PlayerQueue) -> None:
-        """Record the wall-clock time an audiobook or podcast plays for the item's user."""
+        """Record the wall-clock time an audiobook, podcast or radio plays for the item's user."""
         queue_data = self._queue_data[queue.queue_id]
         now = time.time()
         # an offline player can keep reporting that it plays
@@ -1019,8 +1020,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if playing_item and playing_item.queue_item_id not in queue_data.served_item_ids:
             playing_item = None
         media_item = playing_item.media_item if playing_item else None
-        listened_item: Audiobook | Podcast | ItemMapping | None = None
-        if isinstance(media_item, Audiobook):
+        listened_item: Audiobook | Podcast | Radio | ItemMapping | None = None
+        if isinstance(media_item, Audiobook | Radio):
             listened_item = media_item
         elif isinstance(media_item, PodcastEpisode):
             # episodes count for their podcast, so the episodes played in a row form one session
