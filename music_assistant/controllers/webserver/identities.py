@@ -177,8 +177,8 @@ class IdentityManager:
         """
         Set the login_methods of users to the ways each of them can sign in.
 
-        That is "password" for a user who has one, then the provider_id of each linked identity
-        that can sign in, in the order they were linked.
+        That is "password" for a user who has one, then the id clients start a sign-in with for
+        each linked identity that can sign in, in the order they were linked.
 
         :param users: The users to set them on.
         """
@@ -189,12 +189,9 @@ class IdentityManager:
         }
         for identity in await self._get_linked_identities(match):
             user_methods = methods.get(identity.user_id)
-            if (
-                user_methods is not None
-                and identity.provider_id not in user_methods
-                and self._can_sign_in(identity)
-            ):
-                user_methods.append(identity.provider_id)
+            method_id = self._get_sign_in_method_id(identity)
+            if user_methods is not None and method_id and method_id not in user_methods:
+                user_methods.append(method_id)
         for user in users:
             user.login_methods = methods[user.user_id]
 
@@ -220,7 +217,7 @@ class IdentityManager:
             others = (one for one in linked if one.identity_id != identity_id)
             if (
                 keep_last
-                and not any(self._can_sign_in(one) for one in others)
+                and not any(self._get_sign_in_method_id(one) for one in others)
                 and not await self._has_password(user_id)
             ):
                 raise InvalidDataError(
@@ -385,9 +382,9 @@ class IdentityManager:
             created_at=datetime.fromisoformat(row["created_at"]),
         )
 
-    def _can_sign_in(self, identity: UserIdentity) -> bool:
+    def _get_sign_in_method_id(self, identity: UserIdentity) -> str | None:
         """
-        Return whether a linked identity can sign its user in.
+        Return the id clients start a sign-in with a linked identity with, None if it can not.
 
         :param identity: The linked identity.
         """
@@ -396,8 +393,8 @@ class IdentityManager:
             and self._auth.mass.running_as_hass_addon
         ):
             # the add-on signs a Home Assistant account in without an auth provider
-            return True
-        return self._auth.get_sign_in_label(identity.provider_id) is not None
+            return AuthProviderType.HOME_ASSISTANT.value
+        return self._auth.get_sign_in_method_id(identity.provider_id)
 
     async def _has_password(self, user_id: str) -> bool:
         """

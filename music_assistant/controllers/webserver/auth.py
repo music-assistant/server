@@ -366,8 +366,8 @@ class AuthenticationManager:
         """
         Get user by ID (requires the users.read scope).
 
-        The login_methods are the ways the user can sign in: "password", and the provider_id of
-        each linked identity whose sign-in method is available.
+        The login_methods are the ways the user can sign in: "password", and for each linked
+        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
 
         :param user_id: The user ID.
         :return: User object or None if not found.
@@ -972,8 +972,8 @@ class AuthenticationManager:
         Get all users (requires the users.read scope).
 
         The Home Assistant system user is listed as well, with the service role. The
-        login_methods of a user are the ways it can sign in: "password", and the provider_id of
-        each linked identity whose sign-in method is available.
+        login_methods of a user are the ways it can sign in: "password", and for each linked
+        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
 
         :return: List of user objects.
         """
@@ -993,8 +993,9 @@ class AuthenticationManager:
         :param new_role: The id of the (builtin or custom) role to assign.
         :param admin_user: The user performing the action.
         :raises InvalidDataError: If the role does not exist, if the user is the last enabled
-            administrator, or if the user owns music sources and the new role can not own a
-            music source (it lacks the config.providers.own scope).
+            administrator, if the user owns music sources and the new role can not own a
+            music source (it lacks the config.providers.own scope), or if the user can only be
+            found by its email address and that does not sign in a user with the new role.
         """
         if not has_scope(admin_user, Scope.USERS_MANAGE):
             return False
@@ -1007,17 +1008,11 @@ class AuthenticationManager:
         old_role = user_row["role"]
         if new_role == old_role:
             return True
-        # config.providers.own is the scope a member needs to manage the sources it owns. A user
-        # that owns one is not given a role without it, or it would keep the source with no way
-        # left to manage it.
         user_with_new_role = replace(_user_from_row(user_row), role=new_role)
-        if not has_scope(user_with_new_role, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(
-            self.mass, user_with_new_role
-        ):
-            raise InvalidDataError(
-                "This role can not own a music source.",
-                translation_key="role_can_not_own_music_sources",
-            )
+        self._ensure_can_own_its_music_sources(user_with_new_role)
+        await self.identities.fill_login_methods([user_with_new_role])
+        if not user_with_new_role.login_methods:
+            _ensure_role_signs_in_by_email(new_role)
         async with self._last_admin_lock:
             await self._ensure_not_last_admin(user_row)
             await self.database.update(
@@ -1140,10 +1135,18 @@ class AuthenticationManager:
         :param provider_id: The instance id of the auth provider, or the id clients start a
             sign-in with.
         """
-        provider = self._get_auth_provider_by_instance_id(provider_id) or self._get_auth_provider(
-            provider_id
-        )
+        provider = self._get_linked_auth_provider(provider_id)
         return provider.sign_in_label if provider else None
+
+    def get_sign_in_method_id(self, provider_id: str) -> str | None:
+        """
+        Return the id clients start a sign-in with at an auth provider, None if it is not loaded.
+
+        :param provider_id: The instance id of the auth provider, or the id clients start a
+            sign-in with.
+        """
+        provider = self._get_linked_auth_provider(provider_id)
+        return provider.sign_in_method_id if provider else None
 
     def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
         """
@@ -1674,7 +1677,12 @@ class AuthenticationManager:
             await self._ensure_valid_email(email)
 
         if password is None:
-            _ensure_can_sign_in_by_email(role, email)
+            _ensure_role_signs_in_by_email(role)
+            if not email:
+                raise InvalidDataError(
+                    "A user without a password needs an email address",
+                    translation_key="email_or_password_required",
+                )
             user = await self.create_user(
                 username,
                 role=role,
@@ -2071,16 +2079,26 @@ class AuthenticationManager:
             raise InsufficientPermissions(
                 "The users.manage scope is required to set an email address"
             )
+        if role and not may_manage_users:
+            raise InsufficientPermissions("The users.manage scope is required to update user roles")
+        if player_filter is not None and not may_manage_users:
+            raise InsufficientPermissions(
+                "The users.manage scope is required to update player filters"
+            )
+        if role:
+            self._ensure_role_exists(role)
+            self._ensure_can_own_its_music_sources(replace(target_user, role=role))
         if email and (normalized_email := _normalize_email(email)):
             await self._ensure_valid_email(normalized_email, target_user.user_id)
 
-        # Update role (requires the users.manage scope)
-        if role:
-            if not may_manage_users:
-                raise InsufficientPermissions(
-                    "The users.manage scope is required to update user roles"
-                )
+        # The first write, so a missing or wrong current password leaves everything as it was
+        if password:
+            target_user = await self._update_profile_password(
+                target_user, password, current_password, current_user_obj
+            )
 
+        # Update role
+        if role:
             success = await self.update_user_role(target_user.user_id, role, current_user_obj)
             if not success:
                 raise InvalidDataError("Failed to update role")
@@ -2090,12 +2108,6 @@ class AuthenticationManager:
             if not refreshed_user:
                 raise InvalidDataError("Failed to refresh user after role update")
             target_user = refreshed_user
-
-        # Before the other profile fields, so a wrong current password leaves those as they were
-        if password:
-            target_user = await self._update_profile_password(
-                target_user, password, current_password, current_user_obj
-            )
 
         # Update basic profile fields
         if (
@@ -2119,12 +2131,8 @@ class AuthenticationManager:
         if preferences is not None:
             target_user = await self.update_user_preferences(target_user, preferences)
 
-        # Update player_filter (requires the users.manage scope)
+        # Update player_filter
         if player_filter is not None:
-            if not may_manage_users:
-                raise InsufficientPermissions(
-                    "The users.manage scope is required to update player filters"
-                )
             target_user = await self.update_user_filters(target_user, player_filter)
 
         return with_derived_provider_filter(self.mass, target_user)
@@ -2191,6 +2199,8 @@ class AuthenticationManager:
             "user_auth_providers", {"user_id": user_id, "provider_type": provider_type}
         )
         await self.database.commit()
+        if user := await self.get_user(user_id):
+            self.webserver.update_active_user(user)
 
         self.logger.info(
             "Auth provider '%s' unlinked from user (user_id=%s)",
@@ -2390,9 +2400,9 @@ class AuthenticationManager:
             if throttled := await self._check_join_code_rate_limit(rate_limit_key):
                 return throttled
 
-            token = await self._exchange_join_code(code)
+            exchanged = await self._exchange_join_code(code)
 
-            if not token:
+            if not exchanged:
                 await self._join_code_rate_limiter.record_failed_attempt(rate_limit_key)
                 await self._join_code_global_rate_limiter.record_failed_attempt(
                     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY
@@ -2404,20 +2414,17 @@ class AuthenticationManager:
             if key_is_exclusive:
                 await self._join_code_rate_limiter.clear_attempts(rate_limit_key)
 
-        # Decode token to get user info
-        try:
-            payload = self.jwt_helper.decode_token(token)
-            return {
-                "success": True,
-                "access_token": token,
-                "user": {
-                    "user_id": payload.get("sub"),
-                    "username": payload.get("username"),
-                    "role": payload.get("role"),
-                },
-            }
-        except pyjwt.InvalidTokenError:
-            return AuthFailure("Failed to create access token")
+        token, user = exchanged
+        return {
+            "success": True,
+            "access_token": token,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "role": user.role,
+                "has_password": user.has_password,
+            },
+        }
 
     @api_command("auth/join_codes", required_scope=Scope.USERS_MANAGE)
     async def list_join_codes(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -2764,6 +2771,17 @@ class AuthenticationManager:
         """
         return next((p for p in self._get_auth_providers() if p.instance_id == instance_id), None)
 
+    def _get_linked_auth_provider(self, provider_id: str) -> AuthProvider | None:
+        """
+        Return the loaded auth provider of a linked identity, if any.
+
+        :param provider_id: The provider_id of the identity: the instance id of the auth
+            provider, or the id clients start a sign-in with.
+        """
+        return self._get_auth_provider_by_instance_id(provider_id) or self._get_auth_provider(
+            provider_id
+        )
+
     async def _complete_redirect_sign_in(
         self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
     ) -> User:
@@ -2979,6 +2997,21 @@ class AuthenticationManager:
         """Raise when neither a builtin nor a custom role has the given id."""
         if role_id not in ROLE_SCOPES and role_id not in self._custom_roles:
             raise InvalidDataError(f"Unknown role: {role_id}", translation_key="role_not_found")
+
+    def _ensure_can_own_its_music_sources(self, user: User) -> None:
+        """
+        Raise when a user owns music sources that its role can not own.
+
+        :param user: The user, with the role it has or is about to get.
+        """
+        # config.providers.own is the scope a member needs to manage the sources it owns. A user
+        # that owns one is not given a role without it, or it would keep the source with no way
+        # left to manage it.
+        if not has_scope(user, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(self.mass, user):
+            raise InvalidDataError(
+                "This role can not own a music source.",
+                translation_key="role_can_not_own_music_sources",
+            )
 
     def _validate_role_name(self, name: str, role_id: str | None = None) -> str:
         """
@@ -3262,14 +3295,14 @@ class AuthenticationManager:
             )
         return None
 
-    async def _exchange_join_code(self, code: str) -> str | None:
+    async def _exchange_join_code(self, code: str) -> tuple[str, User] | None:
         """
         Exchange a join code for a JWT access token.
 
         The token is created for the user associated with the join code.
 
         :param code: The short join code.
-        :return: JWT token string if valid, None otherwise.
+        :return: The JWT token and the user it signs in if the code is valid, None otherwise.
         """
         now = utc()
 
@@ -3312,7 +3345,7 @@ class AuthenticationManager:
             "Join code exchanged for token (user=%s)",
             user.username,
         )
-        return token
+        return token, user
 
     async def _cleanup_expired_join_codes(self) -> None:
         """Delete expired and exhausted join codes from the database."""
@@ -3508,24 +3541,17 @@ def _refuse_system_user(username: str) -> None:
         )
 
 
-def _ensure_can_sign_in_by_email(role: str, email: str | None) -> None:
+def _ensure_role_signs_in_by_email(role: str) -> None:
     """
-    Raise when a new user without a password could never sign in.
+    Raise when a user with the given role is never found by its email address at a sign-in.
 
-    :param role: The id of the role of the user.
-    :param email: The email address of the user, if any.
-    :raises InvalidDataError: If an email address does not sign in a user with the role, or the
-        user has none.
+    :param role: The id of the role.
+    :raises InvalidDataError: If an email address does not sign in a user with the role.
     """
     if role == UserRole.ADMIN or role in IDENTITY_FREE_ROLES:
         raise InvalidDataError(
-            "A user with this role can not be created without a password",
+            "A user with this role can not sign in without a password",
             translation_key="role_requires_password",
-        )
-    if not email:
-        raise InvalidDataError(
-            "A user without a password needs an email address",
-            translation_key="email_or_password_required",
         )
 
 

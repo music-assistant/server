@@ -771,6 +771,45 @@ async def test_a_user_that_could_never_sign_in_is_not_created(
     assert await auth_manager.list_users() == []
 
 
+@pytest.mark.parametrize("role", [UserRole.ADMIN, UserRole.GUEST, UserRole.SERVICE])
+async def test_a_role_that_no_email_address_signs_in_needs_another_way_in(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant, role: UserRole
+) -> None:
+    """
+    A user gets such a role with a password or an identity that can sign in, not without.
+
+    :param role: The role to give to the user.
+    """
+    admin = await auth_manager.create_user_with_api("root", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+    by_email, linked, with_password, gets_password = [
+        await auth_manager.create_user_with_api(name, password, email=f"{name}@example.com")
+        for name, password in (
+            ("by_email", None),
+            ("linked", None),
+            ("with_password", "password123"),
+            ("gets_password", None),
+        )
+    ]
+    await _link(auth_manager, linked, "oidc")
+
+    # the auth provider of the linked identity is not loaded yet
+    for user in (by_email, linked):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.update_user_profile(user_id=user.user_id, role=role)
+        assert excinfo.value.translation_key == "role_requires_password"
+        stored = await auth_manager.get_user(user.user_id)
+        assert stored is not None
+        assert stored.role == UserRole.USER
+
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    for user, password in ((linked, None), (with_password, None), (gets_password, "password123")):
+        updated = await auth_manager.update_user_profile(
+            user_id=user.user_id, role=role, password=password
+        )
+        assert updated.role == role
+
+
 async def test_an_empty_password_creates_no_user(auth_manager: AuthenticationManager) -> None:
     """An empty password is a password that is too short, not a user without one."""
     with pytest.raises(InvalidDataError, match="at least 8 characters"):

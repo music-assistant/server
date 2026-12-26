@@ -373,18 +373,21 @@ provider only:
 - It needs an email address (`email_or_password_required`): the first sign-in for which an identity
   provider verified that address is linked to the user (step 2 above), later ones find the identity
 - An administrator, a guest and a service account are never found by their email address, so none
-  of them is created without a password (`role_requires_password`)
+  of them is created without a password (`role_requires_password`). A role change follows the same
+  rule: a user gets one of these roles only when it has a password or a linked identity that can
+  sign in
 - The user can set a password later, and an administrator can set one for it (`auth/user/update`)
 
-`User.login_methods` lists the ways a user can sign in: `password`, then the `provider_id` of each
-linked identity whose auth provider is loaded, by the same rule as the last way in below. It is
+`User.login_methods` lists the ways a user can sign in: `password`, then for each linked identity
+whose auth provider is loaded, by the same rule as the last way in below, the id a client starts
+the sign-in with (`AuthProvider.sign_in_method_id`, the `provider_id` in `auth/providers`). It is
 only filled by `auth/user` and `auth/users`.
 
 **Changing a password.** Users who have a password, administrators included, pass it as
 `current_password` when they change it for themselves with `auth/user/update`; without it or with a
-wrong one the change is refused (`current_password_required`, `current_password_incorrect`). Wrong
-ones are throttled per user like failed logins are per username. A caller with the `users.manage`
-scope sets the password of another user without it.
+wrong one the change is refused (`current_password_required`, `current_password_incorrect`) and
+nothing else in the same call is changed. Wrong ones are throttled per user like failed logins are
+per username. A caller with the `users.manage` scope sets the password of another user without it.
 
 **Listing and unlinking.** `auth/user/identities` lists what a user signs in with next to a
 password: its rows in `user_identities` and its Home Assistant links in one shape
