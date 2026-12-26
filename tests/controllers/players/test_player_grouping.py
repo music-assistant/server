@@ -596,6 +596,7 @@ class _PowerableProtocol(MockProtocol):
         self._cache.clear()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 class TestGroupAndMemberLockOrder:
     """
     A command on a group member takes the group's lock before the member's own.
