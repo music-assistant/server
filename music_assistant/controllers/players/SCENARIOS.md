@@ -1550,15 +1550,25 @@ after the queue shows its last track change nothing: the last track plays.
 
 ### BUSY-17 · A pause or a stop right after a Next halts on the track of that Next
 
-Den takes a few seconds to start a track. The user presses Next once or twice and then pauses or
-stops Den, before the track the queue shows plays. Den is halted at once, the queue stays on that
-track, and nothing starts by itself. A play after that starts that track from its beginning. When
-Den did not play before the Next, it is halted as soon as it reports that the track plays.
+Den takes a few seconds to start a track. The user presses Next, perhaps another Next or a Previous
+right after it, and then pauses or stops Den, before the track the queue shows plays. Den is halted
+at once, the queue stays on that track, and nothing starts by itself. A play after that starts that
+track from its beginning. When Den did not play before the Next, it is halted as soon as it reports
+that the track plays.
 
 - End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
 - Proven by:
   - `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
   - `test_commands.py::test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next`
+
+### BUSY-18 · A play while a paused speaker starts a Next plays the track of that Next
+
+Den is paused and takes a few seconds to start a track. The user presses Next and, while Den starts
+that track, play, resume or a position in the track. Den plays the track of the Next, from that
+position for the last one, and is not unpaused on the track before it.
+
+- End-to-end: **yes**. Send the play within a second of the Next.
+- Proven by: `test_commands.py::test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track`
 
 ## What a stopped player keeps for a moment
 
@@ -2519,7 +2529,8 @@ start-up time run in the same way.
 
 As in GROUP-40: Downstairs does not play, and a next has switched Den's plug on and waits. The
 user stops Downstairs, pauses it or powers it off: nothing starts, also not when Den has started
-up. Den's plug stays on, and the server logs nothing above the debug level for it. A seek or a
+up. Den's plug stays on, and the server logs nothing above the debug level for it. A play after the
+stop or the pause starts the track of the next from its beginning. A seek or a
 skip that waits is ended by a stop the same way and fails as called off; a skip that was called
 off does not add to a later one.
 

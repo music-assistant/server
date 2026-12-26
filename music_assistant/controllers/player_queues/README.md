@@ -354,8 +354,8 @@ before it, rather than wait for a slow player to get through it. A stop and a pa
 off, also while its item starts: the queue halts at the start of that item, and as its player still
 plays the item before it, or nothing, such a pause is always a stop that stands in for one. Only a
 start on a player that reports to be idle is waited for first, as a stop could pass it by. Media
-that starts to play drops a step that did not start its item yet; media that is only enqueued
-(*add*, *next*, *replace next*) leaves it in place.
+that starts to play, a play and a seek take the place of a step: they cancel it and act on the item
+it moved to. Media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue

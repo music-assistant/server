@@ -3203,20 +3203,22 @@ class PlayerQueuesController(
         ):
             # a player that does not report its start yet may skip a stop, so that one waits
             return
-        queue_data.step = QueueStep.WAITING
+        queue_data.step = None
         self.mass.cancel_timer(task_id)
         self.mass.cancel_task(task_id)
+        queue_data.queue.resume_pos = 0
         queue_data.queue.elapsed_time = 0
         queue_data.queue.elapsed_time_last_updated = time.time()
+        self._move_position_in_item(queue_data, 0)
 
     def _drop_pending_step(self, queue_id: str) -> None:
         """
         Drop a step within a queue (next, previous) that has not played its item yet.
 
         What starts playback on the queue takes the place of such a step: its debounce and
-        its move to the item are cancelled. A wait of that move for the switched-off members
-        of a group player goes on. A user who may not use the player of the queue drops
-        nothing.
+        its move to the item are cancelled, while the queue stays on that item. A wait of that
+        move for the switched-off members of a group player goes on. A user who may not use
+        the player of the queue drops nothing.
 
         :param queue_id: The queue the step was asked for.
         """
@@ -3242,6 +3244,7 @@ class PlayerQueuesController(
             (queue := self.get(queue_id))
             and queue.active
             and queue.state == PlaybackState.PAUSED
+            and not self._queue_data[queue_id].transitioning
             and not self.has_lost_paused_stream(queue_id)
         ):
             # forward the actual play/unpause command to the player,
@@ -3719,6 +3722,8 @@ class PlayerQueuesController(
         # we set a flag to notify the update logic that we're transitioning to a new track
         self._set_transitioning(queue_id, True)
         queue_data = self._queue_data[queue_id]
+        # the start of the step (next, previous) that plays its item here, None for any other play
+        step = queue_data.step
         play_action = ExitStack()
         try:
             play_action.enter_context(self._own_play_action(queue_id))
@@ -3805,8 +3810,8 @@ class PlayerQueuesController(
                 queue.current_item = queue_item
                 self.signal_update(queue_id)
         finally:
-            if queue_data.step != QueueStep.WAITING:
-                # the transition goes on for a further step that took the place of this one
+            if queue_data.step is step:
+                # otherwise the transition goes on for what took the place of this step
                 self._set_transitioning(queue_id, False)
             play_action.close()
 

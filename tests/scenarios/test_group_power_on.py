@@ -1078,7 +1078,8 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     The group played on Kitchen and Office, without Den, and is stopped. A next switches
     Den's plug on and waits. The user stops the group, pauses it or powers it off: nothing
     starts, also not when Den has started up, the plug stays on, and nothing is logged
-    above the debug level.
+    above the debug level. The track of the next is still to start: a play starts it from its
+    beginning, not from where the track before it was stopped.
 
     :param call_off: The command the group gets while the next waits.
     """
@@ -1086,6 +1087,7 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     if call_off == "power off":
         await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
     plug = await _play_without_den(scenario, group, group_id, speakers[2])
+    await scenario.advance(7)
     await _stop(scenario, group_id)
     for speaker in speakers:
         speaker.commands.clear()
@@ -1118,6 +1120,17 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     assert queue is not None
     assert queue.current_index == 1
     assert plug.commands == [True]
+
+    if call_off == "power off":
+        return
+    play = await scenario.command(players.cmd_play(group_id))
+    await scenario.advance(5)
+    await play
+    assert queue.current_index == 1
+    assert queue.current_item is not None
+    assert queue.current_item.streamdetails is not None
+    assert queue.current_item.streamdetails.seek_position == 0
+    await _stop(scenario, group_id)
 
 
 @pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
