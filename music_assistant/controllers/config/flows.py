@@ -12,9 +12,13 @@ from uuid import uuid4
 
 from aiohttp import (
     ClientConnectionError,
+    ClientConnectorCertificateError,
+    ClientConnectorError,
+    ClientConnectorSSLError,
     ClientError,
     ClientResponseError,
-    ClientSSLError,
+    InvalidURL,
+    NonHttpUrlClientError,
 )
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -1047,32 +1051,41 @@ def _provider_setup_error(
 ) -> SetupFlowError:
     """Return the setup error for a failed load, saying what to check when its server is the cause."""
     flow_error = _setup_flow_error(err)
-    has_own_text = flow_error.translation_owner is not None or (
+    if flow_error.translation_owner is not None or (
         flow_error.translation_key != getattr(type(err), "translation_key", None)
-    )
-    # without an address from the user the other side is an online service, not their own server
-    address_entered = any(
-        isinstance(value, str) and value.startswith(("http://", "https://"))
-        for value in (session.context.setup_data | values).values()
-    )
-    if has_own_text or not address_entered:
+    ):
+        # the provider has a text of its own for this
         return flow_error
     cause: BaseException | None = err
     while cause is not None and not isinstance(cause, ClientError | TimeoutError):
         cause = cause.__cause__
-    if isinstance(cause, ClientResponseError):
-        # these say something about the account, not about the address
-        if cause.status in (401, 403, 429):
-            return flow_error
-        flow_error.translation_key = "server_unexpected_answer"
-        # the full error holds the requested url, which can carry credentials
-        reason = f"HTTP {cause.status} {cause.message}"
-    elif isinstance(cause, ClientConnectionError | TimeoutError) and not isinstance(
-        cause, ClientSSLError
-    ):
-        flow_error.translation_key = "server_not_responding"
-        reason = str(cause) or cause.__class__.__name__
-    else:
+    if cause is None or not (translation_key := _server_error_key(cause)):
         return flow_error
-    LOGGER.warning("Setup of %s failed: %s", session.context.domain, reason)
+    # without an address from the user the other side is an online service, not their own server
+    if translation_key != "server_address_invalid" and not any(
+        isinstance(value, str) and value.startswith(("http://", "https://"))
+        for value in (session.context.setup_data | values).values()
+    ):
+        return flow_error
+    flow_error.translation_key = translation_key
+    # other errors hold the requested url, which can carry credentials
+    details = str(cause) if isinstance(cause, ClientConnectorError) else cause.__class__.__name__
+    LOGGER.warning("Setup of %s failed: %s (%s)", session.context.domain, translation_key, details)
     return flow_error
+
+
+def _server_error_key(err: ClientError | TimeoutError) -> str | None:
+    """Return the translation key that says what to check for a failed request, if there is one."""
+    match err:
+        case InvalidURL() | NonHttpUrlClientError():
+            return "server_address_invalid"
+        case ClientConnectorCertificateError():
+            return None
+        case ClientConnectorSSLError():
+            return "server_secure_connection_failed"
+        case ClientConnectionError() | TimeoutError():
+            return "server_not_responding"
+        # the other statuses are about the account, not about the address
+        case ClientResponseError(status=status) if status not in (401, 403, 429):
+            return "server_unexpected_answer"
+    return None

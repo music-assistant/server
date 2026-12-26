@@ -15,7 +15,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from aiohttp import ClientConnectorError, ClientConnectorSSLError, ClientResponseError, RequestInfo
+from aiohttp import (
+    ClientConnectorCertificateError,
+    ClientConnectorError,
+    ClientConnectorSSLError,
+    ClientResponseError,
+    ClientSession,
+    RequestInfo,
+)
 from aiohttp.test_utils import make_mocked_request
 from multidict import CIMultiDict, CIMultiDictProxy
 from music_assistant_models.auth import Scope, User, UserRole
@@ -691,7 +698,12 @@ def _caused_by(error: Exception, cause: Exception) -> Exception:
             _caused_by(LoginFailed("x"), _http_error(401)), "login_failed", id="wrong password"
         ),
         pytest.param(
-            _connect_error(ClientConnectorSSLError), None, id="secure connection not possible"
+            _connect_error(ClientConnectorSSLError),
+            "server_secure_connection_failed",
+            id="https on a server without it",
+        ),
+        pytest.param(
+            _connect_error(ClientConnectorCertificateError), None, id="certificate not trusted"
         ),
         pytest.param(
             _caused_by(LoginFailed("x", translation_key="connect_failed"), _connect_error()),
@@ -729,7 +741,32 @@ async def test_failed_server_connection_says_what_to_check(
     assert abort_step.type == FlowStepType.ABORT
     reason = abort_step.reason_translation
     assert (reason.key if reason else None) == translation_key
+    replaced = str(translation_key).startswith("server_")
+    assert (f"Setup of {FAKE_DOMAIN} failed: {translation_key}" in caplog.text) == replaced
     assert "secret-token" not in caplog.text
+
+
+@pytest.mark.parametrize("address", ["192.168.1.4", "192.168.1.4:8096", "jellyfin:8096"])
+async def test_address_without_scheme_asks_for_full_address(
+    flow_mass: MusicAssistant, address: str
+) -> None:
+    """An address without http:// or https:// gets a text that asks for the full address."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    async def load_provider_config(*_args: object) -> None:
+        async with ClientSession() as http_session:
+            await http_session.get(f"{address}/login")
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", load_provider_config),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(step.flow_id, {"url": address})
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "server_address_invalid"
 
 
 async def test_failed_connection_to_online_service_keeps_its_error(
