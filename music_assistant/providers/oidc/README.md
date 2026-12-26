@@ -47,15 +47,17 @@ the [webserver README](../../controllers/webserver/README.md)). In short:
 2. Else the user whose email address the identity provider gave as verified. An administrator
    stores that address for the user. The identity is linked from then on. A user who is already
    linked to another account at the same identity provider is not matched: the sign-in fails with
-   `login_email_linked_elsewhere`. Neither is an administrator, who links the sign-in with the test
-   of the setup: until then it fails with `login_admin_not_linked`.
+   `login_email_linked_elsewhere`. Neither is an administrator, who links the sign-in in their
+   profile or with the test of the setup: until then it fails with `login_admin_not_linked`.
 3. Else a new user, when `create_users` is on. Its role is that of the first entry of
    `role_mapping` whose group the identity is in, else `default_role`.
 4. Else nobody: the sign-in fails with `login_no_account`.
 
 A username never links, and a disabled user is refused. The role mapping counts when the user is
 created; later sign-ins do not change the role. A user who is signed in links a sign-in to their own
-account by starting it with the purpose `link`, which only the remote app offers.
+account by starting it with the purpose `link`. The profile of the web app offers that on a direct
+connection to a secure address (https or localhost). Through the remote app it only links a Home
+Assistant account.
 
 An entry of `role_mapping` is `group=role`. The role is the name of a role (`Administrator`,
 `User`, or a custom role; case does not matter) or its id; the part after the last `=` is the
@@ -179,8 +181,9 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   user, let the user link the sign-in, or turn `create_users` on. The test of a reconfigure shows
   whether the identity provider sends `email_verified`.
 - **"An administrator account has your email address"**: that administrator has to link the
-  sign-in. Sign in to Music Assistant another way as that administrator, reconfigure the provider,
-  test the sign-in and link it to your account.
+  sign-in. Sign in to Music Assistant another way as that administrator. Then link the sign-in in
+  your profile, on a secure address (https or localhost), or reconfigure the provider, test the
+  sign-in and link it to your account, which works on any address.
 - **"The Music Assistant account with your email address already belongs to another account"**: the
   user is linked to another account (`sub`) at this identity provider, for example one that was
   deleted and created again there. The log names the user.

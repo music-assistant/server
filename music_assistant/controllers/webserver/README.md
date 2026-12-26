@@ -347,7 +347,7 @@ first of these that applies:
    already has another identity of the same issuer, the sign-in is refused with
    `login_email_linked_elsewhere` and the log names the user. An administrator is never linked by
    email address: the sign-in is refused with `login_admin_not_linked` until the administrator
-   linked it, which the test in the setup flow of a provider offers
+   linked it, in the profile of the web app or with the test in the setup flow of the provider
 3. **New user**: when the provider creates users (`AuthProvider.provisioning`), a user is created
    and linked. Its username is the one of the identity, else the part of the email address before
    the `@`, else `user`; a name that is taken gets `-2` to `-9`, then a random suffix. Its role is
