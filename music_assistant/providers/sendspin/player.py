@@ -138,6 +138,7 @@ from .constants import (
     CONF_PAIRING_PIN,
     CONF_PAIRING_TOKEN,
     CONF_SENDSPIN_STATIC_DELAY,
+    CONF_SMOOTH_TRANSITIONS,
     CONF_SOURCE_AUTOSTART_TARGET,
     CONF_SOURCE_INPUT_ACTION,
     CONF_SOURCE_INPUT_DECLINED,
@@ -203,6 +204,14 @@ _OUTPUT_DELAY_COMMANDS = frozenset({PlayerCommand.SET_OUTPUT_DELAY, PlayerComman
 # A crossfade is mixed at one sample rate before it reaches a Sendspin client.
 _CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN = ConfigEntry.from_dict(
     {**CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.to_dict(), "hidden": True}
+)
+
+# A group follows the setting of the player whose session plays for it.
+CONF_ENTRY_SMOOTH_TRANSITIONS = ConfigEntry(
+    key=CONF_SMOOTH_TRANSITIONS,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=True,
+    required=False,
 )
 
 # Player types that can render a line-in, so groups and pairs stay selectable.
@@ -1745,8 +1754,9 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         Silence the player while what it plays is paused, ready for a play_media to play on.
 
-        The group stream ends as on a stop, while bridged players keep the connection to
-        their device for the resume.
+        The audio fades out first, where the players of the group can take that. The group
+        stream then ends as on a stop, while bridged players keep the connection to their
+        device for the resume.
         """
         self.logger.debug("Received HOLD command on player %s", self.display_name)
         await self._stop_playback(hold=True)
@@ -2411,6 +2421,7 @@ class SendspinPlayer(SendspinBasePlayer):
             quality_entry.hidden = isinstance(player_role, BridgePlayerRole)
             entries.append(quality_entry)
         entries.append(_CROSSFADE_DIFFERENT_SAMPLE_RATES_HIDDEN)
+        entries.append(CONF_ENTRY_SMOOTH_TRANSITIONS)
 
         if self.supports_static_delay:
             entries.append(
@@ -2714,7 +2725,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         End the group stream and the playback session.
 
-        :param hold: The stop stands in for a pause: bridges are told to hold instead of stop.
+        :param hold: The stop stands in for a pause: the audio fades out first, and bridges
+            are told to hold instead of stop.
         """
         # A new item scheduled for its first audio is not shown yet: the group stop below
         # freezes what is in effect (the previous item) and drops the scheduled one.
@@ -2739,6 +2751,12 @@ class SendspinPlayer(SendspinBasePlayer):
                 self._last_beat_anchor_us = None
                 if (visualizer_role := self._visualizer_role) is not None:
                     visualizer_role.clear_beat_schedule()
+        if hold:
+            generation = self._play_generation
+            await self.playback_session.fade_out()
+            if generation != self._play_generation:
+                # played, stopped or regrouped during the fade, which took the playback over
+                return
         # group.stop() snapshots the live position, which it can only do while the push
         # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
         # goes in finally so a failing group stop can't strand the session, and nothing

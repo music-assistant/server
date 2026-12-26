@@ -345,6 +345,22 @@ clip as a stream.
   source that stalls moves both. A stop, a seek or new media ends the playback and the
   overlay with it; the volume is put back.
 
+## Pausing
+
+A pause fades the music out over one second before the group stream ends, when the
+"Smooth transitions" setting is on (the default). `PauseFade` (`pause_fade.py`) takes the
+place of an announcement overlay: the session cuts the audio sent ahead at the first chunk
+the players can still take anew, as for an announcement, and commits it again faded out to
+silence. The player shows the pause at once and the session publishes no position during the
+fade, so the player keeps showing where it paused. The pause returns once the fade played out,
+at most 5 seconds later; a play, a stop or a regroup during the fade takes the playback over.
+
+The pause cuts the audio as a stop does when the setting is off on the player whose session
+plays (for a group: its leader), when a player of the group takes no timed clear (a
+squeezelite or Chromecast bridge, a client on a wire from before spec #177), when the fade
+would start more than 2 seconds after the pause, while an announcement is mixed in, and for
+a live source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
+
 ## Files
 
 | File | Description |
@@ -354,6 +370,7 @@ clip as a stream.
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
+| `pause_fade.py` | The fade out of a pause, placed in the session audio like an announcement |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |

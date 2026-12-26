@@ -2949,6 +2949,8 @@
   "provider.sendspin.config_entries.sendspin_static_delay.description": "Offset in milliseconds to keep this player in sync with other players. Increase if audio plays too late, for example to compensate for latency from an amp, active speakers, or the OS.",
   "provider.sendspin.config_entries.sendspin_static_delay.label": "Static playback delay (ms)",
   "provider.sendspin.config_entries.sendspin_static_delay_disconnected.label": "You can adjust the playback delay again once this device is back.",
+  "provider.sendspin.config_entries.smooth_transitions.description": "Fade the music out when you pause, instead of cutting it off.",
+  "provider.sendspin.config_entries.smooth_transitions.label": "Smooth transitions",
   "provider.sendspin.config_entries.source_autostart_target.description": "Where this device's line-in plays automatically when a signal is detected. Requires the device to report signal presence.",
   "provider.sendspin.config_entries.source_autostart_target.label": "Automatically play line-in on",
   "provider.sendspin.config_entries.source_autostart_target.options.off": "Off",

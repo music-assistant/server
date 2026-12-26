@@ -44,6 +44,9 @@ DEFAULT_SENDSPIN_STATIC_DELAY = 0
 MIN_SENDSPIN_STATIC_DELAY = 0
 MAX_SENDSPIN_STATIC_DELAY = 5000
 
+# whether the music fades out on a pause instead of being cut off
+CONF_SMOOTH_TRANSITIONS = "smooth_transitions"
+
 CONF_ALLOW_LEGACY_CLIENTS = "allow_legacy_clients"
 
 DEFAULT_SERVER_PORT = 8927
