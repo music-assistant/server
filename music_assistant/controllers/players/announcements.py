@@ -44,6 +44,7 @@ from music_assistant.constants import (
     CONF_PRE_ANNOUNCE_CHIME_URL,
 )
 from music_assistant.controllers.streams.announcements import MAX_CLIP_SECONDS
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.plugin_engines import (
     engine_display_name,
@@ -834,8 +835,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
         # block must run even when the announcement itself fails halfway through
         try:
             if player.type == PlayerType.GROUP and not restore_point.restore_playback:
-                # a group that plays on after the clip takes its members along
-                await self._free_members_for_announcement(player, freed_members)
+                # a group that plays on after the clip takes its members along. The user of the
+                # group may lack access to its members, whose own music is not left stopped
+                with system_auth_context():
+                    await self._free_members_for_announcement(player, freed_members)
             await self._prepare_for_announcement(player, restore_point, volume_level)
             # play the announcement
             self.logger.debug(
@@ -883,7 +886,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             try:
                 await self._restore_after_announcement(player, restore_point)
                 if freed_members:
-                    await self._restore_members_after_announcement(player, freed_members)
+                    with system_auth_context():
+                        await self._restore_members_after_announcement(player, freed_members)
             finally:
                 for member, _ in freed_members:
                     self._release_announced_player(member)
@@ -1230,12 +1234,16 @@ class AnnouncementsMixin(_PlayerControllerBase):
         for member, restore_point in reversed(freed):
             # it notices with a delay that the group let it go, and its commands go there until then
             member.update_state()
+            if member.state.active_group == group_player.player_id:
+                # a Cast group lets go of its members once it reports that it is off
+                async with self.wait_for_player_update(member.player_id, "active_group"):
+                    pass
             # a member that followed a player or a group is restored by a command on that one
             owner_id = restore_point.synced_to or (
                 restore_point.group.player_id if restore_point.group else member.player_id
             )
             try:
-                async with self.get_player_lock(owner_id, PlayerLockPurpose.PLAYBACK):
+                async with self.get_group_and_player_lock(owner_id):
                     await self._restore_after_announcement(member, restore_point)
             except ResourceBusyError as err:
                 self.logger.warning(

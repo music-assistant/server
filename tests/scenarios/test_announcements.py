@@ -3,18 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, SleepTimerMode
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.enums import (
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    SleepTimerMode,
+)
 from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.controllers.streams.announcements import AnnouncementRender
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 
+from .harness import DEFAULT_FEATURES
 from .test_group_power_on import _announce, _rendered_clip
 from .test_grouping import (
+    _device,
     _fixed_group_without_a_member,
     _group,
     _player_id,
@@ -475,6 +485,158 @@ async def test_a_member_of_an_idle_group_returns_to_its_source_after_the_announc
         live_source.provider.on_source_released.assert_not_awaited()
     else:
         select_input.assert_awaited_once_with("tv")
+    await _stop(scenario, office_id)
+
+
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_the_music_of_a_member_plays_on_after_an_announcement_of_a_user_without_access_to_it(
+    scenario: Scenario, group_type: str
+) -> None:
+    """
+    A user who may only play on a group stops the music of its members for the clip alone.
+
+    The user has access to Downstairs, but not to its members Kitchen and Office. Office plays
+    with Den, and is grouped with it again after the clip. Kitchen plays its own music on.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, group_type, kitchen_id, office_id)
+    await scenario.mass.players.cmd_set_members(den_id, player_ids_to_add=[office_id])
+    await scenario.idle()
+    for player_id in (kitchen_id, den_id):
+        await scenario.play(player_id)
+    await scenario.report(speakers[1], playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+    guest = User(user_id="guest", username="guest", role=UserRole.USER, player_filter=[group_id])
+
+    with user_auth_context(guest):
+        await _announce(scenario, group_id, group_id, speakers)
+
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, den_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).synced_to == den_id
+    for player_id in (kitchen_id, den_id):
+        await _stop(scenario, player_id)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_announcement(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, dynamic: bool
+) -> None:
+    """
+    A member that plays in another group returns to it after a clip to its idle group.
+
+    Office is a member of the idle group Downstairs and of the sync group Upstairs, which
+    plays and is led by Den. Office leaves Upstairs for the clip and joins Den again after it,
+    without another command on Upstairs in between.
+
+    :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id)
+    playing_group = await scenario.mass.players.create_group_player(
+        "sync_group", "Upstairs", [den_id, office_id], dynamic=dynamic
+    )
+    await scenario.play(playing_group.player_id)
+    await scenario.idle()
+    assert _state(scenario, office_id).synced_to == den_id
+    den = speakers[2]
+    set_members = den.set_members
+    upstairs_locked = []
+
+    async def _set_members(*args: Any, **kwargs: Any) -> None:
+        upstairs_locked.append(scenario.mass.players.is_player_locked(playing_group.player_id))
+        await set_members(*args, **kwargs)
+
+    monkeypatch.setattr(den, "set_members", _set_members)
+    scenario.clear_events()
+
+    await _announce(scenario, group_id, group_id, speakers)
+
+    assert upstairs_locked == [True, True]
+    assert _state(scenario, office_id).synced_to == den_id
+    assert _state(scenario, office_id).active_group == playing_group.player_id
+    states = {state.playback_state for state in scenario.player_updates(playing_group.player_id)}
+    assert states <= {PlaybackState.PLAYING}
+    await _stop(scenario, playing_group.player_id)
+
+
+@pytest.mark.parametrize("plays", ["music", "live source"])
+async def test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, plays: str
+) -> None:
+    """
+    A member of an idle Google Cast group plays on after the clip, once the group let it go.
+
+    Everywhere, a Cast group of Kitchen and Office, is switched on by what it plays and holds its
+    members until it reports that it is off again, two seconds after it was told to. Office plays
+    its own music, or Spotify Connect. Everywhere is switched off once and stays off.
+
+    :param plays: What Office plays.
+    """
+    cast = await scenario.add_provider("chromecast")
+    speakers = [
+        cast.protocol(f"cast_{name.lower()}", name, identifiers=_device(number))
+        for number, name in enumerate(("Kitchen", "Office"), start=10)
+    ]
+    for speaker in speakers:
+        await scenario.register(speaker)
+    everywhere = cast.protocol(
+        "cast_everywhere",
+        "Everywhere",
+        type=PlayerType.GROUP,
+        powered=False,
+        supported_features={*DEFAULT_FEATURES, PlayerFeature.POWER},
+    )
+    await scenario.register(everywhere)
+    await scenario.idle()
+    member_ids = [speaker.protocol_id for speaker in speakers]
+    await scenario.report(everywhere, group_members=member_ids, static_group_members=member_ids)
+    await scenario.idle()
+    office_id = _player_id(scenario, speakers[1])
+    group_id = _player_id(scenario, everywhere)
+    play_media = everywhere.play_media
+    switched: list[bool] = []
+
+    async def _play_media(media: PlayerMedia) -> None:
+        everywhere._attr_powered = True
+        await play_media(media)
+
+    async def _power(powered: bool) -> None:
+        switched.append(powered)
+        asyncio.get_running_loop().call_later(
+            2, lambda: everywhere._apply("power", powered=powered)
+        )
+
+    monkeypatch.setattr(everywhere, "play_media", _play_media)
+    monkeypatch.setattr(everywhere, "power", _power)
+    live_source = LiveSource(scenario, monkeypatch)
+    live_source.provider.pause_for_announcement = AsyncMock()
+    live_source.provider.resume_after_announcement = AsyncMock(return_value=True)
+    if plays == "live source":
+        await live_source.play(office_id)
+    else:
+        await scenario.play(office_id)
+    await scenario.advance(PLAYED_SECONDS)
+
+    await _announce(scenario, group_id, group_id, [*speakers, everywhere])
+
+    if plays == "live source":
+        assert _state(scenario, office_id).active_source == SOURCE_URI
+        live_source.provider.resume_after_announcement.assert_awaited_once_with(
+            SOURCE_ID, office_id
+        )
+        live_source.provider.on_source_released.assert_not_awaited()
+    else:
+        assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    assert switched.count(False) == 1
+    assert not _state(scenario, group_id).powered
+    # off the second at which the player is polled, as the clock of a scenario stands still between
+    # two timers that are less than its resolution apart
+    await scenario.advance(0.5)
     await _stop(scenario, office_id)
 
 

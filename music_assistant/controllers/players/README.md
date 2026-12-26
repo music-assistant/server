@@ -865,7 +865,8 @@ would play an announcement on the member itself.
 While a group plays nothing, its members can play music of their own, alone or in another group.
 An announcement that the group plays as media stops each of those members for the clip and gives it
 back what it played afterwards, as after an announcement to that member itself. The group is
-stopped first, as it would hold its members for a while after the clip.
+stopped first, as it would hold its members for a while after the clip. The server does this by
+itself: a user who sends an announcement to a group needs no access to its members.
 
 An announcement holds the player (and its group) for as long as it plays. One that plays in place
 (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
@@ -1101,7 +1102,8 @@ A command holds the lock of the player it works on, and of no player it only pas
   go of that lock first and then takes the group's and the player's as above.
 - An announcement that a group plays as media takes, under the lock of that group, the group's and the
   player's lock of each member that plays something of its own, while it frees and while it
-  restores that member.
+  restores that member. A member that followed another player or group is restored under the
+  locks of that one.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a

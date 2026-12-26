@@ -2784,6 +2784,36 @@ TV input.
   account, and a client that sends an announcement.
 - Proven by: `test_announcements.py::test_a_member_of_an_idle_group_returns_to_its_source_after_the_announcement`
 
+### GROUP-102 · A user without access to a member leaves its own music playing after an announcement
+
+A user has access to the idle group Downstairs, but not to its members Kitchen and Office. Kitchen
+plays its own music and Office plays with Den. After an announcement of that user to Downstairs,
+Kitchen plays on and Office is grouped with Den again.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a user with access to the group alone.
+- Proven by: `test_announcements.py::test_the_music_of_a_member_plays_on_after_an_announcement_of_a_user_without_access_to_it`
+
+### GROUP-103 · A member of two groups returns to the one that plays after an announcement to the other
+
+Office is a member of Downstairs, which plays nothing, and of Upstairs, a sync group that plays and
+is led by Den. Office leaves Upstairs for an announcement to Downstairs and joins it again after it.
+Upstairs plays all along, and takes no other command while Office leaves it or joins it.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_announcement`
+
+### GROUP-104 · A member of an idle Google Cast group plays on after its announcement
+
+Everywhere, a Google Cast group of Kitchen and Office, is switched off, while Office plays its own
+music or Spotify Connect. An announcement to Everywhere switches it on, and it holds its members
+until it reports that it is off again. Office then plays on, and Everywhere stays off.
+
+- End-to-end: **possible with** two Google Cast speakers in a Cast group, a Spotify account, and a
+  client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement`
+
 ## Multi-channel players in a group
 
 In these scenarios Kitchen is a multi-channel player of Sendspin speakers, which plays in a
