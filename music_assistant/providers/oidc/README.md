@@ -103,8 +103,8 @@ issuer. It takes them from the function a sign-in uses
 (`WebserverController.get_auth_callback_base`).
 
 Google only accepts an https address. Its preset needs an https External URL to be set up, and
-every sign-in returns to that one. Without it the sign-in is refused with
-`https_external_url_required`.
+every sign-in that the remote app does not start returns to that one. Without it such a sign-in
+is refused with `https_external_url_required`.
 
 ## What a failed sign-in says
 
