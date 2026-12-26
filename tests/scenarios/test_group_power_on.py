@@ -59,7 +59,7 @@ from .test_paused_queue import (
 from .test_stopped_queue import _DynamicSource, _other_track
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
 
     from music_assistant_models.queue_item import QueueItem
 
@@ -2718,11 +2718,32 @@ async def _announce(
     """
     Play an announcement on a player with the real controller, and let the clip play out.
 
-    Only the rendering of the audio is stubbed, and each speaker stops by itself a second after
-    it was told to play the clip, which members of a universal group get as its stream.
-
     :param player_id: The player the announcement is sent to.
     :param group_id: The group player of the speakers, None when they have none.
+    :param speakers: The speakers that may play the clip.
+    """
+    with _clips_play_out(scenario, group_id, speakers):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        await scenario.advance(20)
+        assert clip.done()
+        await clip
+
+
+@contextlib.contextmanager
+def _clips_play_out(
+    scenario: Scenario, group_id: str | None, speakers: list[FakeProtocol]
+) -> Iterator[None]:
+    """
+    Stub the rendering of announcements, and let speakers stop by themselves after a clip.
+
+    Each speaker stops a second after it was told to play the clip, which members of a
+    universal group get as the stream of that group.
+
+    :param group_id: The group player that plays the clip as media, None when there is none.
     :param speakers: The speakers that may play the clip.
     """
 
@@ -2736,6 +2757,7 @@ async def _announce(
                 media.media_type == MediaType.FLOW_STREAM
                 and group is not None
                 and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                and any(f"/{protocol.protocol_id}." in media.uri for protocol in group.protocols)
             ):
                 asyncio.get_running_loop().call_later(
                     1, lambda: speaker._apply("stop", playback_state=PlaybackState.IDLE)
@@ -2749,14 +2771,7 @@ async def _announce(
             patches.enter_context(
                 patch.object(speaker, "play_media", side_effect=_stops_after(speaker))
             )
-        clip = await scenario.command(
-            scenario.mass.players.play_announcement(
-                player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
-            )
-        )
-        await scenario.advance(20)
-        assert clip.done()
-        await clip
+        yield
 
 
 @pytest.mark.parametrize("group", GROUPS)

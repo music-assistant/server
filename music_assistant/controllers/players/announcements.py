@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from math import ceil
@@ -422,8 +423,15 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     announcement.custom_data = dict(announce_data)
                 else:
                     return True
-            # use fallback/default implementation
-            await self._play_announcement(player, announcement, volume_level)
+            # use fallback/default implementation. The other group or leader that its members
+            # play with is locked up front: after the clip, the restore could find it held by an
+            # announcement to that group, which waits for one of these members in turn
+            async with (
+                self.get_playback_locks(player.player_id, *owner_ids)
+                if (owner_ids := self._other_owner_ids(player))
+                else nullcontext()
+            ):
+                await self._play_announcement(player, announcement, volume_level)
             return True
         finally:
             await self._end_announcement(player, render)
@@ -829,7 +837,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         requested volume (see AnnouncementFeature.SUPPORTS_VOLUME) and a level is wanted.
         """
         restore_point = self._capture_restore_point(player)
-        # the members of the group that played something of their own, in the order they were freed
+        # the players that were stopped to end what the members of the group played
         freed_members: list[tuple[Player, _RestorePoint]] = []
         # everything from here on alters the player state, so the restore in the finally
         # block must run even when the announcement itself fails halfway through
@@ -1084,6 +1092,48 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     )
                 )
 
+    def _other_owner_ids(self, player: Player) -> set[str]:
+        """
+        Return the players outside a group that own what its members play.
+
+        :param player: The group player or sync leader; a player without members has none.
+        """
+        members = list(self.iter_group_members(player))
+        return {self.get_playback_owner(member).player_id for member in members} - {
+            player.player_id,
+            *(member.player_id for member in members),
+        }
+
+    def _playing_on_members(self, group_player: Player) -> list[Player]:
+        """
+        Return the players to stop to end what the members of an idle group play.
+
+        Those are the members themselves, or the group or sync leader they play with when that
+        can not play on without them.
+
+        :param group_player: The idle group player.
+        """
+        members = list(self.iter_group_members(group_player))
+        member_ids = {member.player_id for member in members}
+        playing: dict[Player, list[Player]] = {}
+        for member in members:
+            if member.playback_state == PlaybackState.PLAYING:
+                playing.setdefault(self.get_playback_owner(member), []).append(member)
+        playing.pop(group_player, None)
+        players: list[Player] = []
+        for owner, owned in playing.items():
+            if owner.type == PlayerType.GROUP:
+                protocol = owner.own_protocol
+                plays_on = (
+                    protocol is not None
+                    and not member_ids.issuperset(owner.group_members)
+                    and all(protocol.lets_out_for_announcement(x.player_id) for x in owned)
+                )
+            else:
+                plays_on = owner.player_id not in member_ids
+            players.extend(owned if plays_on else [owner])
+        return players
+
     async def _free_members_for_announcement(
         self, group_player: Player, freed: list[tuple[Player, _RestorePoint]]
     ) -> None:
@@ -1091,28 +1141,21 @@ class AnnouncementsMixin(_PlayerControllerBase):
         Free up the members of a group that play something of their own, for its announcement.
 
         :param group_player: The group player the announcement is played on.
-        :param freed: List that is filled in-place with each member that was freed and its state
+        :param freed: List that is filled in-place with each player that was stopped and its state
             before that, so the caller can restore them even if this call fails.
         """
-        for member in list(self.iter_group_members(group_player)):
-            if (
-                member.playback_state != PlaybackState.PLAYING
-                or member.active_group == group_player.player_id
-                # it was taken off the member it follows, which takes it back afterwards
-                or any(member.player_id in restore_point.members for _, restore_point in freed)
-            ):
-                continue
+        for player in self._playing_on_members(group_player):
             try:
-                async with self.get_group_and_player_lock(member.player_id):
-                    restore_point = self._capture_restore_point(member)
-                    freed.append((member, restore_point))
-                    member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
-                    await self._free_for_announcement(member, restore_point, for_group=True)
+                async with self.get_group_and_player_lock(player.player_id):
+                    restore_point = self._capture_restore_point(player)
+                    freed.append((player, restore_point))
+                    player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+                    await self._free_for_announcement(player, restore_point, for_group=True)
             except Exception as err:  # noqa: BLE001 - the clip must still play
                 self.logger.warning(
-                    "Announcement to player %s - could not free up its member %s: %s",
+                    "Announcement to player %s - could not free up %s: %s",
                     group_player.name,
-                    member.name,
+                    player.name,
                     err,
                 )
 
@@ -1219,7 +1262,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
         Give the members of a group back what they played before its announcement.
 
         :param group_player: The group player the announcement was played on.
-        :param freed: The members that were freed and their state before that, in that order.
+        :param freed: The players that were stopped and their state before that.
         """
         try:
             # the group holds its members for a while after it played, unless it is stopped
@@ -1230,26 +1273,26 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 group_player.name,
                 err,
             )
-        # in reverse, so a member that followed another one joins it once that plays again
-        for member, restore_point in reversed(freed):
+        for member in self.iter_group_members(group_player):
             # it notices with a delay that the group let it go, and its commands go there until then
             member.update_state()
             if member.state.active_group == group_player.player_id:
                 # a Cast group lets go of its members once it reports that it is off
                 async with self.wait_for_player_update(member.player_id, "active_group"):
                     pass
+        for player, restore_point in freed:
             # a member that followed a player or a group is restored by a command on that one
             owner_id = restore_point.synced_to or (
-                restore_point.group.player_id if restore_point.group else member.player_id
+                restore_point.group.player_id if restore_point.group else player.player_id
             )
             try:
                 async with self.get_group_and_player_lock(owner_id):
-                    await self._restore_after_announcement(member, restore_point)
+                    await self._restore_after_announcement(player, restore_point)
             except ResourceBusyError as err:
                 self.logger.warning(
-                    "Announcement to player %s - restoring its member %s failed: %s",
+                    "Announcement to player %s - restoring %s failed: %s",
                     group_player.name,
-                    member.name,
+                    player.name,
                     err,
                 )
 

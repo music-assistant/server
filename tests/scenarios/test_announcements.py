@@ -22,7 +22,7 @@ from music_assistant.controllers.streams.announcements import AnnouncementRender
 from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 
 from .harness import DEFAULT_FEATURES
-from .test_group_power_on import _announce, _rendered_clip
+from .test_group_power_on import _announce, _clips_play_out, _rendered_clip
 from .test_grouping import (
     _device,
     _fixed_group_without_a_member,
@@ -339,7 +339,8 @@ async def test_the_members_of_an_idle_group_play_their_own_music_on_after_its_an
     for player_id in busy:
         await scenario.play(player_id)
         scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
-    await scenario.advance(PLAYED_SECONDS)
+    # longer than it plays after the clip, so music that starts over does not get this far again
+    await scenario.advance(20)
     played = {player_id: _elapsed(scenario, player_id) for player_id in busy}
     for speaker in speakers:
         speaker.commands.clear()
@@ -359,7 +360,7 @@ async def test_the_members_of_an_idle_group_play_their_own_music_on_after_its_an
         assert state.sleep_timer_mode == SleepTimerMode.END_OF_ITEM
         # it missed the seconds the clip took, and no more than that
         elapsed = _elapsed(scenario, player_id)
-        assert played[player_id] + 10 < elapsed
+        assert played[player_id] < elapsed
         assert elapsed < played[player_id] + scenario.wall_time() - announced_at
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
     for player_id in busy:
@@ -537,10 +538,8 @@ async def test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_an
     _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
     kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
     group_id = await _group(scenario, "sync_group", kitchen_id, office_id)
-    playing_group = await scenario.mass.players.create_group_player(
-        "sync_group", "Upstairs", [den_id, office_id], dynamic=dynamic
-    )
-    await scenario.play(playing_group.player_id)
+    playing_id = await _upstairs(scenario, "sync_group", den_id, office_id, dynamic=dynamic)
+    await scenario.play(playing_id)
     await scenario.idle()
     assert _state(scenario, office_id).synced_to == den_id
     den = speakers[2]
@@ -548,7 +547,7 @@ async def test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_an
     upstairs_locked = []
 
     async def _set_members(*args: Any, **kwargs: Any) -> None:
-        upstairs_locked.append(scenario.mass.players.is_player_locked(playing_group.player_id))
+        upstairs_locked.append(scenario.mass.players.is_player_locked(playing_id))
         await set_members(*args, **kwargs)
 
     monkeypatch.setattr(den, "set_members", _set_members)
@@ -558,10 +557,93 @@ async def test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_an
 
     assert upstairs_locked == [True, True]
     assert _state(scenario, office_id).synced_to == den_id
-    assert _state(scenario, office_id).active_group == playing_group.player_id
-    states = {state.playback_state for state in scenario.player_updates(playing_group.player_id)}
+    assert _state(scenario, office_id).active_group == playing_id
+    states = {state.playback_state for state in scenario.player_updates(playing_id)}
     assert states <= {PlaybackState.PLAYING}
-    await _stop(scenario, playing_group.player_id)
+    await _stop(scenario, playing_id)
+
+
+@pytest.mark.parametrize("members", ["Kitchen Office", "Office Den Kitchen"])
+@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members(
+    scenario: Scenario, group_type: str, dynamic: bool, members: str
+) -> None:
+    """
+    A group plays on where it was after a clip to an idle group that took its members.
+
+    Kitchen and Office are the members of the idle group Downstairs. They also play in
+    Upstairs, alone or with Den, which Office leads when Upstairs is a sync group.
+
+    :param group_type: The type of Upstairs, ``"sync_group"`` or ``"universal_group"``.
+    :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
+    :param members: The members of Upstairs, the one that leads it first.
+    """
+    names = ("Kitchen", "Office", "Den")
+    _, speakers = await _speakers(scenario, *names)
+    ids = dict(zip(names, (_player_id(scenario, speaker) for speaker in speakers), strict=True))
+    group_id = await _group(scenario, "sync_group", ids["Kitchen"], ids["Office"])
+    member_ids = [ids[name] for name in members.split()]
+    playing_id = await _upstairs(scenario, group_type, *member_ids, dynamic=dynamic)
+    await scenario.play(playing_id)
+    # longer than it plays after the clip, so music that starts over does not get this far again
+    await scenario.advance(20)
+    played = _elapsed(scenario, playing_id)
+
+    await _announce(scenario, group_id, group_id, speakers)
+
+    assert _state(scenario, playing_id).playback_state == PlaybackState.PLAYING
+    assert sorted(_state(scenario, playing_id).group_members) == sorted(member_ids)
+    assert _elapsed(scenario, playing_id) > played
+    for member_id in member_ids:
+        assert _state(scenario, member_id).playback_state == PlaybackState.PLAYING
+        assert _state(scenario, member_id).active_group == playing_id
+    await _stop(scenario, playing_id)
+
+
+@pytest.mark.parametrize("first", ["Downstairs", "Upstairs"])
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_announcements_to_two_groups_that_share_a_member_play_after_each_other(
+    scenario: Scenario, dynamic: bool, first: str
+) -> None:
+    """
+    Overlapping announcements to two groups that share a member both play, and the music after.
+
+    Upstairs, a sync group of Office and Den, plays. An announcement goes to Upstairs and to the
+    idle group Downstairs, of which Office is a member too, one a second after the other. The
+    second plays once the first is over, without each waiting for what the other holds.
+
+    :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
+    :param first: The group that gets the announcement first.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id)
+    playing_id = await _upstairs(scenario, "sync_group", office_id, den_id, dynamic=dynamic)
+    await scenario.play(playing_id)
+    await scenario.advance(PLAYED_SECONDS)
+
+    target_ids = [group_id, playing_id] if first == "Downstairs" else [playing_id, group_id]
+    with _clips_play_out(scenario, None, speakers):
+        clips = []
+        for target_id in target_ids:
+            clips.append(
+                await scenario.command(
+                    scenario.mass.players.play_announcement(
+                        target_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+                    )
+                )
+            )
+            await scenario.advance(1)
+        await scenario.advance(20)
+        assert all(clip.done() for clip in clips)
+        await asyncio.gather(*clips)
+
+    for player_id in (playing_id, office_id, den_id):
+        assert _state(scenario, player_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, office_id).active_group == playing_id
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    await _stop(scenario, playing_id)
 
 
 @pytest.mark.parametrize("plays", ["music", "live source"])
@@ -638,6 +720,24 @@ async def test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement(
     # two timers that are less than its resolution apart
     await scenario.advance(0.5)
     await _stop(scenario, office_id)
+
+
+async def _upstairs(
+    scenario: Scenario, group_type: str, *member_ids: str, dynamic: bool = True
+) -> str:
+    """
+    Create the group Upstairs of the given players and return its id.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    :param dynamic: Whether its members can change; else it has a fixed member list.
+    """
+    if scenario.mass.get_provider(group_type) is None:
+        await scenario.mass.config._create_provider_instance(group_type, {})
+    group = await scenario.mass.players.create_group_player(
+        group_type, "Upstairs", list(member_ids), dynamic=dynamic
+    )
+    await scenario.idle()
+    return group.player_id
 
 
 def _elapsed(scenario: Scenario, player_id: str) -> float:

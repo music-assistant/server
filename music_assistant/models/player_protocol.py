@@ -1862,9 +1862,9 @@ class PlayerProtocol(ABC):
         """
         Return whether this group player plays on without a member while that plays an announcement.
 
-        Asked for a member of a group whose members can not change. When it does, the member
-        stays a member: take_out_for_announcement takes it out of the playback of the group
-        for the announcement, and take_back_after_announcement takes it back afterwards.
+        When it does, a group whose members can not change keeps the member:
+        take_out_for_announcement takes it out of the playback of the group for the
+        announcement, and take_back_after_announcement takes it back afterwards.
 
         :param player_id: Id of the member.
         """

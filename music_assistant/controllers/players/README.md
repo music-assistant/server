@@ -864,9 +864,11 @@ would play an announcement on the member itself.
 
 While a group plays nothing, its members can play music of their own, alone or in another group.
 An announcement that the group plays as media stops each of those members for the clip and gives it
-back what it played afterwards, as after an announcement to that member itself. The group is
-stopped first, as it would hold its members for a while after the clip. The server does this by
-itself: a user who sends an announcement to a group needs no access to its members.
+back what it played afterwards. A member steps out of another group, or off its sync leader, when
+that plays on without it. A group that can not (the clip takes its leader or all of its members)
+stops for the clip, and plays on as a whole. The announced group is stopped before anything is
+restored, as it would hold its members for a while after the clip. The server does this by itself:
+a user who sends an announcement to a group needs no access to its members.
 
 An announcement holds the player (and its group) for as long as it plays. One that plays in place
 (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
@@ -1100,10 +1102,11 @@ A command holds the lock of the player it works on, and of no player it only pas
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
-- An announcement that a group plays as media takes, under the lock of that group, the group's and the
-  player's lock of each member that plays something of its own, while it frees and while it
-  restores that member. A member that followed another player or group is restored under the
-  locks of that one.
+- An announcement that a group plays as media holds, besides the lock of that group, the lock of each
+  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
+  until all of them play again. Announcements to two groups that share a member play after each
+  other this way. The lock of a member that plays something of its own is taken under these, while
+  it is stopped and while it is restored.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a

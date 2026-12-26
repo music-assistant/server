@@ -2814,6 +2814,26 @@ until it reports that it is off again. Office then plays on, and Everywhere stay
   client that sends an announcement.
 - Proven by: `test_announcements.py::test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement`
 
+### GROUP-105 · A group plays on as a whole after an announcement to an idle group of its members
+
+Kitchen and Office are the members of Downstairs, which plays nothing. They also play in Upstairs, a
+sync group or a universal group, alone or with Den. An announcement to Downstairs takes all members of
+Upstairs, or the one that leads it. Upstairs then plays on where it was, on all of its members.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
+
+### GROUP-106 · Overlapping announcements to two groups that share a member play after each other
+
+Upstairs, a sync group of Office and Den, plays. Downstairs, a group of Kitchen and Office, plays
+nothing. An announcement is sent to one of them, and a second later to the other. Each group plays
+it, one after the other, and Upstairs then plays on.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and an automation that announces to two groups.
+- Proven by: `test_announcements.py::test_announcements_to_two_groups_that_share_a_member_play_after_each_other`
+
 ## Multi-channel players in a group
 
 In these scenarios Kitchen is a multi-channel player of Sendspin speakers, which plays in a
