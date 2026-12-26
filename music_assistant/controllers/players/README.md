@@ -862,12 +862,21 @@ members play it through protocols of one provider, the first one in the order th
 prefers that all of them can start it in step through, also when the own protocol of a member
 would play an announcement on the member itself.
 
+While a group plays nothing, its members can play music of their own, alone or in another group.
+An announcement that the group plays as media stops each of those members for the clip and gives it
+back what it played afterwards. A member steps out of another group, or off its sync leader, when
+that plays on without it. A group that can not (the clip takes its leader or all that play it)
+stops for the clip, and plays on as a whole. The announced group is stopped before anything is
+restored, as it would hold its members for a while after the clip. The server does this by itself:
+a user who sends an announcement to a group needs no access to its members.
+
 An announcement holds the player (and its group) for as long as it plays. One that plays in place
 (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
 player in its group and holds that player alone, so announcements to several members of one group
 play at the same time. A player whose music stops for an announcement played as media stays
 published as playing, with its queue at the position the music stopped at, until the music plays
-again.
+again. A member that is stopped for an announcement to its idle group is the exception: it shows as
+stopped, and plays along with the group during the clip. Its queue does stay at that position.
 
 Play, pause, play/pause, next and previous commands received during an announcement on the player
 or its playback owner are discarded rather than waiting to act on the music afterwards. The task
@@ -1052,7 +1061,7 @@ calls off a registration of it that still waits for the lock.
 
 ### Lock Ordering
 
-Three rules keep two commands from waiting for each other. Check a new lock acquisition against
+Four rules keep two commands from waiting for each other. Check a new lock acquisition against
 them; the cases below are where the code applies them.
 
 1. **The owner before the player.** A group player locks its members from under its own lock
@@ -1073,6 +1082,10 @@ them; the cases below are where the code applies them.
    command on a group player holds that player's volume lock and goes on as the group command,
    which locks each member the same way. Group volume is a purpose of its own because a sync
    leader is a member of its own group.
+4. **The announcement before the playback.** An announcement that does not play in place first
+   takes the announcement lock of its player and of each of its members, in the order of their ids,
+   and only then a playback lock. Announcements that share a speaker so play after each other, and
+   the next one finds the speakers as they were before the first. No other command takes this lock.
 
 A command that locks a member and only then reaches the group, such as a power off that detaches
 the player from its group, takes the group's lock up front.
@@ -1094,6 +1107,11 @@ A command holds the lock of the player it works on, and of no player it only pas
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
+- An announcement that a group plays as media holds, besides the lock of that group, the lock of each
+  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
+  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
+  of a member that plays something of its own is taken under these, while it is stopped and while it
+  is restored.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a

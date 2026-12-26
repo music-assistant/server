@@ -825,7 +825,7 @@ class TestGroupAndMemberLockOrder:
 
         await controller.play_announcement("extra", "http://test/announce.mp3")
 
-        assert lock_keys[:2] == ["playback_g1", "playback_extra"]
+        assert lock_keys[:3] == ["announcement_extra", "playback_g1", "playback_extra"]
 
     async def test_an_announcement_takes_the_group_lock_first(self, mock_mass: MagicMock) -> None:
         """An announcement on a group member locks the group before the member."""
@@ -835,7 +835,7 @@ class TestGroupAndMemberLockOrder:
 
         await controller.play_announcement("member", "http://test/announce.mp3")
 
-        assert lock_keys[:2] == ["playback_g1", "playback_member"]
+        assert lock_keys[:3] == ["announcement_member", "playback_g1", "playback_member"]
 
     async def test_an_announcement_changes_the_membership_under_the_group_lock(
         self, mock_mass: MagicMock
