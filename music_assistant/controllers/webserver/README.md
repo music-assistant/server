@@ -308,27 +308,30 @@ The server adds its parameters to the query of the `return_url` as it was given,
 keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as
 described above.
 
-### Login Flow (Home Assistant OAuth, remote app)
+### Login Flow (remote app)
 
 The remote app (app.music-assistant.io, or the mobile app over Remote Access) can sign in with
-Home Assistant without an External URL. The login token never travels in a URL on this path.
+Home Assistant or an identity provider without an External URL. The login token never travels in
+a URL on this path.
 
 1. **Initiate OAuth**: Over its Remote Access connection the client calls
    `auth/authorization_url` with `redirect_target: "app"`, a PKCE `code_challenge` and
    `code_challenge_method: "S256"`. This is only allowed when the connection really comes from the
    Remote Access gateway (it is the connection the gateway opened for the live session that its
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
-   `auth/providers`. For Home Assistant that is when it reports an external or Home Assistant
-   Cloud URL, or the configured `hass` URL is public: the user's browser must reach it
-2. **Authorize in HA**: The callback is `https://app.music-assistant.io/auth/callback/` and the
-   Home Assistant `client_id` is `https://app.music-assistant.io`
-3. **Callback page**: HA redirects to that page, which hands `code` and `state` to the app window
-   or, for an `n.` state (a `musicassistant://` return URL), to the mobile app
+   `auth/providers`, because the user's browser must reach it from anywhere. For Home Assistant
+   that is when it reports an external or Home Assistant Cloud URL, or the configured `hass` URL
+   is public; for an OpenID Connect provider when its issuer is on a public address
+2. **Authorize**: The callback is `https://app.music-assistant.io/auth/callback/`. For Home
+   Assistant the `client_id` is `https://app.music-assistant.io`
+3. **Callback page**: The identity provider redirects to that page, which hands `code` and
+   `state` to the app window or, for an `n.` state (a `musicassistant://` return URL), to the
+   mobile app
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
    connection. The server takes the pending sign-in (single use), checks the verifier against the
-   challenge, exchanges the code with Home Assistant using its own PKCE verifier, resolves the
-   user like the regular flow (self-registration and disabled users included) and answers like
-   `auth/login`. Failed exchanges are throttled per connection
+   challenge, exchanges the code with the identity provider using its own PKCE verifier,
+   resolves the user like the regular flow (self-registration and disabled users included) and
+   answers like `auth/login`. Failed exchanges are throttled per connection
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
 over Remote Access.
