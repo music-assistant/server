@@ -304,6 +304,7 @@ CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
 CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
 # default. "global" resolves to the queue-controller value (like the log_level "GLOBAL" pattern);
@@ -841,6 +842,12 @@ CONF_ENTRY_MANUAL_DISCOVERY_IPS = ConfigEntry(
     default_value=[],
     required=False,
     multi_value=True,
+)
+
+CONF_ENTRY_TAKE_OVER_PLAYBACK = ConfigEntry(
+    key=CONF_TAKE_OVER_PLAYBACK,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
 )
 
 CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(

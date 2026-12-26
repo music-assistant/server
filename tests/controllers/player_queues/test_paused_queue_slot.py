@@ -12,6 +12,10 @@ sources has a free slot.
 
 The owner of an account goes first: a queue that plays it for someone else gives its realtime
 slot up to the owner's playback, and goes on from another source or stops.
+
+With the account's take-over setting on, a start a command asked for stops such a realtime
+holder instead of being refused, when its player is one the user may control. A queue that plays
+on by itself stops nobody.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.access import ProviderAccess
@@ -53,7 +57,7 @@ from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
-from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
+from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS, CONF_TAKE_OVER_PLAYBACK
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -1275,4 +1279,232 @@ async def test_a_play_of_the_owner_is_not_refused_over_a_borrower(
     with pytest.raises(ProviderStreamHeldError) if refused else contextlib.nullcontext():
         rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, user)
 
+    await buffer.clear()
+
+
+def _set_take_over(rig: _Rig, value: object = True, continues_playback: bool = False) -> None:
+    """
+    Store the provider's take-over setting, and say whether the running code continues playback.
+
+    :param value: The stored value of the setting.
+    :param continues_playback: Whether the start is playback the server continues by itself.
+    """
+    cast("MagicMock", rig.provider.config).get_value.side_effect = lambda key, *_args: (
+        value if key == CONF_TAKE_OVER_PLAYBACK else "GLOBAL"
+    )
+    rig.mass.players.continues_playback.return_value = continues_playback
+
+
+def _start_by_command(rig: _Rig) -> QueueItem:
+    """Register the queue whose own play action needs the provider's only slot."""
+    item = rig.add_queue(STARTING_QUEUE, PlaybackState.IDLE)
+    rig.queues._queue_data[STARTING_QUEUE].own_play_action = True
+    return item
+
+
+async def test_a_start_with_the_take_over_setting_on_stops_the_playback_holding_the_slot(
+    rig: _Rig,
+) -> None:
+    """The holding queue stops where it was and is not resumed elsewhere; the start plays."""
+    _set_take_over(rig)
+    holder_buffer = await _hold_the_slot(rig)
+    holder = rig.queues._queue_data[PAUSED_QUEUE]
+    holder_items = list(holder.items)
+    holder.queue.elapsed_time = 42
+    holder.queue.elapsed_time_last_updated = time.time()
+    resumed = _follow_resumes(rig)
+    starting_item = _start_by_command(rig)
+
+    buffer = await rig.audio.get_audio_buffer(
+        starting_item, reason="prepare", capacity_wait_timeout=5
+    )
+    await asyncio.wait_for(asyncio.gather(*rig.tasks), 5)
+
+    assert buffer is not None
+    assert rig.provider.stream_slot_holders == (buffer,)
+    rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
+    assert holder_buffer.cancelled
+    assert holder.session_id is None
+    assert holder.queue.resume_pos >= 42
+    assert holder.items == holder_items
+    assert resumed == []
+    rig.queues.logger.info.assert_any_call(  # type: ignore[attr-defined]
+        ANY, PAUSED_QUEUE, STARTING_QUEUE, INSTANCE
+    )
+    await buffer.clear()
+
+
+@pytest.mark.parametrize("stored", [False, "GLOBAL"], ids=["off", "never-set"])
+async def test_a_start_with_the_take_over_setting_off_is_refused_as_before(
+    rig: _Rig, stored: object
+) -> None:
+    """The start is refused at once, naming the holder, and nothing is stopped."""
+    _set_take_over(rig, stored)
+    holder_buffer = await _hold_the_slot(rig)
+    starting_item = _start_by_command(rig)
+
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(ProviderStreamHeldError):
+        await rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=15)
+    with pytest.raises(ProviderStreamHeldError):
+        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
+
+    assert asyncio.get_running_loop().time() - started < 1
+    rig.stop_device.assert_not_awaited()
+    assert holder_buffer.is_buffering
+    await holder_buffer.clear()
+
+
+async def test_a_start_with_the_take_over_setting_on_leaves_a_player_out_of_reach_alone(
+    rig: _Rig,
+) -> None:
+    """A user who may not control the holding player is refused as before, learning nothing."""
+    _set_take_over(rig)
+    holder_buffer = await _hold_the_slot(rig)
+    starting_item = _start_by_command(rig)
+    set_current_user(
+        User(user_id="kid", username="kid", role=UserRole.USER, player_filter=[STARTING_QUEUE])
+    )
+    try:
+        with pytest.raises(ProviderStreamLimitError) as exc_info:
+            await rig.audio.get_audio_buffer(
+                starting_item, reason="prepare", capacity_wait_timeout=15
+            )
+        assert not isinstance(exc_info.value, ProviderStreamHeldError)
+        with pytest.raises(ProviderStreamLimitError) as exc_info:
+            rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
+        assert not isinstance(exc_info.value, ProviderStreamHeldError)
+    finally:
+        set_current_user(None)
+
+    rig.stop_device.assert_not_awaited()
+    assert holder_buffer.is_buffering
+    await holder_buffer.clear()
+
+
+@pytest.mark.parametrize(
+    ("own_play_action", "continues_playback"),
+    [(False, False), (True, True)],
+    ids=["the-stream-of-an-item-it-plays-on-to", "playback-the-server-continues"],
+)
+async def test_a_queue_that_plays_on_by_itself_takes_no_playback_over(
+    rig: _Rig, own_play_action: bool, continues_playback: bool
+) -> None:
+    """Only a start a command asked for stops other playback: a queue moving on is refused."""
+    _set_take_over(rig, continues_playback=continues_playback)
+    holder_buffer = await _hold_the_slot(rig)
+    next_item = rig.add_queue(STARTING_QUEUE, PlaybackState.PLAYING)
+    rig.queues._queue_data[STARTING_QUEUE].own_play_action = own_play_action
+
+    with pytest.raises(ProviderStreamHeldError):
+        await rig.audio.get_audio_buffer(next_item, reason="streaming", capacity_wait_timeout=15)
+
+    rig.stop_device.assert_not_awaited()
+    assert holder_buffer.is_buffering
+    await holder_buffer.clear()
+
+
+@pytest.mark.parametrize(
+    ("stored", "continues_playback", "refused"),
+    [(True, False, False), (False, False, True), (True, True, True)],
+    ids=["on", "off", "on-for-playback-the-server-continues"],
+)
+async def test_a_play_is_refused_early_only_when_it_may_not_take_the_playback_over(
+    rig: _Rig, stored: object, continues_playback: bool, refused: bool
+) -> None:
+    """A play that takes the held source over goes ahead to its tracks."""
+    _set_take_over(rig, stored, continues_playback)
+    holder_buffer = await _hold_the_slot(rig)
+
+    with pytest.raises(ProviderStreamHeldError) if refused else contextlib.nullcontext():
+        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
+
+    await holder_buffer.clear()
+
+
+async def test_a_start_with_the_take_over_setting_on_plays_from_a_free_account_first(
+    rig: _Rig,
+) -> None:
+    """A free second account of the service plays the start, and the holder plays on."""
+    _set_take_over(rig)
+    second = _second_account(rig)
+    holder_buffer = await _hold_the_slot(rig)
+    _follow_resumes(rig)
+    starting_item = _start_by_command(rig)
+
+    buffer = await rig.audio.get_audio_buffer(
+        starting_item, reason="prepare", capacity_wait_timeout=5
+    )
+
+    assert buffer is not None
+    assert second.stream_slot_holders == (buffer,)
+    rig.stop_device.assert_not_awaited()
+    assert holder_buffer.is_buffering
+    await buffer.clear()
+    await holder_buffer.clear()
+
+
+async def test_a_start_with_the_take_over_setting_on_waits_for_a_holder_without_audio_yet(
+    rig: _Rig,
+) -> None:
+    """A source on its way in can still fail, so its playback is stopped once it has audio."""
+    _set_take_over(rig)
+    first_audio = asyncio.Event()
+
+    async def _slow_to_deliver(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        await first_audio.wait()
+        async for chunk in _endless_source():
+            yield chunk
+
+    rig.audio._get_media_stream = _slow_to_deliver  # type: ignore[method-assign]
+    holder_item = rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING, realtime=True)
+    filling = asyncio.create_task(rig.fill(holder_item))
+    while not rig.provider.stream_slot_holders:
+        await asyncio.sleep(0)
+    rig.audio._get_media_stream = _endless_source  # type: ignore[method-assign]
+    starting_item = _start_by_command(rig)
+
+    starting = asyncio.create_task(
+        rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=30)
+    )
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not starting.done()
+    rig.stop_device.assert_not_awaited()
+    first_audio.set()
+    holder_buffer = await filling
+    buffer = await asyncio.wait_for(starting, 5)
+
+    assert buffer is not None
+    assert buffer.is_buffering
+    rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
+    assert holder_buffer.cancelled
+    await buffer.clear()
+
+
+async def test_playback_a_start_takes_over_stays_stopped_with_a_free_source_of_its_own(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stopped queue keeps its position and does not go on from an account it may use."""
+    _set_take_over(rig)
+    second = _second_account(rig)
+    # the start may only use the busy account, the holding queue both
+    monkeypatch.setattr(
+        audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources([INSTANCE], []))
+    )
+    holder_buffer = await _hold_the_slot(rig)
+    resumed = _follow_resumes(rig)
+    starting_item = _start_by_command(rig)
+
+    buffer = await rig.audio.get_audio_buffer(
+        starting_item, reason="prepare", capacity_wait_timeout=5
+    )
+    await asyncio.wait_for(asyncio.gather(*rig.tasks), 5)
+
+    assert buffer is not None
+    assert rig.provider.stream_slot_holders == (buffer,)
+    rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
+    assert holder_buffer.cancelled
+    assert resumed == []
+    assert second.stream_slot_holders == ()
     await buffer.clear()

@@ -5,7 +5,8 @@ Player "a" is synced to player "b", or a dynamic or static member of group playe
 play_media_overrides_group setting is on: a play request on a's own queue loads the first item
 on that queue and only then takes a out of its group. While the owner of the group plays a source
 that allows one stream, a request for that source on a fails to load while a still plays the
-group's stream. The failed start must not stop a's device, which would silence the group.
+group's stream. The failed start must not stop a's device, which would silence the group. With
+the source's take-over setting on, the same request stops the owner's playback and plays.
 
 The real queue and players controllers, the real audio buffer and the real source-slot code run;
 only the source audio, the stream details lookup and the devices are fakes.
@@ -41,7 +42,7 @@ from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
+from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, CONF_TAKE_OVER_PLAYBACK
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -511,6 +512,26 @@ async def test_the_request_plays_once_the_holder_is_stopped(kind: str) -> None:
                 await asyncio.sleep(0.01)
         await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
 
+        assert setup.device_plays == ["a"]
+        assert setup.owner_of("a") == "a"
+        assert setup.queues._queue_data["a"].session_id is not None
+
+
+@pytest.mark.parametrize("kind", [*KINDS, None])
+async def test_with_the_take_over_setting_on_the_request_stops_the_holder_and_plays(
+    kind: str | None,
+) -> None:
+    """The request stops the playback that holds the stream itself, and plays at once."""
+    async with _setup(kind, holder_realtime=True) as setup:
+        cast("MagicMock", setup.provider.config).get_value.side_effect = lambda key, *_args: (
+            True if key == CONF_TAKE_OVER_PLAYBACK else "GLOBAL"
+        )
+
+        await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
+
+        assert setup.owner in setup.device_stops
+        assert setup.holder_buffer.cancelled
+        assert setup.queues._queue_data[setup.owner].session_id is None
         assert setup.device_plays == ["a"]
         assert setup.owner_of("a") == "a"
         assert setup.queues._queue_data["a"].session_id is not None

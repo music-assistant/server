@@ -154,6 +154,15 @@ class PowerMixin(_PlayerControllerBase):
         finally:
             _CONTINUES_PLAYBACK.reset(token)
 
+    def continues_playback(self) -> bool:
+        """
+        Return whether the running code starts playback the server continues by itself.
+
+        That is code inside without_member_power_on, such as the start of the next item of a
+        queue that played out, or a restart that applies a changed setting.
+        """
+        return _CONTINUES_PLAYBACK.get()
+
     def get_power_on_wait(self, player_id: str) -> int:
         """
         Return how long (in seconds) a command to a player can wait for its power to come on.
