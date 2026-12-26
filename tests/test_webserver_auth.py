@@ -810,6 +810,43 @@ async def test_a_role_a_source_owner_can_not_get_leaves_the_password_as_it_was(
     assert await _can_log_in(auth_manager, "person", "password123")
 
 
+async def test_an_update_with_the_role_a_source_owner_has_is_not_refused(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A source owner whose role can not own a source any more can still be updated."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    owner = await auth_manager.create_user_with_api("person", "password123")
+    set_music_source_access(
+        auth_manager.mass, {"spotify--owned": ProviderAccess(owner=owner.user_id)}
+    )
+    await auth_manager.database.update(
+        "users", {"user_id": owner.user_id}, {"role": UserRole.GUEST.value}
+    )
+    set_current_user(admin)
+
+    updated = await auth_manager.update_user_profile(
+        user_id=owner.user_id, role=UserRole.GUEST, display_name="Person"
+    )
+
+    assert (updated.role, updated.display_name) == (UserRole.GUEST, "Person")
+
+
+async def test_the_last_administrator_keeps_its_password_when_its_new_role_is_refused(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The only administrator is refused another role before its password is set."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            role=UserRole.USER, password="password456", current_password="password123"
+        )
+
+    assert excinfo.value.translation_key == "last_admin"
+    assert await _can_log_in(auth_manager, "admin", "password123")
+
+
 async def test_guessing_the_current_password_is_throttled(
     auth_manager: AuthenticationManager,
 ) -> None:

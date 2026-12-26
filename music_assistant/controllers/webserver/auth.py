@@ -1008,13 +1008,14 @@ class AuthenticationManager:
         old_role = user_row["role"]
         if new_role == old_role:
             return True
-        user_with_new_role = replace(_user_from_row(user_row), role=new_role)
+        user = _user_from_row(user_row)
+        user_with_new_role = replace(user, role=new_role)
         self._ensure_can_own_its_music_sources(user_with_new_role)
         await self.identities.fill_login_methods([user_with_new_role])
         if not user_with_new_role.login_methods:
             _ensure_role_signs_in_by_email(new_role)
         async with self._last_admin_lock:
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(user)
             await self.database.update(
                 "users",
                 {"user_id": user_id},
@@ -1070,7 +1071,7 @@ class AuthenticationManager:
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(_user_from_row(user_row))
 
             await self.database.update(
                 "users",
@@ -1742,7 +1743,7 @@ class AuthenticationManager:
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(_user_from_row(user_row))
 
             # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
             # key enforcement is off on our connections, so remove those rows here.
@@ -2086,8 +2087,7 @@ class AuthenticationManager:
                 "The users.manage scope is required to update player filters"
             )
         if role:
-            self._ensure_role_exists(role)
-            self._ensure_can_own_its_music_sources(replace(target_user, role=role))
+            await self._ensure_role_change_allowed(target_user, role)
         if email and (normalized_email := _normalize_email(email)):
             await self._ensure_valid_email(normalized_email, target_user.user_id)
 
@@ -2998,6 +2998,22 @@ class AuthenticationManager:
         if role_id not in ROLE_SCOPES and role_id not in self._custom_roles:
             raise InvalidDataError(f"Unknown role: {role_id}", translation_key="role_not_found")
 
+    async def _ensure_role_change_allowed(self, user: User, new_role: str) -> None:
+        """
+        Raise when a user can not be given a role.
+
+        Nothing is written, so a caller with more to save can refuse the whole update first.
+
+        :param user: The user.
+        :param new_role: The id of the (builtin or custom) role to assign.
+        :raises InvalidDataError: If the role does not exist, if the user owns music sources the
+            role can not own, or if the user is the last enabled administrator.
+        """
+        self._ensure_role_exists(new_role)
+        if new_role != user.role:
+            self._ensure_can_own_its_music_sources(replace(user, role=new_role))
+            await self._ensure_not_last_admin(user)
+
     def _ensure_can_own_its_music_sources(self, user: User) -> None:
         """
         Raise when a user owns music sources that its role can not own.
@@ -3088,17 +3104,17 @@ class AuthenticationManager:
             raise InvalidDataError("User not found")
         return user
 
-    async def _ensure_not_last_admin(self, user_row: Mapping[str, Any]) -> None:
+    async def _ensure_not_last_admin(self, user: User) -> None:
         """
         Raise when the given user is the last enabled administrator.
 
-        :param user_row: The users row of the user that is about to lose its admin rights.
+        :param user: The user that is about to lose its admin rights.
         """
-        if user_row["role"] != UserRole.ADMIN or not user_row["enabled"]:
+        if user.role != UserRole.ADMIN or not user.enabled:
             return
         if not await self.database.get_count_from_query(
             "SELECT user_id FROM users WHERE role = :role AND enabled = 1 AND user_id != :user_id",
-            {"role": UserRole.ADMIN.value, "user_id": user_row["user_id"]},
+            {"role": UserRole.ADMIN.value, "user_id": user.user_id},
         ):
             raise InvalidDataError(
                 "Music Assistant needs at least one enabled administrator",
