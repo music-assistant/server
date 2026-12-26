@@ -18,7 +18,12 @@ from music_assistant.controllers.music.constants import (
     RADIO_TRACK_MAX_DURATION_SECS,
 )
 from music_assistant.helpers.track_filter import track_filter
-from music_assistant.providers.radio_playlist import RadioPlaylistProvider
+from music_assistant.providers.radio_playlist import (
+    SHORT_TOP_UP_CACHE_EXPIRATION,
+    SIMILAR_TRACKS_TOP_UP_SIZE,
+    TOP_UP_CACHE_EXPIRATION,
+    RadioPlaylistProvider,
+)
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -543,6 +548,37 @@ async def test_heard_top_up_tracks_come_behind_the_others() -> None:
     assert set(ids[:2]) == {"fresh1", "fresh2"}
     assert set(ids[2:]) == {"heard1", "heard2"}
     create_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("found", "expiration"),
+    [
+        (SIMILAR_TRACKS_TOP_UP_SIZE, TOP_UP_CACHE_EXPIRATION),
+        (SIMILAR_TRACKS_TOP_UP_SIZE - 1, SHORT_TOP_UP_CACHE_EXPIRATION),
+        (0, SHORT_TOP_UP_CACHE_EXPIRATION),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_short_top_up_answer_is_looked_up_again_after_a_day(
+    found: int, expiration: int
+) -> None:
+    """Only an answer with the wanted number of extra tracks is kept for the full time."""
+    seed = _seed(MediaType.TRACK, "s1")
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("sim")])
+    create_task = _add_metadata_source(prov)
+    lookups: list[Any] = []
+    create_task.side_effect = lambda coro, **_kwargs: lookups.append(coro)
+    mass = cast("Any", prov.mass)
+    source = mass.get_providers_supporting_feature.return_value[0]
+    source.get_similar_tracks = AsyncMock(
+        return_value=[_track(f"extra{index}") for index in range(found)]
+    )
+    mass.cache.set = AsyncMock()
+
+    await prov.get_dynamic_tracks([seed], top_up_similar=True)
+    await lookups[0]
+
+    assert mass.cache.set.await_args.kwargs["expiration"] == expiration
 
 
 @pytest.mark.parametrize(

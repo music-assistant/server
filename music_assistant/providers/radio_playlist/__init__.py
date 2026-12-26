@@ -59,8 +59,8 @@ if TYPE_CHECKING:
 SIMILAR_TRACKS_TOP_UP_SIZE: Final[int] = 10
 CACHE_CATEGORY_TOP_UP: Final[int] = 1
 TOP_UP_CACHE_EXPIRATION: Final[int] = 14 * 24 * 60 * 60
-# a metadata provider that could not be asked also answers with nothing
-EMPTY_TOP_UP_CACHE_EXPIRATION: Final[int] = 24 * 60 * 60
+# an answer short of that number may lack tracks a service could not be asked for
+SHORT_TOP_UP_CACHE_EXPIRATION: Final[int] = 24 * 60 * 60
 
 
 async def setup(
@@ -403,7 +403,11 @@ class RadioPlaylistProvider(PluginProvider):
         await self.mass.cache.set(
             cache_key,
             [track.to_dict() for track in tracks],
-            expiration=TOP_UP_CACHE_EXPIRATION if tracks else EMPTY_TOP_UP_CACHE_EXPIRATION,
+            expiration=(
+                TOP_UP_CACHE_EXPIRATION
+                if len(tracks) >= SIMILAR_TRACKS_TOP_UP_SIZE
+                else SHORT_TOP_UP_CACHE_EXPIRATION
+            ),
             provider=self.instance_id,
             category=CACHE_CATEGORY_TOP_UP,
         )
