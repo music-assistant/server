@@ -172,8 +172,8 @@ SIGN_IN_TEST_DONE_HTML: Final = """
 SIGN_IN_CONSENT_TEXTS: Final = {
     "login": {
         "{TITLE}": "Sign in at this address?",
-        "{TEXT}": "You are signing in to Music Assistant at:",
-        "{QUESTION}": "Continue if this is where you opened Music Assistant. "
+        "{TEXT}": "Your sign-in to Music Assistant goes to:",
+        "{QUESTION}": "Continue if you started this sign-in at that address and trust it. "
         "If not, choose Cancel.",
     },
     "link": {
@@ -1381,13 +1381,28 @@ class WebserverController(CoreController):
             setup_url = str(URL("/setup").with_query(hand_back))
             return web.Response(status=302, headers={"Location": setup_url})
         # Serve login page for external clients
-        login_html_path = str(RESOURCES_DIR.joinpath("login.html"))
-        async with aiofiles.open(login_html_path) as f:
-            html_content = await f.read()
-        return web.Response(text=html_content, content_type="text/html")
+        consent_card = ""
+        if return_url := request.query.get("return_url"):
+            _, category = is_allowed_redirect_url(
+                return_url, request, self.base_url, self.external_url
+            )
+            if category == "external":
+                # Continue has no address of its own, the page signs in when it is clicked
+                consent_card = await self._render_consent_card(return_url, None, "#")
+        page = await _render_template("login.html", {"{CONSENT_CARD}": consent_card})
+        return web.Response(
+            text=page,
+            content_type="text/html",
+            headers=SIGN_IN_CONSENT_HEADERS if consent_card else None,
+        )
 
     async def _handle_auth_login(self, request: web.Request) -> web.Response:
-        """Handle login request."""
+        """
+        Handle login request.
+
+        A login with a return_url that is valid but not trusted is answered with
+        confirm_return_url and no token, until the request holds return_url_confirmed.
+        """
         # Block until onboarding is complete
         if not self.auth.has_users:
             return web.json_response(
@@ -1437,6 +1452,25 @@ class WebserverController(CoreController):
                     },
                 )
 
+            if return_url:
+                # SECURITY (GHSA-j369-4c4w-7qmq): a token only goes to an address that is trusted
+                # or that the user agreed to. is_allowed_redirect_url returns (True, "external")
+                # for any other valid URL, so checking is_valid alone is not enough.
+                is_valid, category = is_allowed_redirect_url(
+                    return_url, request, self.base_url, self.external_url
+                )
+                if not is_valid:
+                    return web.Response(status=400, text="Invalid return_url")
+                if category != "trusted" and body.get("return_url_confirmed") is not True:
+                    return web.json_response(
+                        {"success": True, "confirm_return_url": True},
+                        headers={
+                            "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Allow-Methods": "POST, OPTIONS",
+                            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                        },
+                    )
+
             # Create token for user
             device_name = body.get(
                 "device_name", f"{request.headers.get('User-Agent', 'Unknown')[:50]}"
@@ -1452,17 +1486,6 @@ class WebserverController(CoreController):
 
             # If return_url provided, append code parameter and return as redirect_to
             if return_url:
-                # SECURITY FIX (GHSA-j369-4c4w-7qmq): only forward the token to trusted
-                # destinations. is_allowed_redirect_url returns (True, "external") for any
-                # unknown external URL, so checking is_valid alone would still leak the JWT.
-                # Unlike _handle_auth_authorize/_handle_auth_callback, this endpoint appends
-                # the token immediately with no consent step, so "external" must be rejected.
-                _, category = is_allowed_redirect_url(
-                    return_url, request, self.base_url, self.external_url
-                )
-                if category != "trusted":
-                    return web.Response(status=400, text="Invalid return_url")
-
                 redirect_url = build_code_redirect_url(return_url, token)
 
                 response_data["redirect_to"] = redirect_url
@@ -1682,24 +1705,23 @@ class WebserverController(CoreController):
         return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
 
     async def _render_consent_card(
-        self, return_url: str, state: str, continue_url: str, *, is_link: bool = False
+        self, return_url: str, state: str | None, continue_url: str, *, is_link: bool = False
     ) -> str:
         """
         Return the HTML that asks whether a sign-in may go to an address.
 
         :param return_url: The validated http(s) URL the client returns to.
-        :param state: The state of the sign-in.
+        :param state: The state of the sign-in, if the server gave it one.
         :param continue_url: The URL that hands the sign-in over.
         :param is_link: Whether the sign-in adds an account to a user.
         """
-        cancel_url = build_query_redirect_url(
-            return_url,
-            {
-                "error": "access_denied",
-                "error_description": "The sign-in was cancelled",
-                "state": state,
-            },
-        )
+        cancel_query = {
+            "error": "access_denied",
+            "error_description": "The sign-in was cancelled",
+        }
+        if state:
+            cancel_query["state"] = state
+        cancel_url = build_query_redirect_url(return_url, cancel_query)
         address = str(URL(return_url).origin())
         return await _render_template(
             "sign_in_consent_card.html",

@@ -225,6 +225,20 @@ Manages individual WebSocket connections:
 4. **Response**: Token and user info returned to frontend
 5. **Subsequent Requests**: Token included in Authorization header or WebSocket auth command
 
+A client that is not the web app opens the sign-in page of the server,
+`/login?return_url=<its callback>` ([login.html](../../helpers/resources/login.html)), which posts
+the `return_url` along with the credentials. Once these are verified, the address decides (see
+`is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)):
+
+- **Trusted**: the answer also holds `redirect_to`, the `return_url` with the token added as `code`
+- **Valid but not trusted**: the answer is `success` with `confirm_return_url: true`, and no token is
+  made. The page then asks the question of the redirect sign-in below
+  ([sign_in_consent_card.html](../../helpers/resources/sign_in_consent_card.html)). Continue posts
+  the credentials again with `return_url_confirmed: true`, which is answered as for a trusted
+  address. Cancel returns to the `return_url` with `error=access_denied` and `error_description`.
+  A page that can ask this is never shown in a frame
+- **Invalid**: the login is refused (HTTP 400) and no token is made
+
 ### Login Flow (Home Assistant OAuth)
 
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the
@@ -261,10 +275,9 @@ Manages individual WebSocket connections:
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
-   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost, a
-   private network address, the configured base URL and External URL, and the allowlisted Home
-   Assistant and app URLs (see `is_allowed_redirect_url` in
-   [redirect_validation.py](../../helpers/redirect_validation.py)).
+   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
+   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
    `return_url` (`/` when none or an invalid one was given), where the client reads the token

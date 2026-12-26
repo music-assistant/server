@@ -364,6 +364,10 @@ input[type="text"]:disabled {
     text-align: center;
 }
 
+.consent-card:focus {
+    outline: none;
+}
+
 .consent-card h1 {
     color: var(--fg);
     font-size: 22px;

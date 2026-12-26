@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import logging
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlparse
@@ -42,10 +41,9 @@ def is_allowed_redirect_url(
     1. Must use http, https, or registered custom scheme (e.g., musicassistant://)
     2. Same origin as the request - auto-allowed (trusted)
     3. Localhost (127.0.0.1, ::1, localhost) - auto-allowed (trusted)
-    4. Private network IPs (RFC 1918) - auto-allowed (trusted)
-    5. Configured base_url or external_url - auto-allowed (trusted)
-    6. Matches allowed redirect patterns - auto-allowed (trusted)
-    7. Everything else - requires user consent (external)
+    4. Configured base_url or external_url - auto-allowed (trusted)
+    5. Matches allowed redirect patterns - auto-allowed (trusted)
+    6. Everything else - requires user consent (external)
 
     :param url: The redirect URL to validate.
     :param request: Optional aiohttp request to compare origin.
@@ -106,12 +104,7 @@ def is_allowed_redirect_url(
             LOGGER.debug("Redirect URL trusted (localhost): %s", url)
             return True, "trusted"
 
-        # 3. Private network IPs - always trusted (for local network access)
-        if _is_private_ip(hostname):
-            LOGGER.debug("Redirect URL trusted (private IP): %s", url)
-            return True, "trusted"
-
-        # 4. Configured base_url or external_url - always trusted
+        # 3. Configured base_url or external_url - always trusted
         if base_url:
             base_parsed = urlparse(base_url)
             if parsed.netloc == base_parsed.netloc:
@@ -205,13 +198,3 @@ def _append_query_params(base: str, params: str) -> str:
         return f"{base}{params}"
     separator = "&" if "?" in base else "?"
     return f"{base}{separator}{params}"
-
-
-def _is_private_ip(hostname: str) -> bool:
-    """Check if hostname is a private IP address (RFC 1918)."""
-    try:
-        ip = ipaddress.ip_address(hostname)
-        return ip.is_private
-    except ValueError:
-        # Not a valid IP address
-        return False
