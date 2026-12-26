@@ -7,6 +7,7 @@ import os
 import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import WSMsgType
@@ -466,17 +467,76 @@ async def test_address_never_reaches_a_reloaded_instance(
 
 
 async def test_demo_page(mass: MusicAssistant) -> None:
-    """The demo plugin declares a page, which greets the user who opened it."""
-    await mass.register_provider_manifest(
-        os.path.join(PROVIDERS_PATH, "_demo_plugin_provider"), ProviderTier.CORE
-    )
-    instance_id = await _setup(mass, "_demo_plugin_provider")
-    _, token = await _user(mass, UserRole.GUEST)
+    """The demo plugin's page is one document, also at the path its menu action answers."""
+    address = await _open_demo_page(mass)
 
-    async with _get(mass, await _open(mass, token, instance_id)) as response:
+    async with _get(mass, address) as response:
+        assert response.content_type == "text/html"
         page = await response.text()
+    async with _get(mass, f"{address}item?uri=library%3A//album/1") as response:
+        assert await response.text() == page
+    async with _get(mass, f"{address}other") as response:
+        assert response.status == 404
 
-    assert page == "<!doctype html><p>Hello user_guest, from the demo plugin.</p>"
+    assert 'fetch("api/status")' in page
+    assert "window.musicAssistant" in page
+
+
+async def test_demo_page_status(mass: MusicAssistant) -> None:
+    """The demo plugin's page loads the status of the plugin for the user who opened it."""
+    address = await _open_demo_page(mass)
+
+    async with _get(mass, f"{address}api/status") as response:
+        assert await response.json() == {"user": "user_guest", "source_in_use": False}
+
+
+async def test_demo_page_answers_the_picked_items(mass: MusicAssistant) -> None:
+    """The demo plugin's page answers the name of each media item it posts the uri of."""
+    address = await _open_demo_page(mass)
+    uri = "builtin://playlist/all_favorite_tracks"
+
+    async with _post(mass, f"{address}api/items", json={"uris": [uri]}) as response:
+        answer = await response.json()
+
+    item = await mass.music.get_item_by_uri(uri)
+    assert answer == {"items": [{"uri": item.uri, "name": item.name, "media_type": "playlist"}]}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not json",
+        {"uri": "builtin://playlist/all_favorite_tracks"},
+        {"uris": "builtin://playlist/all_favorite_tracks"},
+        {"uris": []},
+        {"uris": [1]},
+        {"uris": ["builtin://playlist/all_favorite_tracks"] * 26},
+        {"uris": ["https://example.org/track.mp3"]},
+        {"uris": ["no uri"]},
+        {"uris": ["builtin://playlist/unknown"]},
+    ],
+)
+async def test_demo_page_refuses_other_items(mass: MusicAssistant, body: Any) -> None:
+    """The demo plugin's page resolves only a short list of media item uris."""
+    address = await _open_demo_page(mass)
+
+    kwargs = {"data": body} if isinstance(body, str) else {"json": body}
+    async with _post(mass, f"{address}api/items", **kwargs) as response:
+        assert response.status == 400
+        assert (await response.json())["error"]
+
+
+async def test_demo_page_looks_up_no_builtin_track(mass: MusicAssistant) -> None:
+    """The demo plugin's page refuses a built-in track, whose id is an address, unseen."""
+    address = await _open_demo_page(mass)
+    uri = "builtin://track/https://example.org/track.mp3"
+
+    with patch.object(mass.music, "get_item_by_uri", AsyncMock()) as lookup:
+        async with _post(mass, f"{address}api/items", json={"uris": [uri]}) as response:
+            assert response.status == 400
+            assert (await response.json())["error"]
+
+    lookup.assert_not_awaited()
 
 
 def _assert_page_headers(response: ClientResponse) -> None:
@@ -614,6 +674,20 @@ async def _api(mass: MusicAssistant, token: str, command: str, **args: Any) -> A
         return await response.json()
 
 
+async def _open_demo_page(mass: MusicAssistant) -> str:
+    """
+    Set up the demo plugin and open its page as a guest; return the page's address.
+
+    :param mass: The server.
+    """
+    await mass.register_provider_manifest(
+        os.path.join(PROVIDERS_PATH, "_demo_plugin_provider"), ProviderTier.CORE
+    )
+    instance_id = await _setup(mass, "_demo_plugin_provider")
+    _, token = await _user(mass, UserRole.GUEST)
+    return await _open(mass, token, instance_id)
+
+
 def _get(mass: MusicAssistant, address: str) -> Any:
     """
     Request a page address the way a browser tab opens it, without any credentials.
@@ -622,6 +696,17 @@ def _get(mass: MusicAssistant, address: str) -> Any:
     :param address: The page address the server issued, with an optional sub-path.
     """
     return mass.http_session_no_ssl.get(f"{mass.webserver.internal_base_url}/{address}")
+
+
+def _post(mass: MusicAssistant, address: str, **kwargs: Any) -> Any:
+    """
+    Post to a page address the way the page itself does, without any credentials.
+
+    :param mass: The server.
+    :param address: The page address the server issued, with a sub-path.
+    :param kwargs: The body, as json or data.
+    """
+    return mass.http_session_no_ssl.post(f"{mass.webserver.internal_base_url}/{address}", **kwargs)
 
 
 def _ws(mass: MusicAssistant, address: str) -> Any:

@@ -69,6 +69,7 @@ class ScanErrors:
       files are missing from the scan result too, so they block deletions as well.
     - failed_paths: The first few paths that could not be read, named in the summary
       so the user can find them without turning on debug logging.
+    - failed_folders: Every folder that could not be read, or that holds a file that could not.
     - consecutive_failures: Directories that failed since the last one read
       successfully, excluding failures that do not point at unreachable storage.
     """
@@ -78,6 +79,7 @@ class ScanErrors:
     failed_entries: int = 0
     consecutive_failures: int = 0
     failed_paths: list[str] = field(default_factory=list)
+    failed_folders: set[str] = field(default_factory=set)
 
     @property
     def aborted(self) -> bool:
@@ -128,6 +130,8 @@ class ScanErrors:
             return
         self.failed_dirs += 1
         self._remember_path(path)
+        if path:
+            self.failed_folders.add(path)
         if not counts_toward_abort:
             return
         self.consecutive_failures += 1
@@ -147,6 +151,8 @@ class ScanErrors:
             return
         self.failed_entries += 1
         self._remember_path(path)
+        if path:
+            self.failed_folders.add(os.path.dirname(path))
 
     def _remember_path(self, path: str | None) -> None:
         """Keep the first few failed paths as examples for the user."""
@@ -250,6 +256,31 @@ class FileSystemItem:
             created_at=created_at,
             metadata_token=str(stat.st_mtime_ns),
         )
+
+
+@dataclass
+class AudiobookFolder:
+    """
+    An audiobook folder with files the library sync has to read.
+
+    - path: Relative path of the folder.
+    - signature: Signature of the audio files and artwork in the folder and its disc folders.
+    - files: All audio files in the folder and its disc folders.
+    - changed: Stored checksum of every file to read again, None for a file without library item.
+    - stored: Stored checksum of every file with a library item.
+    - library_ids: Library item id of every file with a library item.
+    - missing: Files with a library item that are no longer in the folder.
+    - incomplete: True if the scan could not read all of the folder.
+    """
+
+    path: str
+    signature: str
+    files: list[FileSystemItem]
+    changed: dict[str, str | None]
+    stored: dict[str, str]
+    library_ids: dict[str, int]
+    missing: list[str]
+    incomplete: bool = False
 
 
 def is_metadata_file(item: FileSystemItem) -> bool:

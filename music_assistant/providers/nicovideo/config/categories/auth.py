@@ -13,12 +13,7 @@ class AuthConfigCategory(ConfigCategoryBase):
 
     user_session = _auth.secure_str_or_none_config(
         key="user_session",
-        label="User Session ( 'user_session' in Cookie)",
-        description=(
-            "Log in to nicovideo.jp in your browser and copy the value of its "
-            "'user_session' cookie (e.g. from the browser's developer tools). "
-            "Enter a new value here when the session expires."
-        ),
+        label="User session cookie",
     )
 
     def save_user_session(self, value: str) -> None:

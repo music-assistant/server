@@ -45,6 +45,7 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import sanitize_http_header_value
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -79,7 +80,7 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat
+    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -90,10 +91,11 @@ async def _pcm_passthrough_stream(
 
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format)
+            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
         async for chunk in audio_input:
             yield chunk
 
@@ -454,7 +456,7 @@ class LiveSources:
                 **_audio_source_headers(source_name, output_format.output_format_str),
             },
         )
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -491,7 +493,12 @@ class LiveSources:
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send the raw bytes, after a WAV header for a WAV
-            audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
+            audio_bytes = _pcm_passthrough_stream(
+                audio_input,
+                output_format,
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
+            )
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
                 audio_input,
@@ -507,6 +514,8 @@ class LiveSources:
                 # keep the encode stage from reading further ahead than it needs to: a live
                 # source's latency is whatever is buffered between it and the player
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
             )
         return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 

@@ -19,6 +19,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
@@ -158,7 +159,7 @@ def _player() -> MagicMock:
     )
     player.api.group.stop = AsyncMock()
     player.provider.is_silent_client.return_value = False
-    player.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.provider.speaker_output.side_effect = SpeakerOutput
     return player
 
 

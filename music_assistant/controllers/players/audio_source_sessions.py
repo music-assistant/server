@@ -8,7 +8,7 @@ the moment the source is selected on a player until the player is done with it.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from music_assistant_models.audio_processing import ActiveSourceAudioDetails
+    from music_assistant_models.enums import ContentType
     from music_assistant_models.media_items import AudioSource
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
@@ -113,8 +114,8 @@ class AudioSourceSessions:
     - Showing what audio analysis recognised in the source while the plugin reports nothing
 
     A provider reads the session of its source with ``get`` and reports to it with
-    ``update_metadata``, ``update_options`` and ``refresh``. The other methods are for the
-    players and streams controllers.
+    ``update_metadata``, ``update_codec``, ``update_options`` and ``refresh``. The other methods
+    are for the players and streams controllers.
     """
 
     def __init__(self, mass: MusicAssistant) -> None:
@@ -229,6 +230,42 @@ class AudioSourceSessions:
         session.stream_metadata_last_updated = time.time()
         session.stream_metadata_reported = True
         self.mass.players.trigger_player_update(player_id)
+
+    def update_codec(
+        self,
+        player_id: str,
+        source_id: str,
+        provider_instance_id: str,
+        codec: ContentType,
+    ) -> None:
+        """
+        Show another codec for the live source playing on a player, without a new stream.
+
+        For a source whose stream details carry a ``decoded_audio_format``: the stream keeps
+        delivering that. Rejected silently unless the source playing on the player is owned by
+        ``provider_instance_id`` with ``item_id == source_id``, and before its stream exists.
+
+        :param player_id: The player whose session should receive the update.
+        :param source_id: The AudioSource.item_id emitting this update.
+        :param provider_instance_id: The provider instance id emitting this update.
+        :param codec: The codec the source receives its audio in now.
+        """
+        session = self._source_sessions.get(player_id)
+        if (
+            session is None
+            or session.source_id != source_id
+            or session.provider_instance_id != provider_instance_id
+            or session.streamdetails is None
+        ):
+            return
+        session.streamdetails.audio_format = replace(
+            session.streamdetails.audio_format,
+            content_type=codec,
+            codec_type=codec,
+            # derived from the codec again
+            output_format_str="",
+        )
+        self.mass.streams.audio_processing.refresh_source(player_id)
 
     def show_analysis_metadata(
         self,

@@ -228,6 +228,9 @@ A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happen
 - **Selection**: each stream of the source selects it on its plugin, with a token of its own (`on_source_selected`), and unselects it when it ends (`on_source_unselected`). Every stream opens the source in one place (`_open_audio_source_stream`, which returns an `AudioSourceStream`): it selects the source, claims its session, resolves its stream details and publishes what the source does to its audio. On the source route and as live HLS the plugin is told the owner of the source as the player, as the url's player can be a protocol bridge that is gone by the time the plugin uses its id; for a raw PCM consumer it is told that consumer. A refusal is logged with the protocol that asked for the stream. A probe (`HEAD`) is answered without the plugin. A request the plugin refuses, for a source it reports gone, or of a session that no longer plays gets a `404`, so the renderer gives up instead of retrying as it would on a `500`; any other failure to open the source gets a `404` as well, with one error line. A source whose stream fails before it started is taken off its player (`_release_unstarted_audio_source`), which would otherwise go on showing a source that never played. On the source route a stream has started once its response is prepared.
 - **The end of a stream**: a newer request takes the source over, and the stream before it ends. A stream also ends when the source stops, and on the source route when its encode fails or the player closes the connection. While the source is silent, the route checks every second whether the source stopped or the player left.
 - **Its audio**: it has no buffer, no volume normalization and no crossfade, and plays in the format of the source, at a sample rate the player takes (`_select_audio_source_pcm_format`). The source route applies the DSP of the player, starts with the silence of the head start of its protocol and adds silence again when the audio falls behind (`PlayerProtocol.live_stream_head_start`), and sends the PCM of the source without ffmpeg when the player takes it unchanged: as a WAV, or raw for a player that does not read a WAV header. Its pacing is described in [Pacing](#pacing).
+- **Play times**: a source can know when each part of its audio has to be heard, as the AirPlay Receiver gets it from the sending device. Its plugin says so with `gives_play_times` and returns the times of an open stream from `get_audio_source_timing()`, as a `LiveTiming` (`helpers/live_timing.py`) that maps a position in the stream to a play time.
+  - A player whose protocol has `follows_source_play_times` (see [Players by Trait](#players-by-trait)) asks for them and plays the audio at those times. `LiveTimeline` (`helpers/live_timeline.py`) decides where each part of the audio goes and how the difference between the two clocks is made up for. Any other player plays the audio as it arrives.
+  - While the plugin sends nothing, the stream is kept going with silence (`audio_source_silence_keepalive`). That silence takes up positions in the stream but has no play time, so each piece is reported to the plugin with `on_audio_source_silence()`: the stream it went into, how many frames the plugin had sent before it and how many frames of silence follow. The plugin adds it to its `LiveTiming`. Without that, everything after the gap would play at the wrong time.
 
 ## Stream Source Selection
 
@@ -365,30 +368,34 @@ Any other stream carries none, and neither does a live HLS stream (see [A Stream
 
 ### The Length of a Stream
 
-An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
+An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a setting: a user can only try others for a while, see [Players by Trait](#players-by-trait):
 
-- A player that is built around files (`PlayerProtocol.fetches_files`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
+- A player that is built around files (`PlaybackQuirk.FETCHES_FILES`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
   - A player whose playable formats name HLS for a codec (for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist.
   - When it takes the codec only as HLS, everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below.
   - A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
-- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
+- A player that stops or loops the audio without a length (`PlaybackQuirk.REQUIRES_CONTENT_LENGTH`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
   - The flow stream, a live source and a single item declare 12 hours of audio (`DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
   - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
   - An announcement is rendered in full and sent with its real length, as is every part of an HLS stream.
 
 #### Players by Trait
 
-The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`.
+The traits are properties of a player's protocol (`PlayerProtocol`, `PlaybackQuirk`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`. It declares the quirks of a player in `default_playback_quirks`, and the server reads them from `playback_quirks`.
+
+None of the quirks is a setting, as a user can not tell which ones a player needs. On the advice of a maintainer a user can try others in the troubleshooter of the player (under the problem that is not listed): the players controller keeps those in memory only (`override_playback_quirks`), `playback_quirks` returns them instead of the declared ones, and they are gone when the server restarts. What helps then goes into `default_playback_quirks` for that model.
 
 | Trait | What the player gets | Players |
 |-------|----------------------|---------|
-| `fetches_files` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
+| `PlaybackQuirk.FETCHES_FILES` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
 | `Delivery.HLS` in the `PlayableFormat.deliveries` of a codec | A track, a podcast episode or an audiobook in that codec as an HLS stream with its length | For FLAC only: Sonos S2 speakers, Bluesound players and Cast devices |
 | `Delivery.HLS` without `Delivery.STREAM` | Every stream without a length in that codec as a live HLS stream | For FLAC only: Sonos S2 speakers and Cast devices |
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
-| `requires_content_length` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
-| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
+| `follows_source_play_times` | The play times of a live source that gives them, and its audio as early as the source can send it (see [Live Sources](#live-sources)) | AirPlay and Sendspin |
+| `PlaybackQuirk.REQUIRES_CONTENT_LENGTH` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
+| `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
+| `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
 | `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
@@ -405,7 +412,7 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 
 ### A Track as a File
 
-A player that is built around files (`PlayerProtocol.fetches_files`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
+A player that is built around files (`PlaybackQuirk.FETCHES_FILES`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
 
 `ItemDelivery.item_delivery` (`delivery.py`) decides: an item goes out in the first way the player takes its codec in (`PlayerProtocol.deliveries_for`: the ways its playable formats name and only those, else a file for a player that fetches files, and a stream last) that the item can have, else as a stream without a length.
 
@@ -455,7 +462,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 - Audio that ends before the declared length ends the file in one of two ways.
   - For most players the body just ends; from then on the file has its real size, and a request at or past it gets a `416` with that size.
-  - A player that takes that answer as an error instead of as the end of the track (`PlayerProtocol.requires_complete_files`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
+  - A player that takes that answer as an error instead of as the end of the track (`PlaybackQuirk.REQUIRES_COMPLETE_FILES`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
     - `FileStream.silence` makes it from the offsets alone, so the same offset keeps giving the same bytes: zeros in a WAV file, and in an MP3 file the frames it has there, each a header as the encoder writes it for a frame of silence and no audio data. It starts where the encode really ended, so the size is exact whatever a resampler rounds.
   - Only a source that was read out for a player that stayed ends a file either way: an encode also ends when its audio is taken away, its player hangs up or the session is replaced, and then nothing is filled and no size is set.
   - A file that misses more than `MAX_FILL_SECONDS` of audio is not filled either and ends as it does for every other player: its item lists far more than the audio that plays has (a preview of a track), and ending early costs the player no more than the audio it still holds.
@@ -759,19 +766,51 @@ player playing 5.1 or 7.1 gets that stream until the leader's next start: no pro
 shared stream lists 5.1 or 7.1, and a protocol that converts per member is not affected. And a
 player whose last member left plays stereo until its next start.
 
+**A protocol that pulls its audio** as raw PCM (`StreamsController.get_stream()`) and converts
+it for each of its players itself picks the channel count of every pull, and says so in
+`PlayerProtocol.pull_channel_count()`: for a source of a given channel count, and without one
+for the most channels it pulls any source in. The core asks it in two places only, where it
+has to know the width of a pull before the pull is made: `queue_item_channel_count()`, so the
+buffer of an item holds what the pull reads, and the width check ahead of a crossfade in a
+stream that is pulled, so two items are mixed only when both are pulled in the same count and
+play gapless otherwise. Sendspin is such a protocol: while a member of a group has a 5.1 or
+7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
+in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see
+the Sendspin provider README). `stream_channel_count()` and the selection of formats and
+sample rates never ask it: the players of such a protocol keep the formats they have
+without it.
+
 The buffer, the PCM format of an item, of a flow stream and of a live source, the output
-format and the announcement route all ask it. What a stream sends to its player has one
-layout from its start to its end, whatever its sources and their buffers hold. The sample
-rates of such a stream come from the playable formats that list the layout. Every item of the
-stream plays in the layout, so a mixed queue never changes format:
+format and the announcement route all ask `stream_channel_count()`. What a stream sends to its
+player has one layout from its start to its end, whatever its sources and their buffers hold.
+The sample rates of such a stream come from the playable formats that list the layout. Every
+item of the stream plays in the layout, so a mixed queue never changes format:
 
 | Source | In a 5.1 stream | In a 7.1 stream |
 |---|---|---|
-| Mono | On front left and right, at its own level (see stereo sources below) | The same |
-| Stereo | On front left and right (see stereo sources below) | The same |
-| Four channels (quad) | Its own channels, centre and LFE silent | The same, sides silent too |
-| 5.1 | As it is | Its own channels, sides silent |
-| 7.1 | Folded: its six 5.1 channels play 4.65 dB lower and each side joins its back at -7.66 dB, so the sum can not clip | As it is |
+| Mono | On front left and right, at its own level (see stereo upmix below) | The same |
+| Stereo | On front left and right (see stereo upmix below) | The same |
+| Four channels (quad) | Its own channels, centre and LFE silent | The same, its second pair on the surround speakers, the rear pair silent too |
+| 5.1 | As it is | Its own channels, the surround pair on the surround speakers, the rear pair silent |
+| 7.1 | Folded: its fronts, centre, LFE and side pair play 4.65 dB lower, the side pair as the surround pair, and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
+
+**The surround pair** of a source of up to six channels plays on the surround speakers of 7.1,
+the side pair `SL`/`SR`, whatever name its file gives that pair; the rear pair `BL`/`BR` exists
+in 7.1 only. FFmpeg matches channels by their names, and the pair of a 5.1 stream has the name
+of the rear pair of 7.1, so a conversion between up to six channels and more than six passes
+FFmpeg's `5.1(side)` layout, in both directions (`_get_channel_conform_filter()`). That is one
+rule for every place a conversion runs: a four-channel file plays the same on a 7.1 player
+straight from its source as from its 5.1 buffer. The rule goes by the channel count, so it
+holds for the less common layouts too: a single back centre (`4.0`, `4.1`) plays on both
+surround speakers, 3 dB lower on each.
+
+FFmpeg folds a file by the positions its header names: eight channels with wide fronts in
+place of a side pair keep their only pair as the surround pair of 5.1. PCM names no positions,
+so audio that is held in eight channels is 7.1 from there on. Where such audio is folded to
+5.1 (a Sendspin member with a 5.1 layout, which takes it from an eight-channel pull), the only
+pair of a file with wide fronts counts as the rear pair, and the back centre of a 6.1 file as
+a part of it: against the other channels of the file both play 3 dB lower than where the file
+itself is folded to 5.1.
 
 **The buffer** holds the channels of its source: one and two channels as they are, whatever the
 stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
@@ -785,29 +824,115 @@ that holds another channel count than its player gets now (the setting changed, 
 joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
 makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
 
-**Stereo sources.** The stereo sources setting (`get_stereo_sources()`, stored and looked up like
+**Stereo upmix.** The "Stereo upmix" setting (`get_stereo_sources()`, stored and looked up like
 the output channels) of the protocol whose layout the stream gets, found the same way, says how a
-mono or stereo item plays in a 5.1 or 7.1 stream. Front speakers only, the default, is the
-widening above. All speakers also plays each side on every speaker of that side, at its own
-level, with the centre and the LFE silent. Upmix runs FFmpeg's `surround` filter: what both sides
-share goes to the centre and what they do not to the surround speakers. It runs with the LFE
-channel silent, as a receiver that manages its own bass would otherwise play the bass twice, and
-with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the end and
-trimmed off the start, so every sample keeps its position and the item keeps its length. No gain
-makes up for the upmix: next to the source it plays quieter or louder, with the content and the
-layout. A mono source is duplicated to stereo first. A source of more than two channels is never
-placed this way, also where its buffer holds it folded to stereo.
-The placement is a filter of the read of an item from its buffer (`get_queue_item_stream()`),
+mono or stereo item plays in a 5.1 or 7.1 stream. Off (front speakers only), the default, is the
+widening above and nothing else. The two other choices (`get_ffmpeg_stereo_source_filter()`)
+play the item about as loud as Off does, with similar bass:
+
+- The item is split at 250 Hz (`_PLACEMENT_SPLIT_HZ`) by a Linkwitz-Riley pair of 24 dB per
+  octave, whose two parts add up to the level of the source. The part below the split stays on
+  the front pair at its own level. Copies of bass on more speakers add up in the room and on
+  the LFE of bass management (below), so without the split the bass would change with the
+  choice and the layout. With it the LFE holds similar bass for every choice. Two examples,
+  measured where the difference is largest (the upmix in 7.1, a tone at the crossover
+  frequency), not bounds: with a tone on the left and one 7 Hz above it on the right the LFE
+  lies 0.1 dB above that of Off at the default crossover of 80 Hz, 0.5 dB at 120 Hz and
+  2.8 dB at 200 Hz, the highest crossover, which lies close to the split. With one tone a
+  quarter of a cycle apart on the two sides that is 0.1, 0.6 and 3.2 dB. The levels match the
+  power of the speakers together, not every signal or every seat.
+- All channel stereo plays the part above the split of each side on every speaker of that side,
+  each at 1/√N of its level for the N speakers of a side (two in 5.1, three in 7.1), so
+  together they carry the power of the one front speaker. Centre and LFE stay silent.
+- Surround upmix runs FFmpeg's `surround` filter on the part above the split: what both sides
+  share goes to the centre and what they do not to the surround speakers. It runs with the LFE
+  channel silent, as a receiver that manages its own bass would otherwise play the bass twice,
+  and with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the
+  end and trimmed off the start, so the upmix adds no delay, next to the part below the split
+  too, and the item keeps its number of frames. The filter loses 1 to 3 dB over the speakers
+  together, with the content and the layout, so its part gets 2 dB back (`_UPMIX_MAKE_UP_DB`):
+  the upmix plays within 1 dB of the source on mono, one-sided and noise sources with nothing
+  to three quarters shared by both sides. Those are the sources measured, not a bound for
+  every recording.
+- The fragment works in float from its start, whatever the format of the stream: its parts
+  are added up again, which integer samples would round and clip on the way.
+
+Accepted: the split turns the phase of the source, as every crossover does: a pulse of bass
+peaks about 1.9 ms later than in the source. That raises the
+peaks of a master that is clipped or limited to full scale. Measured on a master clipped 6 dB
+into full scale: +2.2 dBFS for all channel stereo and +2.9 dBFS for the upmix, about 1 dB of
+it from the make-up, on up to 0.3 % of the samples. The high-pass of bass management alone
+takes the same master to +3.2 dBFS. Volume normalization turns such a master down ahead of the
+placement. Without it those peaks clip where the stream becomes integers: at the output of the
+read for a stream of integer PCM, at the output to the player for a float one.
+
+A mono source is duplicated to stereo first. A source of more than two channels that plays
+in a stream with a layout is never placed this way, also where its buffer holds it folded to
+stereo. (A Sendspin group whose members do not share one layout plays a continuous stream in
+stereo, and its members with a layout place that stream, whatever was recorded: see the
+limits in the Sendspin README.) The placement is a fragment
+(`ComplexFilter`) of the read of an item from its buffer (`get_queue_item_stream()`),
 after the volume normalization of the item and in place of FFmpeg's own widening, which would
 run ahead of every other filter. Only there is the channel count of the item known, so a queue
 that mixes stereo and 5.1 items keeps one format and a crossfade mixes two streams of the full
 layout. The analysis of a queue item reads its buffer and never sees the placement. A live source
 follows the setting where it is widened (`_iter_audio_source_pcm()`), on the player of its
 session, and its analysis gets the audio after the placement. An announcement and the audio
-overlay stay on the front pair. Accepted: the upmix works in windows, so a read that starts
-elsewhere in an item (a seek, a restart, where a smart fade hands over to the rest of the item)
-can place the sound a little differently from there on than one continuous read; no sample is
-lost or moved.
+overlay stay on the front pair.
+
+The placement has a memory: the filters of the split ring on for some milliseconds, and the
+upmix works in windows of 4096 frames. A read that starts where music plays on would click
+(a step of -11 dBFS on bass at -10 dBFS), so it starts the placement on the audio that came
+before (`FilterLeadIn`) and cuts what the placement makes of that. The lead-in is
+`get_stereo_source_lead_in()` frames long: a window of the upmix, counted back to a frame
+where a window of a placement that ran from the first frame starts, as the upmix only repeats
+its output on the same windows. The split has settled within 20 ms, which a window covers up
+to 192 kHz.
+
+- A read that starts inside an item (a seek, a stream that takes an item over, the rest of an
+  item whose start a crossfade played) starts on the audio ahead of its position in the
+  buffer of the item (`AudioBuffer.get_raw_stream()`), with silence for audio the buffer no
+  longer holds.
+- In a continuous stream the read of an item that plays right after another one, without a
+  crossfade, starts on the end of the read before it, which the stream keeps in the one
+  `FilterLeadIn` it gives its reads (`get_queue_flow_stream()`). The end reaches the
+  placement at the gain it played at. A gain stage has given it that gain already. The gain
+  of a `volume` filter is kept with the end, and the read it starts gives the end that gain
+  and its own gain to its own audio only (`get_lead_in_gain_filters()`). So items join as
+  their gained audio placed in one go, with the step their gains make where they differ, as
+  without the placement.
+- A track that was read ahead for a fade that does not play (the next track of an album)
+  started on nothing. It is read again from its buffer when it would have started on the
+  end that is held for it and its buffer still holds its start. Else the read that is open
+  plays on and the track starts on nothing, as reading it again would open its source a
+  second time: a full buffer evicts audio the read ahead has passed (one of 60 seconds keeps
+  12 behind the reader), and a buffer that is not seekable hands out each second once.
+- Starting on nothing is right for the first item of a stream, an item that fades in (over
+  the item before it, or after a resume), an item that plays again from its start after a mix
+  that failed, an item behind one that was not placed or that has another PCM format, and a
+  read at another playback speed, which leaves no frame count to cut by. Each of these leaves
+  its end to the item after it as any other does.
+- The item streams of a player that plays its items gapless itself each start on nothing, as
+  every filter of the player's output plan does there: only the player knows whether it plays
+  the stream behind the item before it or after a skip, and audio the listener did not hear is
+  no start for it. Where two tracks are cut from one continuous recording such a stream steps
+  as any filter that starts there: -10.8 dBFS for the placement, -11.1 dBFS for a high-pass
+  at 80 Hz of the user's and -12.1 dBFS for bass management on the same cut, against -42.7
+  dBFS without any of them. Tracks with silence between them are not affected.
+
+A read that starts on its lead-in lies within -100 dBFS of the same audio placed in one go,
+each item at its own gain (measured at 44.1 and 48 kHz, -88 dBFS at 192 kHz). That holds
+where the lead-in is audio: the end of the read before it, or audio its buffer still holds.
+Accepted: the upmix looks half a window ahead, so it places the last window of an item that
+ends without the item after it. In a continuous stream that window (85 ms at 48 kHz) lies
+-45 dBFS from the two items placed in one go on bass with overtones at -10 dBFS, and -30 dBFS
+on noise at -20 dBFS, without the click of a placement that starts on nothing.
+
+Accepted too: an end is kept as the filters of its read got it, at the one gain of that read,
+not as a limiter or a fade shaped it. So two joins in a continuous recording still step, on
+the same bass signal: -11.5 dBFS where the limiter of a raised item worked on its last tenth
+of a second and the item after it is not raised, and -14 to -20 dBFS where an item ends while
+its fade-in after a resume still runs (a resume within its last three seconds).
 
 **Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
 followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
@@ -824,12 +949,248 @@ source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its ster
 the one a stereo play of the item measures. Only the count is compared, so six channels in
 another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
 
-**DSP** on a stream of more than two channels: the filters that take any channel count
-(equalizer bands, tone controls, gain, compressor, limiter) run on every channel. The preamp
-per channel of the equalizer sets the front pair and passes the other channels on as they are.
-Room correction, convolution and the filters that exist for two channels only (balance, stereo
-width, crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
-restarts playback.
+**DSP** on a stream of more than two channels (`helpers/dsp.py`, `STREAM_SPEAKERS`):
+
+- A DSP config names the speakers, not the channels of a layout. The surround pair is `SL`/`SR`
+  in 5.1 and in 7.1, the rear pair `BL`/`BR` exists in 7.1 only, so a surround setting stays
+  when the output changes between 5.1 and 7.1. FFmpeg's 5.1 layout names its surround pair
+  `BL`/`BR`; the helper turns a speaker into the FFmpeg channel of the stream in one place
+  (`_ffmpeg_channel()`).
+- A filter set on all channels (equalizer bands, tone controls, gain, compressor, limiter)
+  runs on every channel. A high or low pass set on all channels, as a filter or as an
+  equalizer band, leaves the LFE alone, so it never cuts the bass the LFE carries; one set on
+  the LFE itself runs on the LFE.
+- An equalizer band, a high or low pass and the preamp per channel can be set on one speaker
+  and run on that speaker only. On a stream without that speaker (a stereo stream, a 5.1
+  stream for a rear speaker) the filter is left out. The overall preamp plays on every
+  speaker, on top of the preamp of the speaker; a trim of a speaker the stream lacks changes
+  nothing. For a stereo output a mono item is widened to the front pair ahead of the DSP, so
+  it counts as the front pair and takes the filters of those speakers; for a one-channel
+  output it stays mono and takes none of them.
+- Speaker distances, on a 5.1 or 7.1 stream, delay each speaker by the time its sound reaches
+  the listener earlier than that of the farthest speaker, in whole samples at the speed of sound
+  (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
+  does not count as the farthest. The filters put out the largest delay more than they take
+  in; a delivery of a fixed length ends before those last samples. The delays are
+  reported apart from the filters, in milliseconds per speaker
+  (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
+  read a filter list that holds the filter; such an output is never reported bit perfect.
+  On a stereo or mono stream the distances delay nothing, as a room correction measured at the
+  seat already holds the arrival times of the front pair; a filter stored for such a player
+  stays in its config.
+- Convolution uses the impulse response set per speaker (`per_channel_irs`) and leaves the
+  stereo one (`ir_id`) out. Each speaker is convolved alone at the rate of its impulse
+  response, as resampling the impulse response changes its level. Of a stereo file a left
+  speaker takes the left channel, a right speaker the right channel and the centre and the
+  LFE the mix of both.
+- A convolution runs each speaker on a branch of its own that is added back to the stream,
+  which keeps every other speaker bit for bit and the stream at its length.
+- Room correction and the filters that exist for two channels only (balance, stereo width,
+  crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
+  restarts playback. The room correction setting of a player whose music plays in such a
+  stream names the reason in `unavailable_reason`, and a measurement or comparison of it is
+  refused (see the room correction controller's README).
+
+**Bass management** (`CONF_BASS_MANAGEMENT`, off by default, stored and looked up like the output
+channels) plays the bass of the main speakers of a 5.1 or 7.1 stream on its LFE channel, for a
+player whose amplifier does not do that itself. The output plan (`get_player_output_plan()`)
+builds it for every stream of that width that runs through the plan (an announcement that plays
+on its own does not), so a stereo item that plays on the front pair has its bass on the LFE
+too. On a stereo stream the stored setting does nothing. In the order of the plan:
+
+- `bass_to_lfe_filter()` adds the main speakers below the crossover frequency
+  (`CONF_CROSSOVER_FREQUENCY`, 80 Hz by default) to the LFE, each 10 dB lower
+  (`BASS_MANAGEMENT_GAIN`): by the playback convention of the LFE channel, the amplifier or
+  receiver plays it 10 dB louder than a main channel. The LFE keeps its own audio. The bass comes
+  from a branch that is added back to the stream, which keeps every main speaker bit for bit and
+  the stream at its length. The fragment works in float from its start, whatever the format of
+  the stream, as the bass of several main speakers together passes full scale.
+- `lfe_limiter_filter()` follows right behind it. The bass of every main speaker together takes
+  the LFE over full scale, measured up to +5.3 dBFS in 5.1 and +7.5 dBFS in 7.1 with a 40 Hz
+  tone at full scale on every channel. The limiter holds the LFE at full scale and never turns
+  another channel down.
+- Two high-pass sections of 12 dB per octave at that frequency take the bass off the main
+  speakers. With the two sections of the low-pass in the fragment they make a Linkwitz-Riley
+  crossover: a speaker and the LFE, played 10 dB louder, together have the level of the source
+  at every frequency (not its waveform, as the crossover turns the phase). The fragment comes
+  first, as it reads the main speakers with their bass.
+- The DSP filters of the player follow, so a filter, a trim or a distance of a speaker works on
+  what that speaker plays, the bass it got included.
+
+So bass management hands on an LFE that never passes full scale and asks no more of the DSP of
+the player than any channel at full scale does. The Safety Limiter of the user has one gain for
+all channels: with loud bass on every main speaker it turns the speakers down 1.9 dB, as it does
+for one channel at full scale. A gain the user puts on the LFE is the user's own, as on every
+other channel, and the Safety Limiter of the user is what holds it.
+
+Bass management is no filter of the user and is not listed with those, but its plan reports
+`alters_audio`, so the output is never reported bit perfect. A change of the setting or of its
+frequency restarts a stream that plays.
+
+**A multi-channel player with a centre, surround or rear speakers** plays in a 5.1 or 7.1 stream
+that holds the audio in the layout of its speakers, and each speaker picks its channels from
+that stream. These helpers make that, for the provider of such a player:
+
+- `get_layout_stream_channels()` names the stream of a layout (`ChannelLayout`): six channels
+  for 3.0, 3.1, 4.0, 4.1, 5.0 and 5.1, eight for 7.1, and none for a layout that plays in a
+  stereo stream (a stereo pair, 2.1 and 1.1). In a stream of six channels the surround pair of
+  the layout is the surround pair of 5.1.
+- `get_ffmpeg_layout_filter()` brings audio into the layout, in place of FFmpeg's own widening
+  or fold of the channel count. A channel of the stream that the layout has no speaker for is
+  silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
+  two `aresample` steps, into the speakers of the layout and back into the names of the stream,
+  with `rematrix_maxval=1` as in the buffer: a channel without a speaker goes to the speakers
+  next to it, and every channel is turned down so far that channels at full scale together
+  reach full scale and do not pass it. The LFE of the source plays at the level of the other
+  channels on a layout with a subwoofer and is dropped on one without (the levels are in the
+  table below).
+- A mono or stereo source is placed by the stereo upmix setting, as above, on the speakers the
+  layout has. Off is the front pair. All channel stereo shares a side over the speakers of that
+  side, which on a layout with one speaker a side (3.0, 3.1) is the front pair again. The
+  surround upmix makes the speakers of the layout: into a layout without a centre or without
+  surround speakers FFmpeg's filter loses a decibel more, so there its part gets 3 dB back
+  (`_SMALL_LAYOUT_UPMIX_MAKE_UP_DB`). On the sources measured the upmix of 4.0 and 4.1 plays
+  within 0.3 dB of the source. That of 3.0 and 3.1 lies between 1.8 dB under and 1.8 dB over
+  it, as such a layout has no speaker for what the two sides do not share.
+- `speaker_pick_filter()` is one `pan` that puts out the channels of a speaker, in the order
+  the speaker is sent them, and nothing else. A speaker on one channel gets that channel in
+  every channel it is sent.
+
+The level of each channel of a source on a speaker of the left side and on the centre (the
+right side mirrors the left one):
+
+| Layout | 5.1 source | 7.1 source |
+| --- | --- | --- |
+| 3.0, 3.1 | front 0.586 + surround 0.414, centre 0.586 | front 0.414 + surround 0.293 + rear 0.293, centre 0.414 |
+| 4.0, 4.1 | front 0.586 + centre 0.414, surround 0.586 | front 0.586 + centre 0.414, surround 0.586 + rear 0.414 |
+| 5.0, 5.1 | as it is | every channel 0.586, surround 0.586 + rear 0.414 |
+| 7.1 | as it is, its surround pair on the side pair | as it is |
+
+**A continuous stream of such a player is built in its layout.** One that held every item as
+plain 5.1 for the speakers to fold would play a stereo item too quiet, as the fold turns down
+every channel it is given: 4.65 dB into a layout of three or four main speakers. So the
+protocol that pulls the stream names the layout and its stereo upmix choice
+(`get_stream(flow_layout=)`, a `FlowLayout`), in the channel count of the stream of that
+layout, and its speakers pick their channels from a stream nothing folds again.
+`get_queue_flow_stream()` hands the layout to every read of an item it opens: the read of the
+item, the read ahead of a crossfade and the read after a mix that failed.
+
+`get_queue_item_stream()` brings the item into the layout from what its buffer holds, after
+the volume normalization of the item:
+
+- A mono or stereo item is placed by the choice the layout names, whatever the player stores
+  for itself, with the lead-in of a placement described above. So it keeps its level.
+- A wider item is folded from the channel count of its buffer, behind its volume normalization
+  as a fold by whoever plays it by itself is. A 7.1 item in a stream of six channels is folded
+  twice, as its buffer holds it as 5.1: on a layout of three main speakers its fronts and
+  centre play at 0.343 (0.414 when it plays by itself), its side pair at 0.243 and its rear
+  pair at 0.172 (0.293 each), and on one of four main speakers every channel plays 4.65 dB
+  lower (its fronts at 0.343 for 0.586). A layout of five main speakers plays it the same
+  both ways.
+- A layout with a speaker on every channel of its stream (5.1, 7.1) folds nothing: its
+  stream is that of a player with that output and that stereo upmix choice.
+
+Only the items of a continuous stream are read this way. An item of a player that plays item
+by item, a radio station and a live source are read without the layout, also when a layout is
+named for them, and whoever plays them folds them.
+
+The output plan of a speaker (`get_player_output_plan()` with `channels=`) reads a 5.1 or 7.1
+stream in this order:
+
+- The bass. Next to a subwoofer every main speaker of the stream loses its bass through the two
+  high-pass sections of the crossover, unless the user lets the main speakers play the full
+  range. For the subwoofer `bass_to_lfe_filter()` puts on the LFE channel what it plays: the
+  LFE of the audio at 1.58 (`SUBWOOFER_LFE_GAIN`) and the low-passed sum of the main speakers
+  at 0.5 each (`SUBWOOFER_BASS_GAIN`), which is the mono sum a subwoofer gets of a stereo
+  stream and the LFE 10 dB above it. A channel the layout has no speaker for is silent, so the
+  sum holds the speakers of the layout. Of a mono or stereo source (`stereo_source=`) it holds
+  the front pair alone: every placement keeps the part of such a source below its split at
+  250 Hz there. The split has a slope, so a little of what a placement puts on the other
+  speakers lies below 250 Hz too. The sum passes two low-pass sections next to
+  high-passed main speakers and one next to main speakers at full range. A subwoofer with a
+  crossover of its own gets the front pair of a mono or stereo source at its full range, and
+  the sum of a 5.1 or 7.1 source through one section at 200 Hz
+  (`OWN_CROSSOVER_BASS_TOP_HZ`), whatever the main speakers play: the full range of five or
+  seven speakers together would keep its limiter busy. The level of the subwoofer follows as
+  a gain.
+- The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
+  speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
+  The plan names the channels the player has a speaker for (`player_channels=`), and only the
+  distances of those count: a distance that is still stored for a speaker the player lost
+  would otherwise make the others wait for it.
+- The pick of the channels of the speaker.
+- For the subwoofer a limiter at full scale, last. The LFE of the audio and the bass of the
+  main speakers together pass full scale, measured up to +12.2 dBFS in 5.1 and +14.1 dBFS in
+  7.1 with a 20 Hz tone at full scale on every channel. Behind the pick the limiter works on
+  what the subwoofer is sent, whatever the DSP of the player added, and turns no other speaker
+  down.
+
+A speaker that plays the LFE next to other channels, such as a stereo device on the centre
+and the subwoofer, plays what a subwoofer and a main speaker of their own play. Its plan is
+those two plans side by side (`joined_chains_filter()`): the plan of a main speaker for its
+other channels and the plan of the subwoofer for its LFE. Each reads the stream of the player
+and runs every stage above, and their outputs are joined in the order the speaker is sent its
+channels. So the level and the limiter of the subwoofer work on its LFE alone, and a filter of
+the DSP that turns every channel down together (a limiter, a compressor) is given per channel
+what it is given for a speaker of its own. The bass the crossover moves to the subwoofer and
+the level of the subwoofer never turn its other channel down, and the LFE of the source
+counts for such a filter as it does for every main speaker. The DSP of the player runs twice
+for this speaker, as it does for two speakers.
+
+Each of its channels is, to the sample, what a speaker of its own on that channel is sent in
+one channel, with the DSP of the player on as well. A subwoofer of its own that is sent two
+channels plays the same while its limiter is idle. Once the bass passes full scale it does
+not: FFmpeg's limiter holds one channel back further than two equal ones. With a 20 Hz tone at
+full scale on every channel of a 5.1 stream the subwoofer that is sent two channels plays
+2.0 dB louder (RMS) than the one that is sent one channel and than the LFE of this speaker,
+all three within full scale.
+
+Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
+2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a
+DSP or a room correction of the player and while the limiter is idle: a filter of the DSP runs
+ahead of the mono sum in a stereo stream and behind the bass rule here.
+
+Of a stereo item on all speakers or upmixed it plays the bass of the front pair: that of a
+stereo stream well below the split of the placement and less towards it, as the part that goes
+to the other speakers rolls in below 250 Hz. No bound holds for a single note. Measured:
+
+- A centred note on all speakers of 7.1, which has the most speakers a side: 0.04 dB less than
+  of a stereo stream at 80 Hz, 0.19 dB at 120 Hz, 0.82 dB at 180 Hz and 1.06 dB at 195 Hz, at
+  every setting of the crossover.
+- The level between 20 and 200 Hz of the example signals (stereo noise with a 50 Hz tone on
+  one side, and noise that is centred, on one side and partly shared): at most 0.3 dB less.
+- The level between 500 Hz and 8 kHz of those signals, which only a subwoofer with a crossover
+  of its own is sent: never more than of a stereo stream. 3.0 dB less on all speakers with two
+  speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix. The sum of
+  every speaker would be that much louder there, and up to 6.9 dB louder of the upmix, which
+  loud passages would have the limiter turn down with the bass.
+
+It does not play the same samples: the split of the placement turns the phase of the bass, for
+the front speakers alike.
+
+A continuous stream in the layout of the player does not tell which of its items are stereo,
+so no plan of such a stream names a stereo source and its subwoofer adds every main speaker
+for each item. The bass of a stereo item lies on the front pair, so well below the split of
+the placement that sum is the bass of the front pair, as of a stereo stream. Towards 250 Hz it
+grows with the part of the item on the other speakers, and no bound holds for a single note.
+Measured against a stereo stream, at a crossover of 80, 120 and 200 Hz alike:
+
+- A centred note on all speakers of 7.1: 0.07 dB more at 80 Hz, 0.31 dB at 120 Hz and 1.25 dB
+  at 180 Hz.
+- A note of the upmix in 7.1 that one side plays a quarter cycle ahead: 0.14 dB more at 80 Hz,
+  0.64 dB at 120 Hz and 2.4 dB at 180 Hz.
+- The level between 20 and 200 Hz of the example signals: at most 0.04 dB more at a crossover
+  of 80 Hz and 0.4 dB more at 200 Hz.
+
+A subwoofer with a crossover of its own gets every item of such a stream through the section
+at 200 Hz, and a stereo stream at full range. The section takes 0.5 dB at 120 Hz and 2.2 dB
+at 180 Hz, and the sum adds what the notes above show: at 180 Hz a stereo item is between
+2.2 dB lower and 0.2 dB higher than of a stereo stream, and the example signals are up to
+0.7 dB lower between 20 and 200 Hz.
+
+The bass management setting above does nothing for a speaker of such a player, which splits
+its bass by the settings of its own crossover. Every speaker next to a subwoofer reports
+`alters_audio`.
 
 ## Changing the DSP while a stream plays
 

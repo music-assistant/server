@@ -21,7 +21,8 @@ from music_assistant_models.streamdetails import StreamDetails, TailOverlap
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
-from music_assistant.models.player_protocol import Delivery, PlayerProtocol
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk, PlayerProtocol
+from tests.common import mock_player_mass
 
 QUEUE_ID = "queue-1"
 NOT_GAPLESS = "does not play gapless"
@@ -54,9 +55,9 @@ class _Speaker(PlayerProtocol):
     """A protocol of a speaker that takes a file past its end as an error."""
 
     @property
-    def requires_complete_files(self) -> bool:
-        """Return True."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return that every file needs the length it declared."""
+        return {PlaybackQuirk.REQUIRES_COMPLETE_FILES}
 
 
 def _speaker(method: PlaybackMethod, gapless: bool) -> Any:
@@ -67,8 +68,10 @@ def _speaker(method: PlaybackMethod, gapless: bool) -> Any:
     :param gapless: Whether the speaker plays gapless.
     """
     # the protocol's __init__ depends on a full provider and server; what the streams read of
-    # it only needs its config, its features and its name
+    # it only needs its id, its config, its features, its name and a players controller
     speaker: Any = object.__new__(_Speaker)
+    speaker.mass = mock_player_mass()
+    speaker._protocol_id = "speaker_1"
     speaker._cache = {}
     speaker._player = None
     speaker._attr_name = "Kitchen"

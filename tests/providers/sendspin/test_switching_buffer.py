@@ -14,6 +14,7 @@ from music_assistant_models.enums import MediaType
 
 from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
 from music_assistant.providers.sendspin.constants import MULTI_CHANNEL_ID_PREFIX
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     _PRODUCER_BUFFER_LIMIT_US,
     _SWITCHING_BUFFER_LIMIT_US,
@@ -96,7 +97,7 @@ def _harness(monkeypatch: pytest.MonkeyPatch, client_ids: list[str]) -> _Session
     harness = _SessionHarness(monkeypatch, dsp_ids=set())
     player = cast("Any", harness.session.player)
     player.provider.is_virtual_player.return_value = False
-    player.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.provider.speaker_output.side_effect = SpeakerOutput
     player.mass.players.get_output_protocol.return_value = None
     clients = [MagicMock(client_id=client_id) for client_id in client_ids]
     for client in clients:

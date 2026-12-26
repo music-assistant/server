@@ -18,6 +18,7 @@ from pyheos import const as heos_const
 
 from music_assistant.constants import PlaybackQuality
 from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.heos.player import HeosPlayer
 from tests.common import MockProvider, attach_mock, mock_player_mass
 
@@ -493,6 +494,13 @@ def test_group_members_need_the_stream_of_their_leader() -> None:
     player = HeosPlayer.__new__(HeosPlayer)
 
     assert player.native_grouping_requires_own_stream is True
+
+
+def test_heos_requires_zero_wav_data_size() -> None:
+    """HEOS must not treat a continuous WAV stream as a finite track."""
+    player = HeosPlayer.__new__(HeosPlayer)
+
+    assert PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.declared_playback_quirks
 
 
 def test_a_player_defaults_to_lossless_uncompressed() -> None:

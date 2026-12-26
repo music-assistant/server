@@ -204,9 +204,10 @@ async def test_sync_keeps_recording_id_of_another_track(mass: MusicAssistant) ->
     other = await mass.music.tracks.add_item_to_library(
         _track("plex", "/library/metadata/2", {STORED_AS_RECORDING})
     )
-    provider = _make_provider(mass)
 
-    await provider._correct_stored_recording_ids({TRACK_KEY: RELEASE_TRACK_ID})
+    await mass.music.tracks.correct_recording_ids(
+        [_track("plex", TRACK_KEY, {STORED_AS_RELEASE_TRACK})]
+    )
 
     library_track = await mass.music.tracks.get_library_item(other.item_id)
     assert library_track.external_ids == {STORED_AS_RECORDING}

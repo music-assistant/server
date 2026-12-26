@@ -1522,6 +1522,17 @@ to the next track, which starts on all three once Den has started up (GROUP-40).
   - `test_group_power_on.py::test_a_group_that_waits_for_a_member_holds_no_player_meanwhile`
   - `test_group_power_on.py::test_a_next_on_a_group_that_waits_for_a_member_runs_at_once`
 
+### BUSY-15 · A Next moves on when media is enqueued right behind it
+
+Den plays the first of its tracks. An automation tops up the queue while the user skips: each of
+two quick Nexts has media enqueued right behind it, added, set to play next, or set to replace
+what is next. The queue shows the second track and then the third, never the first one again, and
+the speaker gets only the third. The same holds when what is added is a mix, which makes the queue
+a dynamic one.
+
+- End-to-end: **yes**. Send the enqueue within a second of the Next.
+- Proven by: `test_commands.py::test_a_next_moves_on_when_media_is_enqueued_right_behind_it`
+
 ## What a stopped player keeps for a moment
 
 A player that stops still names what it played for a moment, so a playback that is replaced, and
@@ -2031,6 +2042,23 @@ play their TV, Kitchen leads after all.
   - `test_member_left_by_itself.py::test_a_soundbar_on_its_tv_does_not_lead_the_group_when_it_plays`
   - `test_member_left_by_itself.py::test_a_dynamic_group_that_changes_its_leader_leaves_a_soundbar_on_its_tv`
   - `test_member_left_by_itself.py::test_a_group_whose_members_all_play_their_tv_takes_the_first_one_to_lead`
+
+### GROUP-98 · A receiver on its TV input joins a sync group by what it can group with once the group plays on it
+
+Downstairs, a dynamic sync group, is empty. Den, an AV receiver, plays its TV and groups only
+through its AirPlay protocol, which the TV keeps out of what it can group with. Downstairs offers
+and takes Den, and plays on it. It takes Kitchen, an AirPlay speaker, along with Den, one after the
+other or both at once. When Downstairs plays, Den is left to a TV input it lists and Kitchen plays
+alone (GROUP-81); on an input it does not list, such as its TV ARC input, Den leads and Kitchen
+plays along through the AirPlay protocol of Den. While Downstairs plays the TV input of Den,
+selected as its source, it neither offers nor takes Kitchen.
+
+- End-to-end: **possible with** an AV receiver with a TV input and an AirPlay protocol, and an
+  AirPlay speaker.
+- Proven by:
+  - `test_grouping.py::test_an_empty_sync_group_takes_a_receiver_on_its_tv_input_and_plays_on_it`
+  - `test_grouping.py::test_a_sync_group_takes_a_receiver_on_its_tv_input_and_another_speaker`
+  - `test_grouping.py::test_a_sync_group_that_plays_the_tv_input_of_its_receiver_refuses_another_speaker`
 
 ### GROUP-17 · A member of a fixed group can not leave it alone
 

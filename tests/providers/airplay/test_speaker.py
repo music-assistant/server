@@ -13,7 +13,12 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import AudioFormat
 from zeroconf.asyncio import AsyncServiceInfo
 
-from music_assistant.constants import CONF_PASSWORD, CONF_SYNC_ADJUST
+from music_assistant.constants import (
+    CONF_PASSWORD,
+    CONF_PLAYBACK_QUALITY,
+    CONF_SYNC_ADJUST,
+    PlaybackQuality,
+)
 from music_assistant.models.player_protocol import AnnouncementFeature
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_DISCOVERY_TYPE,
@@ -481,6 +486,20 @@ def test_the_24_bit_toggle_of_a_set_decides_for_its_speakers(toggle: bool | None
     assert apple_tv.get_stream_pcm_format(session_format) == AIRPLAY_PCM_FORMAT
 
 
+def test_the_playback_quality_of_a_home_theater_set_decides_for_its_speakers() -> None:
+    """The HomePod of a set is sent AAC at the compressed level, its Apple TV never is."""
+    apple_tv, speaker, _ = _home_theater()
+    # what the binary reports of an Apple TV, which stays silent on AAC
+    apple_tv.aac_supported = False
+
+    assert PlaybackQuality.COMPRESSED in apple_tv.playback_quality_codecs
+    assert (apple_tv.stream_codec, speaker.stream_codec) == (ContentType.ALAC, ContentType.ALAC)
+
+    apple_tv.set_config(_config({CONF_PLAYBACK_QUALITY: PlaybackQuality.COMPRESSED.value}))
+
+    assert (apple_tv.stream_codec, speaker.stream_codec) == (ContentType.ALAC, ContentType.AAC)
+
+
 def test_a_set_plays_16_bit_while_a_speaker_streams_on_a_route_without_24_bit() -> None:
     """The toggle of a set counts only while each of its speakers streams on a 24-bit route."""
     apple_tv, speaker, provider = _home_theater()
@@ -787,6 +806,19 @@ def test_the_24_bit_toggle_of_a_stereo_pair_decides_for_both_homepods() -> None:
     assert (pair.hires_playback_enabled, speaker.hires_playback_enabled) == (True, True)
     for device in (pair, speaker):
         assert {fmt.bit_depth for fmt in device.stream_pcm_formats} == {24}
+
+
+def test_a_stereo_pair_plays_compressed_only_while_both_homepods_take_aac() -> None:
+    """Both HomePods of a pair are sent AAC at the compressed level, or neither of them is."""
+    pair, speaker, _ = _stereo_pair()
+    pair.set_config(_config({CONF_PLAYBACK_QUALITY: PlaybackQuality.COMPRESSED.value}))
+
+    assert (pair.stream_codec, speaker.stream_codec) == (ContentType.AAC, ContentType.AAC)
+
+    speaker.aac_supported = False
+
+    assert PlaybackQuality.COMPRESSED not in pair.playback_quality_codecs
+    assert (pair.stream_codec, speaker.stream_codec) == (ContentType.ALAC, ContentType.ALAC)
 
 
 def _homepod() -> AirPlayPlayer:

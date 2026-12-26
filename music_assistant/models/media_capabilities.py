@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.constants import PlaylistPlayableItem
+    from music_assistant.helpers.live_timing import LiveTiming
 
 
 # payload accepted by ``on_source_control``: seek position (seconds) or volume level
@@ -402,6 +403,48 @@ class AudioSourceMixin(AudioStreamMixin):
         Return False to have the controller reselect the source instead.
         """
         return False
+
+    @property
+    def gives_play_times(self) -> bool:
+        """
+        Return whether the AudioSources of this provider come with play times.
+
+        Players ask this before they open a stream; the times of an open stream come from
+        ``get_audio_source_timing``.
+        """
+        return False
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """
+        Return the play times of a live AudioSource stream, if its source provides them.
+
+        Players that schedule audio themselves (AirPlay, Sendspin) use these instead of their
+        own timeline, so the audio plays when the source intends. Return None (the default)
+        to have the stream scheduled as it arrives.
+
+        :param streamdetails: Stream details of the active AudioSource stream.
+        """
+        return None
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """
+        Handle silence the server inserts into a ``StreamType.CUSTOM`` AudioSource stream.
+
+        The server keeps the stream flowing with silence while the plugin yields nothing,
+        see ``get_audio_sources``. Plugins that time their stream account for it here.
+
+        :param streamdetails: Stream details of the AudioSource stream.
+        :param stream: The stream ``get_audio_stream`` returned, which the silence went into.
+            Stream details can be shared by successive streams of the same source.
+        :param position: Frames the plugin yielded before the silence.
+        :param frames: Frames of silence inserted.
+        """
 
     async def on_source_control(
         self,

@@ -11,6 +11,7 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 - **Multi-Room Audio**: Synchronizes playback across multiple AirPlay devices from a single start instant, with a shared PTP clock daemon for native AirPlay 2 timing
 - **Now-Playing Metadata**: Sends title/artist/album/artwork/progress — as DMAP over the stream for speakers, and additionally as MediaRemote over the native AirPlay 2 flow so an Apple TV renders the now-playing screen
 - **Hi-Res Audio**: 24-bit playback (44.1/48 kHz) over the AirPlay 2 flow, enabled automatically for receivers that advertise 24-bit ALAC (except HomePods and sets of them) and switchable per player
+- **Compressed Audio (AAC)**: the "High quality, compressed" level of the playback quality setting sends a speaker on weak Wi-Fi about a quarter of the data; lossless ALAC is the default everywhere
 - **DACP Remote Control**: Receives remote control commands (play/pause/volume/next/previous) from devices while streaming
 - **Late Join Support**: Allows adding players to an existing playback session without interrupting other players
 - **Flow Mode Streaming**: Provides gapless playback and crossfade support by streaming the queue as one continuous audio stream
@@ -62,10 +63,12 @@ The AirPlay provider enables Music Assistant to stream audio to AirPlay-enabled 
 
 ```
 airplay/
-├── provider.py           # Main provider class, MDNS discovery, DACP server, PTP daemon
+├── provider.py           # Main provider class, MDNS discovery, DACP server
+├── ptp_daemon.py        # PtpDaemon: the one PTP clock daemon of the server
 ├── player.py             # AirPlayPlayer implementation
 ├── speaker.py            # AirPlaySpeaker: a speaker of a set that plays as one player
 ├── stream_session.py     # Manages streaming sessions for synchronized playback
+├── live_feed.py          # LiveFeed: places a live source at the play times it gives
 ├── pairing.py           # Pairing: HAP via cliairplay --pair-setup, RAOP native
 ├── helpers.py           # Utility functions (binary lookup, TXT serialization, etc.)
 ├── constants.py         # Constants and enums
@@ -103,6 +106,19 @@ airplay/
     lists no 24-bit format. HomePods, and the sets of devices that play on them as one
     player, default to 16-bit: their 24-bit packets exceed the network MTU and crackle on
     a lossy WiFi link. The toggle of a set switches 24-bit for all of its HomePods.
+  - AAC (AAC-LC, 256 kbit/s, 44.1 kHz / 16-bit) at the compressed playback quality level,
+    only when the user picks it. It goes over the buffered stream with PTP timing, so the
+    level is not offered in the RAOP, NTP and compatibility streaming modes, whatever the
+    24-bit toggle says. `aac_supported` tells whether a receiver can be sent it: first from
+    the buffered format table in its `/info` response, then from the `aac_formats` the
+    binary reports of each native stream, which also knows the receivers that list AAC
+    but stay silent on it (an Apple TV). HomePods refuse the `/info` probe, so they are
+    offered the level until a stream tells otherwise. A set is offered it when all of its
+    HomePods can be sent it. The binary falls back to ALAC by itself, and the stream takes
+    over what it reports (`AirPlayStream.output_codec`), so the playback details name the
+    codec that goes out. In a Sendspin group they name the PCM format of the group. Each
+    member of a group has its own level: the shared session audio keeps its format, and a
+    member that is sent AAC converts it for itself.
 - **Binary**: `cliairplay --protocol airplay2` (native implementation, no OwnTone dependency)
 
 ### Automatic Selection
@@ -121,6 +137,8 @@ only used for devices that do not support it.
 One exception: an AirPlay 2 shairport-sync receiver advertised from this host
 (e.g. a Home Assistant add-on) gets `--protocol airplay2-compat` on Automatic.
 Its nqptp and MA's PTP engine both need UDP 319/320, so the native lane can't work.
+MA's own AirPlay receiver is not affected: it is timed by MA's PTP daemon
+(`--nqptp-compat`, see `ptp_daemon.py`) and filtered out of discovery anyway.
 
 ### Streaming mode (escape hatch)
 
@@ -176,9 +194,14 @@ have no attached protocol. A device whose services
 disappear from mDNS is unregistered: its player stays, unavailable, until the device returns.
 Before that, the device is asked for its `_raop._tcp` record at its own address
 (`mass.discovery.async_confirm_mdns_service()`): a record can run out without a goodbye when
-multicast between the server and the device gets lost, as happens over Wi-Fi. A device that
-answers keeps its player, and its answer brings the record back to the mDNS browser. While
-multicast stays lost, this repeats each time the record runs out again, about every 19 minutes.
+multicast between the server and the device gets lost, as happens over Wi-Fi, and a device that
+restarts its network says goodbye but is back within a few seconds. A device that answers, or
+announces itself again, within 5 seconds keeps its player and its stream, and its answer brings
+the record back to the mDNS browser. While multicast stays lost, this repeats each time the record
+runs out again, about every 19 minutes. Each device is waited for by itself
+(`confirm_mdns_service_removed()`), so several that leave together do not hold each other up. A
+device that has a `_raop._tcp` record on the network by then is not removed: it came back, or it
+goes by a new name.
 
 ### Device Address
 
@@ -227,7 +250,8 @@ pair), and the HomePods are fed directly as its speakers.
   answers, whether or not the Apple TV itself is paired: each HomePod reports and sets the one
   volume of the whole set (measured). Over it the set follows changes made elsewhere, also while
   it plays, and while it is idle its volume and mute go to the HomePods.
-- The set has the 24-bit toggle, off by default as for a HomePod, and its HomePods follow it.
+- The set has the 24-bit toggle, off by default as for a HomePod, and its HomePods follow it,
+  as they do its playback quality level.
   The Apple TV is fed 16-bit in a session of the set, and the format of the bridge in a
   Sendspin group.
 - The player option "Play on HomePods only" leaves the Apple TV out: no session to it, no
@@ -386,8 +410,10 @@ The `AirPlayStreamSession` class in [stream_session.py](stream_session.py) manag
    - Takes out a member that plays but stops taking audio, before the others run dry: once
      another member took its chunk, it gets `AIRPLAY_MEMBER_WRITE_GRACE` and then leaves its
      group like a lost stream and re-joins it (see [Lost Stream Recovery](#lost-stream-recovery)).
-     The grace only counts while the event loop runs on time, so a stalled loop takes nobody
-     out. A member that has not played since its START, or plays alone, is waited for up to 35 s
+     With a live source at its play times the others have far less audio left, so there it gets
+     `AIRPLAY_LIVE_MEMBER_WRITE_GRACE`. The grace only counts while the event loop runs on time,
+     so a stalled loop takes nobody out. A member that has not played since its START, or plays
+     alone, is waited for up to 35 s
 
 ### Flow Mode Streaming
 
@@ -483,6 +509,41 @@ track. A seek within the long lead of a cold start lands on that start, so it la
 much as the start did. A session without a live timeline (not started, parked, paused, or
 its source ended) is left alone, and so is media that started while the re-sync waited
 for the player: each of those plays a new stream from the source's position anyway.
+
+### Live Sources with Play Times
+
+A live source can tell when each part of its audio has to be heard, as the AirPlay Receiver
+does for the device that sends to it (`gives_play_times`, see
+[Live Sources](../../controllers/streams/README.md#live-sources)). The members then play it at
+those times, in step with the other speakers and the picture of that device. `LiveFeed`
+([live_feed.py](live_feed.py)) sits between such a source and the feed of the session, and makes
+one stream without gaps of it:
+
+- **The start is on silence.** The source is read from the start, but its audio only gets a
+  place once the timeline runs. The session hands the members 100 ms of silence, sends one
+  shared `START` as soon as their clocks allow (without the long lead of a cold group), and the
+  first audio comes in at its play time. What was due before that is left out. When a member
+  can only start later than asked, all of them are flushed and get new silence for the next
+  `START`, as each lost what it had already taken.
+- **Silence fills every gap.** While the source gives nothing, before its first audio too, the
+  members are kept `AIRPLAY_LIVE_LEAD_MS` ahead with silence (`AIRPLAY_LIVE_LEAD_BUFFERED_MS`
+  when one streams buffered, and more when a sync adjustment has one play earlier). So the
+  timeline never runs dry, and a source that plays on after a pause needs no new `START`.
+- **Each part goes to its play time.** `LiveTimeline` (`helpers/live_timeline.py`) compares it
+  with where the fed audio ends. Within 20 ms it follows on, and `DriftResampler` steers out
+  the difference between the two clocks, by at most 0.05%. Further off, silence fills the gap
+  or the audio that is too late is skipped.
+- **A source that comes too late plays later.** A source can yield its audio with less lead
+  (`LiveTiming.max_lead`) than the members are kept ahead, as the AirPlay Receiver does at a large
+  lip sync correction for a member with a large sync adjustment. All members then play it later
+  by what is missing.
+- **A flush of the source** (a skip, a seek or a pause at the sender) drops what is queued for the
+  members and has them start again on silence. It is a [re-sync](#live-source-re-sync) of the
+  player, so it takes turns with a change of the group, and one that fails stops the player.
+
+To the rest of the session it is an ordinary source: joining, leaving, announcements and the
+devices of a set work the same. The protocol of the player that leads the group decides: under a
+leader that does not follow play times the source plays as it arrives.
 
 ### Lost Stream Recovery
 
@@ -669,7 +730,9 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
    all stream buffered sends a far-out `START` first
    (`AIRPLAY_ANCHOR_SEAT_LEAD_MS`) and only commands this instant once every
    member has accepted that one: audio sent before a re-`START` is skipped on
-   that member, leaving it ahead of the group
+   that member, leaving it ahead of the group. A live source at its play times
+   starts on silence instead, without the lead of a cold group (see
+   [Live Sources with Play Times](#live-sources-with-play-times))
 4. **Warm seek / next-track / grouped resume** reuse the live connections: MA
    stops feeding old audio, kills the per-seek ffmpeg (never the persistent
    stdin), sends `ACTION=FLUSH` to every member and awaits `[STATUS] flushed`,
@@ -697,11 +760,14 @@ protocol path (RAOP, AirPlay 2 RAOP-compat and native).
 Native AirPlay 2 receivers that advertise `SupportsPTP` are timed via PTP
 (IEEE 1588/gPTP). Only one process per host can bind the privileged PTP ports
 (UDP 319/320) and every receiver in a sync group must lock to the same
-grandmaster, so the provider runs **one** `cliairplay --ptp-daemon` for its
-whole lifetime (spawned at setup, terminated at unload, restarted once if it
-crashes). AirPlay 2-capable streams are started with `--ptp-shared` once the
-daemon reports it is serving, attaching them to its elected clock via shared
-memory. A sync group resolves that choice once and applies it to every member,
+grandmaster, so a server runs **one** `cliairplay --ptp-daemon`: the shared
+`PtpDaemon`. A provider that needs it acquires it at setup and releases it at
+unload. It runs while anyone holds it and is restarted once if it crashes, and
+also when a holder needs it on another network address. Every start and stop
+happens under one lock, so there is never a second daemon, nor one that nobody
+holds. AirPlay 2-capable streams are started with `--ptp-shared` once the daemon
+reports it is serving, attaching them to its elected clock via shared memory. A
+sync group resolves that choice once and applies it to every member,
 so a group never mixes members on the shared clock with members off it.
 
 Sendspin-bridged players hold the same line across their Sendspin group. Their
@@ -716,6 +782,12 @@ grant the binary `CAP_NET_BIND_SERVICE` (for example,
 `setcap cap_net_bind_service=+ep <path-to-cliairplay>`) and retain that capability
 in the container's bounding set. UDP 319/320 must also be free on the container's
 network namespace.
+
+A holder can ask the daemon to stand in for nqptp as well (`--nqptp-compat`), so a
+shairport-sync on the same host can receive AirPlay 2 without a second program on
+those ports. That also takes UDP 9000. When only that port is in use, the daemon does
+without that part and playback to AirPlay speakers keeps its clock. A real nqptp on
+the host holds all three ports, so the daemon cannot bind next to it.
 
 If the daemon cannot bind, the provider logs a warning and native AirPlay 2
 streams fall back to NTP timing. Playback keeps working, but native AirPlay 2
@@ -915,7 +987,7 @@ The bridge consists of:
 
 ### Audio format
 
-The role lists the PCM formats the CLI takes for all devices the player is heard on (`AirPlayPlayer.stream_pcm_formats` of the player itself, or of the HomePods of its set; the Apple TV of a set is not heard): 24-bit at each sample rate they all list while 24-bit playback is on, else 44.1 kHz / 16-bit. The list is read again whenever Sendspin asks for it, so the formats of a receiver probed after the bridge registered and a changed 24-bit setting count from the next session on. Sendspin picks one of them for each session, as it does for a native player that follows the sample rate of what it plays, and hands the role a 24-bit sample in 32 bits, which is what the CLI takes at 24-bit. Every device of the bridge is fed that one format; a kept CLI only takes the next stream in the format it was started with, so a session in another format starts it over.
+The role lists the PCM formats the CLI takes for all devices the player is heard on (`AirPlayPlayer.stream_pcm_formats` of the player itself, or of the HomePods of its set; the Apple TV of a set is not heard): 24-bit at each sample rate they all list while 24-bit playback is on, else (and for AAC) 44.1 kHz / 16-bit. The list is read again whenever Sendspin asks for it, so the formats of a receiver probed after the bridge registered and a changed 24-bit setting count from the next session on. Sendspin picks one of them for each session, as it does for a native player that follows the sample rate of what it plays, and hands the role a 24-bit sample in 32 bits, which is what the CLI takes at 24-bit. Every device of the bridge is fed that one format; a kept CLI only takes the next stream in the format and the codec it was started with, so a session in another one starts it over.
 
 ### Start leads
 

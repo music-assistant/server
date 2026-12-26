@@ -240,6 +240,15 @@ class AudioProcessingManager:
             session.volume_normalization_mode = VolumeNormalizationMode.DISABLED
         self._publish_source(player_id, session)
 
+    def refresh_source(self, player_id: str) -> None:
+        """
+        Publish the audio details of a live AudioSource again, after its stream details changed.
+
+        :param player_id: Player that owns the source selection.
+        """
+        if (session := self._source_sessions.get(player_id)) is not None:
+            self._publish_source(player_id, session)
+
     def update_output(
         self,
         player_id: str,
@@ -904,6 +913,7 @@ def _is_bit_perfect(
     dsp_alters_audio = (
         bool(details.dsp.filters)
         or details.dsp.loudness_bass_db is not None
+        or bool(details.dsp.speaker_delays_ms)
         or details.dsp.room_correction_name is not None
     )
     return not (dsp_alters_audio or details.source_channel is not None)

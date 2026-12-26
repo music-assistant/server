@@ -152,6 +152,8 @@ class SyncRunState:
     :param incomplete_media_types: Media types the run failed to collect an item for, which
         makes their result set an unsafe basis for deleting anything from the library.
     :param failures: Number of item failures reported by the run so far.
+    :param failed_items: References of the items that failed in the run, None for an item
+        reported without one.
     :param skipped_item_ids: Provider item id's the provider dropped while listing its
         library, per media type.
     :param listed_item_ids: Provider item id's the provider listed in its library, per
@@ -160,6 +162,7 @@ class SyncRunState:
 
     incomplete_media_types: set[MediaType] = field(default_factory=set)
     failures: int = 0
+    failed_items: set[str | None] = field(default_factory=set)
     skipped_item_ids: dict[MediaType, set[str]] = field(default_factory=dict)
     listed_item_ids: dict[MediaType, set[str]] = field(default_factory=dict)
 
@@ -279,7 +282,7 @@ def provider_fetch_log_level(err: Exception) -> int:
     return logging.DEBUG if isinstance(err, MediaNotFoundError) else logging.WARNING
 
 
-def describe_sync_error(err: Exception) -> str:
+def describe_sync_error(err: BaseException) -> str:
     """Return a short description of a sync failure, safe to log and to report to clients."""
     if isinstance(err, MusicAssistantError):
         return str(err)
@@ -1537,14 +1540,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         state_key = f"library_sync_state.{media_type.value}"
         task = get_current_task()
         started_by_user = task is not None and task.last_run_user_id is not None
-        if marker is not None and not started_by_user:
-            state = await self.mass.cache.get(state_key, provider=self.instance_id)
-            if (
-                state
-                and state["marker"] == marker
-                and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
-            ):
-                raise NothingToSync
+        state = (
+            await self.mass.cache.get(state_key, provider=self.instance_id)
+            if marker is not None
+            else None
+        )
+        if (
+            state
+            and not started_by_user
+            and state["marker"] == marker
+            and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
+        ):
+            raise NothingToSync
         # the stored marker stands for the last complete run, which this run replaces
         await self.mass.cache.delete(state_key, provider=self.instance_id)
         sync_state = SyncRunState()
@@ -1553,14 +1560,29 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             await self._run_library_sync(media_type)
         finally:
             SYNC_RUN_STATE.reset(token)
-        # a run with failed items stores no marker, so the next run does not skip them
-        if marker is not None and not sync_state.failures:
-            await self.mass.cache.set(
-                key=state_key,
-                data={"marker": marker, "full_sync_at": time.time()},
-                expiration=LIBRARY_FULL_SYNC_INTERVAL,
-                provider=self.instance_id,
-            )
+        failed_items = sync_state.failed_items
+        # an unidentified failure cannot be compared with the next run's, and this many
+        # failures mean the run broke down rather than a few bad items
+        if marker is None or None in failed_items or len(failed_items) > MAX_LOGGED_SYNC_FAILURES:
+            return
+        failed_item_refs = sorted(filter(None, failed_items))
+        # a failure seen once may heal by itself (a service that rate limits), so its run
+        # stores no marker and the next run tries the item again; a failure that repeats is
+        # a bad item, which does not stop the following runs from skipping
+        store_marker = not failed_item_refs or (
+            state is not None and state.get("failed_items") == failed_item_refs
+        )
+        await self.mass.cache.set(
+            key=state_key,
+            data={
+                "marker": marker if store_marker else None,
+                "full_sync_at": time.time(),
+                "failed_items": failed_item_refs,
+            },
+            # kept past the weekly full sync, which compares its failed items with these
+            expiration=2 * LIBRARY_FULL_SYNC_INTERVAL,
+            provider=self.instance_id,
+        )
 
     def report_skipped_sync_item(
         self, media_type: MediaType, item_id: str | None, err: Exception
@@ -1669,7 +1691,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise UnsupportedFeaturedException(
                 f"Library sync is not supported for {media_type} on {self.instance_id}"
             )
-        return TaskSchedule.hourly(every=12)
+        # a streaming service is asked daily to keep its requests down
+        return TaskSchedule.hourly(every=24 if self.is_streaming_provider else 12)
 
     def library_sync_deletions_enabled(self) -> bool:
         """Return if Library sync deletions is enabled for this provider."""
@@ -1854,6 +1877,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             raise err
         state = sync_run_state()
         state.failures += 1
+        state.failed_items.add(item_ref or None)
         error_detail = describe_sync_error(err)
         if state.failures <= MAX_LOGGED_SYNC_FAILURES:
             if isinstance(err, MusicAssistantError):

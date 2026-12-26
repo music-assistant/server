@@ -48,7 +48,7 @@ from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.playlists import playlist_block_move_steps
 from music_assistant.mass import MusicAssistant
 from music_assistant.models import ProviderInstanceType
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import SYNC_RUN_STATE, MusicProvider
 from music_assistant.providers.jellyfin.parsers import (
     audio_format,
     parse_album,
@@ -351,6 +351,8 @@ class JellyfinProvider(MusicProvider):
 
     async def get_library_tracks(self) -> AsyncGenerator[Track]:
         """Retrieve library tracks from Jellyfin Music."""
+        # browsing lists the library as well, but only a sync writes to it
+        syncing = SYNC_RUN_STATE.get() is not None
         jellyfin_libraries = await self._get_music_libraries()
         for jellyfin_library in jellyfin_libraries:
             stream = (
@@ -359,13 +361,23 @@ class JellyfinProvider(MusicProvider):
                 .fields(*TRACK_FIELDS)
                 .stream(100)
             )
+            synced_tracks: list[Track] = []
             async for track in stream:
+                await asyncio.sleep(0)  # yield to eventloop
                 if not len(track.get(ITEM_KEY_MEDIA_STREAMS, [])):
                     self.logger.warning(
                         "Invalid track %s: Does not have any media streams", track[ITEM_KEY_NAME]
                     )
                     continue
-                yield parse_track(self.logger, self.instance_id, self._client, track)
+                parsed = parse_track(self.logger, self.instance_id, self._client, track)
+                yield parsed
+                if syncing:
+                    synced_tracks.append(parsed)
+                if len(synced_tracks) == 100:
+                    await self.mass.music.tracks.correct_recording_ids(synced_tracks)
+                    synced_tracks = []
+            if synced_tracks:
+                await self.mass.music.tracks.correct_recording_ids(synced_tracks)
 
     async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
         """Retrieve all library playlists from the provider."""

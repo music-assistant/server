@@ -878,13 +878,13 @@ async def test_schedule_provider_sync_registers_scheduled_background_tasks(
         "provider_name": "Spotify",
         "media_type": "artist",
     }
-    assert artists_task.schedule == TaskSchedule.hourly(every=12)
+    assert artists_task.schedule == TaskSchedule.hourly(every=24)
     assert artists_task.next_run is not None
     assert artists_task.allow_retry is True
 
     assert albums_task.translation_key == "background_task.sync_provider_albums"
     assert albums_task.metadata["media_type"] == "album"
-    assert albums_task.schedule == TaskSchedule.hourly(every=12)
+    assert albums_task.schedule == TaskSchedule.hourly(every=24)
 
     with pytest.raises(InvalidDataError):
         tasks_controller.get_task(music._get_sync_task_id(provider, MediaType.TRACK))

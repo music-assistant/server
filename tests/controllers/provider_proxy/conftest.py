@@ -47,6 +47,15 @@ class Answer:
     delay: float = 0.0
 
 
+# when the proxy registered a new key: after the end of its rollout, so the key pays a new key's price
+NEW_KEY_REGISTERED_AT = 1_900_000_000
+
+
+def registration_answer(status: int = 201, issued_at: Any = NEW_KEY_REGISTERED_AT) -> Answer:
+    """Return the proxy's answer to a registration, naming when it registered the key."""
+    return Answer(status, {}, {"client_id": "thumbprint", "client_id_issued_at": issued_at})
+
+
 # the proxy's own refusal of a request once the install's budget is used up, without X-Cache
 BUDGET_429 = Answer(
     429,
@@ -165,6 +174,17 @@ class Rig:
         await wait_for_registration(self.mass)
         assert self.controller._client.registered
 
+    async def register_new_key(self, monkeypatch: pytest.MonkeyPatch, age: float) -> None:
+        """
+        Register the controller's key as a new key the proxy registered age seconds ago.
+
+        :param monkeypatch: Sets the wall clock the price of the key is counted with.
+        :param age: Seconds since the proxy registered the key.
+        """
+        self.proxy.register_answers.append(registration_answer())
+        monkeypatch.setattr(client, "time", lambda: NEW_KEY_REGISTERED_AT + age)
+        await self.register()
+
     def counters(self) -> dict[str, int]:
         """Return the counters of the test route."""
         return dict(self.controller._counters[self.route.key])
@@ -186,6 +206,7 @@ def make_route(provider_server: BaseTestServer, **overrides: Any) -> routes.Rout
         "key": "test",
         "hosts": frozenset({provider_server.make_url("/").host_port_subcomponent}),
         "path_prefixes": ("/api/",),
+        "miss_cost": 1,
         "app_key_headers": frozenset({"X-Api-Key"}),
         "app_key_params": frozenset({"api_key"}),
         "user_credential_headers": frozenset({"client-key"}),

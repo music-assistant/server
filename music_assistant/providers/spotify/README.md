@@ -47,9 +47,24 @@ ETag, so the change costs two requests, only when:
 
 Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
 full read, so all pages are requested again at the first change a week after it, and the rebuilt
-pages expire a week after it, so the next sync requests them again, changed or not, which counts
-as a full read. Saved audiobooks carry no save date, so their listing is read whole after every
-change.
+pages expire a week after it, so the next sync that runs requests them again, changed or not,
+which counts as a full read. Saved audiobooks carry no save date, so their listing is read whole
+after every change.
+
+A scheduled library sync is skipped when the listing's sync marker equals the one of the last
+complete sync (`get_library_sync_marker`). A sync a user starts and one scheduled sync a week
+always run in full, which catches what the marker cannot see. For saved tracks, albums and
+audiobooks the marker is the item count and the ETag of the one-item change check, which a sync
+right after it takes from the short cache, so the marker costs no request of its own. A skipped
+sync reads nothing: expired pages are requested by the next sync that runs. For audiobooks, which
+carry no save date, that ETag covers only the first one, as it does for the page cache. A listing
+without an ETag or a count gives no marker. Saved shows and playlists have none, as a new episode
+or a playlist edit leaves their listing unchanged, and neither do the followed artists, as the
+start of that listing shows only part of them, in an order Spotify does not document.
+
+A sync in which items failed stores its marker only when the same items failed in the sync
+before it: an item that failed once is tried again by the next sync, while one that keeps
+failing does not make every sync run in full.
 
 ## Podcast episode lists
 
@@ -68,9 +83,9 @@ listing:
   middle, or a first page that does not continue with the start of the held list) loads the
   whole listing again.
 
-The list is served without a check for 12 hours, the library sync interval, so the background
-jobs check it about twice a day. A refresh, and a sync that sees the episode count change, check
-it right away. Played state and resume points in the list only come from the pages read.
+The list is served without a check for 12 hours, so the background jobs check it at most about
+twice a day. A refresh, and a sync that sees the episode count change, check it right away.
+Played state and resume points in the list only come from the pages read.
 Playing a podcast skips the episodes the list marks as played and, with podcast progress sync
 on, requests the live resume point of each one it does not, until it finds the one to play. So
 when a person (not a background job) asks for the list and its oldest unplayed episode lies past

@@ -17,6 +17,7 @@ from music_assistant_models.player import PlayerMedia, PlayerOptionType
 from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod, PlaybackQuality
 from music_assistant.controllers.players.power import _CONTINUES_PLAYBACK
 from music_assistant.helpers.upnp import AVTransport
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.musiccast.constants import (
     CONF_PLAYER_AUTO_ADVANCE,
     CONF_PLAYER_SWITCH_SOURCE_NON_NET,
@@ -693,7 +694,7 @@ def test_a_musiccast_player_fetches_a_track_as_a_wav_file_by_default(
     """A MusicCast device plays through its DLNA renderer, which holds a track as a file."""
     player = network.player("A___main")
 
-    assert player.fetches_files
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
     assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 

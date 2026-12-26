@@ -39,6 +39,8 @@ from music_assistant.constants import (
     CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
     CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_AUTO_PLAY,
+    CONF_ENTRY_BASS_MANAGEMENT,
+    CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_IDLE_POWER_OFF,
@@ -97,7 +99,7 @@ from music_assistant.controllers.config.helpers import (
     _reject_encrypted_values,
     _with_translation_owner,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import validate_announcement_chime_url
@@ -393,7 +395,7 @@ class PlayerConfigMixin:
         if isinstance(result, ConfigActionResult):
             # the strings belong to the provider that handled the action
             result.translation_owner = result.translation_owner or target.translation_owner
-            return without_insecure_open_url(target.provider, result)
+            return checked_action_result(target.provider, result, from_player_settings=True)
         # re-render the full player entries so injected protocol entries refresh
         return await self.get_player_config_entries(player_id)
 
@@ -1332,13 +1334,19 @@ class PlayerConfigMixin:
                     player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
                 )
                 default_entries.append(output_channels)
-                # how stereo sources play matters only where 5.1 or 7.1 is a choice
+                # how stereo sources play and where the bass plays matter only where 5.1 or
+                # 7.1 is a choice
                 if any(
                     option.value in MULTI_CHANNEL_LAYOUTS.values()
                     for option in output_channels.options
                 ):
-                    default_entries.append(
-                        replace(CONF_ENTRY_STEREO_SOURCES, advanced=output_channels.advanced)
+                    default_entries.extend(
+                        replace(entry, advanced=output_channels.advanced)
+                        for entry in (
+                            CONF_ENTRY_STEREO_SOURCES,
+                            CONF_ENTRY_BASS_MANAGEMENT,
+                            CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
+                        )
                     )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))

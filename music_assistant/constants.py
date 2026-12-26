@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 138
+API_SCHEMA_VERSION: Final[int] = 143
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -127,6 +127,7 @@ CONF_ENCRYPTION_KEY: Final[str] = "encryption_key"
 CONF_ENCRYPTION_KEY_MIGRATED: Final[str] = "encryption_key_migrated"
 CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED: Final[str] = "apple_music_sync_schedule_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED: Final[str] = "emby_album_artists_heal_migrated"
+CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: Final[str] = "library_sync_schedule_migrated"
 CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED: Final[str] = "local_files_album_artist_migrated"
 CONF_LOCAL_FILES_FILE_NAMES_MIGRATED: Final[str] = "local_files_file_names_migrated"
 CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: Final[str] = "local_files_folder_names_migrated"
@@ -136,6 +137,7 @@ CONF_SENDSPIN_ONE_OUTPUT_MIGRATED: Final[str] = "sendspin_one_output_migrated"
 CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED: Final[str] = "cast_sendspin_static_delays_migrated"
 CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED: Final[str] = "smart_fades_below_recommended_migrated"
 CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING: Final[str] = "emby_album_artists_heal_pending"
+CONF_LIBRARY_SYNC_SCHEDULE_PENDING: Final[str] = "library_sync_schedule_pending"
 CONF_RETIRED_LOCAL_AUDIO_CLEANED: Final[str] = "retired_local_audio_cleaned"
 CONF_PROVIDER_ACCESS_MIGRATED: Final[str] = "provider_access_migrated"
 CONF_AI_DEFAULT_ENGINES_MIGRATED: Final[str] = "ai_default_engines_migrated"
@@ -198,10 +200,14 @@ CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
 CONF_SUBWOOFER_OWN_CROSSOVER: Final[str] = "subwoofer_own_crossover"
 CONF_HIGH_PASS_MAIN_SPEAKERS: Final[str] = "high_pass_main_speakers"  # noqa: S105 - config key
+# the crossover frequencies (Hz) a player offers
+CROSSOVER_FREQUENCIES: Final = range(40, 201, 10)
 DEFAULT_CROSSOVER_FREQUENCY: Final[int] = 80
 DEFAULT_SUBWOOFER_LEVEL: Final[int] = 0
 DEFAULT_SUBWOOFER_OWN_CROSSOVER: Final[bool] = False
 DEFAULT_HIGH_PASS_MAIN_SPEAKERS: Final[bool] = True
+# Whether a 5.1 or 7.1 player plays the bass of its main speakers on its LFE channel.
+CONF_BASS_MANAGEMENT: Final[str] = "bass_management"
 CONF_PLAYBACK_METHOD: Final[str] = "playback_method"
 CONF_LOG_LEVEL: Final[str] = "log_level"
 CONF_HIDE_GROUP_CHILDS: Final[str] = "hide_group_childs"
@@ -614,6 +620,31 @@ CONF_ENTRY_STEREO_SOURCES = ConfigEntry(
     depends_on=CONF_OUTPUT_CHANNELS,
     depends_on_value_not="stereo",
     requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT = ConfigEntry(
+    key=CONF_BASS_MANAGEMENT,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="protocol_generic",
+    # one value only can be named: left, right and mono enable it too, where it does nothing
+    depends_on=CONF_OUTPUT_CHANNELS,
+    depends_on_value_not="stereo",
+    requires_reload=True,
+)
+
+CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY = ConfigEntry(
+    key=CONF_CROSSOVER_FREQUENCY,
+    type=ConfigEntryType.INTEGER,
+    options=[
+        ConfigValueOption(frequency, title=f"{frequency} Hz") for frequency in CROSSOVER_FREQUENCIES
+    ],
+    default_value=DEFAULT_CROSSOVER_FREQUENCY,
+    category="protocol_generic",
+    depends_on=CONF_BASS_MANAGEMENT,
+    requires_reload=True,
+    # a provider has texts of its own under this key, for its multi-channel players
+    translation_key="bass_management_frequency",
 )
 
 CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(

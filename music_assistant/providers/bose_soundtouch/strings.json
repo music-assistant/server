@@ -1,8 +1,7 @@
 {
   "config_entries": {
     "app_key": {
-      "label": "Bose SoundTouch app key",
-      "description": "Optional. A Bose SoundTouch developer app key enables sending announcements to the speaker as an overlay that ducks the current music and resumes it afterwards. Leave empty to disable native announcements (they then play through the linked playback protocol instead)."
+      "label": "Bose SoundTouch app key"
     },
     "action_overwrite_preset": {
       "label": "Overwrite preset {0}"
@@ -56,6 +55,12 @@
     "preset_media": {
       "label": "Preset {0} to play",
       "description": "Music Assistant URI selected above or entered manually. Format: provider://media_type/identifier. Pressing this preset plays it on the SoundTouch speaker."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Announcements over the music (optional)",
+      "description": "Music Assistant finds your SoundTouch speakers by itself.\n\nWith a Bose SoundTouch developer app key, the music gets softer during an announcement and then continues. Without a key, the music stops for an announcement and continues after it. Leave the field empty when you have no key."
     }
   },
   "config_categories": {

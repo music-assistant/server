@@ -187,7 +187,8 @@ The modules, by concern:
 - [merging.py](merging.py): merging two players, and taking a protocol off its player.
 - [state_updates.py](state_updates.py): publishing the state of a player, acting on its changes,
   and polling.
-- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does.
+- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does,
+  and the playback quirks a user tries on a protocol until the server restarts.
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
   renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live
@@ -318,6 +319,12 @@ while that protocol is away. It waits, however long that takes, while there is n
 that player has a protocol of the same domain already: attached, or away and not switched off by
 the user. Once that one is removed or switched off, it attaches.
 
+It never holds the place of its domain against a protocol that does not ride on another one, such as
+the Sendspin client a device runs itself next to a Sendspin bridge on its AirPlay receiver. When that
+one attaches to the player, the protocol that rides is detached first and waits like above, so the
+player never has both attached. Its record stays, with its settings, and is never taken over as an
+earlier id of the device.
+
 An audio protocol that matches no player and has no globally administered MAC address yet waits up
 to 15 seconds for identifiers that tie it to other protocols of its device; it attaches as soon as
 one arrives or another protocol creates the player of its device, and gets a player of its own when
@@ -387,7 +394,8 @@ which is detached to move: one that leaves its stream when it is detached, as Ai
 silent until it joins the playback again, at the latest when the group or the player is started
 again. The attach rules decide whether two players can be one: not when
 both have a protocol that stands for the device and neither ranks above the other, or both have a
-protocol of the same domain, when a strong
+protocol of the same domain (one that rides on another protocol does not count against one that does
+not: it waits on the merged player), when a strong
 identifier of one rules the other out, and never for a group or a player that only exists while
 connected. What is stored changes in one step, right after that check, and is saved before
 anything else of the player that goes is deleted, so after a crash either both players are as
@@ -1225,7 +1233,10 @@ example.
    of width alone asks nothing of the protocol: the stream that plays keeps its layout, and
    the next one it is given has the layout the members give by then. That next one can be the
    restart a change of members brings a player with DSP on a protocol without
-   `MULTI_DEVICE_DSP`.
+   `MULTI_DEVICE_DSP`. A protocol that pulls raw PCM (`StreamsController.get_stream()`) and
+   converts it for each of its players itself overrides `pull_channel_count()` with the channel
+   count it asks for in each pull, so the audio of an item is kept ready in that count and two
+   items are mixed only when both are pulled in the same one.
 9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is
    the `available` that player published. A player that is off or starting up at a power control

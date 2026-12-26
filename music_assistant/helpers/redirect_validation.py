@@ -14,11 +14,14 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.redirect_validation")
 
+# URL scheme of the Music Assistant mobile app
+NATIVE_APP_SCHEME = "musicassistant://"
+
 # Allowed redirect URI patterns
 # Add custom URL schemes for mobile apps here
 ALLOWED_REDIRECT_PATTERNS = [
     # Custom URL schemes for mobile apps
-    "musicassistant://",  # Music Assistant mobile app
+    NATIVE_APP_SCHEME,  # Music Assistant mobile app
     # Home Assistant domains
     "https://my.home-assistant.io/",
     "http://homeassistant.local/",
@@ -85,6 +88,11 @@ def is_allowed_redirect_url(
         if not hostname:
             LOGGER.warning("Redirect URL blocked (no hostname): %s", url)
             return False, "blocked"
+        try:
+            _ = parsed.port
+        except ValueError:
+            LOGGER.warning("Redirect URL blocked (invalid port): %s", url)
+            return False, "blocked"
 
         # 1. Same origin as request - always trusted
         if request:
@@ -125,6 +133,33 @@ def is_allowed_redirect_url(
         return False, "blocked"
 
 
+def is_own_redirect_url(
+    url: str,
+    request: web.Request | None = None,
+    base_url: str | None = None,
+    external_url: str | None = None,
+) -> bool:
+    """
+    Return whether an allowed redirect URL leads to this server itself or to the mobile app.
+
+    :param url: The redirect URL, which is_allowed_redirect_url allows.
+    :param request: Optional aiohttp request to compare origin.
+    :param base_url: Optional configured base URL.
+    :param external_url: Optional configured External URL.
+    """
+    if url.startswith(NATIVE_APP_SCHEME):
+        return True
+    parsed = urlparse(url)
+    if request and parsed.netloc == request.host:
+        return True
+    if base_url and parsed.netloc == urlparse(base_url).netloc:
+        return True
+    if external_url:
+        external_parsed = urlparse(external_url)
+        return (parsed.scheme, parsed.netloc) == (external_parsed.scheme, external_parsed.netloc)
+    return False
+
+
 def build_code_redirect_url(
     return_url: str,
     token: str,
@@ -140,10 +175,22 @@ def build_code_redirect_url(
     :param token: The auth token to pass along as the ``code`` query parameter.
     :param extra_params: Optional additional query parameters to append.
     """
-    params = f"code={quote(token, safe='')}"
-    if extra_params:
-        for key, value in extra_params.items():
-            params += f"&{quote(key, safe='')}={quote(value, safe='')}"
+    return build_query_redirect_url(return_url, {"code": token, **(extra_params or {})})
+
+
+def build_query_redirect_url(return_url: str, query: dict[str, str]) -> str:
+    """
+    Build a redirect URL with query parameters appended to the query string.
+
+    The parameters are inserted before a possible hash fragment so they end up in the
+    query string rather than inside the fragment.
+
+    :param return_url: The validated destination URL to redirect to.
+    :param query: The query parameters to append.
+    """
+    params = "&".join(
+        f"{quote(key, safe='')}={quote(value, safe='')}" for key, value in query.items()
+    )
 
     if "#" in return_url:
         base_part, hash_part = return_url.split("#", 1)

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.bluesound.player import BluesoundPlayer
 
 
@@ -13,7 +14,7 @@ def test_a_player_requires_a_content_length() -> None:
     """BluOS loops the audio without a content length, so every stream declares one."""
     player = BluesoundPlayer.__new__(BluesoundPlayer)
 
-    assert player.requires_content_length is True
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize("can_seek", [True, False])

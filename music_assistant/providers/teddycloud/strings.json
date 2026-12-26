@@ -1,23 +1,24 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Connect Music Assistant to your self-hosted TeddyCloud server to browse and stream the audio from your own Tonies as audiobooks. If you have turned on the login for the TeddyCloud web interface, also enter the username and password of a TeddyCloud user."
-    },
     "url": {
       "label": "Server",
-      "description": "The base URL of your TeddyCloud server, for example http://teddycloud.local, http://192.168.1.50 or https://teddycloud.example.com"
+      "description": "For example `http://teddycloud.local` or `http://192.168.1.50`. Add the port when it is not the default one."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "Only needed when the login for the TeddyCloud web interface is turned on."
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "Only needed when the login for the TeddyCloud web interface is turned on."
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
       "description": "[%key:common::config_entries::verify_ssl::description%]"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to your TeddyCloud server",
+      "description": "Enter the address of your TeddyCloud server.\n\nOnly enter a username and password when you turned on the login of the TeddyCloud web interface. Use the same ones as you do there."
     }
   },
   "manifest": {

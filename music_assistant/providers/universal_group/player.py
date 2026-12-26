@@ -44,7 +44,12 @@ from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import TaskManager
 from music_assistant.models.player import DeviceInfo, PlayerMedia
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 
 from .constants import (
     CONFIG_ENTRY_UGP_NOTE,
@@ -904,7 +909,10 @@ class UniversalGroupPlayer(PlayerProtocol):
             "Content-Type": get_mime_type(output_format.output_format_str),
         }
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if output_protocol and output_protocol.requires_content_length:
+        if (
+            output_protocol
+            and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in output_protocol.playback_quirks
+        ):
             # some clients refuse to play unless they see a Content-Length header up front
             resp.content_length = 4294967296
         await resp.prepare(request)
@@ -942,6 +950,10 @@ class UniversalGroupPlayer(PlayerProtocol):
             filter_params=output_plan.filter_params if output_plan else None,
             head_start_s=head_start,
             member=self._member_name(child_player_id),
+            zero_wav_data_size=bool(
+                output_protocol
+                and PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in output_protocol.playback_quirks
+            ),
         ):
             try:
                 await resp.write(chunk)

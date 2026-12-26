@@ -71,7 +71,7 @@ def _radio_controller() -> Any:
         session_id=SESSION_ID,
     )
     player = MagicMock(
-        display_name="Player", requires_content_length=False, icy_metadata=IcyMetadata.DISABLED
+        display_name="Player", playback_quirks=set(), icy_metadata=IcyMetadata.DISABLED
     )
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
     ctrl.logger = MagicMock()

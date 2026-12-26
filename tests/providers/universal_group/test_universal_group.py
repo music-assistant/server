@@ -64,7 +64,12 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
@@ -1486,7 +1491,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol = MagicMock(
+            output_codec=ContentType.MP3,
+            playable_formats=[],
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
+        )
         linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
         linked_protocol.deliverable_codec = partial(
             PlayerProtocol.deliverable_codec, linked_protocol
@@ -1807,6 +1816,34 @@ class TestMemberStream:
 
         assert stream_kwargs["head_start_s"] == head_start
 
+    @pytest.mark.parametrize(
+        ("query", "member_needs_it", "expected"),
+        [("?player_id=m1", True, True), ("?player_id=m1", False, False), ("", True, False)],
+        ids=["member that needs it", "other member", "unknown"],
+    )
+    async def test_the_wav_data_size_follows_the_protocol_of_the_member(
+        self, query: str, member_needs_it: bool, expected: bool
+    ) -> None:
+        """The protocol that renders the member decides the unknown data size of its WAV."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        stream_kwargs: dict[str, Any] = {}
+
+        with patch.object(
+            type(protocol),
+            "default_playback_quirks",
+            new_callable=PropertyMock,
+            return_value=(
+                {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE} if member_needs_it else set()
+            ),
+        ):
+            await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
+
+        assert stream_kwargs["zero_wav_data_size"] is expected
+
     @pytest.mark.parametrize("query", ["?player_id=m1", ""], ids=["member", "unknown"])
     async def test_a_member_that_asks_for_no_head_start_gets_the_stream_as_it_comes(
         self, query: str
@@ -2053,9 +2090,9 @@ class TestStreamContentLength:
         )
         with patch.object(
             type(protocol),
-            "requires_content_length",
+            "default_playback_quirks",
             new_callable=PropertyMock,
-            return_value=member_requires_it,
+            return_value={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if member_requires_it else set(),
         ):
             return await ugp._serve_ugp_stream(request)
 

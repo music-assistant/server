@@ -29,6 +29,7 @@ from music_assistant.constants import (
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_DSP_GAINS_MIGRATED,
     CONF_DSP_LIMITER_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
@@ -54,6 +55,7 @@ RECOVERED = {
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
     CONF_DSP_GAINS_MIGRATED: True,
     CONF_DSP_LIMITER_MIGRATED: True,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
 }
 
 
@@ -211,3 +213,20 @@ async def test_a_new_install_never_runs_the_dsp_migrations(tmp_path: Path) -> No
     await restarted._load()
 
     assert restarted._data["player_dsp"] == {"player-1": gain_first}
+
+
+async def test_a_new_install_never_marks_its_music_providers_for_the_sync_schedule_move(
+    tmp_path: Path,
+) -> None:
+    """A music provider added on a new install keeps the library sync schedule it was given."""
+    controller = _make_controller(tmp_path)
+    await controller._load()
+    controller._data["providers"] = {
+        "spotify--s": {"type": "music", "domain": "spotify", "values": {}}
+    }
+    await controller.async_save()
+
+    restarted = _make_controller(tmp_path)
+    await restarted._load()
+
+    assert restarted._data["providers"]["spotify--s"]["values"] == {}

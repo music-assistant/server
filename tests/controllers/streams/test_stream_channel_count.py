@@ -126,6 +126,7 @@ class _Rig:
         player: Player | None = None,
         role: ProtocolRole = ProtocolRole.NATIVE,
         player_type: PlayerType = PlayerType.PLAYER,
+        protocol_class: type[_Protocol] = _Protocol,
     ) -> _Protocol:
         """
         Attach a protocol that plays the given formats.
@@ -137,6 +138,7 @@ class _Rig:
         :param player: The player to attach it to, a new one by default.
         :param role: The role it attaches in.
         :param player_type: The type of player it reports.
+        :param protocol_class: The class of the protocol.
         """
         provider = self._providers.setdefault(domain, MockProvider(domain, domain, self.mass))
         _, protocol = attach_mock(
@@ -145,9 +147,9 @@ class _Rig:
             role=role,
             player=player,
             player_type=player_type,
-            protocol_class=_Protocol,
+            protocol_class=protocol_class,
         )
-        assert isinstance(protocol, _Protocol)
+        assert isinstance(protocol, protocol_class)
         protocol.formats = formats
         protocol._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
         if output_channels is not None:
@@ -214,6 +216,37 @@ def test_the_stream_follows_the_setting_and_the_formats_of_its_codec(
     player = rig.protocol("player", formats, output_channels)
 
     assert rig.audio.stream_channel_count(player, codec) == expected
+
+
+@pytest.mark.parametrize(
+    ("output_channels", "formats", "expected"),
+    [
+        ("5.1", WIDE, 6),
+        ("7.1", WIDE, 8),
+        ("stereo", WIDE, None),
+        # music goes out in WAV by default, which lists no 5.1 here
+        (
+            "5.1",
+            [
+                PlayableFormat(ContentType.FLAC, RATES, (16, 24), channels=(2, 6, 8)),
+                PlayableFormat(ContentType.WAV, RATES, (16, 24)),
+            ],
+            None,
+        ),
+        ("5.1", STEREO, None),
+    ],
+)
+def test_a_protocol_plays_music_in_the_layout_of_its_setting_whoever_it_plays_with(
+    rig: _Rig, output_channels: str, formats: list[PlayableFormat], expected: int | None
+) -> None:
+    """A protocol's layout follows its setting and the codec music goes out in, not its members."""
+    protocol = rig.protocol("player", formats, output_channels)
+    assert protocol.player is not None
+    protocol.player._state = replace(
+        protocol.player._state, group_members=UniqueList(["player", "member"])
+    )
+
+    assert protocol.layout_channel_count() == expected
 
 
 def test_a_protocol_that_can_sync_players_gets_stereo_only_while_it_leads(rig: _Rig) -> None:

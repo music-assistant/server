@@ -2,7 +2,7 @@
   "config_entries": {
     "api_base_url": {
       "label": "API base URL",
-      "description": "Base URL of your local NeteaseCloudMusicApi-compatible service."
+      "description": "For example `http://192.168.1.10:3000`."
     },
     "quality": {
       "label": "Preferred quality",
@@ -24,7 +24,8 @@
     },
     "scan_qr": {
       "title": "Scan to sign in",
-      "description": "Scan the QR code with the NetEase Cloud Music app and confirm the login. A fresh code is shown automatically if it expires."
+      "description": "Scan the QR code with the NetEase Cloud Music app and confirm the login. A fresh code is shown automatically if it expires.",
+      "progress_text": "Waiting for you to scan and confirm in the NetEase Cloud Music app..."
     }
   },
   "media": {

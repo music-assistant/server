@@ -257,6 +257,7 @@ class TracksController(MediaControllerBase[Track]):
     item_cls = Track
     summary_item_cls = TrackSummary
     not_available_translation_key = "track_not_available_on_music_services"
+    artist_link = (DB_TABLE_TRACK_ARTISTS, "track_id")
     # a track found by its recording id is kept under it, for later lookups and top tracks
     stored_external_id_types = frozenset({ExternalID.MB_RECORDING})
 
@@ -713,7 +714,11 @@ class TracksController(MediaControllerBase[Track]):
         # of this track, including those already mapped in the library
         search_providers = ["library", *self.mass.music.get_unique_providers()]
         search_results = await self.mass.music.search(
-            search_query, [MediaType.TRACK], providers=search_providers
+            search_query,
+            [MediaType.TRACK],
+            providers=search_providers,
+            # a track with a name that only comes close is another track
+            tolerant=False,
         )
         for prov_item in search_results.tracks:
             if not isinstance(prov_item, Track):  # for type checking
@@ -1004,6 +1009,44 @@ class TracksController(MediaControllerBase[Track]):
             track.date_added = merged_item.date_added
             merged.add(other.item_id)
         return merged
+
+    async def correct_recording_ids(self, prov_tracks: Iterable[Track]) -> None:
+        """
+        Correct library tracks that hold their release track id as recording id.
+
+        The external ids of the provider track are stored in its place. Any other external id
+        of the library track is kept.
+
+        :param prov_tracks: Tracks as a provider lists them. One without a MusicBrainz release
+            track id, or not in the library, is ignored.
+        """
+        # the sync leaves an unchanged track alone and an update only adds external ids,
+        # so neither takes a wrong recording id away
+        release_tracks = [
+            (prov_track, release_track_id)
+            for prov_track in prov_tracks
+            if (release_track_id := prov_track.get_external_id(ExternalID.MB_TRACK))
+        ]
+        stored = await self.get_library_items_by_external_id_batch(
+            ExternalID.MB_RECORDING, (release_track_id for _, release_track_id in release_tracks)
+        )
+        for prov_track, release_track_id in release_tracks:
+            if (library_track := stored.get(release_track_id)) is None or not any(
+                mapping.provider_instance == prov_track.provider
+                and mapping.item_id == prov_track.item_id
+                for mapping in library_track.provider_mappings
+            ):
+                continue
+            try:
+                # read again, to keep any id added since the lookup
+                library_track = await self.get_library_item(library_track.item_id)
+            except MediaNotFoundError:
+                continue  # removed in the meantime
+            await self.set_external_ids(
+                library_track.item_id,
+                (library_track.external_ids - {(ExternalID.MB_RECORDING, release_track_id)})
+                | prov_track.external_ids,
+            )
 
     async def get_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
         """Return url to short preview sample."""

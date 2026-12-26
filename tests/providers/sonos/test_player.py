@@ -46,7 +46,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import AnnouncementFeature
+from music_assistant.models.player_protocol import AnnouncementFeature, PlaybackQuirk
 from music_assistant.providers.sonos.const import (
     PLAYER_SOURCE_MAP,
     SOURCE_AIRPLAY,
@@ -89,13 +89,13 @@ def _bind_player(mass: MusicAssistant | MagicMock) -> tuple[SonosPlayer, MagicMo
     player.cloud_queue_path_tag = None
     player._renders_group_queue = False
     player._loaded_session_id = None
+    player._played_since_load = True
     player._stepping_out = False
     player._taken_over_item_id = None
     player.cloud_queue_item_generation = 0
     player._window_item_ids = {}
     player._window_open_end = None
     player._served_bindings = {}
-    player._loaded_session_id = None
     player._ran_dry = (None, set())
     player._evicted_cloud_queue = None
     player._flow_queue_id = None
@@ -2182,7 +2182,7 @@ def test_a_speaker_fetches_files() -> None:
     """Test a speaker asks for a track as a file, where the stream server has one."""
     player, _ = _make_player()
 
-    assert player.fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -2223,4 +2223,4 @@ def test_a_speaker_needs_no_content_length() -> None:
     """Test a stream that is not a file reaches a speaker without a made-up length."""
     player, _ = _make_player()
 
-    assert player.requires_content_length is False
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks

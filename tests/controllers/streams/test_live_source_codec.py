@@ -65,6 +65,7 @@ def _controller(values: dict[str, str]) -> StreamsController:
     raw = {"player_id": "player-1", "provider": "test", "values": values}
     protocol.set_config(cast("PlayerConfig", PlayerConfig.parse(ENTRIES, raw)))
     mass.players.get_output_protocol.return_value = protocol
+    mass.players.get_playback_quirks_override.return_value = None
     return controller
 
 

@@ -38,6 +38,7 @@ from music_assistant.constants import (
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import (
     PlayableFormat,
+    PlaybackQuirk,
     PlayerProtocol,
     playable_formats_for,
 )
@@ -384,9 +385,10 @@ class RaumfeldPlayer(PlayerProtocol):
         return self._attr_supported_features
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of a room in how it wants its audio delivered."""
+        # with flow mode off, a room gets a track in WAV or MP3 as a file
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def default_playback_method(self) -> PlaybackMethod:

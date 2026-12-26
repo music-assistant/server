@@ -1,12 +1,13 @@
 """
-Diagnostics controller: on-demand, privacy-safe troubleshooting reports.
+Diagnostics controller: on-demand, privacy-safe troubleshooting reports and logs.
 
 Builds a single report combining the always-on exception/log capture (see
 helpers/diagnostics.py) with system info, an install census and pluggable
 sections contributed by core controllers, providers and external registrants.
 The report is returned on request via the `diagnostics/get` API command. All
 report building happens on request only; every string that ends up in the
-report is sanitized so it can safely be attached to a public GitHub issue.
+report is sanitized so it can safely be attached to a public GitHub issue, and so is
+the log file that the `diagnostics/get_log` API command returns.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from music_assistant.helpers.diagnostics import (
     REDACTION_NOTICE,
     install_diagnostics_log_handler,
     sanitize_data,
+    sanitize_log,
     sanitize_text,
 )
 from music_assistant.helpers.json import json_dumps, json_loads
@@ -143,6 +145,13 @@ class DiagnosticsController(CoreController):
         :param include_log_tail: Include the recent warning/error log excerpt.
         """
         return await self._build_report(include_log_tail=include_log_tail)
+
+    @api_command("diagnostics/get_log", required_scope=Scope.SYSTEM_MANAGE)
+    async def get_log(self) -> str:
+        """Return the (sanitized) content of the current log file."""
+        log = await self.mass.get_application_log()
+        personal_data = await get_personal_data(self.mass, log)
+        return await asyncio.to_thread(sanitize_log, log, personal_data)
 
     async def get_personal_data(self) -> PersonalData:
         """Return the personal data to sanitize a text with before it leaves this server."""

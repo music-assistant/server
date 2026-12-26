@@ -109,7 +109,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
     system_auth_context,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -138,6 +138,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.auth_provider import AuthProvider
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player_provider import PlayerProvider
@@ -202,6 +203,11 @@ def is_audio_analysis_provider(
 ) -> TypeGuard[AudioAnalysisProvider]:
     """Type guard that returns true if a provider is an audio analysis provider."""
     return provider.type == ProviderType.AUDIO_ANALYSIS
+
+
+def is_auth_provider(provider: ProviderInstanceType) -> TypeGuard[AuthProvider]:
+    """Type guard that returns true if a provider is an auth provider."""
+    return provider.type == ProviderType.AUTH
 
 
 class _UnexpectedSetupError(SetupFailedError):
@@ -476,6 +482,8 @@ class MusicAssistant:
         TimelineRateKeeper(self).start()
         # load builtin providers (always needed, also in safe mode)
         await self._load_builtin_providers()
+        # load auth providers (also in safe mode), so the login page offers every sign-in method
+        await self._load_auth_providers()
         # load regular providers (skip when in safe mode)
         # providers are loaded in background tasks so they won't block
         # the startup if they fail or take a long time to load
@@ -661,7 +669,8 @@ class MusicAssistant:
         """
         Run a menu action of a provider instance for a media item, as the calling user.
 
-        Answers nothing, or the outcome to show the user (a message and/or a url to open once).
+        Answers nothing, or the outcome to show the user (a message, and/or a url or a path of
+        the provider's page to open once).
 
         :param instance_id: The provider instance that declares the action.
         :param action_id: The id of the action in the manifest of the provider.
@@ -702,7 +711,7 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
-            result = without_insecure_open_url(provider, result)
+            result = checked_action_result(provider, result)
         return result
 
     @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
@@ -1312,7 +1321,8 @@ class MusicAssistant:
                 exc_info=_provider_error_traceback(exc),
             )
             return
-        for dep_prov_conf in prov_configs:
+        # an auth provider goes first, so its sign-in is not kept waiting by a slow dependent
+        for dep_prov_conf in sorted(prov_configs, key=lambda conf: conf.type != ProviderType.AUTH):
             if not dep_prov_conf.enabled:
                 continue
             manifest = self.get_provider_manifest(dep_prov_conf.domain)
@@ -1495,6 +1505,8 @@ class MusicAssistant:
                 if provider.domain in self._provider_ready_events:
                     self._provider_ready_events[provider.domain].clear()
                 self._providers.pop(instance_id, None)
+                if is_auth_provider(provider):
+                    self.webserver.auth.on_auth_provider_changed(instance_id, loaded=False)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
                 if instance_id in self._frozen_provider_ids:
@@ -1665,6 +1677,25 @@ class MusicAssistant:
             for conf in builtin_configs:
                 tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
 
+    async def _load_auth_providers(self) -> None:
+        """
+        Load the regular (non-builtin) auth providers and wait for them to complete.
+
+        They load in safe mode too, so no sign-in method is missing from the login page.
+        A failing auth provider does not fail the setup.
+        """
+        prov_configs = await self.config.get_provider_configs(provider_type=ProviderType.AUTH)
+        auth_configs = [
+            prov_conf
+            for prov_conf in prov_configs
+            if prov_conf.enabled
+            and (manifest := self._provider_manifests.get(prov_conf.domain))
+            and not manifest.builtin
+        ]
+        async with asyncio.TaskGroup() as tg:
+            for conf in auth_configs:
+                tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
+
     async def _load_providers(self) -> None:
         """
         Load regular (non-builtin) providers from config.
@@ -1702,6 +1733,7 @@ class MusicAssistant:
             prov_conf
             for prov_conf in prov_configs
             if prov_conf.enabled
+            and prov_conf.type != ProviderType.AUTH
             and (
                 not (manifest := self._provider_manifests.get(prov_conf.domain))
                 or not manifest.builtin
@@ -1863,6 +1895,8 @@ class MusicAssistant:
                 )
             provider.initialized.set()
             self.get_provider_ready_event(provider.domain).set()
+            if is_auth_provider(provider):
+                self.webserver.auth.on_auth_provider_changed(provider.instance_id, loaded=True)
             # announce the provider to clients only now: loaded_in_mass() is where a
             # provider registers its API commands, so signalling any earlier lets a client
             # reacting to the event call a command that is not registered yet

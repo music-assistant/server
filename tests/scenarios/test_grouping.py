@@ -2652,6 +2652,155 @@ async def test_a_sync_group_groups_its_members_on_a_leader_when_it_plays(
     await _stop(scenario, group_id)
 
 
+async def _receiver_on_its_tv(scenario: Scenario, *, listed: bool) -> tuple[str, str, str]:
+    """Attach a receiver on its TV input, Kitchen and an empty group; return their three ids."""
+    hass = await scenario.add_provider("hass_players")
+    airplay = await scenario.add_provider("airplay")
+    receiver = hass.protocol(
+        "hass_receiver",
+        "Receiver",
+        identifiers=_device(50),
+        # a receiver can also play an input it does not list, such as its TV ARC input
+        source_list=[PlayerSource(id="tv", name="TV", is_input=True)] if listed else [],
+        active_source="tv",
+        playback_state=PlaybackState.PLAYING,
+    )
+    kitchen = airplay.protocol(
+        "airplay_kitchen",
+        "Kitchen",
+        identifiers=_device(51),
+        supported_features=set(GROUPING),
+        can_group_with={"airplay_receiver"},
+    )
+    protocols = [
+        receiver,
+        airplay.protocol(
+            "airplay_receiver",
+            "Receiver",
+            role="audio",
+            identifiers=_device(50),
+            supported_features=set(GROUPING),
+            can_group_with={"airplay_kitchen"},
+        ),
+        kitchen,
+    ]
+    for protocol in protocols:
+        await scenario.register(protocol)
+    await scenario.idle()
+    receiver_id = _player_id(scenario, receiver)
+    assert _state(scenario, receiver_id).can_group_with == set()
+    return receiver_id, _player_id(scenario, kitchen), await _sync_group(scenario)
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed_input", "hidden_input"])
+async def test_an_empty_sync_group_takes_a_receiver_on_its_tv_input_and_plays_on_it(
+    scenario: Scenario, listed: bool
+) -> None:
+    """
+    An empty sync group takes a receiver that plays its TV input, which then leads the group.
+
+    It joins the group although its TV input keeps its AirPlay protocol out of what it can
+    group with, and the group plays on it.
+
+    :param listed: Whether the receiver lists the TV input among its sources.
+    """
+    receiver_id, _, group_id = await _receiver_on_its_tv(scenario, listed=listed)
+
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_add=[receiver_id])
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [receiver_id]
+    scenario.timeline.clear()
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert _sent(scenario) == [("hass_receiver", "play_media")]
+    assert _state(scenario, receiver_id).active_group == group_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("at_once", [False, True], ids=["one_by_one", "at_once"])
+@pytest.mark.parametrize("listed", [True, False], ids=["listed_input", "hidden_input"])
+async def test_a_sync_group_takes_a_receiver_on_its_tv_input_and_another_speaker(
+    scenario: Scenario, listed: bool, at_once: bool
+) -> None:
+    """
+    A sync group takes a receiver that plays its TV input and Kitchen, before it plays.
+
+    On play, a receiver on an input it lists is left to that input, and Kitchen plays the
+    queue of the group alone. A receiver on an input it does not list leads: the group stops
+    the input and plays on both, Kitchen through the AirPlay protocol of the receiver.
+
+    :param listed: Whether the receiver lists the TV input among its sources.
+    :param at_once: Whether both join in one command, the receiver first, or one by one.
+    """
+    receiver_id, kitchen_id, group_id = await _receiver_on_its_tv(scenario, listed=listed)
+    players = scenario.mass.players
+
+    if at_once:
+        await players.cmd_set_members(group_id, player_ids_to_add=[receiver_id, kitchen_id])
+    else:
+        await players.cmd_set_members(group_id, player_ids_to_add=[receiver_id])
+        await scenario.idle()
+        await players.cmd_set_members(group_id, player_ids_to_add=[kitchen_id])
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [receiver_id, kitchen_id]
+    scenario.timeline.clear()
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    if listed:
+        assert _sent(scenario) == [("airplay_kitchen", "play_media")]
+        assert _state(scenario, group_id).group_members == [kitchen_id]
+        assert _state(scenario, receiver_id).active_group is None
+        assert _state(scenario, receiver_id).active_source == "tv"
+    else:
+        assert _sent(scenario) == [
+            ("hass_receiver", "stop"),
+            ("airplay_receiver", "set_members"),
+            ("airplay_receiver", "play_media"),
+        ]
+        assert _state(scenario, group_id).group_members == [receiver_id, kitchen_id]
+        assert _state(scenario, kitchen_id).synced_to == receiver_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+async def test_a_sync_group_that_plays_the_tv_input_of_its_receiver_refuses_another_speaker(
+    scenario: Scenario,
+) -> None:
+    """
+    A sync group that plays the TV input of its receiver neither offers nor keeps Kitchen.
+
+    Kitchen could only play along through the AirPlay protocol of the receiver, which its TV
+    input keeps out of what it can group with.
+    """
+    receiver_id, kitchen_id, group_id = await _receiver_on_its_tv(scenario, listed=True)
+    receiver = scenario.protocol("hass_receiver")
+    receiver.supported_features.add(PlayerFeature.SELECT_SOURCE)
+    # the receiver joins at rest, and the group switches it to its TV
+    await scenario.report(receiver, active_source=None, playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+    players = scenario.mass.players
+    await players.cmd_set_members(group_id, player_ids_to_add=[receiver_id])
+    await scenario.idle()
+    await players.select_source(group_id, "tv")
+    await scenario.report(receiver, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+    assert _state(scenario, group_id).active_source == "tv"
+    scenario.timeline.clear()
+    scenario.expect_log("can not be grouped with")
+
+    await players.cmd_set_members(group_id, player_ids_to_add=[kitchen_id])
+    await scenario.idle()
+
+    assert kitchen_id not in _state(scenario, group_id).can_group_with
+    assert _sent(scenario) == []
+    await _stop(scenario, group_id)
+    # a stopped group shows the members it keeps
+    assert _state(scenario, group_id).group_members == [receiver_id]
+
+
 async def test_a_playing_sync_group_streams_with_the_dsp_config_of_its_leader(
     scenario: Scenario,
 ) -> None:

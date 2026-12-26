@@ -655,6 +655,7 @@ def _player(
         SendspinProvider.get_client_session_format, player._provider
     )
     player._provider.get_protocol = lambda pid: player.mass.players.get_player(pid)
+    player._provider.layout_owner = player._provider.get_protocol
     player.mass = MagicMock()
     player.mass.streams.audio = audio
     player.mass.players.get_player.return_value = player

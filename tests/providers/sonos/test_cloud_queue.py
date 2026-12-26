@@ -112,6 +112,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     queues = _FakeQueues(items, current_index)
     mass = MagicMock()
     mass.player_queues = queues
+    mass.players.get_playback_quirks_override.return_value = None
     mass.streams.resolve_stream_url = AsyncMock(
         side_effect=lambda _player_id, media, **_kwargs: media.uri
     )

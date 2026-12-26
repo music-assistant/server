@@ -83,7 +83,9 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.provider_access import with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import (
     build_code_redirect_url,
+    build_query_redirect_url,
     is_allowed_redirect_url,
+    is_own_redirect_url,
 )
 from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 from music_assistant.helpers.util import (
@@ -108,8 +110,8 @@ from .helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
 )
-from .helpers.auth_providers import BuiltinLoginProvider, get_ha_user_role
-from .helpers.login_flow import AuthTransport, RedirectTarget
+from .helpers.auth_providers import AuthResult, BuiltinLoginProvider, get_ha_user_role
+from .helpers.login_flow import AuthTransport, LoginFlowError, RedirectTarget
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
 from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
@@ -156,6 +158,40 @@ SETUP_TIMED_OUT_MESSAGE = (
     f"Setup was not completed within {SETUP_WINDOW_MINUTES} minutes of Music Assistant "
     "starting. Restart Music Assistant to try again."
 )
+# The page that ends a sign-in test, which signs nobody in
+SIGN_IN_TEST_DONE_HTML: Final = """
+<html>
+<body onload="window.close();">
+    <h1>The sign-in worked</h1>
+    <p>You may now close this window.</p>
+</body>
+</html>
+"""
+# The page that asks before a sign-in returns to an address that is not known to the server
+SIGN_IN_CONSENT_HTML: Final = """
+<html>
+<body>
+    <h1>Authorization Required</h1>
+    <p>The application at <b>{origin}</b> {request}</p>
+    <p>Only authorize if you trust this application.</p>
+    <a href="{redirect_url}">Authorize &amp; Continue</a>
+    <a href="/">Cancel</a>
+</body>
+</html>
+"""
+SIGN_IN_CONSENT_REQUESTS: Final = {
+    "login": "is requesting access to your Music Assistant instance.",
+    "link": "wants to add the account you just signed in with to a Music Assistant user. "
+    "Continue only if you started this yourself.",
+}
+# A click on that page hands a sign-in over, so it is never shown inside another page, and the
+# address it links to does not learn the callback address
+SIGN_IN_CONSENT_HEADERS: Final = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
 
 
 def _get_publish_addresses(
@@ -303,7 +339,8 @@ class WebserverController(CoreController):
         redirect_target: RedirectTarget = "server",
         return_url: str | None = None,
         request_host: str | None = None,
-    ) -> str:
+        https_only: bool = False,
+    ) -> str | None:
         """
         Return the URL (without the callback path) a redirect sign-in returns the browser to.
 
@@ -312,10 +349,17 @@ class WebserverController(CoreController):
             only honoured over Remote Access.
         :param return_url: The URL the client returns to after signing in, if any.
         :param request_host: The host (and any port) the client used to reach the server.
+        :param https_only: Whether the identity provider only returns to an https address.
+        :return: The callback base, or None over Ingress, which offers no redirect sign-in,
+            and when there is no https External URL for a provider that needs one.
         """
+        if transport is AuthTransport.INGRESS:
+            return None
         if transport is AuthTransport.REMOTE and redirect_target == "app":
             return APP_MA_HOST
         external_url = self.external_url
+        if https_only:
+            return external_url if urlparse(external_url or "").scheme == "https" else None
         if not external_url:
             return self.base_url
         if return_url and _url_origin(return_url) in (_url_origin(external_url), APP_MA_HOST):
@@ -733,6 +777,7 @@ class WebserverController(CoreController):
             live_user.username = user.username
             live_user.display_name = user.display_name
             live_user.avatar_url = user.avatar_url
+            live_user.email = user.email
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)
@@ -1483,13 +1528,22 @@ class WebserverController(CoreController):
                 if not is_valid:
                     return web.Response(status=400, text="Invalid return_url")
 
-            started = await self.auth.get_authorization_url(provider_id, return_url)
+            transport = (
+                AuthTransport.INGRESS
+                if is_request_from_ingress_proxy(request)
+                else AuthTransport.DIRECT
+            )
+            started = await self.auth.get_authorization_url(
+                provider_id, return_url, transport=transport
+            )
             if not started:
                 return web.Response(
                     status=400, text="Provider does not support OAuth or is not configured"
                 )
 
             return web.json_response({"authorization_url": started[0]})
+        except LoginFlowError as err:
+            return web.Response(status=400, text=str(err))
         except RateLimited:
             return web.Response(status=429, text="Too many sign-ins are pending, try again later")
         except Exception:
@@ -1501,12 +1555,16 @@ class WebserverController(CoreController):
         try:
             code = request.query.get("code")
             state = request.query.get("state")
-            provider_id = request.query.get("provider_id")
 
             if error := request.query.get("error"):
-                if state:
-                    self.auth.pending_logins.pop(state)
+                refused = self.auth.refuse_sign_in(state) if state else None
                 self.logger.warning("Sign-in not completed, provider returned: %r", error[:100])
+                if (
+                    state
+                    and refused
+                    and (url := self._get_failure_redirect_url(request, state, refused))
+                ):
+                    return web.Response(status=302, headers={"Location": url})
                 error_html = """
                 <html>
                 <body>
@@ -1518,10 +1576,21 @@ class WebserverController(CoreController):
                 """
                 return web.Response(text=error_html, content_type="text/html", status=400)
 
-            if not code or not state or not provider_id:
-                return web.Response(status=400, text="code, state, and provider_id required")
+            if not code or not state:
+                return web.Response(status=400, text="code and state required")
 
-            auth_result = await self.auth.handle_oauth_callback(provider_id, code, state)
+            auth_result = await self.auth.handle_oauth_callback(
+                code, state, request.query.get("iss")
+            )
+
+            if auth_result.success and auth_result.purpose == "test":
+                return web.Response(text=SIGN_IN_TEST_DONE_HTML, content_type="text/html")
+
+            if auth_result.success and auth_result.authorization_code:
+                return await self._hand_back_authorization_code(request, state, auth_result)
+
+            if url := self._get_failure_redirect_url(request, state, auth_result):
+                return web.Response(status=302, headers={"Location": url})
 
             if not auth_result.success or not auth_result.user:
                 # Return error page
@@ -1537,7 +1606,7 @@ class WebserverController(CoreController):
                 return web.Response(text=error_html, content_type="text/html", status=400)
 
             # Create token
-            device_name = f"OAuth ({provider_id})"
+            device_name = f"OAuth ({auth_result.provider_id})"
             token = await self.auth.create_token(auth_result.user, device_name)
 
             # Determine redirect URL (use return_url from OAuth flow or default to root)
@@ -1584,6 +1653,67 @@ class WebserverController(CoreController):
             </html>
             """
             return web.Response(text=error_html, content_type="text/html", status=500)
+
+    async def _hand_back_authorization_code(
+        self, request: web.Request, state: str, result: AuthResult
+    ) -> web.Response:
+        """
+        Send the browser back to the client of a sign-in with its one-time code.
+
+        :param request: The callback request.
+        :param state: The state of the sign-in.
+        :param result: The result of the sign-in, with its one-time code.
+        """
+        return_url = result.return_url or ""
+        is_valid, category = is_allowed_redirect_url(
+            return_url, request, self.base_url, self.external_url
+        )
+        if not is_valid or not result.authorization_code:
+            return await self._render_error_page("Invalid return_url", status=400)
+        redirect_url = build_code_redirect_url(
+            return_url, result.authorization_code, {"state": state}
+        )
+        is_link = result.purpose == "link"
+        # a sign-in to link goes unasked only to this server itself or to the mobile app
+        if category == "trusted" and (
+            not is_link
+            or is_own_redirect_url(return_url, request, self.base_url, self.external_url)
+        ):
+            return web.Response(status=302, headers={"Location": redirect_url})
+        consent_html = SIGN_IN_CONSENT_HTML.format(
+            origin=html.escape(str(URL(return_url).origin())),
+            request=SIGN_IN_CONSENT_REQUESTS["link" if is_link else "login"],
+            redirect_url=html.escape(redirect_url),
+        )
+        return web.Response(
+            text=consent_html, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS
+        )
+
+    def _get_failure_redirect_url(
+        self, request: web.Request, state: str, result: AuthResult
+    ) -> str | None:
+        """
+        Return the URL that tells the client of a sign-in why it failed, if it is told there.
+
+        :param request: The callback request.
+        :param state: The state of the sign-in.
+        :param result: The result of the sign-in.
+        """
+        if result.success or not result.return_url:
+            return None
+        _, category = is_allowed_redirect_url(
+            result.return_url, request, self.base_url, self.external_url
+        )
+        if category != "trusted":
+            return None
+        return build_query_redirect_url(
+            result.return_url,
+            {
+                "error": result.translation_key or "authentication_failed",
+                "error_description": result.error or "Unknown error",
+                "state": state,
+            },
+        )
 
     async def _handle_setup_page(self, request: web.Request) -> web.StreamResponse:
         """Handle request for the first-time setup page (the frontend's account step)."""
