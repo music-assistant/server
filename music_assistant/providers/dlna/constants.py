@@ -3,7 +3,11 @@
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 
-from music_assistant.constants import create_sample_rates_config_entry
+from music_assistant.constants import (
+    CONF_PLAYBACK_METHOD,
+    PlaybackMethod,
+    create_sample_rates_config_entry,
+)
 
 # A device may acknowledge a transport command before it carried it out (e.g. loaded the
 # new track of a skip), so the state is read back once quickly and once more a bit later.
@@ -24,6 +28,8 @@ OHNET_STATE_VARIABLES = {
     "A_ARG_TYPE_GetPositionInfo_RelTime": "RelativeTimePosition",
 }
 
+CONF_FULL_TRACK_INFO_IN_TITLE = "full_track_info_in_title"
+
 PLAYER_CONFIG_ENTRIES = [
     create_sample_rates_config_entry(max_sample_rate=192000, max_bit_depth=24),
     # Replace Pause with Stop for legacy audiophile gear that does not support pause on unseekable streams (e.g., radio or chunked HTTP).
@@ -32,5 +38,14 @@ PLAYER_CONFIG_ENTRIES = [
         type=ConfigEntryType.BOOLEAN,
         default_value=False,
         advanced=True,
+    ),
+    ConfigEntry(
+        key=CONF_FULL_TRACK_INFO_IN_TITLE,
+        type=ConfigEntryType.BOOLEAN,
+        default_value=False,
+        advanced=True,
+        # a device gets one title for the whole continuous stream
+        depends_on=CONF_PLAYBACK_METHOD,
+        depends_on_value_not=PlaybackMethod.CONTINUOUS,
     ),
 ]

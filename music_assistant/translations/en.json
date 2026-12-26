@@ -1815,6 +1815,8 @@
   "provider.digitally_incorporated.manifest.description": "Stream curated internet radio from DI.FM, RadioTunes, RockRadio, JazzRadio, ClassicalRadio, and ZenRadio.",
   "provider.digitally_incorporated.setup_flow.user.description": "DI.FM, RadioTunes, RockRadio, JazzRadio, ClassicalRadio and ZenRadio share one premium subscription and one listen key.\n\nSign in on the website of one of them, for example [di.fm](https://www.di.fm), and copy the listen key from your settings there.",
   "provider.digitally_incorporated.setup_flow.user.title": "Enter your listen key",
+  "provider.dlna.config_entries.full_track_info_in_title.description": "For a device that shows only the title of a track. It then shows Title - Artist - Album. Does not work with the playback method Continuous stream.",
+  "provider.dlna.config_entries.full_track_info_in_title.label": "Show title, artist and album on one line",
   "provider.dlna.config_entries.manual_discovery_ip_addresses.description": "If a device is not discovered automatically, add it manually using its IPv4 address (e.g. 192.168.1.50) or, if the device does not respond to that, the full description URL (e.g. http://192.168.1.50:8080/description.xml).",
   "provider.dlna.config_entries.manual_discovery_ip_addresses.label": "Manual device addresses (IP or description URL)",
   "provider.dlna.config_entries.replace_pause_with_stop.description": "Forces Music Assistant to stop playback instead of pausing. Enable for some legacy streamers which are unable to pause/resume playback when streaming uPnP/DLNA.",
