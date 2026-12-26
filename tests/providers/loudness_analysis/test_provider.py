@@ -701,6 +701,53 @@ async def test_the_other_methods_measure_an_item_without_a_value(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("loudness", [None, -12.0], ids=["without a value", "with a value"])
+async def test_measured_loudness_measures_a_track_of_an_album_without_a_value(
+    monkeypatch: pytest.MonkeyPatch, loudness: float | None
+) -> None:
+    """Measured loudness plays an album without a value unadjusted, and measures its tracks."""
+    provider = _make_provider()
+    audio = _wire_normalization(provider, VolumeNormalizationMode.MEASUREMENT_ONLY)
+    streamdetails = _queue_stream_details(audio)
+    streamdetails.loudness = loudness
+    streamdetails.prefer_album_loudness = True
+    streamdetails.volume_normalization_mode = audio._resolve_normalization_mode(
+        streamdetails, QUEUE_ID
+    )
+    ffmpeg_cls = _patch_ffmpeg(monkeypatch)
+
+    assert streamdetails.volume_normalization_mode == VolumeNormalizationMode.DISABLED
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is True
+
+    ffmpeg_cls.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preference", "queue_enabled"),
+    [
+        (VolumeNormalizationMode.MEASUREMENT_ONLY, False),
+        (VolumeNormalizationMode.DISABLED, True),
+    ],
+    ids=["queue_off", "method_disabled"],
+)
+async def test_a_track_of_an_album_normalization_does_not_apply_to_is_not_measured(
+    monkeypatch: pytest.MonkeyPatch, preference: VolumeNormalizationMode, queue_enabled: bool
+) -> None:
+    """A track played as part of an album is not measured when the queue or method rules it out."""
+    provider = _make_provider()
+    audio = _wire_normalization(provider, preference, queue_enabled=queue_enabled)
+    streamdetails = _queue_stream_details(audio)
+    streamdetails.loudness = -12.0
+    streamdetails.prefer_album_loudness = True
+    ffmpeg_cls = _patch_ffmpeg(monkeypatch)
+
+    assert await provider._start_analysis("session-1", streamdetails, PCM_FORMAT) is False
+
+    ffmpeg_cls.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_background_scan_is_measured_whatever_the_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

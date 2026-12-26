@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
     ProviderType,
     SortDirection,
     SortField,
+    TaskScheduleType,
     TaskStatus,
 )
 from music_assistant_models.errors import (
@@ -68,7 +69,9 @@ from music_assistant_models.player import PlayerSource
 from music_assistant_models.playlog_update import PlaylogUpdate
 
 from music_assistant.constants import (
+    CONF_CORE,
     CONF_ENTRY_LIBRARY_SYNC_BACK,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_PROVIDERS,
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
@@ -85,10 +88,12 @@ from music_assistant.controllers.music.constants import (
     CACHE_CATEGORY_SEARCH_RESULTS,
     CONF_BOUND_ACCOUNT_ID,
     CONF_DELETED_PROVIDERS,
+    CONF_GENRE_REBUILD_DUE,
     CONF_KEEP_REMASTERS_APART,
     CONF_RESET_DB,
     CONF_TRACK_RECONCILIATION_CURSOR,
     CONF_TRACK_RECONCILIATION_RESCAN_DUE,
+    CONF_USE_GENRE_TAGS_AS_IS,
     DATABASE_CLEANUP_TASK_ID,
     DB_SCHEMA_VERSION,
     INITIAL_SYNC_DELAY,
@@ -119,6 +124,9 @@ from music_assistant.controllers.music.helpers import (
     filter_search_results,
     select_resume_point,
     sibling_instance_mappings,
+)
+from music_assistant.controllers.music.library_search import (
+    is_near_exact_match,
     sort_search_result,
 )
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
@@ -144,6 +152,7 @@ from music_assistant.controllers.music.recommendations.controller import (
     RecommendationsController,
 )
 from music_assistant.controllers.music.sorting import LISTING_SORT_OPTIONS
+from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.controllers.tasks.context import (
     report_current_task_failure,
     update_current_task_progress,
@@ -269,6 +278,19 @@ _ROOT_FOLDERS: Final[dict[ProviderFeature, str]] = {
     ProviderFeature.LIBRARY_PODCASTS: "podcasts",
     ProviderFeature.SOUND_EFFECTS: "sound_effects",
     ProviderFeature.RECOMMENDATIONS: "recommendations",
+}
+
+
+# the field of the search results for each media type the library is searched for
+_LIBRARY_SEARCH_FIELDS: Final[dict[MediaType, str]] = {
+    MediaType.ARTIST: "artists",
+    MediaType.ALBUM: "albums",
+    MediaType.GENRE: "genres",
+    MediaType.TRACK: "tracks",
+    MediaType.PLAYLIST: "playlists",
+    MediaType.RADIO: "radio",
+    MediaType.AUDIOBOOK: "audiobooks",
+    MediaType.PODCAST: "podcasts",
 }
 
 
@@ -427,6 +449,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     # where the duplicate track walk stands; restored from config on startup
     _track_reconciliation_cursor: tuple[int, int] | None = (0, 0)
     _track_reconciliation_rescan_due: bool = False
+    # genre tags become genres as tagged, without the alias catalog
+    use_genre_tags_as_is: bool = False
 
     def __init__(self, mass: MusicAssistant) -> None:
         """Initialize class."""
@@ -472,14 +496,28 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 immediate_apply=True,
             ),
             ConfigEntry(
+                key=CONF_USE_GENRE_TAGS_AS_IS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                category="generic",
+                advanced=True,
+            ),
+            ConfigEntry(
                 key=CONF_RESET_DB,
                 type=ConfigEntryType.ACTION,
                 category="generic",
                 advanced=True,
                 destructive=True,
             ),
-            # the three entries below hold state kept across restarts; they are declared so a
+            # the four entries below hold state kept across restarts; they are declared so a
             # config save carries them over
+            ConfigEntry(
+                key=CONF_GENRE_REBUILD_DUE,
+                type=ConfigEntryType.BOOLEAN,
+                required=False,
+                default_value=False,
+                hidden=True,
+            ),
             ConfigEntry(
                 key=CONF_DELETED_PROVIDERS,
                 type=ConfigEntryType.STRING,
@@ -520,6 +558,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Async initialize of module."""
         self.config = config
         set_keep_remasters_apart(bool(config.get_value(CONF_KEEP_REMASTERS_APART)))
+        self.use_genre_tags_as_is = bool(config.get_value(CONF_USE_GENRE_TAGS_AS_IS))
         # setup library database
         await self._setup_database()
 
@@ -537,6 +576,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self._register_track_reconciliation_task()
         self._register_unavailable_mapping_check_task()
         self.genres.register_scheduled_scan_task()
+        self.genres.resume_pending_rebuild()
 
     async def close(self) -> None:
         """Cleanup on exit."""
@@ -547,6 +587,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Handle logic when the config is updated."""
         await super().update_config(config, changed_keys)
         set_keep_remasters_apart(bool(config.get_value(CONF_KEEP_REMASTERS_APART)))
+        self.use_genre_tags_as_is = bool(config.get_value(CONF_USE_GENRE_TAGS_AS_IS))
+        if f"values/{CONF_USE_GENRE_TAGS_AS_IS}" in changed_keys:
+            await self.genres.rebuild_genre_library()
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this controller to include in diagnostics reports."""
@@ -715,6 +758,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         limit: int = 25,
         library_only: bool = False,
         providers: list[str] | None = None,
+        tolerant: bool = True,
     ) -> SearchResults:
         """
         Perform global search for media items on all providers.
@@ -728,6 +772,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             the library. Omit to search the library and all available providers.
             Provider items that are in the library are only left out of the results
             when the library is included.
+        :param tolerant: Return the library items whose name only comes close to the query
+            (a spelling error, a number written differently) when the library has no
+            literal match for it in any of the media types.
         """
         if not search_query.strip():
             # several providers reject an empty query with a hard error
@@ -774,7 +821,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user = get_current_user()
         cache_key = (
             f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}-"
-            f"{int(include_library)}-{','.join(search_providers)}-"
+            f"{int(include_library)}-{int(tolerant)}-{','.join(search_providers)}-"
             f"{f'{user.user_id}:{user.role}' if user else ''}"
         )
         if cache := await self.mass.cache.get(
@@ -796,9 +843,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # used to deduplicate provider results and to skip provider searches for media
         # types that already have a (near) exact match in the library
         library_results = SearchResults()
+        covered_media_types: set[tuple[MediaType, str]] = set()
         results_per_provider: list[SearchResults] = []
         if include_library:
             library_results = await self.search_library(search_query, media_types, limit=limit)
+            if providers is None:
+                # only apply the exact match shortcut on a regular global search;
+                # an explicit providers selection must always search those providers
+                covered_media_types = self._get_covered_media_types(library_results, search_query)
+            if tolerant and not any(
+                getattr(library_results, field) for field in _LIBRARY_SEARCH_FIELDS.values()
+            ):
+                # names that come close to the query only count when no media type holds
+                # it, and after the shortcut is decided: a guess never goes before a
+                # literal match and never stands in for a provider
+                library_results = await self.search_library(
+                    search_query, media_types, limit=limit, tolerant=True
+                )
             results_per_provider.append(library_results)
         all_results_complete = True
         if search_providers:
@@ -818,13 +879,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 for item in items
                 for prov_mapping in cast("MediaItemType", item).provider_mappings
             }
-            # only apply the exact match shortcut on a regular global search;
-            # an explicit providers selection must always search those providers
-            covered_media_types = (
-                self._get_covered_media_types(library_results, search_query)
-                if providers is None
-                else set()
-            )
             provider_searches: list[Coroutine[Any, Any, SearchResults | None]] = []
             for provider_instance in search_providers:
                 if not (prov := self.get_visible_provider(provider_instance)):
@@ -862,80 +916,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 all_results_complete = False
                 if isinstance(res, BaseException):
                     self.logger.error("Search on provider failed", exc_info=res)
-        # return result from all providers while keeping index
-        # so the result is sorted as each provider delivered
-        result = SearchResults(
-            artists=[
-                item
-                for sublist in zip_longest(*[x.artists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            albums=[
-                item
-                for sublist in zip_longest(*[x.albums for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            genres=[
-                item
-                for sublist in zip_longest(*[x.genres for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            tracks=[
-                item
-                for sublist in zip_longest(*[x.tracks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            playlists=[
-                item
-                for sublist in zip_longest(*[x.playlists for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            radio=[
-                item
-                for sublist in zip_longest(*[x.radio for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            audiobooks=[
-                item
-                for sublist in zip_longest(*[x.audiobooks for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            podcasts=[
-                item
-                for sublist in zip_longest(*[x.podcasts for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-            sound_effects=[
-                item
-                for sublist in zip_longest(*[x.sound_effects for x in results_per_provider])
-                for item in sublist
-                if item is not None
-            ][:limit],
-        )
-
-        # the search results should already be sorted by relevance
-        # but we apply one extra round of sorting and that is to put exact name
-        # matches and library items first
-        for field in (
-            "artists",
-            "albums",
-            "genres",
-            "tracks",
-            "playlists",
-            "radio",
-            "audiobooks",
-            "podcasts",
-            "sound_effects",
-        ):
-            setattr(result, field, sort_search_result(search_query, getattr(result, field)))
+        result = self._combine_search_results(results_per_provider, search_query, limit)
         # only cache the combined result if all providers contributed,
         # so a failed or timed out provider is retried on a next search
         if all_results_complete:
@@ -1026,6 +1007,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         search_query: str,
         media_types: list[MediaType],
         limit: int = 10,
+        tolerant: bool = False,
     ) -> SearchResults:
         """
         Perform search on the library.
@@ -1033,29 +1015,23 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param search_query: Search query
         :param media_types: A list of media_types to include.
         :param limit: number of items to return in the search (per type).
+        :param tolerant: Return the items whose name comes close to the query (a spelling
+            error, a number written differently) instead of the ones that hold it literally.
         """
-        result_fields: dict[MediaType, str] = {
-            MediaType.ARTIST: "artists",
-            MediaType.ALBUM: "albums",
-            MediaType.GENRE: "genres",
-            MediaType.TRACK: "tracks",
-            MediaType.PLAYLIST: "playlists",
-            MediaType.RADIO: "radio",
-            MediaType.AUDIOBOOK: "audiobooks",
-            MediaType.PODCAST: "podcasts",
-        }
         result = SearchResults()
         # search all media types in parallel, each is an independent db query
-        searchable_media_types = [x for x in media_types if x in result_fields]
+        searchable_media_types = [x for x in media_types if x in _LIBRARY_SEARCH_FIELDS]
         search_results = await asyncio.gather(
             *[
-                self.get_controller(media_type).search(search_query, "library", limit=limit)
-                for media_type in searchable_media_types
+                controller.search_library_tolerant(search_query, limit)
+                if tolerant
+                else controller.search(search_query, "library", limit=limit)
+                for controller in map(self.get_controller, searchable_media_types)
             ]
         )
         for media_type, items in zip(searchable_media_types, search_results, strict=True):
             if items:
-                setattr(result, result_fields[media_type], items)
+                setattr(result, _LIBRARY_SEARCH_FIELDS[media_type], items)
         return result
 
     @api_command("music/browse", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
@@ -1347,8 +1323,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             query += "AND p.userid = :userid "
             params["userid"] = user.user_id
         if queue_id:
+            # the playlog names the player a queue belongs to
             query += "AND p.queue_id = :queue_id "
-            params["queue_id"] = queue_id
+            params["queue_id"] = self.mass.player_queues.player_id_for(queue_id)
         if played_after_timestamp is not None:
             query += "AND p.timestamp >= :played_after_timestamp "
             params["played_after_timestamp"] = played_after_timestamp
@@ -1767,7 +1744,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return None
         return item
 
-    @api_command("music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/set_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def set_item_favorite(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1813,6 +1792,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             ),
         )
         ctrl = self.get_controller(item.media_type)
+        if full_item.provider != "library" and (
+            library_item := await ctrl.get_visible_library_item_by_prov_id(
+                full_item.item_id, full_item.provider
+            )
+        ):
+            # get_item serves a builtin track or radio as is, also when the library holds it
+            full_item = library_item
         if full_item.provider != "library":
             if favorite is None:
                 # nothing to clear on an item that is not in the library
@@ -1852,7 +1838,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
                 )
 
-    @api_command("music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def add_item_to_favorites(
         self,
         item: str | MediaItemType | ItemMapping,
@@ -1860,7 +1848,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """Add an item to the favorites."""
         await self.set_item_favorite(item, True)
 
-    @api_command("music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command(
+        "music/favorites/remove_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
     async def remove_item_from_favorites(
         self,
         media_type: MediaType,
@@ -2008,7 +1998,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self._link_genres_if_unmapped(library_item)
         return library_item
 
-    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE)
+    @api_command("music/refresh_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True)
     async def refresh_item(  # noqa: C901, PLR0912, PLR0915
         self,
         media_item: str | MediaItemType,
@@ -2039,6 +2029,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # its name, images and biography back
             media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
             library_id = media_item.item_id
+        elif isinstance(media_item, Album) and library_id is not None:
+            # done before a copy is picked below, as the clean copy may be the preferred one
+            media_item = await self.mass.metadata.unlink_clean_edition(media_item)
 
         # cache in_library state before the provider fetch overwrites media_item
         in_library_cache: dict[tuple[str, str], bool] = {}
@@ -2063,8 +2056,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     source.instance_id,
                     force_refresh=True,
                 )
-                provider = media_item.provider
-                item_id = media_item.item_id
                 break
         else:
             # try to find a substitute using search
@@ -2094,8 +2085,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             else:
                 # raise if we didn't find a substitute
                 raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
-        # fetch full (provider) item
-        media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
+            # fetch full (provider) item
+            media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
         # update library item if needed (including refresh of the metadata etc.)
         if library_id is None:
             # the item's listings (album tracks, ...) are assembled anew from here on
@@ -2190,6 +2181,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # the playlog is keyed by the identity the caller referenced, not the resolved one
         reference = media_item
         media_item = await self._resolve_playlog_item(media_item)
+        # the playlog and the play history name the player a queue belongs to
+        if queue_id is not None:
+            queue_id = self.mass.player_queues.player_id_for(queue_id)
 
         params = {
             "item_id": reference.item_id,
@@ -2244,6 +2238,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 params,
                 user_ids,
                 user,
+                duration=getattr(media_item, "duration", None) or None,
                 provider_report=bool(provider_instance_id),
                 timestamp_reported=progress_timestamp is not None,
             )
@@ -2421,6 +2416,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             search_query=search_query,
             media_types=[MediaType.TRACK],
             providers=["library"] if library_only else None,
+            # a track by an artist with a name that only comes close is another track
+            tolerant=False,
         )
         for allow_item_mapping in (False, True):
             for search_track in search_result.tracks:
@@ -2933,6 +2930,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             return
         await self.unschedule_provider_sync(provider.instance_id, clear_persisted_state=False)
+        # TODO: remove after 2.13 release
+        self._migrate_library_sync_schedule(provider)
         for media_type in MediaType:
             if not self.library_supported(provider, media_type):
                 continue
@@ -3621,8 +3620,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if ProviderFeature.SEARCH not in prov.supported_features:
             return SearchResults()
 
-        # create safe search string
-        search_query = search_query.replace("/", " ").replace("'", "")
+        # create safe search string, the same for every casing and spacing of a term,
+        # so these share one cache entry (here and on the provider proxy)
+        search_query = " ".join(search_query.replace("/", " ").replace("'", "").split())
+        if not search_query:
+            return SearchResults()
+        # a term with the Turkish capital I with a dot keeps its case: str.lower() turns
+        # that letter into an i with a combining dot, which a provider searches differently
+        if "\u0130" not in search_query:
+            search_query = search_query.lower()
         # use the per-provider cache so repeated and overlapping searches
         # do not hit the provider again
         cache_key = f"{search_query}-{'-'.join(sorted([mt.value for mt in media_types]))}-{limit}"
@@ -3739,12 +3745,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         for the search query that is mapped to that provider.
         """
         covered: set[tuple[MediaType, str]] = set()
-        # extract the artist and title part in case the
-        # query is formatted as "artist - title"
-        if " - " in search_query:
-            artist_part, title_part = search_query.split(" - ", 1)
-        else:
-            artist_part, title_part = None, search_query
         items: Sequence[MediaItemType | ItemMapping]
         for items in (
             library_results.artists,
@@ -3756,17 +3756,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             library_results.podcasts,
         ):
             for item in items:
-                if compare_strings(item.name, search_query, strict=False):
-                    pass
-                elif artist_part and compare_strings(item.name, title_part, strict=False):
-                    # the item name matches the title part only,
-                    # so the artist part must match one of the item artists
-                    if not any(
-                        compare_strings(artist.name, artist_part, strict=False)
-                        for artist in getattr(item, "artists", [])
-                    ):
-                        continue
-                else:
+                if not is_near_exact_match(item, search_query):
                     continue
                 for prov_mapping in cast("MediaItemType", item).provider_mappings:
                     if not prov_mapping.available:
@@ -3774,6 +3764,48 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     covered.add((item.media_type, prov_mapping.provider_domain))
                     covered.add((item.media_type, prov_mapping.provider_instance))
         return covered
+
+    def _combine_search_results(
+        self,
+        results_per_provider: list[SearchResults],
+        search_query: str,
+        limit: int,
+    ) -> SearchResults:
+        """
+        Combine the search results of the library and the providers into one result.
+
+        :param results_per_provider: The results of each source, those of the library first.
+        :param search_query: Search query.
+        :param limit: Number of items to return (per type).
+        """
+        result = SearchResults()
+        for field in (
+            "artists",
+            "albums",
+            "genres",
+            "tracks",
+            "playlists",
+            "radio",
+            "audiobooks",
+            "podcasts",
+            "sound_effects",
+        ):
+            # return result from all providers while keeping index
+            # so the result is sorted as each provider delivered
+            items = [
+                item
+                for sublist in zip_longest(
+                    *(getattr(results, field) for results in results_per_provider)
+                )
+                for item in sublist
+                if item is not None
+            ]
+            # the search results should already be sorted by relevance
+            # but we apply one extra round of sorting and that is to put the (near) exact
+            # name matches first; the limit comes after it, so that such a match is never
+            # cut off in favour of the first item of another source
+            setattr(result, field, sort_search_result(search_query, items)[:limit])
+        return result
 
     async def _import_album_tracks_if_enabled(self, album: Album) -> None:
         """Import all album tracks for providers that have this enabled and wait until done."""
@@ -4287,6 +4319,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             allow_retry=True,
         )
 
+    def _migrate_library_sync_schedule(self, provider: MusicProvider) -> None:
+        """
+        Move the stored sync schedules of a marked streaming provider from 12 hours to 24.
+
+        Acts once on the marker the config migration set on existing provider instances, so a
+        12 hour schedule the user picks afterwards is kept. Call it before the provider's sync
+        tasks are registered, so they start from the moved schedule.
+
+        :param provider: The loaded music provider whose sync tasks are about to be scheduled.
+        """
+        pending_key = (
+            f"{CONF_PROVIDERS}/{provider.instance_id}/values/{CONF_LIBRARY_SYNC_SCHEDULE_PENDING}"
+        )
+        if not self.mass.config.get(pending_key):
+            return
+        tasks_domain = self.mass.tasks.domain
+        states_key = f"{CONF_CORE}/{tasks_domain}/{TASK_STATE_CONFIG_KEY}"
+        task_states = deepcopy(self.mass.config.get(states_key))
+        if provider.is_streaming_provider and isinstance(task_states, dict):
+            moved = 0
+            # stored states cover every media type, also one whose sync is switched off
+            for media_type in MediaType:
+                state = task_states.get(self._get_sync_task_id(provider, media_type))
+                schedule = state.get("schedule") if isinstance(state, dict) else None
+                if (
+                    isinstance(schedule, dict)
+                    and schedule.get("type") == TaskScheduleType.HOURLY.value
+                    and schedule.get("every") == 12
+                ):
+                    schedule["every"] = 24
+                    moved += 1
+            if moved:
+                self.mass.config.ensure_core_config_base(tasks_domain)
+                self.mass.config.set(states_key, task_states)
+        self.mass.config.remove(pending_key)
+
     async def _get_user_for_provider(
         self, provider_mappings_or_instance_id: Iterable[ProviderMapping] | str
     ) -> User | None:
@@ -4431,6 +4499,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user_ids: list[str],
         user: User | None,
         *,
+        duration: int | None,
         provider_report: bool,
         timestamp_reported: bool,
     ) -> bool:
@@ -4450,7 +4519,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 continue
             entry["timestamp"] = stored_timestamp
             recorded_play = await self._record_completed_play(
-                entry, user_is_resolved=user is not None
+                entry, duration, user_is_resolved=user is not None
             )
             await self._upsert_playlog(entry)
             play_history_written = recorded_play or play_history_written
@@ -4494,7 +4563,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         return timestamp
 
     async def _record_completed_play(
-        self, progress: dict[str, Any], *, user_is_resolved: bool
+        self, progress: dict[str, Any], duration: int | None, *, user_is_resolved: bool
     ) -> bool:
         """Append a completed queue play or a provider's transition to completed."""
         if not user_is_resolved or not progress["fully_played"]:
@@ -4520,10 +4589,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         await self.database.execute(
             f"INSERT INTO {DB_TABLE_PLAY_HISTORY} "
             "(item_id, provider, media_type, userid, queue_id, timestamp, "
-            "user_initiated, name, image, artists) "
+            "user_initiated, name, image, artists, duration) "
             "VALUES (:item_id, :provider, :media_type, :userid, :queue_id, :timestamp, "
-            ":user_initiated, :name, :image, :artists)",
-            progress,
+            ":user_initiated, :name, :image, :artists, :duration)",
+            {**progress, "duration": duration},
         )
         return True
 

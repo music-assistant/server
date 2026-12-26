@@ -68,8 +68,13 @@ class ListenBrainzScrobbleProvider(PluginProvider):
     async def handle_async_init(self) -> None:
         """Validate the configured user token so the provider only loads when it can scrobble."""
         token = self.get_setup_value(CONF_USER_TOKEN)
-        api_base_url = str(self.get_setup_value(CONF_API_BASE_URL) or LISTENBRAINZ_API_URL).rstrip(
-            "/"
+        # API paths are appended to this root, so drop an API version or submit endpoint path
+        # that guides for ListenBrainz-compatible servers tell users to enter
+        api_base_url = (
+            str(self.get_setup_value(CONF_API_BASE_URL) or LISTENBRAINZ_API_URL)
+            .rstrip("/")
+            .removesuffix("/1/submit-listens")
+            .removesuffix("/1")
         )
         if not token:
             raise SetupFailedError("User token needs to be set")

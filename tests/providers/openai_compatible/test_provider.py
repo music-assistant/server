@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.errors import (
     InvalidDataError,
     LoginFailed,
@@ -710,7 +711,7 @@ async def test_get_config_entries_survives_an_endpoint_without_a_listing(
     entries = await provider.get_config_entries()
 
     models_entry = next(entry for entry in entries if entry.key == CONF_MODELS)
-    assert [option.value for option in models_entry.options] == ["typed-by-hand"]
+    assert models_entry.options == []
 
 
 async def test_get_config_entries_reaches_the_endpoint_without_async_init(
@@ -1295,3 +1296,37 @@ class _FakeSession:
         self.finished = dict(values)
         self.finished_options = dict(options or {})
         return {"instance_id": "openai_compatible--new"}
+
+
+async def test_names_typed_next_to_existing_picks_save_without_a_listing(
+    provider: OpenAICompatibleProvider, mass: AsyncMock
+) -> None:
+    """Without a listing both model pickers take typed names, also next to what is picked."""
+    picks = {CONF_MODELS: ["typed-by-hand"], CONF_IMAGE_MODELS: ["image-by-hand"]}
+    provider.config.get_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda key, default=None: picks.get(key, default)
+    )
+    mass.http_session.request = MagicMock(
+        return_value=_response_cm(response=_json_response(404, {}))
+    )
+    config = cast(
+        "ProviderConfig",
+        ProviderConfig.parse(
+            list(await provider.get_config_entries()),
+            {
+                "type": "plugin",
+                "domain": "openai_compatible",
+                "instance_id": INSTANCE_ID,
+                "values": picks,
+            },
+        ),
+    )
+
+    changed = config.update(
+        {
+            CONF_MODELS: ["typed-by-hand", "another-model"],
+            CONF_IMAGE_MODELS: ["image-by-hand", "another-image-model"],
+        }
+    )
+
+    assert changed == {f"values/{CONF_MODELS}", f"values/{CONF_IMAGE_MODELS}"}

@@ -12,12 +12,16 @@ from music_assistant_models.enums import EventType, MediaType
 from music_assistant_models.errors import RetriesExhausted
 
 from music_assistant.controllers.music.controller import MusicController
-from music_assistant.models.music_provider import MusicProvider, NothingToSync
-from music_assistant.providers.apple_music.constants import LIBRARY_FULL_SYNC_INTERVAL
+from music_assistant.models.music_provider import (
+    LIBRARY_FULL_SYNC_INTERVAL,
+    MusicProvider,
+    NothingToSync,
+)
 from music_assistant.providers.apple_music.library import AppleMusicLibraryManager
 from music_assistant.providers.apple_music.provider import AppleMusicProvider
 
 MARKER = "10|abc"
+STATE_KEY = "library_sync_state.track"
 
 
 def _provider(
@@ -30,7 +34,14 @@ def _provider(
     else:
         get_marker = AsyncMock(return_value=marker)
     provider = object.__new__(AppleMusicProvider)
-    provider.mass = MagicMock(cache=Mock(get=AsyncMock(return_value=state), set=cache_set))
+    cache = {STATE_KEY: state}
+    provider.mass = MagicMock(
+        cache=Mock(
+            get=AsyncMock(side_effect=lambda key, **_kwargs: cache.get(key)),
+            set=cache_set,
+            delete=AsyncMock(),
+        )
+    )
     provider.logger = MagicMock()
     provider.library_manager = Mock(
         get_sync_marker=get_marker,
@@ -44,10 +55,10 @@ def _provider(
 def _patched(user_id: str | None = None) -> Iterator[AsyncMock]:
     super_sync = AsyncMock()
     with (
-        patch.object(MusicProvider, "sync_library", super_sync),
+        patch.object(MusicProvider, "_run_library_sync", super_sync),
         patch.object(AppleMusicProvider, "instance_id", "apple_music--test"),
         patch(
-            "music_assistant.providers.apple_music.provider.get_current_task",
+            "music_assistant.models.music_provider.get_current_task",
             return_value=Mock(last_run_user_id=user_id),
         ),
     ):
@@ -68,11 +79,9 @@ async def test_changed_library_syncs_and_stores_marker() -> None:
     with _patched() as super_sync:
         await provider.sync_library(MediaType.TRACK)
     super_sync.assert_awaited_once_with(MediaType.TRACK)
-    cache_set.assert_awaited_once()
-    kwargs = cache_set.call_args.kwargs
-    assert kwargs["key"] == "library_sync_state.track"
+    [kwargs] = [c.kwargs for c in cache_set.await_args_list if c.kwargs["key"] == STATE_KEY]
     assert kwargs["data"]["marker"] == MARKER
-    assert kwargs["expiration"] == LIBRARY_FULL_SYNC_INTERVAL
+    assert kwargs["expiration"] == 2 * LIBRARY_FULL_SYNC_INTERVAL
 
 
 async def test_old_full_sync_forces_sync() -> None:
@@ -102,12 +111,12 @@ async def test_playlists_never_skip() -> None:
 
 
 async def test_failed_marker_fetch_runs_full_sync_without_storing() -> None:
-    """A failing marker check falls back to a full sync and stores nothing."""
+    """A failing marker check falls back to a full sync and stores no marker."""
     provider, cache_set, _ = _provider(RetriesExhausted("throttled"), None)
     with _patched() as super_sync:
         await provider.sync_library(MediaType.TRACK)
     super_sync.assert_awaited_once_with(MediaType.TRACK)
-    cache_set.assert_not_awaited()
+    assert all(c.kwargs["key"] != STATE_KEY for c in cache_set.await_args_list)
 
 
 _MARKER_RESPONSES: dict[str, dict[str, Any]] = {
@@ -131,7 +140,7 @@ _MARKER_RESPONSES: dict[str, dict[str, Any]] = {
         (MediaType.ARTIST, "49", [call("me/library/artists", limit=1)]),
         (
             MediaType.ALBUM,
-            "106|l.new|2026-10-12T16:53:07Z|False",
+            "106|l.new|2026-10-12T16:53:07Z",
             [
                 call("me/library/albums", limit=1),
                 call("me/library/recently-added", limit=1),
@@ -142,7 +151,6 @@ _MARKER_RESPONSES: dict[str, dict[str, Any]] = {
 async def test_sync_marker(media_type: MediaType, expected: str, expected_calls: list[Any]) -> None:
     """The marker combines the library total with the newest addition where Apple has one."""
     provider = MagicMock()
-    provider.library_sync_album_tracks_enabled = Mock(return_value=False)
     provider.api_client.get_data = AsyncMock(
         side_effect=lambda endpoint, **_kwargs: _MARKER_RESPONSES[endpoint]
     )

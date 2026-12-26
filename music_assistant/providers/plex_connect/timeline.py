@@ -236,7 +236,11 @@ class TimelineMixin:
         The Plex provider adds these to the playback it reports to the Plex server.
         """
         queue = (
-            self.provider.mass.player_queues.get(self._ma_player_id) if self._ma_player_id else None
+            self.provider.mass.player_queues.get(
+                self.provider.mass.player_queues.queue_id_for(self._ma_player_id)
+            )
+            if self._ma_player_id
+            else None
         )
         # playQueueItemIDs are server-global, so a guessed one points at an unrelated item
         if (

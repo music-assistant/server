@@ -344,6 +344,10 @@ def parse_album(
         version = sonic_album.version
     else:
         name, version = parse_title_and_version(sonic_album.name)
+        # A name that is only a bracketed version, like Navidrome's "[Unknown Album]",
+        # stays whole: tracks take the album version as their own.
+        if not name:
+            name, version = sonic_album.name, ""
 
     album = Album(
         item_id=sonic_album.id,

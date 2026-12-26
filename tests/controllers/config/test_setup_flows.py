@@ -15,7 +15,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from aiohttp import (
+    ClientConnectorCertificateError,
+    ClientConnectorError,
+    ClientConnectorSSLError,
+    ClientResponseError,
+    ClientSession,
+    ConnectionTimeoutError,
+    RequestInfo,
+)
 from aiohttp.test_utils import make_mocked_request
+from multidict import CIMultiDict, CIMultiDictProxy
 from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.config_entries import (
     ConfigEntry,
@@ -37,10 +47,12 @@ from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
     LoginFailed,
+    ProviderUnavailableError,
     SetupFailedError,
 )
 from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.translations import TRANSLATION_RESOLVER
+from yarl import URL
 
 from music_assistant.constants import CONF_PLAYERS, CONF_PROVIDERS, ENCRYPT_SUFFIX
 from music_assistant.controllers.config.flows import SetupFlowAccess
@@ -81,6 +93,7 @@ FAKE_DOMAIN = "_setup_flow_test"
 # a second domain, for the manifests only one test at a time needs
 GATE_DOMAIN = "_setup_flow_gate_test"
 
+URL_ENTRY = ConfigEntry(key="url", type=ConfigEntryType.STRING, required=True)
 USERNAME_ENTRY = ConfigEntry(key="username", type=ConfigEntryType.STRING, required=True)
 PORT_ENTRY = ConfigEntry(key="port", type=ConfigEntryType.INTEGER, required=False, default_value=80)
 PASSWORD_ENTRY = ConfigEntry(key="password", type=ConfigEntryType.SECURE_STRING, required=True)
@@ -649,6 +662,201 @@ async def test_uncaught_finish_error_localizes_abort(flow_mass: MusicAssistant) 
         assert serialized["reason"] == template.format(address)
         assert "reason_translation" not in serialized
         assert abort_step.reason == str(error)
+
+
+def _connect_error(error_type: type[ClientConnectorError] = ClientConnectorError) -> Exception:
+    """Return the error of a connection that could not be made."""
+    return error_type(MagicMock(host="127.0.0.1", port=9, ssl=True), OSError("refused"))
+
+
+def _http_error(status: int) -> Exception:
+    """Return the error of an http request that the server refused, with credentials in its url."""
+    url = URL("http://127.0.0.1:9/rest/ping.view?u=O'Brien&t=secret-token")
+    request_info = RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+    return ClientResponseError(request_info, (), status=status, message="Nope")
+
+
+def _caused_by(error: Exception, cause: Exception) -> Exception:
+    """Return the error as a provider raises it from the given cause."""
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "translation_key"),
+    [
+        pytest.param(_connect_error(), "server_not_responding", id="no connection"),
+        pytest.param(TimeoutError(), "server_not_responding", id="timeout"),
+        pytest.param(
+            ConnectionTimeoutError(
+                "Connection timeout to host http://127.0.0.1:9/rest/ping?u=O'Brien&t=secret-token"
+            ),
+            "server_not_responding",
+            id="timeout with credentials in the url",
+        ),
+        pytest.param(
+            _caused_by(
+                ProviderUnavailableError("x"), _caused_by(RuntimeError("x"), _connect_error())
+            ),
+            "server_not_responding",
+            id="no connection, raised as another error",
+        ),
+        pytest.param(_http_error(404), "server_unexpected_answer", id="other server"),
+        pytest.param(
+            _caused_by(LoginFailed("x"), _http_error(404)),
+            "server_unexpected_answer",
+            id="other server, raised as another error",
+        ),
+        pytest.param(_http_error(401), "login_failed", id="wrong password"),
+        pytest.param(_http_error(403), "login_failed", id="no access"),
+        pytest.param(_http_error(429), "rate_limited", id="too many requests"),
+        pytest.param(
+            _caused_by(ProviderUnavailableError("x"), _http_error(403)),
+            "provider_unavailable",
+            id="no access, raised as another error",
+        ),
+        pytest.param(
+            _connect_error(ClientConnectorSSLError),
+            "server_secure_connection_failed",
+            id="https on a server without it",
+        ),
+        pytest.param(
+            _connect_error(ClientConnectorCertificateError), None, id="certificate not trusted"
+        ),
+        pytest.param(
+            _caused_by(LoginFailed("x", translation_key="connect_failed"), _connect_error()),
+            "connect_failed",
+            id="own text of the provider",
+        ),
+        pytest.param(LoginFailed("x"), "login_failed", id="not about the connection"),
+    ],
+)
+@pytest.mark.parametrize("reconfigure", [False, True])
+async def test_failed_server_connection_says_what_to_check(
+    flow_mass: MusicAssistant,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    translation_key: str | None,
+    reconfigure: bool,
+) -> None:
+    """A provider that can not reach the entered address gets a text that says what to check."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    config = flow_mass.config
+    with _use_flow(flow_mass, run_setup), patch.object(flow_mass, "load_provider", AsyncMock()):
+        if reconfigure:
+            with patch.object(flow_mass, "load_provider_config", AsyncMock()):
+                step = await config.setup_provider(FAKE_DOMAIN)
+                await config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:8"})
+        with patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)):
+            if reconfigure:
+                step = await config.reconfigure_provider(FAKE_DOMAIN)
+            else:
+                step = await config.setup_provider(FAKE_DOMAIN)
+            abort_step = await config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:9"})
+    assert abort_step.type == FlowStepType.ABORT
+    reason = abort_step.reason_translation
+    assert (reason.key if reason else None) == translation_key
+    replaced = translation_key != getattr(error, "translation_key", None)
+    assert (f"Setup of {FAKE_DOMAIN} failed: {translation_key}" in caplog.text) == replaced
+    assert "secret-token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "logged_reason"),
+    [
+        (_connect_error(), "Cannot connect to host 127.0.0.1:9"),
+        (_http_error(404), "ClientResponseError, HTTP status 404"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+)
+async def test_failed_server_connection_logs_the_technical_reason(
+    flow_mass: MusicAssistant,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    logged_reason: str,
+) -> None:
+    """The log says what went wrong technically, next to the text for the user."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        await flow_mass.config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:9"})
+    assert f"({logged_reason}" in caplog.text
+
+
+@pytest.mark.parametrize("address", ["192.168.1.4", "192.168.1.4:8096", "jellyfin:8096"])
+async def test_address_without_scheme_asks_for_full_address(
+    flow_mass: MusicAssistant, caplog: pytest.LogCaptureFixture, address: str
+) -> None:
+    """An address without http:// or https:// gets a text that asks for the full address."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    async def load_provider_config(*_args: object) -> None:
+        async with ClientSession() as http_session:
+            await http_session.get(f"{address}/login?t=secret-token")
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", load_provider_config),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(step.flow_id, {"url": address})
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "server_address_invalid"
+    assert "server_address_invalid" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+@pytest.mark.parametrize("cause", [_connect_error(), TimeoutError()])
+async def test_failed_connection_to_bare_hostname_says_what_to_check(
+    flow_mass: MusicAssistant, cause: Exception
+) -> None:
+    """A hostname without http:// is an address as well for a provider that asks for one."""
+
+    async def run_setup(session: SetupSession) -> None:
+        entry = ConfigEntry(key="host", type=ConfigEntryType.STRING, required=True)
+        await session.finish(await session.form([entry]))
+
+    error = _caused_by(SetupFailedError("x"), cause)
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(
+            step.flow_id, {"host": "amplipi.local"}
+        )
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "server_not_responding"
+
+
+async def test_failed_connection_to_online_service_keeps_its_error(
+    flow_mass: MusicAssistant,
+) -> None:
+    """Without an entered address there is no server of the user to point at."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([USERNAME_ENTRY]))
+
+    error = _caused_by(ProviderUnavailableError("x"), _connect_error())
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(step.flow_id, {"username": "x"})
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "provider_unavailable"
 
 
 async def test_finish_failure_author_retry_loop(flow_mass: MusicAssistant) -> None:
@@ -2228,9 +2436,13 @@ async def test_opensubsonic_error_with_translation_args_is_formatted(
         patch.object(flow_mass, "load_provider_config", load_mock),
     ):
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
-        retry_step = await flow_mass.config.submit_setup_flow(
-            step.flow_id, {CONF_BASE_URL: address}
-        )
+        await flow_mass.config.submit_setup_flow(step.flow_id, {"auth_method": "password"})
+        login: dict[str, ConfigValueType] = {
+            CONF_BASE_URL: address,
+            "username": "listener",
+            "password": "secret",
+        }
+        retry_step = await flow_mass.config.submit_setup_flow(step.flow_id, login)
         assert retry_step.type == FlowStepType.FORM
         assert retry_step.errors == {"base": str(error)}
         for locale, template in (
@@ -2248,12 +2460,12 @@ async def test_opensubsonic_error_with_translation_args_is_formatted(
             assert serialized["errors"] == {"base": template.format(address)}
             assert "error_translations" not in serialized
             assert retry_step.errors == {"base": str(error)}
-        invalid_step = await flow_mass.config.submit_setup_flow(step.flow_id, {CONF_BASE_URL: None})
+        invalid_step = await flow_mass.config.submit_setup_flow(
+            step.flow_id, {**login, CONF_BASE_URL: None}
+        )
         assert invalid_step.errors == {CONF_BASE_URL: "required"}
         assert not invalid_step.error_translations
-        finish_step = await flow_mass.config.submit_setup_flow(
-            step.flow_id, {CONF_BASE_URL: address}
-        )
+        finish_step = await flow_mass.config.submit_setup_flow(step.flow_id, login)
     assert finish_step.type == FlowStepType.FINISH
 
 
@@ -2286,13 +2498,10 @@ async def test_audible_flow_login_link_and_redirect_form(
 
         auth_step = await flow_mass.config.submit_setup_flow(step.flow_id, {CONF_LOCALE: "us"})
         assert auth_step.type == FlowStepType.FORM
-        assert auth_step.step_id == "authenticate"
-        assert auth_step.translation_params is None
-        assert [entry.key for entry in auth_step.entries] == [
-            "auth_link",
-            audible_flow.CONF_POST_LOGIN_URL,
-        ]
-        assert auth_step.entries[0].translation_params == [login_url]
+        assert auth_step.step_id == "sign_in"
+        assert auth_step.translation_params == [login_url]
+        assert auth_step.copy_text == login_url
+        assert [entry.key for entry in auth_step.entries] == [audible_flow.CONF_POST_LOGIN_URL]
 
         redirect_url = "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=code"
         finish_step = await flow_mass.config.submit_setup_flow(
@@ -2459,7 +2668,7 @@ async def test_gdrive_flow_form_then_hosted_bounce(
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
         # the shared cloud flow first collects content type + OAuth client credentials + folder
         assert step.type == FlowStepType.FORM
-        assert step.step_id == "user"
+        assert step.step_id == "oauth_client"
         session = flow_mass.config._setup_flows[step.flow_id].session
         external_step = await flow_mass.config.submit_setup_flow(
             step.flow_id,

@@ -838,7 +838,9 @@ async def test_removed_protocol_is_no_longer_named_by_its_player(scenario: Scena
     await scenario.register(audio)
     player_id = scenario.single_player(native, audio).player_id
     choices = ("preferred_output_protocol", "volume_control", "mute_control")
-    await scenario.configure_player(player_id, **dict.fromkeys(choices, "ap_kitchen"))
+    # Older configs can name AirPlay as a control even though it is no longer offered.
+    for key in choices:
+        scenario.mass.config.set_player_value(player_id, key, "ap_kitchen")
 
     await scenario.remove_provider(airplay)
 

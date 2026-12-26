@@ -16,6 +16,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import CONF_OUTPUT_CHANNELS
 from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 
 if TYPE_CHECKING:
@@ -28,15 +29,21 @@ def _leader(**kwargs: Any) -> MagicMock:
     """Return a mocked leader whose provider holds no virtual or multi-channel players."""
     leader = MagicMock(protocol_id="leader", **kwargs)
     leader.provider.is_silent_client.return_value = False
-    leader.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    leader.provider.is_virtual_player.return_value = False
+    leader.provider.speaker_output.side_effect = SpeakerOutput
     return leader
 
 
-def test_empty_plan_does_not_require_transform(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("switching", "dsp_live", "requires_transform"),
+    [(False, False, False), (False, True, False), (True, False, False), (True, True, True)],
+)
+def test_empty_plan_requires_transform_only_once_dsp_was_live(
+    monkeypatch: pytest.MonkeyPatch, switching: bool, dsp_live: bool, requires_transform: bool
 ) -> None:
-    """A plan without filters keeps the member on the shared Sendspin channel."""
+    """A member without filters gets a filter process only in a session that follows its DSP."""
     player = _leader()
+    player.mass.streams.audio.is_dsp_live.return_value = dsp_live
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_protocol_value.return_value = "stereo"
     pcm_format = AudioFormat(
@@ -54,9 +61,11 @@ def test_empty_plan_does_not_require_transform(
         filter_params=[],
         output_details=output_details,
         input_format=pcm_format,
+        dsp_config_id="member",
     )
     player.mass.streams.audio.get_player_output_plan.return_value = output_plan
     session = SendspinPlaybackSession(player)
+    session._switching = session._short_buffer = switching
     session._pcm_format = pcm_format
     session._queue_id = "queue-1"
     session._queue_session_id = "session-1"
@@ -64,7 +73,7 @@ def test_empty_plan_does_not_require_transform(
 
     config = session._read_pipeline_config("member")
 
-    assert not config.requires_transform
+    assert config.requires_transform is requires_transform
     player.mass.streams.audio.get_player_output_plan.assert_called_once_with(
         "member",
         pcm_format,
@@ -73,9 +82,13 @@ def test_empty_plan_does_not_require_transform(
         queue_id="queue-1",
         session_id="session-1",
         queue_item_id=None,
-        channel=None,
+        channels=None,
         with_subwoofer=False,
+        publish=True,
     )
+    # the member keeps its filter process for the rest of the session
+    player.mass.streams.audio.is_dsp_live.return_value = False
+    assert session._read_pipeline_config("member").requires_transform is requires_transform
 
 
 def test_a_member_takes_the_dsp_settings_of_its_player(
@@ -122,9 +135,9 @@ def test_a_speaker_of_a_set_plays_with_the_settings_of_the_set(
     """A speaker of a multi-channel player plays with the DSP of that player, on its channel."""
     player = _leader()
     player.provider.speaker_output.side_effect = lambda client_id: (
-        ("sendspin_mc_set", SpeakerChannel.FRONT_LEFT, False)
+        SpeakerOutput("sendspin_mc_set", (SpeakerChannel.FRONT_LEFT,))
         if client_id == "left"
-        else (client_id, None, False)
+        else SpeakerOutput(client_id)
     )
     player.mass.players.get_player_by_protocol.side_effect = lambda protocol_id: (
         MagicMock(player_id="pl_set") if protocol_id == "sendspin_mc_set" else None
@@ -150,8 +163,9 @@ def test_a_speaker_of_a_set_plays_with_the_settings_of_the_set(
         queue_id=None,
         session_id=None,
         queue_item_id=None,
-        channel=SpeakerChannel.FRONT_LEFT,
+        channels=(SpeakerChannel.FRONT_LEFT,),
         with_subwoofer=False,
+        publish=True,
     )
 
 
@@ -172,10 +186,8 @@ def test_the_main_speakers_of_a_set_report_its_output(
     its speakers was planned last.
     """
     player = _leader()
-    player.provider.speaker_output.side_effect = lambda _client_id: (
-        "sendspin_mc_set",
-        channel,
-        True,
+    player.provider.speaker_output.side_effect = lambda _client_id: SpeakerOutput(
+        "sendspin_mc_set", None if channel is None else (channel,), with_subwoofer=True
     )
     pcm_format = AudioFormat(
         content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=2

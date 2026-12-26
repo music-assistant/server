@@ -260,7 +260,7 @@ class MusicBrainzRelease(DataClassDictMixin):
 @dataclass
 class MusicBrainzBarcodeRelease(DataClassDictMixin):
     """
-    Release summary as listed by a barcode search or a release group browse.
+    Release summary as listed by a barcode search or a release browse.
 
     Carries the release and release-group identity plus the edition data (status,
     country, date, barcode, media formats and URL relations) a listing includes, but no
@@ -275,6 +275,7 @@ class MusicBrainzBarcodeRelease(DataClassDictMixin):
     status: str | None = None
     country: str | None = None
     date: str | None = None
+    disambiguation: str | None = None
     barcode: str | None = None
     artist_credit: list[MusicBrainzArtistCredit] | None = None
     media: list[MusicBrainzMedia] = field(default_factory=list)
@@ -287,3 +288,15 @@ class MusicBrainzBarcodeRelease(DataClassDictMixin):
         if TYPE_CHECKING:
             alt_data = cast("dict[str, Any]", alt_data)
         return MusicBrainzBarcodeRelease.from_dict(alt_data)
+
+
+@dataclass
+class MusicBrainzReleaseLinks(DataClassDictMixin):
+    """An official release's links to albums on the music services, with what ranks its edition."""
+
+    id: str
+    release_group_id: str
+    digital: bool
+    country: str | None = None
+    date: str | None = None
+    urls: list[str] = field(default_factory=list)

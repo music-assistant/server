@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,14 +38,16 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     as_user,
     attach_mock,
     record_lock_waits,
+    use_queue_id_binding,
     use_real_create_task,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Iterator
 
     from music_assistant import MusicAssistant
     from music_assistant.models.player import Player
@@ -75,6 +77,7 @@ def mock_mass() -> MagicMock:
     mass.config.set = MagicMock()
     mass.signal_event = MagicMock()
     mass.get_providers = MagicMock(return_value=[])
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 
@@ -536,7 +539,7 @@ def _spy_on_lock_order(controller: PlayerController) -> list[str]:
     return lock_keys
 
 
-class _PlayingQueues:
+class _PlayingQueues(UnlinkedQueueIds):
     """Queue controller stand-in exposing what handle_play_action touches."""
 
     mass: MusicAssistant
@@ -564,8 +567,10 @@ class _PlayingQueues:
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 
@@ -593,6 +598,7 @@ class _PowerableProtocol(MockProtocol):
         self._cache.clear()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 class TestGroupAndMemberLockOrder:
     """
     A command on a group member takes the group's lock before the member's own.
@@ -759,7 +765,9 @@ class TestGroupAndMemberLockOrder:
         await controller.cmd_set_members("member", player_ids_to_remove=["extra"])
 
         assert lock_keys[:2] == ["playback_g1", "playback_extra"]
-        controller._handle_set_members.assert_awaited_once_with(group, None, ["extra"])
+        controller._handle_set_members.assert_awaited_once_with(
+            group, None, ["extra"], on_request=False
+        )
 
     async def test_a_leader_power_off_leaves_its_followers_powered(
         self, mock_mass: MagicMock
@@ -842,6 +850,8 @@ class TestGroupAndMemberLockOrder:
             target_player: str,
             player_ids_to_add: list[str] | None = None,
             player_ids_to_remove: list[str] | None = None,
+            *,
+            on_request: bool = False,
         ) -> None:
             member_changes.append(
                 (
@@ -851,7 +861,9 @@ class TestGroupAndMemberLockOrder:
                     controller._player_command_locks["playback_g1"].locked(),
                 )
             )
-            await set_members(target_player, player_ids_to_add, player_ids_to_remove)
+            await set_members(
+                target_player, player_ids_to_add, player_ids_to_remove, on_request=on_request
+            )
 
         controller.cmd_set_members = _record  # type: ignore[method-assign]
 
@@ -1524,6 +1536,7 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
 
     mock_mass.player_queues.transfer_queue = AsyncMock(side_effect=_transfer)
     mock_mass.player_queues.resume = AsyncMock(side_effect=_transfer)
+    mock_mass.player_queues.queue_data.return_value.halted_by_command = False
     user = User(user_id="u1", username="u1", role=UserRole.USER, player_filter=["leader"])
     set_current_user(user)
     try:
@@ -1536,3 +1549,26 @@ async def test_leadership_transfer_runs_as_the_server(mock_mass: MagicMock) -> N
         "leader", "member", auto_play=False
     )
     assert acting_users == [None, None]
+
+
+async def test_a_cleared_queue_that_still_reads_as_playing_is_not_handed_over(
+    mock_mass: MagicMock,
+) -> None:
+    """The new leader of a leader without music is released, and nothing moves or starts on it."""
+    controller = PlayerController(mock_mass)
+    mock_mass.players = controller
+    provider = MockProvider("test", instance_id="test", mass=mock_mass)
+    leader = _player(_attach(provider, "leader", "Leader"))
+    _attach(provider, "member", "Member")
+    queue = _queue_stub("leader")
+    queue.items = 0
+    controller.get_active_queue = MagicMock(return_value=queue)  # type: ignore[method-assign]
+    controller.cmd_ungroup = AsyncMock()  # type: ignore[method-assign]
+    mock_mass.player_queues.transfer_queue = AsyncMock()
+    mock_mass.player_queues.resume = AsyncMock()
+
+    await controller._transfer_ad_hoc_leadership(leader, ["member"])
+
+    controller.cmd_ungroup.assert_awaited_once_with("member")
+    mock_mass.player_queues.transfer_queue.assert_not_awaited()
+    mock_mass.player_queues.resume.assert_not_awaited()

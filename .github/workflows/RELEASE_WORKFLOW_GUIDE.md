@@ -16,7 +16,10 @@ The server package is attached to GitHub releases only; it is not published to P
 Auto-release checks out the channel branch explicitly and captures its full commit SHA.
 That `source_sha` is passed to the reusable release workflow and remains the source for
 tests, release notes, package contents, the Git tag, the exact container image, and
-frontend-version extraction even if the branch advances during the run.
+frontend-version extraction even if the branch advances during the run. The tests and the
+image use the base image pinned by `ARG BASE_IMAGE_VERSION` in the `Dockerfile` of
+`source_sha`, so a new base image reaches `rc` and `stable` together with the code that
+needs it.
 
 Automatic versions come from Git tags, not release records. The workflow validates the
 previous channel tag's relationship to `source_sha` and counts its Git commit range.
@@ -28,14 +31,13 @@ Nightlies require at least two commits after the previous nightly tag.
 ## Branches and the RC window
 
 `dev` carries the next minor version. `stable` carries only the released stable line: its
-`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` carries the release
-candidates and only ever moves by a fast-forward to a `dev` commit. Between RC windows it
-stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward again.
+`X.Y.Z` patch releases, fed by the backport-to-stable workflow. `rc` only exists during an
+RC window: it carries the release candidates and only ever moves by a fast-forward to a
+`dev` commit.
 
-1. **RC1 and every later RC:** fast-forward `rc` to `dev`, then run **Auto Release** with
-   channel `rc`. `BASE_IMAGE_VERSION_RC` in `release.yml` is the base image of the code on
-   `rc`: when the fast-forward brings a newer base image from `dev`, first raise it to the
-   beta pin on `dev`, so the fast-forward carries it.
+1. **RC1:** create `rc` at the `dev` commit to release
+   (`git push origin <dev sha>:refs/heads/rc`), then run **Auto Release** with channel `rc`.
+   Every later RC fast-forwards `rc` the same way before its Auto Release run.
 2. **Stable patches** of the current line come from `stable` as usual, also during the RC
    window.
 3. **`X.Y.0`:** run **Create Release** with channel `stable` and version `X.Y.0`. It builds
@@ -43,9 +45,41 @@ stays at the last RC, which `dev` contains, so the next RC1 is a fast-forward ag
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
    tag, and while `stable` holds commits after its latest stable tag that no release
    shipped, because moving `stable` would drop them.
-4. **After `X.Y.0`:** set `BASE_IMAGE_VERSION_STABLE` to the RC pin on `dev`, and backport
-   it so pull requests into `stable` test on it too. Until then a stable patch fails the
-   preflight's PyAV check.
+4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
+   The next RC1 creates it again.
+
+## Base image rebuilds
+
+The base image (`Dockerfile.base`) brings Python and the Debian packages of every release.
+A change to `Dockerfile.base` itself (a new FFmpeg, shairport-sync, Snapcast or go-librespot
+version, or packages) goes into `dev` as the next minor version, `X.(Y+1).0`, built by hand
+with **Build base image**, and the pin of `dev` moves to it. The weekly refresh only makes
+patch versions, so a stable line only ever receives Python and Debian updates.
+
+**Refresh base images** runs every Sunday at 22:00 UTC, and on a manual dispatch:
+
+1. It reads `ARG BASE_IMAGE_VERSION` from the `Dockerfile` on `dev` and on the next stable
+   patch release: its `backport/<next patch>` branch when that exists, otherwise `stable`.
+   It rebuilds a pinned version when its Python is behind the newest
+   `python:<.python-version>-slim-trixie` or a Debian package in it has an update.
+2. **Build base image** builds it from the branch that pins it, as the next patch of its
+   `X.Y`. A version that `dev` and the stable side both pin is built once, from the stable
+   side.
+3. For `dev`, the musicassistant-bot opens a pull request that changes only that pin, and
+   closes its previous one. Its tests run on the new base image; once they pass, the
+   auto-merge workflow merges it through the merge queue.
+4. For `stable`, the musicassistant-bot commits the pin change to `backport/<next patch>`
+   and opens or updates its `[Backport to stable]` pull request. The pin is tested with the
+   other backports there and reaches `stable` with that patch release; nothing goes into
+   `stable` by itself.
+
+`rc` gets no pull request: it takes the pin of `dev` when an RC creates or fast-forwards it.
+
+A base image version is never overwritten: **Build base image** refuses one that exists,
+and only its manual runs move `latest`. To roll back on `dev`, revert the bump pull request
+or set the pin back to the previous version; for `stable`, drop or revert the pin commit on
+the backport branch before the patch release. `gh workflow disable refresh-base-images.yml`
+pauses the weekly run.
 
 ## Publishing sequence
 
@@ -232,8 +266,11 @@ that supersedes it. A published mutable release is also never adopted by this wo
 
 The add-on changelog update removes duplicate entries for the same version, prepends one
 canonical entry using the GitHub publication date, and retains three distinct releases.
-The add-on repository's default branch is resolved through GitHub, and non-fast-forward
-updates retry a bounded pull/rebase/push sequence.
+It links the server pull request numbers, which Home Assistant's update dialog leaves as
+plain text. A stable `X.Y.0` with a release blog post gets only its important notes and
+breaking changes, followed by links to the blog post and the full release notes; without
+a blog post it gets the full notes. The add-on repository's default branch is resolved
+through GitHub, and non-fast-forward updates retry a bounded pull/rebase/push sequence.
 
 The `music_assistant_dev` add-on is not updated by a release. It has no prebuilt image:
 the Supervisor builds it locally from `ghcr.io/music-assistant/server:dev`, which the

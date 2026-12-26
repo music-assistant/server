@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1168,6 +1168,86 @@ async def test_rolling_buffer_drained_surfaces_producer_error() -> None:
     assert await buf._get() == ONE_SECOND_CHUNK
     with pytest.raises(RuntimeError, match="test error"):
         await buf._get()
+
+
+@pytest.mark.parametrize(
+    ("media_type", "duration", "joined_where_it_is"),
+    [(MediaType.RADIO, None, True), (MediaType.TRACK, 300, False)],
+    ids=["radio_station", "track_that_can_not_seek"],
+)
+@pytest.mark.asyncio
+async def test_get_buffer_after_a_reader_took_the_start_of_a_rolling_buffer(
+    media_type: MediaType, duration: int | None, joined_where_it_is: bool
+) -> None:
+    """A station is joined with what its last reader took, an item with a start is opened again."""
+    opened = 0
+
+    async def _endless_source() -> AsyncGenerator[bytes]:
+        nonlocal opened
+        opened += 1
+        chunk_number = 0
+        while True:
+            yield _make_chunk(chunk_number)
+            chunk_number += 1
+
+    mass, _start_analysis, _scheduled_tasks = _make_mass_for_get_buffer()
+    mass.streams.audio.get_media_stream = lambda *_args, **_kwargs: _endless_source()
+    streamdetails = _make_stream_details(media_type, duration=duration, allow_seek=False)
+    first = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+    # a player that asks twice at the start (a Sonos does) drops its first request
+    async with aclosing(first.get_raw_stream()) as stream:
+        assert [await anext(stream) for _ in range(5)] == [_make_chunk(n) for n in range(5)]
+
+    second = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+
+    assert (second is first) is joined_where_it_is
+    assert opened == (1 if joined_where_it_is else 2)
+    async with aclosing(second.get_raw_stream()) as stream:
+        # the station starts with its two seconds of reserve again
+        first_chunk = 3 if joined_where_it_is else 0
+        assert [await anext(stream) for _ in range(4)] == [
+            _make_chunk(first_chunk + n) for n in range(4)
+        ]
+    await first.clear()
+    await second.clear()
+
+
+@pytest.mark.asyncio
+async def test_get_buffer_opens_a_station_again_while_another_request_reads_it() -> None:
+    """A request for a station that another request still reads gets a buffer of its own."""
+    opened = 0
+
+    async def _endless_source() -> AsyncGenerator[bytes]:
+        nonlocal opened
+        opened += 1
+        while True:
+            yield ONE_SECOND_CHUNK
+
+    mass, _start_analysis, _scheduled_tasks = _make_mass_for_get_buffer()
+    mass.streams.audio.get_media_stream = lambda *_args, **_kwargs: _endless_source()
+    streamdetails = _make_stream_details(MediaType.RADIO, duration=None, allow_seek=False)
+    first = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+    async with aclosing(first.get_raw_stream()) as stream:
+        await anext(stream)
+        second = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
+
+    assert second is not first
+    assert opened == 2
+    await first.clear()
+    await second.clear()
+
+
+@pytest.mark.asyncio
+async def test_live_stream_is_not_joined_once_its_source_ended() -> None:
+    """A station whose source ended is opened again rather than joined."""
+    buf = AudioBuffer(TEST_PCM_FORMAT, mode=BufferMode.ROLLING, is_live_stream=True)
+    await buf._put(ONE_SECOND_CHUNK)
+    await buf._get()
+    assert buf.is_valid(0)
+
+    await buf._set_eof()
+
+    assert not buf.is_valid(0)
 
 
 @pytest.mark.asyncio

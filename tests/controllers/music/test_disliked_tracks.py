@@ -355,3 +355,23 @@ async def test_with_user_favorites_reaches_the_items_straight_from_a_source(
 
     items = await with_user_favorites(mass, None, [library_track, from_source, not_in_library])
     assert [item.favorite for item in items] == [None, None, None]
+
+
+async def test_with_user_favorites_of_library_items_scans_no_mappings(
+    music_mass_module: MusicAssistant,
+) -> None:
+    """A list of library items reads its states without walking every provider mapping."""
+    mass = music_mass_module
+    track = await _add_track(mass, "Only In The Library")
+    await mass.music.favorites.set(MediaType.TRACK, int(track.item_id), True, [USER_A])
+
+    user_a = User(user_id=USER_A, username=USER_A, role=UserRole.USER)
+    database = mass.music.database
+    with patch.object(database, "get_rows_from_query", wraps=database.get_rows_from_query) as query:
+        items = await with_user_favorites(mass, user_a, [track])
+    assert [item.favorite for item in items] == [True]
+
+    assert query.await_args is not None
+    sql, params = query.await_args.args
+    plan = await database.get_rows_from_query(f"EXPLAIN QUERY PLAN {sql}", params, limit=0)
+    assert not [row["detail"] for row in plan if row["detail"].startswith("SCAN mappings")]

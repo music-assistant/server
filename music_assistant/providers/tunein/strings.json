@@ -1,4 +1,10 @@
 {
+  "setup_flow": {
+    "user": {
+      "title": "Connect your TuneIn account",
+      "description": "Enter your TuneIn username to get the stations you saved there. Use your username instead of your email address. You don't need your password."
+    }
+  },
   "manifest": {
     "description": "Listen to global radio stations, sports, and podcasts through TuneIn."
   }

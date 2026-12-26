@@ -63,7 +63,7 @@ async def _start(
         monkeypatch.setattr(
             push_stream,
             "_min_send_ahead_us",
-            lambda: push_stream._role_send_ahead_us(scheduling_role),
+            lambda _audio_roles=None: push_stream._role_send_ahead_us(scheduling_role),
         )
     mass: Any = session.player.mass
     queue = mass.player_queues.get.return_value

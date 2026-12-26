@@ -1,4 +1,15 @@
 {
+  "config_entries": {
+    "user_session": {
+      "label": "User session cookie"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect your niconico account (optional)",
+      "description": "You can search and play niconico without an account. To do that, leave the field empty.\n\nSigning in adds your Mylists, the artists you follow and recommendations. For that, copy a cookie from your browser:\n\n1. Sign in at [nicovideo.jp](https://www.nicovideo.jp).\n\n2. Open the developer tools of your browser and find the cookies of `www.nicovideo.jp`. In Chrome they are under **Application** > **Storage** > **Cookies**, in Firefox under **Storage** > **Cookies**.\n\n3. Copy the value of the cookie `user_session` and paste it below. The cookie expires after a while; reconfigure niconico with a new one then."
+    }
+  },
   "media": {
     "recommendations": {
       "nicovideo_following_activities": { "name": "New Tracks from Followed Users" }

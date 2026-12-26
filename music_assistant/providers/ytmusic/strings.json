@@ -1,15 +1,15 @@
 {
   "config_entries": {
     "username": {
-      "label": "[%key:common::config_entries::username::label%]"
+      "label": "[%key:common::config_entries::username::label%]",
+      "description": "The email address of your Google account. For a brand account, enter its 21-digit ID."
     },
     "cookie": {
-      "label": "Login Cookie",
-      "description": "The Login cookie you grabbed from an existing session, see the documentation."
+      "label": "Login cookie"
     },
     "po_token_server_url": {
       "label": "PO Token Server URL",
-      "description": "The URL to the PO Token server. Can be left as default for most people. \n\n**Note that this does require you to have the 'YT Music PO Token Generator' addon installed!**"
+      "description": "The address of the YT Music PO Token Generator. Keep it as it is when the generator runs on the same machine as Music Assistant."
     },
     "authenticated_search": {
       "label": "Authenticate on search",
@@ -37,6 +37,12 @@
     },
     "troubleshoot_tracks_do_not_start": {
       "label": "The Fast stream resolver profile is experimental and skips requests that some tracks need to play. Stable is the proven default."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect YouTube Music with a cookie",
+      "description": "YouTube Music has no sign-in for other apps, so you copy a cookie from your browser. You need YouTube Music Premium. The [documentation](https://www.music-assistant.io/music-providers/youtube-music/) shows these steps with pictures.\n\n1. Install the **YT Music PO Token Generator** (in Home Assistant it is an app) and start it. YouTube Music does not play without it.\n\n2. Open [music.youtube.com](https://music.youtube.com) in a private browser window and sign in.\n\n3. Open the developer tools of your browser, choose the **Network** tab and enter `/browse` in the filter.\n\n4. Open one of your playlists. Select the request that appears and copy the value of **Cookie** under **Request Headers**.\n\n5. Close the private window without signing out, and paste the cookie below."
     }
   },
   "errors": {

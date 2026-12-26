@@ -10,6 +10,16 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from aiohttp import (
+    ClientConnectionError,
+    ClientConnectorCertificateError,
+    ClientConnectorError,
+    ClientConnectorSSLError,
+    ClientError,
+    ClientResponseError,
+    InvalidURL,
+    NonHttpUrlClientError,
+)
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
@@ -27,7 +37,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.setup_flow import SetupFlowStep
 
-from music_assistant.constants import CONF_PLAYER_PROTOCOLS, CONF_PROVIDERS
+from music_assistant.constants import CONF_IP_ADDRESS, CONF_PLAYER_PROTOCOLS, CONF_PROVIDERS
 from music_assistant.controllers.config.helpers import _AUTH_ERROR_CODES
 from music_assistant.controllers.config.troubleshoot import (
     AREA_PLAYER,
@@ -38,6 +48,7 @@ from music_assistant.controllers.config.troubleshoot import (
 from music_assistant.controllers.config.troubleshoot.helpers import (
     PLAYER_SAVED_STEP_ID,
     PROVIDER_SAVED_STEP_ID,
+    STREAMS_SAVED_STEP_ID,
     TRANSLATION_OWNER,
 )
 from music_assistant.controllers.config.troubleshoot.player import get_group_leader_values
@@ -171,6 +182,10 @@ class SetupFlowMixin:
             values: dict[str, ConfigValueType],
             instance_id: str | None = None,
         ) -> ProviderConfig: ...
+
+        async def save_core_config(  # noqa: D102
+            self, domain: str, values: dict[str, ConfigValueType]
+        ) -> Any: ...
 
         async def _create_provider_instance(
             self,
@@ -379,6 +394,8 @@ class SetupFlowMixin:
 
         - ``saved`` or ``provider_saved``: the chosen settings of the player or provider are
           saved; the result holds its ``player_id`` or ``instance_id``.
+        - ``streams_saved``: the chosen settings of the stream server are saved, such as the
+          address players fetch the audio from; the result holds the ``player_id``.
         - ``reconfigure``: the provider needs the user to sign in again; the result holds the
           ``instance_id`` to start ``config/providers/reconfigure`` for.
         - the step a problem of a player protocol hands over on, such as ``sendspin_sync``:
@@ -388,6 +405,11 @@ class SetupFlowMixin:
           for the provider, with nothing saved; the result holds its ``instance_id``.
         - ``ai_answered``: the answer of the AI engine helped, with nothing saved and an empty
           result.
+        - ``helped``: what the troubleshooter told the user to check helped, with nothing saved
+          and an empty result.
+        - ``delivery_options_tried`` or ``delivery_options_reset``: the player gets its audio by
+          the delivery options the user picked to try until the server restarts, or by its own
+          ones again, with nothing saved; the result holds the ``player_id``.
         - ``report_issue``: nothing helped, with nothing saved; the result holds the
           ``player_id``, the ``domain`` and ``instance_id`` of the provider the report is about
           (each empty when it does not apply), the ``problem``, its English ``summary``, the
@@ -658,7 +680,7 @@ class SetupFlowMixin:
                 setup_data=self._encrypt_values(values),
             )
         except Exception as err:
-            raise _setup_flow_error(err) from err
+            raise _provider_setup_error(err, session, values) from err
         session.finish_step_id = self._provider_finish_step_id(config.instance_id)
         return {"instance_id": config.instance_id}
 
@@ -689,7 +711,7 @@ class SetupFlowMixin:
             self.set(f"{conf_key}/setup_data", snapshot)
             self.set(f"{conf_key}/values", values_snapshot)
             await self.mass.load_provider(instance_id)
-            raise _setup_flow_error(err) from err
+            raise _provider_setup_error(err, session, values) from err
         self.update_provider_last_error(instance_id, None)
         return {"instance_id": instance_id}
 
@@ -736,10 +758,17 @@ class SetupFlowMixin:
         On the saved step of a player the values are keyed like the config of the player, and a
         player synced to a group leader gets them saved on the leader as well, which fetches the
         audio for the group. On the saved step of a provider they are keyed like the config of
-        the provider. Any other step saves nothing: its values are the result for the client.
+        the provider. On the saved step of the stream server they are keyed like its config. Any
+        other step saves nothing: its values are the result for the client.
         """
         if session.finish_step_id == PLAYER_SAVED_STEP_ID:
             return await self._save_troubleshoot_player_values(session, values)
+        if session.finish_step_id == STREAMS_SAVED_STEP_ID:
+            try:
+                await self.save_core_config(self.mass.streams.domain, values)
+            except Exception as err:
+                raise _setup_flow_error(err) from err
+            return {"player_id": str(session.context.player_id)}
         if session.finish_step_id == PROVIDER_SAVED_STEP_ID:
             instance_id = session.context.instance_id
             assert instance_id is not None  # set once the flow is at a provider
@@ -1014,4 +1043,70 @@ def _setup_flow_error(err: Exception) -> SetupFlowError:
         translation_key=getattr(err, "translation_key", None),
         translation_args=getattr(err, "translation_args", None),
         translation_owner=getattr(err, "translation_owner", None),
+    )
+
+
+def _provider_setup_error(
+    err: Exception, session: SetupSession, values: dict[str, ConfigValueType]
+) -> SetupFlowError:
+    """Return the setup error for a failed load, saying what to check when its server is the cause."""
+    flow_error = _setup_flow_error(err)
+    if flow_error.translation_owner is not None or (
+        flow_error.translation_key != getattr(type(err), "translation_key", None)
+    ):
+        # the provider has a text of its own for this
+        return flow_error
+    cause: BaseException | None = err
+    while cause is not None and not isinstance(cause, ClientError | TimeoutError):
+        cause = cause.__cause__
+    if cause is None:
+        return flow_error
+    translation_key = _server_error_key(cause)
+    if translation_key in ("login_failed", "rate_limited"):
+        # what the provider made of it says more
+        translation_key = flow_error.translation_key or translation_key
+    elif translation_key != "server_address_invalid" and not _has_server_address(
+        session.context.setup_data | values
+    ):
+        return flow_error
+    if translation_key in (None, flow_error.translation_key):
+        return flow_error
+    flow_error.translation_key = translation_key
+    # most errors hold the requested url in their text, which can carry credentials
+    details = cause.__class__.__name__
+    if isinstance(cause, ClientConnectorError):
+        details = str(cause)
+    elif isinstance(cause, ClientResponseError):
+        details = f"{details}, HTTP status {cause.status}"
+    LOGGER.warning("Setup of %s failed: %s (%s)", session.context.domain, translation_key, details)
+    return flow_error
+
+
+def _server_error_key(err: ClientError | TimeoutError) -> str | None:
+    """Return the translation key that says what to check for a failed request, if there is one."""
+    match err:
+        case InvalidURL() | NonHttpUrlClientError():
+            return "server_address_invalid"
+        case ClientConnectorCertificateError():
+            return None
+        case ClientConnectorSSLError():
+            return "server_secure_connection_failed"
+        case ClientConnectionError() | TimeoutError():
+            return "server_not_responding"
+        case ClientResponseError(status=401 | 403):
+            return "login_failed"
+        case ClientResponseError(status=429):
+            return "rate_limited"
+        case ClientResponseError():
+            return "server_unexpected_answer"
+    return None
+
+
+def _has_server_address(setup_data: dict[str, ConfigValueType]) -> bool:
+    """Return True if the user entered the address of a server, unlike for an online service."""
+    # a field for just a hostname or ip address holds no http://
+    return any(
+        key in ("host", CONF_IP_ADDRESS)
+        or (isinstance(value, str) and value.startswith(("http://", "https://")))
+        for key, value in setup_data.items()
     )

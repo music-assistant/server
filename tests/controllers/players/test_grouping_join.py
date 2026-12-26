@@ -559,10 +559,20 @@ async def test_the_old_protocol_is_read_after_the_stranded_members_were_released
 # -- the native call, the takeover and the end of a join --
 
 
+def _without_airplay(world: _World, player_id: str) -> None:
+    """Make the AirPlay output of a player unavailable, so it can only join natively."""
+    player = world.players[player_id]
+    world.players[player_id] = replace(
+        player,
+        outputs=tuple(replace(o, available=o.domain != "airplay") for o in player.outputs),
+    )
+
+
 async def test_the_native_call_follows_the_protocol_leg_and_is_decided_after_it() -> None:
     """Native members join after the protocol's members, if the own protocol still groups."""
     world = _World()
     _mixed(world)
+    _without_airplay(world, "b")
     devices = _Devices(world)
     await _join(devices, "s", ("b", "w"))
     assert _device_calls(devices) == [
@@ -573,6 +583,7 @@ async def test_the_native_call_follows_the_protocol_leg_and_is_decided_after_it(
     ]
     devices = _Devices(world := _World())
     _mixed(world)
+    _without_airplay(world, "b")
 
     def _no_grouping() -> None:
         world.protocols["sonos_s"] = replace(world.protocols["sonos_s"], features=PLAYS)

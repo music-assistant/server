@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, suppress
+from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -18,6 +19,8 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
@@ -44,6 +47,7 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import sanitize_http_header_value
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -54,7 +58,7 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.players import PlayerController
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
-    from music_assistant.controllers.streams.controller import StreamsController
+    from music_assistant.controllers.streams.controller import StreamsController, _IcyFraming
     from music_assistant.models.player_protocol import PlayerProtocol
 
 
@@ -77,27 +81,29 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
     }
 
 
-async def _wav_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat
+async def _pcm_passthrough_stream(
+    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
 ) -> AsyncGenerator[bytes]:
     """
-    Yield a WAV header followed by raw PCM bytes from ``audio_input``.
+    Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
 
     Closes ``audio_input`` when this generator is closed, so a provider waiting in
     its own finally to release a claim is not left until garbage collection - a
     reconnect would otherwise block on a claim nobody is holding on purpose.
 
     :param audio_input: The PCM stream to pass through.
-    :param output_format: Format the WAV header should describe.
+    :param output_format: Format the stream is sent in: WAV or raw PCM.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     """
     async with aclosing(audio_input):
-        yield create_streaming_wave_header(output_format)
+        if output_format.content_type == ContentType.WAV:
+            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
         async for chunk in audio_input:
             yield chunk
 
 
 class AudioSourceStream:
-    """A live source selected for one raw PCM consumer, with its stream details resolved."""
+    """A live source selected for one consumer, with its stream details resolved."""
 
     def __init__(
         self,
@@ -118,13 +124,38 @@ class AudioSourceStream:
         self._serving = False
         self._closed = False
 
-    def stream(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    @property
+    def stream_session_id(self) -> str:
+        """Return the token this stream claimed the session of its source with."""
+        return self._stream_session_id
+
+    def owns_session(self) -> bool:
+        """Return whether this stream still owns the session of its source."""
+        return _stream_owns_session(
+            self._streams.mass.players,
+            self._session,
+            self._playback_session_id,
+            self._stream_session_id,
+        )
+
+    def mark_served(self) -> None:
+        """
+        Record that the consumer started to stream the source.
+
+        ``aclose`` then leaves the source on its player.
+        """
+        self._serving = True
+
+    def stream(
+        self, pcm_format: AudioFormat, input_burst: float = LIVE_SOURCE_INPUT_BURST
+    ) -> AsyncGenerator[bytes]:
         """
         Stream the source as raw PCM, releasing it when the stream ends.
 
         :param pcm_format: The PCM format the consumer wants.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
-        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format))
+        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format, input_burst))
 
     async def aclose(self) -> None:
         """Release the source, and take it off its player when it never streamed."""
@@ -139,7 +170,7 @@ class AudioSourceStream:
             served=self._serving,
         )
 
-    async def _iter_pcm(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    async def _iter_pcm(self, pcm_format: AudioFormat, input_burst: float) -> AsyncGenerator[bytes]:
         session = self._session
         players = self._streams.mass.players
         self._serving = True
@@ -152,12 +183,11 @@ class AudioSourceStream:
                     display_name=players.get_audio_source_name(session.source, session.player_id),
                     source_session=session,
                     stream_session_id=self._stream_session_id,
+                    input_burst=input_burst,
                 )
             ) as source_pcm:
                 async for chunk in source_pcm:
-                    if not _stream_owns_session(
-                        players, session, self._playback_session_id, self._stream_session_id
-                    ):
+                    if not self.owns_session():
                         break
                     yield chunk
         finally:
@@ -183,13 +213,9 @@ class LiveSources:
         self.streams._log_request(request)
         # what a stream request asks of a provider is playback
         set_request_priority(RequestPriority.HIGH)
-        session, player, prov = self._resolve_audio_source_request(request)
+        session, player, _ = self._resolve_audio_source_request(request)
         if "hls_part" in request.match_info:
             return await self._serve_live_source(request, session, player)
-        playback_session_id = session.playback_session_id
-        # the session's own player, never the url's: the consuming player differs for
-        # protocol and group members, and the claim belongs to the owner
-        source_player_id = session.player_id
 
         # A renderer probing with HEAD must not trigger the selection side effects
         # on_source_selected fires (stopping the previous player, redirecting a
@@ -197,55 +223,16 @@ class LiveSources:
         if request.method != "GET":
             return await self._serve_audio_source_head(request, session, player)
 
-        stream_session_id = uuid4().hex
-        # select inside the try: a plugin that claims the source and then raises must
-        # still get its release
-        serving = False
+        source_stream = await self._open_audio_source_for_request(session, player)
         try:
-            try:
-                await self._select_audio_source(
-                    session,
-                    prov,
-                    stream_session_id,
-                    # deliberately the owner, as on_source_selected documents for a live source
-                    # on its own route: the url's player can be an ephemeral protocol bridge
-                    # whose id is invalid by then
-                    player_id=source_player_id,
-                    consumer_id=player.protocol_id,
-                )
-                if not self.mass.players.audio_sources.claim(
-                    session, playback_session_id, stream_session_id
-                ):
-                    raise web.HTTPNotFound(reason="AudioSource session was superseded")
-            except AudioSourceRefusedError as err:
-                # the plugin refuses this player (e.g. it just redirected playback
-                # elsewhere); a 404 makes the renderer drop the connection instead of
-                # retrying a 500 as transient
-                raise web.HTTPNotFound(reason=str(err)) from err
-
-            if (streamdetails := session.streamdetails) is None:
-                try:
-                    streamdetails = await prov.get_stream_details(
-                        session.source_id, MediaType.AUDIO_SOURCE
-                    )
-                except Exception as err:
-                    self.streams.logger.error(
-                        "Failed to get streamdetails for AudioSource %s: %s",
-                        session.source_id,
-                        err,
-                    )
-                    raise web.HTTPNotFound(reason="Failed to get stream details") from err
-                session.attach_streamdetails(streamdetails)
-
             resp, audio_bytes = await self._prepare_audio_source_stream(
                 request=request,
                 player=player,
                 session=session,
-                streamdetails=streamdetails,
-                provider=prov,
-                stream_session_id=stream_session_id,
+                streamdetails=source_stream.streamdetails,
+                stream_session_id=source_stream.stream_session_id,
             )
-            serving = True
+            source_stream.mark_served()
             self.streams._active_output_streams += 1
             try:
                 async with (
@@ -254,9 +241,7 @@ class LiveSources:
                     aclosing(_chunks_with_idle_ticks(audio_bytes, interval=1)) as chunks,
                 ):
                     async for chunk in chunks:
-                        if not _stream_owns_session(
-                            self.mass.players, session, playback_session_id, stream_session_id
-                        ):
+                        if not source_stream.owns_session():
                             self.streams.logger.debug(
                                 "Ending stream for %s: a newer request took the source over",
                                 session.source.name,
@@ -286,9 +271,7 @@ class LiveSources:
                 self.streams._active_output_streams -= 1
             return resp
         finally:
-            await self._close_audio_source(
-                session, prov, playback_session_id, stream_session_id, served=serving
-            )
+            await source_stream.aclose()
 
     async def open_audio_source_stream(
         self, media: PlayerMedia, consumer_player_id: str
@@ -351,8 +334,11 @@ class LiveSources:
         :param consumer_player_id: The player consuming this stream, which is not
             necessarily the one that owns the source.
         """
+        consumer = self.mass.players.get_output_protocol(consumer_player_id)
+        keeps_reserve = consumer is not None and consumer.keeps_live_source_reserve
+        input_burst = LIVE_SOURCE_NO_INPUT_BURST if keeps_reserve else LIVE_SOURCE_INPUT_BURST
         source_stream = await self._open_audio_source_stream(session, consumer_player_id)
-        async with aclosing(source_stream.stream(pcm_format)) as chunks:
+        async with aclosing(source_stream.stream(pcm_format, input_burst)) as chunks:
             async for chunk in chunks:
                 yield chunk
 
@@ -454,7 +440,6 @@ class LiveSources:
         player: PlayerProtocol,
         session: AudioSourceSession,
         streamdetails: StreamDetails,
-        provider: AudioSourceMixin,
         stream_session_id: str,
     ) -> tuple[web.StreamResponse, AsyncGenerator[bytes]]:
         """
@@ -464,19 +449,23 @@ class LiveSources:
         :param player: The player consuming this stream.
         :param session: The session whose source is being streamed.
         :param streamdetails: The stream details resolved for that source.
-        :param provider: Provider delivering the live source.
         :param stream_session_id: Token of the stream request that claimed the session.
         :return: The prepared response and the encoded audio to write to it.
         """
         pcm_format, output_format = await self._audio_source_formats(request, player, streamdetails)
         source_name = self._audio_source_name(session, player)
+        icy = self.streams._icy_framing(
+            request, player, lambda: _audio_source_track_info(session, source_name)
+        )
         resp = web.StreamResponse(
             status=200,
             reason="OK",
-            headers=_audio_source_headers(source_name, output_format.output_format_str),
+            headers={
+                **(icy.headers if icy else {}),
+                **_audio_source_headers(source_name, output_format.output_format_str),
+            },
         )
-        resp.content_type = get_mime_type(output_format.output_format_str)
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -492,34 +481,52 @@ class LiveSources:
         )
         if head_start := player.live_stream_head_start(output_format.content_type):
             audio_input = audio_source_head_start(audio_input, pcm_format, head_start)
-        filter_params = self.streams.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.streams.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=pcm_format,
             output_format=output_format,
             shared_player_ids=player.group_members,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
-        ).filter_params
-        self._update_audio_source_processing_context(session, provider)
+        )
+        output_plan = get_output_plan()
+        filter_params = output_plan.filter_params
         if (
-            output_format.content_type == ContentType.WAV
+            pcm_format.content_type.is_pcm()
+            and output_format.content_type in (ContentType.WAV, pcm_format.content_type)
             and not filter_params
             and output_format.sample_rate == pcm_format.sample_rate
             and output_format.bit_depth == pcm_format.bit_depth
             and output_format.channels == pcm_format.channels
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
-            # its buffer latency and send a WAV header with the raw bytes
-            return resp, _wav_passthrough_stream(audio_input, output_format)
-        return resp, get_ffmpeg_stream(
-            audio_input=audio_input,
-            input_format=pcm_format,
-            output_format=output_format,
-            filter_params=filter_params,
-            # keep the encode stage from reading further ahead than it needs to: a live
-            # source's latency is whatever is buffered between it and the player
-            extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
-        )
+            # its buffer latency and send the raw bytes, after a WAV header for a WAV
+            audio_bytes = _pcm_passthrough_stream(
+                audio_input,
+                output_format,
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
+            )
+        else:
+            audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
+                audio_input,
+                output_plan,
+                get_output_plan,
+                heard_at=partial(self.streams._heard_at, player, None),
+            )
+            audio_bytes = get_ffmpeg_stream(
+                audio_input=audio_input,
+                input_format=pcm_format,
+                output_format=output_format,
+                filter_params=filter_params,
+                # keep the encode stage from reading further ahead than it needs to: a live
+                # source's latency is whatever is buffered between it and the player
+                extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
+            )
+        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
     async def _audio_source_formats(
         self, request: web.Request, player: PlayerProtocol, streamdetails: StreamDetails
@@ -536,6 +543,7 @@ class LiveSources:
             streamdetails=streamdetails,
             crossfade_enabled=False,
             overlay_active=False,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
         output_format = await self.streams.audio.get_output_format(
             output_format_str=request.match_info["fmt"],
@@ -557,13 +565,20 @@ class LiveSources:
         return self.mass.players.get_audio_source_name(session.source, shown_on)
 
     async def _open_audio_source_stream(
-        self, session: AudioSourceSession, consumer_player_id: str
+        self,
+        session: AudioSourceSession,
+        consumer_player_id: str,
+        *,
+        selected_for: str | None = None,
     ) -> AudioSourceStream:
         """
         Select a live source for a consumer and return its stream.
 
         :param session: The session of the live source playing on a player.
-        :param consumer_player_id: The id of the output protocol that will consume the stream.
+        :param consumer_player_id: The id of the output protocol that will consume the stream,
+            logged on a refusal.
+        :param selected_for: The player the plugin is told the source is selected for; the
+            consumer when None.
         :raises AudioSourceRefusedError: When the plugin of the source refuses this consumer.
         :raises AudioSourceSupersededError: When the session was superseded.
         :raises AudioError: When the provider is not available.
@@ -581,7 +596,7 @@ class LiveSources:
                 session,
                 prov,
                 stream_session_id,
-                player_id=consumer_player_id,
+                player_id=selected_for or consumer_player_id,
                 consumer_id=consumer_player_id,
             )
             if not self.mass.players.audio_sources.claim(
@@ -711,22 +726,7 @@ class LiveSources:
         ):
             if live is not None:
                 live.close()
-            try:
-                # the plugin is told the owner as the player, as on the stream route, and a
-                # refusal is logged with it (the stream route logs the consuming protocol)
-                source_stream = await self._open_audio_source_stream(session, session.player_id)
-            except (AudioSourceRefusedError, AudioSourceSupersededError) as err:
-                # logged where the source refused; a superseded session is no error, as on
-                # the stream route
-                raise web.HTTPNotFound(reason=str(err)) from err
-            except Exception as err:
-                self.streams.logger.error(
-                    "Failed to open AudioSource %s for %s: %s",
-                    session.source_id,
-                    player.display_name,
-                    err,
-                )
-                raise web.HTTPNotFound(reason=str(err)) from err
+            source_stream = await self._open_audio_source_for_request(session, player)
             try:
                 pcm_format, output_format = await self._audio_source_formats(
                     request, player, source_stream.streamdetails
@@ -753,6 +753,39 @@ class LiveSources:
                 )
             )
         return await self.streams._serve_live_part(request, live)
+
+    async def _open_audio_source_for_request(
+        self, session: AudioSourceSession, player: PlayerProtocol
+    ) -> AudioSourceStream:
+        """
+        Select a live source for a stream request of a player and return its stream.
+
+        :param session: The session whose source is requested.
+        :param player: The player that fetches the stream.
+        :raises web.HTTPNotFound: When the source can not be opened for the player.
+        """
+        try:
+            return await self._open_audio_source_stream(
+                session,
+                player.protocol_id,
+                # deliberately the owner, as on_source_selected documents for a live source
+                # on its own route: the url's player can be an ephemeral protocol bridge
+                # whose id is invalid by then
+                selected_for=session.player_id,
+            )
+        except (AudioSourceRefusedError, AudioSourceSupersededError) as err:
+            # logged where the source refused, and a superseded session is no error; a 404
+            # makes the renderer drop the connection instead of retrying a 500 as transient
+            raise web.HTTPNotFound(reason=str(err)) from err
+        except Exception as err:
+            self.streams.logger.error(
+                "Failed to open AudioSource %s for %s: %s",
+                session.source_id,
+                player.display_name,
+                err,
+            )
+            # a fixed reason: an error text with a line break is no valid reason phrase
+            raise web.HTTPNotFound(reason="Failed to open AudioSource") from err
 
     async def _encode_live_source(
         self,
@@ -784,6 +817,7 @@ class LiveSources:
             output_format,
             queue_id=session.player_id,
             session_id=session.playback_session_id,
+            live_source=True,
         )
         try:
             async with aclosing(encode) as encoded:
@@ -819,6 +853,37 @@ class LiveSources:
             crossfade_enabled=provider.delivers_crossfaded_audio(session.streamdetails),
             volume_normalization_enabled=provider.delivers_normalized_audio(session.streamdetails),
         )
+
+
+def _audio_source_track_info(
+    session: AudioSourceSession, source_name: str
+) -> tuple[str, str | None]:
+    """
+    Return the title and the image url (if any) a stream shows for what a live source plays now.
+
+    :param session: The session whose source is streamed.
+    :param source_name: The name of the source, shown while it reports no title.
+    """
+    metadata = session.stream_metadata
+    if metadata is None or not metadata.title:
+        return source_name, None
+    title = f"{metadata.artist} - {metadata.title}" if metadata.artist else metadata.title
+    return title, metadata.image_url
+
+
+async def _with_stream_titles(
+    audio_bytes: AsyncGenerator[bytes], icy: _IcyFraming
+) -> AsyncGenerator[bytes]:
+    """
+    Yield the audio of a stream with its titles framed in.
+
+    :param audio_bytes: The encoded audio of the stream.
+    :param icy: The framing that puts the titles in.
+    """
+    async with aclosing(audio_bytes):
+        async for chunk in audio_bytes:
+            for part in icy.frame(chunk):
+                yield part
 
 
 async def _chunks_with_idle_ticks(

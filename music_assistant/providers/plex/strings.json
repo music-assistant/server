@@ -2,19 +2,19 @@
   "config_entries": {
     "local_server_ip": {
       "label": "Local server IP",
-      "description": "The local server IP (e.g. 192.168.1.77)"
+      "description": "For example `192.168.1.77`."
     },
     "local_server_port": {
       "label": "Local server port",
-      "description": "The local server port (e.g. 32400)"
+      "description": "Plex uses `32400`, unless you changed it."
     },
     "local_server_ssl": {
       "label": "SSL (HTTPS)",
-      "description": "Connect to the local server using SSL (HTTPS)"
+      "description": "Turn this on when your server only accepts secure connections."
     },
     "local_server_verify_cert": {
       "label": "Verify certificate",
-      "description": "Verify local server SSL certificate"
+      "description": "[%key:common::config_entries::verify_ssl::description%]"
     },
     "library_id": {
       "label": "Library",
@@ -103,6 +103,7 @@
   },
   "setup_flow": {
     "discovering": {
+      "title": "Find your Plex server",
       "progress_text": "Searching for Plex servers on your network..."
     },
     "server": {
@@ -118,9 +119,11 @@
       "description": "Sign in with your Plex account in the window that opens to authorize Music Assistant."
     },
     "finalizing_auth": {
+      "title": "Sign in to Plex",
       "progress_text": "Completing sign-in with Plex..."
     },
     "loading_libraries": {
+      "title": "Choose a library",
       "progress_text": "Loading libraries from your Plex server..."
     },
     "library": {

@@ -19,15 +19,19 @@
     "client_secret": {
       "label": "Google OAuth Client Secret"
     },
+    "client_secret_saved": {
+      "label": "[%key:provider.filesystem_google_drive::config_entries::client_secret::label%]",
+      "description": "Leave this empty to keep the secret you entered before."
+    },
     "folder_id": {
       "label": "Drive folder ID to scan",
-      "description": "The ID of the Drive folder to scan, i.e. the part after /folders/ in the URL when the folder is opened in the Google Drive web app (not the folder name). Leave as 'root' to scan the whole drive."
+      "description": "The ID of the Drive folder to scan, i.e. the part after /folders/ in the URL when the folder is opened in the Google Drive web app (not the folder name). Keep `root` to scan the whole drive."
     }
   },
   "setup_flow": {
-    "user": {
-      "title": "Enter your Google OAuth credentials",
-      "description": "Music Assistant needs its own Google OAuth client. In the Google Cloud console, enable the Google Drive API and create an OAuth client ID, then paste its client ID and secret below."
+    "oauth_client": {
+      "title": "Create your own Google OAuth client",
+      "description": "Google lets other apps connect through an OAuth client that you create yourself.\n\n1. Open the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.\n\n2. Set up the OAuth consent screen and set it to **In production**. In **Testing**, Google ends the access after 7 days.\n\n3. Create an OAuth client ID of the type **Web application**, with this authorized redirect URI: `{0}`\n\n4. Paste the client ID and the client secret below."
     },
     "authenticate": {
       "title": "Authorize with Google",

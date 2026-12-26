@@ -24,6 +24,78 @@ parsing, StreamDetails and the audiobook chapter logic, and hands canonical
 `spotify:<type>:<id>` URIs to the backend behind the `SpotifyPlaybackBackend` contract
 (`backends/base.py`).
 
+## Library listings
+
+The library sync reads the saved tracks, albums, shows and audiobooks 50 per request, and keeps
+the pages in the page cache under the ETag of a one-item request for the start of the listing,
+which changes with the newest item and the item count. An unchanged listing is served from the
+cache after that one request. The Liked Songs playlist reads the same `me/tracks` pages.
+
+Spotify lists the saved tracks, albums and shows newest first. Next to their pages, the provider
+keeps a small state row per listing: the ETag the pages belong to, the item count, the first
+entry and the time all pages were last requested from Spotify. After a change it requests the
+first page and stores the new state. The other pages are rebuilt from the held ones under the new
+ETag, so the change costs two requests, only when:
+
+- all pages were requested less than a week ago, as entries beyond the first page are not read
+  again otherwise;
+- the held pages have their full length and the count of the held state, and the held first page
+  starts with its first entry;
+- the first page has its full length and the item count of the change check, and shows only new
+  entries above the start of the held listing, an entry being an item together with the date it
+  was saved, and the item count grew by exactly that many.
+
+Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
+full read, so all pages are requested again at the first change a week after it, and the rebuilt
+pages expire a week after it, so the next sync that runs requests them again, changed or not,
+which counts as a full read. Saved audiobooks carry no save date, so their listing is read whole
+after every change.
+
+A scheduled library sync is skipped when the listing's sync marker equals the one of the last
+complete sync (`get_library_sync_marker`). A sync a user starts and one scheduled sync a week
+always run in full, which catches what the marker cannot see. For saved tracks, albums and
+audiobooks the marker is the item count and the ETag of the one-item change check, which a sync
+right after it takes from the short cache, so the marker costs no request of its own. A skipped
+sync reads nothing: expired pages are requested by the next sync that runs. For audiobooks, which
+carry no save date, that ETag covers only the first one, as it does for the page cache. A listing
+without an ETag or a count gives no marker. Saved shows and playlists have none, as a new episode
+or a playlist edit leaves their listing unchanged, and neither do the followed artists, as the
+start of that listing shows only part of them, in an order Spotify does not document.
+
+A sync in which items failed stores its marker only when the same items failed in the sync
+before it: an item that failed once is tried again by the next sync, while one that keeps
+failing does not make every sync run in full.
+
+## Podcast episode lists
+
+Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
+long-running show takes dozens of requests. The provider keeps each podcast's episode list,
+with the episode count Spotify reported, and brings it up to date from the first page of the
+listing:
+
+- New episodes are the ones on the first page above the first episode already held. When the
+  count Spotify reports equals the held count plus the new episodes, the updated list is taken
+  as complete, and the update took one request.
+- When it is lower, the provider takes the difference off the oldest end and checks that the
+  last page of the listing ends the same way. That covers a feed that keeps a fixed number of
+  episodes and drops its oldest for each new one, in two requests.
+- Anything else (no held list, more than a page of new episodes, an episode removed from the
+  middle, or a first page that does not continue with the start of the held list) loads the
+  whole listing again.
+
+The list is served without a check for 12 hours, so the background jobs check it at most about
+twice a day. A refresh, and a sync that sees the episode count change, check it right away.
+Played state and resume points in the list only come from the pages read.
+Playing a podcast skips the episodes the list marks as played and, with podcast progress sync
+on, requests the live resume point of each one it does not, until it finds the one to play. So
+when a person (not a background job) asks for the list and its oldest unplayed episode lies past
+the first page, the provider also reads the page that ends with that episode, at most once an
+hour and not after a whole load, which keeps that walk short for episodes finished in the
+Spotify app. Entries Spotify cannot resolve are left out of the list but count in the listing,
+so that page starts as many places further down. The played state of episodes on neither page
+stays as it was until the list is loaded whole again, and so does a removal hidden by an
+episode added further down the listing, which leaves the count unchanged.
+
 ## Soloist specifics
 
 The heavy lifting (managed binary install with 90-day build expiry, WebSocket client,
@@ -50,21 +122,36 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   and sends the user back through setup — but only once it is confirmed against the stored
   session: a daemon still restoring one can announce itself the same way, and acting on
   the line alone would fail playback on a perfectly good pairing.
-- **A pairing Spotify no longer accepts** — a password change, "sign out everywhere", a
-  revoked device — **is a blind spot.** What the engine does then has never been captured,
-  and the first thing to establish is whether it wipes the stored session — which the case
-  above catches only if the daemon announces itself for pairing afterwards, since that
-  line is what triggers the check — or keeps it, which nothing detects. `auth_state`
-  cannot carry that decision on its own: `logged_in=false` is also what a healthy daemon
-  reports before it finishes restoring, and nothing tells it apart from a daemon that
-  simply cannot reach Spotify. Nor can a guessed stdout marker, which would fail healthy
-  playback; the one line the engine is known to print, `login failed`, is handled below.
-  So playback fails with a plain `Timeout waiting for audio data`: the queue's
-  readiness budget (`BUFFER_READY_TIMEOUT`, plus any capacity wait) starts before the
-  session's own `_STARTUP_TIMEOUT_S` and runs out first, cancelling the producer where it
-  waits. Either budget running out fails only the item: a sign-in that never arrived is
-  never read as a lost pairing. The daemon's own output is logged at DEBUG behind the
-  `[soloist]` prefix; capturing a real revocation is what unblocks handling it.
+- **A login Spotify refuses for good is caught on the next run.** The engine keeps its
+  login in its cache (`cache/dbrts`), not in the per-user directory above, and erases it
+  when Spotify refuses it (measured with a refused API key). The run that met the refusal
+  prints `login failed` and fails only its item (below). Every later run prints
+  `--single-track requires stored credentials` and exits at once, and that line raises
+  `LoginFailed(soloist_pairing_required)` like a lost pairing, without the check against
+  the stored session: the engine has nothing left to log in with. The per-user directory
+  the engine left behind is removed then, so setup pairs again instead of offering to keep
+  a pairing that is gone. `auth_state` cannot carry that decision on its own:
+  `logged_in=false` is also what a healthy daemon reports before it finishes restoring,
+  and nothing tells it apart from a daemon that simply cannot reach Spotify. A sign-in
+  that never arrives prints neither line, so the queue
+  fails the item with a plain `Timeout waiting for audio data`, next to the run's own
+  warning of how far it got (below): the queue's readiness budget (`BUFFER_READY_TIMEOUT`,
+  plus any capacity wait) starts before the session's own `_STARTUP_TIMEOUT_S` and runs
+  out first, cancelling the producer where it waits. Either budget running out fails only
+  the item: a sign-in that never arrived is never read as a lost pairing. The daemon's own
+  output is logged at DEBUG behind the `[soloist]` prefix.
+- **A run that ends without audio says how far it got.** Whatever cut it short, the
+  queue's budget included, a run that failed before its first audio, or waited for it
+  longer than `_SLOW_START_S`, logs one warning: no response from the engine, exited
+  (with its exit code), did not sign in, signed in but did not start the track, or
+  started it without delivering audio (with the engine's last status), plus the known
+  engine lines that appeared and the Soloist build. A run stopped sooner without an error
+  is a skip, and stays quiet. The diagnostics keep the last `_DIAGNOSTICS_RUNS` runs the
+  same way (outcome, seconds from the spawn to each stage, exit code, engine status, known
+  engine lines, the run's own error), without engine output or uris. An engine that exits
+  during the start ends the wait at once and fails with its most specific error: the data
+  directory still busy, an expired build (exit code 10, replaced on the spot), or the exit
+  code.
 - **A sign-in Spotify turns down is a failed item, not a lost pairing.** The daemon then
   prints `login failed: make sure --api-key is valid`, keeps running and reports nothing
   else: no event, no exit. Seen in production as a one-off that the next daemon, with the

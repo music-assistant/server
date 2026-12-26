@@ -55,7 +55,8 @@
   },
   "setup_flow": {
     "user": {
-      "title": "Choose a folder"
+      "title": "Choose a folder",
+      "description": "Open the folder you want to add. Everything in it is read, including the folders inside it.\n\nMusic, audiobooks, podcasts and sound effects each need a source of their own, so add Local files again for the next one."
     },
     "overlap": {
       "title": "Already read by another source"

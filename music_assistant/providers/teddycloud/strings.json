@@ -1,17 +1,33 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Connect Music Assistant to your self-hosted TeddyCloud server to browse and stream the audio from your own Tonies as audiobooks."
-    },
     "url": {
       "label": "Server",
-      "description": "The base URL of your TeddyCloud server, for example http://teddycloud.local or http://192.168.1.50"
+      "description": "For example `http://teddycloud.local` or `http://192.168.1.50`. Add the port when it is not the default one."
+    },
+    "username": {
+      "label": "[%key:common::config_entries::username::label%]"
+    },
+    "password": {
+      "label": "[%key:common::config_entries::password::label%]"
+    },
+    "verify_ssl": {
+      "label": "[%key:common::config_entries::verify_ssl::label%]",
+      "description": "[%key:common::config_entries::verify_ssl::description%]"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to your TeddyCloud server",
+      "description": "Enter the address of your TeddyCloud server.\n\nOnly enter a username and password when you turned on the login of the TeddyCloud web interface. Use the same ones as you do there."
     }
   },
   "manifest": {
     "description": "Browse and stream the audiobooks from your self-hosted TeddyCloud (Toniebox) library."
   },
   "errors": {
-    "login_failed": "Could not connect to TeddyCloud at {0}. Check that the server URL includes the correct scheme (http:// or https://) and port."
+    "login_failed": "Could not connect to TeddyCloud at {0}. Check that the server URL includes the correct scheme (http:// or https://) and port.",
+    "auth_required": "TeddyCloud at {0} requires a login. Enter the username and password of a TeddyCloud user.",
+    "invalid_credentials": "TeddyCloud at {0} rejected the username or password.",
+    "login_rate_limited": "TeddyCloud at {0} blocks logins for a while after too many failed attempts. Try again in 10 minutes."
   }
 }

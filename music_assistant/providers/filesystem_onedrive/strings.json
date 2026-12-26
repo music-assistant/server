@@ -19,15 +19,19 @@
     "client_secret": {
       "label": "Microsoft OAuth Client Secret"
     },
+    "client_secret_saved": {
+      "label": "[%key:provider.filesystem_onedrive::config_entries::client_secret::label%]",
+      "description": "Leave this empty to keep the secret you entered before."
+    },
     "folder_id": {
       "label": "OneDrive folder to scan",
-      "description": "Path of the OneDrive folder to scan, e.g. 'Music' or 'Documents/Music'. Leave as 'root' to scan the whole drive."
+      "description": "Path of the OneDrive folder to scan, for example `Music` or `Documents/Music`. Keep `root` to scan the whole drive."
     }
   },
   "setup_flow": {
-    "user": {
-      "title": "Enter your Microsoft OAuth credentials",
-      "description": "Music Assistant needs its own Microsoft OAuth client. In the Azure portal, register an app and create a client secret, then paste the application (client) ID and the secret's Value below."
+    "oauth_client": {
+      "title": "Register your own Microsoft app",
+      "description": "Microsoft lets other apps connect through an app that you register yourself. This works with a personal Microsoft account, not with a business one. The [documentation](https://www.music-assistant.io/music-providers/local-files/) explains every step.\n\n1. Open **App registrations** in the [Microsoft Entra admin center](https://entra.microsoft.com/) and choose **New registration**. You need a free Azure account for this.\n\n2. Choose the account type that includes personal Microsoft accounts, and add this redirect URI of the type **Web**: `{0}`\n\n3. Under **Manifest**, set `signInAudience` to `AzureADandPersonalMicrosoftAccount` and `requestedAccessTokenVersion` to `2`.\n\n4. Under **Certificates & secrets**, create a client secret and copy its **Value**, not its ID.\n\n5. Paste the application (client) ID and the value of the secret below."
     },
     "authenticate": {
       "title": "Authorize with Microsoft",

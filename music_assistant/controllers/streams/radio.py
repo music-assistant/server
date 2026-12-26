@@ -57,6 +57,7 @@ from music_assistant.helpers.playlists import (
     parse_playlist_data,
     read_playlist_body,
 )
+from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
 from music_assistant.helpers.util import (
     clean_stream_title,
     detect_charset,
@@ -167,7 +168,7 @@ class RadioStreams:
                     substreams = await parse_playlist_data(url, playlist_data, playlist_charset)
                     if not any(x for x in substreams if x.length):
                         for line in substreams:
-                            if not line.is_url:
+                            if not (line.is_url and _is_stream_url(line.path)):
                                 continue
                             return await self.resolve_radio_stream(line.path)
                         raise InvalidDataError("No content found in playlist")
@@ -437,6 +438,8 @@ class RadioStreams:
         substream = substreams[0]
         if not urlparse(substream.path).scheme:
             substream.path = urljoin(url, substream.path)
+        if not _is_stream_url(substream.path):
+            raise InvalidDataError(f"Unsupported HLS substream URL: {substream.path}")
         return substream
 
     async def get_shoutcast_stream(  # noqa: PLR0915
@@ -679,6 +682,8 @@ class RadioStreams:
         # but the original url may just point at a redirector rather than the ICY endpoint.
         request_info = getattr(err, "request_info", None)
         validate_url = str(request_info.url) if request_info is not None else url
+        if not _is_stream_url(validate_url):
+            raise InvalidDataError(f"Unsupported radio stream URL: {validate_url}") from err
 
         # Check if this is a Shoutcast/ICY response that aiohttp can't parse
         if isinstance(err, aiohttp.ClientResponseError) and "ICY" in str(err).upper():
@@ -1024,6 +1029,11 @@ class RadioStreams:
             msg = "Radio stream requires at least one URL"
             raise InvalidDataError(msg)
         return [part.path for part in url]
+
+
+def _is_stream_url(url: str) -> bool:
+    """Return True if the url has a scheme a radio stream may be played from."""
+    return url.lower().startswith(BUILTIN_URL_SCHEMES)
 
 
 def _segments_for_seconds(durations: list[float], seconds: float) -> int:

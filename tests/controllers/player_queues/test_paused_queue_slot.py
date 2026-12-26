@@ -22,7 +22,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
 from functools import partial
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -54,7 +54,7 @@ from music_assistant_models.streamdetails import StreamDetails
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
-from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
@@ -65,7 +65,7 @@ from music_assistant.models.music_provider import (
     ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
-from tests.common import set_music_source_access
+from tests.common import bare_queue_controller, set_music_source_access
 
 INSTANCE = "spotify--one"
 SECOND_INSTANCE = "spotify--two"
@@ -174,7 +174,7 @@ class _Rig:
         self._lock_owners: dict[str, asyncio.Task[Any] | None] = {}
         mass.players.get_group_and_player_lock = self.playback_lock
         self.mass = mass
-        self.queues = PlayerQueuesController.__new__(PlayerQueuesController)
+        self.queues = bare_queue_controller()
         self.queues.mass = mass
         self.queues.logger = MagicMock()
         self.queues._queue_data = {}
@@ -532,7 +532,7 @@ async def test_a_paused_queue_that_rebuilds_its_upcoming_tracks_hands_its_slot_o
     async def _fill_pool(*_args: Any, **_kwargs: Any) -> list[Any]:
         filling.set()
         await filled.wait()
-        return [paused_item.media_item]
+        return [ResolvedItem(cast("Track", paused_item.media_item))]
 
     rig.queues._managed_pool = SimpleNamespace(fill=_fill_pool)  # type: ignore[assignment]
     rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]

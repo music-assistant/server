@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -58,7 +58,11 @@ async def test_channels_are_safe_for_ma_playback(
     provider._client.page.assert_not_awaited()
 
     audio: Any = object.__new__(StreamsAudio)
-    player: Any = SimpleNamespace(get_supported_sample_rates=lambda: [(44100, 16)])
+    player: Any = SimpleNamespace(
+        get_supported_sample_rates=lambda: [(44100, 16)],
+        output_codec_for=lambda _media_type: ContentType.FLAC,
+    )
+    audio.stream_channel_count = lambda _player, _codec: 2
     # No player DSP is configured; the PCM selection and its bit-depth helper are real.
     audio._resolve_player_dsp_config = lambda _player: SimpleNamespace(enabled=False)
     pcm = await audio.select_pcm_format(player, details, crossfade_enabled=False)

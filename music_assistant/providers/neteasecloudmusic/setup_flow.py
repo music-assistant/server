@@ -108,6 +108,7 @@ async def _run_qr_login(session: SetupSession, client: NcmApiClient) -> tuple[st
             return await session.progress_until(
                 _poll_qr_login(client, qr_key),
                 step_id="scan_qr",
+                text="scan_qr",
                 image=qr_image,
                 expires_in=_QR_EXPIRES_IN,
             )

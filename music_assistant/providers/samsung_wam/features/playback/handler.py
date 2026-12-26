@@ -47,7 +47,9 @@ class PlaybackHandler(WamPlayerFeatureBase):
         """Resume playback on the speaker."""
         if self.player.active_source == self.player.protocol_id:
             if player := self.player.player:
-                await self.mass.player_queues.resume(player.player_id)
+                await self.mass.player_queues.resume(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
             return
 
         await self.speaker.cmd_play()

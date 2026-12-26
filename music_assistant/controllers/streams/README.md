@@ -25,6 +25,9 @@ This document provides an overview of the Music Assistant Streams Controller arc
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
 - [Audio Overlay](#audio-overlay)
+- [Multi-channel Streams](#multi-channel-streams)
+- [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)
+- [DSP loudness filter](#dsp-loudness-filter)
 - [Stream Types](#stream-types)
 - [Configuration](#configuration)
 
@@ -80,7 +83,7 @@ controllers/streams/
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
-  live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM (AudioSourceStream), selected on its plugin for every stream of it
+  live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM, each stream of it opened as an AudioSourceStream that selects it on its plugin
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
   kept_streams.py      - KeptStreams: the files, HLS and live HLS streams players fetch in parts, a few per player between their requests
   item_claims.py       - ItemClaims: the queue items streams decided to play, held for the playback session of the stream that claims them
@@ -133,11 +136,11 @@ Supporting modules in `helpers/`:
 ### Buffer Modes
 
 - **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping a fifth of the window, at most 60 seconds (`PLAYED_AUDIO_RETENTION`), of played audio for skipping back: 12 seconds on Minimal, 60 on Balanced and Maximum
-- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially
+- **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially. A radio station has no start: a request for any position joins its buffer where it is, while its source runs and no other request reads it, so a player that asks twice at the start (a Sonos does) gets one stream of the station. A new reader first gets the last seconds the reader before it took, as many as the station buffers before it starts: that player drops what its first request read, so its second one would start without a reserve otherwise. A request that would share the buffer with another reader gets a buffer of its own, as each chunk goes to one reader only. An item that can not seek but has a start gets a new buffer when asked for audio that was already read
 
 ### Filling and Reading
 
-Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
+Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer the stream details already hold when it can serve the asked position, and makes a new one otherwise: it reads the buffer size setting, picks the mode, probes the source format when it is not known, hands the buffer to the [audio analysis](#audio-analysis) when the item and the start position call for it, and starts filling it from `get_media_stream()`. A caller that asks to wait gets the buffer once its `ready` event is set. That happens when enough audio past the seek point is buffered, but also when the source ends, fails or the buffer gives its audio up, so the wait checks for those before it returns. For a realtime source enough is one second, as every second asked for is a second of delay. A radio station needs two: one that sends no burst at its start fills one chunk per second, so a player that starts on a single chunk runs dry before the next one is in. The first item of a playback session on a realtime source that allows a single stream banks `REALTIME_COLD_START_BANK` seconds when it has less than `REALTIME_COLD_START_MAX_REMAINING` seconds left: the next item can only start once it ended, and without a lead a player can drop out in the silence that restart leaves (a Sonos Era 100 does).
 
 Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
 
@@ -161,9 +164,10 @@ Once its source is opened, a buffer also knows the length of the item: `source_d
 A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
 on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
 slot the new track needs, so the single-item route cancels it once the player asks for another track
-and no open request still streams the old one. A track whose buffer still holds its audio from the start
-(`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request for it cancels nothing: a new
-leader of a group asks again for the track that plays now after the old leader fetched the next one.
+and no open request still streams the old one. A track whose buffer still holds its audio from
+where its stream starts (`AudioBuffer.is_playable`, nothing dropped yet) needs no slot, so a request
+for it cancels nothing: a new leader of a group asks again for the track that plays now after the old
+leader fetched the next one.
 
 - **Users**: a buffer keeps track of its users (`BufferUser`). `get_buffer()` lists whoever only waits for the first audio, `get_raw_stream()` every open read stream (a speaker's request, a direct PCM consumer, the flow stream and the fade-in it collects ahead of time, a fade into the next track), and `get_queue_item_stream()` holds one user from the moment it takes the buffer until it ends, so the wait for a source slot and the time before its first read count as well.
 - **Claims**: a stream also claims the queue item it decided to play (`ItemClaims`). The claim is on the item, so it holds whichever buffer the item has or gets, also before the stream has it and when someone else creates it: the item stream for its whole life, the flow stream from the moment it selects a track. The route that serves a single item to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the request ends, so a queue change while the response is set up leaves the track the speaker asked for alone. Every stream takes its own claim away when it ends. A claim counts for the playback session its stream is part of, and no longer once the queue the item is on plays in another session or in none.
@@ -184,7 +188,7 @@ A queue item becomes audio in three steps. `get_stream_details()` resolves the i
 
 The stream a player gets is one of three. `get_queue_item_stream()` plays one item from its buffer, with volume normalization and the other filters applied as it is read. `get_queue_item_stream_with_smartfade()` plays one item with a crossfade into the next. `get_queue_flow_stream()` plays all items on one stream, which ends before a radio station. `get_overlay_mixed_stream()` mixes the queue's audio overlay into the stream that plays it.
 
-Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, the audio overlay, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
+Each stream is built in one PCM format. A single item gets the highest rate the player supports up to the source rate, so the source is never upsampled, and the source bit depth unless crossfade, the audio overlay, volume normalization or DSP is active, which need 32-bit float headroom (`select_pcm_format()`). It also gets 32-bit float when it can get the live DSP stage while the player's DSP was saved within the last 5 minutes, even with DSP switched off, as the stage works in float (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)). The one format of a flow stream is described in [Stream Entry Points](#stream-entry-points). What the player receives, and the filters that get it there, come from `get_output_format()`, `item_output_format()` and `get_player_output_plan()`; player providers that build their own streams use these as well.
 
 A crossfade between item streams spans two requests of the player. The stream of the outgoing item mixes the fade and hands the rest of the mix to the stream of the next item (`CrossfadeHandover`). A speaker can ask for the next item before the outgoing stream has finished that mix, so the stream routes and a player provider can ask whether a fade into an item is still being built or waits to be played (`fade_into_pending()`, `fade_pending()`); such a fade only plays through `get_queue_item_stream_with_smartfade()`. `crossfade_allowed()` decides whether an item may be mixed into the next at all, and the queue drops a pending fade with `clear_crossfade_handover()` when it starts over or stops.
 
@@ -199,7 +203,7 @@ The claims of the streams on the queue items they decided to play (see [Buffer L
 - **Who reads it**: `RadioStreams` reads an ICY and a Shoutcast stream itself, with the titles in them, and `ogg_handler.py` reads a chained Ogg stream through its plain reader (`get_reconnecting_radio_stream()`). ffmpeg reads an HLS and a plain HTTP station itself.
 - **Reconnects**: an ICY stream and the plain reader reconnect when the connection drops, and give up after a run of reconnects without audio. A Shoutcast stream does not reconnect. The urls of a station with several are mirrors, tried in turn (`get_reconnecting_icy_radio_stream()`). ffmpeg reconnects a plain HTTP stream, and fetches a failed HLS segment again (`HLS_RADIO_SEGMENT_RETRIES`).
 - **Restarts**: signed urls expire, so a station that played and then fails starts again on fresh stream details from its provider, a second later (`_get_restarting_radio_media_stream`). It gives up after `RADIO_MAX_FAILED_RESTARTS` restarts in a row whose runs were shorter than `RADIO_RESTART_MIN_PLAYTIME` seconds, so its provider is not hammered.
-- **An HLS station**: `RadioStreams` picks the variant (`get_hls_substream()`) and where the stream starts: `HLS_RADIO_LIVE_START_SECONDS` behind the live edge, at least `HLS_RADIO_MIN_START_SEGMENTS` segments (`get_hls_radio_start()`), which leaves room for the burst. ffmpeg reads it at playback speed after a burst of `HLS_RADIO_INPUT_BURST` seconds, so a slow segment does not starve the player, and loops the playlist, as such a station can otherwise stop after some minutes. When its provider sets no metadata callback of its own, the title is read from the playlist every 5 seconds, from the entry as far back as the stream started (`_update_hls_radio_metadata`), so it is the title of what plays.
+- **An HLS station**: `RadioStreams` picks the variant (`get_hls_substream()`) and where the stream starts: `HLS_RADIO_LIVE_START_SECONDS` behind the live edge, at least `HLS_RADIO_MIN_START_SEGMENTS` segments (`get_hls_radio_start()`), which leaves room for the burst. ffmpeg reads it at playback speed after a burst of `HLS_RADIO_INPUT_BURST` seconds, and makes up the time a slow segment cost at `HLS_RADIO_INPUT_CATCHUP` times that speed, so a slow segment does not starve the player, and loops the playlist, as such a station can otherwise stop after some minutes. When its provider sets no metadata callback of its own, the title is read from the playlist every 5 seconds, from the entry as far back as the stream started (`_update_hls_radio_metadata`), so it is the title of what plays.
 
 ### The Title in a Radio Stream
 
@@ -221,9 +225,12 @@ minute, and one read without a buffer is handed over at once.
 
 A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happens, such as Spotify Connect or a line-in, and plays on a player outside its queue (see the [players README](../players/README.md#sleep-timer-announcements-and-audio-sources)). A player gets it from the source route (`serve_audio_source_stream`), also as a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)), and a raw PCM consumer through `open_audio_source_stream()` or `get_stream()`.
 
-- **Selection**: each stream of the source selects it on its plugin, with a token of its own (`on_source_selected`), and unselects it when it ends (`on_source_unselected`). A probe (`HEAD`) is answered without the plugin. A request the plugin refuses, for a source it reports gone, or of a session that no longer plays gets a `404`, so the renderer gives up instead of retrying as it would on a `500`. A source whose stream fails before it started is taken off its player (`_release_unstarted_audio_source`), which would otherwise go on showing a source that never played.
+- **Selection**: each stream of the source selects it on its plugin, with a token of its own (`on_source_selected`), and unselects it when it ends (`on_source_unselected`). Every stream opens the source in one place (`_open_audio_source_stream`, which returns an `AudioSourceStream`): it selects the source, claims its session, resolves its stream details and publishes what the source does to its audio. On the source route and as live HLS the plugin is told the owner of the source as the player, as the url's player can be a protocol bridge that is gone by the time the plugin uses its id; for a raw PCM consumer it is told that consumer. A refusal is logged with the protocol that asked for the stream. A probe (`HEAD`) is answered without the plugin. A request the plugin refuses, for a source it reports gone, or of a session that no longer plays gets a `404`, so the renderer gives up instead of retrying as it would on a `500`; any other failure to open the source gets a `404` as well, with one error line. A source whose stream fails before it started is taken off its player (`_release_unstarted_audio_source`), which would otherwise go on showing a source that never played. On the source route a stream has started once its response is prepared.
 - **The end of a stream**: a newer request takes the source over, and the stream before it ends. A stream also ends when the source stops, and on the source route when its encode fails or the player closes the connection. While the source is silent, the route checks every second whether the source stopped or the player left.
-- **Its audio**: it has no buffer, no volume normalization and no crossfade, and plays in the format of the source, at a sample rate the player takes (`_select_audio_source_pcm_format`). The source route applies the DSP of the player, starts with the silence of the head start of its protocol and adds silence again when the audio falls behind (`PlayerProtocol.live_stream_head_start`), and sends a WAV without ffmpeg when the player takes the PCM of the source unchanged. Its pacing is described in [Pacing](#pacing).
+- **Its audio**: it has no buffer, no volume normalization and no crossfade, and plays in the format of the source, at a sample rate the player takes (`_select_audio_source_pcm_format`). The source route applies the DSP of the player, starts with the silence of the head start of its protocol and adds silence again when the audio falls behind (`PlayerProtocol.live_stream_head_start`), and sends the PCM of the source without ffmpeg when the player takes it unchanged: as a WAV, or raw for a player that does not read a WAV header. Its pacing is described in [Pacing](#pacing).
+- **Play times**: a source can know when each part of its audio has to be heard, as the AirPlay Receiver gets it from the sending device. Its plugin says so with `gives_play_times` and returns the times of an open stream from `get_audio_source_timing()`, as a `LiveTiming` (`helpers/live_timing.py`) that maps a position in the stream to a play time.
+  - A player whose protocol has `follows_source_play_times` (see [Players by Trait](#players-by-trait)) asks for them and plays the audio at those times. `LiveTimeline` (`helpers/live_timeline.py`) decides where each part of the audio goes and how the difference between the two clocks is made up for. Any other player plays the audio as it arrives.
+  - While the plugin sends nothing, the stream is kept going with silence (`audio_source_silence_keepalive`). That silence takes up positions in the stream but has no play time, so each piece is reported to the plugin with `on_audio_source_silence()`: the stream it went into, how many frames the plugin had sent before it and how many frames of silence follow. The plugin adds it to its `LiveTiming`. Without that, everything after the gap would play at the wrong time.
 
 ## Stream Source Selection
 
@@ -245,18 +252,18 @@ A library track often has several copies: a local file, the same track on one or
   - The search runs when an item's stream details are resolved, in practice the first time: for the item playback starts on that delays its start, for the items after it that is the next-track preparation, while the item before it plays.
   - A reselection around a source at its stream limit does not search for a better copy.
 - A match is stored as an unclaimed mapping, so a playback-time match never merges library items; a match of unknown quality is only stored, as it can not be judged against the threshold, and later plays learn its quality.
-- A track no service has keeps the chosen copy, and a service without a match is not searched for that track again for a week (a `mass.cache` entry, which every search for a copy writes and honours, keyed on the track's database id for a library track and on its uri for any other track).
+- A track no service has keeps the chosen copy, and a service without a playable match is not searched for that track again for a week (a `mass.cache` entry, which every search for a copy writes and honours, keyed on the track's database id for a library track and on its uri for any other track).
 
-**No playable copy.** A track without candidates whose own sources list every copy as unplayable (every mapping flagged unavailable, as a playlist entry its service only lists) is searched for on the other streaming services the playback user may use, with the same strict match, up to the first match and within one `UNPLAYABLE_TRACK_MATCH_TIMEOUT` for the whole search.
+**No playable copy.** A track without candidates whose own sources list every copy as unplayable (every mapping flagged unavailable, as a playlist entry its service only lists) is searched for on the other streaming services the playback user may use, with the same strict match, up to the first playable match and within one `UNPLAYABLE_TRACK_MATCH_TIMEOUT` for the whole search.
 
 - While the provider proxy is active and library items are linked through MusicBrainz (the metadata setting `link_providers_via_musicbrainz`), the recording MusicBrainz links the track to is looked up in the proxy's aggregate first, never at the mirror, so the wait gains no MusicBrainz request, and within half of the search's time, so the search keeps time of its own. A service the recording links to is asked for that track, which is taken when the strict match holds; the services without such a track are searched. A linked track that is not the track, or can not be fetched, leaves its service to the search and is not remembered as a miss. The other searches for a copy have half the time and skip this step, as the aggregate may take up to five seconds.
 - A service is searched even while it has no free stream slot, as the copy found waits for a slot like any other.
 - A track whose copy is merely unreachable, its provider not loaded, is not searched, and neither is any track on a reselection around a source at its stream limit.
 - The match is stored so a later play finds it without a search: on a library track as an unclaimed mapping, on any other track on a database row made from the track as its service lists it, with the match as an unclaimed mapping (`MediaControllerBase.store_found_copies`).
   - That row stays out of the user's library (no `in_library` flag is set for it and creating it signals no media item event; adding the match signals the usual update), and the queue finds it through the track's own mapping when it loads the track again.
-- A service without a match is remembered as above, and the queue leaves such a playlist entry out once every service it would be searched on had no match (see the player queues README).
+- A service without a playable match is remembered as above, and the queue leaves such a playlist entry out once every service it would be searched on had none (see the player queues README).
 
-**Every copy at its stream limit.** When every known copy of a track is at its stream limit while its audio is fetched for playback, `get_audio_buffer()` searches the other streaming services the playback user may use once: only those that can start a stream right now, up to the first match, and within `STREAM_SLOT_MATCH_TIMEOUT` or what is left of the wait for a slot, whichever is shorter. A service without a match is remembered as above, and a match on a library track is stored as an unclaimed mapping. The preparation of the next track does not search.
+**Every copy at its stream limit.** When every known copy of a track is at its stream limit while its audio is fetched for playback, `get_audio_buffer()` searches the other streaming services the playback user may use once: only those that can start a stream right now, up to the first playable match, and within `STREAM_SLOT_MATCH_TIMEOUT` or what is left of the wait for a slot, whichever is shorter. A service without a playable match is remembered as above, and a match on a library track is stored as an unclaimed mapping. The preparation of the next track does not search.
 
 Accounts set to step in when a closer one is busy are ranked apart and follow all other candidates, so they only serve a stream that none of those can.
 
@@ -294,7 +301,7 @@ A live source skips the buffer and the steps up to the encode: `get_audio_source
 
 The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`.
 
-A stream is asked for under the id of a protocol (or a player), and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none.
+In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: two roles, also when one queue id fills both. A stream is asked for under the id of a protocol, a player or a queue, and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A queue's id stands for the own protocol of the queue's player, whichever output the player has selected. A Sonos speaker names the queue's id in the items of a cloud load of its own queue or of a group's queue, so those of a group's queue follow a change of its leader; a stream over its stream url names the speaker.
 
 Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start by one rule, which `resolve_stream_url` and `get_stream` both apply. The playback method setting of the protocol decides: `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A radio station or a live source never plays in flow mode.
 
@@ -321,6 +328,7 @@ A protocol declares what it plays in one list, `PlayerProtocol.playable_formats`
 - The playback quality levels of the protocol are the levels of those codecs (`playback_quality_codecs`).
 - The sample rate and bit depth a stream is encoded in come from the formats of its codec, which `get_output_format` reads through `get_supported_sample_rates(codec)`. A protocol can play one codec in fewer sample rates or bit depths than another: a Sonos speaker takes WAV in 16 bit and FLAC in up to 24 bit. Audio with more bits than the codec takes on that player is brought down when it is encoded, with dither where it ends at 16 bit (`get_ffmpeg_resample_filter`).
 - Unless a protocol declares its sample rates (`declares_supported_sample_rates`), the sample rates setting of its player narrows the formats of every codec.
+- A player that is told the PCM format over its own protocol, such as a slimproto player, plays the header of a WAV stream as audio (`reads_wav_header`). It gets WAV as raw PCM without a header, and the Content-Type of the stream states its sample rate, bit depth and channels.
 - An entry can also name the ways the player takes a stream in its codec (`PlayableFormat.deliveries`): a stream without a length, a file, or an HLS stream, see below. Ways it names are the only ones: a Sonos S2 speaker that names HLS for FLAC gets FLAC in no other way.
 - Where a stream can only go out in a way the player does not take its codec in, it goes out in the uncompressed level of the player instead (`PlayerProtocol.deliverable_codec`). That is only the stream of a universal group, which is one response without a length: a Sonos member set to FLAC gets it as WAV.
 
@@ -335,53 +343,63 @@ The routes keep a few records of the requests they serve, each for the playback 
 - The open requests of a queue, for an item and for the flow stream (`_open_streams`). They tell which items its players still fetch (`requested_item_ids()`), which sources a player left behind when it asks for another track (see [Buffer Lifecycle](#buffer-lifecycle)), and whether a player that dropped its stream asked for it again (below). When the queue moves on to another session, `close_superseded_streams()` aborts the open responses of the old one: some players (Sonos) sit out their old stream before they load the new session, and a response blocked in a write never notices that its session is gone.
 - The items whose requests ended since the player last asked for another one (`_ended_item_streams`), whose sources that next request releases, and the items whose audio went out to a player in full (`served_to_end()`).
 - What the first request settled for an item: whether its source counts as lossy and how it goes out, see above and [A Track as a File](#a-track-as-a-file).
-- Per player, the flow stream it got last and the bytes sent of it (`_flow_bytes_sent`).
+- Per player, the flow or radio stream it got last and the bytes sent of it (`_stream_bytes_sent`).
 
 `QueueStreamRequests` (`queue_stream_requests.py`) keeps these records, apart from what the first request settled for an item, which `ItemDelivery` keeps.
 
-A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. When it asked for none and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
+A player can close a stream that does not end by itself: the flow stream before it went out to its end, or the stream of a radio station. Unless the player was stopped or the queue moved on to another session, the player then has `LOST_STREAM_GRACE` seconds to ask for a stream of the session again. A polled player is polled first, and gets `LOST_STREAM_POLL_SETTLE` seconds more to report what that poll found. The player protocol can prevent a restart by returning `False` from `can_restart_lost_stream()`. The default allows it. HEOS refreshes its current source and allows a restart only when it reports local music, which includes Music Assistant's URL stream. If the check fails, the queue does not restart. When the player asked for no stream and still plays the queue, the queue restarts where it plays now, a radio station only while it is still the current item (`restart_lost_flow_stream()`, once per session and at most `LOST_FLOW_RESTART_LIMIT` times within `LOST_FLOW_RESTART_WINDOW` seconds).
 
-- A player that asks to continue a flow stream after the bytes it holds (a `Range` request, as a Cast receiver sends after it lost the connection) gets a `416`, and the queue restarts: a new stream can not continue the old one.
+- A player that asks to continue the flow stream or the stream of a radio station after the bytes it holds (a `Range` request) gets a `416`, and the queue restarts: a new stream can not continue the old one. A Cast receiver sends such a request after it lost the connection; an Android player (such as Fully Kiosk) sends one when it reopens a radio station, and gives up on a `200`.
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
+- So does a GET for a radio item whose audio already went out to a player in full in the session (`served_to_end()`), such as a station whose source ended, other than for a part of an HLS stream. The queue then moves past the item (`move_past_ended_item()`): a player that opens its stream again would replay it over and over.
 - A Cast receiver that reports a playback error has its queue restart the flow stream through `restart_lost_stream()`.
 
 ### Titles in the Stream
 
-A stream can carry the title of what it plays as ICY metadata, framed into its audio (`_IcyFraming`), when the player asks for it (`Icy-MetaData: 1`). The title is the one shown for the item the stream plays now, not for the item that is being buffered.
+A stream without an end plays more than one title, so it can carry the title of what it plays now as ICY metadata, framed into its audio (`_IcyFraming`). It does when the player asks for it (`Icy-MetaData: 1`) and the ICY metadata setting of its protocol (`PlayerProtocol.icy_metadata`) is on: basic for the title, full for the image too. That one setting counts for each of these streams:
 
-- The flow stream carries them as the ICY metadata setting of the protocol says: disabled (the default), basic, or full, with the image of the item.
-- The stream of a radio station carries them for a player that shows them (`PlayerProtocol.shows_stream_titles`), whatever that setting says.
-- Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
+- The flow stream, with the title shown for the item the stream plays now, not for the item that is being buffered.
+- The stream of a radio station.
+- The stream of a live source, with the title its plugin reports for what it plays now (`AudioSourceSession.stream_metadata`), or the name of the source until it reports one.
+
+The setting is off by default, as some players that ask for the metadata handle it badly. `PlayerProtocol.default_icy_metadata` turns it on for a player that is known to show the titles, and leaves the setting out for one that never asks for them or gets them in another way.
+
+Any other stream carries none, and neither does a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)).
 
 ### The Length of a Stream
 
-An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
+An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a setting: a user can only try others for a while, see [Players by Trait](#players-by-trait):
 
-- A player that is built around files (`PlayerProtocol.fetches_files`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
+- A player that is built around files (`PlaybackQuirk.FETCHES_FILES`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
   - A player whose playable formats name HLS for a codec (for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist.
   - When it takes the codec only as HLS, everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below.
   - A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
-- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
+- A player that stops or loops the audio without a length (`PlaybackQuirk.REQUIRES_CONTENT_LENGTH`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
   - The flow stream, a live source and a single item declare 12 hours of audio (`DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
   - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
   - An announcement is rendered in full and sent with its real length, as is every part of an HLS stream.
 
 #### Players by Trait
 
-The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`.
+The traits are properties of a player's protocol (`PlayerProtocol`, `PlaybackQuirk`, `Delivery` and `PlayableFormat` in `models/player_protocol.py`), which each provider sets in its `player.py`. It declares the quirks of a player in `default_playback_quirks`, and the server reads them from `playback_quirks`.
+
+None of the quirks is a setting, as a user can not tell which ones a player needs. On the advice of a maintainer a user can try others in the troubleshooter of the player (under the problem that is not listed): the players controller keeps those in memory only (`override_playback_quirks`), `playback_quirks` returns them instead of the declared ones, and they are gone when the server restarts. What helps then goes into `default_playback_quirks` for that model.
 
 | Trait | What the player gets | Players |
 |-------|----------------------|---------|
-| `fetches_files` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
+| `PlaybackQuirk.FETCHES_FILES` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
 | `Delivery.HLS` in the `PlayableFormat.deliveries` of a codec | A track, a podcast episode or an audiobook in that codec as an HLS stream with its length | For FLAC only: Sonos S2 speakers, Bluesound players and Cast devices |
 | `Delivery.HLS` without `Delivery.STREAM` | Every stream without a length in that codec as a live HLS stream | For FLAC only: Sonos S2 speakers and Cast devices |
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
-| `requires_content_length` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
-| `requires_complete_files` | A file that keeps its declared size when its audio ends short | Cast devices, and Bluesound players, which drop the audio they hold when a body ends short |
+| `follows_source_play_times` | The play times of a live source that gives them, and its audio as early as the source can send it (see [Live Sources](#live-sources)) | AirPlay and Sendspin |
+| `keeps_live_source_reserve` | A live source at playback speed from its first audio on, without the half second that other players get at once (see [Pacing](#pacing)) | AirPlay |
+| `PlaybackQuirk.REQUIRES_CONTENT_LENGTH` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
+| `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
+| `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
-| `shows_stream_titles` | The titles of a radio station inside its stream (see [Titles in the Stream](#titles-in-the-stream)) | Sonos S2 speakers |
+| `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
 
 #### The Length of a Source
 
@@ -391,10 +409,11 @@ The traits are properties of a player's protocol (`PlayerProtocol`, `Delivery` a
 - A track gets the length an earlier stream measured: every stream that decodes a track from its start to its end keeps what it measured for a year, under the uri of the provider's item (`store_measured_duration` in `helpers/audio.py`). It is looked up while the source is opened and never waited for, and it stands over the length ffmpeg reads, which can be rounded to whole seconds or a little off.
 - Only a length ffmpeg reads that is more than `MEASURED_LENGTH_TOLERANCE_SECONDS` (in `source_length.py`) from the measured one stands over it: the audio behind the item is another then (a replaced file, another version of the track), and the stream that decodes it to its end replaces the measured length.
 - A stream that starts at a position its seek only lands near (a seek by byte offset, or one the source takes itself) gets neither the length ffmpeg reads nor a measured one: such a stream may hold more audio than the length of the whole item leaves from that position.
+- A source that ffmpeg loops (`-stream_loop` in its input args: an ambient sound, an HLS station) gets no length from ffmpeg, which reports the length of one pass of its input (`FFMpeg.parsed_duration` stays None).
 
 ### A Track as a File
 
-A player that is built around files (`PlayerProtocol.fetches_files`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
+A player that is built around files (`PlaybackQuirk.FETCHES_FILES`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. A podcast episode and an audiobook are served the same way, and what is said of a track below holds for them. The flow stream, a radio station and a live source are never a file.
 
 `ItemDelivery.item_delivery` (`delivery.py`) decides: an item goes out in the first way the player takes its codec in (`PlayerProtocol.deliveries_for`: the ways its playable formats name and only those, else a file for a player that fetches files, and a stream last) that the item can have, else as a stream without a length.
 
@@ -408,7 +427,7 @@ A file asks for a known duration, WAV or MP3 as output codec (the two whose size
 
 The choice is made once. What the first request for the audio of an item is answered with stands for the rest of the playback session of its queue: a duration that only becomes known while the item plays, or a setting that changes, does not turn the stream a player holds into a file, or its file into a stream. One thing is asked again at every request, because it is about the next play of an item within the same session: a track that comes around again with the mixes of its play before (see [A Track with Its Mixes](#a-track-with-its-mixes)) gets a stream, whatever it got before.
 
-Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then.
+Whoever asks before that request settles nothing. A probe (`HEAD`) is answered from what is known then, and settles neither how the item goes out nor the length of its file: a later probe gets the same answer, but the first request for the audio from the first byte declares the length again, from what is known by then. A first request for another part keeps the size the probe told, as the player counts on it.
 
 A provider that tells its player whether an item can be fetched in parts (`stream_url_serves_as_file`) gets the answer the request is expected to get. That answer checks the size of the file too, in the format the item will be sent in (`StreamsAudio.item_output_format`), and in the largest format the player takes for an item whose stream details are not loaded yet, so it can turn out too careful for an item that is not loaded.
 
@@ -422,7 +441,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### The Declared Length
 
-- The declared length is exact when the track was decoded to its end before the first request. Else, when the source of the track reports its length to a fraction of a second (`AudioBuffer.source_duration`, which the provider of a custom stream reported, an earlier stream measured, or ffmpeg read from a header), that length is declared with `PRECISE_LENGTH_MARGIN` on top, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one in whole seconds and none was measured, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
+- The declared length is exact when the track was decoded to its end before the first request for its audio. Else the length of its source is declared (`AudioBuffer.source_duration`): as it is when that length is exact (`AudioBuffer.source_duration_exact`: the provider of a custom stream reported it, or an earlier stream measured it), and with `PRECISE_LENGTH_MARGIN` on top when ffmpeg read it from a header to a fraction of a second, for the little more audio a source decodes to. It is the length of the audio that plays. The duration of the item and the one its provider gives (the stream details) can be those of another version of the song, as with a library item that has several, so they only count when they say there is more: when one of them is longer than rounding the source's length explains (by more than half a second), or when the source reports no length or one ffmpeg read in whole seconds, was not opened yet when the first request comes, or starts at a position its seek only lands near, the longest of the three plus a second is declared. More audio than declared is cut off, and logged with how much it is.
 - A podcast episode does not go by its listed duration. A feed lists an episode without the ads its host adds to every download, so the audio that plays can be minutes longer.
   - The stream of an episode takes the length ffmpeg reads from its source whenever that is longer than the listed one (`take_source_length` in `source_length.py`), also when ffmpeg estimated it. Such an estimate is the size of the file divided by the bit rate of its first frames: exact for audio at a constant bit rate, and kept in whole seconds.
   - An episode is only a file once its source told a length (`AudioBuffer.source_length_read`, or a length of its own in `AudioBuffer.source_duration`) or was read to its end. Until its source is open only the feed's duration is known, which is why the first request for its audio waits for the source, and a source without a size (a stream its provider pipes in, a server that sends no size) gives ffmpeg nothing to estimate from: such an episode keeps the stream without a length.
@@ -435,12 +454,16 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 #### Seeking
 
 - A file starts where its item starts. After a seek by Music Assistant that starts a new playback, and for a podcast episode or audiobook that goes on where it was left, it holds the rest of the item from that position, and that is all a player can seek in by itself. A seek by Music Assistant to a position the file holds goes to the player's own seek when its protocol can seek in what it plays now (`PlayerProtocol.can_seek_in_file`, `StreamsController.sent_in_parts`): the player asks for the part at that position, as for a seek of its own, and the playback session and the file stay (see the player queues README). An audiobook of several parts is one file: a request for a part of it reads the book from the position that belongs to the byte offset, which its stream finds in the part that holds it, by the durations its provider lists for the parts (`get_parts_from_position`).
+- A file or HLS stream keeps the position it starts at (`start_position`), and a part of it is read from there. The next play of a track that repeats itself loads while the play before it runs on, and moves the start of the stream details to that of the next play.
+  - A request for a file from its first byte (a GET or a probe) is looked up by the start of the stream details, as is the playlist of an HLS stream. Any other part of a file is of the play the player is in: it is looked up by the start the queue keeps of that play (`current_play_start`), then by any start of the item in the playback session (`KeptStreams.get` with `any_start`), and a file made for it starts there. Both plays have the same url, so a range of the next play before the player counts back from 0 would go to the file of the play before it: a Sonos speaker asks for the next file only once it has all of the current one, with one GET from its first byte, while a seek or a resume in the current one is a GET without a range followed by one range, so the ranges it asks in that time are of the play that runs.
+  - Every other part of an HLS stream names the start of its stream (`?start=`, which the playlist of a stream that starts further in adds to its init segment and its segments), and goes to that stream while it is kept. Otherwise it goes to the stream from the start of the stream details, as the playlist does: a stream is never made from a start a player names, which would get around the readrate pacing.
+  - A Sonos speaker reads the playlist of the play it is in again before it fetches the next track, and takes the segments it has not fetched yet for more of that play. So the Sonos provider puts the round of a repeat in each playlist url (`?round=`, 0 for the first play of the item in its load), and the playlist url of round 0 is looked up by the start the queue keeps of the play that runs, as a range of a file is. A later round, and a url that names no round (every other player), gets the playlist from the start of the stream details.
 
 #### When the Audio Ends Short
 
 - Audio that ends before the declared length ends the file in one of two ways.
   - For most players the body just ends; from then on the file has its real size, and a request at or past it gets a `416` with that size.
-  - A player that takes that answer as an error instead of as the end of the track (`PlayerProtocol.requires_complete_files`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
+  - A player that takes that answer as an error instead of as the end of the track (`PlaybackQuirk.REQUIRES_COMPLETE_FILES`, see [Players by Trait](#players-by-trait)) gets a file that keeps its declared size: the rest of the body is silence, and so is every later part at or past the end of the audio (`FileStream.audio_end`), which is answered without an encode.
     - `FileStream.silence` makes it from the offsets alone, so the same offset keeps giving the same bytes: zeros in a WAV file, and in an MP3 file the frames it has there, each a header as the encoder writes it for a frame of silence and no audio data. It starts where the encode really ended, so the size is exact whatever a resampler rounds.
   - Only a source that was read out for a player that stayed ends a file either way: an encode also ends when its audio is taken away, its player hangs up or the session is replaced, and then nothing is filled and no size is set.
   - A file that misses more than `MAX_FILL_SECONDS` of audio is not filled either and ends as it does for every other player: its item lists far more than the audio that plays has (a preview of a track), and ending early costs the player no more than the audio it still holds.
@@ -461,7 +484,7 @@ For a podcast episode whose source is not open yet that answer counts on a lengt
 
 #### A Player that Resumes by Itself
 
-- A GET for a file the player asked for before, of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
+- A GET for a file the player fetched before (a probe does not count), of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (see [Players by Trait](#players-by-trait)) reads its state back from the device then.
 - A stream without a length has no parts to ask for. A Sonos speaker that is told to play on at the speaker itself after a pause in such an item asks for the item again, and would go on to the next one. Its provider takes that second request (`on_queue_position_served`) as the sign to load the item again at the position the speaker reports, unless the item goes out as a live HLS stream that waits for the speaker (`StreamsController.pauses_in_place`): the speaker plays on in that by itself.
 
 #### A Track with Its Mixes
@@ -515,18 +538,18 @@ One encode runs for the stream, in fragmented MP4 as for VOD, and its fragments 
 - Pacing (see the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md)) is that of a stream without HLS: the head start of its kind (`STREAM_HEAD_START`, the flow stream that of a buffered source), rounded up to whole segments, then playback speed, by ffmpeg's readrate. An EVENT stream also runs no further than that head start past the newest segment a player asked for: while a player pauses, its encode waits, and after the pause it catches up no further than that again. A segment sent before is free to send again.
 - Kept in memory: the segments of the window, or those of the 30 seconds before the newest segment a player asked for (`KEPT_BEHIND_SECONDS`): a paused player resumes at the segment it paused in, and a Sonos speaker reads about 1 MB ahead of where it plays. A stream ends when its playback session is no longer the one of its queue, or of its live source, and when no player asked anything of it for `IDLE_TIMEOUT`, which outlasts the longest pause timeout of a queue. The stream of a live source ends after `LIVE_SOURCE_IDLE_TIMEOUT` (30 seconds) without a request instead: a player that plays it asks for the playlist every segment, and one that resumes gets a new stream, so a speaker stopped from its own app or gone from the network lets the source go within that time. The stream of a live source also ends when its player is stopped (`release_live_source_streams`), as no connection ends with that stop. An encode that ends, for good or on an error, ends the playlist (`#EXT-X-ENDLIST`), and the stream keeps its segments for the player that plays them out.
 - The stream holds what the request for a stream without HLS holds, for as long as it runs: the claim on its queue item, and the selection of a live source (`on_source_selected` once for the stream, not for every request of a part). It reports the item loaded and played to its end as a stream does.
-- A request for the playlist of an item or a live source after a player got its end is another play of it (a queue that repeats the item, a speaker that skips back to it, or a speaker that loads the source again), which gets a new stream. So is a request for the playlist of a live source whose stream ended for want of requests: a speaker that resumes a pause from its own app selects the source again, after a pause of any length. The flow stream is kept under the item it starts with, and a player that asks for it again after it ended gets the segments it still holds.
+- A request for the playlist of an item or a live source after a player got its end is another play of it (a queue that repeats the item, a speaker that skips back to it, or a speaker that loads the source again), which gets a new stream. So is a request for the playlist of a live source whose stream ended for want of requests: a speaker that resumes a pause from its own app selects the source again, after a pause of any length. The flow stream is kept under the item it starts with, and a player that asks for it again after it ended gets the segments it still holds. The stream of an item is kept under the item in its playback session, not under the position its stream details start at: that position moves while the item plays, with a fade into it and with the next play of an item that repeats itself.
 - A live source that plays on the player gets the silence of the head start of its protocol first (`PlayerProtocol.live_stream_head_start`), as its stream without HLS does.
 
 ### Pacing
 
 No stream of provider audio to a player leaves the server much faster than it plays. This is a guard of the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md): Music Assistant streams audio for listening, not for collecting, so pulling a catalogue takes as long as listening to it. The [rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/) say the same to provider authors. The pacing is deliberate and must stay: do not loosen it to fix slow buffering. Each way a stream goes out has a mechanism of its own, with its numbers in `constants.py`:
 
-- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead than its head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream.
+- **A stream without a length** (an item that goes out as neither a file nor HLS, the flow stream, a live source, a live HLS stream) is paced by ffmpeg's readrate (`output_pacing_args`). It hands over a head start at once and then runs at playback speed. After a stall of the server or of the player's reads it makes up the lag at twice playback speed, never further ahead of the time since it started than its head start: a player that paused without closing the stream holds the pause on top of the head start. The head start follows the kind of source (`PacingProfile`, `STREAM_HEAD_START`): 1 second for a live source, as what a player holds ahead of it is listening delay; 5 for a radio station, which hands its audio over as it is broadcast; 10 for any other source and for the flow stream. A single buffered track that goes out with the live DSP stage is paced by the server between its two processes instead, with the same head start and pace (see [Changing the DSP while a stream plays](#changing-the-dsp-while-a-stream-plays)).
 - The head start is the cushion a player holds at a start, at a track boundary and through a stall. Past it a stream goes at playback speed: a player that never stops reading (the flow stream) must not run ever further ahead, which some receivers do not survive. A live HLS stream rounds its head start up to whole segments (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)). The universal group and the MSX bridge pace the streams they serve with the same arguments.
 - **A file** is paced by its allowance (`FileStream.burst`). Audio the file never sent goes out no further ahead than its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus `ALLOWANCE_RATE` (1.1) seconds for every second since its first request. Audio it sent before is free, so a player that seeks back, resumes or takes over a group gets it at once. Each encode hands over its burst and then runs at playback speed by the same readrate. See [A Track as a File](#a-track-as-a-file).
 - **An HLS stream with a length** holds each request for a segment (`HlsStream.hold_seconds`); its encode has no readrate of its own. A segment never sent counts against the same allowance as a file. A segment also waits until it starts within `LEAD_CAP_SECONDS` (30 seconds) of where the player is estimated to play, so a player that asks for every listed segment at once keeps its allowance for a seek. See [A Track as HLS](#a-track-as-hls).
-- **A live source** gets the readrate of its kind when its stream is encoded (above). Raw PCM that the server reads from the source itself (from its provider, or from its named pipe when the stream reads the format it delivers) is first handed on at its own sample rate, after half a second (`LIVE_SOURCE_INPUT_BURST`, `realtime_pcm_pacer`), to ffmpeg or straight to the stream: that is all the pacing a WAV gets that passes the PCM of the source through unchanged. A producer that delivers faster than realtime (librespot's pipe backend) would otherwise fill every buffer behind it with audio, and a skip would lag. Where ffmpeg decodes a live source, it reads it with `-readrate` and the same burst on its input as well, which alone holds to playback speed what the pacer does not pace: a named pipe that ffmpeg reads itself, and a compressed stream.
+- **A live source** gets the readrate of its kind when its stream is encoded (above). A source that can deliver faster than it plays (librespot's pipe backend, a decoder) sets `needs_pacing` in its stream details, as it would otherwise fill every buffer behind it with audio, and a skip would lag. Raw PCM that the server reads from such a source itself (from its provider, or from its named pipe when the stream reads the format it delivers) is first handed on at its own sample rate, after half a second (`LIVE_SOURCE_INPUT_BURST`, `realtime_pcm_pacer`), to ffmpeg or straight to the stream: that is all the pacing a WAV gets that passes the PCM of the source through unchanged. Where ffmpeg decodes such a source, it reads it with `-readrate` and the same burst on its input as well, which alone holds to playback speed what the pacer does not pace: a named pipe that ffmpeg reads itself, and a compressed stream. A raw PCM consumer that keeps a reserve of its own (`PlayerProtocol.keeps_live_source_reserve`) gets no such half second, which it would keep as extra delay. A source that a sender pushes at playback pace (a receiver) leaves `needs_pacing` off: its sender holds it to playback speed already.
 
 The usage policy also limits how many sources run at once. Every source stream of a music provider holds one of its stream slots while it runs, also the probe of its format (`MusicProvider.acquire_stream_slot`). A streaming provider has five by default (`max_concurrent_streams`), lower where its service enforces less; a local source has no limit. A stream that finds no free slot waits for one, until a timeout when its caller sets one (`ProviderStreamLimitError`). The [player queues README](../player_queues/README.md) says which buffer gives its slot up, and when a slot stays reserved for a queue.
 
@@ -538,6 +561,8 @@ A provider declares the media types it is offered in `media_types` (tracks only 
 
 The nightly background scan only reads tracks of the local filesystem providers (`FILESYSTEM_PROVIDER_DOMAINS` in `music_assistant/constants.py`). On a streaming service it would pull whole tracks that nobody listens to, which the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) rules out: a track of a streaming service is only analysed from the audio its play fetches anyway. This limit is deliberate and must stay.
 
+A scan run stops when its time budget is spent, so a large library takes several nights. A multi-channel file is decoded to the stereo mix a stereo player plays, so the scan measures what a play of the track measures. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
+
 A live source (`MediaType.AUDIO_SOURCE`) has no buffer. `get_audio_source_stream()` hands its audio to `AudioAnalysisController.start_source_analysis()`, which offers it only to providers that declared `AUDIO_SOURCE`, and only when the source allows it (`AudioSource.allow_audio_analysis`, set by the plugin for a live input such as a line-in, unless the user disabled it in the settings of that input; off for what a streaming service delivers to a receiver). With no such provider nothing is started and the stream copies no audio. The session runs in realtime while the stream does and the source its session holds allows it (a plugin whose setting changes hands the session the rebuilt source with `AudioSourceSessions.refresh()`): audio is fed in one-second blocks without ever waiting, dropped beyond `LIVE_SOURCE_BACKLOG_SECONDS` while a provider falls behind, and a failure of the analysis switches it off for the rest of the stream instead of failing the stream. One worker owns the session from the providers' start to the end of the stream, and releases all of it at whatever stage it ends. Nothing of it is stored: no result, no failure, no place in the background scan.
 
 A radio station has one session, shared by every buffer that plays it: a later buffer of the station joins it, the reader goes on with another buffer when the one it reads ends, and skips ahead when it falls behind the played audio.
@@ -545,11 +570,11 @@ A radio station has one session, shared by every buffer that plays it: a later b
 A provider can report what plays in a live source or on a radio station with `AudioAnalysisProvider.report_stream_metadata()`, which `AudioAnalysisController.show_stream_metadata()` hands to the session. It returns whether the report is accepted; on False the provider stops recognising for that session. Reported metadata is display only and never stored. A recogniser returns quickly from `process_pcm_chunk` and recognises in a throttled task of its own (one sample every 30 to 60 seconds).
 
 - **Live source**: it is shown on the source's session (`AudioSourceSessions.show_analysis_metadata()`) while the owning plugin has reported nothing itself (`AudioSourceSession.stream_metadata_reported`), and only for the stream the analysis follows. It is withdrawn when the session ends or the reporting provider leaves it.
-- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork and the ICY title Music Assistant relays all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
+- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork, the ICY title Music Assistant relays and the lookup of the currently playing track (such as for the favorite button) all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
-- An item is measured while it plays unless its music provider supplied its loudness or volume normalization does not apply to it (`StreamsAudio.volume_normalization_applies()`): switched off for the queue, the Disabled method, or a source that levels the audio itself. Under Measured loudness an item without a value plays unadjusted and is measured, so its next play uses the value
+- An item is measured while it plays unless its music provider supplied its loudness or volume normalization does not apply to it (`StreamsAudio.volume_normalization_applies()`): switched off for the queue, the Disabled method, or a source that levels the audio itself. Under Measured loudness an item without a value plays unadjusted and is measured, so its next play uses the value. The same holds for a track played as part of an album without a value, so the album gets one
 - Stored as soon as 10 minutes are measured, or when an item played from its start ends cleanly. An episode or audiobook started anywhere else is stored only once 10 minutes are measured: any 10 minutes of spoken word or a station tell its loudness about as well as the whole
 - A radio station is measured again on every play, and each 10-minute measurement replaces the stored one: what a station sends changes from day to day
 - A ReplayGain tag (`write_replaygain_tags`) is written only once a play has read the file to its end. A long file whose play is stopped or seeked away after the measurement was stored keeps its measurement but gets no tag, as a stored measurement is not taken again
@@ -569,14 +594,19 @@ A provider can report what plays in a live source or on a radio station with `Au
 - Under Automatic a radio station counts as an item without a value of its own: what an earlier play measured is not put in its stream details but is its first estimate, so the station plays at a gain from it and the measurement of this play can correct that. Measured loudness and Fallback fixed gain apply a station's stored value as its own
 - That gain is an `ItemGain` (`item_gain.py`): a function of the position in the item, kept in `ItemGains` keyed on the item's stream details. Every stream of the item gets the same gain at the same position: a seek, a resume, another reader of the same item, a part of a file read again, the fade into a track and its own audio after the fade. It ends with the stream details: when they are replaced (expired, or another copy of the item chosen), the next stream chooses a gain again, from what is known by then. A station's rolling buffer counts positions from its own start, so a new one plays on at the gain the station reached
 - The gain may get one slow correction while the item plays (`NORMALIZATION_CORRECTION_RATE_DB` per second), always from the first second no reader has had yet, so audio once sent never changes: either way once the whole item (or its first 10 minutes; for an episode or audiobook resumed anywhere, any 10 minutes, which tell spoken word about as well as the whole) is measured; for music down only, once a minute of it measures more than `NORMALIZATION_CORRECTION_MIN_DB` louder than the estimate (a running measurement reads low early on and would turn quiet intros up); for a station, an episode or an audiobook either way after 45 seconds beyond that margin. The running value comes from the loudness provider (`AudioAnalysisProvider.running_loudness()`), read from ebur128's frame log, of which only the latest value is kept. A correction goes to the gain the measurement asks for, up or down. A correction that would change nothing does not use up the one correction
-- `GainStage` applies the gain to each whole second it reads from the buffer, before a seek trims it, and hands 32-bit float PCM on to the filters. It is checked for a correction before each second. An item with a loudness value of its own keeps the static `volume=` filter
+- `GainStage` applies the gain to each whole second it reads from the buffer, before a seek trims it, and hands 32-bit float PCM on to the filters. It is checked for a correction before each second. An item with a loudness value of its own and a track of an album keep the static `volume=` filter
 - Fixed gain and the fallback of Fallback fixed gain read `volume_normalization_fixed_gain_radio` for radio and `volume_normalization_fixed_gain_tracks` for everything else
-- A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), and so is every stream of an item on an estimate, whose gain can still be corrected upwards; unless the player's DSP runs and owns the limiting. The limiter leaves audio under its ceiling untouched
+- A track played as part of an album (`StreamDetails.prefer_album_loudness`, set by the queue: played from an album, not picked by a mix, not repeated on its own) plays at the loudness of the whole album (`loudness_album`) once that is known: under every method but Disabled and Fixed gain that value is its measurement, also when the track has no value of its own. It comes from tags or the music provider, or else from the stored values of the tracks the queue plays of the album: the run of queue items around the track that play as part of the same album (a mixed-in item or another album ends it, an album enqueued twice in a row counts once), so the lookup makes no call to the music provider. `AudioAnalysisController.get_album_loudness()` reads their values in a few batched queries on the unique index, per track the value from tags or the provider over the measured one, and `album_loudness_from_tracks()` takes their mean energy weighted by duration. That comes within about 0.1 dB (median) of a measurement of the whole album, where a plain mean of the values can be several dB off. It needs tracks with a value covering `ALBUM_LOUDNESS_MIN_COVERAGE` (90%) of the playing time of that run, so an unplayable track, an interlude too short to measure or a silent hidden track does not keep the album from ever getting a value
+- That album value is worked out at each track start and never stored, so a new or deleted measurement needs no bookkeeping. It is looked up only when it would set the gain (not when normalization is off, under Disabled or Fixed gain, nor for an item that keeps the gain it started with), while the buffer gets ready, and waited for at most `LOUDNESS_ESTIMATE_WAIT_SECONDS` together with the estimate after that; a late or failed lookup plays the track as if the album had no value
+- Until the album has a value, every method plays all of its tracks alike, also a track that has a value of its own, so the album keeps its balance: Automatic at one estimated gain, Measured loudness unadjusted, and Fallback fixed gain at the fixed gain
+- That estimated gain comes from what is known when the first of its tracks starts: the other tracks of the album, else the track's own value, else other related audio, else the fixed gain. Every other track of the run takes it over from a track that has it (`StreamsAudio._get_album_run_gain()`), in whatever order they play, unless the target loudness was changed in between. It is never corrected, and an estimate never turns an album up: a correction would move the level within the album, and without one a quiet intro would make the whole album far too loud
+- A run plays on as it started: a track whose previous item in the run started playing without the album's value (`StreamsAudio` notes each album item whose stream starts, by its stream details) plays without it too, without reading the stored values. So the first play of an album, whose tracks are measured while it plays, does not switch to the album's value for its last tracks; the next play of the album, or its first track again (repeat), gets the value. An item skipped before it started does not count
+- A positive gain is followed by a limiter (`NORMALIZATION_LIMITER_CEILING_DB`), and so is every stream of an item whose gain can still be corrected upwards (one on an estimate that does not play as part of an album); unless the player's DSP runs and owns the limiting. The limiter leaves audio under its ceiling untouched
 
 **Known limits:**
 
 - Two queues that play the same unmeasured item at the same time share one analysis, whose final value reaches the stream details of only one of them; the other gets no correction from it
-- An item on an estimate always plays through the limiter, so on such a play its peaks above the ceiling are limited also when its gain ends between -2 and 0 dB
+- An item on an estimate, other than a track of an album, always plays through the limiter, so on such a play its peaks above the ceiling are limited also when its gain ends between -2 and 0 dB
 
 ### Smart Fades Analysis
 - Produced by the `smart_fades` audio analysis provider (`providers/smart_fades/`), for music tracks only (`MediaType.TRACK`): live through `AudioAnalysisController.start_analysis()` while a track streams, and by the background scan for local files
@@ -595,17 +625,19 @@ The crossfade mode of a queue comes from `StreamsController.get_crossfade_mode()
 
 An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless and gets its next item ahead of time, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
-A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails.
+A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
+
+Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the standard crossfade if any check fails.
 
 ### Planner Pipeline
 
-The planner reads only the two `AudioAnalysisData` rows and the length of the held-back tail, never audio. `SmartCrossFadePlanner.plan()` runs:
+The planner reads the two `AudioAnalysisData` rows and the available audio durations. Offline replays estimate the incoming window from the held tail and half the incoming track. `SmartCrossFadePlanner.plan()` runs the following steps.
 
 1. `build_transition_context()` computes the frozen `TransitionContext`: the outgoing anchor (energy mix-out point, folded with the kick die-out and snapped to a downbeat) and audible end, the tier and what made it a quick fade, vocal masks, kick runs, mastered fade and coda zones, and the segue facts. A quiet but audible outro is anchored at its audible end and planned like any other tail.
 2. The generators in `default_generators()` emit `CandidateSpec`s: bar ladders at several outgoing anchors and incoming entries, segue overlaps, filter outs and echo outs.
 3. `CandidateFactory.build()` times each spec into a `Candidate`, a `TransitionPlan` (anchor, overlap, entry trim, tempo ramp) plus `PlanMetrics` (audible trim, vocal collision, kick clash), or drops it as infeasible.
-4. `CandidateSelector` scores every candidate against every policy in `default_policies()` and picks the lowest total penalty among the survivors, under the style rules below. Every policy runs on every candidate, so the VERBOSE scoreboard is complete.
-5. `PlanAssembler.finalize()` adds the EQ handover to the winner only.
+4. `CandidateSelector` scores every candidate against every policy in `default_policies()`. The cue and the entire overlap must fit the available incoming audio. The lowest total penalty among the survivors sets the style and tier under the rules below. The selector then compares the timing of eligible alternatives within that choice.
+5. `PlanAssembler.finalize()` adds the EQ handover to the winner only. It can adapt the winning blend or segue to the last kick or an exposed vocal line.
 
 `SmartCrossFade.build()` then hands the plan to `TransitionRenderer` for the filter chain and `CrossfadeTimingInfo`.
 
@@ -615,13 +647,20 @@ When every candidate is rejected, or no blend or cut survives, a rescue pass tri
 
 The plan's `TransitionStyle` says how it is timed and rendered. `TransitionContext.preferred_style` is `BLEND` for a beatmatchable tier and `SEGUE` for every other pair, and `OverlapPreferencePolicy` penalizes the other styles.
 
-- `BLEND`: the beatmatched blend, on tier `FULL_BLEND` or `TEMPO_BLEND`. A pair is beatmatchable with the same meter, a BPM gap of at most 6 % and at least 8 regular downbeats before the anchor; above a 3 % gap the incoming track must also open on its beat, with a kick in one of its first two bars. `FULL_BLEND` also needs compatible keys, RMS data and 4/4. 8 bars, 16 on a full blend between two near-instrumental decks, with a bass, mid and high EQ handover. The outgoing track ramps its tempo (rubberband, at most 6 %) before the overlap, over at least 10 seconds and at most about 0.3 % per second; `_drop_unneeded_stretch()` ships the blend unstretched when a deck has no kick in the overlap. A segue never replaces a surviving blend.
-- `SEGUE`: an unsynced overlap where the outgoing track has gone quiet. The quiet tail runs from the last bar-smoothed point at or above -8 dB of the track's sustained level to the audible end, the quiet head from the incoming start to its first rise to that level. The overlap is their sum, capped at 15 seconds and the room, and shrinks in steps down to the cut's length (at least 2 seconds) for the clash checks to choose from; quiet material shorter than that gives no segue. Within the quiet material a side that is already quiet plays as recorded (`nofade`) and a loud side fades equal-power; a longer overlap fades both sides. A segue that fades both sides keeps the EQ handover. A segue replaces a cut only when it lasts at least as long.
+- `BLEND`: the beatmatched blend, on tier `FULL_BLEND` or `TEMPO_BLEND`. A pair is beatmatchable with the same meter, a BPM gap of at most 6 % and at least 8 regular downbeats before the anchor; above a 3 % gap the incoming track must also open on its beat, with a kick in one of its first two bars. `FULL_BLEND` also needs compatible keys, RMS data and 4/4. Up to 8 bars, 16 on a full blend between two near-instrumental decks, with a bass, mid and high EQ handover. The outgoing track ramps its tempo (rubberband, at most 6 %) before the overlap, over at least 10 seconds and at most about 0.3 % per second; `_drop_unneeded_stretch()` ships the blend unstretched when a deck has no kick in the overlap. A segue never replaces a surviving blend.
+- `SEGUE`: an unsynced overlap where the outgoing track has gone quiet. The quiet tail runs from the last bar-smoothed point at or above -8 dB of the track's sustained level to the audible end, the quiet head from the incoming start to its first rise to that level. The overlap is their sum, capped at 15 seconds and the room, and shrinks in steps down to the cut's length (at least 2 seconds) for the selector to choose from; quiet material shorter than that gives no segue. Within the quiet material a side that is already quiet plays as recorded (`nofade`) and a loud side fades equal-power; a longer overlap fades both sides. A segue that fades both sides keeps the EQ handover. A segue replaces a cut only when it lasts at least as long.
 - `FILTER_OUT`: 4 or 2 outgoing bars (2 across meters) under a high-pass that sweeps from 20 to 600 Hz along with the volume fade, so the outgoing kick drops out. It suits a pair in the same meter up to a 20 % BPM gap.
 - `ECHO_OUT`: the outgoing dry signal stops on a downbeat, the beat before it repeats as four decaying taps at the outgoing tempo, and the incoming track starts at full level on its first downbeat. The mix runs through a -0.5 dB limiter. It suits a BPM gap above 20 % or a pair across meters.
 - `CUT`: an unsynced volume fade without EQ: 4 bars up to a 12 % BPM gap, 2 bars up to 20 %, 1 bar beyond, at most 2 bars across meters.
 
 A dressed style (`FILTER_OUT`, `ECHO_OUT`) replaces a winning cut whose kicks overlap for more than one beat, and wins on its own only in the rescue pass. The style that suits the gap (`TransitionContext.dressed_style`) wins when one survives, the other is the fallback.
+
+The assembler can make two changes without moving either cue or changing the duration.
+
+- `BASS_BLEND` releases the incoming bass shelf as the last outgoing kick ends. It needs at least two beats for the release, a gap of at least one beat before the planned swap and at least 6 dB of remaining attenuation. The incoming kick must run continuously from one beat before the exit through the swap. The other EQ schedules stay in place.
+- `VOCAL_SEGUE` keeps a lone opening or closing line audible for more of a segue. Only one side fades, over at least two bars of the singing deck and within the quiet material. When more than half a second of singing sits in the low-gain third, a cube-root curve lifts that side. The other side plays at recorded level and must have no competing line through the lifted part.
+
+Blends and segues can add two loud peaks, even with equal-power curves. The effective ceiling eases from full scale to -0.5 dB around the overlap and returns to full scale before solo playback. Paired gain ramps around a fixed limiter keep quieter audio within 0.01 dB of its original level. For tempo ramps that start at normal speed for at least half a second, the renderer plays the first 100 ms directly while Rubber Band warms up on the same samples.
 
 ### Clash Checks
 
@@ -630,11 +669,31 @@ Both checks only count what plays on both decks at once, so a voice or a kick on
 - Vocals (`VocalCollisionPolicy`): rejects 2 seconds or more of overlapping vocals, or 0.35 seconds or more weighted by the fade's simultaneous gain (`4p(1-p)`), and penalizes less. It abstains when both decks read as singing throughout (`vocal_collision_reliable`), and such a pair gets no segue.
 - Drums (`RhythmClashPolicy`): a bar carries a kick when its stored low band (20 to 120 Hz) reaches half the track's reference. It judges segues and dressed styles only, rejecting more than 2 bars of overlapping kicks, weighted the same way, and penalizing less. A blend beatmatches its kicks, and a clashing cut gives way to a dressed style at selection.
 
-Within its steps, the clash checks decide how long a segue runs. A segue may also run up to 15 seconds over loud material when neither deck sings near the boundary (vocal data required on both) and at least one of them has almost no kick there (`_beatless_long_qualifies()`).
+A segue may also run up to 15 seconds over loud material when neither deck sings near the boundary (vocal data required on both) and at least one of them has almost no kick there (`_beatless_long_qualifies()`).
+
+### Choosing the Overlap
+
+A longer overlap usually wins. With energy data on both tracks, `overlap_penalty()` weighs that preference against the music lost or obscured in the transition.
+
+- Distant keys can shorten a blend with more than four loud bars together, or a segue with more than two. The quiet intro and outro do not count. A missing key carries no penalty.
+- An instrumental passage can keep its length when the cues stay put. An eight-bar blend at a steady tempo needs aligned, active bars with bass on both decks, a strong drum part on at least one deck in every bar and no prominent midrange phrase. A segue with little or no kick on one side can start under the last sustained beat if the shorter fade would miss it. The outgoing bass must outweigh either lead range and the incoming rise must follow the outgoing drop.
+- When the keys disagree, the planner also checks for a drum intro or outro across eight bars. It compares downbeats at playback speed, including the final tempo adjustment. Both tracks need sustained bass and little midrange after the first bar. One side must have no detected singing, strong bass with treble in at least six bars and a bass pulse whose attack repeats with the beat. A bassline alone is insufficient. This only removes the key penalty. Incoming vocals keep the normal key check, and trim and vocal costs still apply.
+- A filter out can use two bars when the longer sweep still leaves both kicks audible together. On a sweep of eight seconds or less, a lone closing line can keep the longer sweep when the singer would still be present in the shorter one. The line needs room if it ends before the handover or the incoming track would still be quiet at half gain. When both tracks have active bass on most bars and active treble on at least half, the usual clash score decides.
+- On blends, cuts and filter outs, the selector counts vocals below half gain while the other track can mask them. It leaves out the quiet intro, the time before the incoming music builds and the time after the outgoing music falls away. A cue past the quiet intro can skip a phrase that carries into the louder music. Those skipped seconds, including the quiet pickup, cost twice as much as seconds at low gain. A mastered fade that plays as recorded gets no extra fade penalty.
+
+The alternative must survive the same checks, keep the tempo treatment and avoid increasing vocal or kick clashes. It must cover the incoming build as far as the original did, up to the earlier of the sustained rise or the groove, and leave room for the quiet intro.
+
+An earlier handover can expose a pause after a loud first note, even at the same fade length. From the last third of the proposed fade through the original handover, a full bar below -12 dB relative to the incoming track's sustained level counts as a pause. The selector keeps music under it. If the incoming music is quiet in the last third, the selector also checks that it has reached its sustained rise and avoids moving the handover from an audible bar into a quiet one.
+
+A blend or cut keeps the groove within a bar of the handover if the original reached that far. A blend also compares the incoming bar around each possible handover. Below the track's sustained level, the earlier bar needs at least 70% of the original bar's average RMS level. A louder peak at the original handover cannot rule out an earlier bar already at the sustained level.
+
+A segue leaves room for the outgoing quiet tail after the incoming build. Without a detected groove it allows up to twice the quiet intro to reach the sustained rise.
+
+A blend or cut can keep another bar of the outgoing song by ending on a nearby later downbeat with the same incoming cue. A cut or filter out can start the incoming song earlier to keep an opening phrase. If the chosen cue would skip more than half a second of singing, the selector can also try the untrimmed opening at the same duration and exit. It scores that candidate against all the same policies. A line that stays audible across the handover can carry the intro before the groove arrives. A tie keeps the initial choice.
 
 ### Logging and Replay
 
-With the streams setting `smart_fades_log_level` at DEBUG, the planner logs one `planned transition:` line per boundary: style, tier, quick fade trigger (meter, tempo, beat grid or intro), strategy, winning generator, bars, overlap, BPM gap, whether a blend stretches, and a reason for a segue (quiet tail and head, curves, which deck sings and kicks) or a dressed style (the kick clash of the cut it replaced). VERBOSE adds the context line and the full per-candidate scoreboard.
+With the streams setting `smart_fades_log_level` at DEBUG, the planner logs one `planned transition:` line per boundary: style, tier, quick fade trigger (meter, tempo, beat grid or intro), strategy, winning generator, bars, overlap, BPM gap, whether a blend stretches, and a reason for a segue (quiet tail and head, curves, which deck sings and kicks) or a dressed style (the kick clash of the cut it replaced). VERBOSE adds the context line, the full per-candidate scoreboard and the adjusted totals when the overlap changes.
 
 `scripts/smart_fades_replay.py` plans random track pairs from copies of a server's `audio_analysis.db` and `library.db` without playing anything, and writes `pairs.csv` and `summary.txt` (tiers, styles, overlap lengths, quick fade triggers, vocal and drum overlap, music style). To measure a planner change, run it on both sides with the same databases, seed and `--buffer`; `--code` loads `music_assistant` from another checkout. It reads analysis data and library metadata only, never audio.
 
@@ -664,6 +723,678 @@ audio stream:
 - Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
+
+## Multi-channel Streams
+
+A stream has one of three widths: stereo, 5.1 (six channels) or 7.1 (eight channels,
+`MULTI_CHANNEL_LAYOUTS`). There is no other width: a source of four channels plays in a 5.1
+stream on a player that takes one, and is folded to stereo on every other player.
+
+**Which width a stream gets** is answered in one place, `StreamsAudio.stream_channel_count()`
+(`queue_item_channel_count()` for a queue item). It is more than two only when all of this holds:
+
+- the output channels setting of the protocol that renders the audio asks for 5.1 or 7.1.
+  For a queue item that is the protocol a play request picks
+  (`PlayerController.get_next_play_protocol()`): the output of the session that plays or is
+  paused, else the one a fresh start selects, so audio prepared ahead of a start has the
+  layout the start plays;
+- the playable formats of that protocol list that channel count for the codec the stream goes
+  out in. A layout the codec is not listed in gives stereo, never the next smaller layout;
+- the protocol plays alone at this moment: a group, a player that leads other players right
+  now and a player that plays along with another one or in a group get stereo. Whether the
+  protocol can sync other players plays no part.
+
+**The members of a player** so decide the width of the streams it starts: a player that is
+set to 5.1 or 7.1 gets stereo for a stream that starts while a member plays along, and its
+layout again for one that starts after the last member left. A change of width alone never
+restarts a stream: a stream keeps the width it started with, and the next start (a play, a
+seek, a next or previous track by command, a resume after a stop) takes the width the player
+gets by then. A player with DSP that its protocol cannot keep per device in a group restarts
+playback on a change of members for that reason, and that start has the width the members
+give. One playback session can so hold two widths:
+
+- a flow stream plays on in its width. The audio of an item is read in the width its player
+  gets at that moment, and converted where the stream reads it: after a member joined a 5.1
+  stream, a 5.1 file that follows fills the front pair, folded to stereo. An item the stream
+  already reads ahead for a crossfade keeps the layout it is read in;
+- the stream of a next track that a player takes ahead of time has the width of its own
+  start, which can differ from that of the track before it. Two tracks of different widths
+  play gapless without a crossfade: a crossfade is mixed in one layout, and what follows its
+  overlap is the start of the next stream.
+
+Two limits are accepted. On a protocol whose members share one stream, a member that joins a
+player playing 5.1 or 7.1 gets that stream until the leader's next start: no protocol with a
+shared stream lists 5.1 or 7.1, and a protocol that converts per member is not affected. And a
+player whose last member left plays stereo until its next start.
+
+**A protocol that pulls its audio** as raw PCM (`StreamsController.get_stream()`) and converts
+it for each of its players itself picks the channel count of every pull, and says so in
+`PlayerProtocol.pull_channel_count()`: for a source of a given channel count, and without one
+for the most channels it pulls any source in. The core asks it in two places only, where it
+has to know the width of a pull before the pull is made: `queue_item_channel_count()`, so the
+buffer of an item holds what the pull reads, and the width check ahead of a crossfade in a
+stream that is pulled, so two items are mixed only when both are pulled in the same count and
+play gapless otherwise. Sendspin is such a protocol: while a member of a group has a 5.1 or
+7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
+in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see
+the Sendspin provider README). `stream_channel_count()` and the selection of formats and
+sample rates never ask it: the players of such a protocol keep the formats they have
+without it.
+
+The buffer, the PCM format of an item, of a flow stream and of a live source, the output
+format and the announcement route all ask `stream_channel_count()`. What a stream sends to its
+player has one layout from its start to its end, whatever its sources and their buffers hold.
+The sample rates of such a stream come from the playable formats that list the layout. Every
+item of the stream plays in the layout, so a mixed queue never changes format:
+
+| Source | In a 5.1 stream | In a 7.1 stream |
+|---|---|---|
+| Mono | On front left and right, at its own level (see stereo upmix below) | The same |
+| Stereo | On front left and right (see stereo upmix below) | The same |
+| Four channels (quad) | Its own channels, centre and LFE silent | The same, its second pair on the surround speakers, the rear pair silent too |
+| 5.1 | As it is | Its own channels, the surround pair on the surround speakers, the rear pair silent |
+| 7.1 | Folded: its fronts, centre, LFE and side pair play 4.65 dB lower, the side pair as the surround pair, and each rear channel joins the surround channel of its side at -7.66 dB, so the sum can not clip | As it is |
+
+**The surround pair** of a source of up to six channels plays on the surround speakers of 7.1,
+the side pair `SL`/`SR`, whatever name its file gives that pair; the rear pair `BL`/`BR` exists
+in 7.1 only. FFmpeg matches channels by their names, and the pair of a 5.1 stream has the name
+of the rear pair of 7.1, so a conversion between up to six channels and more than six passes
+FFmpeg's `5.1(side)` layout, in both directions (`_get_channel_conform_filter()`). That is one
+rule for every place a conversion runs: a four-channel file plays the same on a 7.1 player
+straight from its source as from its 5.1 buffer. The rule goes by the channel count, so it
+holds for the less common layouts too: a single back centre (`4.0`, `4.1`) plays on both
+surround speakers, 3 dB lower on each.
+
+FFmpeg folds a file by the positions its header names: eight channels with wide fronts in
+place of a side pair keep their only pair as the surround pair of 5.1. PCM names no positions,
+so audio that is held in eight channels is 7.1 from there on. Where such audio is folded to
+5.1 (a Sendspin member with a 5.1 layout, which takes it from an eight-channel pull), the only
+pair of a file with wide fronts counts as the rear pair, and the back centre of a 6.1 file as
+a part of it: against the other channels of the file both play 3 dB lower than where the file
+itself is folded to 5.1.
+
+**The buffer** holds the channels of its source: one and two channels as they are, whatever the
+stream, and a wider source in stereo for a player that gets stereo when the item is prepared,
+else in 5.1 up to six channels and in 7.1 above that, never in more channels than the player
+gets then. FFmpeg folds where the source is decoded into the buffer, with `rematrix_maxval=1`
+so that the fold has the same level in every sample format. A buffer of another width than
+the stream that reads it is converted where it is read (`get_stream()`): a narrower one is
+widened, mono duplicated to the front pair first, and a wider one (a 5.1 buffer for a stereo
+flow stream that started before the last member left) is folded. A buffer of a wider source
+that holds another channel count than its player gets now (the setting changed, the player
+joined a group) is not valid for any read (`is_valid()`), so every path that reuses a buffer
+makes a new one. A buffer of more than two channels has the byte bound of a DSD buffer.
+
+**Stereo upmix.** The "Stereo upmix" setting (`get_stereo_sources()`, stored and looked up like
+the output channels) of the protocol whose layout the stream gets, found the same way, says how a
+mono or stereo item plays in a 5.1 or 7.1 stream. Off (front speakers only), the default, is the
+widening above and nothing else. The two other choices (`get_ffmpeg_stereo_source_filter()`)
+play the item about as loud as Off does, with similar bass:
+
+- The item is split at 250 Hz (`_PLACEMENT_SPLIT_HZ`) by a Linkwitz-Riley pair of 24 dB per
+  octave, whose two parts add up to the level of the source. The part below the split stays on
+  the front pair at its own level. Copies of bass on more speakers add up in the room and on
+  the LFE of bass management (below), so without the split the bass would change with the
+  choice and the layout. With it the LFE holds similar bass for every choice. Two examples,
+  measured where the difference is largest (the upmix in 7.1, a tone at the crossover
+  frequency), not bounds: with a tone on the left and one 7 Hz above it on the right the LFE
+  lies 0.1 dB above that of Off at the default crossover of 80 Hz, 0.5 dB at 120 Hz and
+  2.8 dB at 200 Hz, the highest crossover, which lies close to the split. With one tone a
+  quarter of a cycle apart on the two sides that is 0.1, 0.6 and 3.2 dB. The levels match the
+  power of the speakers together, not every signal or every seat.
+- All channel stereo plays the part above the split of each side on every speaker of that side,
+  each at 1/√N of its level for the N speakers of a side (two in 5.1, three in 7.1), so
+  together they carry the power of the one front speaker. Centre and LFE stay silent.
+- Surround upmix runs FFmpeg's `surround` filter on the part above the split: what both sides
+  share goes to the centre and what they do not to the surround speakers. It runs with the LFE
+  channel silent, as a receiver that manages its own bass would otherwise play the bass twice,
+  and with its look-ahead of 2048 samples (half its window, at every sample rate) padded at the
+  end and trimmed off the start, so the upmix adds no delay, next to the part below the split
+  too, and the item keeps its number of frames. The filter loses 1 to 3 dB over the speakers
+  together, with the content and the layout, so its part gets 2 dB back (`_UPMIX_MAKE_UP_DB`):
+  the upmix plays within 1 dB of the source on mono, one-sided and noise sources with nothing
+  to three quarters shared by both sides. Those are the sources measured, not a bound for
+  every recording.
+- The fragment works in float from its start, whatever the format of the stream: its parts
+  are added up again, which integer samples would round and clip on the way.
+
+Accepted: the split turns the phase of the source, as every crossover does: a pulse of bass
+peaks about 1.9 ms later than in the source. That raises the
+peaks of a master that is clipped or limited to full scale. Measured on a master clipped 6 dB
+into full scale: +2.2 dBFS for all channel stereo and +2.9 dBFS for the upmix, about 1 dB of
+it from the make-up, on up to 0.3 % of the samples. The high-pass of bass management alone
+takes the same master to +3.2 dBFS. Volume normalization turns such a master down ahead of the
+placement. Without it those peaks clip where the stream becomes integers: at the output of the
+read for a stream of integer PCM, at the output to the player for a float one.
+
+A mono source is duplicated to stereo first. A source of more than two channels that plays
+in a stream with a layout is never placed this way, also where its buffer holds it folded to
+stereo. (A Sendspin group whose members do not share one layout plays a continuous stream in
+stereo, and its members with a layout place that stream, whatever was recorded: see the
+limits in the Sendspin README.) The placement is a fragment
+(`ComplexFilter`) of the read of an item from its buffer (`get_queue_item_stream()`),
+after the volume normalization of the item and in place of FFmpeg's own widening, which would
+run ahead of every other filter. Only there is the channel count of the item known, so a queue
+that mixes stereo and 5.1 items keeps one format and a crossfade mixes two streams of the full
+layout. The analysis of a queue item reads its buffer and never sees the placement. A live source
+follows the setting where it is widened (`_iter_audio_source_pcm()`), on the player of its
+session, and its analysis gets the audio after the placement. An announcement and the audio
+overlay stay on the front pair.
+
+The placement has a memory: the filters of the split ring on for some milliseconds, and the
+upmix works in windows of 4096 frames. A read that starts where music plays on would click
+(a step of -11 dBFS on bass at -10 dBFS), so it starts the placement on the audio that came
+before (`FilterLeadIn`) and cuts what the placement makes of that. The lead-in is
+`get_stereo_source_lead_in()` frames long: a window of the upmix, counted back to a frame
+where a window of a placement that ran from the first frame starts, as the upmix only repeats
+its output on the same windows. The split has settled within 20 ms, which a window covers up
+to 192 kHz.
+
+- A read that starts inside an item (a seek, a stream that takes an item over, the rest of an
+  item whose start a crossfade played) starts on the audio ahead of its position in the
+  buffer of the item (`AudioBuffer.get_raw_stream()`), with silence for audio the buffer no
+  longer holds.
+- In a continuous stream the read of an item that plays right after another one, without a
+  crossfade, starts on the end of the read before it, which the stream keeps in the one
+  `FilterLeadIn` it gives its reads (`get_queue_flow_stream()`). The end reaches the
+  placement at the gain it played at. A gain stage has given it that gain already. The gain
+  of a `volume` filter is kept with the end, and the read it starts gives the end that gain
+  and its own gain to its own audio only (`get_lead_in_gain_filters()`). So items join as
+  their gained audio placed in one go, with the step their gains make where they differ, as
+  without the placement.
+- A track that was read ahead for a fade that does not play (the next track of an album)
+  started on nothing. It is read again from its buffer when it would have started on the
+  end that is held for it and its buffer still holds its start. Else the read that is open
+  plays on and the track starts on nothing, as reading it again would open its source a
+  second time: a full buffer evicts audio the read ahead has passed (one of 60 seconds keeps
+  12 behind the reader), and a buffer that is not seekable hands out each second once.
+- Starting on nothing is right for the first item of a stream, an item that fades in (over
+  the item before it, or after a resume), an item that plays again from its start after a mix
+  that failed, an item behind one that was not placed or that has another PCM format, and a
+  read at another playback speed, which leaves no frame count to cut by. Each of these leaves
+  its end to the item after it as any other does.
+- The item streams of a player that plays its items gapless itself each start on nothing, as
+  every filter of the player's output plan does there: only the player knows whether it plays
+  the stream behind the item before it or after a skip, and audio the listener did not hear is
+  no start for it. Where two tracks are cut from one continuous recording such a stream steps
+  as any filter that starts there: -10.8 dBFS for the placement, -11.1 dBFS for a high-pass
+  at 80 Hz of the user's and -12.1 dBFS for bass management on the same cut, against -42.7
+  dBFS without any of them. Tracks with silence between them are not affected.
+
+A read that starts on its lead-in lies within -100 dBFS of the same audio placed in one go,
+each item at its own gain (measured at 44.1 and 48 kHz, -88 dBFS at 192 kHz). That holds
+where the lead-in is audio: the end of the read before it, or audio its buffer still holds.
+Accepted: the upmix looks half a window ahead, so it places the last window of an item that
+ends without the item after it. In a continuous stream that window (85 ms at 48 kHz) lies
+-45 dBFS from the two items placed in one go on bass with overtones at -10 dBFS, and -30 dBFS
+on noise at -20 dBFS, without the click of a placement that starts on nothing.
+
+Accepted too: an end is kept as the filters of its read got it, at the one gain of that read,
+not as a limiter or a fade shaped it. So two joins in a continuous recording still step, on
+the same bass signal: -11.5 dBFS where the limiter of a raised item worked on its last tenth
+of a second and the item after it is not raised, and -14 to -20 dBFS where an item ends while
+its fade-in after a resume still runs (a resume within its last three seconds).
+
+**Output.** FLAC, WAV and raw PCM carry the layout, in the order FL FR FC LFE BL BR, in 7.1
+followed by SL SR. A WAV stream of more than two channels gets the extensible header with the
+speaker mask of the layout, one of one or two channels the plain 44-byte header. PCM of more
+than two channels that is read from a process as it comes is cut in whole frames
+(`iter_whole_pcm_frames()`), as a pipe read can end inside a frame of six or eight channels. An
+announcement and the audio overlay play on the front pair.
+
+**Analysis** never gets more than two channels: a mono buffer is read as it is, and a buffer
+of more than two channels is folded to stereo per chunk in the analysis executor
+(`fold_pcm_to_stereo()`, the same mix as FFmpeg's fold), once for the providers of a session
+that read close together. A buffer that holds its source in another channel count (a 7.1
+source in a 5.1 buffer, four channels in a 5.1 buffer) is not analysed: its stereo mix is not
+the one a stereo play of the item measures. Only the count is compared, so six channels in
+another layout than 5.1 (a 6.0 file) in a 5.1 buffer are analysed as 5.1.
+
+**DSP** on a stream of more than two channels (`helpers/dsp.py`, `STREAM_SPEAKERS`):
+
+- A DSP config names the speakers, not the channels of a layout. The surround pair is `SL`/`SR`
+  in 5.1 and in 7.1, the rear pair `BL`/`BR` exists in 7.1 only, so a surround setting stays
+  when the output changes between 5.1 and 7.1. FFmpeg's 5.1 layout names its surround pair
+  `BL`/`BR`; the helper turns a speaker into the FFmpeg channel of the stream in one place
+  (`_ffmpeg_channel()`).
+- A filter set on all channels (equalizer bands, tone controls, gain, compressor, limiter)
+  runs on every channel. A high or low pass set on all channels, as a filter or as an
+  equalizer band, leaves the LFE alone, so it never cuts the bass the LFE carries; one set on
+  the LFE itself runs on the LFE.
+- An equalizer band, a high or low pass and the preamp per channel can be set on one speaker
+  and run on that speaker only. On a stream without that speaker (a stereo stream, a 5.1
+  stream for a rear speaker) the filter is left out. The overall preamp plays on every
+  speaker, on top of the preamp of the speaker; a trim of a speaker the stream lacks changes
+  nothing. For a stereo output a mono item is widened to the front pair ahead of the DSP, so
+  it counts as the front pair and takes the filters of those speakers; for a one-channel
+  output it stays mono and takes none of them.
+- Speaker distances, on a 5.1 or 7.1 stream, delay each speaker by the time its sound reaches
+  the listener earlier than that of the farthest speaker, in whole samples at the speed of sound
+  (`SPEED_OF_SOUND_M_S`), with one `adelay`. A speaker without a distance is not delayed and
+  does not count as the farthest. The filters put out the largest delay more than they take
+  in; a delivery of a fixed length ends before those last samples. The delays are
+  reported apart from the filters, in milliseconds per speaker
+  (`speaker_delays_ms` of the DSP details), as a client on an older models version fails to
+  read a filter list that holds the filter; such an output is never reported bit perfect.
+  On a stereo or mono stream the distances delay nothing, as a room correction measured at the
+  seat already holds the arrival times of the front pair; a filter stored for such a player
+  stays in its config.
+- Convolution uses the impulse response set per speaker (`per_channel_irs`) and leaves the
+  stereo one (`ir_id`) out. Each speaker is convolved alone at the rate of its impulse
+  response, as resampling the impulse response changes its level. Of a stereo file a left
+  speaker takes the left channel, a right speaker the right channel and the centre and the
+  LFE the mix of both.
+- A convolution runs each speaker on a branch of its own that is added back to the stream,
+  which keeps every other speaker bit for bit and the stream at its length.
+- Room correction and the filters that exist for two channels only (balance, stereo width,
+  crossfeed) are left out. Such a stream has no live DSP stage, so a change of its DSP
+  restarts playback. The room correction setting of a player whose music plays in such a
+  stream names the reason in `unavailable_reason`, and a measurement or comparison of it is
+  refused (see the room correction controller's README).
+
+**Bass management** (`CONF_BASS_MANAGEMENT`, off by default, stored and looked up like the output
+channels) plays the bass of the main speakers of a 5.1 or 7.1 stream on its LFE channel, for a
+player whose amplifier does not do that itself. The output plan (`get_player_output_plan()`)
+builds it for every stream of that width that runs through the plan (an announcement that plays
+on its own does not), so a stereo item that plays on the front pair has its bass on the LFE
+too. On a stereo stream the stored setting does nothing. In the order of the plan:
+
+- `bass_to_lfe_filter()` adds the main speakers below the crossover frequency
+  (`CONF_CROSSOVER_FREQUENCY`, 80 Hz by default) to the LFE, each 10 dB lower
+  (`BASS_MANAGEMENT_GAIN`): by the playback convention of the LFE channel, the amplifier or
+  receiver plays it 10 dB louder than a main channel. The LFE keeps its own audio. The bass comes
+  from a branch that is added back to the stream, which keeps every main speaker bit for bit and
+  the stream at its length. The fragment works in float from its start, whatever the format of
+  the stream, as the bass of several main speakers together passes full scale.
+- `lfe_limiter_filter()` follows right behind it. The bass of every main speaker together takes
+  the LFE over full scale, measured up to +5.3 dBFS in 5.1 and +7.5 dBFS in 7.1 with a 40 Hz
+  tone at full scale on every channel. The limiter holds the LFE at full scale and never turns
+  another channel down.
+- Two high-pass sections of 12 dB per octave at that frequency take the bass off the main
+  speakers. With the two sections of the low-pass in the fragment they make a Linkwitz-Riley
+  crossover: a speaker and the LFE, played 10 dB louder, together have the level of the source
+  at every frequency (not its waveform, as the crossover turns the phase). The fragment comes
+  first, as it reads the main speakers with their bass.
+- The DSP filters of the player follow, so a filter, a trim or a distance of a speaker works on
+  what that speaker plays, the bass it got included.
+
+So bass management hands on an LFE that never passes full scale and asks no more of the DSP of
+the player than any channel at full scale does. The Safety Limiter of the user has one gain for
+all channels: with loud bass on every main speaker it turns the speakers down 1.9 dB, as it does
+for one channel at full scale. A gain the user puts on the LFE is the user's own, as on every
+other channel, and the Safety Limiter of the user is what holds it.
+
+Bass management is no filter of the user and is not listed with those, but its plan reports
+`alters_audio`, so the output is never reported bit perfect. A change of the setting or of its
+frequency restarts a stream that plays.
+
+**A multi-channel player with a centre, surround or rear speakers** plays in a 5.1 or 7.1 stream
+that holds the audio in the layout of its speakers, and each speaker picks its channels from
+that stream. These helpers make that, for the provider of such a player:
+
+- `get_layout_stream_channels()` names the stream of a layout (`ChannelLayout`): six channels
+  for 3.0, 3.1, 4.0, 4.1, 5.0 and 5.1, eight for 7.1, and none for a layout that plays in a
+  stereo stream (a stereo pair, 2.1 and 1.1). In a stream of six channels the surround pair of
+  the layout is the surround pair of 5.1.
+- `get_ffmpeg_layout_filter()` brings audio into the layout, in place of FFmpeg's own widening
+  or fold of the channel count. A channel of the stream that the layout has no speaker for is
+  silent to the sample. A 5.1 or 7.1 source is folded by the names of its channels in
+  two `aresample` steps, into the speakers of the layout and back into the names of the stream,
+  with `rematrix_maxval=1` as in the buffer: a channel without a speaker goes to the speakers
+  next to it, and every channel is turned down so far that channels at full scale together
+  reach full scale and do not pass it. The LFE of the source plays at the level of the other
+  channels on a layout with a subwoofer and is dropped on one without (the levels are in the
+  table below).
+- A mono or stereo source is placed by the stereo upmix setting, as above, on the speakers the
+  layout has. Off is the front pair. All channel stereo shares a side over the speakers of that
+  side, which on a layout with one speaker a side (3.0, 3.1) is the front pair again. The
+  surround upmix makes the speakers of the layout: into a layout without a centre or without
+  surround speakers FFmpeg's filter loses a decibel more, so there its part gets 3 dB back
+  (`_SMALL_LAYOUT_UPMIX_MAKE_UP_DB`). On the sources measured the upmix of 4.0 and 4.1 plays
+  within 0.3 dB of the source. That of 3.0 and 3.1 lies between 1.8 dB under and 1.8 dB over
+  it, as such a layout has no speaker for what the two sides do not share.
+- `speaker_pick_filter()` is one `pan` that puts out the channels of a speaker, in the order
+  the speaker is sent them, and nothing else. A speaker on one channel gets that channel in
+  every channel it is sent.
+
+The level of each channel of a source on a speaker of the left side and on the centre (the
+right side mirrors the left one):
+
+| Layout | 5.1 source | 7.1 source |
+| --- | --- | --- |
+| 3.0, 3.1 | front 0.586 + surround 0.414, centre 0.586 | front 0.414 + surround 0.293 + rear 0.293, centre 0.414 |
+| 4.0, 4.1 | front 0.586 + centre 0.414, surround 0.586 | front 0.586 + centre 0.414, surround 0.586 + rear 0.414 |
+| 5.0, 5.1 | as it is | every channel 0.586, surround 0.586 + rear 0.414 |
+| 7.1 | as it is, its surround pair on the side pair | as it is |
+
+**A continuous stream of such a player is built in its layout.** One that held every item as
+plain 5.1 for the speakers to fold would play a stereo item too quiet, as the fold turns down
+every channel it is given: 4.65 dB into a layout of three or four main speakers. So the
+protocol that pulls the stream names the layout and its stereo upmix choice
+(`get_stream(flow_layout=)`, a `FlowLayout`), in the channel count of the stream of that
+layout, and its speakers pick their channels from a stream nothing folds again.
+`get_queue_flow_stream()` hands the layout to every read of an item it opens: the read of the
+item, the read ahead of a crossfade and the read after a mix that failed.
+
+`get_queue_item_stream()` brings the item into the layout from what its buffer holds, after
+the volume normalization of the item:
+
+- A mono or stereo item is placed by the choice the layout names, whatever the player stores
+  for itself, with the lead-in of a placement described above. So it keeps its level.
+- A wider item is folded from the channel count of its buffer, behind its volume normalization
+  as a fold by whoever plays it by itself is. A 7.1 item in a stream of six channels is folded
+  twice, as its buffer holds it as 5.1: on a layout of three main speakers its fronts and
+  centre play at 0.343 (0.414 when it plays by itself), its side pair at 0.243 and its rear
+  pair at 0.172 (0.293 each), and on one of four main speakers every channel plays 4.65 dB
+  lower (its fronts at 0.343 for 0.586). A layout of five main speakers plays it the same
+  both ways.
+- A layout with a speaker on every channel of its stream (5.1, 7.1) folds nothing: its
+  stream is that of a player with that output and that stereo upmix choice.
+
+Only the items of a continuous stream are read this way. An item of a player that plays item
+by item, a radio station and a live source are read without the layout, also when a layout is
+named for them, and whoever plays them folds them.
+
+The output plan of a speaker (`get_player_output_plan()` with `channels=`) reads a 5.1 or 7.1
+stream in this order:
+
+- The bass. Next to a subwoofer every main speaker of the stream loses its bass through the two
+  high-pass sections of the crossover, unless the user lets the main speakers play the full
+  range. For the subwoofer `bass_to_lfe_filter()` puts on the LFE channel what it plays: the
+  LFE of the audio at 1.58 (`SUBWOOFER_LFE_GAIN`) and the low-passed sum of the main speakers
+  at 0.5 each (`SUBWOOFER_BASS_GAIN`), which is the mono sum a subwoofer gets of a stereo
+  stream and the LFE 10 dB above it. A channel the layout has no speaker for is silent, so the
+  sum holds the speakers of the layout. Of a mono or stereo source (`stereo_source=`) it holds
+  the front pair alone: every placement keeps the part of such a source below its split at
+  250 Hz there. The split has a slope, so a little of what a placement puts on the other
+  speakers lies below 250 Hz too. The sum passes two low-pass sections next to
+  high-passed main speakers and one next to main speakers at full range. A subwoofer with a
+  crossover of its own gets the front pair of a mono or stereo source at its full range, and
+  the sum of a 5.1 or 7.1 source through one section at 200 Hz
+  (`OWN_CROSSOVER_BASS_TOP_HZ`), whatever the main speakers play: the full range of five or
+  seven speakers together would keep its limiter busy. The level of the subwoofer follows as
+  a gain.
+- The DSP filters of the player, on the whole stream, so a filter, a trim or a distance of a
+  speaker works on what that speaker plays: for the subwoofer the LFE with the bass it got.
+  The plan names the channels the player has a speaker for (`player_channels=`), and only the
+  distances of those count: a distance that is still stored for a speaker the player lost
+  would otherwise make the others wait for it.
+- The pick of the channels of the speaker.
+- For the subwoofer a limiter at full scale, last. The LFE of the audio and the bass of the
+  main speakers together pass full scale, measured up to +12.2 dBFS in 5.1 and +14.1 dBFS in
+  7.1 with a 20 Hz tone at full scale on every channel. Behind the pick the limiter works on
+  what the subwoofer is sent, whatever the DSP of the player added, and turns no other speaker
+  down.
+
+A speaker that plays the LFE next to other channels, such as a stereo device on the centre
+and the subwoofer, plays what a subwoofer and a main speaker of their own play. Its plan is
+those two plans side by side (`joined_chains_filter()`): the plan of a main speaker for its
+other channels and the plan of the subwoofer for its LFE. Each reads the stream of the player
+and runs every stage above, and their outputs are joined in the order the speaker is sent its
+channels. So the level and the limiter of the subwoofer work on its LFE alone, and a filter of
+the DSP that turns every channel down together (a limiter, a compressor) is given per channel
+what it is given for a speaker of its own. The bass the crossover moves to the subwoofer and
+the level of the subwoofer never turn its other channel down, and the LFE of the source
+counts for such a filter as it does for every main speaker. The DSP of the player runs twice
+for this speaker, as it does for two speakers.
+
+Each of its channels is, to the sample, what a speaker of its own on that channel is sent in
+one channel, with the DSP of the player on as well. A subwoofer of its own that is sent two
+channels plays the same while its limiter is idle. Once the bass passes full scale it does
+not: FFmpeg's limiter holds one channel back further than two equal ones. With a 20 Hz tone at
+full scale on every channel of a 5.1 stream the subwoofer that is sent two channels plays
+2.0 dB louder (RMS) than the one that is sent one channel and than the LFE of this speaker,
+all three within full scale.
+
+Of a stereo item on the front pair the subwoofer plays, to the sample, what the subwoofer of a
+2.1 player plays of a stereo stream, at every setting of the crossover. That holds without a
+DSP or a room correction of the player and while the limiter is idle: a filter of the DSP runs
+ahead of the mono sum in a stereo stream and behind the bass rule here.
+
+Of a stereo item on all speakers or upmixed it plays the bass of the front pair: that of a
+stereo stream well below the split of the placement and less towards it, as the part that goes
+to the other speakers rolls in below 250 Hz. No bound holds for a single note. Measured:
+
+- A centred note on all speakers of 7.1, which has the most speakers a side: 0.04 dB less than
+  of a stereo stream at 80 Hz, 0.19 dB at 120 Hz, 0.82 dB at 180 Hz and 1.06 dB at 195 Hz, at
+  every setting of the crossover.
+- The level between 20 and 200 Hz of the example signals (stereo noise with a 50 Hz tone on
+  one side, and noise that is centred, on one side and partly shared): at most 0.3 dB less.
+- The level between 500 Hz and 8 kHz of those signals, which only a subwoofer with a crossover
+  of its own is sent: never more than of a stereo stream. 3.0 dB less on all speakers with two
+  speakers a side and 4.8 dB less with three, and 0 to 2.2 dB less of the upmix. The sum of
+  every speaker would be that much louder there, and up to 6.9 dB louder of the upmix, which
+  loud passages would have the limiter turn down with the bass.
+
+It does not play the same samples: the split of the placement turns the phase of the bass, for
+the front speakers alike.
+
+A continuous stream in the layout of the player does not tell which of its items are stereo,
+so no plan of such a stream names a stereo source and its subwoofer adds every main speaker
+for each item. The bass of a stereo item lies on the front pair, so well below the split of
+the placement that sum is the bass of the front pair, as of a stereo stream. Towards 250 Hz it
+grows with the part of the item on the other speakers, and no bound holds for a single note.
+Measured against a stereo stream, at a crossover of 80, 120 and 200 Hz alike:
+
+- A centred note on all speakers of 7.1: 0.07 dB more at 80 Hz, 0.31 dB at 120 Hz and 1.25 dB
+  at 180 Hz.
+- A note of the upmix in 7.1 that one side plays a quarter cycle ahead: 0.14 dB more at 80 Hz,
+  0.64 dB at 120 Hz and 2.4 dB at 180 Hz.
+- The level between 20 and 200 Hz of the example signals: at most 0.04 dB more at a crossover
+  of 80 Hz and 0.4 dB more at 200 Hz.
+
+A subwoofer with a crossover of its own gets every item of such a stream through the section
+at 200 Hz, and a stereo stream at full range. The section takes 0.5 dB at 120 Hz and 2.2 dB
+at 180 Hz, and the sum adds what the notes above show: at 180 Hz a stereo item is between
+2.2 dB lower and 0.2 dB higher than of a stereo stream, and the example signals are up to
+0.7 dB lower between 20 and 200 Hz.
+
+The bass management setting above does nothing for a speaker of such a player, which splits
+its bass by the settings of its own crossover. Every speaker next to a subwoofer reports
+`alters_audio`.
+
+## Changing the DSP while a stream plays
+
+A stream can run the player's DSP filters in a filter process of its own, the live stage, ahead
+of the process that encodes the stream. A stream with the stage plays a DSP change without a
+restart. Any other stream runs in one process as before, and a DSP change restarts it. The
+player's room correction runs in that process too, ahead of the filters, and a change of what
+it plays counts as a DSP change. A room correction session can replace it in memory by a
+version it previews (`set_room_correction_preview`), and switch it and the DSP off for a test
+signal (`set_dsp_bypass`). The DSP details name the profile that plays, and none for a preview.
+Their state is that of the player's DSP, so it is disabled while a correction plays with the DSP off.
+An output whose audio either one changes is never reported bit perfect.
+
+A correction can push audio at full scale over full scale, measured up to +1.5 dBFS for a level
+only version, +2.8 dBFS with the bass timing and +4.4 dBFS with the full timing corrected. So
+the output plan puts a limiter right after the correction while the player's DSP is off, built
+as a Safety Limiter filter at its defaults and listed as one in the DSP details. With the DSP
+on it adds none, the chain after the correction is the user's own. Every version of a preview
+follows the same rule, also the one without correction. The limiter of volume normalization
+sits ahead of the correction and follows its own rule: it stays while the player's DSP is off,
+so such a stream can have both.
+
+Which stream gets the stage:
+
+- A stream that starts within 5 minutes of the last time a user saved the player's DSP
+  (`config/players/dsp/save` or `config/players/dsp/apply_preset`) or set its room correction
+  (`room_correction/set`). So the first save restarts playback once, the stream that replaces it
+  gets the stage, and later saves are seamless.
+- It keeps the stage until it ends, also when the 5 minutes are over. A stream that starts
+  after them runs in one process again.
+- A DSP change that is no save, as after a group change or a removed impulse response, starts
+  no such 5 minutes.
+- A stream that starts while a room correction session holds the player's DSP live
+  (`hold_dsp_live`): from its start or its last command until it is saved, ends or closes as
+  idle. A hold counts as those 5 minutes do, for a Sendspin session too.
+- A stream whose output plan plays the player's loudness (see
+  [DSP loudness filter](#dsp-loudness-filter)), also without a save. A group that cannot run
+  DSP plays no loudness, so its stream gets no stage for it.
+- A Sendspin session that starts within those 5 minutes for one of its members. Each member
+  that runs filters gets a filter process of its own, so only the member whose DSP changed
+  switches, and the other members play on untouched. The session buffers about 2 s ahead
+  instead of 30 s while those 5 minutes last for one of its members. Once they are over for
+  all of them it buffers 30 s ahead again until it ends, and restarts once on a change, as a
+  session that started with the long buffer does.
+- A Sendspin member whose output plan plays loudness, also one that joins a running session.
+  Its filter process can switch, but loudness never makes the session buffer less. In a
+  session that buffers 30 s ahead, a DSP save still restarts playback once, and only a volume
+  step of the loudness is handed over.
+- Never: a mono stream, a live source with integer PCM, a track that goes out as a file or as
+  an HLS stream with its length, and a provider that builds its own stream from the DSP filters
+  (AirPlay, Snapcast, universal groups, MSX).
+
+What a change does on a stream with the stage:
+
+- The server starts a second filter process with the new chain, feeds it the last second of
+  input again and every chunk after that, and once it has caught up crossfades to it over
+  20 ms from one exact sample on, then closes the old process. The stream keeps its exact
+  length.
+- A filter that reaches further back than that second, such as a long impulse response, starts
+  without the tail of the audio from before the change.
+- While the new process catches up, the stream holds its output back once, for at most half a
+  second, so that the new process also catches up on audio that arrives as it plays, such as
+  radio.
+- While nothing reads the stream (a paused player), the change waits and takes effect at the
+  next read. When the new process has still not caught up 3 s after the stream is read again,
+  the stream keeps its old filters until the next change or the next stream.
+- A change is heard once the audio the player holds ahead has played, about 10 s on HTTP
+  players and about 2 s on Sendspin.
+
+Playback restarts instead:
+
+- on a stream without the stage, and after a group change
+- when a member of a Sendspin session that plays without a filter process switches its DSP on:
+  a member whose DSP was off and not saved within those 5 minutes when it started to play. The
+  session that replaces it gives the member one, so its next changes play without a restart
+- when the output channels change
+- when a DSP change switches off the DSP that a track's volume normalization left its limiting
+  to
+- when the new chain has put out no audio after 5 s, or has not caught up with a stream that is
+  read 3 s after its first audio. On audio that arrives as it plays, that is a chain that holds
+  the audio back over half a second longer than the one that plays.
+- when no stream of the player is open: the current track was handed over in full and the next
+  one is not fetched yet, or it is the last track
+- when the player fetched the next track while the stream of the track before still runs, and
+  the next one handed out audio: that audio would play the old filters between the new ones of
+  both tracks. The same holds for the next round of a track on repeat
+- when a stream that plays fails to take the change with any error, such as a filter process
+  that cannot start, also when another stream of the player took it. A stream that starts at the
+  moment of the save takes the change as it starts, and keeps the filters it started with when
+  that fails
+- when the player would hear the change more than 5 s (`DSP_LIVE_HEARD_MARGIN_SECONDS`) after
+  the head start of its stream, which counts as at least the 10 s of a buffered track: after
+  15 s, and after 17 s on a live HLS stream, whose head start is rounded up to whole segments.
+  Such a player holds more than the head start, as one that paused without closing its stream
+  or one that reports a position that sticks, and the restart is heard sooner
+
+How restarts for a DSP change behave:
+
+- A DSP change within 3 s of a restart for a DSP change restarts nothing. Once the 3 s are
+  over the newest change is handed over, or restarts playback once unless the stream that
+  restart started already read it.
+- While the restarted player does not report playing yet, for at most 30 s, a change waits the
+  same way. A player whose queue a stop or pause command halted since the restart does not
+  count as one that starts: a change then waits for nothing, and the next play reads it.
+- A restart never starts a player again that was stopped or paused meanwhile.
+
+When a changed DSP config is heard:
+
+- The newest stored DSP config of a player is followed by one `PLAYER_DSP_APPLIED` for that
+  player: after a save, after a removed preset or impulse response changed the config of the
+  player, and after a change of the room correction it plays, which publishes the unchanged
+  config again. Its data is the seconds (float) from the event until the listener hears the
+  stored config. A config that a newer one replaced before its event was sent gets none, and
+  so does the config of a player that was removed.
+- A client shows a change as pending from its own save, or from the
+  `PLAYER_DSP_CONFIG_UPDATED` of someone else's, until the applied event has arrived and its
+  seconds have passed. The event can arrive before the result of the save command, so an
+  event that arrives while the client's own save for that player still waits counts for that
+  save.
+- A stream that takes the change tells when its player plays the frame the new chain plays
+  from, which `FilterHandover.hand_over()` returns, also for a chain that plays already.
+  - A stream served over HTTP places that frame by the position the protocol it is served to
+    reports: the frame lies as far ahead as its seconds from the start of the stream exceed
+    that position. The stream of the item after the playing one adds the length of the
+    playing item's stream, known once that item was handed over in full.
+  - A Sendspin session places it by the time at which the commit with that frame plays, and
+    tells no time when that commit does not come within the time a handover gets to land.
+- The earliest time a stream tells counts. A stream that cannot tell leaves it to the others:
+  a paused player, one that reported no position yet. When none can tell, the change counts
+  as heard now.
+- A restart counts as heard when its play command returned. A change made within
+  `DSP_RESTART_SETTLE_SECONDS` after a restart counts as heard once the restarted stream is
+  found to have read it, and else when the handover or the restart that follows tells.
+- The event comes no later than `DSP_APPLIED_TIMEOUT_SECONDS` after the config was stored,
+  then with 0. A config that changes nothing of what plays sends it with 0 at once. On a
+  paused stream that takes the change, that lasts about a second.
+- After a restart the event comes before the player has started the new stream, so the
+  change is heard later than told by the time the player takes to start.
+- A stream of a queue item tells no time once the session handed another stream of that item
+  over in full, as with repeat one, since the position does not tell which of the two plays.
+
+Pacing: a flow stream, a realtime stream (also every stream its provider gives as a radio
+stream) and a live HLS stream with the stage are paced by the encoding process as any other
+stream. Any other single item with the stage on a plain stream, a track or a radio item its
+provider streams as a track, is paced by the server between the two processes, at the same pace.
+A player that fetches it while it still holds the rest of the track before gets that rest counted
+against the head start: the head start goes out at playback speed while the rest plays, so the
+player holds no more than the head start and the stream does not stand still at the track change.
+
+## DSP loudness filter
+
+The player's DSP config holds loudness as one filter of its list (`type: "loudness"` with
+`reference_volume`), at most one. It plays at its place in the list, and only while the DSP
+switch is on.
+
+- It adds bass as the player's volume drops below the reference volume: a first-order low shelf
+  with its half-gain point at 170 Hz (FFmpeg's `bass` with `p=1`, whose frequency is that point)
+  and a constant cut of every frequency by 8 dB, the largest boost, so the stream never rises
+  above full scale and the volume changes the level as it does without loudness. The boost is 0
+  at and above the reference and grows by 0.4 dB per dB of volume below it, up to +8 dB at
+  20 dB below. There is no treble boost.
+- The volume turns into dB by 33 dB per tenfold volume, which makes half the slider 10 dB
+  quieter.
+- A save after which loudness plays (the DSP and its loudness filter on) and that has no
+  reference volume stores one: the player's volume limited to 20 to 70. Without a stored one
+  it plays at 40. A preset without a reference volume plays the player's own and stays
+  selected whatever it is.
+- Each player's loudness follows its own volume, also as a member of a group that runs DSP per
+  player, and never the group volume. A group that cannot run DSP plays none.
+- The output details of a stream leave loudness out of the DSP's `filters` and report the boost
+  it plays as `loudness_bass_db`, None when it plays none. A client on a models version without
+  the loudness filter fails to read a filter list that holds one. Such an output is never
+  reported bit perfect.
+- The output details of a stream show a changed DSP config or a new boost once that stream
+  plays it, so a save that a stream cannot take shows the old chain until the restart.
+
+How it follows the volume:
+
+- Loudness never makes a player's DSP live. A stream whose plan plays it gets the stage, which
+  costs one more ffmpeg process per stream of the player, and a Sendspin member a filter
+  process that can switch.
+- Once a player's volume has held for 0.4 s and the boost changed by at least 0.5 dB, its
+  playing streams hand over to the new boost as a DSP change does, a Sendspin group only for
+  that member, also while the group buffers 30 s ahead.
+- The new boost is heard once the audio the player holds ahead has played: about 10 s on HTTP
+  players, and on a Sendspin group the audio the group has buffered, up to 30 s, about 2 s
+  shortly after a DSP save.
+- A volume change stores no config, so it sends no `PLAYER_DSP_CONFIG_UPDATED` and no
+  `PLAYER_DSP_APPLIED`.
+- A volume change never restarts playback. When no stream takes the new boost, the next stream
+  plays it. A stream that started before loudness was switched on has no stage, and switching
+  it on is a save, which restarts playback as a first save does.
+- A stream takes the new boost also where it would restart for a DSP save: when the player
+  holds more of it than the head start, and when it is a next track that the player fetched
+  while the track before still streams, whose start already handed out keeps the old boost.
+- A track that goes out as a file has no stage, so each request for it is encoded with the boost
+  of the volume at that moment. A player that goes on with a file in a new request after a
+  volume change (a reconnect, or a seek back to the start, whose first 1 MB the server keeps
+  and sends again as it was) hears the bass step there, without the 20 ms crossfade of a
+  handover.
+- AirPlay, Snapcast, universal groups and MSX build their own stream from the DSP filters and
+  take no handover, so there the boost follows the volume at the next stream, as after a play,
+  a skip or a seek.
 
 ## Stream Types
 

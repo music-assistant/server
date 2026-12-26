@@ -2,15 +2,20 @@
   "config_entries": {
     "ip_address": {
       "label": "Server",
-      "description": "The url of the Emby server to connect to."
+      "description": "For example `http://192.168.1.4:8096` or `https://emby.example.com`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "[%key:common::config_entries::username::description%]"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
       "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "description": "Leave this empty when the user has no password."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to your Emby server",
+      "description": "Enter the address of your Emby server, and the username and password you sign in with there."
     }
   },
   "manifest": {

@@ -2,11 +2,11 @@
   "config_entries": {
     "base_url": {
       "label": "API endpoint",
-      "description": "The base URL of the speech API, e.g. https://api.openai.com/v1 for the OpenAI cloud API. For your own server the address is enough, such as http://192.168.1.10:8000 (the /v1 path is added automatically); a full .../v1/audio/speech URL works too."
+      "description": "The base URL of the speech API, e.g. `https://api.openai.com/v1` for the OpenAI cloud API. For your own server the address is enough, such as `http://192.168.1.10:8000` (the /v1 path is added automatically); a full .../v1/audio/speech URL works too."
     },
     "api_key": {
       "label": "API key",
-      "description": "The API key to authenticate with. Required for the OpenAI cloud API, most self-hosted servers need no key at all."
+      "description": "Required for the OpenAI cloud API. Most self-hosted servers need no key."
     },
     "model": {
       "label": "Model",

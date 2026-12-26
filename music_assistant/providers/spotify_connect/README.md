@@ -22,7 +22,7 @@ spotify_connect/
 ├── provider.py      SpotifyConnectProvider: everything MA-facing (backend-agnostic)
 ├── base.py          SpotifyConnectBackend: the abstract backend contract
 ├── models.py        Normalized models shared across the boundary (BackendEvent, ...)
-├── setup_flow.py    Multi-step setup: engine choice, Soloist terms/API key
+├── setup_flow.py    Multi-step setup: engine choice, Soloist terms/API key, players
 ├── helpers.py       Small shared utilities (device id, go-librespot binary lookup)
 ├── soloist/         Official Spotify Soloist engine (backend + runtime + README)
 └── go_librespot/    Community go-librespot engine (backend + client + README)
@@ -52,6 +52,11 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
   the daemon's own connected player). When that player is not available (and no power
   control wakes it), the Spotify session is released instead, so the app does not show
   playback on a silent speaker.
+- **Pause → paused player**: a `PAUSED` event silences the active player at once and leaves
+  it paused on the source, also when Spotify is still `BUFFERING`. A player that was idle and
+  has not started yet is only stopped; the source stays selected on it. A stream that the
+  player requests only after the pause (a Cast loads it first) stays silent and claims nothing,
+  so the next `PLAYING` event starts a new one.
 - **Taking playback back**: when the session is on another device (moved away in the
   Spotify app, or on the Connect device of another player) and the user presses play or
   selects this source in MA, the last seen context is played on this device — the
@@ -61,18 +66,24 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
 - **Stream teardown → release**: stopping the MA player or clearing the queue releases
   the Spotify session (`deactivate`), so the Spotify app drops the device as its
   playback target instead of staying tethered to it.
+- **Announcements**: before a clip replaces the music, the provider pauses Spotify and drops
+  the old stream's claim. Ending that stream leaves the Connect device selected. A transfer
+  or a new play from the Spotify app takes precedence over automatic resume.
 - **Session inactive → bounded stop**: when the user deselects the device in the Spotify
   app, the active MA player is stopped (bounded, so a slow player cannot wedge it).
 - **Live metadata**: title/artist/album/artwork/position are pushed into the active queue
   item's `StreamDetails.stream_metadata` — the same channel ICY radio metadata uses.
 - **Seek re-sync**: a seek in the Spotify app (a reported position more than 2 s from
-  where the live metadata's position says playback is) asks the player to drop the audio
-  it already queued (`resync_live_source()`), so what is heard follows Spotify's
-  position; AirPlay supports it (for a sync group, its leader re-syncs), other players
-  ignore it. A seek made while paused needs none (the resume plays a new stream from
-  Spotify's position), and a start is never re-synced, so a track plays from its start. A
-  position reported right after one reported while buffering is no seek: Soloist reports
-  a new track at 0 while buffering, and with crossfade on it then plays seconds in.
+  where the live metadata's position says playback is) asks the player to follow Spotify to
+  the new position (`resync_live_source()`). AirPlay supports it (for a sync group, its
+  leader re-syncs): it reports the new position at once and plays out the short stretch of
+  audio it still has queued. Other players ignore it. A seek made while paused needs none
+  (the resume plays a new stream from Spotify's position), and a start is never re-synced,
+  so a track plays from its start. A position reported right after one reported while
+  buffering is no seek: Soloist reports a new track at 0 while buffering, and with crossfade
+  on it then plays seconds in. Nor is a position the backend marks as a correction: Soloist
+  announces a seek with a `playback_changed`, and corrects a track a Spotify Mix transition
+  started seconds in with a bare `position_sync`.
 - **Volume dedupe/grace**: Spotify-side volume events are de-duplicated and ignored briefly
   after a session becomes active, so the player's own volume wins on (re)connect.
 
@@ -102,8 +113,9 @@ show.
 ## One device per connected player
 
 The provider runs as a single instance driven by the connected-players multi-select in its
-options: every selected player gets its own daemon with its own credentials/cache
-directory (keyed by `{instance_id}_{safe_player_id}`), its own zeroconf advertisement and
+options (also asked as the last setup step when the plugin is added): every selected player
+gets its own daemon with its own credentials/cache directory (keyed by
+`{instance_id}_{safe_player_id}`), its own zeroconf advertisement and
 its own AudioSource (`item_id` = player id). The advertised device name follows the
 connected player's name through a template setting, so a rename restarts that daemon with
 the new name. A connected player usually becomes available only after the plugin loaded, once its device is

@@ -70,6 +70,46 @@ def test_the_built_in_protocols_that_push_their_audio(protocol_class: type[Playe
     assert _uses_http_streaming(protocol_class) is False
 
 
+# ---------------------------------------------------------- follows_source_play_times
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "follows"),
+    [
+        (PlayerProtocol, False),
+        (SnapCastPlayer, False),
+        (AirPlayPlayer, True),
+        (SendspinBasePlayer, True),
+    ],
+)
+def test_the_built_in_protocols_that_follow_the_play_times_of_a_source(
+    protocol_class: type[PlayerProtocol], follows: bool
+) -> None:
+    """A protocol plays a live source as it arrives, unless it declares otherwise."""
+    prop = inspect.getattr_static(protocol_class, "follows_source_play_times")
+    assert prop.fget(None) is follows
+
+
+# --------------------------------------------------------- keeps_live_source_reserve
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "keeps"),
+    [
+        (PlayerProtocol, False),
+        (SnapCastPlayer, False),
+        (SendspinBasePlayer, False),
+        (AirPlayPlayer, True),
+    ],
+)
+def test_the_built_in_protocols_that_keep_the_reserve_of_a_live_source(
+    protocol_class: type[PlayerProtocol], keeps: bool
+) -> None:
+    """A protocol leaves the reserve of a live source to the server, unless it declares otherwise."""
+    prop = inspect.getattr_static(protocol_class, "keeps_live_source_reserve")
+    assert prop.fget(None) is keeps
+
+
 # ---------------------------------------------------------------- protocol_priority
 
 

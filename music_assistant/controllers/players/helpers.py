@@ -203,7 +203,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                 target = self.get_playback_owner(player) if to_playback_owner else player
                 # the queue the target plays, which shows the start from the start of the
                 # power on while it does not play
-                queue_id = target.active_source or target.player_id
+                queue_id = self.queue_id_for_source(target.player_id, target.active_source)
                 with ExitStack() as showing:
                     if is_switched_off and switched_off == SwitchedOffAction.POWER_ON:
                         showing.enter_context(self.mass.player_queues._show_play_action(queue_id))
@@ -217,7 +217,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                     ):
                         # the start takes the place of a step (next, previous) within the queue
                         # the group plays that has not played yet
-                        self.mass.player_queues._drop_pending_step(queue_id)
+                        showing.enter_context(self.mass.player_queues._in_place_of_step(queue_id))
                         if self._members_to_power_on(target):
                             showing.enter_context(
                                 self.mass.player_queues._show_play_action(queue_id)

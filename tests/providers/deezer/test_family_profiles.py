@@ -180,7 +180,26 @@ async def test_failed_profile_lookup_is_reported_on_the_form(
     assert step.type == FlowStepType.FORM
     assert step.step_id == "user"
     assert step.errors == {"base": expected}
+    # only a rejected token has to be entered again
+    assert step.entries[0].required is (expected == "arl_rejected")
     assert finished == []
+
+
+async def test_rejected_replacement_arl_falls_back_to_the_stored_one() -> None:
+    """After a rejected new token, an empty field uses the stored token again."""
+    session, finished = _session({CONF_ARL_TOKEN: "stored-arl"})
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        client.return_value.get_family = AsyncMock(
+            side_effect=[GraphQLClientAuthError("401"), _family()]
+        )
+        task = asyncio.create_task(run_setup(session))
+        await _wait_for_form(session, "user")
+        session.handle_submit({CONF_ARL_TOKEN: "bad-arl"})
+        await _wait_for(lambda: session.current_step and session.current_step.errors)
+        session.handle_submit({})
+        await task
+
+    assert finished == [{CONF_ARL_TOKEN: "stored-arl", CONF_FAMILY_PROFILE: ""}]
 
 
 @pytest.mark.parametrize("arl", ["", "   "])

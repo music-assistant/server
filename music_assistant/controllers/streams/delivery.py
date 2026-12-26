@@ -32,7 +32,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_pending,
 )
 from music_assistant.helpers.audio import pcm_container_bit_depth
-from music_assistant.models.player_protocol import Delivery
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -172,14 +172,14 @@ class ItemDelivery:
         """
         Return whether a player resumes a queue item by itself after a pause.
 
-        That is an item served in parts (see `serves_in_parts`), and a track, podcast episode
-        or audiobook that goes out as a live HLS stream, which waits for its player. A radio
-        station or live source runs on while its player pauses: a pause there is a stop.
+        That is an item served in parts (see `serves_in_parts`), and any item but a radio
+        station that goes out as a live HLS stream, which waits for its player. A radio
+        station runs on while its player pauses: a pause there is a stop.
 
         :param player: The player that fetches the stream.
         :param queue_item: The queue item the stream carries.
         """
-        if queue_item.media_type not in FILE_MEDIA_TYPES:
+        if queue_item.media_type == MediaType.RADIO:
             return False
         codec = self._item_codec(player, queue_item)
         delivery = self.item_delivery(player, queue_item, codec)
@@ -366,7 +366,7 @@ class ItemDelivery:
         # HLS stream lists a short silence for every segment past the end of its audio
         if (
             delivery == Delivery.FILE
-            and player.requires_complete_files
+            and PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
             and (
                 self.streams.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
                 or (

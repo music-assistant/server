@@ -1,11 +1,17 @@
 {
   "config_entries": {
     "_user_token": {
-      "label": "User Token"
+      "label": "User token"
     },
     "api_base_url": {
       "label": "Base URL",
       "description": "Base URL of the ListenBrainz API. Music Assistant appends /1 to API requests, do not include it. Leave blank to use the public ListenBrainz API."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Enter your ListenBrainz token",
+      "description": "Music Assistant uses your personal token to add what you play to your ListenBrainz account.\n\n1. Open your [ListenBrainz settings](https://listenbrainz.org/settings/) and sign in. An account is free.\n\n2. Copy the user token you see there and paste it below."
     }
   },
   "errors": {

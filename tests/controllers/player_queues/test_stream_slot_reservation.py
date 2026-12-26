@@ -27,6 +27,7 @@ from music_assistant_models.media_items import ProviderMapping
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.models.music_provider as music_provider_mod
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.streams.item_claims import ItemClaim
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.music_provider import (
@@ -504,7 +505,7 @@ async def test_a_paused_queue_that_replaces_its_tracks_keeps_the_stream(
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
@@ -553,7 +554,7 @@ async def test_a_paused_queue_that_plays_now_keeps_the_stream_its_next_track_hel
     if dynamic:
         assert new_track.media_item is not None
         rig.queues._managed_pool = SimpleNamespace(  # type: ignore[assignment]
-            fill=AsyncMock(return_value=[new_track.media_item])
+            fill=AsyncMock(return_value=[ResolvedItem(new_track.media_item)])
         )
         rig.queues.is_smart_shuffle_active = MagicMock(return_value=False)  # type: ignore[method-assign]
         rig.queues.update_next_item_on_player = MagicMock()  # type: ignore[method-assign]
@@ -989,6 +990,43 @@ async def test_a_start_on_another_speaker_is_refused_once_the_kept_stream_is_use
         assert refusal.value.data is not None
         assert refusal.value.data["queue_id"] == QUEUE_ID
     assert other_started == []
+
+
+async def test_a_refusal_names_the_queue_that_has_the_stream_by_its_player(
+    rig: SlotRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A queue with an id of its own that has the stream is named by the id of its player."""
+    holder_player_id = "living_room"
+    player_id_for = rig.queues.player_id_for
+    monkeypatch.setattr(
+        rig.queues,
+        "player_id_for",
+        lambda queue_id: holder_player_id if queue_id == QUEUE_ID else player_id_for(queue_id),
+    )
+    ended = await _play_through(rig, "track 0", "track 1")
+    upcoming = rig.queues._queue_data[QUEUE_ID].items[1]
+    (other,) = rig.play("track 7", queue_id=OTHER_QUEUE_ID, session_id="session-b")
+    rig.mass.players.get_player.return_value = None
+    await _source_ends(rig, ended)
+    set_current_user(
+        User(
+            user_id="kid",
+            username="kid",
+            role=UserRole.USER,
+            player_filter=[OTHER_QUEUE_ID, holder_player_id],
+        )
+    )
+    try:
+        asking = asyncio.create_task(rig.ask(other, wait=LONG_WAIT))
+        await _turns()
+        await rig.ask(upcoming, wait=0)
+        with pytest.raises(ProviderStreamHeldError) as refusal:
+            await asyncio.wait_for(asking, SOON)
+    finally:
+        set_current_user(None)
+
+    assert refusal.value.data is not None
+    assert refusal.value.data["queue_id"] == holder_player_id
 
 
 async def test_a_start_on_another_speaker_plays_when_the_kept_stream_is_not_used(

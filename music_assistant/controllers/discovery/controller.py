@@ -77,6 +77,9 @@ GENERIC_MDNS_TYPES: Final = frozenset({"_http._tcp.local."})
 MDNS_REPLAY_TRUSTED_AGE: Final = 30.0  # seconds
 MDNS_CONFIRM_RESEND: Final = 0.5  # seconds
 MDNS_CONFIRM_TIMEOUT: Final = 1.5  # seconds
+# A device that restarts its network, as some do when they renew their DHCP lease, says goodbye
+# to its services and only announces them again a few seconds later
+MDNS_RETURN_TIMEOUT: Final = 5.0  # seconds
 
 # The mDNS hostname a server claims when no other host on the network answers for it
 MASS_MDNS_HOSTNAME: Final = "musicassistant.local."
@@ -295,7 +298,8 @@ class DiscoveryController(CoreController):
         Ask a device at its own address whether it still offers an mDNS service.
 
         Its answer goes into the mDNS cache, so a service the browser had removed is reported as
-        added again.
+        added again. A device that is away for a moment gets a few seconds to answer or to
+        announce the service again.
 
         :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
         :param name: The service instance name.
@@ -317,15 +321,35 @@ class DiscoveryController(CoreController):
             self.logger.debug("Cannot ask %s at %s: %s", name, address, err)
             return False
         try:
-            for timeout in (MDNS_CONFIRM_RESEND, MDNS_CONFIRM_TIMEOUT - MDNS_CONFIRM_RESEND):
+            give_up_at = self.mass.loop.time() + MDNS_RETURN_TIMEOUT
+            while self.mass.loop.time() < give_up_at:
                 for packet in query.packets():
                     transport.sendto(packet)
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(protocol.answered.wait(), timeout)
+                    await asyncio.wait_for(protocol.answered.wait(), MDNS_CONFIRM_RESEND)
+                    return True
+                # not every device answers a direct question, but all announce their return
+                if name.lower() in self.get_mdns_service_names(service_type):
                     return True
         finally:
             transport.close()
         return False
+
+    def get_mdns_service_names(self, service_type: str) -> set[str]:
+        """
+        Return the names of the services of an mDNS type on the network, in lowercase.
+
+        :param service_type: The mDNS service type, e.g. "_raop._tcp.local.".
+        """
+        now = current_time_millis()
+        # the browser keeps the pointers fresh, a service's own records can expire before them
+        return {
+            record.alias_key
+            for record in self.aiozc.zeroconf.cache.async_all_by_details(
+                service_type, _TYPE_PTR, _CLASS_IN
+            )
+            if isinstance(record, DNSPointer) and not record.is_expired(now)
+        }
 
     def is_seen_on_mdns(self, manifest: ProviderManifest, *, identifying: bool = False) -> bool:
         """
@@ -472,6 +496,10 @@ class DiscoveryController(CoreController):
             lock = self._mdns_locks.setdefault(provider.instance_id, asyncio.Lock())
             if state_change == ServiceStateChange.Removed:
                 info = None
+                # before the lock, so a device that does not answer holds up no other device
+                with system_auth_context():
+                    if not await provider.confirm_mdns_service_removed(name):
+                        return
             else:
                 info = AsyncServiceInfo(service_type, name)
                 await info.async_request(zeroconf, 3000)
@@ -503,18 +531,12 @@ class DiscoveryController(CoreController):
     async def _replay_mdns_discovery(self, provider: ProviderInstanceType) -> None:
         """Replay the cached mDNS services of a provider that are still on the network."""
         zeroconf = self.aiozc.zeroconf
-        now = current_time_millis()
-        # the browser keeps the pointers fresh, a service's own records can expire before them
         services = [
             (mdns_type, mdns_name)
             for mdns_type in provider.manifest.mdns_discovery or []
-            for mdns_name in {
-                record.alias_key
-                for record in zeroconf.cache.async_all_by_details(mdns_type, _TYPE_PTR, _CLASS_IN)
-                if isinstance(record, DNSPointer) and not record.is_expired(now)
-            }
+            for mdns_name in self.get_mdns_service_names(mdns_type)
         ]
-        trusted_since = now - MDNS_REPLAY_TRUSTED_AGE * 1000
+        trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
             mdns_name
             for _, mdns_name in services

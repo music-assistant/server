@@ -42,6 +42,11 @@ HLS_CODECS: Final = (ContentType.FLAC,)
 PLAYLIST_NAME: Final[str] = "index.m3u8"
 INIT_SEGMENT_NAME: Final[str] = "init.mp4"
 SEGMENT_SUFFIX: Final[str] = ".m4s"
+# the query by which the init segment and the segments of a stream name the position it starts at
+START_QUERY: Final[str] = "start"
+# the query by which the playlist url of an item names the round of a repeat it plays in, 0 for
+# the first play of the item in its load
+ROUND_QUERY: Final[str] = "round"
 
 # Seconds of audio in a segment. A FLAC frame is a tenth of a second, so a segment is a whole
 # number of frames, and a fragment of the encode. A segment is answered once all of its audio
@@ -264,6 +269,7 @@ class HlsStream:
         name: str,
         logger: logging.Logger,
         realtime: bool = False,
+        start_position: int = 0,
     ) -> None:
         """
         Initialize the stream, on the first request for it.
@@ -280,9 +286,11 @@ class HlsStream:
             pace. The stream then has short segments, a request never waits for an encode to
             make the segments before its own, and a new encode answers its first segment once
             it made the one after it as well.
+        :param start_position: The position in the item the stream starts at, in seconds.
         """
         self.pcm_format = pcm_format
         self.output_format = output_format
+        self.start_position = start_position
         self.encode_format = encode_format_of(output_format)
         self.frames = frames
         self.segment_seconds = REALTIME_SEGMENT_SECONDS if realtime else SEGMENT_SECONDS
@@ -335,6 +343,9 @@ class HlsStream:
     def playlist(self) -> str:
         """Return the playlist of the stream, which lists the segments of its declared length."""
         rate = self.output_format.sample_rate
+        # the parts of a stream that starts further in name that start: the next play of an
+        # item that repeats itself can have a stream of its own while the player reads this one
+        query = f"?{START_QUERY}={self.start_position}" if self.start_position else ""
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
@@ -342,11 +353,11 @@ class HlsStream:
             "#EXT-X-MEDIA-SEQUENCE:0",
             "#EXT-X-PLAYLIST-TYPE:VOD",
             "#EXT-X-INDEPENDENT-SEGMENTS",
-            f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}"',
+            f'#EXT-X-MAP:URI="{INIT_SEGMENT_NAME}{query}"',
         ]
         for index in range(self.segment_count):
             frames = min(self.segment_frames, self.frames - index * self.segment_frames)
-            lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}"]
+            lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}{query}"]
         lines.append("#EXT-X-ENDLIST")
         return "\n".join(lines) + "\n"
 

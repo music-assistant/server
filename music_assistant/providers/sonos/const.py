@@ -34,6 +34,8 @@ SOURCE_LINE_IN_OF = f"{SOURCE_LINE_IN}@"
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
 SOURCE_UNKNOWN = "unknown"
+# playback another controller loaded over UPnP, for which the speaker names no source
+SOURCE_EXTERNAL = "external"
 SOURCE_TV = "tv"
 SOURCE_RADIO = "radio"
 # a Music Assistant session this server did not start, such as another server's

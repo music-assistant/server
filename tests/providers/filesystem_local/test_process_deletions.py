@@ -21,6 +21,7 @@ def _create_provider() -> tuple[LocalFileSystemProvider, dict[MediaType, MagicMo
     provider.media_content_type = "music"
     provider.logger = MagicMock()
     provider.mass = MagicMock()
+    provider.cache = MagicMock(delete=AsyncMock())
     controllers: dict[MediaType, MagicMock] = {}
     for media_type in (MediaType.TRACK, MediaType.PLAYLIST, MediaType.AUDIOBOOK):
         controller = MagicMock()

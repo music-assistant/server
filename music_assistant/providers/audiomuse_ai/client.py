@@ -62,10 +62,17 @@ class AudioMuseClient:
     async def health(self) -> bool:
         """Return True when the server answers its health probe with status ok."""
         try:
-            data = await self._request("GET", "/api/health")
+            await self.check_health()
         except AudioMuseError:
             return False
-        return isinstance(data, dict) and data.get("status") == "ok"
+        return True
+
+    async def check_health(self) -> None:
+        """Raise AudioMuseError, with a cause if the request itself failed, unless all is well."""
+        data = await self._request("GET", "/api/health")
+        if not isinstance(data, dict) or data.get("status") != "ok":
+            msg = "AudioMuse-AI health check did not return status ok"
+            raise AudioMuseError(msg)
 
     async def check_auth(self) -> None:
         """Raise LoginFailed when the server rejects the configured API token."""
@@ -164,5 +171,6 @@ class AudioMuseClient:
                     raise AudioMuseError(msg, status=resp.status)
                 return await resp.json()
         except (ClientError, TimeoutError) as err:
-            msg = f"AudioMuse-AI {method} {path} failed: {err!r}"
+            # the repr of an aiohttp error holds the request headers, with the API token
+            msg = f"AudioMuse-AI {method} {path} failed: {err.__class__.__name__}: {err}"
             raise AudioMuseError(msg) from err

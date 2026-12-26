@@ -13,6 +13,7 @@ from music_assistant.constants import CONF_SAMPLE_RATES
 from music_assistant.models.player import DeviceInfo
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from music_assistant.providers.sonos.player import SonosPlayer
+from tests.common import mock_player_mass
 
 HI_RES_MODEL = "Era 300"
 # a model from NON_HIRES_MODELS, which is kept at 16 bit
@@ -22,6 +23,8 @@ NON_HI_RES_MODEL = "Connect:Amp"
 def _make_player(model: str, config_value: Any = None) -> SonosPlayer:
     """Create a SonosPlayer for the given model, with an optional stored rate selection."""
     player = SonosPlayer.__new__(SonosPlayer)
+    player.mass = mock_player_mass()
+    player._protocol_id = "sonos_player"
     player._attr_device_info = DeviceInfo(model=model, manufacturer="Sonos")
     player._cache = {}
     config = MagicMock()

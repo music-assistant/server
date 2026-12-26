@@ -75,6 +75,7 @@ _FEATURED_ARTIST_SPLITTER = re.compile(
 )
 # Split structured artist lists conservatively; '&' and 'with' often belong to band names.
 _ARTIST_LIST_SPLITTER = re.compile(r"\s*,\s*")
+_SPACED_AND = re.compile(r"\sand\s", re.IGNORECASE)
 # How a station joins the artists of one credit into a single name, where a provider lists
 # them separately ("FISHER & LAUREL", "Calvin Harris feat. Rihanna"). Only a credited string
 # is split this way: a provider's artist name may hold '&' or 'with' as part of a band name,
@@ -228,7 +229,9 @@ def compare_artist(
     ):
         return False
     # finally comparing on (exact) name match
-    return compare_strings(base_item.name, compare_item.name, strict=strict)
+    return compare_strings(
+        _without_leading_the(base_item.name), _without_leading_the(compare_item.name), strict=strict
+    )
 
 
 def compare_album(
@@ -803,6 +806,11 @@ def track_durations_agree(base_track: Track, compare_track: Track) -> bool:
     return not _track_durations_conflict(base_track, compare_track, _ISRC_DURATION_TOLERANCE)
 
 
+def track_versions_conflict(base_track: Track, compare_track: Track) -> bool:
+    """Return whether the versions of two tracks name different recordings, such as a live take."""
+    return _track_versions_conflict(_track_version(base_track), _track_version(compare_track))
+
+
 def compare_playlist(
     base_item: Playlist | ItemMapping,
     compare_item: Playlist | ItemMapping,
@@ -1181,6 +1189,17 @@ def compare_explicit(base: MediaItemMetadata, compare: MediaItemMetadata) -> boo
     return None
 
 
+def is_explicit_album(album: Album, tracks: Iterable[Track] = ()) -> bool:
+    """
+    Return whether an album is known to be explicit, by its own flag or by one of its tracks.
+
+    :param album: The album.
+    :param tracks: The tracks of the album, as far as they are at hand.
+    """
+    # not every music service flags the album itself, so its flag alone never rules it out
+    return bool(album.metadata.explicit) or any(track.metadata.explicit for track in tracks)
+
+
 @lru_cache(maxsize=1024)
 def _normalize_version_tokens(value: str) -> tuple[str, ...]:
     """Return meaningful, deduplicated version tokens in stable order."""
@@ -1256,10 +1275,19 @@ def _compare_safe_strings(base: str, compare: str) -> bool:
     return "".join(base.split()).casefold() == "".join(compare.split()).casefold()
 
 
+def _without_leading_the(name: str) -> str:
+    """Return an artist name without a leading 'The', unless that is the whole name."""
+    if name[:4].casefold() == "the " and name[4:].strip():
+        return name[4:]
+    return name
+
+
 @lru_cache(maxsize=1024)
 def _normalize_name(name: str) -> str:
     """Return a punctuation/diacritic/whitespace-insensitive name for identity checks."""
-    core = create_safe_string(name, True, True)
+    # providers write the same name with '&' or 'and' ("Tom Petty & the Heartbreakers");
+    # the safe string drops the '&', so drop a spaced 'and' too
+    core = create_safe_string(_SPACED_AND.sub(" ", name), True, True)
     if not core:
         # a name made up entirely of symbols is decided on its complete raw spelling
         return core
@@ -1438,7 +1466,10 @@ def _artist_credited(name: str, credit_groups: set[frozenset[str]]) -> bool:
 
 def _artist_credit_key(name: str) -> str:
     """Return a stable key for an artist credit."""
-    return create_safe_string(name, True, True) or "".join(name.split()).casefold()
+    return (
+        create_safe_string(_without_leading_the(name), True, True)
+        or "".join(name.split()).casefold()
+    )
 
 
 def _credit_artist_parts(name: str) -> tuple[str, ...]:

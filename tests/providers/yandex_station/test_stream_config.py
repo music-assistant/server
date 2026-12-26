@@ -10,6 +10,7 @@ from music_assistant_models.config_entries import ConfigEntry, PlayerConfig
 from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
 
 from music_assistant.constants import CONF_LIVE_SOURCE_PLAYBACK_QUALITY, CONF_PLAYBACK_QUALITY
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.yandex_station.player import YandexStationPlayer
 
 if TYPE_CHECKING:
@@ -52,7 +53,7 @@ async def test_new_station_uses_wav_for_queue_and_live_sources() -> None:
 
 def test_a_station_requires_a_content_length() -> None:
     """The Station gets a content length on every stream."""
-    assert _make_player().requires_content_length is True
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in _make_player().declared_playback_quirks
 
 
 @pytest.mark.parametrize(

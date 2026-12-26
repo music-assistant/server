@@ -21,6 +21,7 @@ import fcntl
 import os
 import shutil
 import termios
+from collections import deque
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -35,6 +36,7 @@ from music_assistant.constants import (
     CONF_VALUE_ENABLED,
     CONF_VOLUME_NORMALIZATION,
 )
+from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.pulse_capture import (
     CAPTURE_CHANNELS,
@@ -51,7 +53,10 @@ from music_assistant.providers.spotify.constants import (
     SOLOIST_DATA_DIR_NAME,
     SOLOIST_DEVICE_NAME,
 )
-from music_assistant.providers.spotify.helpers import soloist_session_present
+from music_assistant.providers.spotify.helpers import (
+    forget_soloist_session,
+    soloist_session_present,
+)
 from music_assistant.providers.spotify_connect.base import (
     AUDIO_QUALITY_LOSSLESS,
     spotify_source_audio_format,
@@ -63,7 +68,12 @@ from music_assistant.providers.spotify_connect.soloist import (
     write_audio_prefs,
 )
 from music_assistant.providers.spotify_connect.soloist.runtime import (
+    DATA_DIR_BUSY_MARKER,
     EXIT_CODE_BUILD_EXPIRED,
+    KNOWN_ENGINE_MESSAGES,
+    LOGIN_FAILED_MARKER,
+    NO_STORED_LOGIN_MARKER,
+    UNPAIRED_MARKER,
     WS_ADDR_FILE,
     WS_PORT_FILE,
     SoloistAuthState,
@@ -169,20 +179,13 @@ _BYTES_PER_MS: Final[float] = _BYTES_PER_SECOND / 1000
 # Between two items of a queue no run is up for about a second. For this long
 # after a run that played, the account still counts as Music Assistant's.
 _ACCOUNT_HELD_GRACE_S: Final[float] = 10.0
-# The engine allows one daemon per data directory and refuses to start otherwise,
-# exiting with a plain code 1 - its message is the only way to tell that case
-# apart from any other startup failure.
-_DATA_DIR_BUSY_MARKER: Final[str] = "another session is running"
-# A daemon that cannot log in advertises itself for pairing instead of failing,
-# and then sits there until the startup budget runs out. The engine reports no
-# other way that a stored session is gone.
-_UNPAIRED_MARKER: Final[str] = "waiting for login"
-# A sign-in Spotify turns down leaves the daemon running and silent, with no
-# event and no exit: the line is its only report. Seen as a one-off that the
-# very next daemon did not repeat, so it fails the item, not the pairing.
-_LOGIN_FAILED_MARKER: Final[str] = "login failed"
 # how long the log reader is given to catch up on a daemon's parting words
 _LOG_DRAIN_TIMEOUT_S: Final[float] = 2.0
+# A run that ends without audio this long after its spawn was not just stopped early:
+# the engine normally sounds within a second, and the queue waits at least 15 s for it.
+_SLOW_START_S: Final[float] = 10.0
+# how many finished runs the diagnostics describe
+_DIAGNOSTICS_RUNS: Final[int] = 5
 
 
 class SoloistSessionBusyError(ProviderStreamLimitError):
@@ -239,6 +242,8 @@ class SoloistBackend(SpotifyPlaybackBackend):
         # only be spawned once the previous one is gone — holding this across
         # the teardown is what sequences that.
         self._run_lock = asyncio.Lock()
+        # how the last runs went, oldest first
+        self._finished_runs: deque[dict[str, SerializableType]] = deque(maxlen=_DIAGNOSTICS_RUNS)
 
     def source_audio_format(self, media_type: MediaType) -> AudioFormat:
         """
@@ -400,6 +405,7 @@ class SoloistBackend(SpotifyPlaybackBackend):
             "paired": await asyncio.to_thread(self._has_stored_session),
             "session_active": run is not None,
             **({"current_item": run.spotify_uri} if run is not None else {}),
+            "recent_runs": list(self._finished_runs),
         }
 
     async def _acquire_run(
@@ -475,8 +481,8 @@ class SoloistBackend(SpotifyPlaybackBackend):
         fresh = _SingleTrackRun(self, spotify_uri, seek_ms, streamdetails)
         try:
             await fresh.start()
-        except BaseException:
-            await fresh.stop()
+        except BaseException as err:
+            await fresh.stop(start_error=err)
             raise
         self._run = fresh
         return fresh
@@ -710,7 +716,12 @@ class _SingleTrackRun:
     _endpoint_at: float | None = None
     _login_at: float | None = None
     _started_at: float | None = None
+    _first_audio_at: float | None = None
     _last_audio_at: float | None = None
+    # the status the engine reported last
+    _engine_status: str | None = None
+    # the build that exited as expired, read before its replacement was installed
+    _expired_build_version: str | None = None
 
     def __init__(
         self,
@@ -752,7 +763,8 @@ class _SingleTrackRun:
         self._reader: asyncio.StreamReader | None = None
         self._error: str | None = None
         self._logged_in: bool | None = None
-        self._data_dir_busy = False
+        # the known engine messages that appeared, in order
+        self._engine_messages: list[str] = []
         self._unpaired = False
         self._stopped = False
         # the engine is done with the item: what the capture still holds is its last audio
@@ -860,15 +872,19 @@ class _SingleTrackRun:
         # in three stages: it publishes its endpoint, then accepts a connection,
         # then restores its session and logs in. A failure reported while the
         # endpoint is still awaited - the engine having no session to log in
-        # with - is watched for throughout.
+        # with - is watched for throughout, and so is the engine exiting.
         try:
             async with asyncio.timeout(_STARTUP_TIMEOUT_S):
-                while not self._error and not (
+                while not (self._error or self._engine_exited) and not (
                     client_ready.is_set() and client.connected and self._logged_in
                 ):
                     await asyncio.sleep(_CONNECT_POLL_S)
         except TimeoutError:
             self._raise_startup_error("could not connect and sign in")
+        if self._engine_exited:
+            await self._raise_failed_start(
+                proc, f"stopped right after it started (exit code {proc.returncode})"
+            )
         if self._error or not client.connected:
             self._raise_startup_error("did not start up correctly")
         await self._await_playback_started(proc)
@@ -890,7 +906,12 @@ class _SingleTrackRun:
             yield chunk
         if self._error is not None:
             raise AudioError(self._error)
-        self._validate_delivery(delivery)
+        try:
+            self._validate_delivery(delivery)
+        except AudioError as err:
+            # kept, so the run's teardown counts it as failed
+            self._error = str(err)
+            raise
 
     def release(self) -> bool:
         """
@@ -943,17 +964,26 @@ class _SingleTrackRun:
             "Spotify session moved to %d ms of %s", seek_position_ms, self.spotify_uri
         )
 
-    async def stop(self) -> None:
+    async def stop(self, start_error: BaseException | None = None) -> None:
         """
         Tear the run down: stop the daemon, the reader and the capture sink.
 
         Safe to call again after a cancelled teardown: every step is idempotent
         and the run is only marked torn down once they have all run, so a
         cancellation part-way cannot leave the daemon or the sink behind.
+
+        A run that failed before its first audio, or waited unusually long for
+        it, is logged as a warning. Every run is kept for the diagnostics.
+
+        :param start_error: What the run's start failed with, if it did.
         """
         if self._teardown_done:
             return
+        # judged before the teardown, which ends the engine with an exit code of its own
+        outcome = None if self._stopped else self._outcome(start_error)
         self._stopped = True
+        if outcome is not None:
+            self.backend._finished_runs.append(outcome)
         self._release_waiters()
         if self._engine_exited and (proc := self._proc) is not None:
             # The engine exits on its own at its item's end: reap it before
@@ -993,6 +1023,8 @@ class _SingleTrackRun:
                 await sink.unload()
             self._sink = None
         self._teardown_done = True
+        if outcome is not None and outcome["outcome"] == "failed":
+            await self._warn_no_audio(outcome)
 
     # ---- internals ----
 
@@ -1148,14 +1180,18 @@ class _SingleTrackRun:
         except TimeoutError:
             self._raise_startup_error("did not start playing in time")
         if self._error or not self._started.is_set():
-            if proc.returncode is not None:
-                # let the log reader catch up, so the daemon's own complaint can
-                # be reported instead of a generic startup failure
-                await self._drain_log()
-            if proc.returncode == EXIT_CODE_BUILD_EXPIRED:
-                # an expired build exits with code 10 right at spawn
-                await self._handle_expired_build()
-            self._raise_startup_error("stopped before it started playing")
+            await self._raise_failed_start(proc, "stopped before it started playing")
+
+    async def _raise_failed_start(self, proc: AsyncProcess, detail: str) -> NoReturn:
+        """Raise the most specific failure for a start that ended early, the engine's own included."""
+        if proc.returncode is not None:
+            # let the log reader catch up, so the daemon's own complaint can
+            # be reported instead of a generic startup failure
+            await self._drain_log()
+        if proc.returncode == EXIT_CODE_BUILD_EXPIRED:
+            # an expired build exits with code 10 right at spawn
+            await self._handle_expired_build()
+        self._raise_startup_error(detail)
 
     async def _drain_log(self) -> None:
         """Give the log reader a moment to deliver the daemon's parting words."""
@@ -1166,11 +1202,12 @@ class _SingleTrackRun:
 
     async def _handle_expired_build(self) -> NoReturn:
         """Replace the expired soloist build and fail the item with an accurate message."""
+        manager = SoloistBinaryManager(self.mass)
+        build = await asyncio.to_thread(manager.diagnostics)
+        self._expired_build_version = build.get("version") or "unknown"
         try:
             # bypass the verify cache — it would hand back the same expired binary
-            self.backend._binary = await SoloistBinaryManager(self.mass).ensure_fresh(
-                self.backend._consent, force=True
-            )
+            self.backend._binary = await manager.ensure_fresh(self.backend._consent, force=True)
         except SoloistError as err:
             raise AudioError(
                 "Spotify Soloist build expired and no replacement could be installed"
@@ -1195,7 +1232,7 @@ class _SingleTrackRun:
             if provider.available:
                 provider.unload_with_error(error)
             raise error
-        if self._data_dir_busy:
+        if DATA_DIR_BUSY_MARKER in self._engine_messages:
             # a daemon from an earlier Music Assistant process is still holding
             # this provider's data directory; nothing here can reach it
             raise AudioError(
@@ -1281,11 +1318,19 @@ class _SingleTrackRun:
             # the third-party binary's own output may echo argv (which carries
             # the api key), so redact it before logging
             text = line.replace(api_key, "<redacted>") if api_key else line
-            if _DATA_DIR_BUSY_MARKER in text:
-                self._data_dir_busy = True
-            if _UNPAIRED_MARKER in text and not self._unpaired:
+            self._engine_messages.extend(
+                message
+                for message in KNOWN_ENGINE_MESSAGES
+                if message in text and message not in self._engine_messages
+            )
+            if NO_STORED_LOGIN_MARKER in text and not self._unpaired:
+                # nothing left to log in with, so no check against the stored session;
+                # the per-user folder the engine left would still read as a pairing
+                self._lose_pairing()
+                await asyncio.to_thread(forget_soloist_session, self.backend._data_dir)
+            if UNPAIRED_MARKER in text and not self._unpaired:
                 await self._check_pairing_lost()
-            if _LOGIN_FAILED_MARKER in text and not self._started.is_set():
+            if LOGIN_FAILED_MARKER in text and not self._started.is_set():
                 # only a sign-in refused before the item started is this run's
                 # failure; once it plays, the engine's own recovery (or the
                 # stall timeout) decides
@@ -1305,6 +1350,10 @@ class _SingleTrackRun:
         """
         if await asyncio.to_thread(self.backend._has_stored_session):
             return
+        self._lose_pairing()
+
+    def _lose_pairing(self) -> None:
+        """Fail the run as one whose pairing is gone, which sends the user back through setup."""
         self._unpaired = True
         self._fail("Spotify is no longer signed in and has to be paired again")
 
@@ -1462,6 +1511,8 @@ class _SingleTrackRun:
         delivery.read_bytes += len(chunk) - sounding
         if not chunk:
             return True
+        if self._first_audio_at is None:
+            self._first_audio_at = asyncio.get_running_loop().time()
         if not self._startup_logged:
             self._startup_logged = True
             self._log_startup_timing()
@@ -1578,6 +1629,7 @@ class _SingleTrackRun:
             self._observe_position(data.position.position_ms)
             return
         if isinstance(data, SoloistPlaybackState):
+            self._engine_status = data.status
             if data.volume is not None:
                 await self._pin_volume(data.volume)
             if data.item is not None and data.item.uri:
@@ -1694,7 +1746,6 @@ class _SingleTrackRun:
 
     def _log_startup_timing(self) -> None:
         """Log how long each startup stage took, measured from the spawn (never the argv)."""
-        now = asyncio.get_running_loop().time()
 
         def since(stamp: float | None) -> str:
             return f"{stamp - self._spawned_at:.2f}s" if stamp is not None else "n/a"
@@ -1705,7 +1756,84 @@ class _SingleTrackRun:
             since(self._endpoint_at),
             since(self._login_at),
             since(self._started_at),
-            since(now),
+            since(self._first_audio_at),
+        )
+
+    def _outcome(self, start_error: BaseException | None) -> dict[str, SerializableType]:
+        """Return how the run went, for the diagnostics (no uri and no engine output)."""
+        now = asyncio.get_running_loop().time()
+        spawned = self._spawned_at > 0
+        proc = self._proc
+        exit_code = proc.returncode if proc is not None else None
+        # a cancellation is the queue letting go, not a failure of the run
+        if self._error is None and isinstance(start_error, Exception):
+            error: str | None = str(start_error)
+        else:
+            error = self._error
+        if self._first_audio_at is not None:
+            outcome = "played"
+        elif error is not None or (spawned and now - self._spawned_at >= _SLOW_START_S):
+            outcome = "failed"
+        else:
+            outcome = "stopped early"
+
+        def since(stamp: float | None) -> float | None:
+            return round(stamp - self._spawned_at, 2) if spawned and stamp is not None else None
+
+        return {
+            "ended_at": utc().isoformat(timespec="seconds"),
+            "outcome": outcome,
+            "progress": self._progress(now, exit_code) if spawned else "engine not started",
+            "seconds_from_spawn": {
+                "endpoint": since(self._endpoint_at),
+                "signed_in": since(self._login_at),
+                "track_started": since(self._started_at),
+                "first_audio": since(self._first_audio_at),
+                "ended": since(now),
+            },
+            "exit_code": exit_code,
+            "engine_status": self._engine_status,
+            "engine_messages": list(self._engine_messages),
+            "error": error,
+        }
+
+    def _progress(self, now: float, exit_code: int | None) -> str:
+        """Return in plain words how far the engine got towards the item's audio."""
+        if self._first_audio_at is not None:
+            return "delivered audio"
+        waited = f"within {now - self._spawned_at:.1f} s"
+        exited = f"(exit code {exit_code})"
+        if self._endpoint_at is None:
+            if exit_code is not None:
+                return f"exited right after starting {exited}"
+            return f"no response from the engine {waited}"
+        if self._login_at is None:
+            if exit_code is not None:
+                return f"exited before it signed in to Spotify {exited}"
+            return f"did not sign in to Spotify {waited}"
+        if self._started_at is None:
+            if exit_code is not None:
+                return f"signed in but exited before it started the track {exited}"
+            return f"signed in but did not start the track {waited}"
+        if exit_code is not None:
+            return f"started the track but exited before any audio {exited}"
+        return (
+            f"started the track but delivered no audio {waited} "
+            f"(engine status: {self._engine_status or 'unknown'})"
+        )
+
+    async def _warn_no_audio(self, outcome: dict[str, SerializableType]) -> None:
+        """Log why the run ended without audio."""
+        if (version := self._expired_build_version) is None:
+            build = await asyncio.to_thread(SoloistBinaryManager(self.mass).diagnostics)
+            version = build.get("version") or "unknown"
+        messages = ", ".join(f'"{message}"' for message in self._engine_messages)
+        self.logger.warning(
+            "Spotify Soloist gave no audio for %s: %s (%sSoloist build %s)",
+            self.spotify_uri,
+            outcome["progress"],
+            f"engine reported {messages}; " if messages else "",
+            version,
         )
 
     def _log_end_timing(self, delivery: _Delivery, owed: int | None) -> None:

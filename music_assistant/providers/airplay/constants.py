@@ -343,6 +343,17 @@ AIRPLAY_MEMBER_WRITE_GRACE: Final[float] = 3.0
 # Steps in which that wait is counted: a stalled event loop holds up every write alike, so a
 # step that ran late does not count.
 AIRPLAY_MEMBER_WRITE_GRACE_STEP: Final[float] = 0.25
+# The same wait when the members play a live source: they then have less than 1.5 s of audio,
+# mostly about half a second, so a member that stops reading silences the others much sooner.
+AIRPLAY_LIVE_MEMBER_WRITE_GRACE: Final[float] = 0.2
+# How far ahead of the audible position a live source is fed, for one member, for a group and
+# with a member that streams buffered, which needs its audio sooner.
+AIRPLAY_LIVE_SOLO_LEAD_MS: Final[int] = 400
+AIRPLAY_LIVE_LEAD_MS: Final[int] = 500
+AIRPLAY_LIVE_LEAD_BUFFERED_MS: Final[int] = 700
+# How little of that may be left before silence brings it back, without and with such a member.
+AIRPLAY_LIVE_MIN_RESERVE_MS: Final[int] = 250
+AIRPLAY_LIVE_MIN_RESERVE_BUFFERED_MS: Final[int] = 500
 
 # How far ahead of the audible position the binary sends audio to the receiver,
 # which is audio that can no longer be changed (AirPlayStream.delivery_lead_ms).
@@ -442,21 +453,30 @@ AIRPLAY_VOLUME_MUTE: Final[float] = -144.0
 # an echo that arrives after the next level was already sent would otherwise be
 # read as the user turning the knob and written straight back to the device.
 AIRPLAY_VOLUME_ECHO_GRACE_S: Final[float] = 2.0
-# Providers of the native protocol of devices that can set a level of their own when an
+# Providers of the own protocol of devices that can set a level of their own when an
 # AirPlay session starts without one (a WiiM Mini jumps to 60%, a Bose SoundTouch to
-# 100%). While that native protocol owns the volume, a session to such a device starts
-# at its native level. The value is how far below the whole percent that level is sent,
-# in volume points: on a WiiM a whole percent is the border between two of its levels,
-# of which it takes the higher one for most levels, and a quarter point lower is inside
-# the level itself. Only devices whose AirPlay scale has the steps of their native scale
-# are listed: one with another scale needs its level converted first. Any other device
-# gets no start volume and keeps the level it has. Only a protocol with the native role
-# counts: a device such a provider only controls (a generic LinkPlay device of the wiim
-# provider) is not known to set a level of its own.
+# 100%, a generic LinkPlay speaker such as an Edifier MS50A to the level it had when it
+# last left AirPlay, which is 100% after a power cut). While that protocol owns the
+# volume, a session to such a device starts at its level. The value is how far below the
+# whole percent that level is sent, in volume points: on a WiiM or an Edifier a whole
+# percent is the border between two of its levels, of which it takes the higher one for
+# most levels, and a quarter point lower is inside the level itself. Only devices whose
+# AirPlay scale has the steps of their own scale are listed: one with another scale needs
+# its level converted first. Any other device gets no start volume and keeps the level it
+# has. The wiim provider counts with both its native WiiM devices and the generic LinkPlay
+# devices it only controls.
 AIRPLAY_NATIVE_START_VOLUME_PROVIDERS: Final[dict[str, float]] = {
     "wiim": 0.25,
     "bose_soundtouch": 0.0,
 }
+# How long a session start waits for the native start protocol to read the level of its
+# device afresh (see AirPlayPlayer.refresh_native_start_volume) before it starts at the
+# level already known.
+AIRPLAY_NATIVE_VOLUME_REFRESH_TIMEOUT_S: Final[float] = 1.0
+# How long before a session reads its native start level a volume command given through
+# Music Assistant still counts as newer than that level. The command is recorded when it is
+# given, but can wait behind another one before it reaches the device and its protocol.
+AIRPLAY_QUEUED_VOLUME_COMMAND_S: Final[float] = 2.0
 
 AIRPLAY_PCM_FORMAT = AudioFormat(
     content_type=ContentType.from_bit_depth(16), sample_rate=44100, bit_depth=16
@@ -472,6 +492,10 @@ AIRPLAY_HIRES_AUDIO_FORMATS: Final[int] = sum(AIRPLAY_HIRES_FORMATS)
 AIRPLAY_HIRES_SAMPLE_RATES: Final[list[tuple[int, int]]] = [
     (sample_rate, 24) for sample_rate in AIRPLAY_HIRES_FORMATS.values()
 ]
+# audioFormat bit of AAC-LC at 44.1 kHz, the rate of AIRPLAY_PCM_FORMAT, and the bit rate
+# (kbit/s) the cliairplay binary encodes it at.
+AIRPLAY_AAC_FORMAT: Final[int] = 1 << 22
+AIRPLAY_AAC_BIT_RATE: Final[int] = 256
 
 BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.PLAY_MEDIA,

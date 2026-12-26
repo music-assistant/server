@@ -27,6 +27,7 @@ from tests.common import (
     attach_mock,
     collect_loop_errors,
     grouping_player_controller,
+    use_queue_id_binding,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +41,7 @@ def _create_mock_mass(venue_player: MagicMock | None) -> MagicMock:
     mass = MagicMock()
     mass.players.get_player.return_value = venue_player
     mass.players.cmd_set_members = AsyncMock()
+    use_queue_id_binding(mass.player_queues)
     return mass
 
 

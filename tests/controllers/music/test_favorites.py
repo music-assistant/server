@@ -9,17 +9,20 @@ from uuid import uuid4
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import EventType, MediaType, ProviderSharing
+from music_assistant_models.enums import EventType, MediaType, ProviderSharing, ProviderType
 from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import Artist, ProviderMapping, UniqueList
 
 from music_assistant.constants import DB_TABLE_FAVORITES
+from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.favorites import PENDING_USER_ID
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     impersonated_user,
 )
+from music_assistant.helpers.tags import AudioTags
+from music_assistant.providers.builtin import BuiltinProvider
 from tests.common import set_music_source_access
 
 from .helpers import create_track
@@ -353,6 +356,59 @@ async def test_removing_an_item_drops_its_favorites(favorites_mass: MusicAssista
     assert await _favorite_rows(mass, track.item_id) == []
 
 
+def _load_builtin_provider(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load the provider of plain URLs, with a stream probe that reports a song."""
+    provider = BuiltinProvider(
+        mass,
+        MagicMock(domain="builtin", type=ProviderType.MUSIC),
+        MagicMock(instance_id="builtin", get_value=MagicMock(return_value="GLOBAL")),
+        set(),
+    )
+    provider.available = True
+    tags = AudioTags(
+        raw={},
+        sample_rate=44100,
+        channels=2,
+        bits_per_sample=16,
+        format="mp3",
+        bit_rate=320,
+        duration=200,
+        tags={"title": "Plain Song", "artist": "Plain Artist"},
+        has_cover_image=False,
+        filename="song.mp3",
+    )
+    monkeypatch.setattr(provider, "_get_media_info", AsyncMock(return_value=tags))
+    monkeypatch.setitem(mass._providers, "builtin", provider)
+
+
+@pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.RADIO])
+async def test_a_plain_url_is_liked_disliked_and_cleared_by_its_own_uri(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, media_type: MediaType
+) -> None:
+    """A track or radio station played by URL takes every state through its builtin URI."""
+    mass = favorites_mass
+    monkeypatch.setattr(mass.metadata, "update_metadata", AsyncMock())
+    _load_builtin_provider(mass, monkeypatch)
+    url = f"http://media.example.com/{uuid4().hex}.mp3"
+    uri = f"builtin://{media_type.value}/{url}"
+    ctrl = mass.music.get_controller(media_type)
+
+    states: list[bool | None] = []
+    token = current_user.set(_user(USER_A))
+    try:
+        for favorite in (True, False, None):
+            await mass.music.set_item_favorite(uri, favorite)
+            rows = await ctrl.get_library_items_by_prov_id(
+                provider_instance_id_or_domain="builtin", provider_item_id=url
+            )
+            assert len(rows) == 1
+            states.append((await ctrl.get_library_item(rows[0].item_id)).favorite)
+    finally:
+        current_user.reset(token)
+
+    assert states == [True, False, None]
+
+
 @pytest.mark.parametrize("radio", [True, False], ids=["radio-song", "queue-track"])
 async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks(
     favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, radio: bool
@@ -406,3 +462,11 @@ async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks
             favorites[user_id] = playing.favorite
 
     assert favorites == {USER_A: True, USER_B: None}
+
+
+@pytest.mark.parametrize(
+    "method", ["set_item_favorite", "add_item_to_favorites", "remove_item_from_favorites"]
+)
+async def test_the_commands_accept_a_user(method: str) -> None:
+    """Home Assistant can set favorites as one of its users."""
+    assert getattr(getattr(MusicController, method), "api_allow_impersonation", False)

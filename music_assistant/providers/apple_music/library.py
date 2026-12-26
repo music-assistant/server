@@ -174,9 +174,7 @@ class AppleMusicLibraryManager:
         marker = str(response["meta"]["total"])
         if media_type == MediaType.ARTIST:
             return marker
-        # the album tracks setting changes what an album sync imports
-        album_tracks = self.provider.library_sync_album_tracks_enabled()
-        return f"{marker}|{await self._get_recently_added_marker()}|{album_tracks}"
+        return f"{marker}|{await self._get_recently_added_marker()}"
 
     async def get_favourites_marker(self) -> str:
         """Return a marker that changes when a song is rated in any Apple Music app."""

@@ -10,6 +10,7 @@ from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.helpers.oauth import (
+    HOSTED_CALLBACK_URL,
     OAUTH_STEP_TIMEOUT,
     authorization_code_from_params,
     hosted_bounce_redirect,
@@ -29,8 +30,6 @@ CONF_ENTRY_CLIENT_ID = ConfigEntry(
     required=True,
 )
 
-HELP_LINK_URL = "https://www.music-assistant.io/music-providers/yoto/"
-DEVELOPER_LOGIN_URL = "https://dashboard.yoto.dev/"
 AUTHORIZE_URL = "https://login.yotoplay.com/authorize"
 TOKEN_URL = "https://login.yotoplay.com/oauth/token"  # noqa: S105 - URL
 AUDIENCE = "https://api.yotoplay.com"
@@ -43,25 +42,20 @@ async def run_setup(session: SetupSession) -> None:
     :param session: The setup session driving the flow.
     """
     setup_data = dict(session.context.setup_data)
-    client_id_default = str(setup_data.get(CONF_CLIENT_ID) or "")
+    client_id_default = str(setup_data.get(CONF_CLIENT_ID) or "") or None
     errors: dict[str, str | SetupFlowError] | None = None
 
     while True:
         submitted = await session.form(
-            [
-                ConfigEntry(
-                    key="intro",
-                    type=ConfigEntryType.LABEL,
-                    help_link=HELP_LINK_URL,
-                ),
-                replace(CONF_ENTRY_CLIENT_ID, value=client_id_default),
-            ],
+            [replace(CONF_ENTRY_CLIENT_ID, value=client_id_default)],
             step_id="user",
             errors=errors,
+            translation_params=[HOSTED_CALLBACK_URL],
+            copy_text=HOSTED_CALLBACK_URL,
         )
         client_id = str(submitted.get(CONF_CLIENT_ID) or "").strip()
         if not client_id:
-            errors = {"base": "missing_client_id"}
+            errors = {CONF_CLIENT_ID: "required"}
             continue
 
         try:

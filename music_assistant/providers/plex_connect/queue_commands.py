@@ -99,6 +99,7 @@ class QueueCommandsMixin:
             player_id = self._ma_player_id
             if not player_id:
                 return web.Response(status=500, text="No player assigned to this server")
+            ma_queue_id = self.provider.mass.player_queues.queue_id_for(player_id)
 
             if container_key and "/playQueues/" in container_key:
                 queue_id_match = re.search(r"/playQueues/(\d+)", container_key)
@@ -112,7 +113,7 @@ class QueueCommandsMixin:
                     self.play_queue_item_ids = {}
                     media = await self._resolve_plex_item(key)
                     await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
+                        queue_id=ma_queue_id,
                         media=media,
                         option=QueueOption.REPLACE,
                         shuffle=shuffle,
@@ -122,7 +123,7 @@ class QueueCommandsMixin:
                 self.play_queue_item_ids = {}
                 media_to_play = await self._resolve_plex_item(container_key)
                 await self.provider.mass.player_queues.play_media(
-                    queue_id=player_id,
+                    queue_id=ma_queue_id,
                     media=media_to_play,
                     option=QueueOption.REPLACE,
                     shuffle=shuffle,
@@ -132,7 +133,7 @@ class QueueCommandsMixin:
                 self.play_queue_item_ids = {}
                 media = await self._resolve_plex_item(key)
                 await self.provider.mass.player_queues.play_media(
-                    queue_id=player_id,
+                    queue_id=ma_queue_id,
                     media=media,
                     option=QueueOption.REPLACE,
                     shuffle=shuffle,
@@ -140,7 +141,7 @@ class QueueCommandsMixin:
 
             # Always sync shuffle state so that a previously enabled MA shuffle
             # does not reorder an unshuffled Plex queue.
-            await self.provider.mass.player_queues.set_shuffle(player_id, shuffle)
+            await self.provider.mass.player_queues.set_shuffle(ma_queue_id, shuffle)
 
             if offset > 0:
                 await self._seek_to_offset_after_playback(player_id, offset)
@@ -216,7 +217,7 @@ class QueueCommandsMixin:
                         self.play_queue_item_ids[0] = first_play_queue_item_id
 
                     await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
+                        queue_id=self.provider.mass.player_queues.queue_id_for(player_id),
                         media=first_track,
                         option=QueueOption.REPLACE,
                         # as in _play_from_plex_queue: the tracks that follow are appended in Plex's order
@@ -293,13 +294,14 @@ class QueueCommandsMixin:
                 LOGGER.error("No player assigned to this server")
                 return web.Response(status=500, text="No player assigned")
 
-            ma_queue = self.provider.mass.player_queues.get(player_id)
+            ma_queue_id = self.provider.mass.player_queues.queue_id_for(player_id)
+            ma_queue = self.provider.mass.player_queues.get(ma_queue_id)
             if not ma_queue:
                 LOGGER.error("MA queue not found for player %s", player_id)
                 return web.Response(status=500, text="MA queue not found")
 
             current_index = ma_queue.current_index
-            ma_queue_items = self.provider.mass.player_queues.items(player_id)
+            ma_queue_items = self.provider.mass.player_queues.items(ma_queue_id)
             ma_queue_count = len(ma_queue_items) if ma_queue_items else 0
 
             LOGGER.debug(
@@ -321,7 +323,7 @@ class QueueCommandsMixin:
 
             # Sync shuffle state from Plex to MA.
             await self.provider.mass.player_queues.set_shuffle(
-                player_id, playqueue.playQueueShuffled
+                ma_queue_id, playqueue.playQueueShuffled
             )
 
             LOGGER.info(
@@ -349,7 +351,7 @@ class QueueCommandsMixin:
         """
         track = await self.provider.get_track(key)
         await self.provider.mass.player_queues.play_media(
-            queue_id=player_id,
+            queue_id=self.provider.mass.player_queues.queue_id_for(player_id),
             media=track,
             option=QueueOption.REPLACE,
         )
@@ -536,7 +538,7 @@ class QueueCommandsMixin:
             )
             source_media = await self._resolve_plex_item(source_key)
             await self.provider.mass.player_queues.play_media(
-                queue_id=player_id,
+                queue_id=self.provider.mass.player_queues.queue_id_for(player_id),
                 media=source_media,
                 option=QueueOption.REPLACE,
                 # the deferred task below applies MA's shuffle; loading the source already
@@ -548,7 +550,9 @@ class QueueCommandsMixin:
             await self._broadcast_timeline()
 
             async def _apply_shuffle_deferred() -> None:
-                await self.provider.mass.player_queues.set_shuffle(player_id, True)
+                await self.provider.mass.player_queues.set_shuffle(
+                    self.provider.mass.player_queues.queue_id_for(player_id), True
+                )
                 await asyncio.sleep(0.2)
                 await self._create_plex_playqueue_from_ma()
                 self._remember_synced_queue(player_id)
@@ -647,7 +651,7 @@ class QueueCommandsMixin:
                         self.play_queue_item_ids[0] = first_play_queue_item_id
 
                     await self.provider.mass.player_queues.play_media(
-                        queue_id=player_id,
+                        queue_id=self.provider.mass.player_queues.queue_id_for(player_id),
                         media=first_track,
                         option=QueueOption.REPLACE,
                         # Plex owns the order and a shuffled play queue already arrives

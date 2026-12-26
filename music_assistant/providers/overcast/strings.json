@@ -1,12 +1,10 @@
 {
   "config_entries": {
     "username": {
-      "label": "[%key:common::config_entries::email::label%]",
-      "description": "Your Overcast account email address."
+      "label": "[%key:common::config_entries::email::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "max_num_episodes": {
       "label": "[%key:common::config_entries::max_num_episodes::label%]",

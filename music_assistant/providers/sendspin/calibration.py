@@ -195,6 +195,7 @@ class SendspinCalibration:
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=StreamMetadata(title=CALIBRATION_SOURCE_NAME),
+            needs_pacing=True,
         )
 
     async def get_audio_stream(self) -> AsyncGenerator[bytes]:

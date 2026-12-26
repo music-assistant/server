@@ -18,6 +18,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 EPISODE_URI = "overcast--1://podcast_episode/feed1 ep1"
@@ -48,7 +49,7 @@ class _Harness(NamedTuple):
 
 
 def _harness(stored: float | None = None) -> _Harness:
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     signal_update = Mock()
     ctrl.signal_update = signal_update  # type: ignore[method-assign]
     mass = MagicMock()

@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
@@ -64,12 +64,18 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
     MockProtocol,
     MockProvider,
+    UnlinkedQueueIds,
     attach_mock,
     make_player_state,
     mock_player_mass,
@@ -1485,7 +1491,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol = MagicMock(
+            output_codec=ContentType.MP3,
+            playable_formats=[],
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
+        )
         linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
         linked_protocol.deliverable_codec = partial(
             PlayerProtocol.deliverable_codec, linked_protocol
@@ -1806,6 +1816,34 @@ class TestMemberStream:
 
         assert stream_kwargs["head_start_s"] == head_start
 
+    @pytest.mark.parametrize(
+        ("query", "member_needs_it", "expected"),
+        [("?player_id=m1", True, True), ("?player_id=m1", False, False), ("", True, False)],
+        ids=["member that needs it", "other member", "unknown"],
+    )
+    async def test_the_wav_data_size_follows_the_protocol_of_the_member(
+        self, query: str, member_needs_it: bool, expected: bool
+    ) -> None:
+        """The protocol that renders the member decides the unknown data size of its WAV."""
+        mass = _make_mock_mass()
+        ugp = _make_ugp(mass, members=["m1"])
+        member = _make_member(mass, "m1")
+        protocol = member.resolve_output_protocol()
+        assert protocol is not None
+        stream_kwargs: dict[str, Any] = {}
+
+        with patch.object(
+            type(protocol),
+            "default_playback_quirks",
+            new_callable=PropertyMock,
+            return_value=(
+                {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE} if member_needs_it else set()
+            ),
+        ):
+            await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
+
+        assert stream_kwargs["zero_wav_data_size"] is expected
+
     @pytest.mark.parametrize("query", ["?player_id=m1", ""], ids=["member", "unknown"])
     async def test_a_member_that_asks_for_no_head_start_gets_the_stream_as_it_comes(
         self, query: str
@@ -1830,6 +1868,7 @@ class TestMemberStream:
         )
         member.set_active_output_protocol("ap_m1")
         mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
+        mass.room_correction.playing_profile.return_value = None
         mass.config.get_protocol_value.side_effect = lambda protocol_id, _key, default: {
             "ap_m1": "left",
             "m1": "right",
@@ -1873,7 +1912,7 @@ class TestMemberStream:
         assert [plan.output_details.source_channel for plan in plans] == [AudioChannel.FL]
 
 
-class _MemberQueue:
+class _MemberQueue(UnlinkedQueueIds):
     """Queue controller stand-in with one queue, whose play action is the real decorated one."""
 
     mass: MusicAssistant
@@ -1898,8 +1937,10 @@ class _MemberQueue:
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 
@@ -2051,9 +2092,9 @@ class TestStreamContentLength:
         )
         with patch.object(
             type(protocol),
-            "requires_content_length",
+            "default_playback_quirks",
             new_callable=PropertyMock,
-            return_value=member_requires_it,
+            return_value={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if member_requires_it else set(),
         ):
             return await ugp._serve_ugp_stream(request)
 

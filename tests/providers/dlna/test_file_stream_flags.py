@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.dlna.player import DLNAPlayer
 from tests.common import MockProvider
 
@@ -45,6 +46,41 @@ def test_a_renderer_seeks_in_a_file_while_it_offers_a_seek(can_seek: bool) -> No
     device.can_seek_rel_time = can_seek
 
     assert player.can_seek_in_file is can_seek
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "name", "requires_complete_files"),
+    [
+        # a Sonos S1 speaker beeps when its file ends early
+        ("Sonos, Inc.", "Living Room - Sonos Play:1 Media Renderer", True),
+        # AirScreen on an Android TV box plays the track again
+        (None, "AS-X88pro10r1006330d[DMR]", True),
+        ("Linkplay Technology Inc.", "WiiM Pro", False),
+        ("Audio Pro", "Audio Pro A10", False),
+        ("Primare", "NP5", False),
+        (None, "Renderer", False),
+    ],
+    ids=["sonos", "airscreen", "linkplay", "audio-pro", "primare", "unknown"],
+)
+def test_only_a_sonos_speaker_or_airscreen_gets_every_file_at_its_declared_length(
+    manufacturer: str | None, name: str, requires_complete_files: bool
+) -> None:
+    """Only a renderer that takes a file that ends early as an error gets it filled up."""
+    player, device = _player(MagicMock())
+    device.manufacturer = manufacturer
+    device.name = name
+
+    assert (
+        PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.declared_playback_quirks
+    ) is requires_complete_files
+
+
+def test_a_renderer_without_its_device_needs_no_complete_files() -> None:
+    """A renderer that is not connected has nothing to tell."""
+    player, _device = _player(MagicMock())
+    player.device = None
+
+    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES not in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])

@@ -299,6 +299,163 @@ async def test_power_command_refuses_transient_mrp_tunnels() -> None:
     device.power.turn_on.assert_not_called()
 
 
+async def test_power_waits_for_the_control_connection_being_made() -> None:
+    """A power command while the stored pairing still connects is served once it connects."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    connecting = asyncio.Event()
+    connected = asyncio.Event()
+
+    async def _connect() -> bool:
+        connecting.set()
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        connection = _start_connection(player)
+        await connecting.wait()
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+        await connection
+
+    device.power.turn_on.assert_awaited_once()
+    assert player.powered is True
+
+
+async def test_power_follows_a_forced_reconnect_while_it_waits() -> None:
+    """A power command waiting on a pass that a forced reconnect replaces waits for the new one."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    replaced = asyncio.Event()
+    connected = asyncio.Event()
+
+    async def _connect() -> bool:
+        if not replaced.is_set():
+            replaced.set()
+            # the forced reconnect cancels this first pass
+            await asyncio.Event().wait()
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        _start_connection(player)
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        player._schedule_connection(force=True)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+
+    device.power.turn_on.assert_awaited_once()
+
+
+async def test_power_waits_for_the_pass_a_dropped_channel_starts() -> None:
+    """A channel that drops during a pass starts the next one, which a power command waits for."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    device = MagicMock(spec=AppleTV)
+    device.features.in_state.side_effect = lambda _state, feature: feature == FeatureName.TurnOn
+    device.power.turn_on = AsyncMock(
+        side_effect=lambda: player._handle_power_update("companion", PowerState.On)
+    )
+    first_pass = asyncio.Event()
+    connected = asyncio.Event()
+    passes = 0
+
+    async def _connect() -> bool:
+        nonlocal passes
+        passes += 1
+        if passes == 1:
+            await first_pass.wait()
+            # a channel that came up dropped again before the pass ended
+            player._reconnect_wakeup.set()
+            return True
+        await connected.wait()
+        player._companion_device = device
+        return False
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        _start_connection(player)
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        first_pass.set()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not power.done()
+
+        connected.set()
+        await asyncio.wait_for(power, 1)
+
+    device.power.turn_on.assert_awaited_once()
+
+
+async def test_power_fails_right_away_without_a_connection_being_made() -> None:
+    """Without a connection pass running, an unavailable power control fails at once."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+
+    with pytest.raises(PlayerCommandFailed):
+        await asyncio.wait_for(player.power(True), 1)
+
+
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+async def test_power_fails_once_a_connection_pass_ends_without_power_control(
+    ending: str,
+) -> None:
+    """A power command waiting on a pass that connects nothing fails as soon as it ends."""
+    player = _make_control_player(setup_data={CONF_COMPANION_CREDENTIALS: "companion-creds"})
+    connecting = asyncio.Event()
+    failing = asyncio.Event()
+
+    async def _connect() -> bool:
+        connecting.set()
+        await failing.wait()
+        return True
+
+    with patch.object(player, "_connect_control_services", side_effect=_connect):
+        task = _start_connection(player)
+        await connecting.wait()
+        power = asyncio.create_task(player.power(True))
+        await asyncio.sleep(0)
+        assert not power.done()
+
+        if ending == "cancelled":
+            task.cancel()
+        else:
+            failing.set()
+        with pytest.raises(PlayerCommandFailed):
+            await asyncio.wait_for(power, 1)
+        # a failed pass leaves the loop waiting out its backoff
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def _start_connection(player: AirPlayControlPlayer) -> asyncio.Task[None]:
+    """Start the connection loop of a player as an eager task, as mass.create_task does."""
+    cast("MagicMock", player.mass.create_task).side_effect = lambda coro, **_: asyncio.Task(
+        coro, eager_start=True
+    )
+    player._schedule_connection()
+    assert player._connection_task is not None
+    return player._connection_task
+
+
 def test_native_transport_features_follow_live_capabilities() -> None:
     """External next/previous controls are advertised only while available."""
     player = _make_control_player()
@@ -965,22 +1122,44 @@ def test_mrp_loading_snapshot_without_playback_stays_idle() -> None:
     assert player.current_media is None
 
 
-def test_mrp_loading_update_during_playback_stays_playing() -> None:
-    """A Loading update while already playing means buffering, so keep playing."""
+def test_mrp_loading_update_during_playback_goes_idle() -> None:
+    """A Loading update ends external playback, also of the app that was playing."""
+    # a HomePod dropped from an iPhone's AirPlay session reports Loading with the
+    # last track of that session and sends nothing after it
     player = _make_control_player()
     device = MagicMock(spec=AppleTV)
     device.metadata.app = App("Music", "com.apple.Music")
     player._mrp_device = device
     player._attr_playback_state = PlaybackState.PLAYING
     player._attr_active_source = "com.apple.Music"
+    player._attr_current_media = MagicMock()
 
     with patch.object(player, "update_state"):
-        player._handle_playing_update(Playing(device_state=DeviceState.Loading, title="Next track"))
+        player._handle_playing_update(
+            Playing(device_state=DeviceState.Loading, title="Last track", position=12)
+        )
 
-    assert player.playback_state == PlaybackState.PLAYING
-    assert player.active_source == "com.apple.Music"
+    assert player.playback_state == PlaybackState.IDLE
+    assert player.active_source is None
+    assert player.current_media is None
+
+
+def test_mrp_idle_update_of_active_app_keeps_it_paused() -> None:
+    """An app that reports Idle while it stays the active source is shown as paused."""
+    player = _make_control_player()
+    device = MagicMock(spec=AppleTV)
+    device.metadata.app = App("Netflix", "com.netflix.Netflix")
+    player._mrp_device = device
+    player._attr_playback_state = PlaybackState.PLAYING
+    player._attr_active_source = "com.netflix.Netflix"
+
+    with patch.object(player, "update_state"):
+        player._handle_playing_update(Playing(device_state=DeviceState.Idle, title="Episode 1"))
+
+    assert player.playback_state == PlaybackState.PAUSED
+    assert player.active_source == "com.netflix.Netflix"
     assert player.current_media is not None
-    assert player.current_media.title == "Next track"
+    assert player.current_media.title == "Episode 1"
 
 
 async def test_disconnect_control_services_clears_external_state() -> None:

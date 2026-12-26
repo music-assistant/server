@@ -20,7 +20,6 @@ class _FakePlexItem:
         self.ratingKey = rating_key
         self.key = f"/library/metadata/{rating_key}"
         self.full = full
-        self._autoReload = True
 
 
 def _make_provider(listing: list[_FakePlexItem], missing: set[int] | None = None) -> Any:
@@ -69,18 +68,13 @@ def _make_provider(listing: list[_FakePlexItem], missing: set[int] | None = None
     "listing", ["get_library_tracks", "get_library_albums", "get_library_artists"]
 )
 async def test_library_items_are_parsed_from_full_metadata(listing: str) -> None:
-    """
-    Listings only return partial objects, so each item is loaded in full before parsing.
-
-    Parsing a partial object makes plexapi reload that item on its own, one request per item.
-    """
+    """Listings only return partial objects, so each item is loaded in full before parsing."""
     provider = _make_provider([_FakePlexItem(1), _FakePlexItem(2)])
 
     items = [item async for item in getattr(provider, listing)()]
 
     assert [item.ratingKey for item in items] == [1, 2]
     assert all(item.full for item in items)
-    assert all(item._autoReload is False for item in items)
     call = provider._plex_library.fetchItems.call_args
     assert call.args[0] == [1, 2]
     assert call.kwargs["container_size"] == METADATA_BATCH_SIZE

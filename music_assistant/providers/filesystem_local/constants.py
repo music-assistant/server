@@ -17,6 +17,17 @@ CONF_AUTHOR_NARRATOR_REPARSE_DONE = "author_narrator_reparse_done"
 # Hidden conf: Do we still need to store the folder signature of multi-file audiobooks?
 CONF_CHAPTER_FOLDER_REPARSE_DONE = "chapter_folder_reparse_done"
 
+# Hidden conf: Do we still need to remove the extra books stored for the files of one audiobook?
+CONF_MULTI_BOOK_FOLDER_REPARSE_DONE = "multi_book_folder_reparse_done"
+
+# Hidden conf: Do we still need to reorder the chapters of the books that take their order from
+# the names of their files?
+CONF_FILE_NAME_ORDER_REPARSE_DONE = "file_name_order_reparse_done"
+
+# Hidden conf: Do we still need to read the books again whose library item is also stored for one
+# of their chapter files?
+CONF_MIXED_AUDIOBOOK_REPARSE_DONE = "mixed_audiobook_reparse_done"
+
 # Hidden conf: Do we still need to prune dead mappings/ images of albums and artists?
 CONF_STALE_REFS_PRUNE_DONE = "stale_refs_prune_done"
 
@@ -167,6 +178,7 @@ TRACK_EXTENSIONS = {
     "ts",
     "m2ts",
     "mp+",
+    "mka",
 }
 PLAYLIST_EXTENSIONS = {"m3u", "pls", "m3u8"}
 CUE_EXTENSIONS = {"cue"}
@@ -182,9 +194,9 @@ SUPPORTED_EXTENSIONS = {
     *CUE_EXTENSIONS,
 }
 
-# local metadata files (Kodi-style NFO and recognized folder images) are never imported as
-# media: they carry no provider mapping of their own and only feed the lightweight change
-# detection that reparses their representative track when one of them changes on disk
+# local metadata files (Kodi-style NFO, recognized folder images and lyrics files) are never
+# imported as media: they carry no provider mapping of their own and only feed the lightweight
+# change detection that reparses their representative track when one of them changes on disk
 NFO_FILENAMES = {"album.nfo", "artist.nfo"}
 METADATA_IMAGE_STEMS = {image_type.value for image_type in ImageType} | {
     "folder",
@@ -192,7 +204,9 @@ METADATA_IMAGE_STEMS = {image_type.value for image_type in ImageType} | {
     "album",
     "artist",
 }
-METADATA_FILE_EXTENSIONS = {"nfo", *IMAGE_EXTENSIONS}
+# the synced lyrics of an audio file, in a file of the same name next to it
+LYRICS_FILE_EXTENSION: Final[str] = "lrc"
+METADATA_FILE_EXTENSIONS = {"nfo", *IMAGE_EXTENSIONS, LYRICS_FILE_EXTENSION}
 # the walk collects both imported media and local metadata files in a single pass
 WALK_EXTENSIONS = SUPPORTED_EXTENSIONS | METADATA_FILE_EXTENSIONS
 
@@ -220,6 +234,15 @@ CACHE_CATEGORY_FOLDER_RELEASES: Final[int] = 11
 CACHE_CATEGORY_ALBUM_RELEASES: Final[int] = 12
 # the folders and albums MusicBrainz could not be asked for yet, in one entry
 CACHE_CATEGORY_RELEASES_TO_ASK: Final[int] = 13
+# the change token of every lyrics file the library is up to date with, by its path without the
+# extension; derivative, so a missing entry only reads its track once more
+CACHE_CATEGORY_LYRICS_FILES: Final[int] = 14
+# the recording each file was identified as by its sound, per file
+CACHE_CATEGORY_TRACK_IDENTIFICATIONS: Final[int] = 15
+# the identified files without artist the next sync reads again, in one entry
+CACHE_CATEGORY_FILES_TO_NAME: Final[int] = 16
+# the chapter files of an audiobook folder that belong to no book, per folder and signature
+CACHE_CATEGORY_LOOSE_CHAPTERS: Final[int] = 17
 
 # a registration is only ever refreshed by actually reading the file again, never on a timer,
 # so it must not expire under normal operation: an infrequently-touched item (an unchanged NFO

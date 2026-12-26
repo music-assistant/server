@@ -20,6 +20,7 @@ from music_assistant_models.errors import PlayerUnavailableError
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -34,6 +35,8 @@ def _fake_controller() -> MagicMock:
         corrected_elapsed_time=42.0,
     )
     fake = MagicMock()
+    use_queue_id_binding(fake)
+    fake._resolve_queue_id = lambda queue_id: queue_id
     data = PlayerQueueData(queue=cast("PlayerQueue", queue))
     data.session_id = "sess-1"
     fake._queue_data = {"q": data}

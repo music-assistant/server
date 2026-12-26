@@ -97,6 +97,7 @@ from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.provider_proxy import ProviderProxyController
+from music_assistant.controllers.room_correction import RoomCorrectionController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -108,7 +109,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     has_scope,
     system_auth_context,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -137,6 +138,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.auth_provider import AuthProvider
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player_provider import PlayerProvider
@@ -201,6 +203,11 @@ def is_audio_analysis_provider(
 ) -> TypeGuard[AudioAnalysisProvider]:
     """Type guard that returns true if a provider is an audio analysis provider."""
     return provider.type == ProviderType.AUDIO_ANALYSIS
+
+
+def is_auth_provider(provider: ProviderInstanceType) -> TypeGuard[AuthProvider]:
+    """Type guard that returns true if a provider is an auth provider."""
+    return provider.type == ProviderType.AUTH
 
 
 class _UnexpectedSetupError(SetupFailedError):
@@ -298,6 +305,7 @@ class MusicAssistant:
     community_catalog: CommunityCatalogController
     ai: AIController
     provider_proxy: ProviderProxyController
+    room_correction: RoomCorrectionController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -414,6 +422,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
             tg.create_task(setup_controller(self.provider_proxy))
+            tg.create_task(setup_controller(self.room_correction))
 
         for controller_name in (
             "cache",
@@ -435,7 +444,7 @@ class MusicAssistant:
         # one-off: drop the retired local_audio provider on installs that never played
         # through it. Needs the databases, so it cannot run with the settings migrations,
         # and must precede the provider load so its tombstone never flashes a banner.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
         await cleanup_retired_local_audio(self)
         # turn the SMB and NFS music sources into Local files sources on a storage location. Runs
         # at every start and only does something when such a source exists. Needs the library
@@ -447,7 +456,7 @@ class MusicAssistant:
         # the access records that now live on the sources. Needs the users from the auth
         # database, so it cannot run with the settings migrations, and must precede the
         # provider load so no provider is served a record that is still to be written.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await migrate_provider_access(self)
         # one-off: store the continuous stream as playback method of the players that played one
         # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
@@ -467,12 +476,14 @@ class MusicAssistant:
         # those never resolve, so the frontend cannot render them and the user cannot remove
         # them. Reads the provider config, so it must not wait for the providers to load.
         # Only needed for installs broken before provider removal started cleaning up.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await self.music.cleanup_stale_provider_shortcuts()
         # the providers schedule audio on the timeline clock, so it gets its rate first
         TimelineRateKeeper(self).start()
         # load builtin providers (always needed, also in safe mode)
         await self._load_builtin_providers()
+        # load auth providers (also in safe mode), so the login page offers every sign-in method
+        await self._load_auth_providers()
         # load regular providers (skip when in safe mode)
         # providers are loaded in background tasks so they won't block
         # the startup if they fail or take a long time to load
@@ -491,6 +502,12 @@ class MusicAssistant:
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
         self._loop_watchdog.stop()
+        # room correction puts each player's volume back, which needs the player providers
+        if (room_correction := getattr(self, "room_correction", None)) is not None:
+            try:
+                await room_correction.close()
+            except Exception:
+                LOGGER.exception("Error while closing the room_correction controller")
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -652,7 +669,8 @@ class MusicAssistant:
         """
         Run a menu action of a provider instance for a media item, as the calling user.
 
-        Answers nothing, or the outcome to show the user (a message and/or a url to open once).
+        Answers nothing, or the outcome to show the user (a message, and/or a url or a path of
+        the provider's page to open once).
 
         :param instance_id: The provider instance that declares the action.
         :param action_id: The id of the action in the manifest of the provider.
@@ -693,7 +711,7 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
-            result = without_insecure_open_url(provider, result)
+            result = checked_action_result(provider, result)
         return result
 
     @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
@@ -1303,7 +1321,8 @@ class MusicAssistant:
                 exc_info=_provider_error_traceback(exc),
             )
             return
-        for dep_prov_conf in prov_configs:
+        # an auth provider goes first, so its sign-in is not kept waiting by a slow dependent
+        for dep_prov_conf in sorted(prov_configs, key=lambda conf: conf.type != ProviderType.AUTH):
             if not dep_prov_conf.enabled:
                 continue
             manifest = self.get_provider_manifest(dep_prov_conf.domain)
@@ -1486,6 +1505,8 @@ class MusicAssistant:
                 if provider.domain in self._provider_ready_events:
                     self._provider_ready_events[provider.domain].clear()
                 self._providers.pop(instance_id, None)
+                if is_auth_provider(provider):
+                    self.webserver.auth.on_auth_provider_changed(instance_id, loaded=False)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
                 if instance_id in self._frozen_provider_ids:
@@ -1570,6 +1591,7 @@ class MusicAssistant:
             self.storage,
             self.community_catalog,
             self.ai,
+            self.room_correction,
         ):
             for attr_name in dir(cls):
                 if attr_name.startswith("__"):
@@ -1612,6 +1634,7 @@ class MusicAssistant:
         self.storage = StorageController(self)
         self.community_catalog = CommunityCatalogController(self)
         self.ai = AIController(self)
+        self.room_correction = RoomCorrectionController(self)
         # add manifests for core controllers
         for controller_name in CONFIGURABLE_CORE_CONTROLLERS:
             controller: CoreController = getattr(self, controller_name)
@@ -1654,6 +1677,25 @@ class MusicAssistant:
             for conf in builtin_configs:
                 tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
 
+    async def _load_auth_providers(self) -> None:
+        """
+        Load the regular (non-builtin) auth providers and wait for them to complete.
+
+        They load in safe mode too, so no sign-in method is missing from the login page.
+        A failing auth provider does not fail the setup.
+        """
+        prov_configs = await self.config.get_provider_configs(provider_type=ProviderType.AUTH)
+        auth_configs = [
+            prov_conf
+            for prov_conf in prov_configs
+            if prov_conf.enabled
+            and (manifest := self._provider_manifests.get(prov_conf.domain))
+            and not manifest.builtin
+        ]
+        async with asyncio.TaskGroup() as tg:
+            for conf in auth_configs:
+                tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
+
     async def _load_providers(self) -> None:
         """
         Load regular (non-builtin) providers from config.
@@ -1691,6 +1733,7 @@ class MusicAssistant:
             prov_conf
             for prov_conf in prov_configs
             if prov_conf.enabled
+            and prov_conf.type != ProviderType.AUTH
             and (
                 not (manifest := self._provider_manifests.get(prov_conf.domain))
                 or not manifest.builtin
@@ -1852,6 +1895,8 @@ class MusicAssistant:
                 )
             provider.initialized.set()
             self.get_provider_ready_event(provider.domain).set()
+            if is_auth_provider(provider):
+                self.webserver.auth.on_auth_provider_changed(provider.instance_id, loaded=True)
             # announce the provider to clients only now: loaded_in_mass() is where a
             # provider registers its API commands, so signalling any earlier lets a client
             # reacting to the event call a command that is not registered yet

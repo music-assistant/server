@@ -1,10 +1,11 @@
 """
 Setup flow for the Spotify Connect plugin.
 
-The flow is a single explicit backend choice: Spotify Soloist (Spotify's
+The flow starts with an explicit backend choice: Spotify Soloist (Spotify's
 official headless client, guarded by a download consent step and a personal
-API key) or the community go-librespot daemon. The players this plugin exposes
-Spotify Connect devices for are regular provider options, not setup input.
+API key) or the community go-librespot daemon. When the plugin is added, a
+last step asks which players get a Spotify Connect device; the pick is stored
+as the regular provider option, which reconfigure leaves alone.
 Reconfigure preselects the stored backend and re-runs the branch steps;
 switching away from soloist clears the soloist secrets, but only once the new
 setup finishes successfully.
@@ -12,11 +13,15 @@ setup finishes successfully.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
+from music_assistant.helpers.config_entries import (
+    CONF_CONNECTED_PLAYERS,
+    create_connected_players_entry,
+)
 from music_assistant.models.setup_flow import SetupFlowError
 
 from . import (
@@ -29,6 +34,8 @@ from . import (
 from .soloist import UnsupportedPlatformError, find_reusable_api_key, verify_platform_supported
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
+
     from music_assistant.models.setup_flow import SetupSession
 
 # Minimum plausible length of a pasted Soloist API key: anything shorter is a
@@ -48,6 +55,7 @@ async def run_setup(session: SetupSession) -> None:
         setup_data.get(CONF_BACKEND) or session.context.values.get(CONF_BACKEND) or ""
     )
     selected = stored_backend or BACKEND_SOLOIST
+    connected_players: list[str] = []
     choice_errors: dict[str, str | SetupFlowError] | None = None
     while True:
         selected = await _choose_backend(session, selected, choice_errors)
@@ -67,8 +75,12 @@ async def run_setup(session: SetupSession) -> None:
             # aborted or failed switch keeps them intact
             collected[CONF_API_KEY] = ""
             collected[CONF_SOLOIST_CONSENT] = False
+        options: dict[str, ConfigValueType] = {}
+        if session.context.kind == "setup":
+            connected_players = await _choose_players(session, connected_players)
+            options[CONF_CONNECTED_PLAYERS] = connected_players
         try:
-            await session.finish(collected)
+            await session.finish(collected, options)
             return
         except SetupFlowError as err:
             choice_errors = {"base": err}
@@ -188,3 +200,20 @@ async def _ask_api_key(session: SetupSession, collected: dict[str, Any]) -> None
                 continue
             collected[CONF_API_KEY] = api_key
         return
+
+
+async def _choose_players(session: SetupSession, selected: list[str]) -> list[str]:
+    """
+    Show the step picking the players to expose a Spotify Connect device for.
+
+    The step is skipped when no player can be picked.
+
+    :param session: The setup session driving the flow.
+    :param selected: The player ids to preselect.
+    :return: The picked player ids (the preselected ones when the step was skipped).
+    """
+    entry = create_connected_players_entry(session.mass, selected)
+    if not entry.options:
+        return selected
+    values = await session.form([entry], step_id="players", last_step=True)
+    return cast("list[str]", values[CONF_CONNECTED_PLAYERS])

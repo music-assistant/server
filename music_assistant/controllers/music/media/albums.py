@@ -67,6 +67,7 @@ from music_assistant.helpers.compare import (
     compare_album_evidence,
     compare_artists,
     compare_strings,
+    is_explicit_album,
     loose_compare_strings,
     strip_album_retail_suffix,
 )
@@ -87,8 +88,8 @@ from music_assistant.models.music_provider import (
 )
 from music_assistant.providers.musicbrainz.constants import MAGICISRC_URL
 from music_assistant.providers.musicbrainz.provider import (
-    is_digital_release,
     relation_urls,
+    release_links,
     release_matches_album,
 )
 
@@ -101,7 +102,7 @@ from .base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Hashable, Iterable, Mapping, Sequence
 
     from music_assistant import MusicAssistant
     from music_assistant.providers.musicbrainz import MusicbrainzProvider
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
         MusicBrainzBarcodeRelease,
         MusicBrainzRecording,
         MusicBrainzRelease,
+        MusicBrainzReleaseLinks,
         MusicBrainzTrack,
     )
 
@@ -145,6 +147,7 @@ class AlbumsController(MediaControllerBase[Album]):
     item_cls = Album
     summary_item_cls = AlbumSummary
     not_available_translation_key = "album_not_available_on_music_services"
+    artist_link = (DB_TABLE_ALBUM_ARTISTS, "album_id")
     # an album found by a MusicBrainz id is kept under it, for later lookups and discographies
     stored_external_id_types = frozenset({ExternalID.MB_RELEASEGROUP, ExternalID.MB_ALBUM})
 
@@ -717,7 +720,7 @@ class AlbumsController(MediaControllerBase[Album]):
                 for edition in editions
                 if _is_findable_edition(edition, services, barcode_lookup)
             ),
-            key=lambda edition: _streaming_edition_rank(edition, services),
+            key=lambda edition: _streaming_edition_rank(release_links(edition), services),
         )
         could_not_answer: MusicAssistantError | None = None
         for edition in ranked[:_MAX_EDITION_LOOKUPS]:
@@ -742,6 +745,34 @@ class AlbumsController(MediaControllerBase[Album]):
             translation_key=self.not_available_translation_key,
             translation_owner=self.translation_owner,
         )
+
+    async def release_group_copies(
+        self,
+        editions: Sequence[MusicBrainzReleaseLinks],
+        sources: Sequence[MusicProvider],
+    ) -> set[ProviderMapping]:
+        """
+        Return the copies of a release group on the given music sources, as MusicBrainz links them.
+
+        One copy per music service; the services themselves are not asked.
+
+        :param editions: The release group's official editions, with their links.
+        :param sources: The music sources a copy may be on.
+        """
+        services = {source.domain for source in sources}
+        linked: list[ProviderMapping] = []
+        # the editions of one group carry different ids on a service, so each service's copy
+        # comes from the likeliest edition that links to it
+        for edition in sorted(
+            editions, key=lambda edition: _streaming_edition_rank(edition, services)
+        ):
+            linked += await provider_mappings_from_urls(
+                self.mass,
+                edition.urls,
+                MediaType.ALBUM,
+                exclude_domains={mapping.provider_domain for mapping in linked},
+            )
+        return set(mappings_within_sources(linked, sources))
 
     async def get_library_album_tracks(
         self,
@@ -1448,9 +1479,11 @@ class AlbumsController(MediaControllerBase[Album]):
         :return: The provider domains linked, for the search to skip.
         """
         resolved: list[MusicBrainzRelease] = []
+        db_tracks = await self.get_library_album_tracks(db_album.item_id)
+        explicit = is_explicit_album(db_album, db_tracks)
 
         async def resolve_release() -> MusicBrainzRelease | None:
-            if release := await musicbrainz.resolve_release(db_album):
+            if release := await musicbrainz.resolve_release(db_album, explicit=explicit):
                 resolved.append(release)
             return release
 
@@ -1458,13 +1491,15 @@ class AlbumsController(MediaControllerBase[Album]):
             MediaType.ALBUM, musicbrainz.aggregate_evidence(db_album)
         ):
             linked = await self._link_musicbrainz_entity(db_album, resolve_release)
-            if (
-                resolved
-                and self.mass.provider_proxy.active
-                and (db_tracks := await self.get_library_album_tracks(db_album.item_id))
-            ):
+            if resolved and self.mass.provider_proxy.active and db_tracks:
                 linked |= await self._link_musicbrainz_entity(
-                    db_album, partial(musicbrainz.digital_edition, resolved[0], len(db_tracks))
+                    db_album,
+                    partial(
+                        musicbrainz.digital_edition,
+                        resolved[0],
+                        len(db_tracks),
+                        explicit=explicit,
+                    ),
                 )
         return linked
 
@@ -1536,15 +1571,22 @@ class AlbumsController(MediaControllerBase[Album]):
         :param musicbrainz: The MusicBrainz provider.
         """
         edition: MusicBrainzBarcodeRelease | None = None
+        db_tracks: Sequence[Track] = ()
+        if album.provider == "library":
+            db_tracks = await self.get_library_album_tracks(album.item_id)
+        explicit = is_explicit_album(album, db_tracks)
         async with musicbrainz.aggregate_answer(
             MediaType.ALBUM, musicbrainz.aggregate_evidence(album), aggregate_only=True
         ):
-            if not (release := await musicbrainz.resolve_release(album, aggregate_only=True)):
+            release = await musicbrainz.resolve_release(
+                album, explicit=explicit, aggregate_only=True
+            )
+            if release is None:
                 return []
-            if album.provider == "library" and (
-                db_tracks := await self.get_library_album_tracks(album.item_id)
-            ):
-                edition = await musicbrainz.digital_edition(release, len(db_tracks))
+            if db_tracks:
+                edition = await musicbrainz.digital_edition(
+                    release, len(db_tracks), explicit=explicit
+                )
         linked = await provider_mappings_from_urls(
             self.mass, relation_urls(release.relations), MediaType.ALBUM, exclude_domains=set()
         )
@@ -2129,36 +2171,32 @@ def _is_findable_edition(
     :param services: The domains of the music services the user may see.
     :param barcode_lookup: Whether any of the user's music services looks albums up by barcode.
     """
-    if _linked_services(release) & services:
+    if _linked_services(relation_urls(release.relations)) & services:
         return True
     return barcode_lookup and release.barcode is not None and is_valid_barcode(release.barcode)
 
 
-def _linked_services(release: MusicBrainzBarcodeRelease) -> set[str]:
-    """Return the domains of the music services a release links to as an album."""
-    return {
-        service
-        for url in relation_urls(release.relations)
-        if (service := share_url_provider(url, MediaType.ALBUM))
-    }
+def _linked_services(urls: Iterable[str]) -> set[str]:
+    """Return the domains of the music services the links of a release point to as an album."""
+    return {service for url in urls if (service := share_url_provider(url, MediaType.ALBUM))}
 
 
 def _streaming_edition_rank(
-    release: MusicBrainzBarcodeRelease, services: set[str]
+    edition: MusicBrainzReleaseLinks, services: set[str]
 ) -> tuple[bool, bool, bool, bool, str]:
     """
     Return the sort key ranking a group's official editions, the one the user's services carry first.
 
-    :param release: The edition as the release group browse lists it.
+    :param edition: The edition with its links.
     :param services: The domains of the music services the user may see.
     """
-    linked = _linked_services(release)
+    linked = _linked_services(edition.urls)
     return (
         not linked & services,
-        not is_digital_release(release),
+        not edition.digital,
         not linked,
-        release.country not in ("XW", "XE"),
-        release.date or "9999",
+        edition.country not in ("XW", "XE"),
+        edition.date or "9999",
     )
 
 
@@ -2258,6 +2296,10 @@ def _matching_provider_track(db_track: Track, provider_tracks: Sequence[Track]) 
     # a digital release stores its single disc as disc 0 or 1
     position = (db_track.disc_number or 1, db_track.track_number)
     for provider_track in provider_tracks:
+        if db_track.metadata.explicit and provider_track.metadata.explicit is False:
+            # the same song on the clean edition; the other way around the services
+            # disagree too often on what is explicit to tell the editions apart
+            continue
         if (
             (provider_track.disc_number or 1, provider_track.track_number) == position
             and compare_strings(provider_track.name, db_track.name, strict=False)
