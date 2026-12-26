@@ -14,10 +14,10 @@ from __future__ import annotations
 import math
 import random
 from statistics import quantiles
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import unquote
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
 from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
@@ -39,6 +39,9 @@ from music_assistant.controllers.music.constants import (
     DYNAMIC_RADIO_WALK_TARGET,
     RADIO_TRACK_MAX_DURATION_SECS,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.provider_access import visible_items
+from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 from music_assistant.helpers.track_filter import get_track_filter
 from music_assistant.models.plugin import PluginProvider
 
@@ -49,6 +52,15 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
+    from music_assistant.models.media_capabilities import MusicDiscoveryMixin
+
+# a track with fewer similar tracks than this gets extra ones from a metadata provider,
+# which is asked for this many
+SIMILAR_TRACKS_TOP_UP_SIZE: Final[int] = 10
+CACHE_CATEGORY_TOP_UP: Final[int] = 1
+TOP_UP_CACHE_EXPIRATION: Final[int] = 14 * 24 * 60 * 60
+# a metadata provider that could not be asked also answers with nothing
+EMPTY_TOP_UP_CACHE_EXPIRATION: Final[int] = 24 * 60 * 60
 
 
 async def setup(
@@ -115,6 +127,7 @@ class RadioPlaylistProvider(PluginProvider):
                 include_base_tracks=True,
                 target_size=DYNAMIC_PLAYLIST_SAMPLE_SIZE,
                 fill_with_rejected=True,
+                top_up_similar=True,
             )
         except MusicAssistantError:
             return []
@@ -127,6 +140,7 @@ class RadioPlaylistProvider(PluginProvider):
         target_size: int = 25,
         preferred_provider_instances: list[str] | None = None,
         fill_with_rejected: bool = False,
+        top_up_similar: bool = False,
     ) -> list[Track]:
         """
         Generate a dynamic radio track pool from one or more seed media items.
@@ -140,6 +154,9 @@ class RadioPlaylistProvider(PluginProvider):
         :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
         :param fill_with_rejected: When True, fill a batch that a single track seed leaves short
             of ``target_size`` with the tracks a published track filter rejects, behind all others.
+        :param top_up_similar: When True, add tracks from a metadata provider to a single track
+            seed with few similar tracks. They are looked up in the background, so they are only
+            part of the batches generated after that.
         :raises UnsupportedFeaturedException: When no base tracks could be derived from any seed.
         """
         # the mix is fresh through its own random sampling, so a caller's cache bypass (a queue
@@ -151,6 +168,7 @@ class RadioPlaylistProvider(PluginProvider):
                 target_size=target_size,
                 preferred_provider_instances=preferred_provider_instances,
                 fill_with_rejected=fill_with_rejected,
+                top_up_similar=top_up_similar,
             )
 
     async def _generate_dynamic_tracks(
@@ -161,6 +179,7 @@ class RadioPlaylistProvider(PluginProvider):
         target_size: int,
         preferred_provider_instances: list[str] | None,
         fill_with_rejected: bool,
+        top_up_similar: bool,
     ) -> list[Track]:
         """Generate the dynamic track pool, as described on `get_dynamic_tracks`."""
         seen: set[Track] = set()
@@ -195,7 +214,7 @@ class RadioPlaylistProvider(PluginProvider):
             # a single track seed fetches one deterministic similar list, so every batch would be
             # the same: random-walk the similarity graph from the seed instead
             dynamic_tracks, rejected_tracks = await self._walk_similar_tracks(
-                base_tracks, preferred_provider_instances
+                base_tracks, preferred_provider_instances, top_up=top_up_similar
             )
         else:
             dynamic_tracks = await self._spread_similar_tracks(
@@ -290,15 +309,17 @@ class RadioPlaylistProvider(PluginProvider):
         self,
         base_tracks: list[Track],
         preferred_provider_instances: list[str] | None,
+        *,
+        top_up: bool,
     ) -> tuple[set[Track], set[Track]]:
         """
         Collect similar tracks along a walk from a single track seed.
 
         :param base_tracks: The seed track, as the only item.
         :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
+        :param top_up: Add the top-up of the seed when the walk finds few tracks.
         :return: The better-known eligible tracks, and the tracks a published filter rejects.
         """
-        active_filter = get_track_filter()
         dynamic_tracks: set[Track] = set()
         rejected_tracks: set[Track] = set()
         walk_track = base_tracks[0]
@@ -315,19 +336,77 @@ class RadioPlaylistProvider(PluginProvider):
                 break
             if not similar:
                 break
-            for track in similar:
-                if track in base_tracks or track.duration > RADIO_TRACK_MAX_DURATION_SECS:
-                    continue
-                if active_filter is None or active_filter.allows(track):
-                    dynamic_tracks.add(track)
-                else:
-                    rejected_tracks.add(track)
+            allowed, rejected = _split_by_track_filter(similar, base_tracks)
+            dynamic_tracks |= allowed
+            rejected_tracks |= rejected
             if len(dynamic_tracks) >= DYNAMIC_RADIO_WALK_TARGET:
                 break
             # the walk deliberately ignores recency: a recently played track is still a valid
             # stepping stone, and when the mix is exhausted every direct neighbor is recent
             walk_track = random.choice(similar)  # noqa: S311 - track selection
-        return _drop_least_popular(dynamic_tracks), rejected_tracks
+        kept_tracks = _drop_least_popular(dynamic_tracks)
+        if top_up and len(dynamic_tracks | rejected_tracks) < SIMILAR_TRACKS_TOP_UP_SIZE:
+            allowed, rejected = _split_by_track_filter(
+                await self._get_top_up_tracks(base_tracks[0]), base_tracks
+            )
+            kept_tracks |= allowed
+            rejected_tracks |= rejected
+        return kept_tracks, rejected_tracks
+
+    async def _get_top_up_tracks(self, seed: Track) -> list[Track]:
+        """
+        Return the cached extra similar tracks of a seed the current user can play.
+
+        Returns nothing when they are not cached yet, and has them looked up in the background.
+
+        :param seed: The track to return extra similar tracks for.
+        """
+        sources = self.mass.get_providers_supporting_feature(
+            ProviderFeature.SIMILAR_TRACKS, priority=(ProviderType.METADATA,)
+        )
+        source = next(iter(sources), None)
+        if source is None:
+            return []
+        cache_key = f"{seed.provider}/{seed.item_id}"
+        tracks: list[Track] | None = await self.mass.cache.get(
+            cache_key,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_TOP_UP,
+            base_class=Track,
+        )
+        if tracks is not None:
+            # shared by all users, so it is narrowed on every read
+            return visible_items(self.mass, tracks, get_current_user())
+        # not awaited: resolving the tracks takes a search per track, while a listener may be
+        # waiting for this batch to start
+        self.mass.create_task(
+            self._cache_top_up_tracks(seed, cast("MusicDiscoveryMixin", source), cache_key),
+            task_id=f"{self.instance_id}_top_up_{cache_key}",
+            task_name="Look up extra similar tracks",
+            eager_start=False,
+            log_exceptions=False,
+        )
+        return []
+
+    async def _cache_top_up_tracks(
+        self, seed: Track, source: MusicDiscoveryMixin, cache_key: str
+    ) -> None:
+        """
+        Look up the extra similar tracks of a seed and cache them.
+
+        :param seed: The track to look up extra similar tracks for.
+        :param source: The metadata provider to ask.
+        :param cache_key: The key to cache the tracks under.
+        """
+        set_request_priority(RequestPriority.LOW)
+        tracks = await source.get_similar_tracks(seed, limit=SIMILAR_TRACKS_TOP_UP_SIZE)
+        await self.mass.cache.set(
+            cache_key,
+            [track.to_dict() for track in tracks],
+            expiration=TOP_UP_CACHE_EXPIRATION if tracks else EMPTY_TOP_UP_CACHE_EXPIRATION,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_TOP_UP,
+        )
 
     async def _resolve_seed(self, prov_playlist_id: str) -> MediaItemType:
         """Resolve a radio-playlist item id (the seed's URI, raw or url-encoded) to the seed item."""
@@ -339,6 +418,30 @@ class RadioPlaylistProvider(PluginProvider):
         if isinstance(seed, BrowseFolder):
             raise MediaNotFoundError(f"Radio playlist seed is not a media item: {seed_uri}")
         return seed
+
+
+def _split_by_track_filter(
+    tracks: list[Track], base_tracks: list[Track]
+) -> tuple[set[Track], set[Track]]:
+    """
+    Split similar tracks into those a published track filter allows and those it rejects.
+
+    The base tracks and tracks too long for a mix are in neither.
+
+    :param tracks: The similar tracks to split.
+    :param base_tracks: The tracks the similar tracks were looked up for.
+    """
+    active_filter = get_track_filter()
+    allowed: set[Track] = set()
+    rejected: set[Track] = set()
+    for track in tracks:
+        if track in base_tracks or track.duration > RADIO_TRACK_MAX_DURATION_SECS:
+            continue
+        if active_filter is None or active_filter.allows(track):
+            allowed.add(track)
+        else:
+            rejected.add(track)
+    return allowed, rejected
 
 
 def _drop_least_popular(tracks: set[Track]) -> set[Track]:
