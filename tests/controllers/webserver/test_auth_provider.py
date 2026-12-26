@@ -7,6 +7,7 @@ import html
 import json
 import re
 from dataclasses import replace
+from importlib import resources
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -59,6 +60,10 @@ CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 TRUSTED_RETURN_URL = "http://192.168.1.50:8095/?view=login#/home"
 APP_RETURN_URL = "musicassistant://auth/callback"
 EXTERNAL_RETURN_URL = 'https://other.example.com:8443/app?a=1&b="2"#/home'
+# the English texts that translated clients show, which the reason of a refusal has as well
+SOURCE_ERRORS: dict[str, str] = json.loads(
+    resources.files("music_assistant").joinpath("strings.json").read_text(encoding="utf-8")
+)["errors"]
 STORED_CONF = {"type": "auth", "domain": DOMAIN, "instance_id": INSTANCE_ID, "enabled": True}
 
 
@@ -456,7 +461,7 @@ async def test_unload_drops_a_sign_in_started_with_the_method_id(
         (None, "The identity provider refused", "idp_refused"),
         (
             ExternalIdentity(provider_type=AuthProviderType.OIDC, issuer="i", subject="s"),
-            "No Music Assistant account belongs to this sign-in",
+            SOURCE_ERRORS["login_no_account"],
             "login_no_account",
         ),
     ],
@@ -512,9 +517,7 @@ async def test_a_username_or_an_unverified_email_never_links(
 
     result = await _sign_in(idp, _identity("sub-1", username="alice", email=email))
 
-    assert result == AuthResult(
-        success=False, error="No Music Assistant account belongs to this sign-in"
-    )
+    assert result == AuthResult(success=False, error=SOURCE_ERRORS["login_no_account"])
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert len(await auth.list_users()) == 1
 
@@ -563,10 +566,7 @@ async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
 
     result = await _sign_in(idp, _identity("sub-2", username="somebody", **email))
 
-    assert result == AuthResult(
-        success=False,
-        error="The Music Assistant account with this email address belongs to another sign-in",
-    )
+    assert result == AuthResult(success=False, error=SOURCE_ERRORS["login_email_linked_elsewhere"])
     assert "user 'alice' has its email address" in caplog.text
     assert await auth.identities.get_identity(ISSUER, "sub-2") is None
     assert [user.user_id for user in await auth.list_users()] == [holder.user_id]
@@ -590,11 +590,7 @@ async def test_an_administrator_is_never_linked_by_email(
 
     refused = await _sign_in(idp, identity)
 
-    assert refused == AuthResult(
-        success=False,
-        error="This sign-in has to be linked to the administrator account with this email "
-        "address first",
-    )
+    assert refused == AuthResult(success=False, error=SOURCE_ERRORS["login_admin_not_linked"])
     assert "administrator 'admin' has its email address" in caplog.text
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert [user.user_id for user in await auth.list_users()] == [admin.user_id]
