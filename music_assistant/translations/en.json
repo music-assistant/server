@@ -442,7 +442,7 @@
   "common.errors.role_name_invalid": "A role name must be between 1 and {0} characters long.",
   "common.errors.role_name_taken": "A role with this name already exists.",
   "common.errors.role_not_found": "This role does not exist.",
-  "common.errors.role_requires_password": "A user with this role can not sign in without a password. Set a password or choose another role.",
+  "common.errors.role_requires_password": "A user with this role needs a password or a linked sign-in. Set a password or choose another role.",
   "common.errors.role_scope_not_allowed": "A custom role can not be granted this permission.",
   "common.errors.self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
   "common.errors.server_address_invalid": "Enter the full address, starting with http:// or https://.",

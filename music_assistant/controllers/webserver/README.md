@@ -374,8 +374,8 @@ provider only:
   provider verified that address is linked to the user (step 2 above), later ones find the identity
 - An administrator, a guest and a service account are never found by their email address, so none
   of them is created without a password (`role_requires_password`). A role change follows the same
-  rule: a user gets one of these roles only when it has a password or a linked identity that can
-  sign in
+  rule: a user gets one of these roles only when it has a password or a linked identity whose auth
+  provider is loaded
 - The user can set a password later, and an administrator can set one for it (`auth/user/update`)
 
 `User.login_methods` lists the ways a user can sign in: `password`, then for each linked identity

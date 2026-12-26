@@ -3566,7 +3566,7 @@ def _ensure_role_signs_in_by_email(role: str) -> None:
     """
     if role == UserRole.ADMIN or role in IDENTITY_FREE_ROLES:
         raise InvalidDataError(
-            "A user with this role can not sign in without a password",
+            "A user with this role needs a password or a linked sign-in",
             translation_key="role_requires_password",
         )
 

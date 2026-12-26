@@ -1441,7 +1441,7 @@
     "email_invalid": "This is not an email address.",
     "email_taken": "This email address is already in use by another user.",
     "email_or_password_required": "Enter an email address or a password. A user without a password needs an email address to sign in for the first time.",
-    "role_requires_password": "A user with this role can not sign in without a password. Set a password or choose another role.",
+    "role_requires_password": "A user with this role needs a password or a linked sign-in. Set a password or choose another role.",
     "current_password_required": "Enter your current password to change your password.",
     "current_password_incorrect": "Your current password is not correct.",
     "username_too_short": "Username must be at least {0} characters.",
