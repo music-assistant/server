@@ -10,6 +10,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from aiohttp import (
+    ClientConnectionError,
+    ClientError,
+    ClientResponseError,
+    ClientSSLError,
+)
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
@@ -670,7 +676,7 @@ class SetupFlowMixin:
                 setup_data=self._encrypt_values(values),
             )
         except Exception as err:
-            raise _setup_flow_error(err) from err
+            raise _provider_setup_error(err, session, values) from err
         session.finish_step_id = self._provider_finish_step_id(config.instance_id)
         return {"instance_id": config.instance_id}
 
@@ -701,7 +707,7 @@ class SetupFlowMixin:
             self.set(f"{conf_key}/setup_data", snapshot)
             self.set(f"{conf_key}/values", values_snapshot)
             await self.mass.load_provider(instance_id)
-            raise _setup_flow_error(err) from err
+            raise _provider_setup_error(err, session, values) from err
         self.update_provider_last_error(instance_id, None)
         return {"instance_id": instance_id}
 
@@ -1034,3 +1040,39 @@ def _setup_flow_error(err: Exception) -> SetupFlowError:
         translation_args=getattr(err, "translation_args", None),
         translation_owner=getattr(err, "translation_owner", None),
     )
+
+
+def _provider_setup_error(
+    err: Exception, session: SetupSession, values: dict[str, ConfigValueType]
+) -> SetupFlowError:
+    """Return the setup error for a failed load, saying what to check when its server is the cause."""
+    flow_error = _setup_flow_error(err)
+    has_own_text = flow_error.translation_owner is not None or (
+        flow_error.translation_key != getattr(type(err), "translation_key", None)
+    )
+    # without an address from the user the other side is an online service, not their own server
+    address_entered = any(
+        isinstance(value, str) and value.startswith(("http://", "https://"))
+        for value in (session.context.setup_data | values).values()
+    )
+    if has_own_text or not address_entered:
+        return flow_error
+    cause: BaseException | None = err
+    while cause is not None and not isinstance(cause, ClientError | TimeoutError):
+        cause = cause.__cause__
+    if isinstance(cause, ClientResponseError):
+        # these say something about the account, not about the address
+        if cause.status in (401, 403, 429):
+            return flow_error
+        flow_error.translation_key = "server_unexpected_answer"
+        # the full error holds the requested url, which can carry credentials
+        reason = f"HTTP {cause.status} {cause.message}"
+    elif isinstance(cause, ClientConnectionError | TimeoutError) and not isinstance(
+        cause, ClientSSLError
+    ):
+        flow_error.translation_key = "server_not_responding"
+        reason = str(cause) or cause.__class__.__name__
+    else:
+        return flow_error
+    LOGGER.warning("Setup of %s failed: %s", session.context.domain, reason)
+    return flow_error

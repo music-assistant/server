@@ -15,7 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from aiohttp import ClientConnectorError, ClientConnectorSSLError, ClientResponseError, RequestInfo
 from aiohttp.test_utils import make_mocked_request
+from multidict import CIMultiDict, CIMultiDictProxy
 from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.config_entries import (
     ConfigEntry,
@@ -37,10 +39,12 @@ from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
     LoginFailed,
+    ProviderUnavailableError,
     SetupFailedError,
 )
 from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.translations import TRANSLATION_RESOLVER
+from yarl import URL
 
 from music_assistant.constants import CONF_PLAYERS, CONF_PROVIDERS, ENCRYPT_SUFFIX
 from music_assistant.controllers.config.flows import SetupFlowAccess
@@ -81,6 +85,7 @@ FAKE_DOMAIN = "_setup_flow_test"
 # a second domain, for the manifests only one test at a time needs
 GATE_DOMAIN = "_setup_flow_gate_test"
 
+URL_ENTRY = ConfigEntry(key="url", type=ConfigEntryType.STRING, required=True)
 USERNAME_ENTRY = ConfigEntry(key="username", type=ConfigEntryType.STRING, required=True)
 PORT_ENTRY = ConfigEntry(key="port", type=ConfigEntryType.INTEGER, required=False, default_value=80)
 PASSWORD_ENTRY = ConfigEntry(key="password", type=ConfigEntryType.SECURE_STRING, required=True)
@@ -649,6 +654,101 @@ async def test_uncaught_finish_error_localizes_abort(flow_mass: MusicAssistant) 
         assert serialized["reason"] == template.format(address)
         assert "reason_translation" not in serialized
         assert abort_step.reason == str(error)
+
+
+def _connect_error(error_type: type[ClientConnectorError] = ClientConnectorError) -> Exception:
+    """Return the error of a connection that could not be made."""
+    return error_type(MagicMock(host="127.0.0.1", port=9, ssl=True), OSError("refused"))
+
+
+def _http_error(status: int) -> Exception:
+    """Return the error of an http request that the server refused, with credentials in its url."""
+    url = URL("http://127.0.0.1:9/rest/ping.view?u=marcel&t=secret-token")
+    request_info = RequestInfo(url, "GET", CIMultiDictProxy(CIMultiDict()), url)
+    return ClientResponseError(request_info, (), status=status, message="Nope")
+
+
+def _caused_by(error: Exception, cause: Exception) -> Exception:
+    """Return the error as a provider raises it from the given cause."""
+    error.__cause__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "translation_key"),
+    [
+        pytest.param(_connect_error(), "server_not_responding", id="no connection"),
+        pytest.param(TimeoutError(), "server_not_responding", id="timeout"),
+        pytest.param(
+            _caused_by(
+                ProviderUnavailableError("x"), _caused_by(RuntimeError("x"), _connect_error())
+            ),
+            "server_not_responding",
+            id="no connection, raised as another error",
+        ),
+        pytest.param(_http_error(404), "server_unexpected_answer", id="other server"),
+        pytest.param(
+            _caused_by(LoginFailed("x"), _http_error(401)), "login_failed", id="wrong password"
+        ),
+        pytest.param(
+            _connect_error(ClientConnectorSSLError), None, id="secure connection not possible"
+        ),
+        pytest.param(
+            _caused_by(LoginFailed("x", translation_key="connect_failed"), _connect_error()),
+            "connect_failed",
+            id="own text of the provider",
+        ),
+        pytest.param(LoginFailed("x"), "login_failed", id="not about the connection"),
+    ],
+)
+@pytest.mark.parametrize("reconfigure", [False, True])
+async def test_failed_server_connection_says_what_to_check(
+    flow_mass: MusicAssistant,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    translation_key: str | None,
+    reconfigure: bool,
+) -> None:
+    """A provider that can not reach the entered address gets a text that says what to check."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    config = flow_mass.config
+    with _use_flow(flow_mass, run_setup), patch.object(flow_mass, "load_provider", AsyncMock()):
+        if reconfigure:
+            with patch.object(flow_mass, "load_provider_config", AsyncMock()):
+                step = await config.setup_provider(FAKE_DOMAIN)
+                await config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:8"})
+        with patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)):
+            if reconfigure:
+                step = await config.reconfigure_provider(FAKE_DOMAIN)
+            else:
+                step = await config.setup_provider(FAKE_DOMAIN)
+            abort_step = await config.submit_setup_flow(step.flow_id, {"url": "http://127.0.0.1:9"})
+    assert abort_step.type == FlowStepType.ABORT
+    reason = abort_step.reason_translation
+    assert (reason.key if reason else None) == translation_key
+    assert "secret-token" not in caplog.text
+
+
+async def test_failed_connection_to_online_service_keeps_its_error(
+    flow_mass: MusicAssistant,
+) -> None:
+    """Without an entered address there is no server of the user to point at."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([USERNAME_ENTRY]))
+
+    error = _caused_by(ProviderUnavailableError("x"), _connect_error())
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(step.flow_id, {"username": "x"})
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "provider_unavailable"
 
 
 async def test_finish_failure_author_retry_loop(flow_mass: MusicAssistant) -> None:
