@@ -536,6 +536,12 @@ audio. Everything else goes, including what sessions that ended earlier left beh
 rotate without a stop, so a claim that is no longer current marks audio nobody will come back for.
 A clear or a replace drops the items themselves, so all of their audio goes with them.
 
+When the protocol that plays the queue is detached, its audio is released at once, so a device that
+is gone does not hold a stream slot. It is kept when the provider of the protocol unloads (a restart
+of Home Assistant, a changed setting) while the device still has a request open for the stream of
+the session: only the control of the device is gone, and it plays on. What is left once that request
+ends goes with the next playback session, or after 5 minutes without a reader.
+
 A buffer that still fills holds one of its provider's stream slots. Who uses a buffer, and how a
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
