@@ -270,13 +270,17 @@ async def _fetch_source(
 
 
 def _radio_rig(
-    monkeypatch: pytest.MonkeyPatch, output_format: AudioFormat = MP3_FORMAT
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: AudioFormat = MP3_FORMAT,
+    *,
+    endless: bool = True,
 ) -> tuple[Any, MagicMock, _Encoder]:
     """
     Build a streams controller that serves a radio station to a player.
 
     :param monkeypatch: The fixture that stands in for the encoder.
     :param output_format: The format the station goes out in.
+    :param endless: Whether the station goes on after the audio of the test.
     :return: The controller, the protocol of the player and the encoder.
     """
     ctrl = _radio_controller()
@@ -289,7 +293,7 @@ def _radio_rig(
     ctrl.mass.player_queues.queue_data_or_none.return_value = queue_data
     player = ctrl.mass.players.get_output_protocol.return_value
     player.playback_quirks = {PlaybackQuirk.READS_STREAMS_IN_BLOCKS}
-    encoder = _Encoder(endless=True)
+    encoder = _Encoder(endless=endless)
     monkeypatch.setattr(
         "music_assistant.controllers.streams.controller.get_ffmpeg_stream", encoder.run
     )
@@ -914,3 +918,48 @@ async def test_a_live_source_that_ended_for_want_of_requests_is_not_selected_aga
 
     assert refusal.value.headers["Content-Range"] == "bytes */256000"
     select.assert_not_awaited()
+
+
+async def test_a_station_whose_source_ended_is_read_to_its_end_before_its_queue_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The blocks the stream still keeps are answered, and only the one after them is refused."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch, endless=False)
+    await _fetch_station(ctrl, "bytes=0-127999", wanted=128_000)
+
+    # the source ends while its player still reads behind it, as that of a short clip does
+    await asyncio.sleep(20)
+    assert encoder.closed == 1
+    assert ctrl.served_to_end(QUEUE_ID, SESSION_ID, ITEM_ID)
+    for first in range(128_000, len(AUDIO), 128_000):
+        resp, body = await _fetch_station(ctrl, f"bytes={first}-{first + 127_999}")
+        last = min(first + 128_000, len(AUDIO)) - 1
+        assert resp.status == 206
+        assert resp.headers["Content-Range"] == f"bytes {first}-{last}/{len(AUDIO)}"
+        assert body == AUDIO[first : last + 1]
+    ctrl.mass.player_queues.move_past_ended_item.assert_not_called()
+
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await _fetch_station(ctrl, f"bytes={len(AUDIO)}-{len(AUDIO) + 127_999}")
+
+    ctrl.mass.player_queues.move_past_ended_item.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
+    assert encoder.starts == 1
+
+
+async def test_a_station_whose_stream_closed_after_its_source_ended_moves_its_queue_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A block of a stream that no longer keeps anything is refused, as for any ended station."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch, endless=False)
+    await _fetch_station(ctrl, "bytes=0-127999", wanted=128_000)
+
+    await asyncio.sleep(20 + IDLE_TIMEOUT)
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await _fetch_station(ctrl, "bytes=128000-255999")
+
+    ctrl.mass.player_queues.move_past_ended_item.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, ITEM_ID
+    )
+    assert encoder.starts == 1

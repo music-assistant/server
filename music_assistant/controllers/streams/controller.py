@@ -1975,6 +1975,9 @@ class StreamsController(CoreController):
         """
         Refuse a request for a radio item that already streamed to its end, and move its queue on.
 
+        A request for a block that the stream of a player that reads in blocks still keeps is
+        not refused.
+
         :param request: The request of the player.
         :param player: The protocol that renders the stream for the player that fetches it.
         :param queue_item: The radio item the request is for.
@@ -1992,6 +1995,13 @@ class StreamsController(CoreController):
             or not self.served_to_end(queue_id, session_id, queue_item.queue_item_id)
         ):
             return
+        if (part := asked_block(request, player)) is not None:
+            blocks = self._block_streams.get(
+                request.match_info["player_id"], _live_item_key(request, queue_item)
+            )
+            if blocks is not None and blocks.serves(part.start):
+                # a player that reads behind the end of the source gets what its stream keeps
+                return
         # the source of the station ended; a player that opens its stream again (Sonos
         # reconnects to a stream url that ended) would replay it from its start, over and over
         self.logger.debug(
