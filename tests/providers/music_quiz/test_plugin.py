@@ -2771,7 +2771,7 @@ async def test_trivia_reveal_takes_over_from_a_song_that_is_still_starting(song:
 
 @pytest.mark.asyncio
 async def test_trivia_first_question_starts_another_song() -> None:
-    """Play a selected song under the first question, but never the one it is about."""
+    """Play a hidden selected song under the first question, never the one it is about."""
     plugin = _create_plugin()
     play_track = cast("AsyncMock", plugin._play_track)
     with _trivia_music("trivia-0", "trivia-1"):
@@ -2780,7 +2780,7 @@ async def test_trivia_first_question_starts_another_song() -> None:
         await plugin._reveal_playback_task
 
         assert _phase(plugin) == MusicQuizPhase.ANSWERING
-        play_track.assert_awaited_once_with("library://track/trivia-1", hidden=False)
+        play_track.assert_awaited_once_with("library://track/trivia-1", hidden=True)
 
         # only the first question gets a song of its own
         await plugin.reveal()
@@ -2789,7 +2789,7 @@ async def test_trivia_first_question_starts_another_song() -> None:
         await plugin._reveal_playback_task
 
     assert play_track.await_args_list == [
-        call("library://track/trivia-1", hidden=False),
+        call("library://track/trivia-1", hidden=True),
         call("library://track/trivia-0", hidden=False),
     ]
 

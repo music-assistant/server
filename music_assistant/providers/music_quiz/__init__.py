@@ -1058,7 +1058,8 @@ class MusicQuizPlugin(PluginProvider):
             if round_index == 0 and (
                 track_uris := quiz_type.pick_opening_tracks(next_round, MAX_PLAYBACK_ATTEMPTS)
             ):
-                self._start_reveal_playback(game, self._game_generation, track_uris)
+                # hidden: a later question may be about this song
+                self._start_reveal_playback(game, self._game_generation, track_uris, hidden=True)
 
     async def _prepare_playable_round(self, round_index: int) -> MusicQuizRound:
         """Return a prepared round after its audio starts successfully."""
@@ -1502,6 +1503,8 @@ class MusicQuizPlugin(PluginProvider):
         game: MusicQuizGame,
         generation: int,
         track_uris: list[str],
+        *,
+        hidden: bool = False,
     ) -> None:
         """
         Start best-effort Trivia music in place of a song that is still starting.
@@ -1509,12 +1512,13 @@ class MusicQuizPlugin(PluginProvider):
         :param game: Game owning the playback.
         :param generation: Lifecycle generation owning the playback.
         :param track_uris: Tracks to play the first playable one of.
+        :param hidden: Keep displays from showing what track it is.
         """
         if self._reveal_playback_task is not None:
             self._reveal_playback_task.cancel()
             self._reveal_playback_task.add_done_callback(_consume_task_exception)
             self._reveal_playback_task = None
-        playback = self._play_reveal_track(game, generation, track_uris)
+        playback = self._play_reveal_track(game, generation, track_uris, hidden=hidden)
         try:
             with system_auth_context():
                 self._reveal_playback_task = self.mass.create_task(
@@ -1534,6 +1538,8 @@ class MusicQuizPlugin(PluginProvider):
         game: MusicQuizGame,
         generation: int,
         track_uris: list[str],
+        *,
+        hidden: bool,
     ) -> None:
         """
         Play the first playable one of the given tracks while its Trivia game is running.
@@ -1541,13 +1547,14 @@ class MusicQuizPlugin(PluginProvider):
         :param game: Game owning the playback.
         :param generation: Lifecycle generation owning the playback.
         :param track_uris: Tracks to try, in this order.
+        :param hidden: Keep displays from showing what track it is.
         """
         with system_auth_context():
             for track_uri in track_uris:
                 if not self._is_reveal_playback_current(game, generation):
                     return
                 try:
-                    await self._play_track(track_uri, hidden=False)
+                    await self._play_track(track_uri, hidden=hidden)
                 except asyncio.CancelledError:
                     raise
                 except Exception as err:  # noqa: BLE001 - player code, reveal playback is optional

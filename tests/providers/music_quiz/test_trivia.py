@@ -1120,7 +1120,7 @@ def test_opening_tracks_are_playable_and_not_about_the_first_question() -> None:
     limited = quiz.pick_opening_tracks(first_round, 3)
     assert len(set(limited)) == 3
     assert set(limited) <= playable_uris
-    assert len({quiz.pick_opening_tracks(first_round, 1)[0] for _ in range(100)}) > 1
+    assert len({tuple(quiz.pick_opening_tracks(first_round, 1)) for _ in range(100)}) > 2
     mass.music.get_item.assert_not_called()
 
 

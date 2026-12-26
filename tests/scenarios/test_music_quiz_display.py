@@ -161,14 +161,17 @@ async def test_the_music_of_a_trivia_game_plays_on_under_the_questions(
     (opening,) = _handed_over(kitchen, "play_media")
     assert _state(scenario, player_id).playback_state == PlaybackState.PLAYING
     first_answer = await _track_title(scenario, game.rounds[0].track_uri)
-    assert opening.title not in ("Music Quiz", first_answer)
+    # a later question may be about it
+    assert _shown(opening) == HIDDEN
+    (opening_item,) = queues.items(queues.queue_id_for(player_id))
+    assert opening_item.uri not in (OWN_TRACK_URI, game.rounds[0].track_uri)
 
     await (await scenario.command(quiz.reveal()))
     question = await (await scenario.command(quiz.next_round()))
     await scenario.idle()
     assert question["phase"] == "answering"
     assert [media.title for media in _handed_over(kitchen, "play_media")] == [
-        opening.title,
+        "Music Quiz",
         first_answer,
     ]
     state = _state(scenario, player_id)

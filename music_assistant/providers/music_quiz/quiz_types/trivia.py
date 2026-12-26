@@ -66,6 +66,8 @@ MAX_ANSWER_LENGTH = 200
 MAX_QUESTION_LENGTH = 300
 MAX_TRIVIA_LANGUAGE_TAG_LENGTH = 16
 TRIVIA_REVEAL_AUTO_ADVANCE_SECONDS = 15.0
+# how many random tracks are looked at for each opening track asked for
+OPENING_TRACK_SPARES = 4
 # album types whose release year is untrusted while their name remains a usable Trivia answer
 TRUSTED_ALBUM_NAME_TYPES: Final = frozenset({AlbumType.LIVE, AlbumType.SOUNDTRACK})
 SYSTEM_RANDOM = random.SystemRandom()
@@ -316,8 +318,10 @@ class TriviaQuizType(QuizType):
         question_track = source_pool.get(first_round.track_uri or "")
         if not self.plays_track_on_reveal or question_track is None:
             return []
-        tracks = list(source_pool.items())
-        SYSTEM_RANDOM.shuffle(tracks)
+        # a few spare ones for the tracks left out below, not the whole pool: it can be a library
+        tracks = SYSTEM_RANDOM.sample(
+            list(source_pool.items()), min(len(source_pool), limit * OPENING_TRACK_SPARES)
+        )
         # compared by title: another version of the question's song gives it away as well
         opening_uris = (
             uri
