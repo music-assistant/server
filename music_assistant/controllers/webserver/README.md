@@ -430,11 +430,12 @@ password: its rows in `user_identities` and its Home Assistant links in one shap
 them. Users do both for themselves; for another user listing needs the `users.read` scope and
 unlinking the `users.manage` scope.
 
-- Users can not unlink their own last way in: with no password and no other identity left, the
-  unlink is refused (`last_sign_in_method`). An identity or a Home Assistant account whose auth
-  provider is not loaded does not count as another one; in the Home Assistant add-on a Home
-  Assistant account always counts. An administrator can unlink the last one of another user.
-  The password itself is never unlinked this way
+- Users can not unlink their own last way in: with no other identity left and no password, or
+  one that [the sign-in policy](#the-sign-in-policy) refuses, the unlink is refused
+  (`last_sign_in_method`). An identity or a Home Assistant account whose auth provider is not
+  loaded does not count as another one; in the Home Assistant add-on a Home Assistant account
+  always counts. An administrator can unlink the last one of another user. The password itself
+  is never unlinked this way
 - `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
   of another user, the password (`builtin`) included. It refuses the own account
   (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
@@ -476,8 +477,9 @@ An administrator sets two things for the whole server:
   administrators sign in with a password. The sign-in of any other user is refused with
   `password_login_disabled`, after its password was verified
 - **The sign-in method that opens by itself** (`auto_launch_provider_id`, none by default): the
-  login page starts it right away. It is the id a client starts the sign-in with, of a loaded
-  auth provider that signs in through the browser; any other is refused
+  login page of a client starts it right away, where it can start that method; the server's own
+  `/login` page does not. It is the id a client starts the sign-in with, of a loaded auth
+  provider that signs in through the browser; any other is refused
   (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded, and
   clients get none meanwhile
 

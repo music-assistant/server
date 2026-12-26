@@ -286,9 +286,11 @@ async def test_a_password_sign_in_reads_no_policy_by_default(
     with (
         patch.object(connection, "execute_fetchall", wraps=connection.execute_fetchall) as fetchall,
         patch.object(connection, "execute", wraps=connection.execute) as execute,
+        patch.object(auth_manager, "list_users", wraps=auth_manager.list_users) as list_users,
     ):
         assert await _login(auth_manager, "person") == "ok"
 
+    list_users.assert_not_called()
     queries = [str(call.args[0]) for call in (*fetchall.call_args_list, *execute.call_args_list)]
     assert any("users" in query for query in queries)
     assert not [query for query in queries if "settings" in query or "user_identities" in query]
@@ -516,6 +518,32 @@ async def test_only_administrators_use_a_password_when_it_is_switched_off(
     assert await _login(auth_manager, "person") == "rate_limited"
 
 
+async def test_a_refused_password_is_no_way_in_when_unlinking(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Users keep their last identity while the policy refuses their password."""
+    _load_provider(auth_manager)
+    await _create_user(auth_manager, "linked", UserRole.ADMIN, OIDC)
+    admin = await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    person = await _create_user(auth_manager, "person", provider_id=OIDC)
+    await auth_manager.update_policy(False, None)
+
+    set_current_user(person)
+    (identity,) = await auth_manager.get_identities()
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_identity(identity.identity_id)
+    assert excinfo.value.translation_key == "last_sign_in_method"
+
+    set_current_user(admin)
+    (own,) = await auth_manager.get_identities()
+    await auth_manager.unlink_identity(own.identity_id)
+
+    await auth_manager.update_policy(True, None)
+    set_current_user(person)
+    await auth_manager.unlink_identity(identity.identity_id)
+    assert await auth_manager.get_identities() == []
+
+
 async def test_the_login_route_follows_the_policy(auth_manager: AuthenticationManager) -> None:
     """The HTTP route of the login page of the server refuses the same user."""
     _load_provider(auth_manager)
@@ -588,22 +616,22 @@ async def test_the_other_setting_can_change_while_passwords_work_again(
 
 async def test_the_login_page_gets_every_loaded_method(auth_manager: AuthenticationManager) -> None:
     """Methods are listed in the order of the buttons, also one that can not be used right now."""
-    _load_provider(auth_manager, "oidc--z", "Zulu")
-    broken = _load_provider(auth_manager, "oidc--a", "alpha")
+    _load_provider(auth_manager, "oidc--a", "Zulu")
+    broken = _load_provider(auth_manager, "oidc--z", "alpha")
     broken.usable = False
     _load_home_assistant(auth_manager)
-    await auth_manager.update_policy(True, "oidc--a")
+    await auth_manager.update_policy(True, "oidc--z")
 
     answer = await _send(auth_manager, None, "auth/signin_methods")
 
     options = SignInOptions.from_dict(answer["result"])
     assert [method.provider_id for method in options.methods] == [
         "homeassistant",
-        "oidc--a",
         "oidc--z",
+        "oidc--a",
     ]
     assert options.methods[1] == SignInMethod(
-        provider_id="oidc--a",
+        provider_id="oidc--z",
         provider_type="oidc",
         name="alpha",
         icon="mdi-key",
@@ -613,9 +641,9 @@ async def test_the_login_page_gets_every_loaded_method(auth_manager: Authenticat
     assert options.password_enabled
     assert options.auto_launch_provider_id is None
     listed = (await _send(auth_manager, None, "auth/providers"))["result"]
-    assert [entry["provider_id"] for entry in listed] == ["builtin", "homeassistant", "oidc--z"]
+    assert [entry["provider_id"] for entry in listed] == ["builtin", "homeassistant", "oidc--a"]
 
     broken.usable = True
 
     answer = await _send(auth_manager, None, "auth/signin_methods")
-    assert answer["result"]["auto_launch_provider_id"] == "oidc--a"
+    assert answer["result"]["auto_launch_provider_id"] == "oidc--z"

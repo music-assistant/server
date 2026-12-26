@@ -218,10 +218,10 @@ class IdentityManager:
             if (
                 keep_last
                 and not any(self._get_sign_in_method_id(one) for one in others)
-                and not await self._has_password(user_id)
+                and not await self._can_use_password(user_id)
             ):
                 raise InvalidDataError(
-                    "This is the only way the user can sign in, a password has to be set first",
+                    "This is the only way the user can sign in",
                     translation_key="last_sign_in_method",
                 )
             if identity.provider_type == AuthProviderType.HOME_ASSISTANT:
@@ -397,14 +397,16 @@ class IdentityManager:
             return AuthProviderType.HOME_ASSISTANT.value
         return self._auth.get_sign_in_method_id(identity.provider_id)
 
-    async def _has_password(self, user_id: str) -> bool:
+    async def _can_use_password(self, user_id: str) -> bool:
         """
         Return whether a user can sign in with a password.
 
         :param user_id: The user ID.
         """
         user = await self._auth.get_user(user_id, include_disabled=True)
-        return bool(user and user.has_password)
+        if not user or not user.has_password:
+            return False
+        return user.role == UserRole.ADMIN or await self._auth.policy.is_password_login_enabled()
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """

@@ -81,23 +81,21 @@ class SignInPolicyManager:
                     "This sign-in can not be opened automatically",
                     translation_key="policy_auto_launch_invalid",
                 )
-        async with self._auth.database.deferred_commit():
-            await self._auth.database.insert_or_replace(
-                "settings",
+        await self._auth.database.upsert_many(
+            "settings",
+            [
                 {
                     "key": PASSWORD_LOGIN_SETTING_KEY,
                     "value": "1" if password_login_enabled else "0",
                     "type": "bool",
                 },
-            )
-            await self._auth.database.insert_or_replace(
-                "settings",
                 {
                     "key": AUTO_LAUNCH_SETTING_KEY,
                     "value": auto_launch_provider_id,
                     "type": "string",
                 },
-            )
+            ],
+        )
         self._password_login_enabled = password_login_enabled
         self._auto_launch_provider_id = auto_launch_provider_id
         if password_login_enabled:

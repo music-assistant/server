@@ -2312,9 +2312,9 @@ class AuthenticationManager:
         address, or for Home Assistant by its username), get a user of its own, or be
         refused. An administrator is never linked again by email address.
 
-        Users can not unlink their own last way to sign in: without a password or another
-        identity whose auth provider is loaded they have to set a password first. That does
-        not hold for unlinking an identity of another user.
+        Users can not unlink their own last way to sign in: they keep a password they can
+        sign in with, or another identity whose auth provider is loaded. That does not hold
+        for unlinking an identity of another user.
 
         :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
         :param user_id: The user the identity is linked to, defaults to the current user.
