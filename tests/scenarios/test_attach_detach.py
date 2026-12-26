@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import ANY
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import EventType, IdentifierType, PlaybackState, QueueOption
@@ -413,3 +413,43 @@ async def test_a_pause_is_not_counted_for_a_device_that_returns_without_a_positi
 
     assert queue.current_index == 0
     assert queue.corrected_elapsed_time == pytest.approx(55, abs=2)
+
+
+@pytest.mark.parametrize(
+    ("provider_reloads", "fetches", "kept"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+    ids=["provider_reloads", "provider_reloads_without_a_stream", "device_lost"],
+)
+async def test_audio_is_kept_only_for_a_device_that_still_fetches_it(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_reloads: bool,
+    fetches: bool,
+    kept: bool,
+) -> None:
+    """The audio of a queue outlives a detach only if its device still fetches it."""
+    hass_players = await scenario.add_provider("hass_players")
+    satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(satellite)
+    player_id = scenario.single_player(satellite).player_id
+    await scenario.play(player_id)
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    streamdetails = queue.current_item.streamdetails
+    assert streamdetails is not None
+    # no audio is streamed here
+    streamdetails.buffer = audio_buffer = MagicMock(clear=AsyncMock())
+    requested = {queue.current_item.queue_item_id} if fetches else set()
+    monkeypatch.setattr(
+        scenario.mass.streams, "requested_item_ids", lambda _queue_id, _session_id: requested
+    )
+
+    if provider_reloads:
+        await scenario.reload_provider(hass_players)
+    else:
+        await scenario.unregister(satellite)
+    await scenario.idle()
+
+    assert (streamdetails.buffer is audio_buffer) is kept
+    assert audio_buffer.clear.await_count == (0 if kept else 1)
