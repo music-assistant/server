@@ -2042,6 +2042,7 @@ class PlayerQueuesController(
         self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
         if (queue_data := self._queue_data.get(queue_id)) is not None:
+            self._keep_detached_position(queue_data, player_id)
             self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:

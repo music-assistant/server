@@ -6,9 +6,10 @@ import asyncio
 from unittest.mock import ANY
 
 import pytest
-from music_assistant_models.enums import EventType, IdentifierType, PlaybackState
+from music_assistant_models.enums import EventType, IdentifierType, PlaybackState, QueueOption
+from music_assistant_models.player_queue import PlayLogEntry
 
-from .harness import Event, Scenario, VisiblePlayer
+from .harness import TEST_TRACK_URI, Event, Scenario, VisiblePlayer
 
 KITCHEN = {
     IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
@@ -307,3 +308,52 @@ async def test_a_player_of_an_audio_receiver_alone_follows_its_name(scenario: Sc
 
     assert _names(scenario, player_id) == ("Study", "Study")
     assert await _stored_name(scenario, player_id) == "Study"
+
+
+async def test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue(
+    scenario: Scenario,
+) -> None:
+    """
+    A device that played on while its provider was away keeps its queue at the track it plays.
+
+    It plays the queue as one continuous stream and comes back without a position. The queue
+    counts on from the position the device had, also over the end of a track.
+    """
+    hass_players = await scenario.add_provider("hass_players")
+    satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(satellite)
+    player_id = scenario.single_player(satellite).player_id
+    await scenario.play(player_id)
+    await scenario.command(
+        scenario.mass.player_queues.play_media(player_id, TEST_TRACK_URI, option=QueueOption.ADD)
+    )
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    queue_data = scenario.mass.player_queues.queue_data(queue.queue_id)
+    first, second = queue_data.items
+    # no audio is streamed here: the stream sent 60 s of the first track and sends the second one
+    queue.flow_mode = True
+    queue_data.flow_mode_stream_log = [
+        PlayLogEntry(first.queue_item_id, seconds_streamed=60),
+        PlayLogEntry(second.queue_item_id),
+    ]
+    started_at = scenario.wall_time() - 50
+    await scenario.report(satellite, elapsed_time=0, elapsed_time_last_updated=started_at)
+    assert queue.current_index == 0
+
+    for _ in range(2):
+        await scenario.unregister(satellite)
+        await scenario.advance(20)
+        satellite = hass_players.protocol(
+            "media_player.kitchen",
+            "Kitchen",
+            identifiers=KITCHEN,
+            playback_state=PlaybackState.PLAYING,
+        )
+        await scenario.register(satellite)
+        await scenario.idle()
+
+        assert queue.state == PlaybackState.PLAYING
+        assert queue.current_index == 1
+        played = scenario.wall_time() - started_at
+        assert queue.corrected_elapsed_time == pytest.approx(played - 60, abs=1)

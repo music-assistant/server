@@ -60,7 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
-from music_assistant.controllers.player_queues.state import RunningPlay
+from music_assistant.controllers.player_queues.state import DetachedPosition, RunningPlay
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
@@ -521,7 +521,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         playback_speed when we hit the active entry.
         """
         queue_data = self._queue_data[queue.queue_id]
-        elapsed_time_queue_total = player.corrected_elapsed_time or 0
+        elapsed_time_queue_total = _flow_stream_elapsed_time(queue_data, player)
         if queue.current_index is None and not queue_data.flow_mode_stream_log:
             return queue.current_index, queue.elapsed_time
 
@@ -600,6 +600,26 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue_data.flow_log_entry_playing = playing_entry
         return queue_index, track_time
 
+    def _keep_detached_position(self, queue_data: PlayerQueueData, player_id: str) -> None:
+        """
+        Keep the position in the flow stream that a player had when its protocol detached.
+
+        :param queue_data: The data of the queue of the player.
+        :param player_id: The player, before its state is updated for the detach.
+        """
+        player = self.mass.players.get_player(player_id)
+        if (
+            player is None
+            or not queue_data.queue.flow_mode
+            or queue_data.session_id is None
+            or player.elapsed_time is None
+            or player.elapsed_time_last_updated is None
+        ):
+            return
+        queue_data.detached_position = DetachedPosition(
+            queue_data.session_id, player.elapsed_time, player.elapsed_time_last_updated
+        )
+
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
         if self._queue_data[queue.queue_id].session_id is None:
@@ -621,7 +641,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if queue_data.flow_started_over == session_id:
             return True
         if (
-            (player.corrected_elapsed_time or 0) >= FLOW_STARTED_OVER_POSITION
+            _flow_stream_elapsed_time(queue_data, player) >= FLOW_STARTED_OVER_POSITION
             or reported_index is None
             or queue.current_index is None
             or reported_index >= queue.current_index
@@ -1484,6 +1504,22 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if not fully_played and queue_data.last_counted_play == queue_item_id:
             queue_data.last_counted_play = None
         return True
+
+
+def _flow_stream_elapsed_time(queue_data: PlayerQueueData, player: Player) -> float:
+    """
+    Return how far the player is in the flow stream, in seconds.
+
+    :param queue_data: The data of the queue that plays the stream.
+    :param player: The player of that queue.
+    """
+    if (elapsed_time := player.corrected_elapsed_time) is not None:
+        return elapsed_time
+    position = queue_data.detached_position
+    if position is None or position.session_id != queue_data.session_id:
+        return 0
+    # the device played on while its protocol was away
+    return position.elapsed_time + time.time() - position.elapsed_time_last_updated
 
 
 def _last_playing_elapsed_time(
