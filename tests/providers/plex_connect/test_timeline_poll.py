@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from music_assistant_models.enums import EventType
 from music_assistant_models.event import MassEvent
+from plexapi.playqueue import PlayQueue
 
+from music_assistant.providers.plex_connect import queue_sync
 from music_assistant.providers.plex_connect.server import PlexRemoteControlServer
 from tests.common import bind_queue_id, use_queue_id_binding
 
@@ -31,10 +34,10 @@ def _server() -> tuple[PlexRemoteControlServer, str]:
     return server, queue_id
 
 
-def _poll(query: dict[str, str]) -> Any:
+def _poll(query: dict[str, str], client_id: str | None = None) -> Any:
     request = Mock()
     request.query = query
-    request.headers = {}
+    request.headers = {"X-Plex-Client-Identifier": client_id} if client_id else {}
     return request
 
 
@@ -84,3 +87,59 @@ async def test_long_poll_is_answered_when_the_server_stops() -> None:
 
     response = await asyncio.wait_for(poll, 1)
     assert response.status == 200
+
+
+async def test_change_between_two_polls_answers_the_next_poll_at_once() -> None:
+    """A change while no poll of a controller is held is answered by its next poll."""
+    server, queue_id = _server()
+    first = asyncio.ensure_future(server.handle_poll(_poll({"wait": "1"}, "plexamp")))
+    await asyncio.wait_for(first, 1)
+
+    # e.g. the last of several quick volume changes, after the answer and before the next poll
+    await server._handle_state_event(MassEvent(EventType.PLAYER_UPDATED, PLAYER_ID))
+    response = await asyncio.wait_for(server.handle_poll(_poll({"wait": "1"}, "plexamp")), 1)
+    assert response.status == 200
+
+    # with nothing new since that answer, the next poll waits again
+    held = asyncio.ensure_future(server.handle_poll(_poll({"wait": "1"}, "plexamp")))
+    await asyncio.sleep(0.05)
+    assert not held.done()
+    await server._handle_state_event(MassEvent(EventType.QUEUE_TIME_UPDATED, queue_id, 12))
+    await asyncio.wait_for(held, 1)
+
+
+async def test_queue_rebuild_answers_held_polls_with_the_new_queue() -> None:
+    """A held poll learns the new Plex play queue once it is created, not only the MA change."""
+    server, _queue_id = _server()
+    player_queues: Any = server.provider.mass.player_queues
+    player_queues.get = Mock(return_value=SimpleNamespace(current_index=0))
+    player_queues.items = Mock(return_value=[SimpleNamespace(media_item=n) for n in range(2)])
+    server.plex_server = Mock(fetchItem=lambda key: key)
+    server.play_queue_id = "11"
+    answered_queue_ids: list[str | None] = []
+
+    def build_timeline(**_kwargs: Any) -> str:
+        answered_queue_ids.append(server.play_queue_id)
+        return "<MediaContainer/>"
+
+    server._build_timeline_xml = AsyncMock(side_effect=build_timeline)  # type: ignore[method-assign]
+    created = SimpleNamespace(
+        playQueueID=88,
+        playQueueVersion=1,
+        playQueueTotalCount=2,
+        playQueueSelectedItemID=500,
+        playQueueSelectedItemOffset=0,
+        items=[SimpleNamespace(key=f"/m/{n}", playQueueItemID=500 + n) for n in range(2)],
+    )
+
+    poll = asyncio.ensure_future(server.handle_poll(_poll({"wait": "1"})))
+    await asyncio.sleep(0.05)
+    with (
+        patch.object(queue_sync, "plex_key_for_item", side_effect=lambda n, _id: f"/m/{n}"),
+        patch.object(PlayQueue, "create", return_value=created),
+    ):
+        await server._create_plex_playqueue_from_ma()
+
+    await asyncio.wait_for(poll, 1)
+    assert answered_queue_ids == ["88"]
+    assert server.play_queue_item_ids == {0: 500, 1: 501}

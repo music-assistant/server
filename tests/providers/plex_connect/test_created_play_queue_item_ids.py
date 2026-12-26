@@ -36,6 +36,9 @@ class _QueueHandler(QueueSyncMixin, QueueCommandsMixin):
         self.play_queue_version = 0
         self.play_queue_item_ids: dict[int, int] = {}
 
+    def _wake_pollers(self) -> None:
+        """No long polls wait on this handler."""
+
 
 def _playqueue(keys: list[str], window_start: int, selected: int) -> SimpleNamespace:
     """Return a play queue response holding the items from window_start onwards."""

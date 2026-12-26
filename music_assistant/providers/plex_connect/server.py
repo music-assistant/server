@@ -162,6 +162,9 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
         # set when the timeline changes, to answer the long polls that wait for it
         self._poll_wakeup = asyncio.Event()
+        # counts the changes of the timeline; the revision each polling controller last got
+        self._timeline_revision = 0
+        self._poll_revisions: dict[str, int] = {}
 
         self._setup_routes()
 
@@ -269,13 +272,18 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         if client_id and client_id in self.subscriptions:
             self.subscriptions[client_id]["last_update"] = time.time()
 
-        if request.query.get("wait", "0") == "1":
+        if request.query.get("wait", "0") == "1" and (
+            not client_id or self._poll_revisions.get(client_id) == self._timeline_revision
+        ):
             # a long poll: the controller polls again as soon as it gets an answer,
-            # so the answer waits for a change of the timeline (or the timeout)
+            # so the answer waits for a change of the timeline (or the timeout), unless
+            # the timeline changed since this controller's last answer
             wakeup = self._poll_wakeup
             with suppress(TimeoutError):
                 await asyncio.wait_for(wakeup.wait(), POLL_WAIT_TIMEOUT)
 
+        if client_id:
+            self._poll_revisions[client_id] = self._timeline_revision
         timeline_xml = await self._build_timeline_xml(
             include_metadata=include_metadata, command_id=command_id
         )
@@ -369,5 +377,6 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
 
     def _wake_pollers(self) -> None:
         """Answer the long polls that wait for a change of the timeline."""
+        self._timeline_revision += 1
         self._poll_wakeup.set()
         self._poll_wakeup = asyncio.Event()

@@ -420,6 +420,8 @@ class QueueSyncMixin:
                         window=CREATED_QUEUE_WINDOW,
                     )
                     self.play_queue_item_ids = self._play_queue_item_ids_by_position(playqueue)
+                # the long polls answered on the MA change still carried the old queue
+                self._wake_pollers()
 
                 LOGGER.info(
                     "Created Plex PlayQueue %s with %s tracks", self.play_queue_id, len(plex_items)
