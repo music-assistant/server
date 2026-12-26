@@ -7,8 +7,15 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.access import PlaylistAccess
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ListingType, MediaType, SortDirection, SortField
+from music_assistant_models.enums import (
+    ListingType,
+    MediaType,
+    ProviderSharing,
+    SortDirection,
+    SortField,
+)
 from music_assistant_models.errors import (
     InvalidDataError,
     ProviderUnavailableError,
@@ -29,6 +36,9 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import PlaylistPlayableItem
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_LISTINGS
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    current_user,
+)
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 
@@ -165,7 +175,9 @@ def _ids(items: list[Any]) -> list[str]:
 async def test_playlist_tracks_follow_the_listing_contract(mass: MusicAssistant) -> None:
     """The items are searched, sorted and paged on the server, from one walk."""
     provider = _StubPlaylistProvider(_playlist_tracks(6))
-    db_playlist = await mass.music.playlists.add_item_to_library(_playlist(INSTANCE, PLAYLIST_ID))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
 
     async def _tracks(**kwargs: Any) -> list[str]:
         return _ids(await mass.music.playlists.tracks(db_playlist.item_id, "library", **kwargs))
@@ -496,7 +508,9 @@ async def test_a_playlist_is_not_kept_from_another_account_of_a_dropped_one(
 async def test_iter_tracks_walks_every_page_past_the_listing_cache(mass: MusicAssistant) -> None:
     """The iterator yields the whole playlist in provider order, from the provider every time."""
     provider = _StubPlaylistProvider(_playlist_tracks(5))
-    db_playlist = await mass.music.playlists.add_item_to_library(_playlist(INSTANCE, PLAYLIST_ID))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
     with _with_provider(mass, provider):
         await mass.music.playlists.tracks(PLAYLIST_ID, INSTANCE)
         walked = [x async for x in mass.music.playlists.iter_tracks(db_playlist.item_id, "library")]
@@ -518,3 +532,69 @@ async def test_iter_tracks_asks_a_dynamic_playlist_for_a_fresh_sample(
             )
         ]
     assert provider.bypassed == [False, False, True, True]
+
+
+def _in_library(playlist: Playlist) -> Playlist:
+    """Mark a test playlist's mappings in-library, as a real library add does."""
+    for mapping in playlist.provider_mappings:
+        mapping.in_library = True
+    return playlist
+
+
+async def test_track_playlists_returns_library_playlists_containing_the_track(
+    mass: MusicAssistant,
+) -> None:
+    """A library track resolves to the visible library playlists that list it."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t2"))
+    with _with_provider(mass, provider):
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+    assert [item.item_id for item in found] == [db_playlist.item_id]
+
+
+async def test_track_playlists_matches_on_provider_item_id(
+    mass: MusicAssistant,
+) -> None:
+    """Membership matches the track's provider item ids, not its library id."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    # t2 is in the playlist; a differently named track (no shared identity) is not
+    present = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t2"))
+    absent = await mass.music.tracks.add_item_to_library(
+        create_track(INSTANCE, "t9", name="Unrelated Song", isrc="USRC17607840")
+    )
+    with _with_provider(mass, provider):
+        assert [i.item_id for i in await mass.music.playlists.track_playlists(present.item_id)] == [
+            db_playlist.item_id
+        ]
+        assert await mass.music.playlists.track_playlists(absent.item_id) == []
+
+
+async def test_track_playlists_skips_playlists_the_caller_cannot_see(
+    mass: MusicAssistant,
+) -> None:
+    """An inaccessible library playlist is skipped, never leaked."""
+    provider = _StubPlaylistProvider(_playlist_tracks(2))
+    hidden = _playlist("builtin", "hidden1")
+    hidden.provider_mappings = {
+        ProviderMapping(
+            item_id="hidden1",
+            provider_domain="builtin",
+            provider_instance="builtin",
+            in_library=True,
+        )
+    }
+    hidden.access = PlaylistAccess(owner="someone-else", sharing=ProviderSharing.PRIVATE)
+    await mass.music.playlists.add_item_to_library(hidden)
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t1"))
+    token = current_user.set(User(user_id="user-b", username="user-b", role=UserRole.USER))
+    try:
+        with _with_provider(mass, provider):
+            assert await mass.music.playlists.track_playlists(library_track.item_id) == []
+    finally:
+        current_user.reset(token)
