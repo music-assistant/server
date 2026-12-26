@@ -184,6 +184,11 @@ SIGN_IN_CONSENT_TEXTS: Final = {
         "If not, choose Cancel.",
     },
 }
+# The line of that page for an address the External URL setting accepts
+SIGN_IN_CONSENT_HINT_HTML: Final = (
+    '<p class="consent-hint">Do you manage this server? Set this address as the External URL in '
+    "the web server settings to skip this question.</p>"
+)
 # A click on that page hands a sign-in over, so it is never shown inside another page, and the
 # address it links to does not learn the callback address
 SIGN_IN_CONSENT_HEADERS: Final = {
@@ -1695,13 +1700,15 @@ class WebserverController(CoreController):
                 "state": state,
             },
         )
+        address = str(URL(return_url).origin())
         return await _render_template(
             "sign_in_consent_card.html",
             {
                 **SIGN_IN_CONSENT_TEXTS["link" if is_link else "login"],
-                "{ADDRESS}": html.escape(str(URL(return_url).origin())),
+                "{ADDRESS}": html.escape(address),
                 "{CONTINUE_URL}": html.escape(continue_url),
                 "{CANCEL_URL}": html.escape(cancel_url),
+                "{HINT}": SIGN_IN_CONSENT_HINT_HTML if _is_valid_external_url(address) else "",
             },
         )
 

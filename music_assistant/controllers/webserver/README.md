@@ -287,11 +287,11 @@ and trades it for its token. This works for every auth provider.
    added to its query: with a redirect when that URL is trusted, else from a page that names its
    origin and asks first
    ([sign_in_consent.html](../../helpers/resources/sign_in_consent.html)). An address stops being
-   asked about once it is set as the External URL. Cancel on that page returns to the `return_url`
-   with `error=access_denied`, `error_description` and `state`, and leaves the code to expire. The
-   page is never shown in a frame. A sign-in to link is only redirected to this server itself (the
-   address of the callback, the base URL or the External URL) or to the mobile app, and asks first
-   for any other address
+   asked about once it is set as the External URL, which the page says for an address that setting
+   accepts. Cancel on that page returns to the `return_url` with `error=access_denied`,
+   `error_description` and `state`, and leaves the code to expire. The page is never shown in a
+   frame. A sign-in to link is only redirected to this server itself (the address of the callback,
+   the base URL or the External URL) or to the mobile app, and asks first for any other address
 3. **Failure**: When the identity provider returns an error or the sign-in can not be verified, a
    trusted `return_url` gets `error` (a translation key), `error_description` (the reason in
    English) and `state` instead. For any other the callback answers with its error page,

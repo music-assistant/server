@@ -1443,6 +1443,7 @@ async def test_a_sign_in_to_link_asks_before_it_returns_to_another_address(
         assert f">{urlsplit(return_url).scheme}://{urlsplit(return_url).netloc}</p>" in page
         assert "You are signing in to Music Assistant at" not in page
         assert "wants to add" not in page
+        assert "consent-hint" not in page
         cancel = _get_links(page)[1]
         assert parse_qs(urlsplit(cancel).query)["error"] == ["access_denied"]
         assert "code=" not in cancel
@@ -1483,6 +1484,46 @@ async def test_a_refused_sign_in_without_a_one_time_code_gets_the_error_page(
     assert "The sign-in was cancelled or refused" in (response.text or "")
     assert _get_links(response.text or "") == [TRUSTED_RETURN_URL]
     assert not auth.pending_logins._pending
+
+
+@pytest.mark.parametrize("with_challenge", [True, False], ids=["one_time_code", "token"])
+@pytest.mark.parametrize(
+    ("return_url", "has_hint"),
+    [
+        (EXTERNAL_RETURN_URL, True),
+        ("http://musicassistant.local:8095/", False),
+        ("http://100.64.0.5:8095/", False),
+    ],
+    ids=["public_address", "local_name", "local_ip_address"],
+)
+async def test_the_page_that_asks_names_the_external_url_only_for_an_address_it_accepts(
+    idp: IdentityAuthProvider, return_url: str, has_hint: bool, with_challenge: bool
+) -> None:
+    """
+    Both pages that ask point at the External URL setting only for a public address.
+
+    :param return_url: The URL the client returns to.
+    :param has_hint: Whether the page points at the setting.
+    :param with_challenge: Whether the client gets a one-time code, else a token.
+    """
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user(username="alice")
+    idp.identity = _identity("sub-1")
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    if with_challenge:
+        state = await _start_direct_sign_in(idp, return_url=return_url)
+    else:
+        started = await auth.get_auth_url("idp", return_url)
+        assert started["state"] is not None
+        state = started["state"]
+
+    page = (await _callback(idp, state, "code=idp_code")).text or ""
+
+    assert 'id="consentCard"' in page
+    assert ("const requiresConsent = true;" in page) is not with_challenge
+    assert ("Set this address as the External URL" in page) is has_hint
+    assert ("consent-hint" in page) is has_hint
+    assert "{HINT}" not in page
 
 
 @pytest.mark.parametrize("outcome", ["asks", "does_not_ask", "refused"])
