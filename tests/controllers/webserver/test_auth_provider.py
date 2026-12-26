@@ -10,7 +10,7 @@ from dataclasses import replace
 from importlib import resources
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from aiohttp import web
@@ -1486,6 +1486,39 @@ async def test_a_refused_sign_in_without_a_one_time_code_gets_the_error_page(
     assert not auth.pending_logins._pending
 
 
+@pytest.mark.parametrize(
+    "return_url",
+    [
+        "https://my.home-assistant.io/redirect/oauth?state=abc%2B1&x=2",
+        APP_RETURN_URL,
+        TRUSTED_RETURN_URL,
+        EXTERNAL_RETURN_URL,
+    ],
+    ids=["home_assistant", "mobile_app", "private_address", "address_that_is_asked_about"],
+)
+async def test_a_sign_in_started_on_the_sign_in_page_leads_back_there_when_it_fails(
+    idp: IdentityAuthProvider, return_url: str
+) -> None:
+    """
+    The error page of a sign-in that the sign-in page started leads back to that page.
+
+    :param return_url: The URL the client that opened the sign-in page returns to.
+    """
+    query = urlencode({"provider_id": "idp", "return_url": return_url})
+    request = make_mocked_request("GET", f"/auth/authorize?{query}", app=web.Application())
+    started = await idp.mass.webserver._handle_auth_authorize(request)
+    assert started.status == 200
+    authorization_url = json.loads(started.text or "")["authorization_url"]
+    (state,) = parse_qs(urlsplit(authorization_url).query)["state"]
+
+    response = await _callback(idp, state, "error=access_denied")
+
+    assert response.status == 400
+    page = response.text or ""
+    assert ">Back to the sign-in page<" in page
+    assert _get_sign_in_page_return_url(page) == return_url
+
+
 @pytest.mark.parametrize("with_challenge", [True, False], ids=["one_time_code", "token"])
 @pytest.mark.parametrize(
     ("return_url", "has_hint"),
@@ -1665,6 +1698,20 @@ def _get_links(page: str) -> list[str]:
     :param page: The HTML of the page.
     """
     return [html.unescape(link) for link in re.findall(r'<a [^>]*href="([^"]*)"', page)]
+
+
+def _get_sign_in_page_return_url(page: str) -> str:
+    """
+    Return the return_url of the sign-in page that the only link of a page leads to.
+
+    :param page: The HTML of the page.
+    """
+    (link,) = _get_links(page)
+    parts = urlsplit(link)
+    assert (parts.scheme, parts.netloc, parts.path, parts.fragment) == ("", "", "/login", "")
+    query = parse_qs(parts.query)
+    assert query.keys() == {"return_url"}
+    return query["return_url"][0]
 
 
 def _returned_code(response: web.Response) -> str:

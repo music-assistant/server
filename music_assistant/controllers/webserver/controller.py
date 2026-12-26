@@ -1557,7 +1557,7 @@ class WebserverController(CoreController):
                 else AuthTransport.DIRECT
             )
             started = await self.auth.get_authorization_url(
-                provider_id, return_url, transport=transport
+                provider_id, return_url, transport=transport, from_sign_in_page=True
             )
             if not started:
                 return web.Response(
@@ -1730,6 +1730,12 @@ class WebserverController(CoreController):
         )
         if not is_valid:
             return await self._render_sign_in_error_page(reason)
+        if result.from_sign_in_page:
+            # its return_url is the callback of a client, which only a sign-in leads to
+            sign_in_page = str(URL("/login").with_query(return_url=result.return_url))
+            return await self._render_sign_in_error_page(
+                reason, back_url=sign_in_page, back_label="Back to the sign-in page"
+            )
         if category != "trusted":
             origin = str(URL(result.return_url).origin())
             return await self._render_sign_in_error_page(

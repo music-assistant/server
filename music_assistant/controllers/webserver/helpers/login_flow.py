@@ -66,6 +66,7 @@ class PendingLogin:
     nonce: str | None = None
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
+    from_sign_in_page: bool = False  # started on the sign-in page of the server (/login)
 
     @property
     def uses_one_time_code(self) -> bool:
@@ -151,7 +152,7 @@ class PendingLoginStore:
         """Initialize an empty store."""
         self._pending: dict[str, PendingLogin] = {}
 
-    def start(
+    def start(  # noqa: PLR0913
         self,
         provider_id: str,
         transport: AuthTransport,
@@ -164,6 +165,7 @@ class PendingLoginStore:
         nonce: str | None = None,
         return_url: str | None = None,
         client_code_challenge: str | None = None,
+        from_sign_in_page: bool = False,
     ) -> PendingLogin:
         """
         Start a sign-in and return it, with a new state.
@@ -178,6 +180,7 @@ class PendingLoginStore:
         :param nonce: The nonce the identity provider must return, if the provider uses one.
         :param return_url: The validated URL the client returns to after signing in.
         :param client_code_challenge: The client's PKCE S256 code challenge, if any.
+        :param from_sign_in_page: Whether it is started on the sign-in page of the server.
         :raises RateLimited: If too many sign-ins are pending.
         """
         now = time.monotonic()
@@ -201,6 +204,7 @@ class PendingLoginStore:
             nonce=nonce,
             return_url=return_url,
             client_code_challenge=client_code_challenge,
+            from_sign_in_page=from_sign_in_page,
         )
         self._pending[pending.state] = pending
         return pending

@@ -270,8 +270,10 @@ Manages individual WebSocket connections:
    `return_url` (`/` when none or an invalid one was given), where the client reads the token
    from the `code` parameter
 8. **Failure**: The callback answers with [error.html](../../helpers/resources/error.html), which
-   gives the reason and leads back to the `return_url`, or to the start page of the server when the
-   sign-in is not known (any more) or has no valid `return_url`
+   gives the reason and a way back: to the sign-in page (`/login`) with the same `return_url` when
+   the sign-in was started there (its `return_url` is then the callback of a client), else to the
+   `return_url`, or to the start page of the server when the sign-in is not known (any more) or
+   has no valid `return_url`
 
 ### Login Flow (redirect sign-in with a one-time code)
 
