@@ -24,6 +24,26 @@
       "label": "Weather Request Timeout",
       "description": "How long to wait for the weather provider to respond, in seconds, before giving up."
     },
+    "search_provider": {
+      "label": "Web Search Provider",
+      "description": "Service used to look up current information for sections that enable web search. SearXNG is self-hosted; keep this disabled unless you run a SearXNG instance.",
+      "options": {
+        "searxng": "SearXNG",
+        "disabled": "Disabled"
+      }
+    },
+    "search_url": {
+      "label": "Web Search URL",
+      "description": "Base URL of your SearXNG instance (for example http://localhost:8080). Required when the web search provider is SearXNG; without it no search is performed and sections fall back to prompt-only generation."
+    },
+    "search_max_results": {
+      "label": "Web Search Max Results",
+      "description": "How many search results to keep per query before they are condensed into the section prompt."
+    },
+    "search_timeout_seconds": {
+      "label": "Web Search Request Timeout",
+      "description": "How long to wait for the search provider to respond, in seconds, before giving up."
+    },
     "tts_loudness_boost": {
       "label": "Spoken Clip Loudness Boost",
       "description": "How many decibels louder than the music the spoken clips play. Set it to 0 to play them at the same level as the music. Only applies while volume normalization is on."
