@@ -1452,7 +1452,7 @@
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
     "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator. To use another account, sign out at the identity provider first.",
-    "login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password. To use another account, sign out at the identity provider first.",
+    "login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password, and link this sign-in in your profile.",
     "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign out there and sign in with that one, or ask an administrator.",
     "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
     "identity_not_found": "This sign-in is not linked to this user.",

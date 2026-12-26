@@ -404,8 +404,8 @@ class IdentityManager:
             )
             raise AuthenticationFailed(
                 "An administrator account has your email address, and this sign-in is not linked to "
-                "it yet. Sign in another way, for example with your password. To use another "
-                "account, sign out at the identity provider first.",
+                "it yet. Sign in another way, for example with your password, and link this "
+                "sign-in in your profile.",
                 translation_key="login_admin_not_linked",
             )
         # an identity provider gives every person one account, so a second one that has the
