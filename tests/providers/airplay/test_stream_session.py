@@ -3077,6 +3077,38 @@ async def test_stop_cancels_a_pending_stall_check() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_stop_that_is_cancelled_ends_its_caller_and_stops_every_member() -> None:
+    """A pause can cancel a cold start while the session it replaces still winds down."""
+    session = _make_group_session(0.0, 0.0)
+    clients: list[Any] = list(session.sync_clients)
+    for client in clients:
+        client.stream.session = session
+        client.stream.stop = AsyncMock()
+    winding_down = asyncio.Event()
+
+    async def _old_audio() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            winding_down.set()
+            await asyncio.sleep(0.01)
+
+    session._audio_source_task = asyncio.create_task(_old_audio())
+    # let it reach its wait, so the cancellation lands inside its try
+    await asyncio.sleep(0)
+
+    stop = asyncio.create_task(session.stop())
+    await winding_down.wait()
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+
+    assert not session.sync_clients
+    for client in clients:
+        client.stream.stop.assert_awaited()
+
+
+@pytest.mark.asyncio
 async def test_late_joiner_counts_its_shift_from_the_group_timeline() -> None:
     """A joiner mapped onto a shifted group stays in sync when everyone shifts alike again."""
     now = 1_000_000.0

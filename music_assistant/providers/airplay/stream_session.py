@@ -526,13 +526,16 @@ class AirPlayStreamSession:
             # a join that fails ends a session that has nobody left to play
             if task is not asyncio.current_task():
                 task.cancel()
-        if self._audio_source_task and not self._audio_source_task.done():
-            self._audio_source_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._audio_source_task
-        await asyncio.gather(
-            *[self.remove_client(x, reason="session stop") for x in self.sync_clients],
-        )
+        try:
+            if self._audio_source_task and not self._audio_source_task.done():
+                self._audio_source_task.cancel()
+                # unlike suppressing the error, this lets a cancellation of the caller through,
+                # such as a pause that ends the start this session makes way for
+                await asyncio.gather(self._audio_source_task, return_exceptions=True)
+        finally:
+            await asyncio.gather(
+                *[self.remove_client(x, reason="session stop") for x in self.sync_clients],
+            )
 
     async def remove_client(
         self, airplay_player: AirPlayPlayer, reason: str = "client removed"
