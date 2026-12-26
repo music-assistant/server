@@ -261,7 +261,9 @@ async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_mat
 ) -> None:
     """A streaming match is no other file: the lone own file keeps its track when retagged."""
     mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
-    mass._providers["spotify--test"] = _FilesStub(mass, streaming=True, instance="spotify--test")
+    spotify = _FilesStub(mass, streaming=True, instance="spotify--test")
+    spotify.files = {"spotify-1": _file_track(1, RECORDING_A, instance="spotify--test")}
+    mass._providers["spotify--test"] = spotify
     await _sync(mass, {1: RECORDING_A})
     (before,) = await _library_tracks(mass)
     await mass.music.tracks.set_provider_mappings(
@@ -280,6 +282,34 @@ async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_mat
     (after,) = await _library_tracks(mass)
     assert after.item_id == before.item_id
     assert _file_ids(after) == {"file-1", "spotify-1"}
+    assert _recording_ids(after) == {RECORDING_B}
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+async def test_sync_keeps_the_tracks_of_two_files_that_swap_their_recordings(
+    mass: MusicAssistant, order: tuple[int, int]
+) -> None:
+    """Two files that swap their recording ids each keep their own track and favorite."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B})
+    before = {file: x.item_id for x in await _library_tracks(mass) for file in _file_ids(x)}
+    assert len(set(before.values())) == 2
+    for file, user in (("file-1", "user-1"), ("file-2", "user-2")):
+        await mass.music.favorites.set(MediaType.TRACK, int(before[file]), True, [user])
+
+    swapped = {1: RECORDING_B, 2: RECORDING_A}
+    for _ in range(2):
+        await _sync(mass, {number: swapped[number] for number in order})
+
+        tracks = await _library_tracks(mass)
+        assert {file: x.item_id for x in tracks for file in _file_ids(x)} == before
+        recordings = {file: _recording_ids(x) for x in tracks for file in _file_ids(x)}
+        assert recordings == {"file-1": {RECORDING_B}, "file-2": {RECORDING_A}}
+        favorites = await mass.music.database.get_rows(DB_TABLE_FAVORITES)
+        assert {row["user_id"]: row["item_id"] for row in favorites} == {
+            "user-1": int(before["file-1"]),
+            "user-2": int(before["file-2"]),
+        }
 
 
 async def test_sync_keeps_copies_together_that_all_got_the_same_new_recording(
@@ -514,6 +544,20 @@ async def test_sync_joins_a_copy_that_reports_the_new_recording_later(
             (INSTANCE, "file-1"),
             *((second, f"file-{number}") for number in on_second),
         }
+
+
+async def test_sync_joins_two_files_of_one_track_to_different_tracks(mass: MusicAssistant) -> None:
+    """Two files of one track that get the recordings of two other tracks each join theirs."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    others: dict[int, str | None] = {3: RECORDING_B, 4: RECORDING_C}
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A, **others})
+    assert len(await _library_tracks(mass)) == 3
+
+    for _ in range(2):
+        await _sync(mass, {1: RECORDING_B, 2: RECORDING_C, **others})
+        assert [
+            (_recording_ids(track), _file_ids(track)) for track in await _library_tracks(mass)
+        ] == [({RECORDING_B}, {"file-1", "file-3"}), ({RECORDING_C}, {"file-2", "file-4"})]
 
 
 async def test_sync_joins_without_the_details_of_the_old_recording(mass: MusicAssistant) -> None:
