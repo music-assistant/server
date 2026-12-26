@@ -2190,11 +2190,20 @@ class AuthenticationManager:
         Unlink authentication provider from user (admin only).
 
         Kept for older clients: auth/user/identity/unlink unlinks one sign-in of a user.
+        The own account is refused: users unlink their own sign-ins with that command and
+        change their own password with auth/user/update.
 
         :param user_id: The user ID.
         :param provider_type: Provider type to unlink.
         :return: True if successful.
+        :raises InvalidDataError: If the user is the caller.
         """
+        current_user = get_current_user()
+        if current_user and current_user.user_id == user_id:
+            raise InvalidDataError(
+                "A sign-in of the own account can not be unlinked with this command",
+                translation_key="own_sign_in_unlink_refused",
+            )
         await self.database.delete(
             "user_auth_providers", {"user_id": user_id, "provider_type": provider_type}
         )

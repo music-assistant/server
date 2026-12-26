@@ -896,15 +896,35 @@ async def test_unlinking_the_password_reaches_the_live_session(
     auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
 ) -> None:
     """A signed-in user has no password anymore once an administrator unlinked it."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
     user = await auth_manager.create_user_with_api("person", "password123")
     session = await _create_ws_client(mass_minimal, user.user_id)
     set_current_user(session.authenticated_user)
     assert (await auth_manager.get_current_user_info()).has_password
 
+    set_current_user(admin)
     await auth_manager.unlink_provider(user.user_id, AuthProviderType.BUILTIN.value)
 
+    set_current_user(session.authenticated_user)
     assert not (await auth_manager.get_current_user_info()).has_password
     assert not await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_users_can_not_unlink_the_password_of_their_own_account(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The own password stays, so a new one still takes the current one."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_provider(admin.user_id, AuthProviderType.BUILTIN.value)
+
+    assert excinfo.value.translation_key == "own_sign_in_unlink_refused"
+    assert await _can_log_in(auth_manager, "admin", "password123")
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(password="password456")
+    assert excinfo.value.translation_key == "current_password_required"
 
 
 @pytest.mark.parametrize("password", ["password123", None])

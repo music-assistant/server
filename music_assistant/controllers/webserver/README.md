@@ -400,6 +400,10 @@ unlinking the `users.manage` scope.
   provider is not loaded does not count as another one; in the Home Assistant add-on a Home
   Assistant account always counts. An administrator can unlink the last one of another user.
   The password itself is never unlinked this way
+- `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
+  of another user, the password (`builtin`) included. It refuses the own account
+  (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
+  above
 - An identity that is not of the given user is refused as not found (`identity_not_found`), also
   when another user has it
 - Unlinking ends no session: that is for `auth/token/revoke` and for disabling the user
