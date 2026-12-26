@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -89,7 +89,6 @@ from music_assistant.providers.musicbrainz.provider import recording_matches_tra
 from .base import (
     EXTERNAL_ID_LOOKUP_ERRORS,
     MAX_EXTERNAL_ID_MATCH_LOOKUPS,
-    REFRESH_FETCH_ERRORS,
     MediaControllerBase,
     TrackSyncDetails,
 )
@@ -1008,116 +1007,62 @@ class TracksController(MediaControllerBase[Track]):
 
     async def detach_retagged_file(self, sync_details: TrackSyncDetails, prov_track: Track) -> bool:
         """
-        Detach a file of the user's own from the library track it shares with other files.
+        Take a retagged file of the user's own off the library track it shares with another file.
 
-        A file is only detached when its recording id no longer matches the one of its library
-        track and that of another file still does, so that the library sync adds it again as a
-        track of its own. When no file has the recording id of the track anymore, the file joins
-        the track that already has its new one, or else the track takes on that id.
+        This only happens when the same provider still has another file with the recording id of
+        the track. A file on another server says nothing, as that server may not have read the
+        new tags yet.
 
         :param sync_details: The sync snapshot of the library track the file is mapped to.
         :param prov_track: The track as the provider now reports the file.
-        :return: True if the file is not on the given track anymore, so the sync must add it.
+        :return: True if the file was taken off, so the library sync must add it again.
         """
-        # accounts on the same server see the same file, so the instance does not tell files apart
-        own_files = {(x.provider_domain, x.item_id) for x in prov_track.provider_mappings}
-        shared_mappings = [
-            x for x in sync_details.provider_mappings if (x.provider_domain, x.item_id) in own_files
-        ]
-        # sorted, so that the same file is picked every time when more than one can be used
-        kept_mappings = sorted(
-            (x for x in sync_details.provider_mappings if x not in shared_mappings),
-            key=lambda x: (x.provider_instance, x.item_id),
-        )
-        # a streaming match is no file of its own: a lone file stays with it
-        kept_files = [x for x in kept_mappings if self._serves_own_files(x.provider_instance)]
-        prov_recordings = self._recording_ids(prov_track)
+        recordings = self._recording_ids(prov_track)
         if (
-            not shared_mappings
-            or not prov_recordings
+            not recordings
             or not sync_details.recording_ids
-            or prov_recordings & sync_details.recording_ids
+            or recordings & sync_details.recording_ids
+            or not self._serves_own_files(prov_track.provider)
         ):
             return False
-        if not all(
-            self._serves_own_files(x.provider_instance) for x in shared_mappings
-        ) or await self._has_file_with_same_item_id(sync_details, prov_track, shared_mappings):
+        own_ids = {(x.provider_domain, x.item_id) for x in prov_track.provider_mappings}
+        # sorted, so that the track is rebuilt from the same file every time
+        for mapping in sorted(sync_details.provider_mappings, key=lambda x: x.item_id):
+            if (
+                mapping.provider_instance != prov_track.provider
+                or (mapping.provider_domain, mapping.item_id) in own_ids
+            ):
+                continue
+            with suppress(MediaNotFoundError):
+                kept_file = await self.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    force_refresh=True,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
+                )
+                if self._recording_ids(kept_file) & sync_details.recording_ids:
+                    break
+        else:
             return False
-        # read what is kept before anything is removed: if a file can not be read, this one stays
-        # on its track and the next sync tries again
-        files = await self._read_sources(kept_files)
-        kept_tracks = [x for x in files.values() if x]
-        matching_track = next(
-            (x for x in kept_tracks if self._recording_ids(x) & sync_details.recording_ids), None
+        self.logger.debug(
+            "Detaching %s from track %s: its recording id changed",
+            prov_track.uri,
+            sync_details.item_id,
         )
-        holder_id: int | None = None
-        if matching_track is None:
-            # no other file has the track's recording id anymore
-            db_id = int(sync_details.item_id)
-            holder_id = await self._get_recording_holder(db_id, prov_track)
-            if holder_id is None:
-                # the track takes on the id of this file, so that copies with the same new id
-                # stay together and others are split off
-                await self._replace_recording_ids(db_id, prov_track.external_ids)
-                return False
-        # only now, as a track that just takes on the new id does not need its streaming matches
-        sources = files | await self._read_sources(
-            x
-            for x in kept_mappings
-            if x not in kept_files and (x.provider_domain, x.item_id) not in files
+        # another account on the server has the same file, and would lead it back to this track
+        for mapping in sync_details.provider_mappings:
+            if (mapping.provider_domain, mapping.item_id) in own_ids:
+                await self.remove_provider_mapping(
+                    sync_details.item_id, mapping.provider_instance, mapping.item_id
+                )
+        # the track can still have the details and album position of the retagged file
+        library_track = await self.get_library_item(sync_details.item_id)
+        await self._update_library_item(
+            sync_details.item_id,
+            replace(kept_file, provider_mappings=library_track.provider_mappings),
+            overwrite=True,
         )
-        # the files that also have the new recording id
-        copies = {
-            source: x
-            for source, x in files.items()
-            if x and self._recording_ids(x) & prov_recordings
-        }
-        # the sources that are in the library of an account, and still exist
-        saved_sources = {
-            (x.provider_domain, x.item_id) for x in kept_mappings if x.in_library
-        } & sources.keys()
-        if holder_id is not None and saved_sources <= copies.keys():
-            await self._join_recording_holder(
-                int(sync_details.item_id),
-                holder_id,
-                files=[prov_track, *copies.values()],
-                left_behind=[
-                    x for x in kept_mappings if (x.provider_domain, x.item_id) not in copies
-                ],
-            )
-            return True
-        for mapping in shared_mappings:
-            self.logger.debug(
-                "Detaching %s/%s from track %s: its recording id changed",
-                mapping.provider_instance,
-                mapping.item_id,
-                sync_details.item_id,
-            )
-            await self.remove_provider_mapping(
-                sync_details.item_id, mapping.provider_instance, mapping.item_id
-            )
-        # what the detached file added can not be told apart from the rest, so rebuild the track
-        # from a source that still has its recording, with all the sources it has left
-        await self._rebuild_track(
-            int(sync_details.item_id),
-            matching_track
-            or min(
-                (x for source, x in sources.items() if x and source not in copies),
-                key=lambda x: bool(self._recording_ids(x) - sync_details.recording_ids),
-                default=None,
-            ),
-            kept_tracks,
-            kept_albums={
-                (domain, x.album.item_id) for (domain, _), x in sources.items() if x and x.album
-            },
-            unread_domains={domain for (domain, _), x in sources.items() if x is None},
-        )
-        if matching_track is None:
-            # a file that is left was retagged too, so keep the old id until that file is synced
-            await self._replace_recording_ids(
-                int(sync_details.item_id),
-                {(ExternalID.MB_RECORDING, x) for x in sync_details.recording_ids},
-            )
         return True
 
     async def correct_recording_ids(self, prov_tracks: Iterable[Track]) -> None:
@@ -2350,164 +2295,6 @@ class TracksController(MediaControllerBase[Track]):
             return True
         return tracks_share_title_or_artist(db_item, item)
 
-    async def _has_file_with_same_item_id(
-        self,
-        sync_details: TrackSyncDetails,
-        prov_track: Track,
-        mappings: Iterable[ProviderMapping],
-    ) -> bool:
-        """
-        Return whether another server has a different file under the item id of a retagged one.
-
-        :param sync_details: The sync snapshot of the library track the file is mapped to.
-        :param prov_track: The track as the provider now reports the file.
-        :param mappings: The mappings of the library track with the item id of the file.
-        """
-        for mapping in mappings:
-            if mapping.provider_instance == prov_track.provider:
-                continue
-            with suppress(MediaNotFoundError):
-                # another account on the same server would report the new recording id
-                if self._recording_ids(await self._read_file(mapping)) & sync_details.recording_ids:
-                    return True
-        return False
-
-    async def _get_recording_holder(self, db_id: int, prov_track: Track) -> int | None:
-        """
-        Return the id of another library track that has the recording id of a file, if any.
-
-        A track whose own files were all retagged since it was stored does not have it anymore.
-
-        :param db_id: The library item id of the track the file is on.
-        :param prov_track: The track as the provider now reports the file.
-        """
-        recordings = {x for x in prov_track.external_ids if x[0] == ExternalID.MB_RECORDING}
-        for candidate in await self.get_library_items_by_external_ids(recordings):
-            if int(candidate.item_id) == db_id or not await self._confirm_library_candidate(
-                candidate, prov_track
-            ):
-                continue
-            current_ids: list[set[str]] = []
-            for mapping in candidate.provider_mappings:
-                if self._serves_own_files(mapping.provider_instance):
-                    with suppress(MediaNotFoundError):
-                        current_ids.append(self._recording_ids(await self._read_file(mapping)))
-            # a file without a recording id can be on a track that was identified by AcoustID
-            if not current_ids or any(
-                not x or x & self._recording_ids(prov_track) for x in current_ids
-            ):
-                return int(candidate.item_id)
-        return None
-
-    async def _read_sources(
-        self, mappings: Iterable[ProviderMapping]
-    ) -> dict[tuple[str, str], Track | None]:
-        """
-        Return the sources of a library track that still exist, by provider domain and item id.
-
-        A streaming match that can not be read is None, a file that can not be read raises.
-
-        :param mappings: The mappings of the sources to read.
-        """
-        sources: dict[tuple[str, str], Track | None] = {}
-        for source, mapping in {(x.provider_domain, x.item_id): x for x in mappings}.items():
-            is_file = self._serves_own_files(mapping.provider_instance)
-            try:
-                sources[source] = await self.get_provider_item(
-                    mapping.item_id,
-                    mapping.provider_instance,
-                    force_refresh=is_file,
-                    allow_fallback=False,
-                    strict_provider_instance=True,
-                )
-            except MediaNotFoundError:
-                continue
-            except REFRESH_FETCH_ERRORS:
-                if is_file:
-                    raise
-                sources[source] = None
-        return sources
-
-    async def _read_file(self, mapping: ProviderMapping) -> Track:
-        """Return a file as its provider has it now, not as it was cached."""
-        return await self.get_provider_item(
-            mapping.item_id,
-            mapping.provider_instance,
-            force_refresh=True,
-            allow_fallback=False,
-            strict_provider_instance=True,
-        )
-
-    async def _replace_recording_ids(
-        self, db_id: int, external_ids: set[tuple[ExternalID, str]]
-    ) -> None:
-        """Add external ids to a library track, in place of the recording ids it has."""
-        library_track = await self.get_library_item(db_id)
-        await self.set_external_ids(
-            db_id,
-            {x for x in library_track.external_ids if x[0] != ExternalID.MB_RECORDING}
-            | external_ids,
-        )
-
-    async def _join_recording_holder(
-        self, db_id: int, holder_id: int, files: list[Track], left_behind: list[ProviderMapping]
-    ) -> None:
-        """
-        Merge a track whose files were all retagged into the track that has their new recording id.
-
-        :param db_id: The library item id of the track the files are on.
-        :param holder_id: The library item id of the track that has the recording id.
-        :param files: The files as their providers now report them.
-        :param left_behind: Mappings of the track that do not belong to the new recording.
-        """
-        for mapping in left_behind:
-            await self.remove_provider_mapping(
-                db_id, mapping.provider_instance, mapping.item_id, remaining_item=files[0]
-            )
-        # a merge keeps play counts, favorites and playlists, but would also pass on the artists
-        # and albums of the old recording, so replace those first
-        await self._rebuild_track(db_id, files[0], files)
-        await self.merge_library_items(holder_id, db_id)
-
-    async def _rebuild_track(
-        self,
-        db_id: int,
-        source: Track | None,
-        files: Iterable[Track],
-        kept_albums: Collection[tuple[str, str]] = (),
-        unread_domains: Collection[str] = (),
-    ) -> None:
-        """
-        Replace the details and albums of a library track by those of the sources it has left.
-
-        :param db_id: The library item id of the track.
-        :param source: The source to take the details from, or None to keep the stored ones.
-        :param files: The files whose album, and position on it, is stored for the track.
-        :param kept_albums: Provider domain and item id of the albums the track stays on.
-        :param unread_domains: Provider domains of which the track stays on every album.
-        """
-        if source is not None:
-            library_track = await self.get_library_item(db_id)
-            await self._update_library_item_from_provider(
-                db_id, replace(source, provider_mappings=library_track.provider_mappings)
-            )
-        for album in await self.get_library_track_albums(db_id, in_library_only=False):
-            if not any(
-                (x.provider_domain, x.item_id) in kept_albums or x.provider_domain in unread_domains
-                for x in album.provider_mappings
-            ):
-                await self.remove_album_link(db_id, album.item_id)
-        for file in files:
-            if file.album:
-                await self._set_track_album(
-                    db_id=db_id,
-                    album=file.album,
-                    disc_number=file.disc_number,
-                    track_number=file.track_number,
-                    disc_subtitle=file.disc_subtitle,
-                    overwrite=True,
-                )
-
     def _serves_own_files(self, provider_instance: str) -> bool:
         """Return True if a provider instance serves the user's own files."""
         provider = self.mass.get_provider(
@@ -2658,7 +2445,6 @@ class TracksController(MediaControllerBase[Track]):
             images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
-            # an older library can hold ids that are not normalized
             recording_ids=frozenset(
                 normalize_external_id(ExternalID.MB_RECORDING, x)
                 for x in json_loads(db_row["recording_ids"])
