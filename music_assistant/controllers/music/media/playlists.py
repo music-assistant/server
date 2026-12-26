@@ -261,10 +261,20 @@ class PlaylistController(MediaControllerBase[Playlist]):
             self.set_access,
             required_scope=Scope.LIBRARY_WRITE,
         )
+        self.mass.register_api_command(
+            "music/playlists/set_folder",
+            self.set_folder,
+            required_scope=Scope.LIBRARY_WRITE,
+            allow_impersonation=True,
+        )
         # held per library playlist while its items are being moved or removed
         self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # the latest removal of each user, by library playlist id and user id
         self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
+        # library ids of the playlists a move is under way for
+        self._moving_playlists: set[str] = set()
+        # folder filter of the library listing being built, see library_items()
+        self._listing_folder: str | None = None
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -279,10 +289,76 @@ class PlaylistController(MediaControllerBase[Playlist]):
             playlists.translation_key,
             playlists.translation_params,
             playlists.access,
+            playlists.folder,
             json_extract(playlists.metadata, '$.description') AS description,
             {self._provider_mappings_query()} AS provider_mappings
             FROM playlists"""
         return query, {}
+
+    async def library_items(  # noqa: PLR0913
+        self,
+        favorite: bool | None = None,
+        search: str | None = None,
+        limit: int = 500,
+        offset: int = 0,
+        order_by: str | None = None,
+        provider: str | list[str] | None = None,
+        genre: int | list[int] | None = None,
+        played_only: bool = False,
+        *,
+        folder: str | None = None,
+        sort_field: SortField | None = None,
+        sort_direction: SortDirection | None = None,
+        summary: bool = True,
+        collapse_collections: bool = False,
+        reachable_via: list[str] | None = None,
+        random_seed: int | None = None,
+        **kwargs: Any,
+    ) -> list[Playlist]:
+        """
+        Return the library playlists, optionally only those filed under a folder.
+
+        :param folder: Only include playlists filed under this folder name.
+        :param kwargs: Passed through to the base listing.
+        """
+        previous = self._listing_folder
+        self._listing_folder = folder
+        try:
+            result = await super().library_items(
+                favorite=favorite,
+                search=search,
+                limit=limit,
+                offset=offset,
+                order_by=order_by,
+                provider=provider,
+                genre=genre,
+                played_only=played_only,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                summary=summary,
+                collapse_collections=collapse_collections,
+                reachable_via=reachable_via,
+                random_seed=random_seed,
+                **kwargs,
+            )
+        finally:
+            self._listing_folder = previous
+        return cast("list[Playlist]", result)
+
+    async def folder_names(self) -> list[str]:
+        """
+        Return the distinct folder names playlists are filed under, sorted.
+
+        Unfiled playlists (no folder) are excluded; a folder with no playlists
+        in it simply has no name to list.
+        """
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT DISTINCT folder FROM {self.db_table} "
+            "WHERE folder IS NOT NULL AND folder != '' ORDER BY folder",
+            {},
+            limit=0,
+        )
+        return [str(row["folder"]) for row in rows]
 
     async def tracks(  # noqa: PLR0913
         self,
@@ -1012,6 +1088,30 @@ class PlaylistController(MediaControllerBase[Playlist]):
         )
         return await self._store_access(playlist.item_id, access)
 
+    async def set_folder(self, item_id: str | int, folder: str) -> Playlist:
+        """
+        File a Music Assistant playlist under a folder name, or unfile it.
+
+        Folder membership is library state of Music Assistant's own playlists
+        only, like the access record: a playlist of a music service follows the
+        filing of that service. An empty (or blank) name unfiles the playlist.
+
+        :param item_id: Library id of the playlist.
+        :param folder: Folder name to file the playlist under, empty to unfile.
+        :raises MediaNotFoundError: The playlist does not exist, or the caller may not see it.
+        :raises InsufficientPermissions: The caller may not manage the playlist.
+        :raises InvalidDataError: The playlist is not a Music Assistant playlist.
+        """
+        playlist = await self.get_library_item(item_id)
+        self._check_may_manage(playlist)
+        if not self._is_music_assistant_playlist(playlist):
+            raise InvalidDataError(
+                f"{playlist.name} follows the filing of its music source",
+                translation_key="playlist_follows_source",
+            )
+        name = folder.strip()
+        return await self._store_folder(playlist.item_id, name or None)
+
     async def release_user_playlists(self, user_id: str) -> None:
         """
         Release the playlists of a user that no longer exists.
@@ -1099,6 +1199,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if playlist.access is None or (user := get_current_user()) is None:
             return True
         return access_allows(playlist.access, user)
+
+    def listing_filter(self, query_params: dict[str, Any]) -> list[str]:
+        """Return the visibility clauses, plus the folder filter of the listing being built."""
+        clauses = super().listing_filter(query_params)
+        if self._listing_folder is not None:
+            query_params["listing_folder"] = self._listing_folder
+            clauses.append(f"{self.db_table}.folder = :listing_folder")
+        return clauses
 
     def _register_update_command(self) -> None:
         """Register the API command that updates a library playlist."""
@@ -1812,6 +1920,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 "access": serialize_to_json(item.access)
                 if item.access and self._is_music_assistant_playlist(item)
                 else None,
+                # only a Music Assistant playlist carries a folder of its own; a
+                # playlist of a music service is filed by that service, if at all
+                "folder": item.folder if self._is_music_assistant_playlist(item) else None,
             },
         )
         # update/set external id lookup table
@@ -1866,6 +1977,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 "timestamp_added": int(update.date_added.timestamp())
                 if update.date_added
                 else UNSET,
+                # a provider re-stamp never files or unfiles a playlist: only an
+                # explicit overwrite (or set_folder) changes the stored folder
+                "folder": update.folder
+                if overwrite and self._is_music_assistant_playlist(update)
+                else (cur_item.folder if self._is_music_assistant_playlist(update) else None),
             },
         )
         # update/set external id lookup table
@@ -2792,6 +2908,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             item.translation_params = json_loads(translation_params)
         if raw_access := db_row["access"]:
             item.access = PlaylistAccess.from_dict(json_loads(raw_access))
+        item.folder = db_row["folder"]
         return item
 
     def _listing_filter_clause(self, query_params: dict[str, Any]) -> str | None:
@@ -3005,6 +3122,14 @@ class PlaylistController(MediaControllerBase[Playlist]):
         await self.mass.cache.delete(
             None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=self.mass.music.domain
         )
+        playlist = await self.get_library_item(db_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
+        return playlist
+
+    async def _store_folder(self, item_id: str | int, folder: str | None) -> Playlist:
+        """Store the folder of a library playlist and announce the change."""
+        db_id = int(item_id)
+        await self.mass.music.database.update(self.db_table, {"item_id": db_id}, {"folder": folder})
         playlist = await self.get_library_item(db_id)
         self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, playlist.uri, playlist)
         return playlist
