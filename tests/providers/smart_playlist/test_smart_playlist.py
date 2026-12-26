@@ -9,7 +9,7 @@ import random
 import time
 from functools import partial
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
@@ -65,7 +65,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     validate_rules,
     write_json,
 )
-from tests.common import set_music_source_access, use_real_create_task
+from tests.common import set_music_source_access, use_ai_controller, use_real_create_task
 
 # ---------------------------------------------------------------------------
 # SmartPlaylistRules unit tests
@@ -2443,6 +2443,7 @@ def _make_ai_plugin(
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     providers = [ai_provider] if ai_provider is not None else []
     mass.get_providers_supporting_feature = MagicMock(return_value=providers)
+    use_ai_controller(mass)
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
     config = MagicMock()
@@ -2568,7 +2569,7 @@ async def test_generate_ai_description_stalled_provider_returns_none(
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" in caplog.text
+    assert "The AI engine did not reply in time" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2584,7 +2585,22 @@ async def test_generate_ai_description_reports_a_provider_side_timeout_as_a_fail
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" not in caplog.text
+    assert "AI description generation failed for 'X'" in caplog.text
+    assert "The AI engine did not reply in time" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_generate_ai_description_asks_in_the_background(tmp_path: Any) -> None:
+    """The configured engine is asked with the deadline of a description, while nobody waits."""
+    ai_provider = _make_ai_provider()
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    query = AsyncMock(return_value="Chill evening vibes.")
+    cast("Any", plugin.mass).ai = MagicMock(query_text_engine=query)
+
+    await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
+
+    [engine] = ai_provider.get_ai_engines.return_value
+    query.assert_awaited_once_with(ANY, timeout=60, engine=engine, background=True)
 
 
 @pytest.mark.asyncio

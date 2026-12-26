@@ -7,11 +7,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import AlbumType, ExternalID, MediaType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, ResourceBusyError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -59,6 +59,7 @@ from music_assistant.providers.music_quiz.quiz_types.trivia import (
     TriviaTrackFacts,
     _has_untrusted_release_facts,
 )
+from tests.common import use_ai_controller
 
 
 def _track(
@@ -194,6 +195,7 @@ def _mass(providers: Sequence[object] | None = None) -> MagicMock:
     """Return a mock MusicAssistant with deterministic AI providers."""
     mass = MagicMock()
     mass.get_providers_supporting_feature.return_value = list(providers or [])
+    use_ai_controller(mass)
     mass.music.search = AsyncMock()
     mass.music.recency.snapshot = AsyncMock(return_value=RecencySnapshot(now=0))
     return mass
@@ -2028,6 +2030,32 @@ async def test_generation_stays_on_the_configured_engine() -> None:
 
 
 @pytest.mark.asyncio
+async def test_generation_retries_after_a_passed_deadline() -> None:
+    """A query that takes too long costs one attempt, leaving the next one to succeed."""
+    calls = 0
+
+    async def _stall_once(_prompt: str, **_kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return _valid_response()
+
+    provider = _ai_provider()
+    provider.ai_query.side_effect = _stall_once
+    quiz, _ = _quiz([], providers=[provider])
+
+    with patch(
+        "music_assistant.providers.music_quiz.quiz_types.trivia.AI_QUERY_TIMEOUT_SECONDS",
+        AI_QUERY_TIMEOUT_SECONDS / 30_000,
+    ):
+        result = await quiz._generate_question(_artist_fact())
+
+    assert result.question == "Which artist recorded this selected track?"
+    assert calls == AI_GENERATION_ATTEMPTS
+
+
+@pytest.mark.asyncio
 async def test_generation_retries_after_provider_exception() -> None:
     """A raising query costs one attempt, leaving the next one to succeed."""
     provider = _ai_provider()
@@ -2038,6 +2066,22 @@ async def test_generation_retries_after_provider_exception() -> None:
 
     assert result.question == "Which artist recorded this selected track?"
     assert provider.ai_query.await_count == AI_GENERATION_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_generation_asks_the_configured_engine_as_a_person_who_waits() -> None:
+    """The configured engine is asked, with the deadline of the quiz and not in the background."""
+    provider = _ai_provider()
+    quiz, mass = _quiz([], providers=[provider])
+    mass.ai = MagicMock()
+    # any refusal of the engine costs an attempt
+    mass.ai.query_text_engine = AsyncMock(side_effect=[ResourceBusyError, _valid_response()])
+
+    await quiz._generate_question(_artist_fact())
+
+    [engine] = provider.get_ai_engines.return_value
+    expected = call(ANY, timeout=30, engine=engine)
+    assert mass.ai.query_text_engine.await_args_list == [expected, expected]
 
 
 @pytest.mark.asyncio

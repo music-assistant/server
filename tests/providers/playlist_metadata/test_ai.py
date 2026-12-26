@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     ProviderUnavailableError,
     RateLimited,
+    ResourceBusyError,
 )
 from music_assistant_models.media_items import (
     Artist,
@@ -63,6 +64,7 @@ from music_assistant.providers.playlist_metadata.ai_constants import (
     CONF_TEXT_ENGINE,
     CONF_TITLE_OVERLAY,
     CONF_USE_PROMPT_ENGINE,
+    ENGINE_RETRY_SECONDS,
     IMAGE_GRACE_SECONDS,
     MAX_OUTAGE_RETRIES,
     PLAYLISTS_ALL,
@@ -70,6 +72,7 @@ from music_assistant.providers.playlist_metadata.ai_constants import (
     TEMPLATE_AI,
     Style,
 )
+from tests.common import use_ai_controller
 
 INSTANCE_ID = "playlist_metadata"
 ENGINE_UID = "hass--test/ai_task.images"
@@ -1077,6 +1080,124 @@ async def test_a_rate_limited_concept_pauses_the_text_engine(
     assert provider._ai._paused_until["text"] - time.time() > 3500
 
 
+async def test_a_busy_text_engine_pauses_the_descriptions(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A text engine that is not called for now fails one description, the others wait for it."""
+    query = AsyncMock(side_effect=ResourceBusyError("The AI engine is busy"))
+    _mass(provider).ai = MagicMock(query_text_engine=query)
+
+    for item_id in ("1", "2", "3"):
+        await _metadata(provider, _smart_playlist(item_id=item_id))
+
+    query.assert_awaited_once()
+    assert provider._ai.waiting
+    assert provider._ai._pending == {"2": {"description"}, "3": {"description"}}
+    assert provider._ai._paused_until["text"] - time.time() > ENGINE_RETRY_SECONDS - 60
+
+
+async def test_a_busy_text_engine_during_a_preview_is_not_paused(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A preview is refused when the calls of the minute are used, which is no outage."""
+    _mass(provider).music.playlists.get_library_item = AsyncMock(return_value=_smart_playlist())
+    _set_config(
+        provider,
+        **{
+            CONF_PREVIEW_PLAYLIST: "234",
+            CONF_PREVIEW_STYLE: ["bold"],
+            CONF_USE_PROMPT_ENGINE: True,
+        },
+    )
+    query = AsyncMock(side_effect=ResourceBusyError("The AI engine is busy"))
+    _mass(provider).ai = MagicMock(query_text_engine=query)
+
+    with _no_engine_pickers():
+        entries = await provider.handle_config_action(CONF_ACTION_PREVIEW)
+
+    # both the concept and the description were refused, the cover is still shown
+    assert query.await_count == 2
+    assert f"{CONF_PREVIEW_IMAGE}_bold" in [entry.key for entry in entries or ()]
+    assert "text" not in provider._ai._paused_until
+
+
+async def test_a_busy_concept_pauses_the_text_engine_for_the_worker(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """In the background a busy engine is one that is left alone, so the next cover waits."""
+    _set_config(provider, **{CONF_USE_PROMPT_ENGINE: True, CONF_DESCRIPTIONS: False})
+    query = AsyncMock(side_effect=ResourceBusyError("The AI engine is busy"))
+    _mass(provider).ai = MagicMock(query_text_engine=query)
+
+    await _metadata(provider, _smart_playlist(item_id="1"))
+    await _metadata(provider, _smart_playlist(item_id="2"))
+
+    query.assert_awaited_once()
+    assert _engine_calls(provider) == 1
+    assert provider._ai.waiting
+
+
+async def test_a_text_engine_rests_as_long_as_it_asked(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A failed description pauses the text engine for as long as the engine asked."""
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=RateLimited("slow down", backoff_time=3600)
+    )
+
+    await _metadata(provider, _smart_playlist())
+
+    assert _text_calls(provider) == 1
+    assert 3500 < provider._ai._paused_until["text"] - time.time() <= 3600
+
+
+async def test_the_worker_asks_the_text_engine_in_the_background(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """Nobody waits for the concept and the description of a queued playlist."""
+    _set_config(provider, **{CONF_USE_PROMPT_ENGINE: True})
+    query = AsyncMock(return_value="A sentence.")
+    _mass(provider).ai = MagicMock(query_text_engine=query)
+
+    await _metadata(provider, _smart_playlist())
+
+    expected = call(
+        ANY,
+        timeout=60,
+        engine=provider.test_text_engine,  # type: ignore[attr-defined]
+        background=True,
+    )
+    assert query.await_args_list == [expected, expected]
+
+
+async def test_a_preview_asks_the_text_engine_as_a_person_who_waits(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """Whoever presses preview waits for its concept and its description."""
+    _mass(provider).music.playlists.get_library_item = AsyncMock(return_value=_smart_playlist())
+    _set_config(
+        provider,
+        **{
+            CONF_PREVIEW_PLAYLIST: "234",
+            CONF_PREVIEW_STYLE: ["bold"],
+            CONF_USE_PROMPT_ENGINE: True,
+        },
+    )
+    query = AsyncMock(return_value="A sentence.")
+    _mass(provider).ai = MagicMock(query_text_engine=query)
+
+    with _no_engine_pickers():
+        await provider.handle_config_action(CONF_ACTION_PREVIEW)
+
+    expected = call(
+        ANY,
+        timeout=60,
+        engine=provider.test_text_engine,  # type: ignore[attr-defined]
+        background=False,
+    )
+    assert query.await_args_list == [expected, expected]
+
+
 async def test_a_paused_text_engine_holds_covers_that_need_a_concept(
     provider: PlaylistMetadataProvider,
 ) -> None:
@@ -2081,6 +2202,7 @@ def _make_provider(tmp_path: Path) -> PlaylistMetadataProvider:
     mass.storage_path = str(tmp_path / "data")
     mass.call_later = MagicMock()
     mass.cache = _FakeCache()
+    use_ai_controller(mass)
     mass.music.playlists.iter_tracks = MagicMock(side_effect=lambda *_: _async_iter([]))
     mass.music.artists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     mass.music.artists.library_items = AsyncMock(return_value=[])
