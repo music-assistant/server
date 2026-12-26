@@ -39,6 +39,7 @@ from music_assistant.providers.music_quiz.models import (
     MusicQuizAnswerType,
     MusicQuizConfig,
     MusicQuizDifficulty,
+    MusicQuizRound,
     TimelineBonusMode,
 )
 from music_assistant.providers.music_quiz.quiz_types import get_quiz_type
@@ -1086,6 +1087,59 @@ async def test_musicbrainz_lookups_do_not_scale_with_the_source_pool() -> None:
     await quiz.prepare_round(0, [])
 
     assert musicbrainz.get_release_year_by_isrc.await_count == 1
+
+
+def test_opening_tracks_are_playable_and_not_about_the_first_question() -> None:
+    """Pick random selected songs that play, leaving out every version of the first answer."""
+    question_track = _track("question", "Yesterday", "The Beatles")
+    unavailable = _track("unavailable", "Gone", "Someone")
+    unavailable.provider_mappings = {
+        replace(mapping, available=False) for mapping in unavailable.provider_mappings
+    }
+    unplayable = _track("unplayable", "Blocked", "Someone")
+    unplayable.is_playable = False
+    playable = [_track(f"song-{index}", f"Song {index}", "Someone") for index in range(8)]
+    quiz, mass = _quiz(
+        [
+            question_track,
+            _track("remaster", "Yesterday (Remastered 2009)", "The Beatles"),
+            unavailable,
+            unplayable,
+            *playable,
+        ]
+    )
+    first_round = MusicQuizRound(
+        round_index=0,
+        answer_label="Yesterday",
+        answer_state=MultipleChoiceRoundState(suggestions=[]),
+        track_uri=question_track.uri,
+    )
+
+    playable_uris = {track.uri for track in playable}
+    assert set(quiz.pick_opening_tracks(first_round, 20)) == playable_uris
+    limited = quiz.pick_opening_tracks(first_round, 3)
+    assert len(set(limited)) == 3
+    assert set(limited) <= playable_uris
+    assert len({quiz.pick_opening_tracks(first_round, 1)[0] for _ in range(100)}) > 1
+    mass.music.get_item.assert_not_called()
+
+
+def test_opening_tracks_are_empty_without_music_or_another_song() -> None:
+    """Open in silence with the music off, or when the question's song is the only one."""
+    question_track = _track("question", "Yesterday", "The Beatles")
+    first_round = MusicQuizRound(
+        round_index=0,
+        answer_label="Yesterday",
+        answer_state=MultipleChoiceRoundState(suggestions=[]),
+        track_uri=question_track.uri,
+    )
+    single, _ = _quiz([question_track])
+    assert single.pick_opening_tracks(first_round, 5) == []
+
+    silent, _ = _quiz(
+        [question_track, _track("other", "Other", "Someone")], play_reveal_audio=False
+    )
+    assert silent.pick_opening_tracks(first_round, 5) == []
 
 
 @pytest.mark.asyncio
