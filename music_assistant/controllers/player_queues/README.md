@@ -84,7 +84,7 @@ and the targets for playback, and coordinates with several sibling controllers:
 | `PlayerQueuesController` | The controller: owns all live `PlayerQueueData` records, exposes the API commands, and bridges player events to queue state. Subclass of `CoreController`. |
 | `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. Everything on it goes to clients, and it has no cache logic of its own: `PlayerQueueData` stores it, without its derived fields. |
 | `PlayerQueueData` (server) | The **complete, server-held state** of a queue (`state.py`). Wraps the wire `PlayerQueue` and adds the state that never leaves the server: the ordered `QueueItem` list, the full media items behind the dynamic `sources`, the enqueued parent items, the owning user, the transient stream-session fields, and runtime-only bookkeeping. Owns the cache (de)serialization for the pair. One per `queue_id`. |
-| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
+| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed, or the title to show instead of what the item is). Serializable to and from the cache. |
 | `Player` / `PlayerMedia` | `Player` is the device whose real-time state the queue is reconciled against (state, active source, corrected elapsed time, type). `PlayerMedia` is the resolved playback payload (uri, images, ...) handed to the player for a queue item. |
 | `MediaItemType` family | The source media abstractions (track, album, artist, playlist, podcast, podcast episode, audiobook, genre, browse folder, item mapping) that the controller expands/resolves into concrete tracks and `QueueItem`s before enqueueing. |
 
@@ -771,6 +771,15 @@ itself with its resume point, an audiobook collection to its first book that is 
 an author or narrator to their audiobooks. The controller builds the `PlayerMedia` payload handed
 to the player from the queue item (`player_media_from_queue_item`), using the Metadata Controller
 for images.
+
+A queue item can be hidden (`set_shown_as`), as the Music Quiz does with a song people still have to
+guess. Everything that shows the item then shows the given title and the Music Assistant logo: the
+`PlayerMedia` handed to the player, the player's `current_media`, the titles in the stream and the
+metadata a provider builds from the queue item itself. The title sits in the item's
+`extra_attributes`, so code that shows a queue item on a device reads it with
+`helpers.player.get_shown_as`. The queue list and the play history keep the real item. Showing it
+again updates the player state; a player that only takes metadata when it loads an item keeps the
+hidden title until its next item.
 
 Data flow: media item → Music controller lookups → `Track`/`QueueItem` list; queue item → Metadata
 controller → `PlayerMedia`.

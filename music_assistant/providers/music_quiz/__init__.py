@@ -18,6 +18,10 @@ each game:
 - remote: a hidden virtual player leads the rounds and every guest listens
   on their own device (silent-disco style).
 
+A song that plays while people still have to guess it is hidden on every display:
+players and clients show the name of the game with the Music Assistant logo until
+the round is revealed.
+
 Game state changes are pushed to all connected clients as PROVIDER_EVENT
 events with ``object_id`` set to this provider's instance_id. Event payload
 contract (all payloads are JSON objects)::
@@ -290,6 +294,8 @@ class MusicQuizPlugin(PluginProvider):
         # latest item the quiz staged or started on its playback queue; the venue queue is only
         # restored while it still holds this item, so content played there since is left alone
         self._quiz_item_id: str | None = None
+        # the queue on which the quiz is starting a song people still have to guess
+        self._hidden_start_queue_id: str | None = None
         self._reveal_playback_task: asyncio.Task[None] | None = None
         self._unregister_handles: list[Callable[[], None]] = []
         # public state is broadcast from sync code paths that cannot await the join URL,
@@ -385,6 +391,18 @@ class MusicQuizPlugin(PluginProvider):
         ):
             await guest_access.revoke_guest_access(self.mass, MUSIC_QUIZ_GUEST_USER)
         await super().unload(is_removed)
+
+    async def on_queue_start(self, queue_id: str, start_index: int) -> None:
+        """
+        Hide a song people still have to guess before the player gets it.
+
+        :param queue_id: The queue that is about to start playing.
+        :param start_index: The queue index playback starts at.
+        """
+        if queue_id != self._hidden_start_queue_id:
+            return
+        if queue_item := self.mass.player_queues.get_item(queue_id, start_index):
+            self._hide_item(queue_item)
 
     # ==================== Host API Commands ====================
 
@@ -1086,6 +1104,10 @@ class MusicQuizPlugin(PluginProvider):
         current_round.auto_advance_at = None
         if quiz_type.plays_track_before_answering:
             current_round.audio_started_at = self._audio_started_at(current_round)
+            if self._playback_session is not None and self._quiz_item_id is not None:
+                self.mass.player_queues.set_shown_as(
+                    self._playback_session.queue_id, self._quiz_item_id, None
+                )
         now = time.time()
         advance_delay = quiz_type.completed_reveal_auto_advance_delay if completed else None
         if advance_delay is None:
@@ -1523,7 +1545,7 @@ class MusicQuizPlugin(PluginProvider):
             if not self._is_reveal_playback_current(game, generation, round_index):
                 return
             try:
-                await self._play_track(track_uri)
+                await self._play_track(track_uri, hidden=False)
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - player code, reveal playback is optional
@@ -1601,16 +1623,24 @@ class MusicQuizPlugin(PluginProvider):
             await session.restore_guest_listeners()
         return session
 
-    async def _play_track(self, track_uri: str) -> None:
-        """Play the given track on the game's playback session."""
+    async def _play_track(self, track_uri: str, *, hidden: bool = True) -> None:
+        """
+        Play the given track on the game's playback session.
+
+        :param track_uri: URI of the track to play.
+        :param hidden: Keep displays from showing what track it is.
+        """
         with system_auth_context():
             session = await self._prepare_session_for_playback()
             self._snapshot_venue_queue(session)
+            if hidden:
+                self._hidden_start_queue_id = session.queue_id
             try:
                 await self.mass.player_queues.play_media(
                     session.queue_id, track_uri, option=QueueOption.REPLACE
                 )
             finally:
+                self._hidden_start_queue_id = None
                 # a track that fails to start may already have replaced the queue's content
                 if played_item := next(iter(self.mass.player_queues.items(session.queue_id)), None):
                     self._quiz_item_id = played_item.queue_item_id
@@ -1630,6 +1660,9 @@ class MusicQuizPlugin(PluginProvider):
             await self.mass.player_queues.play_media(
                 session.queue_id, track_uri, option=QueueOption.ADD
             )
+            for item in self.mass.player_queues.items(session.queue_id):
+                if await self._is_round_track(item, track_uri):
+                    self._hide_item(item)
 
     async def _stage_first_track(self, track_uri: str) -> None:
         """
@@ -1670,6 +1703,7 @@ class MusicQuizPlugin(PluginProvider):
                 if not await self._is_round_track(staged_item, track_uri):
                     return
                 self._staged_item_id = staged_item.queue_item_id
+                self._hide_item(staged_item)
             except MusicAssistantError as err:
                 self.logger.debug("Could not prepare the first Music Quiz track: %s", err)
 
@@ -1788,6 +1822,12 @@ class MusicQuizPlugin(PluginProvider):
             mapping.item_id == item_id
             and provider in (mapping.provider_instance, mapping.provider_domain)
             for mapping in queue_item.media_item.provider_mappings
+        )
+
+    def _hide_item(self, queue_item: QueueItem) -> None:
+        """Show a queue item under the name of the game until its round is revealed."""
+        self.mass.player_queues.set_shown_as(
+            queue_item.queue_id, queue_item.queue_item_id, self._display_name
         )
 
     async def _stop_playback(self) -> None:
@@ -1962,11 +2002,10 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _create_remote_playback_session(self) -> SharedPlaybackSession:
         """Create the remote playback session for the active game."""
-        game_name = self._game.config.name if self._game else None
         return await SharedPlaybackSession.create_remote(
             self.mass,
             owner_instance_id=self.instance_id,
-            display_name=game_name or "Music Quiz",
+            display_name=self._display_name,
             session_id=self.instance_id,
         )
 
@@ -2294,6 +2333,11 @@ class MusicQuizPlugin(PluginProvider):
         self.mass.cancel_timer(self._presence_timer_id)
         if cancel_task:
             self.mass.cancel_task(self._presence_timer_id)
+
+    @property
+    def _display_name(self) -> str:
+        """Return the name to show for the active game."""
+        return (self._game.config.name if self._game else None) or "Music Quiz"
 
     @property
     def _reveal_timer_id(self) -> str:

@@ -103,7 +103,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.config.players import create_playback_quality_config_entry
 from music_assistant.controllers.streams.audio import bit_depth_of_source
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.helpers.player import get_active_queue_or_source
+from music_assistant.helpers.player import get_active_queue_or_source, get_shown_as
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import (
     MEDIA_IDENTITY_KEYS,
@@ -3407,6 +3407,8 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         if not queue_item or not queue_item.media_item or not is_track(queue_item.media_item):
             return None
+        if get_shown_as(queue_item):
+            return None
         album_mapping = queue_item.media_item.album
         if album_mapping is None:
             return None
@@ -3433,6 +3435,7 @@ class SendspinPlayer(SendspinBasePlayer):
             current_item is not None
             and current_item.media_item is not None
             and is_track(current_item.media_item)
+            and not get_shown_as(current_item)
         ):
             artists = current_item.media_item.artists
             if artists:
@@ -3511,7 +3514,12 @@ class SendspinPlayer(SendspinBasePlayer):
         """Build metadata for the current media item."""
         track_number: int | None = None
         year: int | None = None
-        if queue_item and queue_item.media_item and is_track(queue_item.media_item):
+        if (
+            queue_item
+            and queue_item.media_item
+            and is_track(queue_item.media_item)
+            and not get_shown_as(queue_item)
+        ):
             track = queue_item.media_item
             track_number = track.track_number or None
             if track.album is not None:

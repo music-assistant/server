@@ -359,6 +359,7 @@ def _create_plugin(
     plugin._staged_item_id = None
     plugin._venue_snapshot = None
     plugin._quiz_item_id = None
+    plugin._hidden_start_queue_id = None
     plugin._reveal_playback_task = None
     plugin._unregister_handles = []
     plugin._join_url = None
@@ -2536,7 +2537,7 @@ async def test_trivia_reveal_paths_schedule_one_fixed_deadline(  # noqa: PLR0915
     prepare_round = AsyncMock(side_effect=_make_trivia_round)
     playback_contexts: list[tuple[User | None, User | None]] = []
 
-    async def _play_reveal(track_uri: str) -> None:
+    async def _play_reveal(track_uri: str, **_kwargs: Any) -> None:
         playback_contexts.append((current_user.get(), impersonated_user.get()))
         event = cast("MagicMock", plugin.signal_provider_event).call_args.args[0]
         assert event["state"]["phase"] == "reveal"
@@ -2599,7 +2600,7 @@ async def test_trivia_reveal_paths_schedule_one_fixed_deadline(  # noqa: PLR0915
     } == {215.0}
     assert public_state["current_round"]["track_uri"] == "library://track/trivia-0"
     assert playback_contexts == [(None, None)]
-    plugin._play_track.assert_awaited_once_with("library://track/trivia-0")
+    plugin._play_track.assert_awaited_once_with("library://track/trivia-0", hidden=False)
     assert prepare_round.await_count == 1
 
 
@@ -2614,7 +2615,7 @@ async def test_trivia_early_and_automatic_advance_cancel_pending_audio(
     playback_started = asyncio.Event()
     keep_playback_pending = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await keep_playback_pending.wait()
 
@@ -2674,7 +2675,7 @@ async def test_final_trivia_reveal_finishes_once(advance: str) -> None:
     playback_started = asyncio.Event()
     keep_playback_pending = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await keep_playback_pending.wait()
 
@@ -2853,7 +2854,7 @@ async def test_trivia_lifecycle_cancels_pending_reveal_playback(lifecycle: str) 
     playback_started = asyncio.Event()
     keep_playback_pending = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await keep_playback_pending.wait()
 
@@ -2906,7 +2907,7 @@ async def test_stale_trivia_reveal_completion_stops_playback(stale_by: str) -> N
     playback_started = asyncio.Event()
     release_playback = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await release_playback.wait()
 
@@ -6072,6 +6073,43 @@ async def test_prefetch_enqueues_next_track_for_preloading() -> None:
     await plugin._warm_next_track(task)
 
     assert enqueued == [("library://track/warm", QueueOption.ADD)]
+
+
+@pytest.mark.asyncio
+async def test_songs_are_hidden_when_they_are_queued_until_their_own_reveal() -> None:
+    """The staged and the queued song are hidden, and a reveal shows the song of its round only."""
+    plugin = _create_plugin()
+    staged_item, _ = _install_staging_target(plugin)
+    staged_item.queue_id = "venue_player"
+    queues = cast("MagicMock", plugin.mass.player_queues)
+    queues.play_index = AsyncMock()
+    queues.snapshot = MagicMock(return_value=MagicMock(spec=QueueSnapshot))
+    plugin._playback_session = cast("AsyncMock", plugin._get_playback_session).return_value
+    next_item = MagicMock(
+        queue_id="venue_player", queue_item_id="item-next", uri="library://track/1"
+    )
+
+    async def _play_media(_queue_id: str, _uri: str, *, option: QueueOption) -> None:
+        if option == QueueOption.ADD:
+            queues.items.return_value = [staged_item, next_item]
+
+    queues.play_media = AsyncMock(side_effect=_play_media)
+
+    await plugin.create_game(round_count=2, source_uris=["library://playlist/1"], name="Pub Quiz")
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    queues.set_shown_as.assert_called_once_with("venue_player", "item-staged", "Pub Quiz")
+    await plugin.start_game()
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    assert queues.set_shown_as.call_args_list[1:] == [
+        call("venue_player", "item-next", "Pub Quiz"),
+    ]
+    queues.set_shown_as.reset_mock()
+
+    await plugin.reveal()
+
+    queues.set_shown_as.assert_called_once_with("venue_player", "item-staged", None)
 
 
 async def _immediate(value: MusicQuizRound) -> MusicQuizRound:
