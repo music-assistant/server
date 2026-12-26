@@ -56,8 +56,7 @@ the [webserver README](../../controllers/webserver/README.md)). In short:
 A username never links, and a disabled user is refused. The role mapping counts when the user is
 created; later sign-ins do not change the role. A user who is signed in links a sign-in to their own
 account by starting it with the purpose `link`. The profile of the web app offers that on a direct
-connection to a secure address (https or localhost), and through the remote app for a sign-in
-method that can return there.
+connection, and through the remote app for a sign-in method that can return there.
 
 An entry of `role_mapping` is `group=role`. The role is the name of a role (`Administrator`,
 `User`, or a custom role; case does not matter) or its id; the part after the last `=` is the
@@ -186,8 +185,7 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   whether the identity provider sends `email_verified`.
 - **"An administrator account has your email address"**: that administrator has to link the
   sign-in. Sign in to Music Assistant another way as that administrator. Then link the sign-in in
-  your profile, on a secure address (https or localhost), or reconfigure the provider, test the
-  sign-in and link it to your account.
+  your profile, or reconfigure the provider, test the sign-in and link it to your account.
 - **"The Music Assistant account with your email address already belongs to another account"**: the
   user is linked to another account (`sub`) at this identity provider, for example one that was
   deleted and created again there. The log names the user.
