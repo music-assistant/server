@@ -104,12 +104,13 @@ async def _start_track_mix(
     similar = [await test_prov.get_track(item_id) for item_id in similar_ids]
     monkeypatch.setattr(test_prov, "get_similar_tracks", AsyncMock(return_value=similar))
     monkeypatch.setattr(mass.player_queues, "_start_queue", AsyncMock())
-    queue_id = mass.player_queues.queue_id_for(demo_players(mass)[0].player_id)
+    queue = mass.player_queues.get_active_queue(demo_players(mass)[0].player_id)
+    assert queue is not None
     seed = await test_prov.get_track("0_0_0")
     await mass.player_queues.play_media(
-        queue_id, radio_playlist_uri(seed), option=QueueOption.REPLACE
+        queue.queue_id, radio_playlist_uri(seed), option=QueueOption.REPLACE
     )
-    return queue_id, user
+    return queue.queue_id, user
 
 
 def _queued_ids(mass: MusicAssistant, queue_id: str) -> list[str]:
