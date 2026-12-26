@@ -354,6 +354,7 @@ class DLNAPlayer(PlayerProtocol):
         # the renderer reports that stop (and some do so for the new media as well) at any
         # moment until it plays
         self._start_expected_until = time.time() + MEDIA_START_TIMEOUT
+        self._schedule_state_refresh()
         # a renderer keeps the next track it was handed, also after a stop, and would go on
         # into that one when this media ends
         await self._clear_next_media()
@@ -385,7 +386,6 @@ class DLNAPlayer(PlayerProtocol):
             self._file_start_check = self.mass.create_task(
                 self._check_file_start(url, title, didl_metadata, sent_at)
             )
-        self._schedule_state_refresh()
         self.update_state()
 
     @catch_request_errors

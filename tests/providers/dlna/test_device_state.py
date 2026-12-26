@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from types import MethodType
 from typing import Any
@@ -364,14 +364,17 @@ async def test_position_kept_from_before_a_stop_does_not_count_as_moving(
 
 
 async def _play_media(
-    player: DLNAPlayer, device: MagicMock, *, play_error: Exception | None = None
+    player: DLNAPlayer,
+    device: MagicMock,
+    *,
+    on_play: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
     """
     Hand the device new media the way the queue does, without waiting for its events.
 
     :param player: The player of the device.
     :param device: The mocked device.
-    :param play_error: What the device answers the play command with, if it refuses it.
+    :param on_play: What the device does when it gets the play command.
     """
     player.mass.streams.resolve_stream_url = AsyncMock(  # type: ignore[method-assign]
         return_value="http://192.168.1.2:8097/flow/session/queue/item.flac"
@@ -386,7 +389,7 @@ async def _play_media(
         "async_wait_for_can_play",
     ):
         setattr(device, command, AsyncMock())
-    device.async_play = AsyncMock(side_effect=play_error)
+    device.async_play = AsyncMock(side_effect=on_play)
     with patch.object(DLNAPlayer, "update_state"):
         await player.play_media(PlayerMedia(uri="library://track/1", title="Track"))
     device.current_track_uri = player._attr_current_media.uri  # type: ignore[union-attr]
@@ -898,13 +901,14 @@ async def test_play_pause_and_stop_read_the_new_state_back(
 
 
 async def _start_new_media(
-    monkeypatch: pytest.MonkeyPatch, *, plays: bool = True
+    monkeypatch: pytest.MonkeyPatch, *, plays: bool = True, refuses: bool = False
 ) -> tuple[DLNAPlayer, MagicMock, _Clock, list[float]]:
     """
     Hand new media to a device, which then reports to be stopped before it plays that media.
 
     :param monkeypatch: The pytest monkeypatch fixture.
     :param plays: Whether the device plays something else until then.
+    :param refuses: Whether the device reports it before it answers the play command, with an error.
     :return: The player, its device, the clock, and after how many seconds the state is read back.
     """
     clock = _mock_clock(monkeypatch)
@@ -922,10 +926,19 @@ async def _start_new_media(
             read_back_after[kwargs["task_id"]] = delay
 
     player.mass.call_later = _call_later  # type: ignore[method-assign,assignment]
-    await _play_media(player, device)
-    clock.now += 0.2
-    device.transport_state = TransportState.STOPPED
-    await player.set_dynamic_attributes()
+
+    async def _report_stopped() -> None:
+        device.transport_state = TransportState.STOPPED
+        await player.set_dynamic_attributes()
+        if refuses:
+            raise UpnpError("refused")
+
+    if refuses:
+        await _play_media(player, device, on_play=_report_stopped)
+    else:
+        await _play_media(player, device)
+        clock.now += 0.2
+        await _report_stopped()
     return player, device, clock, sorted(read_back_after.values())
 
 
@@ -977,18 +990,22 @@ async def test_a_stop_while_a_device_starts_new_media_shows(
     assert player.playback_state == PlaybackState.IDLE
 
 
+@pytest.mark.parametrize("plays", [True, False])
 async def test_a_device_that_refuses_its_new_media_shows_as_stopped(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, plays: bool
 ) -> None:
-    """A stop shows as soon as the device reports it when the new media could not be started."""
-    _mock_clock(monkeypatch)
-    device = _mock_device(can_stop=True)
-    player = _player(device)
-    await player.set_dynamic_attributes()
+    """
+    A device that reports its stop and then refuses to play shows as stopped at the next read.
 
-    await _play_media(player, device, play_error=UpnpError("refused"))
-    device.transport_state = TransportState.STOPPED
-    await player.set_dynamic_attributes()
+    :param monkeypatch: The pytest monkeypatch fixture.
+    :param plays: Whether the device played something else before.
+    """
+    player, _, clock, read_back_after = await _start_new_media(
+        monkeypatch, plays=plays, refuses=True
+    )
+
+    clock.now += read_back_after[0]
+    await player._refresh_state()
 
     assert player.playback_state == PlaybackState.IDLE
 
