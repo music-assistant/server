@@ -305,19 +305,20 @@ def test_no_artist(candidate: dict[str, Any]) -> None:
 
 
 def test_at_most_three_without_doubles() -> None:
-    """The first three different candidates are kept, in the order of the reply."""
+    """The first three candidates that give another search are kept, in the order of the reply."""
     suggestions = _parse(
         QUEEN,
         {**QUEEN, "name": "BOHEMIAN  rhapsody", "artist": "queen"},
         {**QUEEN, "media_type": "album"},
         {**QUEEN, "artist": "Panic! At The Disco"},
         {**QUEEN, "artist": "Pentatonix"},
+        {**QUEEN, "artist": "The Muppets"},
     )
 
     assert [(x["media_type"], x["artist"]) for x in suggestions] == [
         (MediaType.TRACK, "Queen"),
-        (MediaType.ALBUM, "Queen"),
         (MediaType.TRACK, "Panic! At The Disco"),
+        (MediaType.TRACK, "Pentatonix"),
     ]
 
 

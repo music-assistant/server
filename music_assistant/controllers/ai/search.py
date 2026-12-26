@@ -222,7 +222,8 @@ def parse_suggestions(
     :param reply: The reply of the engine, which can hold anything.
     :param media_types: The media types a suggestion may have.
     :param search_query: The text the user typed; a suggestion to search for just that is left out.
-    :return: At most three suggestions, none when the engine knows nothing usable.
+    :return: At most three suggestions, each with another search text, none when the engine
+        knows nothing usable.
     :raises ResourceTemporarilyUnavailable: When the reply is not in the form asked for.
     """
     if len(reply) > MAX_REPLY_CHARS:
@@ -236,16 +237,13 @@ def parse_suggestions(
     if not isinstance(candidates, list):
         raise text_engine_failed_error()
     suggestions: list[AISearchSuggestion] = []
-    seen: set[tuple[MediaType, str, str]] = set()
+    seen = {_normalize(search_query)}
     for candidate in candidates:
         suggestion = _parse_candidate(candidate, media_types)
-        if suggestion is None or _normalize(suggestion["search_query"]) == _normalize(search_query):
+        if suggestion is None:
             continue
-        key = (
-            suggestion["media_type"],
-            suggestion["name"].casefold(),
-            (suggestion["artist"] or "").casefold(),
-        )
+        # a track and an album of the same name give the same search
+        key = _normalize(suggestion["search_query"])
         if key in seen:
             continue
         seen.add(key)

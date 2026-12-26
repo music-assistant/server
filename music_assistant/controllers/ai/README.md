@@ -34,7 +34,7 @@ AI search helps with a text that an ordinary search finds nothing for, such as a
 - **Members only.** A guest does not spend the AI budget of the household, and a service account has no person behind it who asked.
 - **Nothing is logged.** Neither the typed text nor the reply is logged by AI search, at any level: what someone searches for is personal. The API connection logs the messages of every command at its verbose level, those of AI search included.
 
-The reply is untrusted. A reply that is not the JSON the prompt asks for counts as a failure of the engine: the user gets an error and can ask again at once, as there is no back off for it. A candidate with another media type or an unusable name is dropped, and so is one that searches for just what the user typed. A name or artist with a link is unusable too, because the ordinary search opens a link as an item. When no candidate is left, the answer is empty.
+The reply is untrusted. A reply that is not the JSON the prompt asks for counts as a failure of the engine: the user gets an error and can ask again at once, as there is no back off for it. A candidate with another media type or an unusable name is dropped, and so is one that searches for just what the user typed or for the same text as an earlier candidate, such as an album named after its title track. A name or artist with a link is unusable too, because the ordinary search opens a link as an item. When no candidate is left, the answer is empty.
 
 The text to search for is "artist - title" for a track or an album, the form in which the ordinary search looks for the title by that artist. The other types are searched by name: the library does not find an audiobook by "author - title".
 
