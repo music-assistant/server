@@ -382,10 +382,6 @@ class AirPlayStreamSession:
             await self._start_members(position_ms, self._anchor_start_unix_ms(warm=True))
             self._join_silent_members()
         except asyncio.CancelledError:
-            if media.media_type == MediaType.AUDIO_SOURCE:
-                # left alone, the feed would still open the source and have it play again. For
-                # other media the session stays: a newer skip cancels this one and goes on with it
-                await self.stop()
             raise
         except AudioSourceRefusedError:
             # logged by the streams controller, and a cold restart would only be refused again

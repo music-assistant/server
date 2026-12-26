@@ -1350,7 +1350,8 @@ class SpotifyConnectProvider(PluginProvider):
             # not grab MA players in a loop.
             self._schedule_play_media(daemon)
         elif event.type in (BackendEventType.PAUSED, BackendEventType.STOPPED):
-            was_playing = daemon.playing
+            # the player already plays, or starts to, while Spotify is still buffering
+            was_active = daemon.playing or daemon.buffering
             self._set_play_state(daemon, playing=False)
             # A pause/stop is the definitive "don't start": cancel a deferred fire
             # from a now-stale 'playing'. On a backend whose stream ends on pause the
@@ -1363,10 +1364,10 @@ class SpotifyConnectProvider(PluginProvider):
             # by itself to play out what the player buffered; a backend without a stream
             # end never signals EOF, so there the player must be stopped actively. The
             # active player is kept, so the next 'playing' event resumes playback on it.
-            # Only the playing→paused transition fires it: the backend reports a pause
+            # Only the active→paused transition fires it: the backend reports a pause
             # through multiple events (state delta + snapshot).
             if (
-                was_playing
+                was_active
                 and (
                     event.type is BackendEventType.PAUSED or not daemon.backend.stream_ends_on_pause
                 )

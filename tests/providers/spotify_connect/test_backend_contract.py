@@ -1614,8 +1614,9 @@ def test_translate_event_maps_lost_session_to_connection_lost() -> None:
     [(True, []), (False, ["player-1"])],
     ids=["ending_stream_plays_out", "endless_stream_is_stopped"],
 )
+@pytest.mark.parametrize("playing", [True, False], ids=["playing", "buffering"])
 async def test_stopped_only_stops_player_when_stream_does_not_end(
-    stream_ends: bool, stopped_players: list[str]
+    playing: bool, stream_ends: bool, stopped_players: list[str]
 ) -> None:
     """The end of what Spotify plays leaves the player its buffered audio."""
 
@@ -1624,7 +1625,10 @@ async def test_stopped_only_stops_player_when_stream_does_not_end(
         def stream_ends_on_pause(self) -> bool:
             return stream_ends
 
-    provider, daemon, mass = _make_provider(_Backend(), playing=True, active_player_id="player-1")
+    provider, daemon, mass = _make_provider(
+        _Backend(), playing=playing, active_player_id="player-1"
+    )
+    daemon.buffering = not playing
     stopped: list[str] = []
 
     async def _cmd_stop(player_id: str) -> None:
@@ -1639,10 +1643,12 @@ async def test_stopped_only_stops_player_when_stream_does_not_end(
     assert stopped == stopped_players
 
 
-async def test_paused_stops_player() -> None:
+@pytest.mark.parametrize("playing", [True, False], ids=["playing", "buffering"])
+async def test_paused_stops_player(playing: bool) -> None:
     """A pause silences the consuming player at once, and leaves it paused on the source."""
     backend = FakeBackend()
-    provider, daemon, mass = _make_provider(backend, playing=True, active_player_id="player-1")
+    provider, daemon, mass = _make_provider(backend, playing=playing, active_player_id="player-1")
+    daemon.buffering = not playing
     mass.players.pause_audio_source = AsyncMock()
     mass.players.cmd_stop = AsyncMock()
 
@@ -1660,10 +1666,12 @@ async def test_paused_stops_player() -> None:
     assert daemon.pending_pause_stop_task is None
 
 
-async def test_duplicate_paused_events_stop_player_once() -> None:
+@pytest.mark.parametrize("playing", [True, False], ids=["playing", "buffering"])
+async def test_duplicate_paused_events_stop_player_once(playing: bool) -> None:
     """The backend reports a pause via multiple events; only one stop is issued."""
     backend = FakeBackend()
-    provider, daemon, mass = _make_provider(backend, playing=True, active_player_id="player-1")
+    provider, daemon, mass = _make_provider(backend, playing=playing, active_player_id="player-1")
+    daemon.buffering = not playing
     stopped: list[str] = []
 
     async def _pause_audio_source(player_id: str, *_source: str) -> None:
