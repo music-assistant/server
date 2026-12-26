@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 # beyond this the source's play times broke (seek, pause, dropout) instead of drifting
 MAX_DEVIATION_US = 20_000
 # under one cent of pitch, and far more than the skew between two real clocks
-_MAX_ADJUST = 500e-6
+MAX_ADJUST = 500e-6
 # AirPlay play times jitter by up to ~2 ms, so the loop acts on a smoothed deviation
 _SMOOTHING_S = 2.0
 # settling time of the critically damped drift loop; slow enough to stay inaudible
@@ -211,7 +211,7 @@ class LiveTimeline:
         error = self._deviation_us / 1e6
         skew = self._skew + error * dt / _LOOP_TIME_CONSTANT_S**2
         raw = 2 * error / _LOOP_TIME_CONSTANT_S + skew
-        if abs(raw) < _MAX_ADJUST:
+        if abs(raw) < MAX_ADJUST:
             # learning the skew while saturated would overshoot once the error is gone
             self._skew = skew
         self._adjust = self._clamp(raw)
@@ -222,7 +222,7 @@ class LiveTimeline:
 
     @staticmethod
     def _clamp(adjust: float) -> float:
-        return max(-_MAX_ADJUST, min(_MAX_ADJUST, adjust))
+        return max(-MAX_ADJUST, min(MAX_ADJUST, adjust))
 
 
 class DriftResampler:
@@ -255,7 +255,7 @@ class DriftResampler:
             joining = stream is None
             if stream is None:
                 stream = self._streams[channel_id] = soxr.ResampleStream(
-                    rate * (1 + _MAX_ADJUST), rate, audio_channels, dtype="float32", vr=True
+                    rate * (1 + MAX_ADJUST), rate, audio_channels, dtype="float32", vr=True
                 )
                 self._held[channel_id] = 0.0
             stream.set_io_ratio(rate * (1 - adjust), rate)
@@ -269,6 +269,14 @@ class DriftResampler:
             frames = np.frombuffer(pcm, dtype=np.float32).reshape(-1, audio_channels)
             out.append(self._feed(channel_id, stream, frames, adjust))
         return out
+
+    def held_frames(self, channel_id: UUID) -> float:
+        """
+        Return how many input frames of a channel are held back, to be put out with the next.
+
+        :param channel_id: The id of the channel.
+        """
+        return self._held.get(channel_id, 0.0)
 
     def reset(self) -> None:
         """Drop the audio held back, for a new anchor."""

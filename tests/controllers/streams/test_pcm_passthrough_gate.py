@@ -84,7 +84,7 @@ async def _which_path(advertised: AudioFormat, arriving: AudioFormat | None) -> 
     async def _bytes() -> AsyncGenerator[bytes]:
         yield b"\x00" * 8
 
-    def _fake_open(_streamdetails: object) -> AsyncGenerator[bytes]:
+    def _fake_open(_streamdetails: object, **_kwargs: object) -> AsyncGenerator[bytes]:
         took.append("raw")
         return _bytes()
 

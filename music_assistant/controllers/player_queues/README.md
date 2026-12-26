@@ -320,9 +320,10 @@ queue do not deadlock. A request waits for the running one to finish, up to 120 
 then fails with a busy error rather than run alongside it; the player controller's own commands wait
 for it the same way. The queue's own pause and clear take no lock: they act at once, also while a
 play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
-for a pause on a player without one and the stop a clear starts for a queue that plays. The lookup
-of what a play request plays (a big artist, playlist or folder fetched through a throttled provider
-can take minutes) runs under that lock, so it has a deadline of its own
+for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
+previous that still starts its item gives the lock up for a stop, a pause or a further step (see
+below). The lookup of what a play request plays (a big artist, playlist or folder fetched through a
+throttled provider can take minutes) runs under that lock, so it has a deadline of its own
 (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
 running command does not count. When it runs out the request fails and releases the lock, and that
 of the group holding the player, before it has changed the queue, so the queue keeps its items,
@@ -341,10 +342,26 @@ player-update callbacks are skipped while a queue is mid-transition. A load that
 its new items from the list it started with, so `update_items` keeps the queue on its current item:
 when the player moved on in the meantime, the index follows that item to where it now sits.
 
-A next or previous moves the queue's current item at once, so clients show the new item, and
-plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then. Media that starts to play meanwhile drops the pending
-step; media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
+A next or previous (a step) moves the queue's current item at once, so clients show the new item.
+A step on its own also plays that item at once. One that follows another step within
+`STEP_BURST_WINDOW` seconds belongs to a burst: its item plays once no further step came in for
+`STEP_DEBOUNCE` seconds, so the player does not get the items a user steps past. The queue ignores
+its player's updates until the item plays, and the time until then does not count as played.
+
+A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
+before it, rather than wait for a slow player to get through it. A stop and a pause drop the step,
+also while its item starts: the queue halts at the start of that item, and as its player still plays
+the item before it, or nothing, such a pause is always a stop that stands in for one. The queue
+ignores its player's updates until the player has stopped, for at most `PLAYBACK_STOP_TIMEOUT`
+seconds, or it would go back to the item before it. A player that was sent an item (`start_sent_at`)
+but reports to be idle is stopped once it reports to play that item, or after
+`PLAYBACK_START_TIMEOUT` seconds, as a stop would pass it by before that. Media that starts to play,
+a play, a seek and another source take the place of a step (`_in_place_of_step`): they drop it, and
+a play and a seek act on the item it moved to. The queue stays in the transition to that item until
+one of them starts something. When none does, as for a seek that is refused, or when the step itself
+gives up on a busy player, the queue follows its player again. Media that is only enqueued (*add*,
+*next*, *replace next*) leaves a step in place, and a clear stops the queue, also when it is idle
+and only about to play the item of a step.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -578,7 +595,8 @@ from another provider, for a source that loads ahead of playback, for a queue th
 told to pause or stop (`halted_by_command`), or without a session. A play action of the queue (a
 skip, a seek, a resume, a replace, a "play now") keeps its stream until it ends, though its player
 still reports the pause until the new track plays: it keeps its reservation, and its slot is not
-handed over. A pause during it does not end it, as the action still plays its track. A reservation
+handed over. A pause during it does not end it, as the action still plays its track; only a next or
+previous is called off by a pause. A reservation
 ends when its queue is paused outside its own play action (at the pause command, and at a pause its
 player reports by itself), when its session ends, when a start goes to tracks of another provider,
 and when a start has loaded its track without using it.

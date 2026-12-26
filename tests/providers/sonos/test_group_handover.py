@@ -2827,6 +2827,8 @@ async def test_a_step_asked_for_before_the_move_keeps_the_own_queue_with_the_old
     home.play(KITCHEN_OWN, "own0", group_queue=False)
     await asyncio.sleep(1)
     real.log.clear()
+    # another step came right before it, so this one waits for a further one before it plays
+    queues.queue_data(KITCHEN_OWN).last_step_time = time.monotonic()
 
     await queues.next(KITCHEN_OWN)
     await home.leave()

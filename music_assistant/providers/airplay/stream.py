@@ -369,6 +369,11 @@ class AirPlayStream:
         return self._connected.is_set()
 
     @property
+    def started(self) -> bool:
+        """Return whether the last start of playback on this stream was answered."""
+        return self._started.is_set()
+
+    @property
     def receiver_closed(self) -> bool:
         """Whether the receiver ended the session itself, e.g. when another sender took over."""
         return self._receiver_closed
@@ -377,6 +382,11 @@ class AirPlayStream:
     def audio_bytes_written(self) -> int:
         """Return how many bytes of audio were written to the binary since it started."""
         return self._cli_proc.stdin_bytes_written if self._cli_proc else 0
+
+    @property
+    def queue_depth_ms(self) -> int:
+        """Return the receiver queue depth this stream was started with, 0 for the default (ms)."""
+        return self._queue_depth_ms
 
     @property
     def delivery_lead_ms(self) -> int:
@@ -984,6 +994,19 @@ class AirPlayStream:
         self._start_position = position_ms / 1000
         self._pending_content_cut_ms = 0
         self.player.set_state_from_stream(elapsed_time=self._start_position, stream=self)
+
+    def move_position(self, seconds: float) -> None:
+        """
+        Move the reported position, for a source that jumped to another position.
+
+        :param seconds: How much further in the source the audio is than was reported.
+        """
+        # what the binary reports counts from the start of this stream, so the base moves
+        self._start_position += seconds
+        elapsed_time = (self.player.corrected_elapsed_time or 0) + seconds
+        self.player.set_state_from_stream(elapsed_time=elapsed_time, stream=self)
+        if self._start_ack:
+            self.announce_position_at(self._start_ack[1])
 
     def reset_reanchor_shift(self) -> None:
         """Clear the accumulated re-anchor shift."""
@@ -2241,7 +2264,9 @@ class AirPlayStream:
         async with self._metadata_lock:
             if generation != self._anchor_generation or not self.running or not self.connected:
                 return
-            progress = int(self._start_position + max(0, cli_clock_time(clock) - audible))
+            position = self._start_position + max(0, cli_clock_time(clock) - audible)
+            # it is below zero while a source that jumped back to its start is not heard yet
+            progress = max(0, int(position))
             if await self.send_cli_command(f"PROGRESS={progress}"):
                 self._last_progress_sent = progress
 

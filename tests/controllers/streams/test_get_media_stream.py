@@ -32,6 +32,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
     RADIO_BUFFER_SIZE,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
@@ -1736,21 +1737,51 @@ async def test_ffmpeg_error_path_prefers_source_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "burst"),
+    [
+        ({}, LIVE_SOURCE_INPUT_BURST),
+        ({"input_burst": LIVE_SOURCE_NO_INPUT_BURST}, LIVE_SOURCE_NO_INPUT_BURST),
+    ],
+)
 async def test_get_media_stream_adds_realtime_pacing_for_audio_source(
-    patch_ffmpeg: type[_FakeFFMpeg],
+    patch_ffmpeg: type[_FakeFFMpeg], kwargs: dict[str, Any], burst: float
 ) -> None:
     """A live AudioSource that needs pacing gets realtime pacing with a small initial burst."""
     streamdetails = _flac_streamdetails()
     streamdetails.needs_pacing = True
     audio = _make_audio_controller()
-    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), **kwargs))
 
     assert patch_ffmpeg.last_instance is not None
     assert patch_ffmpeg.last_instance.extra_input_args == [
         "-readrate",
         "1",
         "-readrate_initial_burst",
-        str(LIVE_SOURCE_INPUT_BURST),
+        str(burst),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_audio_source_stream_passes_its_burst_on_to_ffmpeg(
+    patch_ffmpeg: type[_FakeFFMpeg],
+) -> None:
+    """The source of a player that keeps a reserve of its own gets no head start."""
+    streamdetails = _flac_streamdetails()
+    streamdetails.needs_pacing = True
+    audio = _make_audio_controller()
+    await _drain(
+        audio.get_audio_source_stream(
+            streamdetails, _make_pcm_format(), input_burst=LIVE_SOURCE_NO_INPUT_BURST
+        )
+    )
+
+    assert patch_ffmpeg.last_instance is not None
+    assert patch_ffmpeg.last_instance.extra_input_args == [
+        "-readrate",
+        "1",
+        "-readrate_initial_burst",
+        str(LIVE_SOURCE_NO_INPUT_BURST),
     ]
 
 
