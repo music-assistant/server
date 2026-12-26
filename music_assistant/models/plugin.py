@@ -172,6 +172,9 @@ class PluginProvider(
         :param engine_id: The provider-scoped id of the engine to use (``AIEngine.id``,
             not its ``uid``). Omit or pass None to use the plugin's own default engine.
         :return: The AI response as a string.
+        :raises InvalidDataError: When the engine works but refuses this query or gives a reply
+            that can not be used.
+        :raises ResourceTemporarilyUnavailable: When the engine asks to be left alone for a while.
         """
         raise NotImplementedError
 

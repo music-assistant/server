@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
     QueueEmpty,
+    ResourceBusyError,
 )
 from music_assistant_models.media_items import (
     AudioFormat,
@@ -109,6 +110,7 @@ class DummyRenderer(ProviderEventRecorder, AIRadioRenderMixin):
         self.tts_options: list[dict[str, Any] | None] = []
         self.weather_calls = 0
         self.fail_generation = False
+        self.generation_error: Exception = RuntimeError("llm down")
         self.fail_tts = False
         self.unavailable_tts_engines: set[str] = set()
         self.measure_calls: list[str] = []
@@ -133,7 +135,7 @@ class DummyRenderer(ProviderEventRecorder, AIRadioRenderMixin):
         await asyncio.sleep(0)
         self.llm_calls += 1
         if self.fail_generation:
-            raise RuntimeError("llm down")
+            raise self.generation_error
         self.llm_prompts.append(prompt)
         return "Good evening, it is warm out."
 
@@ -830,6 +832,21 @@ async def test_ai_and_tts_failures_count_alike(caplog: pytest.LogCaptureFixture)
     warnings = _pause_warnings(caplog)
     assert len(warnings) == 1
     assert "AI engine 'engine-x'" in warnings[0]
+
+
+async def test_a_refused_ai_query_does_not_count_towards_the_pause() -> None:
+    """A clip the text engine had no room for is skipped, which is no failure of the engine."""
+    renderer, state = _failing_dj_renderer(3)
+    renderer.fail_tts = False
+    renderer.fail_generation = True
+    renderer.generation_error = ResourceBusyError("The AI engine is busy")
+
+    await _fail_renders(renderer, "djlive_001", "djlive_001", "djlive_002", "djlive_003")
+
+    # the clip that was asked for twice was not tried again
+    assert renderer.llm_calls == 3
+    assert state.render_health.failures == 0
+    assert renderer.paused == []
 
 
 async def test_a_failed_generation_names_the_engine_it_resolved(

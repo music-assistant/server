@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from bisect import bisect_right
-from collections.abc import AsyncGenerator, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from collections.abc import AsyncGenerator, AsyncIterable, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from itertools import batched
@@ -88,7 +89,11 @@ from music_assistant.helpers.playlists import (
     media_item_to_playlist_item,
 )
 from music_assistant.helpers.provider_access import access_allows, visible_music_sources
-from music_assistant.helpers.throttle_retry import is_rate_limit_error
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    is_rate_limit_error,
+    request_priority,
+)
 from music_assistant.helpers.uri import create_uri, parse_uri
 from music_assistant.helpers.util import collect_cooperatively
 from music_assistant.models.media_capabilities import MediaCatalogMixin
@@ -153,6 +158,15 @@ def _update_stage_progress(
         return
     progress = start + int((current * (end - start)) / total)
     update_current_task_progress(min(progress, end), text)
+
+
+@dataclass(frozen=True, slots=True)
+class _PlaylistRemoval:
+    """The background task removing items from a playlist, and the items it still has to remove."""
+
+    task: BackgroundTask
+    # the position and uri of each item, as listed for whoever asked for the removal
+    items: set[tuple[int, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,8 +252,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
             self.set_access,
             required_scope=Scope.LIBRARY_WRITE,
         )
-        # library ids of the playlists a move is under way for
-        self._moving_playlists: set[str] = set()
+        # held per library playlist while its items are being moved or removed
+        self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # the latest removal of each user, by library playlist id and user id
+        self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -524,39 +540,50 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Queue removing items from a playlist.
 
+        Name the items in uris to have the removal wait its turn: it then joins the one the
+        user already has under way for the playlist, and removes those items also when their
+        positions changed in the meantime.
+
         :param db_playlist_id: Library playlist id.
         :param positions_to_remove: Provider playlist positions to remove.
-        :param uris: The uri of the item the caller sees at each position, to refuse the
-            removal when the playlist changed since it was listed.
+        :param uris: The uri of the item the caller sees at each position.
         :return: Managed background task for the requested playlist update.
-        :raises ResourceBusyError: A move or removal of the playlist is still in progress.
-        :raises InvalidDataError: An item at the positions is not the one given in uris.
+        :raises ResourceBusyError: Only without uris: a move or removal of the playlist is
+            still in progress.
+        :raises InvalidDataError: The number of uris does not match the positions, or the
+            playlist has no item at one of the positions.
         """
         playlist = await self._get_editable_library_item(db_playlist_id)
-        playlist_name = playlist.name
-        # positions only hold while nothing else changes the order, so nothing waits its turn;
-        # the queued task keeps refusing other edits until it is done
-        with self._moving_order(playlist):
-            await self._ensure_positions_hold(playlist, positions_to_remove, uris)
-            user = get_current_user()
-            user_id = user.user_id if user else None
-            return self.mass.tasks.run_background_task(
-                name=f"Remove items from playlist {playlist_name}",
-                handler=lambda: self._handle_remove_playlist_tracks(
-                    db_playlist_id, positions_to_remove, user_id
-                ),
-                translation_key="remove_playlist_tracks",
-                translation_owner=self.translation_owner,
-                translation_args=[playlist_name],
-                user_id=user.user_id if user else None,
-                metadata={
-                    "task_domain": _PLAYLIST_REMOVE_TASK_DOMAIN,
-                    "playlist_id": playlist.item_id,
-                    "playlist_name": playlist_name,
-                    "item_count": len(positions_to_remove),
-                },
-                priority=True,
-            )
+        if uris is None:
+            # positions alone only hold while nothing else changes the order
+            async with self._moving_order(playlist):
+                uris = await self._uris_at_positions(playlist, positions_to_remove)
+        elif len(uris) != len(positions_to_remove):
+            msg = "Pass one uri for each playlist position"
+            raise InvalidDataError(msg)
+        items = set(zip(positions_to_remove, uris, strict=True))
+        user = get_current_user()
+        user_id = user.user_id if user else None
+        removal = self._removals.get((playlist.item_id, user_id))
+        if removal and removal.task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            removal.items.update(items)
+            return removal.task
+        task = self.mass.tasks.run_background_task(
+            name=f"Remove items from playlist {playlist.name}",
+            handler=lambda: self._handle_remove_playlist_tracks(playlist.item_id, items, user_id),
+            translation_key="remove_playlist_tracks",
+            translation_owner=self.translation_owner,
+            translation_args=[playlist.name],
+            user_id=user_id,
+            metadata={
+                "task_domain": _PLAYLIST_REMOVE_TASK_DOMAIN,
+                "playlist_id": playlist.item_id,
+                "playlist_name": playlist.name,
+            },
+            priority=True,
+        )
+        self._removals[playlist.item_id, user_id] = _PlaylistRemoval(task, items)
+        return task
 
     async def move_playlist_track(
         self,
@@ -586,7 +613,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             raise InvalidDataError(msg)
         if from_position == to_position:
             return
-        with self._moving_order(playlist):
+        async with self._moving_order(playlist):
             await self._ensure_positions_hold(
                 playlist, (from_position,), None if uri is None else [uri]
             )
@@ -636,7 +663,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             range(to_position, to_position + len(selected))
         ):
             return
-        with self._moving_order(playlist):
+        async with self._moving_order(playlist):
             await self._ensure_positions_hold(playlist, positions, uris)
             try:
                 await provider.move_playlist_tracks(playlist_prov_item_id, selected, to_position)
@@ -2406,13 +2433,34 @@ class PlaylistController(MediaControllerBase[Playlist]):
         return cls._migration_track_label(item) if isinstance(item, Track) else item.name
 
     async def _handle_remove_playlist_tracks(
-        self, db_playlist_id: str | int, positions_to_remove: tuple[int, ...], user_id: str | None
+        self, db_playlist_id: str, items: set[tuple[int, str]], user_id: str | None
     ) -> None:
-        """Handle removing playlist items inside a managed task."""
-        set_current_user(await self._task_user(user_id))
-        db_id = int(db_playlist_id)  # ensure integer
+        """
+        Handle removing playlist items inside a managed task.
+
+        :param db_playlist_id: Library playlist id.
+        :param items: The position and uri of each item to remove, as listed for the user.
+            Items added while the task runs are removed too; those handled are taken out.
+        :param user_id: Id of the user that asked for the removal, None for an internal caller.
+        """
+        # the user is waiting for this, unlike for most other work done in a task
+        with request_priority(RequestPriority.NORMAL):
+            while items:
+                async with self._order_locks[db_playlist_id]:
+                    # the account may have changed while the removal waited its turn
+                    set_current_user(await self._task_user(user_id))
+                    await self._remove_listed_items(db_playlist_id, items)
+
+    async def _remove_listed_items(self, db_playlist_id: str, items: set[tuple[int, str]]) -> None:
+        """
+        Remove the given items from a playlist, and take them out of the set once that is done.
+
+        :param db_playlist_id: Library playlist id.
+        :param items: The position and uri of each item to remove, as listed for the user. One
+            added while the removal runs stays in the set, at its position after the removal.
+        """
         # the task may run well after it was queued, so the right to edit is checked again
-        playlist = await self._get_editable_library_item(db_id)
+        playlist = await self._get_editable_library_item(db_playlist_id)
         if not playlist.is_editable:
             msg = f"Playlist {playlist.name} is not editable"
             raise InvalidDataError(msg)
@@ -2424,11 +2472,72 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if ProviderFeature.PLAYLIST_TRACKS_EDIT not in provider.supported_features:
             msg = f"Provider {provider.name} does not support editing playlists"
             raise InvalidDataError(msg)
+        # more items may be added to the set from here on, those are for the next round
+        wanted = set(items)
+        # a page that can not be read ends the removal here, before an item on it counts as gone
+        positions = await self._current_positions(
+            self.iter_tracks(playlist.item_id, "library", force_refresh=True), wanted
+        )
+        if missing := len(wanted) - len(positions):
+            report_current_task_failure(
+                f"{missing} of the items to remove are no longer in playlist {playlist.name}"
+            )
         try:
-            await provider.remove_playlist_tracks(playlist_prov_item_id, positions_to_remove)
+            if positions:
+                await provider.remove_playlist_tracks(playlist_prov_item_id, positions)
         finally:
             # a removal that fails or is cancelled part way can leave some of the items removed
             await self._after_tracks_change(playlist, provider, playlist_prov_item_id)
+        # what was added in the meantime was listed with the items that are gone now still in it
+        gone = sorted(position for position, _ in wanted)
+        added = items - wanted
+        items.clear()
+        items.update((position - bisect_left(gone, position), uri) for position, uri in added)
+
+    @staticmethod
+    async def _current_positions(
+        listed: AsyncIterable[PlaylistPlayableItem], wanted: set[tuple[int, str]]
+    ) -> tuple[int, ...]:
+        """
+        Return the positions at which a playlist holds the given items now, lowest first.
+
+        An item that is no longer in the playlist is left out.
+
+        :param listed: All items of the playlist as it is now.
+        :param wanted: The position and uri of each item, as listed earlier.
+        """
+        positions_by_uri: defaultdict[str | None, list[int]] = defaultdict(list)
+        async for item in listed:
+            if item.position is not None:
+                positions_by_uri[item.uri].append(item.position)
+            await asyncio.sleep(0)  # yield to eventloop
+        current: list[int] = []
+        for position, uri in sorted(wanted):
+            if not (candidates := positions_by_uri[uri]):
+                continue
+            # a song can be in the playlist more than once
+            _, nearest = min((abs(now - position), now) for now in candidates)
+            candidates.remove(nearest)
+            current.append(nearest)
+        return tuple(sorted(current))
+
+    async def _uris_at_positions(self, playlist: Playlist, positions: Sequence[int]) -> list[str]:
+        """
+        Return the uri of the item a playlist lists at each of the given positions.
+
+        :param playlist: The library playlist.
+        :param positions: The positions to look up, 1-based.
+        :raises InvalidDataError: The playlist has no item at one of the positions.
+        """
+        listed: dict[int | None, str | None] = {}
+        for item in await self.tracks(playlist.item_id, "library", limit=0):
+            listed[item.position] = item.uri
+            await asyncio.sleep(0)  # yield to eventloop
+        uris = [uri for position in positions if (uri := listed.get(position))]
+        if len(uris) != len(positions):
+            msg = f"Playlist {playlist.name} has no item at one of the given positions"
+            raise InvalidDataError(msg)
+        return uris
 
     async def _get_reorderable_playlist(
         self, db_playlist_id: str | int
@@ -2460,9 +2569,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param playlist: Library playlist about to be moved or removed from.
         :raises ResourceBusyError: A move or removal of the playlist is still in progress.
         """
-        if playlist.item_id in self._moving_playlists:
-            msg = f"Playlist {playlist.name} is still being reordered, try again once it is done"
-            raise ResourceBusyError(msg)
         for task in self.mass.tasks.list_tasks_for_user(None):
             if (
                 task.metadata.get("task_domain") == _PLAYLIST_REMOVE_TASK_DOMAIN
@@ -2474,6 +2580,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                     "try again once it is done"
                 )
                 raise ResourceBusyError(msg)
+        if self._order_locks[playlist.item_id].locked():
+            msg = f"Playlist {playlist.name} is still being reordered, try again once it is done"
+            raise ResourceBusyError(msg)
 
     async def _ensure_positions_hold(
         self, playlist: Playlist, positions: Sequence[int], uris: Sequence[str] | None
@@ -2502,20 +2611,17 @@ class PlaylistController(MediaControllerBase[Playlist]):
             msg = f"Playlist {playlist.name} changed since it was listed"
             raise InvalidDataError(msg, translation_key="playlist_changed")
 
-    @contextmanager
-    def _moving_order(self, playlist: Playlist) -> Iterator[None]:
+    @asynccontextmanager
+    async def _moving_order(self, playlist: Playlist) -> AsyncGenerator[None]:
         """
-        Hold the playlist for a move, refusing other moves and removals until it is done.
+        Hold the order of a playlist: until it is let go moves are refused and removals wait.
 
-        :param playlist: Library playlist about to be moved.
+        :param playlist: Library playlist whose order has to stay as it is.
         :raises ResourceBusyError: A move or removal of the playlist is still in progress.
         """
         self._ensure_order_idle(playlist)
-        self._moving_playlists.add(playlist.item_id)
-        try:
+        async with self._order_locks[playlist.item_id]:
             yield
-        finally:
-            self._moving_playlists.discard(playlist.item_id)
 
     async def _refresh_provider_playlist_tracks(
         self, prov_playlist_id: str, provider_instance_id: str

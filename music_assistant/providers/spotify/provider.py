@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 
@@ -119,6 +120,8 @@ from .constants import (
     PLAYING_ELSEWHERE_TAKE_OVER,
     PLAYING_ELSEWHERE_TIMEOUT,
     PLAYLIST_ITEM_TYPES,
+    PLAYLIST_PAGE_SIZE,
+    PLAYLIST_REMOVE_LIMIT,
     SOLOIST_DATA_DIR_NAME,
     SOLOIST_DEVICE_NAME,
 )
@@ -1016,7 +1019,7 @@ class SpotifyProvider(MusicProvider):
             await self.get_playlist(prov_playlist_id)
             use_global = await self._playlist_requires_global_token(prov_playlist_id)
 
-        page_size = 50
+        page_size = PLAYLIST_PAGE_SIZE
         offset = page * page_size
         known_global = use_global
         spotify_result: dict[str, Any] = {}
@@ -1185,27 +1188,33 @@ class SpotifyProvider(MusicProvider):
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
     ) -> None:
         """Remove track(s) from playlist."""
-        track_uris = []
-        for pos in positions_to_remove:
-            uri = f"playlists/{prov_playlist_id}/items"
+        endpoint = f"playlists/{prov_playlist_id}/items"
+        track_uris: list[dict[str, str]] = []
+        remaining = sorted(positions_to_remove)
+        while remaining:
+            # look up the positions that fit on one page of the playlist in one request
+            first = remaining[0]
+            page = [pos for pos in remaining if pos < first + PLAYLIST_PAGE_SIZE]
+            remaining = remaining[len(page) :]
             # With a market Spotify replaces a track that is unavailable there by a playable
             # copy, and silently ignores a removal that names the copy.
             spotify_result = await self._get_data(
-                uri,
-                limit=1,
-                offset=pos - 1,
+                endpoint,
+                limit=page[-1] - first + 1,
+                offset=first - 1,
                 additional_types=PLAYLIST_ITEM_TYPES,
                 market=None,
                 country=None,
             )
-            for item in spotify_result["items"]:
+            wanted = {pos - first for pos in page}
+            for index, item in enumerate(spotify_result["items"]):
                 item_data = item and (item.get("item") or item.get("track"))
-                if not (item_data and item_data.get("id")):
+                if index not in wanted or not (item_data and item_data.get("id")):
                     continue
                 item_type = "episode" if item_data.get("type") == "episode" else "track"
                 track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
-        data = {"items": track_uris}
-        await self._delete_data(f"playlists/{prov_playlist_id}/items", data=data)
+        for batch in batched(track_uris, PLAYLIST_REMOVE_LIMIT, strict=False):
+            await self._delete_data(endpoint, data={"items": list(batch)})
 
     async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
         """Drop the kept pages of a playlist, so the next read fetches them anew."""
@@ -2019,13 +2028,11 @@ class SpotifyProvider(MusicProvider):
         self, prov_playlist_id: str, use_global_session: bool
     ) -> dict[str, Any]:
         """
-        Return the current snapshot id and item total of a Spotify playlist.
-
-        The snapshot id changes on every edit of the playlist.
+        Return the page cache checksum and item total of a Spotify playlist as it is now.
 
         :param prov_playlist_id: The Spotify playlist ID.
         :param use_global_session: Whether the global Spotify session is required.
-        :returns: A dict with the snapshot id as ``checksum`` and the item ``total``.
+        :returns: A dict with the page cache ``checksum`` and the item ``total``.
         :raises MediaNotFoundError: If the developer session may not read the playlist's items.
         """
         playlist = await self._get_data(
@@ -2040,10 +2047,9 @@ class SpotifyProvider(MusicProvider):
             raise MediaNotFoundError(
                 f"Items of playlist {prov_playlist_id} need the global session"
             )
-        return {
-            "checksum": playlist.get("snapshot_id"),
-            "total": (items or {}).get("total", 0),
-        }
+        total = (items or {}).get("total", 0)
+        # the snapshot id changes up to a minute after an edit, the total along with the items
+        return {"checksum": f"{playlist.get('snapshot_id')}.{total}", "total": total}
 
     async def _playlist_requires_global_token(self, prov_playlist_id: str) -> bool:
         """

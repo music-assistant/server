@@ -4,11 +4,26 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import ANY
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import EventType, IdentifierType, PlaybackState, QueueOption
+from music_assistant_models.audio_processing import (
+    AudioDSPDetails,
+    AudioOutputDetails,
+    AudioQueueProcessing,
+)
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    EventType,
+    IdentifierType,
+    PlaybackState,
+    QueueOption,
+)
+from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player_queue import PlayLogEntry
+
+from music_assistant.controllers.streams.audio_processing import AudioOutputPlan
 
 from .harness import TEST_TRACK_URI, Event, FakeProtocol, Scenario, VisiblePlayer
 
@@ -413,3 +428,100 @@ async def test_a_pause_is_not_counted_for_a_device_that_returns_without_a_positi
 
     assert queue.current_index == 0
     assert queue.corrected_elapsed_time == pytest.approx(55, abs=2)
+
+
+@pytest.mark.parametrize(
+    ("provider_reloads", "fetches", "kept"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+    ids=["provider_reloads", "provider_reloads_without_a_stream", "device_lost"],
+)
+async def test_audio_is_kept_only_for_a_device_that_still_fetches_it(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_reloads: bool,
+    fetches: bool,
+    kept: bool,
+) -> None:
+    """The audio of a queue outlives a detach only if its device still fetches it."""
+    hass_players = await scenario.add_provider("hass_players")
+    satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(satellite)
+    player_id = scenario.single_player(satellite).player_id
+    await scenario.play(player_id)
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    streamdetails = queue.current_item.streamdetails
+    assert streamdetails is not None
+    # no audio is streamed here
+    streamdetails.buffer = audio_buffer = MagicMock(clear=AsyncMock())
+    requested = {queue.current_item.queue_item_id} if fetches else set()
+    monkeypatch.setattr(
+        scenario.mass.streams, "requested_item_ids", lambda _queue_id, _session_id: requested
+    )
+
+    if provider_reloads:
+        await scenario.reload_provider(hass_players)
+    else:
+        await scenario.unregister(satellite)
+    await scenario.idle()
+
+    assert (streamdetails.buffer is audio_buffer) is kept
+    assert audio_buffer.clear.await_count == (0 if kept else 1)
+
+
+@pytest.mark.parametrize("fetches", [True, False], ids=["still_fetches", "fetches_nothing"])
+async def test_the_processing_details_of_a_queue_go_with_its_audio(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, fetches: bool
+) -> None:
+    """A stream that plays on while its provider reloads keeps its processing details up to date."""
+    hass_players = await scenario.add_provider("hass_players")
+    satellite = hass_players.protocol("media_player.kitchen", "Kitchen", identifiers=KITCHEN)
+    await scenario.register(satellite)
+    player_id = scenario.single_player(satellite).player_id
+    await scenario.play(player_id)
+    queue = scenario.queue(player_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    item_id = queue.current_item.queue_item_id
+    streamdetails = queue.current_item.streamdetails
+    assert streamdetails is not None
+    session_id = scenario.mass.player_queues.queue_data(queue.queue_id).session_id
+    assert session_id is not None
+    requested = {item_id} if fetches else set()
+    monkeypatch.setattr(
+        scenario.mass.streams, "requested_item_ids", lambda _queue_id, _session_id: requested
+    )
+    # no audio is streamed here: these are the details a flow stream reports
+    audio_processing = scenario.mass.streams.audio_processing
+    pcm_format = AudioFormat(content_type=ContentType.PCM_S16LE)
+    audio_processing.update_item_context(
+        queue.queue_id, session_id, item_id, AudioQueueProcessing(pcm_format=pcm_format)
+    )
+    audio_processing.update_output(
+        player_id,
+        AudioOutputPlan([], AudioOutputDetails(dsp=AudioDSPDetails()), pcm_format),
+        queue_id=queue.queue_id,
+        session_id=session_id,
+    )
+    assert streamdetails.audio_processing is not None
+
+    await scenario.reload_provider(hass_players)
+    await scenario.idle()
+
+    assert (streamdetails.audio_processing is not None) is fetches
+    audio_processing.update_item_context(
+        queue.queue_id,
+        session_id,
+        item_id,
+        AudioQueueProcessing(
+            pcm_format=pcm_format, crossfade_mode=CrossfadeMode.STANDARD_CROSSFADE
+        ),
+    )
+    if fetches:
+        details = streamdetails.audio_processing
+        assert details is not None
+        assert details.queue_processing is not None
+        assert details.queue_processing.crossfade_mode == CrossfadeMode.STANDARD_CROSSFADE
+    else:
+        assert streamdetails.audio_processing is None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import random
 import re
@@ -12,7 +11,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import AlbumType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, MusicAssistantError
 from music_assistant_models.media_items import Album
 
 from music_assistant.helpers.json import (
@@ -322,9 +321,10 @@ class TriviaQuizType(QuizType):
         engine = await self._require_ai_engine()
         for _attempt in range(AI_GENERATION_ATTEMPTS):
             try:
-                async with asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS):
-                    response = await engine.provider.ai_query(prompt, engine_id=engine.id)
-            except Exception as err:  # noqa: BLE001 - AI provider code, any failure is retried
+                response = await self.mass.ai.query_text_engine(
+                    prompt, timeout=AI_QUERY_TIMEOUT_SECONDS, engine=engine
+                )
+            except MusicAssistantError as err:
                 LOGGER.debug(
                     "Trivia generation failed via %s (%s)",
                     engine.uid,
