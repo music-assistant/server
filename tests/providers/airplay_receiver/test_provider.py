@@ -556,10 +556,13 @@ async def test_runner_exit_retries_before_the_restart_budget_is_spent() -> None:
     daemon.started = asyncio.Event()
     daemon.started.set()
     daemon.runner_error_count = 0
+    daemon.client_connected = True
 
     prov._handle_runner_exit(daemon)
 
     assert daemon.runner_error_count == 1
+    # the exit ended the client's session without shairport-sync telling so
+    assert not daemon.client_connected
     mocks.mass.call_later.assert_called_once_with(2, prov._setup_shairport_daemon, daemon)
 
 
@@ -1792,18 +1795,24 @@ async def test_airplay2_falls_back_without_nqptp_compat() -> None:
 
 
 async def test_an_airplay_2_session_pins_the_timeline_rate() -> None:
-    """The PTP daemon restarts on a new rate, so it waits while an AirPlay 2 client streams."""
+    """The PTP daemon restarts on a new rate, so it waits for the end of an AirPlay 2 session."""
     enabled, prov, _ = await _enable(ShairportSyncCapabilities(True, True))
     assert enabled
     clock: TimelineClock = prov.mass.timeline_clock
-    classic = MagicMock(smi_name="", client_active=True)
-    airplay2 = MagicMock(smi_name="/ma-0123456789ab", client_active=False)
+    classic = MagicMock(smi_name="", client_connected=True)
+    airplay2 = MagicMock(
+        smi_name="/ma-0123456789ab", client_connected=False, client_active=False, stop_called=False
+    )
     prov._daemons = {"p1": classic, "p2": airplay2}
 
     pinned = [clock.rate_pinned]
-    airplay2.client_active = True
+    prov._on_metadata_update(airplay2, {"client_connected": True})
+    # also while the client is paused, which ends the active state of the receiver
     pinned.append(clock.rate_pinned)
-    assert pinned == [False, True]
+    prov._on_metadata_update(airplay2, {"client_connected": False})
+    pinned.append(clock.rate_pinned)
+    assert pinned == [False, True, False]
+    prov._on_metadata_update(airplay2, {"client_connected": True})
 
     # an unloaded receiver no longer holds the rate back, nor the daemon
     prov._unsubscribe = None
