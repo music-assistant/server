@@ -33,7 +33,8 @@ A track whose file is not found when it plays is marked unavailable. The next sy
 file marks it available again, also when the file itself did not change.
 
 A `.lrc` file with the same name as a music file gives the track its synced lyrics, ahead of
-synced lyrics in the tags. Adding, changing or removing one reads its track again.
+synced lyrics in the tags. When it carries enhanced LRC word timings (`<mm:ss.xx>` inline tags),
+those become word-by-word lyrics too. Adding, changing or removing one reads its track again.
 
 ## When tags are missing
 

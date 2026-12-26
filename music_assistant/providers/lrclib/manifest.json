@@ -5,7 +5,9 @@
   "name": "LRCLIB",
   "description": "Primary lyrics provider, delivering synced and unsynced lyrics from the LrcLib database.",
   "codeowners": ["@music-assistant"],
-  "requirements": [],
+  "requirements": [
+    "PyYAML==6.0.5"
+  ],
   "documentation": "https://music-assistant.io/metadata/lyrics/",
   "multi_instance": false,
   "builtin": true,

@@ -29,7 +29,13 @@ from music_assistant_models.enums import (
     SortField,
 )
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
-from music_assistant_models.media_items import Album, Artist, BrowseFolder, MediaItemMetadata, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    BrowseFolder,
+    MediaItemMetadata,
+    Track,
+)
 
 from music_assistant.constants import (
     CONF_LANGUAGE,
@@ -53,7 +59,11 @@ from music_assistant.controllers.tasks.context import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.images import cleanup_thumb_cache
-from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
+from music_assistant.helpers.lyrics import (
+    TrackLyrics,
+    extract_lrc_lyrics,
+    normalize_lrc_lyrics,
+)
 from music_assistant.helpers.throttle_retry import Throttler
 from music_assistant.helpers.util import try_parse_int
 from music_assistant.models.core_controller import CoreController
@@ -472,16 +482,20 @@ class MetaDataController(
     async def get_track_lyrics(
         self,
         track: Track,
-    ) -> tuple[str | None, str | None]:
+    ) -> TrackLyrics:
         """
         Get lyrics for given track from metadata providers.
 
-        Returns a tuple of (lyrics, lrc_lyrics) if found.
+        Returns the plain, line-synced and word-level lyrics that were found.
         """
-        lyrics, lrc_lyrics = await self._get_track_lyrics(track)
+        lyrics = await self._get_track_lyrics(track)
         # on-demand lookups are not stored in the library db, so normalize on the way out
         # promoting LRC formatted text stored in the plain lyrics tag
-        return lyrics, normalize_lrc_lyrics(lrc_lyrics or extract_lrc_lyrics(lyrics))
+        return TrackLyrics(
+            plain=lyrics.plain,
+            lrc=normalize_lrc_lyrics(lyrics.lrc or extract_lrc_lyrics(lyrics.plain)),
+            word=lyrics.word,
+        )
 
     async def get_diagnostics(self) -> dict[str, SerializableType] | None:
         """Return diagnostics info for this controller to include in diagnostics reports."""
@@ -500,10 +514,10 @@ class MetaDataController(
     async def _get_track_lyrics(
         self,
         track: Track,
-    ) -> tuple[str | None, str | None]:
-        """Look up (lyrics, lrc_lyrics) for the given track."""
-        has_lrc, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-        if has_lrc:
+    ) -> TrackLyrics:
+        """Look up plain, line-synced and word-level lyrics for the given track."""
+        has_timed, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+        if has_timed:
             return lyrics
 
         if track.provider == "library":
@@ -512,8 +526,8 @@ class MetaDataController(
             track = await self.mass.music.tracks.get(
                 track.item_id, "library", allow_update_metadata=False
             )
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
-            if lyrics[0] or lyrics[1]:
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
+            if lyrics.plain or lyrics.lrc or lyrics.word:
                 for mapping in track.provider_mappings:
                     source = self.mass.get_provider(
                         mapping.provider_instance, provider_type=MusicProvider
@@ -522,7 +536,7 @@ class MetaDataController(
                         return lyrics
             with system_auth_context():
                 await self._update_track_metadata(track, force_refresh=False)
-            _, lyrics = self._select_track_lyrics(track.metadata, (None, None))
+            _, lyrics = self._select_track_lyrics(track.metadata, TrackLyrics())
             return lyrics
 
         # prefer lyrics from the track's own provider
@@ -542,8 +556,8 @@ class MetaDataController(
             full_track = await self.mass.music.tracks.get_provider_item(
                 track.item_id, track.provider
             )
-            has_lrc, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
-            if has_lrc or (not track_provider.is_streaming_provider and lyrics[0]):
+            has_timed, lyrics = self._select_track_lyrics(full_track.metadata, lyrics)
+            if has_timed or (not track_provider.is_streaming_provider and lyrics.plain):
                 return lyrics
 
         # fallback to other metadata providers
@@ -564,8 +578,8 @@ class MetaDataController(
                     exc_info=err if self.logger.isEnabledFor(10) else None,
                 )
                 continue
-            has_lrc, lyrics = self._select_track_lyrics(metadata, lyrics)
-            if has_lrc:
+            has_timed, lyrics = self._select_track_lyrics(metadata, lyrics)
+            if has_timed:
                 return lyrics
         return lyrics
 
@@ -1080,14 +1094,17 @@ class MetaDataController(
     @staticmethod
     def _select_track_lyrics(
         candidate: MediaItemMetadata | None,
-        fallback: tuple[str | None, str | None],
-    ) -> tuple[bool, tuple[str | None, str | None]]:
-        """Select the first plain lyrics and report whether synchronized lyrics were found."""
+        fallback: TrackLyrics,
+    ) -> tuple[bool, TrackLyrics]:
+        """Select the first lyrics and report whether timed lyrics were found."""
         if candidate is None:
             return False, fallback
-        lyrics = fallback[0] or candidate.lyrics or None
-        lrc_lyrics = candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics)
-        return bool(lrc_lyrics), (lyrics, lrc_lyrics)
+        lyrics = TrackLyrics(
+            plain=fallback.plain or candidate.lyrics or None,
+            lrc=candidate.lrc_lyrics or extract_lrc_lyrics(candidate.lyrics) or fallback.lrc,
+            word=candidate.word_lyrics or fallback.word,
+        )
+        return lyrics.has_timed, lyrics
 
 
 def _missing_metadata_query(table: str, *, description: bool = False) -> str:

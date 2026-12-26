@@ -29,6 +29,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import (
     AudioFormat,
+    MediaItemLyrics,
     ProviderMapping,
     SoundEffect,
     Track,
@@ -1609,7 +1610,11 @@ def _attach_post(
     next_item: QueueItem | None,
     *,
     analysis_onset: float | None = None,
-    lyrics: tuple[str | None, str | None] = (None, None),
+    lyrics: tuple[str | None, str | None, list[MediaItemLyrics] | None] = (
+        None,
+        None,
+        None,
+    ),
     flow_mode: bool = True,
     protocol: PlayerProtocol | None = None,
     load_next: QueueItem | Exception | None = None,
@@ -1786,7 +1791,7 @@ async def test_synced_lyrics_time_the_post_when_the_analysis_has_nothing() -> No
     clip = _posting_clip_item()
     _attach_queue(renderer, [clip])
     _, get_track_lyrics = _attach_post(
-        renderer, _track_item(), lyrics=(None, "[00:04.00]Hello there")
+        renderer, _track_item(), lyrics=(None, "[00:04.00]Hello there", None)
     )
 
     streamdetails = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
@@ -1873,7 +1878,7 @@ async def test_a_repeated_resolve_does_not_look_the_lyrics_up_again() -> None:
     clip = _posting_clip_item()
     _attach_queue(renderer, [clip])
     _, get_track_lyrics = _attach_post(
-        renderer, _track_item(), lyrics=(None, "[00:04.00]Hello there")
+        renderer, _track_item(), lyrics=(None, "[00:04.00]Hello there", None)
     )
 
     first = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
@@ -1981,19 +1986,19 @@ async def test_a_post_follows_the_playback_method_of_the_player(
     ("next_item", "analysis_onset", "lyrics", "clip_seconds"),
     [
         # no next track
-        (None, None, (None, None), 9),
+        (None, None, (None, None, None), 9),
         # no vocal onset anywhere
-        (_track_item(), None, ("plain words", None), 9),
+        (_track_item(), None, ("plain words", None, None), 9),
         # the vocal enters too early for the intro to carry anything
-        (_track_item(), 1.5, (None, None), 9),
+        (_track_item(), 1.5, (None, None, None), 9),
         # the break is too short to keep a head and still carry over
-        (_track_item(), 6.0, (None, None), 2),
+        (_track_item(), 6.0, (None, None, None), 2),
     ],
 )
 async def test_a_post_is_skipped_when_it_cannot_carry_over(
     next_item: QueueItem | None,
     analysis_onset: float | None,
-    lyrics: tuple[str | None, str | None],
+    lyrics: tuple[str | None, str | None, list[MediaItemLyrics] | None],
     clip_seconds: int,
 ) -> None:
     """A clip that cannot carry over the next track declares no overlap."""

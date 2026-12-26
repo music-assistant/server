@@ -273,6 +273,38 @@ def _get_type_schema(  # noqa: C901, PLR0911, PLR0912, PLR0915
             }
         return {"type": "object", "additionalProperties": True}
 
+    # Handle NamedTuple classes: they serialize as positional arrays, not objects.
+    if (
+        inspect.isclass(type_hint)
+        and issubclass(type_hint, tuple)
+        and hasattr(type_hint, "_fields")
+    ):
+        try:
+            field_types = get_type_hints(type_hint)
+        except Exception:  # noqa: BLE001 - evaluating annotations can raise anything
+            field_types = getattr(type_hint, "__annotations__", {})
+        item_schemas: list[dict[str, Any]] = []
+        for field_name in type_hint._fields:
+            field_schema = _get_type_schema(field_types[field_name], definitions)
+            if field_schema not in item_schemas:
+                item_schemas.append(field_schema)
+        if not item_schemas:
+            items: dict[str, Any] = {}
+        elif len(item_schemas) == 1:
+            items = item_schemas[0]
+        else:
+            # anyOf avoids rejecting a null that fits multiple nullable fields.
+            items = {"anyOf": item_schemas}
+        type_name = getattr(type_hint, "__name__", str(type_hint))
+        if type_name not in definitions:
+            definitions[type_name] = {
+                "type": "array",
+                "items": items,
+                "minItems": len(type_hint._fields),
+                "maxItems": len(type_hint._fields),
+            }
+        return {"$ref": f"#/components/schemas/{type_name}"}
+
     # Handle Enum types - add them to definitions as explorable objects
     if inspect.isclass(type_hint) and issubclass(type_hint, Enum):
         enum_name = type_hint.__name__

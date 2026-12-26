@@ -11,8 +11,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientConnectorCertificateError, ClientConnectorSSLError
+from libopensonic import Extensions as OpenSubsonicExtensions
 from libopensonic.errors import DataNotFoundError, SonicError
-from libopensonic.media import PodcastChannel
+from libopensonic.media import OpenSubsonicExtension, PodcastChannel, StructuredLyrics
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError, MusicAssistantError
 
@@ -400,6 +401,130 @@ async def test_get_resume_position_no_bookmark_returns_zero(
     assert not fully_played
     assert position == 0
     assert created is None
+
+
+# ---------------------------------------------------------------------------
+# get_track_lyrics
+# ---------------------------------------------------------------------------
+
+
+def _structured_lyrics(
+    *,
+    kind: str,
+    synced: bool,
+    text: str,
+    start_ms: int | None = None,
+    cues: bool = False,
+) -> StructuredLyrics:
+    """Return a structured lyrics row for provider tests."""
+    line: dict[str, Any] = {"value": text}
+    if synced and start_ms is not None:
+        line["start"] = start_ms
+    data: dict[str, Any] = {
+        "lang": "en",
+        "synced": synced,
+        "kind": kind,
+        "line": [line],
+    }
+    if cues and start_ms is not None:
+        data["cueLine"] = [
+            {
+                "index": 0,
+                "start": start_ms,
+                "end": start_ms + 1000,
+                "value": text,
+                "cue": [
+                    {
+                        "start": start_ms,
+                        "end": start_ms + 1000,
+                        "byteStart": 0,
+                        "byteEnd": len(text.encode()) - 1,
+                        "value": text,
+                    }
+                ],
+            }
+        ]
+    return StructuredLyrics.from_dict(data)
+
+
+def test_lyrics_extension_enables_enhanced_only_for_version_2(
+    provider: OpenSonicProvider,
+) -> None:
+    """Word timings are requested only from servers offering songLyrics v2."""
+    provider._apply_extensions(
+        [
+            OpenSubsonicExtension.from_dict(
+                {"name": OpenSubsonicExtensions.SONG_LYRICS, "versions": [1]}
+            )
+        ]
+    )
+    assert provider._id_lyrics is True
+    assert provider._id_lyrics_enhanced is False
+
+    provider._apply_extensions(
+        [
+            OpenSubsonicExtension.from_dict(
+                {"name": OpenSubsonicExtensions.SONG_LYRICS, "versions": [1, 2]}
+            )
+        ]
+    )
+    assert provider._id_lyrics_enhanced is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("synced", "expected_lrc", "expected_plain"),
+    [
+        (True, "[00:02.00]Main line", None),
+        (False, None, "Main line"),
+    ],
+)
+async def test_get_track_lyrics_selects_main_and_returns_word_timings(
+    provider: OpenSonicProvider,
+    synced: bool,
+    expected_lrc: str | None,
+    expected_plain: str | None,
+) -> None:
+    """The main lyrics are chosen over a translation and returned with word cues."""
+    provider._id_lyrics = True
+    provider._id_lyrics_enhanced = True
+    translation = _structured_lyrics(
+        kind="translation", synced=True, text="Hauptzeile", start_ms=2000
+    )
+    main = _structured_lyrics(
+        kind="main", synced=synced, text="Main line", start_ms=2000, cues=True
+    )
+    provider.conn = Mock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock(return_value=[translation, main])
+
+    result = await provider.get_track_lyrics(_make_sonic_item(item_id="tr-1"))
+
+    provider.conn.get_lyrics_by_song_id.assert_awaited_once_with("tr-1", enhanced=True)
+    assert result is not None
+    assert result.plain == expected_plain
+    assert result.lrc == expected_lrc
+    assert result.word is not None
+    assert len(result.word) == 1
+    line = result.word[0].lines[0]
+    assert line.text == "Main line"
+    assert line.start == 2.0
+    assert line.words is not None
+    assert (line.words[0].start, line.words[0].end) == (2.0, 3.0)
+
+
+@pytest.mark.asyncio
+async def test_get_track_lyrics_does_not_request_word_timings_without_v2(
+    provider: OpenSonicProvider,
+) -> None:
+    """A version 1 lyrics server is queried without the enhanced parameter."""
+    provider._id_lyrics = True
+    provider._id_lyrics_enhanced = False
+    provider.conn = Mock()
+    provider.conn.get_lyrics_by_song_id = AsyncMock(return_value=[])
+
+    assert await provider.get_track_lyrics(_make_sonic_item(item_id="tr-1")) is None
+
+    provider.conn.get_lyrics_by_song_id.assert_awaited_once_with("tr-1", enhanced=False)
 
 
 # ---------------------------------------------------------------------------

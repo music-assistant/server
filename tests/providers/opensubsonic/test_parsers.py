@@ -21,6 +21,7 @@ from libopensonic.media import (
 )
 from libopensonic.media.media_types import InternetRadioStation
 
+from music_assistant.helpers.lyrics import TrackLyrics
 from music_assistant.providers.opensubsonic.parsers import (
     parse_album,
     parse_artist,
@@ -30,6 +31,7 @@ from music_assistant.providers.opensubsonic.parsers import (
     parse_radio,
     parse_structured_lyrics,
     parse_track,
+    parse_word_lyrics,
 )
 
 if TYPE_CHECKING:
@@ -197,7 +199,9 @@ async def test_lyrics(example: pathlib.Path, snapshot: SnapshotAssertion) -> Non
     async with aiofiles.open(example_track, encoding="utf-8") as fp:
         track = Child.from_json(await fp.read())
 
-    parsed = parse_track(_LOGGER, "xx-instance-id-xx", track, None, (lyrics.value, False)).to_dict()
+    parsed = parse_track(
+        _LOGGER, "xx-instance-id-xx", track, None, TrackLyrics(plain=lyrics.value)
+    ).to_dict()
     parsed["external_ids"].sort()
     parsed["metadata"]["genres"].sort()
     parsed["metadata"]["performers"].sort()
@@ -227,3 +231,242 @@ async def test_parse_track_with_bracketed_album_name() -> None:
 
     assert (album.name, album.version) == ("[Unknown Album]", "")
     assert (track.name, track.version) == ('"polar expedition"', "")
+
+
+def test_parse_word_lyrics() -> None:
+    """Test that cues become word-level lyrics with their agent and timing."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "kind": "main",
+            "agents": [{"id": "lead", "role": "main"}],
+            "line": [{"start": 18890, "value": "We're no strangers to love"}],
+            "cueLine": [
+                {
+                    "index": 0,
+                    "start": 18890,
+                    "end": 22820,
+                    "agentId": "lead",
+                    "value": "We're no strangers to love",
+                    "cue": [
+                        {
+                            "start": 18890,
+                            "end": 19250,
+                            "byteStart": 0,
+                            "byteEnd": 5,
+                            "value": "We're ",
+                        },
+                        {
+                            "start": 19250,
+                            "end": 22820,
+                            "byteStart": 6,
+                            "byteEnd": 27,
+                            "value": "no strangers to love",
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+    document = parse_word_lyrics(lyrics)
+
+    assert document is not None
+    assert document.kind == "main"
+    assert document.language == "en"
+    assert document.agents is not None
+    assert document.agents[0].id == "lead"
+    line = document.lines[0]
+    assert line.start == 18.89
+    assert line.end == 22.82
+    assert line.agent_id == "lead"
+    assert line.words is not None
+    assert [word.text for word in line.words] == ["We're ", "no strangers to love"]
+    assert [word.start for word in line.words] == [18.89, 19.25]
+    assert "".join(word.text for word in line.words) == line.text
+
+
+def test_parse_word_lyrics_without_cues() -> None:
+    """Test that line-only lyrics do not become a word-level document."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "line": [{"start": 1000, "value": "line"}],
+        }
+    )
+    assert parse_word_lyrics(lyrics) is None
+
+
+def test_parse_word_lyrics_applies_positive_offset_sooner() -> None:
+    """Test that a positive OpenSubsonic offset moves word timing earlier."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "offset": 500,
+            "line": [{"start": 1000, "end": 2000, "value": "hello"}],
+            "cueLine": [
+                {
+                    "index": 0,
+                    "start": 1000,
+                    "end": 2000,
+                    "value": "hello",
+                    "cue": [
+                        {
+                            "start": 1000,
+                            "end": 2000,
+                            "byteStart": 0,
+                            "byteEnd": 4,
+                            "value": "hello",
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    document = parse_word_lyrics(lyrics)
+
+    assert document is not None
+    line = document.lines[0]
+    assert line.start == 0.5
+    assert line.end == 1.5
+    assert line.words is not None
+    assert line.words[0].start == 0.5
+    assert line.words[0].end == 1.5
+
+
+def test_parse_structured_lyrics_applies_positive_offset_sooner() -> None:
+    """Test that line-level lyrics use the same positive-offset direction."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "offset": 500,
+            "line": [{"start": 1000, "value": "hello"}],
+        }
+    )
+    parsed, _ = parse_structured_lyrics(lyrics)
+    assert parsed == "[00:00.50]hello"
+
+
+def test_parse_word_lyrics_keeps_parallel_agents() -> None:
+    """Test that a backing cueLine sharing an index becomes its own line."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "agents": [
+                {"id": "lead", "role": "main"},
+                {"id": "backing", "role": "bg"},
+            ],
+            "line": [{"start": 1000, "value": "Hello echo"}],
+            "cueLine": [
+                {
+                    "index": 0,
+                    "start": 1000,
+                    "end": 3000,
+                    "agentId": "lead",
+                    "value": "Hello",
+                    "cue": [
+                        {
+                            "start": 1000,
+                            "end": 3000,
+                            "byteStart": 0,
+                            "byteEnd": 4,
+                            "value": "Hello",
+                        }
+                    ],
+                },
+                {
+                    "index": 0,
+                    "start": 1000,
+                    "end": 3000,
+                    "agentId": "backing",
+                    "value": "echo",
+                    "cue": [
+                        {
+                            "start": 2000,
+                            "end": 2500,
+                            "byteStart": 0,
+                            "byteEnd": 3,
+                            "value": "echo",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+
+    document = parse_word_lyrics(lyrics)
+
+    assert document is not None
+    assert len(document.lines) == 2
+    assert document.lines[0].agent_id == "lead"
+    assert document.lines[0].text == "Hello"
+    assert document.lines[0].words is not None
+    assert [word.text for word in document.lines[0].words] == ["Hello"]
+    assert document.lines[1].agent_id == "backing"
+    assert document.lines[1].text == "echo"
+    assert document.lines[1].start == 1.0
+
+
+def test_parse_word_lyrics_keeps_untimed_text_between_cues() -> None:
+    """Test that untimed text between cues stays in the rendered line."""
+    lyrics = StructuredLyrics.from_dict(
+        {
+            "lang": "en",
+            "synced": True,
+            "line": [{"start": 0, "value": "Oh love love me tonight"}],
+            "cueLine": [
+                {
+                    "index": 0,
+                    "start": 0,
+                    "end": 2400,
+                    "value": "Oh love love me tonight",
+                    "cue": [
+                        {"start": 0, "end": 300, "byteStart": 0, "byteEnd": 1, "value": "Oh"},
+                        {
+                            "start": 900,
+                            "end": 1300,
+                            "byteStart": 8,
+                            "byteEnd": 11,
+                            "value": "love",
+                        },
+                        {
+                            "start": 1300,
+                            "end": 1600,
+                            "byteStart": 13,
+                            "byteEnd": 14,
+                            "value": "me",
+                        },
+                        {
+                            "start": 1600,
+                            "end": 2400,
+                            "byteStart": 16,
+                            "byteEnd": 22,
+                            "value": "tonight",
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+    document = parse_word_lyrics(lyrics)
+
+    assert document is not None
+    line = document.lines[0]
+    assert line.words is not None
+    assert [word.text for word in line.words] == [
+        "Oh",
+        " love ",
+        "love",
+        " ",
+        "me",
+        " ",
+        "tonight",
+    ]
+    assert "".join(word.text for word in line.words) == line.text
