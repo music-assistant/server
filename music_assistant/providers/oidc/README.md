@@ -183,7 +183,7 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
 - **"An administrator account has your email address"**: that administrator has to link the
   sign-in. Sign in to Music Assistant another way as that administrator. Then link the sign-in in
   your profile, on a secure address (https or localhost), or reconfigure the provider, test the
-  sign-in and link it to your account, which works on any address.
+  sign-in and link it to your account.
 - **"The Music Assistant account with your email address already belongs to another account"**: the
   user is linked to another account (`sub`) at this identity provider, for example one that was
   deleted and created again there. The log names the user.
