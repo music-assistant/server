@@ -331,14 +331,15 @@ async def test_bytes_that_left_the_window_are_no_longer_served() -> None:
 async def test_the_bytes_kept_stay_within_the_window() -> None:
     """However much the encode writes, the stream keeps its last bytes and no more."""
     encode = _Encode()
-    blocks = _stream(encode, window_bytes=10_000)
+    # a window that starts inside a chunk at every look below
+    blocks = _stream(encode, window_bytes=10_300)
 
     for written in range(5_000, 200_001, 5_000):
         encode.write(written, chunk_size=700)
         await asyncio.sleep(0.1)
         kept = sum(len(chunk) for _end, chunk in blocks._chunks)
         assert kept == len(blocks.window)
-        assert min(written, 10_000) <= kept < 10_000 + 700
+        assert min(written, 10_300) <= kept < 10_300 + 700
         assert await _read(blocks, written - kept, written) == AUDIO[written - kept : written]
     blocks.close()
 
