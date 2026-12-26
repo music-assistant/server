@@ -69,6 +69,14 @@ class RunningPlay(NamedTuple):
     seek_time: float = 0
 
 
+class DetachedPosition(NamedTuple):
+    """The position in a stream session that a player last reported before its protocol detached."""
+
+    session_id: str
+    elapsed_time: float
+    elapsed_time_last_updated: float
+
+
 @dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
@@ -141,6 +149,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the position in the flow stream its player had when its protocol detached: a device that
+    # plays on meanwhile can come back without one
+    detached_position: DetachedPosition | None = None
     # the play of the current item that runs on while the stream details of an item that repeats
     # itself already start its next play
     running_play: RunningPlay | None = None
@@ -457,6 +468,7 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
         "prev_state",
         "flow_mode_stream_log",
         "flow_log_entry_playing",
+        "detached_position",
         "transitioning",
         "session_id",
         "started_session_id",
