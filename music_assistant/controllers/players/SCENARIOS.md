@@ -2818,11 +2818,14 @@ until it reports that it is off again. Office then plays on, and Everywhere stay
 
 Kitchen and Office are the members of Downstairs, which plays nothing. They also play in Upstairs, a
 sync group or a universal group, alone or with Den. An announcement to Downstairs takes all members of
-Upstairs, or the one that leads it. Upstairs then plays on where it was, on all of its members.
+Upstairs, or the one that leads it. Upstairs then plays on where it was, on all of its members. It
+also plays on when it is a universal group whose third member was stopped on the speaker itself.
 
 - End-to-end: **possible with** three speakers that group on their own protocol and do not announce
   natively, and a client that sends an announcement.
-- Proven by: `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
+- Proven by:
+  - `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
+  - `test_announcements.py::test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_still_play`
 
 ### GROUP-106 · Overlapping announcements to two groups that share a member play after each other
 

@@ -601,6 +601,39 @@ async def test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_grou
     await _stop(scenario, playing_id)
 
 
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_still_play(
+    scenario: Scenario, dynamic: bool
+) -> None:
+    """
+    A universal group plays on after a clip to an idle group that took all that played it.
+
+    Upstairs, a universal group of Kitchen, Office and Den, plays, but Den was stopped on the
+    speaker itself. Kitchen and Office are the members of the idle group Downstairs.
+
+    :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id)
+    playing_id = await _upstairs(
+        scenario, "universal_group", kitchen_id, office_id, den_id, dynamic=dynamic
+    )
+    await scenario.play(playing_id)
+    # longer than it plays after the clip, so music that starts over does not get this far again
+    await scenario.advance(20)
+    await scenario.report(speakers[2], playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+    played = _elapsed(scenario, playing_id)
+
+    await _announce(scenario, group_id, group_id, speakers)
+
+    assert _elapsed(scenario, playing_id) > played
+    for player_id in (playing_id, kitchen_id, office_id):
+        assert _state(scenario, player_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, playing_id)
+
+
 @pytest.mark.parametrize("first", ["Downstairs", "Upstairs"])
 @pytest.mark.parametrize("dynamic", [True, False])
 async def test_announcements_to_two_groups_that_share_a_member_play_after_each_other(

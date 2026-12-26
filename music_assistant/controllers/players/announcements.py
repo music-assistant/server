@@ -1126,8 +1126,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 protocol = owner.own_protocol
                 plays_on = (
                     protocol is not None
-                    and not member_ids.issuperset(owner.group_members)
                     and all(protocol.lets_out_for_announcement(x.player_id) for x in owned)
+                    and any(
+                        x.playback_state == PlaybackState.PLAYING
+                        for x in self.iter_group_members(owner)
+                        if x.player_id not in member_ids
+                    )
                 )
             else:
                 plays_on = owner.player_id not in member_ids
