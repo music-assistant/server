@@ -963,3 +963,26 @@ async def test_a_station_whose_stream_closed_after_its_source_ended_moves_its_qu
         QUEUE_ID, SESSION_ID, ITEM_ID
     )
     assert encoder.starts == 1
+
+
+async def test_a_live_source_taken_over_is_read_no_further_by_its_block_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer request takes the source: the encode of the block stream ends at its next chunk."""
+    ctrl, provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    # a renderer that looks at the first bytes of a stream before it asks for all of it
+    await _fetch_source(ctrl, session, "bytes=0-1")
+    selected_for_blocks = provider.on_source_selected.await_args.args[3]
+    await asyncio.sleep(0.1)
+    plain = asyncio.create_task(_fetch_source(ctrl, session, None, wanted=30_000))
+
+    # the encode of the block stream writes its next chunk 0.15 seconds after that, and the
+    # stream looks 0.4 seconds after it whether it is still wanted
+    await asyncio.sleep(0.2)
+
+    assert (encoder.starts, encoder.closed) == (2, 1)
+    provider.on_source_unselected.assert_awaited_once_with("main", OWNER_ID, selected_for_blocks)
+    resp, _body = await plain
+    assert resp.status == 200
+    assert provider.on_source_unselected.await_count == 2
+    assert ctrl._active_output_streams == 0

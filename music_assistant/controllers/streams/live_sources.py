@@ -900,6 +900,9 @@ class LiveSources:
         try:
             async with aclosing(encode) as encoded:
                 async for chunk in encoded:
+                    if not source_stream.owns_session():
+                        # a newer request took the source over, and reads it from here on
+                        break
                     yield chunk
         except AudioError as err:
             self.streams.logger.error(
