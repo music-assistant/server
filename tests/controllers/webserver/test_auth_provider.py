@@ -1160,6 +1160,20 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
     assert entry is not None
 
 
+async def test_the_callback_asks_before_it_returns_to_another_private_address(
+    idp: IdentityAuthProvider,
+) -> None:
+    """An address on the local network that is not one of the server gets the page that asks."""
+    idp.identity = _identity("sub-1")
+    state = await _start_direct_sign_in(idp, return_url="http://192.168.1.66/")
+
+    response = await _callback(idp, state, "code=idp_code")
+
+    assert response.status == 200
+    assert "Location" not in response.headers
+    assert "<b>http://192.168.1.66</b>" in (response.text or "")
+
+
 async def test_the_callback_does_not_return_to_a_blocked_address(
     idp: IdentityAuthProvider,
 ) -> None:
@@ -1399,10 +1413,18 @@ async def test_a_one_time_code_links_only_for_the_user_who_started_it(
         (APP_RETURN_URL, False),
         ("http://192.168.1.10:8095/#/settings", False),
         ("https://ma.example.com/#/settings", False),
-        (TRUSTED_RETURN_URL, True),
+        (TRUSTED_RETURN_URL, False),
+        ("http://192.168.1.66/", True),
         ("http://localhost:3000/", True),
     ],
-    ids=["mobile_app", "base_url", "external_url", "another_private_address", "localhost"],
+    ids=[
+        "mobile_app",
+        "base_url",
+        "external_url",
+        "host_of_the_request",
+        "another_private_address",
+        "localhost",
+    ],
 )
 async def test_a_sign_in_to_link_asks_before_it_returns_to_another_address(
     idp: IdentityAuthProvider, return_url: str, asks_first: bool
@@ -1515,8 +1537,12 @@ async def _callback(idp: IdentityAuthProvider, state: str, query: str) -> web.Re
     :param state: The state of the sign-in.
     :param query: The query the browser returns with, next to the state.
     """
+    # the browser comes back on the address the client of TRUSTED_RETURN_URL is on
     request = make_mocked_request(
-        "GET", f"/auth/callback?{query}&state={state}", app=web.Application()
+        "GET",
+        f"/auth/callback?{query}&state={state}",
+        headers={"Host": urlsplit(TRUSTED_RETURN_URL).netloc},
+        app=web.Application(),
     )
     return await idp.mass.webserver._handle_auth_callback(request)
 
