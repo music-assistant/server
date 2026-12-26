@@ -1381,15 +1381,18 @@ class WebserverController(CoreController):
             }
             setup_url = str(URL("/setup").with_query(hand_back))
             return web.Response(status=302, headers={"Location": setup_url})
+        return_url = request.query.get("return_url")
+        if not return_url:
+            # no client waits for the sign-in: the web app signs in itself and reads a join code
+            query = request.rel_url.raw_query_string
+            location = f"./?{query}" if query else "./"
+            return web.Response(status=302, headers={"Location": location})
         # Serve login page for external clients
         consent_card = ""
-        if return_url := request.query.get("return_url"):
-            _, category = is_allowed_redirect_url(
-                return_url, request, self.base_url, self.external_url
-            )
-            if category == "external":
-                # Continue has no address of its own, the page signs in when it is clicked
-                consent_card = await self._render_consent_card(return_url, None, "#")
+        _, category = is_allowed_redirect_url(return_url, request, self.base_url, self.external_url)
+        if category == "external":
+            # Continue has no address of its own, the page signs in when it is clicked
+            consent_card = await self._render_consent_card(return_url, None, "#")
         page = await _render_template("login.html", {"{CONSENT_CARD}": consent_card})
         return web.Response(
             text=page,

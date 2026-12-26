@@ -239,6 +239,9 @@ the `return_url` along with the credentials. Once these are verified, the addres
   A page that can ask this is never shown in a frame
 - **Invalid**: the login is refused (HTTP 400) and no token is made
 
+Without a `return_url` no client waits for the sign-in, so `/login` sends the browser on to the web
+app with its query kept: the web app has its own sign-in page and reads a join code itself.
+
 ### Login Flow (Home Assistant OAuth)
 
 1. **Initiate OAuth**: GET `/auth/authorize?provider_id=homeassistant&return_url=...` (or the

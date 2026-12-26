@@ -171,7 +171,7 @@ async def test_the_page_carries_the_question_for_another_address(
     webserver: WebserverController,
 ) -> None:
     """The page can ask about the address, and Cancel tells the client the user declined."""
-    response = await _get_login_page(webserver, HOME_ASSISTANT_RETURN_URL)
+    response = await _get_login_page(webserver, return_url=HOME_ASSISTANT_RETURN_URL)
 
     assert response.status == 200
     page = response.text or ""
@@ -191,24 +191,52 @@ async def test_the_page_carries_the_question_for_another_address(
 
 @pytest.mark.parametrize(
     "return_url",
-    [None, BLOCKED_RETURN_URL, *TRUSTED_RETURN_URLS],
-    ids=["none", "blocked", "my_ha", "own", "mobile_app"],
+    [BLOCKED_RETURN_URL, *TRUSTED_RETURN_URLS],
+    ids=["blocked", "my_ha", "own", "mobile_app"],
 )
 async def test_the_page_carries_no_question_for_an_address_it_does_not_ask_about(
-    webserver: WebserverController, return_url: str | None
+    webserver: WebserverController, return_url: str
 ) -> None:
     """
     The page is the plain sign-in form when there is nothing to ask.
 
-    :param return_url: The address the page is opened with, if any.
+    :param return_url: The address the page is opened with.
     """
-    response = await _get_login_page(webserver, return_url)
+    response = await _get_login_page(webserver, return_url=return_url)
 
     assert response.status == 200
     template = RESOURCES_DIR.joinpath("login.html").read_text()
     assert template.count("{CONSENT_CARD}") == 1
     assert response.text == template.replace("{CONSENT_CARD}", "")
     assert not response.headers.keys() & SIGN_IN_CONSENT_HEADERS.keys()
+
+
+@pytest.mark.parametrize(
+    ("query", "location"),
+    [
+        ({}, "./"),
+        ({"join": "ABCDEFGH"}, "./?join=ABCDEFGH"),
+        (
+            {"return_url": "", "device_name": "Kitchen tablet"},
+            "./?return_url=&device_name=Kitchen+tablet",
+        ),
+    ],
+    ids=["plain", "join_code", "empty_address"],
+)
+async def test_the_page_opens_the_web_app_when_no_client_waits_for_the_sign_in(
+    webserver: WebserverController, query: dict[str, str], location: str
+) -> None:
+    """
+    Without an address to return to, the browser goes on to the web app with its query kept.
+
+    :param query: The query the page is opened with.
+    :param location: Where the browser is expected to be sent.
+    """
+    response = await _get_login_page(webserver, **query)
+
+    assert response.status == 302
+    assert response.headers["Location"] == location
+    assert not response.text
 
 
 async def _post_login(
@@ -235,14 +263,14 @@ async def _post_login(
     return await webserver._handle_auth_login(request)
 
 
-async def _get_login_page(webserver: WebserverController, return_url: str | None) -> web.Response:
+async def _get_login_page(webserver: WebserverController, **query: str) -> web.Response:
     """
     Open the sign-in page.
 
     :param webserver: The controller handling the request.
-    :param return_url: The address the client asks the sign-in to return to, if any.
+    :param query: The query the page is opened with, such as the return_url of a client.
     """
-    path = URL("/login").with_query({"return_url": return_url} if return_url else {})
+    path = URL("/login").with_query(query)
     request = make_mocked_request(
         "GET", str(path), headers={"Host": SERVER_HOST}, app=web.Application()
     )
