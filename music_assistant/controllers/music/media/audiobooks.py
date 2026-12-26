@@ -99,6 +99,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             audiobooks.*,
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
+            {self._favorite_date_query()} AS date_favorited,
             {self._provider_mappings_query()} AS provider_mappings,
             (SELECT JSON_GROUP_ARRAY(
                 json_object(

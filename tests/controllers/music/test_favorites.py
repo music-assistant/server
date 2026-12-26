@@ -526,3 +526,34 @@ async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks
 async def test_the_commands_accept_a_user(method: str) -> None:
     """Home Assistant can set favorites as one of its users."""
     assert getattr(getattr(MusicController, method), "api_allow_impersonation", False)
+
+
+async def test_date_favorited_is_reported_on_liked_items(
+    favorites_mass: MusicAssistant,
+) -> None:
+    """A liked item reports when the like was set; a disliked or unset one does not."""
+    mass = favorites_mass
+    liked = await _add_track(mass, "Dated Like")
+    disliked = await _add_track(mass, "Dated Dislike")
+    plain = await _add_track(mass, "Dated Plain")
+    await mass.music.tracks.set_favorite(liked.item_id, True, [USER_A])
+    await mass.music.tracks.set_favorite(disliked.item_id, False, [USER_A])
+
+    with patch(GET_CURRENT_USER, return_value=_user(USER_A)):
+        liked_item = await mass.music.tracks.get_library_item(liked.item_id)
+        assert liked_item.favorite is True
+        assert liked_item.date_favorited is not None
+        rows = await _favorite_rows(mass, liked.item_id)
+        stamped = next(r for r in rows if r["user_id"] == USER_A)["timestamp"]
+        assert int(liked_item.date_favorited.timestamp()) == stamped
+
+        assert (await mass.music.tracks.get_library_item(disliked.item_id)).date_favorited is None
+        assert (await mass.music.tracks.get_library_item(plain.item_id)).date_favorited is None
+
+        # the summary listing carries the same moment as the full item
+        summaries = await mass.music.tracks.library_items(search="Dated Like", summary=True)
+        assert [x.date_favorited for x in summaries] == [liked_item.date_favorited]
+
+    # another user's like date is not served to this caller
+    with patch(GET_CURRENT_USER, return_value=_user(USER_B)):
+        assert (await mass.music.tracks.get_library_item(liked.item_id)).date_favorited is None
