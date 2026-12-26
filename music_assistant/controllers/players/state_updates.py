@@ -231,6 +231,16 @@ class StateUpdatesMixin(_PlayerControllerBase):
                 corrected or self._unexpired_volume_target(player) is None
             ):
                 self._invalidate_group_volume_snapshot(player_id)
+        # the volume of a group also changes when a single member changes, which no volume
+        # command of the group tells the source about. use the levels the members were last
+        # commanded: while they follow a group command one by one, the group is at a level
+        # in between, which the source may not take for the new volume
+        if (
+            "group_volume" in changed_values
+            and player.type == PlayerType.GROUP
+            and (group_volume := self._group_volume_nudge_base(player)) is not None
+        ):
+            self.mass.create_task(self._notify_source_volume_change(player, group_volume))
         # dispatch to internal state update subscribers (with changed_values)
         self._dispatch_state_update_subscribers(player, changed_values)
 

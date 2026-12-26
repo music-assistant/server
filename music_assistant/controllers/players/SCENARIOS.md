@@ -3040,6 +3040,19 @@ Study's receiver gets that level and mute before the music starts.
   - `test_outputs.py::test_a_stopped_leader_takes_volume_on_its_own_protocol_while_it_keeps_its_group`
   - `test_outputs.py::test_a_member_plays_again_at_the_level_it_got_while_its_group_was_stopped`
 
+### VOLUME-10 · A live source on a group follows the group volume when one member changes
+
+Spotify Connect plays on a sync group of Kitchen at level 60 and Office at 50. Office is turned up
+to 80, by a command or on the speaker itself: the group volume becomes 80 and Spotify Connect is
+told so. Turned down to 40 instead, Office leaves the group volume at 60 and nothing is told. When
+the group is set to 30 and Office is slow to follow, the group is at 50 for a moment, but Spotify
+Connect is only told 30.
+
+- End-to-end: **possible with** a Spotify Connect session in the lab that syncs the app volume.
+- Proven by:
+  - `test_live_source_volume.py::test_a_live_source_is_told_the_group_volume_after_a_member_changed`
+  - `test_live_source_volume.py::test_a_live_source_is_not_told_a_level_in_between`
+
 ## A pause, a stop and the end of a queue
 
 A queue whose player plays its last item out is taken for ended 5 s later: it is parked on its
