@@ -3967,3 +3967,29 @@ async def test_merge_keeps_an_album_thumb_the_source_track_stores(mass: MusicAss
     await mass.music.tracks.merge_library_items(target.item_id, source.item_id)
 
     assert await _stored_image_paths(mass, target.item_id) == [TRACK_THUMB.path, NEW_THUMB.path]
+
+
+async def test_library_track_reports_its_stored_play_count(mass: MusicAssistant) -> None:
+    """The play counter the library maintains for sorting is reported on the track."""
+    probe = create_track("builtin--1", "pc1", name="Play Count Probe")
+    for mapping in probe.provider_mappings:
+        mapping.in_library = True
+    created = await mass.music.tracks.add_item_to_library(probe)
+    await mass.music.database.execute_write(
+        f"UPDATE {DB_TABLE_TRACKS} SET play_count = 7 WHERE item_id = :item_id",
+        {"item_id": int(created.item_id)},
+    )
+
+    fetched = await mass.music.tracks.get_library_item(created.item_id)
+    assert fetched.play_count == 7
+
+    listed = await mass.music.tracks.library_items(search="Play Count Probe", summary=True)
+    mine = next(item for item in listed if item.item_id == created.item_id)
+    assert mine.play_count == 7
+
+
+async def test_unplayed_library_track_reports_zero(mass: MusicAssistant) -> None:
+    """A library track that was never counted reads as played zero times."""
+    created = await mass.music.tracks.add_item_to_library(create_track("builtin--1", "pc0"))
+    fetched = await mass.music.tracks.get_library_item(created.item_id)
+    assert fetched.play_count == 0
