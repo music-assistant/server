@@ -83,7 +83,10 @@ async def resolve_login_protected_stream_url(
             if login_sent:
                 raise LoginFailed("The podcast host rejected the username or password.")
             if not may_receive_feed_login(current_url, feed_url):
-                raise LoginFailed("The podcast host asks for the login without https.")
+                raise LoginFailed(
+                    "The podcast host asks for the login without https.",
+                    translation_key="login_needs_https",
+                )
             login_sent = True
             continue
         return current_url, login_sent

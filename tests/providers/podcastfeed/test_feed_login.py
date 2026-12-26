@@ -222,9 +222,10 @@ async def test_login_is_not_sent_to_another_host_over_http() -> None:
     chain = _HostChain()
     async with _serve_chain(chain, None) as session:
         provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
-        with pytest.raises(LoginFailed):
+        with pytest.raises(LoginFailed) as err:
             await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
 
+    assert err.value.translation_key == "login_needs_https"
     assert chain.authorization_by_host == {"tracker": [None], "login_host": [None], "cdn": []}
 
 
@@ -452,7 +453,7 @@ async def test_feed_that_moved_to_another_host_over_http_does_not_get_the_login(
     await old_server.start_server()
     try:
         async with aiohttp.ClientSession() as session:
-            with pytest.raises(LoginFailed):
+            with pytest.raises(LoginFailed) as err:
                 await get_podcastparser_dict(
                     session=session,
                     feed_url=str(old_server.make_url("/feed.xml")),
@@ -462,6 +463,7 @@ async def test_feed_that_moved_to_another_host_over_http_does_not_get_the_login(
         await old_server.close()
         await new_server.close()
 
+    assert err.value.translation_key == "login_needs_https"
     assert new_host_authorization == [None]
 
 
@@ -642,6 +644,20 @@ async def test_reconfigure_with_a_rejected_login_shows_an_error_and_keeps_the_ol
     assert step.errors == {"base": "login_rejected"}
     setup_data = mass_minimal.config.get(f"{CONF_PROVIDERS}/{instance_id}/setup_data")
     assert mass_minimal.config.decrypt_string(setup_data[CONF_PASSWORD]) == "pw"
+
+
+async def test_reconfigure_with_a_login_that_was_not_sent_says_so(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A changed login that was kept back is not reported as rejected by the feed."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock(side_effect=LoginFailed("no https", translation_key="login_needs_https"))
+
+    step = await _reconfigure(
+        mass_minimal, instance_id, {CONF_USERNAME: "me", CONF_PASSWORD: "new"}, refresh
+    )
+
+    assert step.errors == {"base": "login_needs_https"}
 
 
 async def test_reconfigure_keeping_the_login_does_not_read_the_feed(

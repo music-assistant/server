@@ -137,7 +137,9 @@ async def _check_changed_login(session: SetupSession, setup_data: dict[str, Any]
                 str(password) if password else None,
             ),
         )
-    except LoginFailed:
+    except LoginFailed as err:
+        if err.translation_key != LoginFailed.translation_key:
+            return err.translation_key
         return "login_rejected"
     except MediaNotFoundError, ProviderUnavailableError:
         return "feed_unavailable"

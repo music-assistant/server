@@ -859,7 +859,8 @@ async def _read_feed_with_login(
             raise LoginFailed("The podcast feed rejected the username or password.") from err
         if not may_receive_feed_login(moved_url, feed_url):
             raise LoginFailed(
-                "The podcast feed moved to a host that asks for the login without https."
+                "The podcast feed moved to a host that asks for the login without https.",
+                translation_key="login_needs_https",
             ) from err
     # aiohttp drops the login when a redirect leaves the feed's origin, so the address the
     # feed moved to is asked once more with the login
