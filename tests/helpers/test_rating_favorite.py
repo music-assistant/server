@@ -1,206 +1,245 @@
-"""
-Tests for importing a rating embedded in file tags as a favorite.
-
-The rating itself is not stored: it only selects the value of the existing
-tri-state ``favorite`` flag, so these tests cover the normalization of each
-format's scale and the threshold mapping that turns it into the flag.
-"""
+"""Tests for reading the star rating in the tags of an audio file."""
 
 from __future__ import annotations
 
+import pathlib
+import shutil
+import subprocess
+from collections.abc import Callable
+from typing import Any
+
+import mutagen
 import pytest
+from mutagen.apev2 import APEv2
+from mutagen.asf import ASF
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3, POPM
+from mutagen.mp4 import MP4
 
 from music_assistant.helpers.rating import (
-    POPM_SCALE_ITUNES,
-    POPM_SCALE_WINDOWS,
-    TAG_SCALE_PERCENT,
-    TAG_SCALE_STARS,
-    favorite_from_rating,
-    popm_to_rating,
-    tag_value_to_rating,
+    stars_from_fraction,
+    stars_from_number,
+    stars_from_popm,
+    stars_from_wma,
 )
-from music_assistant.helpers.tags import AudioTags
+from music_assistant.helpers.tags import async_parse_tags, parse_tags_mutagen
 
-LIKE_THRESHOLD = 8.0
-DISLIKE_THRESHOLD = 2.0
+RESOURCES_DIR = pathlib.Path(__file__).parent.parent.resolve().joinpath("fixtures")
+FREEFORM = "----:com.apple.iTunes:"
 
 
-class TestPopmToRating:
-    """POPM has no scale everyone agrees on, so the scale is chosen per library."""
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param({1: 1, 64: 2, 128: 3, 196: 4, 255: 5}, id="Windows"),
+        pytest.param(
+            {
+                13: 0.5,
+                23: 1,
+                54: 1.5,
+                64: 2,
+                118: 2.5,
+                128: 3,
+                186: 3.5,
+                196: 4,
+                242: 4.5,
+                255: 5,
+            },
+            id="MediaMonkey and MusicBee",
+        ),
+        pytest.param({51: 1, 102: 2, 153: 3, 204: 4, 255: 5}, id="Picard and Traktor"),
+        pytest.param({1: 1, 64: 2, 128: 3, 192: 4, 255: 5}, id="Banshee and Strawberry"),
+        pytest.param({0: None}, id="not rated"),
+        pytest.param(
+            {
+                2: 0.5,
+                22: 0.5,
+                52: 1,
+                53: 1.5,
+                63: 1.5,
+                109: 2,
+                110: 2.5,
+                127: 2.5,
+                169: 3,
+                170: 3.5,
+                191: 3.5,
+                218: 4,
+                219: 4.5,
+                247: 4.5,
+                248: 5,
+            },
+            id="bounds",
+        ),
+    ],
+)
+def test_popm(written: dict[int, float | None]) -> None:
+    """The stars every known program writes as an ID3 POPM byte are read back."""
+    assert {value: stars_from_popm(value) for value in written} == written
 
-    @pytest.mark.parametrize(
-        ("popm_rating", "expected"),
-        [
-            (0, None),  # 0 is "unrated/unknown" per the ID3 spec
-            # Windows Media Player / Explorer
-            (1, 2.0),
-            (64, 4.0),
-            (128, 6.0),
-            (196, 8.0),
-            (255, 10.0),
-            # MediaMonkey writes the same whole star values into the same bands
-            (23, 2.0),
-            (118, 6.0),
-            (186, 8.0),
-            (252, 10.0),
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param({"1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "3.5": 3.5}, id="stars"),
+        pytest.param(
+            {
+                "10": 0.5,
+                "20": 1,
+                "30": 1.5,
+                "40": 2,
+                "50": 2.5,
+                "60": 3,
+                "70": 3.5,
+                "80": 4,
+                "90": 4.5,
+                "100": 5,
+            },
+            id="percentage",
+        ),
+        pytest.param({"0.1": 0.5, "6": 0.5, "2.3": 2.5, "77": 4}, id="rounded"),
+        pytest.param(
+            dict.fromkeys(("0", "", "-1", "101", "255", "nan", "inf", "good", None)),
+            id="not rated",
+        ),
+    ],
+)
+def test_plain_number(written: dict[str | None, float | None]) -> None:
+    """A plain number is read as stars up to 5 and as a percentage above that."""
+    assert {value: stars_from_number(value) for value in written} == written
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(
+            {
+                "0.1": 0.5,
+                "0.2": 1,
+                "0.3": 1.5,
+                "0.4": 2,
+                "0.5": 2.5,
+                "0.6": 3,
+                "0.7": 3.5,
+                "0.8": 4,
+                "0.9": 4.5,
+                "1.0": 5,
+            },
+            id="fraction",
+        ),
+        pytest.param({"0.01": 0.5, "0.75": 4}, id="rounded"),
+        pytest.param(dict.fromkeys(("0", "0.0", "-1", "1.1", "4", "good", None)), id="not rated"),
+    ],
+)
+def test_fraction(written: dict[str | None, float | None]) -> None:
+    """A fraction is read as that part of 5 stars."""
+    assert {value: stars_from_fraction(value) for value in written} == written
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param({"1": 1, "25": 2, "50": 3, "75": 4, "99": 5}, id="Windows"),
+        pytest.param({"19": 1, "39": 2, "59": 3, "79": 4, "99": 5}, id="Picard"),
+        pytest.param(dict.fromkeys(("0", "100", "good", None)), id="not rated"),
+    ],
+)
+def test_wma(written: dict[str | None, float | None]) -> None:
+    """The stars Windows and Picard write to a WMA file are read back."""
+    assert {value: stars_from_wma(value) for value in written} == written
+
+
+def _write_popm(path: pathlib.Path, frames: dict[str, int]) -> None:
+    """Write one POPM frame per rater to an MP3 file."""
+    id3 = ID3(str(path))  # type: ignore[no-untyped-call]
+    for email, value in frames.items():
+        id3.add(POPM(email=email, rating=value, count=0))  # type: ignore[no-untyped-call]
+    id3.save()
+
+
+def _make_wma(path: pathlib.Path) -> None:
+    """Create a short WMA file."""
+    subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+            "-t", "0.5", "-c:a", "wmav2", str(path),
         ],
-    )
-    def test_windows_scale_reads_its_own_values(
-        self, popm_rating: int, expected: float | None
-    ) -> None:
-        """The default scale reads back the stars Windows and MediaMonkey wrote."""
-        assert popm_to_rating(popm_rating, POPM_SCALE_WINDOWS) == expected
-
-    @pytest.mark.parametrize(
-        ("popm_rating", "expected"),
-        [(0, None), (20, 2.0), (40, 4.0), (60, 6.0), (80, 8.0), (100, 10.0)],
-    )
-    def test_itunes_scale_reads_its_own_values(
-        self, popm_rating: int, expected: float | None
-    ) -> None:
-        """ITunes squeezes five stars into 20-100, so it needs its own bands."""
-        assert popm_to_rating(popm_rating, POPM_SCALE_ITUNES) == expected
-
-    def test_the_windows_scale_would_misread_itunes_values(self) -> None:
-        """This is why the scale is a setting rather than a guess per file."""
-        assert popm_to_rating(80, POPM_SCALE_WINDOWS) == 4.0
-        assert popm_to_rating(80, POPM_SCALE_ITUNES) == 8.0
-
-    @pytest.mark.parametrize("scale", [POPM_SCALE_WINDOWS, POPM_SCALE_ITUNES])
-    def test_every_scale_is_monotonic(self, scale: str) -> None:
-        """A higher byte must never produce a lower rating, on any scale."""
-        previous = 0.0
-        for byte in range(1, 256):
-            rating = popm_to_rating(byte, scale)
-            assert rating is not None
-            assert rating >= previous, f"byte {byte} went backwards on {scale}"
-            previous = rating
-
-    def test_an_unknown_scale_falls_back_to_the_default(self) -> None:
-        """A stale config value must not raise during a scan."""
-        assert popm_to_rating(64, "nonsense") == 4.0
+        check=True,
+    )  # fmt: skip
 
 
-class TestTagValueToRating:
-    """Vorbis RATING and the MP4 RATING tag carry their own scale."""
-
-    @pytest.mark.parametrize(
-        ("value", "expected"),
-        [(0, None), (20, 2.0), (40, 4.0), (60, 6.0), (80, 8.0), (100, 10.0)],
-    )
-    def test_percentage_scale(self, value: float, expected: float | None) -> None:
-        """A 0-100 value lands on the matching normalized rating."""
-        assert tag_value_to_rating(value, TAG_SCALE_PERCENT) == expected
-
-    @pytest.mark.parametrize(
-        ("value", "expected"), [(0, None), (1, 2.0), (2, 4.0), (3, 6.0), (4, 8.0), (5, 10.0)]
-    )
-    def test_star_scale(self, value: float, expected: float | None) -> None:
-        """A 1-5 value must not be read as a percentage, which would call it a dislike."""
-        assert tag_value_to_rating(value, TAG_SCALE_STARS) == expected
-
-    @pytest.mark.parametrize("scale", [TAG_SCALE_PERCENT, TAG_SCALE_STARS])
-    def test_every_scale_is_monotonic(self, scale: str) -> None:
-        """A higher value must never produce a lower rating, on any scale."""
-        previous = 0.0
-        for value in range(1, 101):
-            rating = tag_value_to_rating(value, scale)
-            assert rating is not None
-            assert rating >= previous, f"value {value} went backwards on {scale}"
-            previous = rating
-
-    def test_out_of_range_values_are_clamped(self) -> None:
-        """A value above the documented range is clamped rather than dropped."""
-        assert tag_value_to_rating(255, TAG_SCALE_PERCENT) == 10.0
-        assert tag_value_to_rating(9, TAG_SCALE_STARS) == 10.0
+def _write_items(path: pathlib.Path, items: dict[str, Any]) -> None:
+    """Write tags to a file by their own name."""
+    audio = mutagen.File(str(path))
+    assert isinstance(audio, FLAC | MP4) or isinstance(audio.tags, APEv2)
+    audio.update(items)
+    audio.save()
 
 
-class TestFavoriteFromRating:
-    """favorite is tri-state, so the mapping keeps a neutral band."""
+@pytest.mark.parametrize(
+    ("fixture", "write", "values", "expected"),
+    [
+        ("MyArtist - MyTitle.mp3", _write_popm, {}, None),
+        ("MyArtist - MyTitle.mp3", _write_popm, {"a@b.c": 0}, None),
+        ("MyArtist - MyTitle.mp3", _write_popm, {"a@b.c": 186}, 3.5),
+        # a rater who left the file unrated does not hide the one who rated it
+        ("MyArtist - MyTitle.mp3", _write_popm, {"a@b.c": 64, "d@e.f": 196, "g": 0}, 4.0),
+        ("MultipleArtists.flac", _write_items, {}, None),
+        ("MultipleArtists.flac", _write_items, {"RATING": "80"}, 4.0),
+        ("MultipleArtists.flac", _write_items, {"RATING": "4"}, 4.0),
+        ("MultipleArtists.flac", _write_items, {"FMPS_RATING": "0.9"}, 4.5),
+        ("MultipleArtists.flac", _write_items, {"FMPS_RATING": "0.2", "RATING": "80"}, 1.0),
+        ("MultipleArtists.flac", _write_items, {"FMPS_RATING": "0", "RATING": "80"}, 4.0),
+        ("MultipleArtists.flac", _write_items, {"RATING:me@example.com": "0.6"}, 3.0),
+        ("MultipleArtists.flac", _write_items, {"RATING:a@b.c": "0.4", "RATING:d": "0.8"}, 4.0),
+        ("MyArtist - MyTitle.m4a", _write_items, {}, None),
+        ("MyArtist - MyTitle.m4a", _write_items, {"rate": ["80"]}, 4.0),
+        ("MyArtist - MyTitle.m4a", _write_items, {f"{FREEFORM}RATING": [b"70"]}, 3.5),
+        ("MyArtist - MyTitle.m4a", _write_items, {f"{FREEFORM}FMPS_Rating": [b"0.5"]}, 2.5),
+        # the flag of explicit content, which ffprobe reports as "rating"
+        ("MyArtist - MyTitle.m4a", _write_items, {"rtng": [4]}, None),
+    ],
+)
+async def test_rating_is_read_from_a_file(
+    tmp_path: pathlib.Path,
+    fixture: str,
+    write: Callable[[pathlib.Path, dict[str, Any]], None],
+    values: dict[str, Any],
+    expected: float | None,
+) -> None:
+    """The rating written to a file is read back in stars."""
+    path = tmp_path / fixture
+    shutil.copy(RESOURCES_DIR / fixture, path)
+    write(path, values)
 
-    def test_rating_at_or_above_the_threshold_is_a_like(self) -> None:
-        """A rating at the favorite threshold counts as a like."""
-        assert (
-            favorite_from_rating(
-                8.0, favorite_threshold=LIKE_THRESHOLD, dislike_threshold=DISLIKE_THRESHOLD
-            )
-            is True
-        )
+    tags = await async_parse_tags(str(path))
 
-    def test_rating_at_or_below_the_threshold_is_a_dislike(self) -> None:
-        """A rating at the dislike threshold counts as a dislike."""
-        assert (
-            favorite_from_rating(
-                2.0, favorite_threshold=LIKE_THRESHOLD, dislike_threshold=DISLIKE_THRESHOLD
-            )
-            is False
-        )
-
-    def test_rating_between_the_thresholds_stays_neutral(self) -> None:
-        """The band between the two thresholds leaves the flag unset."""
-        assert (
-            favorite_from_rating(
-                6.0, favorite_threshold=LIKE_THRESHOLD, dislike_threshold=DISLIKE_THRESHOLD
-            )
-            is None
-        )
-
-    def test_unrated_file_stays_neutral(self) -> None:
-        """A file with no rating is never turned into a dislike."""
-        assert (
-            favorite_from_rating(
-                None, favorite_threshold=LIKE_THRESHOLD, dislike_threshold=DISLIKE_THRESHOLD
-            )
-            is None
-        )
-
-
-def _audio_tags(**extra_tags: object) -> AudioTags:
-    """Build AudioTags carrying the given raw tag values."""
-    return AudioTags(
-        raw={},
-        sample_rate=44100,
-        channels=2,
-        bits_per_sample=16,
-        format="mp3",
-        bit_rate=320000,
-        duration=1.0,
-        tags={"title": "A title", **extra_tags},
-        has_cover_image=False,
-        filename="a-title.mp3",
-    )
+    assert tags.rating == expected
 
 
-class TestAudioTagsRawRating:
-    """The tag dict is what the provider sees, whichever format the file is in."""
+@pytest.mark.parametrize(
+    ("values", "expected"), [({"RATING": "60"}, 3.0), ({"FMPS_RATING": "1.0"}, 5.0)]
+)
+def test_rating_is_read_from_a_wavpack_file(
+    tmp_path: pathlib.Path, values: dict[str, str], expected: float
+) -> None:
+    """The rating in the APEv2 tags of a file is read back in stars."""
+    path = tmp_path / "track.wv"
+    shutil.copy(RESOURCES_DIR / "MyArtist - MyTitle.wv", path)
+    _write_items(path, values)
 
-    @pytest.mark.parametrize(
-        ("tag_key", "tag_value", "expected"),
-        [
-            ("popm", 255, 255),  # ID3, as an int
-            ("popm", "196", 196),  # and as text, which some taggers produce
-            ("rating", "80", 80.0),  # Vorbis / MP4 freeform
-            ("rating", 80, 80.0),
-            ("rating", "80.0", 80.0),
-        ],
-    )
-    def test_raw_values_are_returned_unnormalized(
-        self, tag_key: str, tag_value: object, expected: float
-    ) -> None:
-        """The provider picks the scale, so the raw value comes through as-is."""
-        tags = _audio_tags(**{tag_key: tag_value})
-        if tag_key == "popm":
-            assert tags.popm_rating == expected
-        else:
-            assert tags.rating_tag == expected
+    # the fixture holds no audio, so ffprobe can not read it
+    assert parse_tags_mutagen(str(path))["rating_stars"] == expected
 
-    def test_unparseable_values_are_ignored(self) -> None:
-        """A malformed rating must not break the scan or invent a favorite."""
-        assert _audio_tags(popm="not-a-number").popm_rating is None
-        assert _audio_tags(rating="not-a-number").rating_tag is None
 
-    def test_file_without_a_rating_tag_returns_none(self) -> None:
-        """A file with no rating tag at all is simply unrated."""
-        tags = _audio_tags()
-        assert tags.popm_rating is None
-        assert tags.rating_tag is None
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+async def test_rating_is_read_from_a_wma_file(tmp_path: pathlib.Path) -> None:
+    """The rating Windows writes to a WMA file, as a number, is read back in stars."""
+    path = tmp_path / "track.wma"
+    _make_wma(path)
+    asf = ASF(str(path))  # type: ignore[no-untyped-call]
+    asf["WM/SharedUserRating"] = 75
+    asf.save()
+
+    tags = await async_parse_tags(str(path))
+
+    assert tags.rating == 4.0

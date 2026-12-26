@@ -1,25 +1,5 @@
 {
   "config_entries": {
-    "rating_import_enabled": {
-      "label": "Import ratings from file tags",
-      "description": "Use a rating already stored in the files to set the favorite state. Off by default; enabling it re-reads the library once."
-    },
-    "rating_favorite_threshold": {
-      "label": "Rating to import as a favorite",
-      "description": "Tracks and albums rated at or above this value are imported as favorites (0 = unrated, 10 = 5 stars)."
-    },
-    "rating_dislike_threshold": {
-      "label": "Rating to import as a dislike",
-      "description": "Tracks and albums rated at or below this value are imported as dislikes (0 = unrated, 10 = 5 stars)."
-    },
-    "rating_popm_scale": {
-      "label": "How ID3 ratings are read",
-      "description": "Taggers disagree about what a POPM value means. Choose the one your library was tagged with."
-    },
-    "rating_tag_scale": {
-      "label": "How RATING values are read",
-      "description": "How the Vorbis RATING field and the MP4 RATING tag are read."
-    },
     "path": {
       "label": "Folder"
     },
@@ -67,6 +47,34 @@
     "library_sync_audiobooks": {
       "label": "Import audiobook files into the Music Assistant library",
       "description": "Define how/if you want to import audiobook files from the filesystem into the Music Assistant library. \nWhen not importing into the library, they can still be manually browsed using the Browse feature."
+    },
+    "ratings_as_likes": {
+      "label": "Like and dislike tracks by their star rating",
+      "description": "Use the star ratings stored in your music files. A track with a high rating is liked and one with a low rating is disliked. When you change the rating in a file, the like or dislike of the track changes with it, also one you set in Music Assistant. The likes and dislikes go to the owner of this source, or to every user it is shared with when it has no owner.\n\nRatings are read when a file is new or changed. Use \"Read all files again\" to include the files that are already in your library."
+    },
+    "setup_ratings_as_likes": {
+      "label": "[%key:provider.filesystem_local::config_entries::ratings_as_likes::label%]",
+      "description": "Use the star ratings stored in your music files: a track with a high rating is liked and one with a low rating is disliked. You can choose which ratings count in the settings of this source."
+    },
+    "like_from_rating": {
+      "label": "Like tracks rated",
+      "options": {
+        "3.0": "3 stars or more",
+        "3.5": "3.5 stars or more",
+        "4.0": "4 stars or more",
+        "4.5": "4.5 stars or more",
+        "5.0": "5 stars"
+      }
+    },
+    "dislike_up_to_rating": {
+      "label": "Dislike tracks rated",
+      "options": {
+        "0.5": "Half a star",
+        "1.0": "1 star or less",
+        "1.5": "1.5 stars or less",
+        "2.0": "2 stars or less",
+        "2.5": "2.5 stars or less"
+      }
     }
   },
   "manifest": {

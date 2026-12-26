@@ -1,100 +1,105 @@
 """
-Translate ratings embedded in file tags into Music Assistant's favorite state.
+Convert the rating a file carries in its tags to stars.
 
-Taggers disagree about the scale a rating is written in, so the scale a library
-was tagged with is a provider setting and every mapping here is monotonic: a
-higher value in the file never produces a lower rating.
+Every tag format has its own scale, and some programs write a scale of their own into it. The
+functions here return the stars of a value, 0.5 to 5.0 in half-star steps, or None when the
+value says that the file is not rated.
 """
 
 from __future__ import annotations
 
-# Ratings are normalized to 0.0-10.0, the scale the Plex provider exposes in its
-# configuration, so a threshold means the same thing in every provider.
-MAX_RATING: float = 10.0
+import math
 
-_MAX_STARS: float = 5.0
+MAX_STARS = 5
 
-POPM_SCALE_WINDOWS: str = "windows"
-POPM_SCALE_ITUNES: str = "itunes"
-
-# Windows Media Player and Explorer write 1/64/128/196/255 and read these bands,
-# which also covers MediaMonkey's 23/64/118/186/252.
-_POPM_BANDS_WINDOWS: tuple[tuple[int, int, float], ...] = (
-    (1, 31, 1.0),
-    (32, 95, 2.0),
-    (96, 159, 3.0),
-    (160, 223, 4.0),
-    (224, 255, 5.0),
+# the highest ID3 POPM byte of each number of stars. The programs that write it disagree:
+# Windows (1, 64, 128, 196, 255), MediaMonkey and MusicBee (13, 23, 54, 64, 118, 128, 186, 196,
+# 242, 255), Picard and Traktor (51, 102, 153, 204, 255), Banshee and Strawberry (1, 64, 128,
+# 192, 255). These bounds read all of them; 1 is one star because Windows writes it for that.
+_POPM_BOUNDS: tuple[tuple[int, float | None], ...] = (
+    (0, None),
+    (1, 1.0),
+    (22, 0.5),
+    (52, 1.0),
+    (63, 1.5),
+    (109, 2.0),
+    (127, 2.5),
+    (169, 3.0),
+    (191, 3.5),
+    (218, 4.0),
+    (247, 4.5),
+    (255, 5.0),
 )
 
-# iTunes squeezes five stars into 20/40/60/80/100, so its bands sit lower. Read
-# with the bands above, an iTunes four star rating (80) would be two stars.
-_POPM_BANDS_ITUNES: tuple[tuple[int, int, float], ...] = (
-    (1, 29, 1.0),
-    (30, 49, 2.0),
-    (50, 69, 3.0),
-    (70, 89, 4.0),
-    (90, 255, 5.0),
+# the highest WM/SharedUserRating of each number of stars, for the values of Windows
+# (1, 25, 50, 75, 99) and those of Picard (19, 39, 59, 79, 99)
+_WMA_BOUNDS: tuple[tuple[int, float | None], ...] = (
+    (0, None),
+    (22, 1.0),
+    (42, 2.0),
+    (66, 3.0),
+    (86, 4.0),
+    (99, 5.0),
 )
 
-_POPM_BANDS: dict[str, tuple[tuple[int, int, float], ...]] = {
-    POPM_SCALE_WINDOWS: _POPM_BANDS_WINDOWS,
-    POPM_SCALE_ITUNES: _POPM_BANDS_ITUNES,
-}
 
-TAG_SCALE_PERCENT: str = "percent"
-TAG_SCALE_STARS: str = "stars"
-
-_PERCENTAGE_MAX: float = 100.0
-
-
-def popm_to_rating(popm_rating: int, scale: str = POPM_SCALE_WINDOWS) -> float | None:
+def stars_from_popm(value: int) -> float | None:
     """
-    Return the normalized rating for an ID3 POPM value.
+    Return the stars of an ID3 POPM rating.
 
-    :param popm_rating: The POPM rating, 0-255. 0 means unrated and returns None.
-    :param scale: The scale to read the value with, see :data:`POPM_SCALE_WINDOWS`.
+    :param value: The rating byte (0-255).
     """
-    if popm_rating <= 0:
+    return _stars_within(value, _POPM_BOUNDS)
+
+
+def stars_from_wma(value: str | None) -> float | None:
+    """
+    Return the stars of a WMA (WM/SharedUserRating) rating.
+
+    :param value: The value of the tag (0-99), or None when the file has none.
+    """
+    return _stars_within(_parse_number(value), _WMA_BOUNDS)
+
+
+def stars_from_number(value: str | None) -> float | None:
+    """
+    Return the stars of a rating written as a plain number.
+
+    :param value: The value of the tag, in stars (up to 5) or as a percentage (up to 100), or
+        None when the file has none.
+    """
+    number = _parse_number(value)
+    if number > 100:
         return None
-    for lower, upper, stars in _POPM_BANDS.get(scale, _POPM_BANDS_WINDOWS):
-        if lower <= popm_rating <= upper:
-            return (stars / _MAX_STARS) * MAX_RATING
-    return None
+    return _to_half_stars(number if number <= MAX_STARS else number / 100 * MAX_STARS)
 
 
-def tag_value_to_rating(value: float, scale: str = TAG_SCALE_PERCENT) -> float | None:
+def stars_from_fraction(value: str | None) -> float | None:
     """
-    Return the normalized rating for a Vorbis RATING or MP4 RATING value.
+    Return the stars of a rating written as a fraction.
 
-    :param value: The value as written in the file. 0 means unrated and returns None.
-    :param scale: The scale to read the value with, see :data:`TAG_SCALE_PERCENT`.
+    :param value: The value of the tag (0.0-1.0), or None when the file has none.
     """
-    if value <= 0:
+    number = _parse_number(value)
+    return _to_half_stars(number * MAX_STARS) if number <= 1 else None
+
+
+def _parse_number(value: str | None) -> float:
+    """Return the number in a tag value, 0 (not rated) when it holds none."""
+    try:
+        number = float(value or 0)
+    except ValueError:
+        return 0
+    return number if math.isfinite(number) else 0
+
+
+def _stars_within(value: float, bounds: tuple[tuple[int, float | None], ...]) -> float | None:
+    """Return the stars of the first bound the value does not exceed."""
+    return next((stars for highest, stars in bounds if value <= highest), None)
+
+
+def _to_half_stars(stars: float) -> float | None:
+    """Return the stars rounded to the nearest half star, None when there are none."""
+    if stars <= 0:
         return None
-    if scale == TAG_SCALE_STARS:
-        return (min(value, _MAX_STARS) / _MAX_STARS) * MAX_RATING
-    return (min(value, _PERCENTAGE_MAX) / _PERCENTAGE_MAX) * MAX_RATING
-
-
-def favorite_from_rating(
-    rating: float | None,
-    *,
-    favorite_threshold: float,
-    dislike_threshold: float,
-) -> bool | None:
-    """
-    Return the favorite state for a normalized rating.
-
-    :param rating: The normalized rating, 0.0-10.0, or None when unrated.
-    :param favorite_threshold: Minimum rating to return True.
-    :param dislike_threshold: Maximum rating to return False. A rating between the
-        two thresholds returns None, as does an unrated item.
-    """
-    if rating is None:
-        return None
-    if rating >= favorite_threshold:
-        return True
-    if rating <= dislike_threshold:
-        return False
-    return None
+    return max(0.5, math.floor(stars * 2 + 0.5) / 2)
