@@ -5482,6 +5482,9 @@ class StreamsAudio:
                 16 if source_bit_depth <= 16 else 24 if source_bit_depth <= 24 else 32
             )
             output_bit_depth = min(output_bit_depth, source_container_bit_depth)
+        if content_type.is_lossless():
+            # a player that does not list the depth of the source gets the lowest one it does
+            output_bit_depth = max(output_bit_depth, min(bit_depths_for_rate, default=16))
         if output_format_str == "pcm" or (
             content_type == ContentType.WAV and not player.reads_wav_header
         ):
