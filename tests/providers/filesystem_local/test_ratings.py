@@ -343,6 +343,35 @@ async def test_opening_a_file_gives_its_rating_when_ratings_are_not_used(source:
     assert track.metadata.rating == 5.0
 
 
+async def test_a_refresh_of_a_file_the_sync_read_brings_its_rating_in(source: _Source) -> None:
+    """A track refreshed from a file that did not change since the sync gets the file's rating."""
+    await source.load(SWITCH_ON)
+    await source.sync(song=None)
+    # the rating as the file has it, without the file reading as changed
+    source.ratings[SONG] = 5.0
+    track = await source.mass.music.tracks.get_library_item(await source.track_id())
+
+    with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=source._parse)):
+        await source.mass.music.refresh_item(track)
+
+    assert await source.stored_rating() == 5.0
+
+
+async def test_a_deleted_copy_takes_its_rating_along(source: _Source) -> None:
+    """A track that lost one of its two files has the rating of the file it has left."""
+    await source.load(SWITCH_ON)
+    await source.sync(song=5.0)
+    await source.sync(copy=1.0)
+    assert await source.stored_rating() == 1.0
+    (source.folder / COPY).unlink()
+
+    await source.sync()
+    assert await source.stored_rating() == 5.0
+    await source.sync(song=1.0)
+
+    assert await source.state() is False
+
+
 @pytest.mark.parametrize("refresh", ["refresh_item", "update_metadata"])
 @pytest.mark.parametrize(
     ("before", "after", "state"), [(5.0, 1.0, False), (None, 5.0, True)], ids=["changed", "first"]

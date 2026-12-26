@@ -44,9 +44,9 @@ serves. Only a sync does this, never reading a single file to show or play it:
 - a file without a rating, or one whose rating was removed, changes nothing;
 - a track with more than one local file keeps to filling in, as it can not be told which of the
   files gave the stored rating;
-- reading a single file of a library track, as a refresh of the track does, keeps the stored rating
-  and checksum when the file is rated otherwise. The next sync then reads the file as changed and
-  brings the new rating in together with its like.
+- reading a single file that changed since the last sync, as a refresh of its library track does,
+  keeps the stored rating and checksum when the file is rated otherwise. The next sync then reads
+  the file as changed and brings the new rating in together with its like.
 
 CUE sheet tracks have no rating, since the rating in the tags is that of the whole audio file.
 Neither have the tracks of the cloud sources and WebDAV: ratings are read with mutagen, which needs

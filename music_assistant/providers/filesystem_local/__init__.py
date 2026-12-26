@@ -3548,11 +3548,7 @@ class LocalFileSystemProvider(MusicProvider):
         )
         if stored is None or stored.metadata.rating == track.metadata.rating:
             return
-        # a sync tells a changed rating from the one stored on the track, so a refresh that
-        # stores this track must not get ahead of it. The stored checksum makes the next sync
-        # read the file as changed
-        track.metadata.rating = stored.metadata.rating
-        checksum = next(
+        synced_checksum = next(
             (
                 x.details
                 for x in stored.provider_mappings
@@ -3560,8 +3556,15 @@ class LocalFileSystemProvider(MusicProvider):
             ),
             None,
         )
+        if any(x.details == synced_checksum for x in track.provider_mappings):
+            # a sync read the file as it is now, so the stored rating is that of another file
+            return
+        # a sync tells a changed rating from the one stored on the track, so a refresh that
+        # stores this track must not get ahead of it. The stored checksum makes the next sync
+        # read the file as changed
+        track.metadata.rating = stored.metadata.rating
         for mapping in track.provider_mappings:
-            mapping.details = checksum
+            mapping.details = synced_checksum
 
     async def _drop_stale_album_links(self, track: Track, prior: Track) -> None:
         """
