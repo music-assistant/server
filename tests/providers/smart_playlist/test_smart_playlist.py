@@ -8,6 +8,7 @@ import logging
 import random
 import time
 from functools import partial
+from types import MethodType
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
@@ -49,6 +50,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     user_auth_context,
 )
 from music_assistant.helpers.track_filter import track_filter
+from music_assistant.mass import MusicAssistant
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 from music_assistant.providers.smart_playlist import (
@@ -2966,6 +2968,37 @@ async def test_refresh_ai_description_stores_and_updates(tmp_path: Any) -> None:
     assert (
         cast("Any", plugin)._update_playlist_description.await_args.args[1] == "Fresh AI summary."
     )
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_a_description_that_is_still_to_be_written(tmp_path: Any) -> None:
+    """A description the engine still works on is not stored once the provider is unloaded."""
+    asked = asyncio.Event()
+
+    async def never_reply(_prompt: str, **_kwargs: str) -> str:
+        asked.set()
+        await asyncio.Event().wait()
+        return ""
+
+    ai_provider = _make_ai_provider()
+    ai_provider.ai_query.side_effect = never_reply
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    use_real_create_task(mass)
+    mass.cancel_task = MethodType(MusicAssistant.cancel_task, mass)
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True)
+    plugin._schedule_ai_description_refresh("abc")
+    await asked.wait()
+    task = mass._tracked_tasks["smart_playlist_ai_desc_abc"]
+
+    await plugin.unload()
+
+    done, _ = await asyncio.wait([task], timeout=1)
+    # so a description that was left to run does not outlive the test
+    task.cancel()
+    assert done
+    assert "abc" not in plugin._descriptions_store
 
 
 @pytest.mark.asyncio

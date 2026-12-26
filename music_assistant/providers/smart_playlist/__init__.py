@@ -285,6 +285,10 @@ class SmartPlaylistProvider(PluginProvider):
         for unregister in self._unregister_handles:
             unregister()
         self._unregister_handles.clear()
+        # a description that is still to be written would store the playlists as this instance
+        # holds them, over what a newly loaded one saved since
+        for playlist_id in self._rules_store:
+            self.mass.cancel_task(f"smart_playlist_ai_desc_{playlist_id}")
         if is_removed:
             # Remove all library entries — MA has no other mechanism to clean them up on removal.
             for playlist_id in list(self._rules_store):
