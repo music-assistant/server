@@ -479,9 +479,10 @@ An administrator sets two things for the whole server:
 - **The sign-in method that opens by itself** (`auto_launch_provider_id`, none by default): the
   login page of a client starts it right away, where it can start that method; the server's own
   `/login` page does not. It is the id a client starts the sign-in with, of a loaded auth
-  provider that signs in through the browser; any other is refused
-  (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded, and
-  clients get none meanwhile
+  provider that signs in through the browser; choosing any other is refused
+  (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded:
+  `auth/policy` still returns it and a save can pass it unchanged, and the login page gets none
+  meanwhile
 
 Password sign-in can be switched off while at least one enabled administrator has a linked
 identity or Home Assistant account at an auth provider that is loaded, available and signs in

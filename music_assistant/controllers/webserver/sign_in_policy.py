@@ -44,12 +44,9 @@ class SignInPolicyManager:
     async def get_policy(self) -> AuthPolicy:
         """Return the policy as an administrator set it, and whether passwords can be disabled."""
         can_disable = await self._can_disable_password_login()
-        provider_id = self._auto_launch_provider_id
-        if provider_id and not self._auth.get_auth_provider(provider_id):
-            provider_id = None
         return AuthPolicy(
             password_login_enabled=self._password_login_enabled,
-            auto_launch_provider_id=provider_id,
+            auto_launch_provider_id=self._auto_launch_provider_id,
             can_disable_password_login=can_disable,
             cannot_disable_reason=None if can_disable else NO_ADMIN_IDENTITY,
         )
@@ -63,8 +60,9 @@ class SignInPolicyManager:
         :param password_login_enabled: Let every user sign in with a password.
         :param auto_launch_provider_id: The id clients start a sign-in with of the auth provider
             that the login page opens right away, None for none.
-        :raises InvalidDataError: If password sign-in can not be switched off right now, or the
-            auth provider is not loaded or does not sign in through the browser.
+        :raises InvalidDataError: If password sign-in can not be switched off right now, or
+            another auth provider is chosen that is not loaded or does not sign in through the
+            browser.
         """
         if (
             self._password_login_enabled
@@ -74,7 +72,8 @@ class SignInPolicyManager:
             raise InvalidDataError(
                 "No administrator can sign in without a password", translation_key=NO_ADMIN_IDENTITY
             )
-        if auto_launch_provider_id is not None:
+        # the stored choice is kept as it is, also while its provider is not loaded
+        if auto_launch_provider_id not in (None, self._auto_launch_provider_id):
             provider = self._auth.get_auth_provider(auto_launch_provider_id)
             if not provider or not provider.requires_redirect:
                 raise InvalidDataError(

@@ -443,16 +443,18 @@ async def test_only_a_browser_sign_in_opens_by_itself(auth_manager: Authenticati
 async def test_the_provider_that_opens_comes_back_with_its_provider(
     auth_manager: AuthenticationManager,
 ) -> None:
-    """The setting is kept, but not returned, while its provider is not loaded."""
+    """The setting survives a save while its provider is not loaded, the login page gets none."""
     provider = _load_provider(auth_manager)
     await auth_manager.update_policy(True, OIDC)
 
     del auth_manager.mass._providers[OIDC]
-    assert (await auth_manager.get_policy()).auto_launch_provider_id is None
+    assert (await auth_manager.get_policy()).auto_launch_provider_id == OIDC
     assert (await auth_manager.get_sign_in_options()).auto_launch_provider_id is None
+    assert (await auth_manager.update_policy(True, OIDC)).auto_launch_provider_id == OIDC
+    with pytest.raises(InvalidDataError):
+        await auth_manager.update_policy(True, "oidc--other")
 
     auth_manager.mass._providers[OIDC] = provider
-    assert (await auth_manager.get_policy()).auto_launch_provider_id == OIDC
     assert (await auth_manager.get_sign_in_options()).auto_launch_provider_id == OIDC
 
 

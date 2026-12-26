@@ -1291,7 +1291,8 @@ class AuthenticationManager:
         """
         Get the sign-in policy as it is set (requires the users.read scope).
 
-        The auto_launch_provider_id is None while its auth provider is not loaded.
+        The auto_launch_provider_id is also returned while its auth provider is not loaded;
+        auth/signin_methods tells what the login page opens right now.
         """
         return await self.policy.get_policy()
 
@@ -1308,8 +1309,8 @@ class AuthenticationManager:
         :param auto_launch_provider_id: The provider_id of the sign-in method that the login
             page starts right away, None to show the login page.
         :return: The new policy.
-        :raises InvalidDataError: If password sign-in can not be switched off, or the sign-in
-            method is unknown or does not sign in through the browser.
+        :raises InvalidDataError: If password sign-in can not be switched off, or another
+            sign-in method is chosen that is unknown or does not sign in through the browser.
         """
         await self.policy.update_policy(password_login_enabled, auto_launch_provider_id)
         return await self.policy.get_policy()
