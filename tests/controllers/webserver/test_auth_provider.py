@@ -1145,7 +1145,7 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
     assert response.headers["Cache-Control"] == "no-store"
     page = response.text or ""
     assert ">https://other.example.com:8443</p>" in page
-    assert "You are signing in to Music Assistant at:" in page
+    assert "Your sign-in to Music Assistant goes to:" in page
     assert "Set this address as the External URL" in page
     assert "requesting access" not in page
     assert "uthorize" not in page
@@ -1456,7 +1456,7 @@ async def test_a_sign_in_to_link_asks_before_it_returns_to_another_address(
         assert "You are adding the account you just signed in with" in page
         assert "Continue only if you started this yourself" in page
         assert f">{urlsplit(return_url).scheme}://{urlsplit(return_url).netloc}</p>" in page
-        assert "You are signing in to Music Assistant at" not in page
+        assert "Your sign-in to Music Assistant goes to" not in page
         assert "wants to add" not in page
         assert "consent-hint" not in page
         cancel = _get_links(page)[1]
@@ -1608,7 +1608,7 @@ async def test_a_sign_in_without_a_challenge_asks_like_one_with_a_challenge(
         assert SIGN_IN_CONSENT_HEADERS.items() <= response.headers.items()
         assert "const requiresConsent = true;" in page
         assert ">https://other.example.com:8443</p>" in page
-        assert "You are signing in to Music Assistant at:" in page
+        assert "Your sign-in to Music Assistant goes to:" in page
         assert "requesting access" not in page
         base = 'https://other.example.com:8443/app?a=1&b="2"'
         assert links == [

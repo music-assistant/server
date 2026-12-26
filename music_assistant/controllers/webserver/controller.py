@@ -172,8 +172,8 @@ SIGN_IN_TEST_DONE_HTML: Final = """
 SIGN_IN_CONSENT_TEXTS: Final = {
     "login": {
         "{TITLE}": "Sign in at this address?",
-        "{TEXT}": "You are signing in to Music Assistant at:",
-        "{QUESTION}": "Continue if this is where you opened Music Assistant. "
+        "{TEXT}": "Your sign-in to Music Assistant goes to:",
+        "{QUESTION}": "Continue if you started this sign-in at that address and trust it. "
         "If not, choose Cancel.",
     },
     "link": {
