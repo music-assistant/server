@@ -23,7 +23,7 @@ from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
 from mutagen.asf import ASF, ASFTags
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TCOM, TDOR, TDRC, TPE2, TSST, TXXX, UFID
+from mutagen.id3 import ID3, TBPM, TCOM, TDOR, TDRC, TIT1, TPE2, TSST, TXXX, UFID
 from mutagen.mp4 import MP4, AtomDataType, MP4Cover, MP4FreeForm
 from PIL import Image
 
@@ -2185,3 +2185,63 @@ def test_parse_asf_tags_compilation_flag(value: str | bool, expected: bool) -> N
     asf_tags["WM/IsCompilation"] = [value]
 
     assert _tags_with(_parse_asf_tags(asf_tags)).is_compilation is expected
+
+
+def test_work_and_bpm_properties() -> None:
+    """Work and BPM tags surface as typed properties, unset when absent."""
+    parsed = _tags_with({"work": "Symphony No. 9", "bpm": "128"})
+    assert parsed.work == "Symphony No. 9"
+    assert parsed.bpm == 128.0
+    parsed = _tags_with({})
+    assert parsed.work is None
+    assert parsed.bpm is None
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected_work", "expected_bpm"),
+    [
+        ({"work": "  Moonlight Sonata  ", "bpm": "72"}, "Moonlight Sonata", 72.0),
+        ({"work": "", "bpm": ""}, None, None),
+        ({"bpm": "not-a-number"}, None, None),
+        ({"bpm": "0"}, None, None),
+        ({"bpm": "-5"}, None, None),
+        ({"bpm": "128.5"}, None, 128.5),
+    ],
+)
+def test_work_and_bpm_edge_cases(
+    raw_tags: dict[str, str], expected_work: str | None, expected_bpm: float | None
+) -> None:
+    """Blank and unparsable work/BPM values read as unset, never as errors."""
+    parsed = _tags_with(raw_tags)
+    assert parsed.work == expected_work
+    assert parsed.bpm == expected_bpm
+
+
+def test_id3_work_and_bpm_parsed() -> None:
+    """ID3 TIT1 (work) and TBPM (bpm) land in the tags dict."""
+    frames = {
+        "TIT1": TIT1(encoding=3, text=["Ember Work"]),
+        "TBPM": TBPM(encoding=3, text=["128"]),
+    }
+    mock_tags = MagicMock()
+    mock_tags.get = lambda key: frames.get(key)
+    mock_tags.getall = lambda _frame: []
+    result = _parse_id3_tags(mock_tags)
+    assert result.get("work") == "Ember Work"
+    assert result.get("bpm") == "128"
+
+
+def test_vorbis_work_and_bpm_parsed() -> None:
+    """Vorbis WORK and BPM comments land in the tags dict."""
+    mock_tags = _create_mock_vorbis_tags({"WORK": ["Ember Field"], "BPM": ["98"]})
+    result = _parse_vorbis_tags(mock_tags)
+    assert result.get("work") == "Ember Field"
+    assert result.get("bpm") == "98"
+
+
+def test_mp4_work_and_bpm_parsed() -> None:
+    """MP4 wrk atom (work) and tmpo atom (bpm) land in the tags dict."""
+    mock_tags = _create_mock_mp4_tags({"\u00a9wrk": ["Ember Atom"], "tmpo": [120]})
+    result = _parse_mp4_tags(mock_tags)
+    assert result.get("work") == "Ember Atom"
+    assert result.get("bpm") == 120

@@ -4241,8 +4241,15 @@ class LocalFileSystemProvider(MusicProvider):
         track.metadata.copyright = tags.get("copyright")
         track.metadata.release_date = tags.release_date
         track.metadata.lyrics = tags.lyrics
-        track.metadata.grouping = tags.get("grouping")
+        track.metadata.grouping = tags.get("grouping") or tags.work
         track.metadata.description = tags.get("comment")
+        # the composer of a music track has no model field of its own; the tag is
+        # already read for audiobooks, so surface it as a performer for music too
+        if tags.composers:
+            track.metadata.performers = set(tags.composers)
+        # a tempo written in the tags is read (AudioTags.bpm) but not stored on the
+        # track: audio_metadata is analysis-owned and is rebuilt on every read, so a
+        # tag value seeded here would be silently clobbered; see properties in helpers/tags
         explicit_tag = tags.get("itunesadvisory")
         if explicit_tag is not None:
             track.metadata.explicit = explicit_tag == "1"

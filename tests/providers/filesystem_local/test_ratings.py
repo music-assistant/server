@@ -44,6 +44,7 @@ class _Source:
         self.folder = folder
         self.ratings: dict[str, float | None] = {}
         self.writes = 0
+        self.extra_tags: dict[str, str] = {}
 
     @property
     def provider(self) -> LocalFileSystemProvider:
@@ -143,6 +144,7 @@ class _Source:
             "track": "1",
             "isrc": "USRC17607839",
             "rating_stars": self.ratings[str(file.relative_to(self.folder))],
+            **self.extra_tags,
         }
         return AudioTags(
             raw={},
@@ -403,3 +405,25 @@ async def test_a_refresh_before_the_sync_leaves_the_rating_to_the_sync(
 
     assert await source.stored_rating() == after
     assert await source.state() is state
+
+
+async def test_work_composer_and_bpm_are_stored_on_the_track(source: _Source) -> None:
+    """Work fills grouping and composer becomes a performer on the stored track."""
+    await source.load({})
+    source.extra_tags = {"work": "Ember Work", "composer": "Jane Composer", "bpm": "121"}
+    await source.sync(song=None)
+    track = await source.mass.music.tracks.get_library_item(await source.track_id())
+    assert track.metadata.grouping == "Ember Work"
+    assert track.metadata.performers == {"Jane Composer"}
+    # tag tempo is parsed (AudioTags.bpm) but intentionally not stored on the track:
+    # audio_metadata is rebuilt from audio analysis on every read
+    assert track.audio_metadata is None
+
+
+async def test_grouping_wins_over_work(source: _Source) -> None:
+    """An explicit grouping tag is never displaced by the work tag."""
+    await source.load({})
+    source.extra_tags = {"work": "Ember Work", "grouping": "Explicit Grouping"}
+    await source.sync(song=None)
+    track = await source.mass.music.tracks.get_library_item(await source.track_id())
+    assert track.metadata.grouping == "Explicit Grouping"
