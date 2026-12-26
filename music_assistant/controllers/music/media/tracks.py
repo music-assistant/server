@@ -1010,6 +1010,66 @@ class TracksController(MediaControllerBase[Track]):
             merged.add(other.item_id)
         return merged
 
+    async def detach_retagged_file(self, sync_details: TrackSyncDetails, prov_track: Track) -> bool:
+        """
+        Take a retagged file of the user's own off the library track it shares with another file.
+
+        This only happens when the same provider still has another file with the recording id of
+        the track. A file on another server says nothing, as that server may not have read the
+        new tags yet.
+
+        :param sync_details: The sync snapshot of the library track the file is mapped to.
+        :param prov_track: The track as the provider now reports the file.
+        :return: True if the file was taken off, so the library sync must add it again.
+        """
+        recordings = self._recording_ids(prov_track)
+        if (
+            not recordings
+            or not sync_details.recording_ids
+            or recordings & sync_details.recording_ids
+            or not self._serves_own_files(prov_track.provider)
+        ):
+            return False
+        own_ids = {(x.provider_domain, x.item_id) for x in prov_track.provider_mappings}
+        # sorted, so that the track is rebuilt from the same file every time
+        for mapping in sorted(sync_details.provider_mappings, key=lambda x: x.item_id):
+            if (
+                mapping.provider_instance != prov_track.provider
+                or (mapping.provider_domain, mapping.item_id) in own_ids
+            ):
+                continue
+            with suppress(MediaNotFoundError):
+                kept_file = await self.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    force_refresh=True,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
+                )
+                if self._recording_ids(kept_file) & sync_details.recording_ids:
+                    break
+        else:
+            return False
+        self.logger.debug(
+            "Detaching %s from track %s: its recording id changed",
+            prov_track.uri,
+            sync_details.item_id,
+        )
+        # another account on the server has the same file, and would lead it back to this track
+        for mapping in sync_details.provider_mappings:
+            if (mapping.provider_domain, mapping.item_id) in own_ids:
+                await self.remove_provider_mapping(
+                    sync_details.item_id, mapping.provider_instance, mapping.item_id
+                )
+        # the track can still have the details and album position of the retagged file
+        library_track = await self.get_library_item(sync_details.item_id)
+        await self._update_library_item(
+            sync_details.item_id,
+            replace(kept_file, provider_mappings=library_track.provider_mappings),
+            overwrite=True,
+        )
+        return True
+
     async def correct_recording_ids(self, prov_tracks: Iterable[Track]) -> None:
         """
         Correct library tracks that hold their release track id as recording id.
@@ -2371,8 +2431,15 @@ class TracksController(MediaControllerBase[Track]):
                 JOIN artists ON artists.item_id = track_artists.artist_id
                 WHERE track_artists.track_id = tracks.item_id
             ) AS has_artists
+            , (
+                SELECT JSON_GROUP_ARRAY(external_id_lookup.external_id)
+                FROM external_id_lookup INDEXED BY external_id_lookup_item_id_idx
+                WHERE external_id_lookup.media_type = 'track'
+                AND external_id_lookup.item_id = tracks.item_id
+                AND external_id_lookup.external_id_type = :recording_id_type
+            ) AS recording_ids
         """
-        return extra_columns, "", {}
+        return extra_columns, "", {"recording_id_type": ExternalID.MB_RECORDING.value}
 
     def _parse_sync_details_row(self, db_row: Mapping[str, Any]) -> TrackSyncDetails:
         """Parse a raw sync-details db row into a TrackSyncDetails object."""
@@ -2383,6 +2450,10 @@ class TracksController(MediaControllerBase[Track]):
             images=self._parse_sync_details_images(db_row),
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
+            recording_ids=frozenset(
+                normalize_external_id(ExternalID.MB_RECORDING, x)
+                for x in json_loads(db_row["recording_ids"])
+            ),
         )
 
     def _parse_summary_row(
