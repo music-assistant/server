@@ -254,7 +254,9 @@ class BlockStream:
 
         :param encoded: The encode of the stream, closed when the stream ends.
         """
-        self._task = self._loop.create_task(self._fill(encoded))
+        # the encode runs its first step here: one that never ran would not give back what
+        # it holds when the stream closes
+        self._task = self._loop.create_task(self._fill(encoded), eager_start=True)
         self._watch()
 
     def wanted(self) -> bool:

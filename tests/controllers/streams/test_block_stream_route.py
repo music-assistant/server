@@ -1017,3 +1017,29 @@ async def test_a_plain_request_for_a_station_ends_the_block_stream_of_its_player
     # the block stream is gone: its next block is one of a stream that does not run
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
         await _fetch_station(ctrl, "bytes=128000-255999")
+
+
+async def test_a_live_source_taken_over_before_its_block_stream_starts_is_unselected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream that ends before its encode wrote anything gives the selection it holds back."""
+    ctrl, provider, _player, session, encoder = _live_source_rig(monkeypatch)
+
+    async def _taken_over(**_kwargs: Any) -> AudioFormat:
+        # a newer request claims the source while this one works out its formats
+        session.stream_session_id = "newer-request"
+        return PCM_FORMAT
+
+    ctrl.audio.select_pcm_format = AsyncMock(side_effect=_taken_over)
+
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await _fetch_source(ctrl, session, "bytes=0-127999")
+    await asyncio.sleep(1)
+
+    provider.on_source_selected.assert_awaited_once()
+    selected = provider.on_source_selected.await_args.args[3]
+    provider.on_source_unselected.assert_awaited_once_with("main", OWNER_ID, selected)
+    # the source stays on its player, where the newer request has it
+    ctrl.mass.players.deselect_source.assert_not_awaited()
+    assert encoder.starts == encoder.closed
+    assert ctrl._active_output_streams == 0

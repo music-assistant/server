@@ -427,6 +427,18 @@ async def test_closing_a_stream_ends_its_encode_and_a_request_that_waits() -> No
     assert not blocks.in_use
 
 
+async def test_a_stream_closed_as_it_starts_still_ends_its_encode() -> None:
+    """An encode gives back what it holds when it ends, which one that never ran would not."""
+    encode = _Encode()
+    blocks = _stream(encode)
+
+    blocks.close()
+    await _ended(blocks)
+
+    assert encode.starts == 1
+    assert encode.closed
+
+
 async def test_an_encode_that_ended_gives_the_stream_its_real_size() -> None:
     """Once the source ended, the stream is as long as what its encode wrote."""
     encode = _Encode()
