@@ -21,6 +21,7 @@ from aiohttp import (
     ClientConnectorSSLError,
     ClientResponseError,
     ClientSession,
+    ConnectionTimeoutError,
     RequestInfo,
 )
 from aiohttp.test_utils import make_mocked_request
@@ -663,9 +664,11 @@ async def test_uncaught_finish_error_localizes_abort(flow_mass: MusicAssistant) 
         assert abort_step.reason == str(error)
 
 
-def _connect_error(error_type: type[ClientConnectorError] = ClientConnectorError) -> Exception:
+def _connect_error(
+    error_type: type[ClientConnectorError] = ClientConnectorError, host: str = "127.0.0.1"
+) -> Exception:
     """Return the error of a connection that could not be made."""
-    return error_type(MagicMock(host="127.0.0.1", port=9, ssl=True), OSError("refused"))
+    return error_type(MagicMock(host=host, port=9, ssl=True), OSError("refused"))
 
 
 def _http_error(status: int) -> Exception:
@@ -687,6 +690,13 @@ def _caused_by(error: Exception, cause: Exception) -> Exception:
         pytest.param(_connect_error(), "server_not_responding", id="no connection"),
         pytest.param(TimeoutError(), "server_not_responding", id="timeout"),
         pytest.param(
+            ConnectionTimeoutError(
+                "Connection timeout to host http://127.0.0.1:9/rest/ping?t=secret-token"
+            ),
+            "server_not_responding",
+            id="timeout with credentials in the url",
+        ),
+        pytest.param(
             _caused_by(
                 ProviderUnavailableError("x"), _caused_by(RuntimeError("x"), _connect_error())
             ),
@@ -695,7 +705,17 @@ def _caused_by(error: Exception, cause: Exception) -> Exception:
         ),
         pytest.param(_http_error(404), "server_unexpected_answer", id="other server"),
         pytest.param(
-            _caused_by(LoginFailed("x"), _http_error(401)), "login_failed", id="wrong password"
+            _caused_by(LoginFailed("x"), _http_error(404)),
+            "server_unexpected_answer",
+            id="other server, raised as another error",
+        ),
+        pytest.param(_http_error(401), "login_failed", id="wrong password"),
+        pytest.param(_http_error(403), "login_failed", id="no access"),
+        pytest.param(_http_error(429), "rate_limited", id="too many requests"),
+        pytest.param(
+            _caused_by(ProviderUnavailableError("x"), _http_error(403)),
+            "provider_unavailable",
+            id="no access, raised as another error",
         ),
         pytest.param(
             _connect_error(ClientConnectorSSLError),
@@ -741,14 +761,14 @@ async def test_failed_server_connection_says_what_to_check(
     assert abort_step.type == FlowStepType.ABORT
     reason = abort_step.reason_translation
     assert (reason.key if reason else None) == translation_key
-    replaced = str(translation_key).startswith("server_")
+    replaced = translation_key != getattr(error, "translation_key", None)
     assert (f"Setup of {FAKE_DOMAIN} failed: {translation_key}" in caplog.text) == replaced
     assert "secret-token" not in caplog.text
 
 
 @pytest.mark.parametrize("address", ["192.168.1.4", "192.168.1.4:8096", "jellyfin:8096"])
 async def test_address_without_scheme_asks_for_full_address(
-    flow_mass: MusicAssistant, address: str
+    flow_mass: MusicAssistant, caplog: pytest.LogCaptureFixture, address: str
 ) -> None:
     """An address without http:// or https:// gets a text that asks for the full address."""
 
@@ -757,7 +777,7 @@ async def test_address_without_scheme_asks_for_full_address(
 
     async def load_provider_config(*_args: object) -> None:
         async with ClientSession() as http_session:
-            await http_session.get(f"{address}/login")
+            await http_session.get(f"{address}/login?t=secret-token")
 
     with (
         _use_flow(flow_mass, run_setup),
@@ -767,6 +787,29 @@ async def test_address_without_scheme_asks_for_full_address(
         abort_step = await flow_mass.config.submit_setup_flow(step.flow_id, {"url": address})
     assert abort_step.reason_translation is not None
     assert abort_step.reason_translation.key == "server_address_invalid"
+    assert "server_address_invalid" in caplog.text
+    assert "secret-token" not in caplog.text
+
+
+async def test_failed_connection_to_bare_hostname_says_what_to_check(
+    flow_mass: MusicAssistant,
+) -> None:
+    """A hostname without http:// is an address as well for a provider that asks for one."""
+
+    async def run_setup(session: SetupSession) -> None:
+        await session.finish(await session.form([URL_ENTRY]))
+
+    error = _caused_by(SetupFailedError("x"), _connect_error(host="amplipi.local"))
+    with (
+        _use_flow(flow_mass, run_setup),
+        patch.object(flow_mass, "load_provider_config", AsyncMock(side_effect=error)),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+        abort_step = await flow_mass.config.submit_setup_flow(
+            step.flow_id, {"url": "AmpliPi.local"}
+        )
+    assert abort_step.reason_translation is not None
+    assert abort_step.reason_translation.key == "server_not_responding"
 
 
 async def test_failed_connection_to_online_service_keeps_its_error(

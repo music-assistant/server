@@ -135,6 +135,18 @@ class TestErrorHandling:
         client, _ = _client(_FakeResponse(json_data={"status": "ok"}))
         assert await client.health() is True
 
+    async def test_check_health_tells_a_wrong_answer_from_a_failed_request(self) -> None:
+        """check_health() has a cause for a failed request, and none for a wrong answer."""
+        for response in (_FakeResponse(status=404), _FakeResponse(json_data={"status": "x"})):
+            client, _ = _client(response)
+            with pytest.raises(AudioMuseError) as exc_info:
+                await client.check_health()
+            assert exc_info.value.__cause__ is None
+        client, _ = _client(exc=TimeoutError())
+        with pytest.raises(AudioMuseError) as exc_info:
+            await client.check_health()
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+
     async def test_unexpected_payload_shape_degrades(self) -> None:
         """A non-list similar_tracks payload degrades to an empty list."""
         client, _ = _client(_FakeResponse(json_data={"weird": True}))

@@ -94,9 +94,15 @@ class AudioMuseAiPlugin(PluginProvider):
         self._client = AudioMuseClient(
             self.mass.http_session, base_url, str(token) if token else None, self.logger
         )
-        if not await self._client.health():
-            msg = f"Could not reach AudioMuse-AI server at {base_url}"
-            raise SetupFailedError(msg, translation_key="server_not_responding")
+        try:
+            await self._client.check_health()
+        except AudioMuseError as err:
+            msg = f"Could not reach AudioMuse-AI server at {base_url}: {err}"
+            if err.__cause__ is None:
+                # something answered, but not a working AudioMuse-AI
+                self.logger.warning(msg)
+                raise SetupFailedError(msg, translation_key="server_unexpected_answer") from err
+            raise SetupFailedError(msg) from err
         await self._client.check_auth()
         self.logger.info("Connected to AudioMuse-AI at %s", base_url)
 

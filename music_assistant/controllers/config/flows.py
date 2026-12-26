@@ -53,6 +53,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
 )
 from music_assistant.controllers.config.troubleshoot.player import get_group_leader_values
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.diagnostics import redact_url_credentials
 from music_assistant.helpers.util import import_module_in_thread, load_provider_module
 from music_assistant.models.setup_flow import (
     AbortFlow,
@@ -1059,18 +1060,27 @@ def _provider_setup_error(
     cause: BaseException | None = err
     while cause is not None and not isinstance(cause, ClientError | TimeoutError):
         cause = cause.__cause__
-    if cause is None or not (translation_key := _server_error_key(cause)):
+    if cause is None:
         return flow_error
-    # without an address from the user the other side is an online service, not their own server
-    if translation_key != "server_address_invalid" and not any(
-        isinstance(value, str) and value.startswith(("http://", "https://"))
-        for value in (session.context.setup_data | values).values()
+    translation_key = _server_error_key(cause)
+    if translation_key in ("login_failed", "rate_limited"):
+        # what the provider made of it says more
+        translation_key = flow_error.translation_key or translation_key
+    elif translation_key != "server_address_invalid" and not _is_server_of_user(
+        cause, session.context.setup_data | values
     ):
         return flow_error
+    if translation_key in (None, flow_error.translation_key):
+        return flow_error
     flow_error.translation_key = translation_key
-    # other errors hold the requested url, which can carry credentials
-    details = str(cause) if isinstance(cause, ClientConnectorError) else cause.__class__.__name__
-    LOGGER.warning("Setup of %s failed: %s (%s)", session.context.domain, translation_key, details)
+    # the text of an invalid address is the full url, in a form that the redaction does not know
+    details = "" if translation_key == "server_address_invalid" else str(cause)
+    LOGGER.warning(
+        "Setup of %s failed: %s (%s)",
+        session.context.domain,
+        translation_key,
+        redact_url_credentials(details) or cause.__class__.__name__,
+    )
     return flow_error
 
 
@@ -1085,7 +1095,23 @@ def _server_error_key(err: ClientError | TimeoutError) -> str | None:
             return "server_secure_connection_failed"
         case ClientConnectionError() | TimeoutError():
             return "server_not_responding"
-        # the other statuses are about the account, not about the address
-        case ClientResponseError(status=status) if status not in (401, 403, 429):
+        case ClientResponseError(status=401 | 403):
+            return "login_failed"
+        case ClientResponseError(status=429):
+            return "rate_limited"
+        case ClientResponseError():
             return "server_unexpected_answer"
     return None
+
+
+def _is_server_of_user(
+    err: ClientError | TimeoutError, setup_data: dict[str, ConfigValueType]
+) -> bool:
+    """Return True if the user entered the address of the failed request, unlike an online service."""
+    # only a connection error tells its host, which finds an address without http:// in front
+    host = err.host if isinstance(err, ClientConnectorError) else None
+    return any(
+        value.startswith(("http://", "https://")) or (host is not None and host in value.lower())
+        for value in setup_data.values()
+        if isinstance(value, str)
+    )
