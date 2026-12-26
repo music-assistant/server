@@ -1548,7 +1548,7 @@ class PlayerQueuesController(
         if queue.state == PlaybackState.PLAYING and not announcement_in_progress:
             # resume requested while already playing,
             # use current position as resume position
-            resume_pos = queue.corrected_elapsed_time
+            resume_pos = self._item_position(queue)
             fade_in = False
         elif self._queue_data[queue_id].transitioning:
             # a step (next, previous) that has not played yet put the queue on this item,
@@ -3025,7 +3025,7 @@ class PlayerQueuesController(
         if queue.current_index is None:
             return None
         # restart current track if elapsed > 5s, otherwise go to previous
-        if queue.corrected_elapsed_time < 5:
+        if self._item_position(queue) < 5:
             return max(queue.current_index - 1, 0)
         return queue.current_index
 
@@ -3055,6 +3055,7 @@ class PlayerQueuesController(
         # immediately update current item so UI shows the new track right away
         queue.current_index = index
         queue.current_item = self.get_item(queue_id, index)
+        queue.ended = False
         queue.elapsed_time = queue.resume_pos = 0
         queue.elapsed_time_last_updated = time.time()
         self._move_position_in_item(queue_data, 0)
@@ -3089,11 +3090,15 @@ class PlayerQueuesController(
         """
         Return the position of the item the queue plays.
 
-        While an announcement holds the queue, this is the point the queue resumes from.
+        While an announcement holds the queue, this is the point the queue resumes from. For the
+        item of a step (next, previous) that does not play yet, it is where that item starts.
 
         :param queue: The queue to read the position of.
         """
         queue_data = self._queue_data.get(queue.queue_id)
+        if queue_data is not None and queue_data.step is not None:
+            # the clock of a queue that played before the step runs on
+            return queue.elapsed_time
         if queue_data is not None and queue_data.announcement_position is not None:
             return queue_data.announcement_position
         return queue.corrected_elapsed_time

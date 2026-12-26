@@ -101,6 +101,19 @@ def _slow(speaker: FakeProtocol, command: str, seconds: float, *, once: bool = F
     setattr(speaker, command, _slow_command)
 
 
+def _slow_lookups(scenario: Scenario, monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """Let the music service take the given time to say how a track of it is streamed."""
+    provider = scenario.mass.get_provider(MUSIC_PROVIDER)
+    assert isinstance(provider, MusicProvider)
+    get_stream_details = provider.get_stream_details
+
+    async def _look_up_slowly(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(seconds)
+        return await get_stream_details(*args, **kwargs)
+
+    monkeypatch.setattr(provider, "get_stream_details", _look_up_slowly)
+
+
 def _plays(scenario: Scenario, player_id: str) -> tuple[PlaybackState, list[str | None]]:
     """Return the playback state of a player and the uris of what its queue holds."""
     state = scenario.player(player_id)
@@ -1083,22 +1096,30 @@ async def test_a_stop_reaches_a_speaker_that_goes_idle_before_it_plays_a_next(
 
 @pytest.mark.parametrize("reported", [None, PlaybackState.IDLE], ids=["nothing yet", "idle"])
 @pytest.mark.parametrize("play", ["queue play", "play", "resume", "seek"])
-async def test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, play: str, reported: PlaybackState | None
+@pytest.mark.parametrize("den_plays", [True, False], ids=["playing", "paused"])
+async def test_a_play_while_a_speaker_starts_a_next_plays_that_track(
+    scenario: Scenario,
+    monkeypatch: pytest.MonkeyPatch,
+    den_plays: bool,
+    play: str,
+    reported: PlaybackState | None,
 ) -> None:
     """
-    A play right after a Next on a paused speaker plays the track of that Next.
+    A play right after a Next plays the track of that Next from its beginning.
 
-    Den is paused on the first track and takes 3 s to start another one. What the user sends
-    while it starts the track of a Next never unpauses Den on the first track.
+    Den plays the first track, or is paused on it, and takes 3 s to start another one. What the
+    user sends while it starts the track of a Next never unpauses Den on the first track, and the
+    time it takes to start does not count as played.
 
+    :param den_plays: Whether Den plays before the Next, or is paused.
     :param play: What the user sends.
     :param reported: What Den reports as soon as it gets a track.
     """
     den, den_id, shown = await _four_tracks(scenario)
     players, queues = scenario.mass.players, scenario.mass.player_queues
-    await players.cmd_pause(den_id)
-    await scenario.idle()
+    if not den_plays:
+        await players.cmd_pause(den_id)
+        await scenario.idle()
     den.commands.clear()
     shown.clear()
 
@@ -1111,7 +1132,7 @@ async def test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track(
 
     monkeypatch.setattr(den, "play_media", _start_slowly)
     await players.cmd_next_track(den_id)
-    await scenario.advance(0.5)
+    await scenario.advance(2)
     sent = await scenario.command(
         {
             "queue play": lambda: queues.play(den_id),
@@ -1132,6 +1153,61 @@ async def test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track(
     assert queue.current_item is not None
     assert queue.current_item.streamdetails is not None
     assert queue.current_item.streamdetails.seek_position == (20 if play == "seek" else 0)
+
+
+async def test_a_previous_goes_further_back_while_a_track_starts_slowly(scenario: Scenario) -> None:
+    """The seconds Den takes to start a track do not make a Previous start that track over."""
+    den, den_id, shown = await _four_tracks(scenario)
+    await scenario.mass.player_queues.play_index(den_id, 3)
+    await scenario.settle()
+    den.commands.clear()
+    _slow(den, "play_media", 7, once=True)
+
+    await scenario.mass.players.cmd_previous_track(den_id)
+    await scenario.advance(6)
+    await scenario.mass.players.cmd_previous_track(den_id)
+    await scenario.advance(2)
+
+    assert shown == [0, 3, 2, 1]
+    assert _started(scenario, den, den_id) == [1]
+
+
+@pytest.mark.parametrize("halt", ["pause", "stop", None])
+async def test_a_previous_on_a_finished_queue_stays_on_its_track(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, halt: str | None
+) -> None:
+    """
+    A play after a Previous on a queue that played to its end does not start the queue over.
+
+    The music service takes 3 s to look up the track before the last one. Den is halted
+    meanwhile, or the user already presses play then. The play starts that track.
+
+    :param halt: Whether Den is paused or stopped before the play, None for neither.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    await players.cmd_stop(den_id)
+    queues.mark_ended(queues.queue_id_for(den_id))
+    await scenario.idle()
+    _slow_lookups(scenario, monkeypatch, 3)
+    await players.cmd_previous_track(den_id)
+    await scenario.advance(0.5)
+    if halt is not None:
+        halted = await scenario.command(
+            (players.cmd_pause if halt == "pause" else players.cmd_stop)(den_id)
+        )
+        await scenario.advance(6)
+        await halted
+    den.commands.clear()
+
+    play = await scenario.command(queues.play(den_id))
+    await scenario.advance(4)
+    await play
+    assert _started(scenario, den, den_id) == [2]
+    assert shown[-1] == 2
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert (queue.state, queue.ended) == (PlaybackState.PLAYING, False)
 
 
 async def test_nexts_past_the_last_track_play_the_last_track(scenario: Scenario) -> None:
@@ -1479,15 +1555,7 @@ async def test_a_clear_while_a_track_still_loads_starts_nothing(
     if not den_plays:
         await queues.stop(den_id)
         await scenario.idle()
-    provider = scenario.mass.get_provider(MUSIC_PROVIDER)
-    assert isinstance(provider, MusicProvider)
-    get_stream_details = provider.get_stream_details
-
-    async def _look_up_slowly(*args: Any, **kwargs: Any) -> Any:
-        await asyncio.sleep(3)
-        return await get_stream_details(*args, **kwargs)
-
-    monkeypatch.setattr(provider, "get_stream_details", _look_up_slowly)
+    _slow_lookups(scenario, monkeypatch, 3)
     den.commands.clear()
     play = await scenario.command(queues.play_index(den_id, 2))
     await scenario.advance(1)

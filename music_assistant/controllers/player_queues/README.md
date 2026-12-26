@@ -346,7 +346,7 @@ A next or previous (a step) moves the queue's current item at once, so clients s
 A step on its own also plays that item at once. One that follows another step within
 `STEP_BURST_WINDOW` seconds belongs to a burst: its item plays once no further step came in for
 `STEP_DEBOUNCE` seconds, so the player does not get the items a user steps past. The queue ignores
-its player's updates until the item plays.
+its player's updates until the item plays, and the time until then does not count as played.
 
 A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
 before it, rather than wait for a slow player to get through it. A stop and a pause drop the step,

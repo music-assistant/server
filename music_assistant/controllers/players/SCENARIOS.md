@@ -1539,13 +1539,15 @@ Den plays the first of four tracks. A Next plays the second track without a wait
 Next or a Previous 6 s later. A Next within 5 s of another one shows its track at once and plays it
 when no further one came in for a second. Den may still be starting the track of the first Next by
 then, which can take seconds: it gives that start up, so no press waits for it. Nexts that go on
-after the queue shows its last track change nothing: the last track plays.
+after the queue shows its last track change nothing: the last track plays. A Previous while Den
+still starts a track goes to the one before it, however long that start takes.
 
 - End-to-end: **yes**.
 - Proven by:
   - `test_commands.py::test_a_next_or_a_previous_plays_its_track_at_once`
   - `test_commands.py::test_a_next_soon_after_another_one_waits_a_second_for_a_further_one`
   - `test_commands.py::test_quick_nexts_break_off_a_start_that_takes_long`
+  - `test_commands.py::test_a_previous_goes_further_back_while_a_track_starts_slowly`
   - `test_commands.py::test_nexts_past_the_last_track_play_the_last_track`
 
 ### BUSY-17 · A pause or a stop right after a Next halts on the track of that Next
@@ -1566,14 +1568,18 @@ what it was sent. That can be the track of an earlier Next, which the queue does
   - `test_commands.py::test_a_queue_stays_on_the_track_of_a_next_while_its_speaker_still_stops`
   - `test_commands.py::test_a_pause_or_a_stop_that_waits_behind_a_next_keeps_the_start_of_its_track`
 
-### BUSY-18 · A play while a paused speaker starts a Next plays the track of that Next
+### BUSY-18 · A play while a speaker starts a Next plays the track of that Next
 
-Den is paused and takes a few seconds to start a track. The user presses Next and, while Den starts
-that track, play, resume or a position in the track. Den plays the track of the Next, from that
-position for the last one, and is not unpaused on the track before it.
+Den plays or is paused, and takes a few seconds to start a track. The user presses Next and, while
+Den starts that track, play, resume or a position in the track. Den plays the track of the Next from
+its beginning, or from that position for the last one, and is not unpaused on the track before it.
+The same goes for a Previous on a queue that played to its end, also when the play comes after a
+pause or a stop: the queue does not start over from its first track.
 
 - End-to-end: **yes**. Send the play within a second of the Next.
-- Proven by: `test_commands.py::test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track`
+- Proven by:
+  - `test_commands.py::test_a_play_while_a_speaker_starts_a_next_plays_that_track`
+  - `test_commands.py::test_a_previous_on_a_finished_queue_stays_on_its_track`
 
 ### BUSY-19 · The queue follows its speaker again when nothing plays the track of a Next
 
