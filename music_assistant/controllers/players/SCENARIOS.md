@@ -1555,10 +1555,11 @@ still starts a track goes to the one before it, however long that start takes.
 Den takes a few seconds to start a track. The user presses Next, perhaps another Next or a Previous
 right after it, and then pauses or stops Den, before the track the queue shows plays. Den is halted
 at once and nothing starts by itself. The queue stays on that track, also when Den takes a moment to
-stop and still reports the track before it. A play after that starts that track from its beginning,
-also when the pause or the stop had to wait for a command before it. When Den did not play before
-the Next, or goes idle before it plays the next track, it is halted as soon as it reports to play
-what it was sent. That can be the track of an earlier Next, which the queue does not go back to.
+stop and still reports the track before it, or a jump in it. A play after that starts that track
+from its beginning, also when the pause or the stop had to wait for a command before it. When Den
+did not play before the Next, or goes idle before it plays the next track, it is halted as soon as
+it reports to play what it was sent. That can be the track of an earlier Next, which the queue does
+not go back to.
 
 - End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
 - Proven by:
@@ -1566,6 +1567,7 @@ what it was sent. That can be the track of an earlier Next, which the queue does
   - `test_commands.py::test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next`
   - `test_commands.py::test_a_stop_reaches_a_speaker_that_goes_idle_before_it_plays_a_next`
   - `test_commands.py::test_a_queue_stays_on_the_track_of_a_next_while_its_speaker_still_stops`
+  - `test_commands.py::test_a_position_jump_in_the_track_before_a_next_does_not_move_its_track`
   - `test_commands.py::test_a_pause_or_a_stop_that_waits_behind_a_next_keeps_the_start_of_its_track`
 
 ### BUSY-18 · A play while a speaker starts a Next plays the track of that Next

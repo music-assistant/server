@@ -1155,6 +1155,39 @@ async def test_a_play_while_a_speaker_starts_a_next_plays_that_track(
     assert queue.current_item.streamdetails.seek_position == (20 if play == "seek" else 0)
 
 
+@pytest.mark.parametrize("halt", ["pause", "stop"])
+async def test_a_position_jump_in_the_track_before_a_next_does_not_move_its_track(
+    scenario: Scenario, halt: str
+) -> None:
+    """
+    A play after a Next and a pause or a stop starts at the beginning, whatever Den reported.
+
+    Den takes 3 s to start another track. Before it is halted it still plays the one before it,
+    and reports that it is suddenly further in that.
+
+    :param halt: Whether Den is paused or stopped.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+    _slow(den, "play_media", 3)
+    await players.cmd_next_track(den_id)
+    await scenario.advance(0.5)
+    await scenario.report(den, elapsed_time=90, elapsed_time_last_updated=scenario.wall_time())
+    await (players.cmd_pause if halt == "pause" else players.cmd_stop)(den_id)
+    await scenario.idle()
+
+    play = await scenario.command(players.cmd_play(den_id))
+    await scenario.advance(4)
+    await play
+    assert shown == [1]
+    assert _started(scenario, den, den_id) == [1]
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    assert queue.current_item.streamdetails is not None
+    assert queue.current_item.streamdetails.seek_position == 0
+
+
 async def test_a_previous_goes_further_back_while_a_track_starts_slowly(scenario: Scenario) -> None:
     """The seconds Den takes to start a track do not make a Previous start that track over."""
     den, den_id, shown = await _four_tracks(scenario)

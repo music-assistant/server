@@ -1958,6 +1958,9 @@ class PlayerQueuesController(
         if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             # an announcement's position is not the music's; keep the music's resume state
             return
+        if self._queue_data[queue_id].step is not None:
+            # the player can still play the item from before a step (next, previous)
+            return
         # queue.active still holds the source from the last update. Requiring it and the
         # live source both skips the position jump of joining or leaving a group.
         if not queue.active or player.active_source not in (queue_id, None):
