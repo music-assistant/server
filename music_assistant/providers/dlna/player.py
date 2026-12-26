@@ -350,14 +350,17 @@ class DLNAPlayer(PlayerProtocol):
         """Handle PLAY MEDIA on given player."""
         assert self.device is not None  # for type checking
         self._cancel_file_start_check()
-        # always clear queue (by sending stop) first
-        if self.device.can_stop:
-            await self.stop()
         prev_state = self._attr_playback_state
-        # the renderer reports that stop (and some do so for the new media as well) at any
+        # the renderer reports the stop below (and some do so for the new media as well) at any
         # moment until it plays
         self._start_expected_until = math.inf
         try:
+            # always clear queue (by sending stop) first
+            if self.device.can_stop:
+                try:
+                    await self.device.async_stop()
+                except UpnpError as err:
+                    self.logger.debug("%s did not stop first: %s", self.display_name, err)
             # a renderer keeps the next track it was handed, also after a stop, and would go on
             # into that one when this media ends
             await self._clear_next_media()

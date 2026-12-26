@@ -367,6 +367,7 @@ async def _play_media(
     player: DLNAPlayer,
     device: MagicMock,
     *,
+    on_stop: Callable[[], Coroutine[Any, Any, None]] | None = None,
     on_load: Callable[[float], Coroutine[Any, Any, None]] | None = None,
     on_play: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> None:
@@ -375,6 +376,7 @@ async def _play_media(
 
     :param player: The player of the device.
     :param device: The mocked device.
+    :param on_stop: What the device does when it gets the stop command.
     :param on_load: What the device does before it accepts the play command.
     :param on_play: What the device does when it gets the play command.
     """
@@ -384,12 +386,9 @@ async def _play_media(
     player.mass.streams.stream_url_serves_as_file = MagicMock(  # type: ignore[method-assign]
         return_value=False
     )
-    for command in (
-        "async_stop",
-        "async_set_next_transport_uri",
-        "async_set_transport_uri",
-    ):
-        setattr(device, command, AsyncMock())
+    device.async_stop = AsyncMock(side_effect=on_stop)
+    device.async_set_next_transport_uri = AsyncMock()
+    device.async_set_transport_uri = AsyncMock()
     device.async_wait_for_can_play = AsyncMock(side_effect=on_load)
     device.async_play = AsyncMock(side_effect=on_play)
     with patch.object(DLNAPlayer, "update_state"):
@@ -969,10 +968,10 @@ async def test_a_device_that_reports_a_stop_while_it_starts_new_media_shows_as_p
         assert player.playback_state == expected
 
 
-async def test_a_device_that_loads_its_new_media_first_shows_as_playing(
+async def test_a_device_that_gets_new_media_shows_as_playing_whatever_it_reports(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A device that needs long before it accepts the play command does not show as stopped."""
+    """A device does not show as stopped from the stop before new media until it plays that."""
     clock = _mock_clock(monkeypatch)
     device = _mock_device(
         transport_state=TransportState.PLAYING, can_stop=True, async_update=AsyncMock()
@@ -980,18 +979,31 @@ async def test_a_device_that_loads_its_new_media_first_shows_as_playing(
     player = _player(device)
     shown: list[PlaybackState] = []
 
-    async def _load(_max_wait_time: float) -> None:
-        for state in (TransportState.STOPPED, TransportState.TRANSITIONING, TransportState.STOPPED):
+    async def _report(*states: TransportState) -> None:
+        for state in states:
             clock.now += 3
             await _set_state(player, device, state)
             shown.append(player.playback_state)
 
-    await _play_media(player, device, on_load=_load)
-    clock.now += 0.2
-    await _set_state(player, device, TransportState.STOPPED)
-    shown.append(player.playback_state)
+    async def _stop() -> None:
+        await _report(TransportState.STOPPED)
+
+    async def _load(_max_wait_time: float) -> None:
+        await _report(TransportState.TRANSITIONING, TransportState.STOPPED)
+
+    await _play_media(player, device, on_stop=_stop, on_load=_load)
+    await _report(TransportState.STOPPED)
 
     assert shown == [PlaybackState.PLAYING] * 4
+
+
+async def test_a_device_that_refuses_to_stop_still_gets_its_new_media() -> None:
+    """New media is played on a device that answers the stop before it with an error."""
+    device = _mock_device(can_stop=True)
+
+    await _play_media(_player(device), device, on_stop=AsyncMock(side_effect=UpnpError("refused")))
+
+    device.async_play.assert_awaited_once()
 
 
 @pytest.mark.parametrize(("plays", "loads_for"), [(True, 0), (False, 0), (True, 8)])
