@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin
 
-from aiohttp import BasicAuth, ClientError, ClientTimeout, encode_basic_auth, hdrs
+from aiohttp import ClientError, ClientTimeout, encode_basic_auth, hdrs
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
@@ -25,23 +25,14 @@ _MAX_STREAM_REDIRECTS = 10
 _STREAM_RESOLVE_TIMEOUT = ClientTimeout(total=15)
 
 
-def build_feed_authorization(
-    feed_url: str, username: str | None, password: str | None
-) -> str | None:
+def build_feed_authorization(username: str | None, password: str | None) -> str | None:
     """
     Return the Authorization header value for a feed's login, or None for a feed without one.
 
-    A feed added with the login in its url keeps using that login.
-
-    :param feed_url: The feed's url.
     :param username: The username from the setup, if any.
     :param password: The password from the setup, if any.
     """
-    if username:
-        return encode_basic_auth(username, password or "")
-    if url_login := BasicAuth.from_url(URL(feed_url)):
-        return encode_basic_auth(url_login.login, url_login.password)
-    return None
+    return encode_basic_auth(username, password or "") if username else None
 
 
 async def resolve_login_protected_stream_url(

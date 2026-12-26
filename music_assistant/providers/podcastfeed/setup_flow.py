@@ -45,8 +45,8 @@ async def run_setup(session: SetupSession) -> None:
             _PASSWORD_ENTRY,
         ]
         submitted = await session.form(entries, step_id="user", errors=errors, last_step=True)
-        _apply_submitted_values(setup_data, submitted)
-        if error := _validate_setup_data(setup_data, is_new_setup=session.context.kind == "setup"):
+        error = _apply_submitted_values(setup_data, submitted) or _validate_setup_data(setup_data)
+        if error:
             errors = {"base": error}
             continue
         if error := await _check_changed_login(session, setup_data):
@@ -59,17 +59,21 @@ async def run_setup(session: SetupSession) -> None:
             errors = {"base": err}
 
 
-def _apply_submitted_values(setup_data: dict[str, Any], submitted: dict[str, Any]) -> None:
+def _apply_submitted_values(setup_data: dict[str, Any], submitted: dict[str, Any]) -> str | None:
     """
-    Merge the submitted form values into the setup data.
+    Merge the submitted form values into the setup data and return why they need another look.
 
-    A blank password keeps the stored one, so reconfiguring the feed does not need the
-    password again. Clearing the username removes the login.
+    A blank password keeps the stored one while the feed stays on the same site, so
+    reconfiguring the feed does not need the password again. Clearing the username removes
+    the login.
+
+    The reason is an error slug from the provider's strings, None when there is none.
 
     :param setup_data: The setup data collected so far, updated in place.
     :param submitted: The values the user submitted.
     """
     password = submitted.get(CONF_PASSWORD)
+    previous_site = _feed_site(setup_data)
     setup_data.update({key: value for key, value in submitted.items() if key != CONF_PASSWORD})
     if password:
         setup_data[CONF_PASSWORD] = password
@@ -77,25 +81,31 @@ def _apply_submitted_values(setup_data: dict[str, Any], submitted: dict[str, Any
     if not setup_data.get(CONF_USERNAME):
         setup_data[CONF_USERNAME] = None
         setup_data[CONF_PASSWORD] = None
+    elif not password and setup_data.get(CONF_PASSWORD) and _feed_site(setup_data) != previous_site:
+        # the stored password was given for the previous site, so another one never gets it
+        setup_data[CONF_PASSWORD] = None
+        return "password_needed_for_new_site"
+    return None
 
 
-def _validate_setup_data(setup_data: dict[str, Any], *, is_new_setup: bool) -> str | None:
+def _feed_site(setup_data: dict[str, Any]) -> tuple[str, str]:
+    """Return the protocol and the host with its port that a feed url points to."""
+    feed_url = podcastparser.normalize_feed_url(str(setup_data.get(CONF_FEED_URL, ""))) or ""
+    parts = urlsplit(feed_url)
+    return parts.scheme, parts.netloc.lower()
+
+
+def _validate_setup_data(setup_data: dict[str, Any]) -> str | None:
     """
     Return why the setup data cannot be used, or None when it can.
 
     The reason is an error slug from the provider's strings.
 
     :param setup_data: The setup data to check.
-    :param is_new_setup: Whether the flow adds a new feed rather than reconfiguring one.
     """
-    # a login in the url would end up in the podcast's id and the cache, so a new feed
-    # has to use the login fields. An existing feed keeps working, as moving the login
-    # out of its url would change the podcast's id.
-    feed_url_parts = urlsplit(str(setup_data.get(CONF_FEED_URL, "")))
-    if is_new_setup and feed_url_parts.password:
+    # a login in the url would end up in the podcast's id and the cache
+    if "@" in _feed_site(setup_data)[1]:
         return "login_in_feed_url"
-    if feed_url_parts.username and setup_data.get(CONF_USERNAME):
-        return "login_in_feed_url_and_fields"
     if ":" in str(setup_data.get(CONF_USERNAME) or ""):
         return "username_has_colon"
     return None
@@ -123,7 +133,6 @@ async def _check_changed_login(session: SetupSession, setup_data: dict[str, Any]
             provider_instance_id=instance_id,
             feed_url=feed_url,
             authorization=build_feed_authorization(
-                feed_url,
                 str(username) if username else None,
                 str(password) if password else None,
             ),

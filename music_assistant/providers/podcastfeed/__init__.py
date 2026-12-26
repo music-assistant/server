@@ -99,7 +99,6 @@ class PodcastMusicprovider(MusicProvider):
         username = self.get_setup_value(CONF_USERNAME)
         password = self.get_setup_value(CONF_PASSWORD)
         self.feed_authorization = build_feed_authorization(
-            self.feed_url,
             str(username) if username else None,
             str(password) if password else None,
         )

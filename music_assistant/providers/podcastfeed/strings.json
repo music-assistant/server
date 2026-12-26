@@ -14,7 +14,7 @@
   },
   "errors": {
     "login_in_feed_url": "Enter the username and password in their own fields, not in the feed URL.",
-    "login_in_feed_url_and_fields": "This feed URL already holds a login. Leave the username and password fields empty.",
+    "password_needed_for_new_site": "The feed URL now points to a different site. Enter the password again.",
     "username_has_colon": "The username cannot contain a colon.",
     "login_rejected": "The feed rejected the username or password.",
     "feed_unavailable": "The feed could not be loaded. Check the URL and try again."

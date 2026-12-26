@@ -367,27 +367,6 @@ async def test_feed_rejecting_the_login_raises_login_failed() -> None:
             )
 
 
-async def test_login_in_feed_url_is_used_for_the_feed_and_its_episodes() -> None:
-    """A feed added with the login in its url loads, and keeps that login for its episodes."""
-    async with _serve_feed() as (session, feed_url):
-        url_with_login = feed_url.replace("://", "://listener%40example.com:secret@", 1)
-        provider = _provider(session, "https://example.com/ep1.mp3", feed_authorization=None)
-        provider.get_setup_value = Mock(  # type: ignore[method-assign]
-            side_effect=lambda key, default=None: {CONF_FEED_URL: url_with_login}.get(key, default)
-        )
-        provider._cache_get_podcast = Mock(  # type: ignore[method-assign]
-            side_effect=lambda: get_podcastparser_dict(
-                session=session,
-                feed_url=provider.feed_url,
-                authorization=provider.feed_authorization,
-            )
-        )
-        await provider.handle_async_init()
-
-    assert provider.feed_authorization == LOGIN
-    assert provider.parsed_podcast["title"] == "Members Show"
-
-
 @pytest.mark.parametrize(
     ("stored", "submitted", "expected"),
     [
@@ -416,27 +395,49 @@ def test_submitted_login_is_merged_into_setup_data(
 ) -> None:
     """The login fields are merged so a reconfigure does not need the password again."""
     setup_data = dict(stored)
-    _apply_submitted_values(setup_data, submitted)
+    assert _apply_submitted_values(setup_data, submitted) is None
     assert setup_data == expected
 
 
-def test_login_in_feed_url_is_refused_for_a_new_feed_only() -> None:
-    """A new feed must use the login fields; an existing feed keeps its url."""
-    setup_data = {CONF_FEED_URL: "https://me:pw@example.com/feed.xml"}
-    assert _validate_setup_data(setup_data, is_new_setup=True) == "login_in_feed_url"
-    assert _validate_setup_data(setup_data, is_new_setup=False) is None
+@pytest.mark.parametrize(
+    "feed_url",
+    [
+        "https://me:pw@example.com/feed.xml",
+        "https://me@example.com/feed.xml",
+        "me:pw@example.com/feed.xml",
+    ],
+)
+def test_login_in_feed_url_is_refused(feed_url: str) -> None:
+    """A login belongs in its own fields, as the feed url ends up in the podcast's id."""
+    assert _validate_setup_data({CONF_FEED_URL: feed_url}) == "login_in_feed_url"
 
 
-def test_login_in_both_feed_url_and_fields_is_refused() -> None:
-    """A login is taken from the feed url or from the fields, never from both."""
-    setup_data = {CONF_FEED_URL: "https://me:pw@example.com/feed.xml", CONF_USERNAME: "me"}
-    assert _validate_setup_data(setup_data, is_new_setup=False) == "login_in_feed_url_and_fields"
+def test_feed_url_with_an_at_sign_in_its_path_is_accepted() -> None:
+    """Only a login before the host is refused."""
+    assert _validate_setup_data({CONF_FEED_URL: "https://example.com/@show/feed.xml"}) is None
+
+
+@pytest.mark.parametrize(
+    "feed_url",
+    ["https://other/feed", "https://x:8443/feed", "http://x/feed"],
+)
+def test_stored_password_is_not_kept_for_another_site(feed_url: str) -> None:
+    """A feed url on another host, port or protocol needs the password again."""
+    setup_data = {CONF_FEED_URL: "https://x/feed", CONF_USERNAME: "me", CONF_PASSWORD: "pw"}
+    submitted = {CONF_FEED_URL: feed_url, CONF_USERNAME: "me", CONF_PASSWORD: ""}
+
+    assert _apply_submitted_values(setup_data, submitted) == "password_needed_for_new_site"
+    assert setup_data == {**submitted, CONF_PASSWORD: None}
+
+    submitted[CONF_PASSWORD] = "pw"
+    assert _apply_submitted_values(setup_data, submitted) is None
+    assert setup_data == submitted
 
 
 def test_username_with_colon_is_refused() -> None:
     """Basic auth cannot carry a colon in the username."""
     setup_data = {CONF_FEED_URL: "https://example.com/feed.xml", CONF_USERNAME: "a:b"}
-    assert _validate_setup_data(setup_data, is_new_setup=False) == "username_has_colon"
+    assert _validate_setup_data(setup_data) == "username_has_colon"
 
 
 def _store_feed_provider(mass: MusicAssistant) -> str:
@@ -573,3 +574,21 @@ async def test_reconfigure_with_an_unreachable_feed_shows_an_error(
     )
 
     assert step.errors == {"base": "feed_unavailable"}
+
+
+async def test_reconfigure_to_another_site_does_not_send_it_the_stored_password(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A feed moved to another site with the password left blank is not read or stored."""
+    instance_id = _store_feed_provider(mass_minimal)
+    refresh = AsyncMock()
+
+    step = await _reconfigure(
+        mass_minimal,
+        instance_id,
+        {CONF_FEED_URL: "https://other.com/feed.xml", CONF_USERNAME: "me", CONF_PASSWORD: ""},
+        refresh,
+    )
+
+    assert step.errors == {"base": "password_needed_for_new_site"}
+    refresh.assert_not_awaited()
