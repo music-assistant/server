@@ -20,6 +20,7 @@ from music_assistant.helpers.rating import (
     stars_from_fraction,
     stars_from_number,
     stars_from_popm,
+    stars_from_scale,
     stars_from_wma,
 )
 from music_assistant.helpers.tags import async_parse_tags, parse_tags_mutagen
@@ -146,6 +147,24 @@ def test_fraction(written: dict[str | None, float | None]) -> None:
 def test_wma(written: dict[str | None, float | None]) -> None:
     """The stars Windows and Picard write to a WMA file are read back."""
     assert {value: stars_from_wma(value) for value in written} == written
+
+
+@pytest.mark.parametrize(
+    ("highest", "written"),
+    [
+        pytest.param(
+            10,
+            {1: 0.5, 2: 1, 3: 1.5, 4: 2, 5: 2.5, 6: 3, 7: 3.5, 8: 4, 9: 4.5, 10: 5},
+            id="scale of 10",
+        ),
+        pytest.param(5, {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}, id="scale of 5"),
+        pytest.param(10, {0.1: 0.5, 6.4: 3, 6.5: 3.5, 7.4: 3.5, 9.9: 5}, id="rounded"),
+        pytest.param(10, dict.fromkeys((None, 0, -1, 10.1, 11)), id="not rated"),
+    ],
+)
+def test_scale(highest: float, written: dict[float | None, float | None]) -> None:
+    """A rating on a scale is read as that part of 5 stars."""
+    assert {value: stars_from_scale(value, highest) for value in written} == written
 
 
 def _write_popm(path: pathlib.Path, frames: dict[str, int]) -> None:

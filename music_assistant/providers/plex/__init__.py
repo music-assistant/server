@@ -143,6 +143,7 @@ from music_assistant.providers.plex.helpers import (
     get_explicit,
     get_favorite_from_rating,
     get_musicbrainz_id,
+    get_rating,
     get_thumbnail_images,
     is_library_scan_finished,
     parse_plex_lyrics_payload,
@@ -1815,6 +1816,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_album, favorite_threshold, unlike_rating)
         ) is not None:
             album.favorite = favorite
+        album.metadata.rating = get_rating(plex_album)
 
         if plex_album.year:
             album.year = plex_album.year
@@ -1866,6 +1868,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 )
             },
         )
+        artist.metadata.rating = get_rating(plex_artist)
         if plex_artist.summary:
             artist.metadata.description = plex_artist.summary
         if images := get_thumbnail_images(plex_artist, self.instance_id):
@@ -2062,6 +2065,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_track, favorite_threshold, unlike_rating)
         ) is not None:
             track.favorite = favorite
+        track.metadata.rating = get_rating(plex_track)
 
         if plex_track.originalTitle and plex_track.originalTitle != plex_track.grandparentTitle:
             # The artist of the track if different from the album's artist.
