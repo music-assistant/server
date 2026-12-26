@@ -42,6 +42,7 @@ from music_assistant.controllers.metadata.constants import (
     CONF_LINK_PROVIDERS_VIA_MUSICBRAINZ,
     CONF_MUSICBRAINZ_LINKED_DOMAINS,
     CONF_THUMB_CACHE_MAX_SIZE,
+    MUSICBRAINZ_LINK_AWAY_MARGIN,
     MUSICBRAINZ_LINK_BATCH_SIZE,
     MUSICBRAINZ_LINK_SYNC_DELAY,
     MUSICBRAINZ_LINK_TASK_ID,
@@ -51,6 +52,7 @@ from music_assistant.controllers.metadata.constants import (
 from music_assistant.controllers.metadata.controller import (
     _albums_to_identify_query,
     _artists_to_identify_query,
+    _LinkedProvider,
     _misses_musicbrainz_links,
     _relink_query,
     _tracks_to_identify_query,
@@ -115,6 +117,7 @@ def _controller(
     linked_domains: dict[str, int] | None = None,
     loaded_domains: Sequence[str] = (),
     unavailable_domains: Sequence[str] = (),
+    enabled_domains: Sequence[str] = (),
     stub_link: bool = True,
 ) -> MetaDataController:
     """
@@ -126,6 +129,7 @@ def _controller(
         None when no run has persisted one yet.
     :param loaded_domains: Domains with an available music provider instance.
     :param unavailable_domains: Domains whose only music provider instance is unavailable.
+    :param enabled_domains: Domains set up in the config, whether loaded or not.
     :param stub_link: Whether to replace the per-item link step by a stub.
     """
     ctrl = MetaDataController.__new__(MetaDataController)
@@ -149,6 +153,11 @@ def _controller(
         else [f"{domain}:{seen}" for domain, seen in linked_domains.items()]
     )
     mass.config.get_raw_core_config_value = Mock(return_value=stored)
+    mass.config.get = Mock(
+        return_value={
+            f"{domain}_1": {"domain": domain, "enabled": True} for domain in enabled_domains
+        }
+    )
     mass.music.get_provider_instances = _provider_instances(loaded_domains, unavailable_domains)
     mass.get_provider = Mock(return_value=musicbrainz or _musicbrainz())
     ctrl.mass = mass
@@ -519,8 +528,8 @@ async def test_link_run_relinks_for_a_provider_loaded_since_the_previous_run() -
     assert relink_calls[0]["extra_query_parts"] == [
         _relink_query("albums", MediaType.ALBUM, ExternalID.MB_ALBUM)
     ]
-    assert relink_calls[0]["extra_query_params"] == {"domain": "spotify", "seen": 100}
-    assert relink_calls[1]["extra_query_params"] == {"domain": "tidal", "seen": NOW}
+    assert relink_calls[0]["extra_query_params"] == _LinkedProvider(100).query_params("spotify")
+    assert relink_calls[1]["extra_query_params"] == _LinkedProvider(NOW).query_params("tidal")
     artist_relink = _mass(ctrl).music.artists.get_library_items_by_query.await_args_list[1]
     assert artist_relink.kwargs["extra_query_parts"] == [
         _relink_query("artists", MediaType.ARTIST, ExternalID.MB_ARTIST)
@@ -537,17 +546,88 @@ async def test_link_run_keeps_the_linked_domains_when_nothing_changed() -> None:
     _mass(ctrl).config.set_raw_core_config_value.assert_not_called()
 
 
-async def test_link_run_counts_an_unavailable_provider_instance_as_loaded() -> None:
-    """A provider whose instance is loaded but unavailable keeps its place: the link step maps to it."""
-    ctrl = _controller(linked_domains={"spotify": 100}, unavailable_domains=["spotify"])
+@pytest.mark.parametrize("loaded", [True, False])
+async def test_link_run_skips_a_provider_that_is_not_available(loaded: bool) -> None:
+    """A provider that is set up but not available is remembered as away; the others are linked."""
+    ctrl = _controller(
+        linked_domains={"spotify": 100, "tidal": 200},
+        loaded_domains=["spotify"],
+        unavailable_domains=["tidal"] if loaded else [],
+        enabled_domains=["spotify", "tidal"],
+    )
+    queried = _queue(ctrl, albums=_albums(1))
+
+    with patch(f"{_CONTROLLER}.time", return_value=float(NOW)):
+        await ctrl._link_library_to_musicbrainz()
+
+    _linked(ctrl).assert_awaited_once()
+    assert "relink albums spotify" in queried
+    assert "relink albums tidal" not in queried
+    _mass(ctrl).config.set_raw_core_config_value.assert_called_once_with(
+        "metadata",
+        CONF_MUSICBRAINZ_LINKED_DOMAINS,
+        ["spotify:100", f"tidal:200:{NOW - MUSICBRAINZ_LINK_AWAY_MARGIN}"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("available", "still_waiting", "stored", "expected"),
+    [
+        pytest.param(False, 0, "tidal:200:300", None, id="still-away"),
+        pytest.param(True, 0, "tidal:200:300", f"tidal:200:300:{NOW}", id="back"),
+        pytest.param(True, 0, "tidal:200:300:400", None, id="back-before"),
+        pytest.param(
+            False,
+            0,
+            "tidal:200:300:400",
+            f"tidal:200:{NOW - MUSICBRAINZ_LINK_AWAY_MARGIN}",
+            id="away-again",
+        ),
+        pytest.param(False, 1, "tidal:200:300:400", "tidal:200:300", id="away-while-catching-up"),
+    ],
+)
+async def test_link_run_tracks_when_a_provider_was_away(
+    available: bool, still_waiting: int, stored: str, expected: str | None
+) -> None:
+    """The stored dates only change when a provider goes or comes back."""
+    ctrl = _controller(
+        linked_domains={}, loaded_domains=["tidal"] if available else [], enabled_domains=["tidal"]
+    )
+    _mass(ctrl).config.get_raw_core_config_value.return_value = [stored]
+    _mass(ctrl).music.database.get_count_from_query = AsyncMock(return_value=still_waiting)
+    _queue(ctrl)
+
+    with patch(f"{_CONTROLLER}.time", return_value=float(NOW)):
+        await ctrl._link_library_to_musicbrainz()
+
+    store = _mass(ctrl).config.set_raw_core_config_value
+    if expected is None:
+        store.assert_not_called()
+    else:
+        store.assert_called_once_with("metadata", CONF_MUSICBRAINZ_LINKED_DOMAINS, [expected])
+
+
+async def test_link_run_forgets_a_disabled_provider() -> None:
+    """A provider that is still set up but disabled counts as removed, not as away."""
+    ctrl = _controller(linked_domains={"spotify": 100, "tidal": 200}, loaded_domains=["spotify"])
+    _mass(ctrl).config.get.return_value = {"tidal_1": {"domain": "tidal", "enabled": False}}
     _queue(ctrl)
 
     await ctrl._link_library_to_musicbrainz()
 
-    _mass(ctrl).music.get_provider_instances.assert_any_call("spotify", return_unavailable=True)
+    _mass(ctrl).config.set_raw_core_config_value.assert_called_once_with(
+        "metadata", CONF_MUSICBRAINZ_LINKED_DOMAINS, ["spotify:100"]
+    )
+
+
+async def test_new_provider_starts_once_it_is_available() -> None:
+    """A provider set up after the first run is not recorded before it is available."""
+    ctrl = _controller(linked_domains={}, enabled_domains=["spotify"])
+    _queue(ctrl)
+
+    await ctrl._link_library_to_musicbrainz()
+
     _mass(ctrl).config.set_raw_core_config_value.assert_not_called()
-    relink = _mass(ctrl).music.albums.get_library_items_by_query.await_args_list[1]
-    assert relink.kwargs["extra_query_params"] == {"domain": "spotify", "seen": 100}
 
 
 async def test_first_link_run_seeds_the_present_providers_with_zero() -> None:
@@ -562,7 +642,7 @@ async def test_first_link_run_seeds_the_present_providers_with_zero() -> None:
         "metadata", CONF_MUSICBRAINZ_LINKED_DOMAINS, ["spotify:0"]
     )
     relink = _mass(ctrl).music.albums.get_library_items_by_query.await_args_list[1]
-    assert relink.kwargs["extra_query_params"] == {"domain": "spotify", "seen": 0}
+    assert relink.kwargs["extra_query_params"] == _LinkedProvider(0).query_params("spotify")
 
 
 async def test_first_link_run_without_a_linked_provider_persists_an_empty_map() -> None:
@@ -1061,7 +1141,7 @@ async def test_first_link_run_against_an_identified_library_relinks_nothing(
 async def test_link_run_relinks_what_was_identified_while_a_provider_was_not_loaded(
     mass: MusicAssistant,
 ) -> None:
-    """A provider without an instance is dropped; back again, it relinks what was identified meanwhile."""
+    """A provider that is not set up is dropped; back again, it relinks what was identified meanwhile."""
     mass.config.set_raw_core_config_value(
         "metadata", CONF_MUSICBRAINZ_LINKED_DOMAINS, ["spotify:0"]
     )
@@ -1095,7 +1175,7 @@ async def test_relink_query_selects_identified_items_never_looked_up(mass: Music
 
     selected = await mass.music.albums.get_library_items_by_query(
         extra_query_parts=[_relink_query(DB_TABLE_ALBUMS, MediaType.ALBUM, ExternalID.MB_ALBUM)],
-        extra_query_params={"domain": "spotify", "seen": now - 10},
+        extra_query_params=_LinkedProvider(now - 10).query_params("spotify"),
     )
 
     assert {album.item_id for album in selected} == {tagged.item_id, early.item_id}
@@ -1323,6 +1403,7 @@ async def test_relink_check_selects_what_the_relink_query_selects(mass: MusicAss
     """The per-item relink check and the relink phase's query agree on every combination."""
     now = int(time())
     seen = now - 10
+    provider = _LinkedProvider(seen, away_from=seen + 2, away_until=seen + 4)
     artists = [
         await _add_artist(
             mass, name=f"Artist {index}", mbid=mbid, looked_up=looked_up, domains=domains
@@ -1330,26 +1411,53 @@ async def test_relink_check_selects_what_the_relink_query_selects(mass: MusicAss
         for index, (mbid, looked_up, domains) in enumerate(
             (mbid, looked_up, domains)
             for mbid in (ARTIST_ID, None)
-            for looked_up in (None, seen - 1, seen, seen + 1)
+            for looked_up in (None, seen - 1, seen, seen + 1, seen + 2, seen + 4, seen + 5)
             for domains in (("qobuz",), ("qobuz", "spotify"))
         )
     ]
 
     selected = await mass.music.artists.get_library_items_by_query(
         extra_query_parts=[_relink_query(DB_TABLE_ARTISTS, MediaType.ARTIST, ExternalID.MB_ARTIST)],
-        extra_query_params={"domain": "spotify", "seen": seen},
+        extra_query_params=provider.query_params("spotify"),
     )
 
     checked = {
         artist.item_id
         for artist in artists
         if _misses_musicbrainz_links(
-            await mass.music.artists.get_library_item(artist.item_id), {"spotify": seen}
+            await mass.music.artists.get_library_item(artist.item_id), {"spotify": provider}
         )
     }
     assert {artist.item_id for artist in selected} == checked
-    # identified, not mapped to spotify, looked up at or before it was seen or never
-    assert len(checked) == 3
+    # identified, not mapped to spotify, looked up at or before it was seen, never or while it
+    # was away
+    assert len(checked) == 5
+
+
+async def test_link_run_catches_up_on_what_was_looked_up_while_a_provider_was_away(
+    mass: MusicAssistant,
+) -> None:
+    """Back from an outage, a provider is linked to the items looked up meanwhile, not to all."""
+    mass.config.set("providers/spotify_1", {"domain": "spotify", "type": "music", "enabled": True})
+    mass.config.set_raw_core_config_value(
+        "metadata", CONF_MUSICBRAINZ_LINKED_DOMAINS, ["spotify:0"]
+    )
+    await _add_album(mass, "Before", looked_up=NOW - 3 * 3600, mbid=RELEASE_ID)
+
+    async def _run(loaded: list[str], now: int) -> set[str]:
+        with (
+            patch.object(mass.music, "get_provider_instances", _provider_instances(loaded)),
+            patch(f"{_CONTROLLER}.time", return_value=float(now)),
+        ):
+            return await _linked_ids(mass)
+
+    assert await _run([], NOW) == set()
+    meanwhile = await _add_album(mass, "Meanwhile", looked_up=NOW + 10, mbid=OLD_ARTIST_ID)
+    assert await _run([], NOW + 86400) == set()
+    assert await _run(["spotify"], NOW + 2 * 86400) == {meanwhile.item_id}
+    # away again before that item was linked: the next catch-up still includes it
+    assert await _run([], NOW + 3 * 86400) == set()
+    assert await _run(["spotify"], NOW + 4 * 86400) == {meanwhile.item_id}
 
 
 async def _add_album_track(
