@@ -113,6 +113,7 @@ _MP4_SINGLE_ATOMS = (
     ("soal", "albumsort"),
     ("©day", "date"),
     ("©lyr", "lyrics"),
+    ("©wrk", "work"),
 )
 # multi-value to match ID3 behavior
 _MP4_LIST_ATOMS = (
@@ -517,6 +518,15 @@ class AudioTags:
         return ()
 
     @property
+    def composers(self) -> tuple[str, ...]:
+        """Return composer(s) credited on the file, for music tracks and audiobooks alike."""
+        if tag := self.tags.get("composer"):
+            return split_items(tag)
+        if tag := self.tags.get("composers"):
+            return split_items(tag)
+        return ()
+
+    @property
     def authors(self) -> tuple[str, ...]:
         """Return author(s) of an audiobook."""
         if names := self.writers or self.album_artists:
@@ -672,6 +682,28 @@ class AudioTags:
         if tag := self.tags.get("albumsort"):
             return str(tag)
         return None
+
+    @property
+    def work(self) -> str | None:
+        """Return the work (movement) title tag (if exists), stripped; blank reads as unset."""
+        tag = self.tags.get("work")
+        if isinstance(tag, list | tuple):
+            tag = next((x for x in tag if isinstance(x, str) and x.strip()), None)
+        if isinstance(tag, str) and tag.strip():
+            return tag.strip()
+        return None
+
+    @property
+    def bpm(self) -> float | None:
+        """Return the tempo tag in beats per minute, or None when absent or not a positive number."""
+        tag = self.tags.get("bpm")
+        if isinstance(tag, list | tuple):
+            tag = next((x for x in tag if x not in (None, "")), None)
+        try:
+            value = float(str(tag).strip()) if tag is not None else 0.0
+        except TypeError, ValueError:
+            return None
+        return value if value > 0 else None
 
     @property
     def artist_sort_names(self) -> tuple[str, ...]:
@@ -1247,6 +1279,9 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
         if (atom := _MP4_FREEFORM_PREFIX + name) in tags:
             result[key] = _decode_mp4_freeform_list(tags[atom])
 
+    if "tmpo" in tags:
+        result["bpm"] = tags["tmpo"][0]
+
     _parse_mp4_number_pair(tags, "trkn", "track", "tracktotal", result)
     _parse_mp4_number_pair(tags, "disk", "disc", "disctotal", result)
 
@@ -1363,7 +1398,7 @@ def _parse_id3_artist_tags(tags: ID3Tags, result: dict[str, Any]) -> None:
         result["albumartists"] = albumartists
 
 
-def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
+def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:  # noqa: PLR0915
     """
     Parse ID3 tags (MP3 files) from mutagen ID3Tags object.
 
@@ -1431,6 +1466,10 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
         result["titlesort"] = titlesort[0]
     if albumsort := _id3_get_tag_text(tags, "TSOA"):
         result["albumsort"] = albumsort[0]
+    if work := _id3_get_tag_text(tags, "TIT1"):
+        result["work"] = work[0]
+    if bpm := _id3_get_tag_text(tags, "TBPM"):
+        result["bpm"] = bpm[0]
 
     # Synchronized lyrics
     for frame in tags.getall("SYLT"):  # type: ignore[no-untyped-call]
@@ -1579,6 +1618,11 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:  # noqa: PLR0915
     # Lyrics
     if lyrics := _vorbis_get_single(tags, "LYRICS"):
         result["lyrics"] = lyrics
+
+    if work := _vorbis_get_single(tags, "WORK"):
+        result["work"] = work
+    if bpm := _vorbis_get_single(tags, "BPM"):
+        result["bpm"] = bpm
 
     # Compilation flag
     if compilation := _vorbis_get_single(tags, "COMPILATION"):
