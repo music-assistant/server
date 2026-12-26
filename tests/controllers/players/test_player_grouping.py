@@ -44,10 +44,11 @@ from tests.common import (
     record_lock_waits,
     use_queue_id_binding,
     use_real_create_task,
+    virtual_loop_clock,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import AsyncGenerator, Coroutine
 
     from music_assistant import MusicAssistant
     from music_assistant.models.player import Player
@@ -605,6 +606,12 @@ class TestGroupAndMemberLockOrder:
     the two commands lock each other out. A power off, an announcement and a play
     action on the member's own queue all reach the group.
     """
+
+    @pytest.fixture(autouse=True)
+    async def _virtual_time(self) -> AsyncGenerator[None]:
+        """Let a time limit expire on a real lockout only, not on a pause of the test process."""
+        with virtual_loop_clock():
+            yield
 
     def _setup(
         self, mock_mass: MagicMock
