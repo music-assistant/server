@@ -176,6 +176,11 @@ Manages individual WebSocket connections:
   works on the users and the database of the authentication manager, which keeps the schema and
   the rules for usernames, email addresses and roles
 
+**Sign-in policy ([sign_in_policy.py](sign_in_policy.py)):**
+- `SignInPolicyManager`, which the authentication manager holds as `policy`: the two settings of
+  the sign-in policy, the rule for switching passwords off and what is in force right now (see
+  [The Sign-in Policy](#the-sign-in-policy))
+
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
@@ -462,6 +467,37 @@ carries to the callback:
   the remote app: to the address a sign-in over the same connection returns to when it does not
   ask for the app; over Ingress, which offers no redirect sign-in, to the one of a direct
   connection
+
+### The Sign-in Policy
+
+An administrator sets two things for the whole server:
+
+- **Password sign-in** (`password_login_enabled`, on by default): when it is off, only
+  administrators sign in with a password. The sign-in of any other user is refused with
+  `password_login_disabled`, after its password was verified
+- **The sign-in method that opens by itself** (`auto_launch_provider_id`, none by default): the
+  login page starts it right away. It is the id a client starts the sign-in with, of a loaded
+  auth provider that signs in through the browser; any other is refused
+  (`policy_auto_launch_invalid`). The setting is kept while its provider is not loaded, and
+  clients get none meanwhile
+
+Password sign-in can be switched off while at least one enabled administrator has a linked
+identity or Home Assistant account at an auth provider that is loaded, available and signs in
+through the browser. Otherwise that is refused (`policy_no_admin_identity`).
+
+The same rule decides what is in force. While password sign-in is switched off and the rule does
+not hold, because the provider is gone or the administrator was disabled or unlinked, passwords
+work for every user, and the log says so once. As soon as the rule holds again, they no longer do.
+The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
+also work during a start until the auth providers have loaded.
+
+The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
+and Ingress work as always, and a password can still be set and changed.
+
+`auth/policy` returns the stored policy and whether passwords can be switched off (`users.read`
+scope), `auth/policy/update` sets both values (`users.manage` scope), and a login page gets the
+sign-in methods with what is in force from `auth/signin_methods`, without a sign-in. The settings
+are two rows in the `settings` table; without them the defaults hold.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -835,7 +871,8 @@ A sign-in that sends the browser elsewhere is a provider of type `auth` in
    `AuthenticationFailed` and handles a sign-in with the purpose `link` itself
 5. The provider is not registered anywhere: the authentication manager works with every loaded
    auth provider. It leaves one whose sign-in is unavailable out of `auth/providers`, but still
-   asks it to start or complete a sign-in, so the user gets its reason
+   asks it to start or complete a sign-in, so the user gets its reason. `auth/signin_methods`
+   lists it with that reason
 
 An enabled auth provider loads before the server state is `RUNNING`, in safe mode too. One that
 depends on another provider, like `hass_auth` on `hass`, loads as soon as that provider has
@@ -962,6 +999,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
 ├── api_docs.py                         # API documentation generator

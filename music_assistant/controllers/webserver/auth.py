@@ -17,10 +17,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 import jwt as pyjwt
 from music_assistant_models.auth import (
+    AuthPolicy,
     AuthProviderType,
     AuthToken,
     Role,
     Scope,
+    SignInOptions,
     User,
     UserAuthProvider,
     UserIdentity,
@@ -83,6 +85,7 @@ from music_assistant.controllers.webserver.identities import (
     IdentityManager,
     can_have_identities,
 )
+from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.helpers.datetime import utc
@@ -189,6 +192,7 @@ class AuthenticationManager:
         self.pending_logins = PendingLoginStore()
         self.authorization_codes = AuthorizationCodeStore()
         self.identities = IdentityManager(self)
+        self.policy = SignInPolicyManager(self)
         # The sign-ins that setup flows wait for, by state
         self._sign_in_tests: dict[
             str, tuple[SignInAuthorizer, asyncio.Future[ExternalIdentity]]
@@ -213,6 +217,7 @@ class AuthenticationManager:
         # Create database schema and handle migrations
         await self._setup_database()
         await self._load_custom_roles()
+        await self.policy.load()
 
         # Initialize JWT helper with secret key
         jwt_secret = await self._get_or_create_jwt_secret()
@@ -1108,14 +1113,7 @@ class AuthenticationManager:
                 }
             )
         # the mobile apps know only the first two and use the list index as the selected tab
-        for auth_provider in sorted(
-            self._get_auth_providers(),
-            key=lambda provider: (
-                provider.login_provider_type != AuthProviderType.HOME_ASSISTANT.value,
-                provider.sign_in_label.casefold(),
-                provider.instance_id,
-            ),
-        ):
+        for auth_provider in self.list_auth_providers():
             if not auth_provider.sign_in_available:
                 continue
             method = await auth_provider.get_sign_in_method()
@@ -1130,6 +1128,33 @@ class AuthenticationManager:
                 }
             )
         return providers
+
+    def list_auth_providers(self) -> list[AuthProvider]:
+        """
+        Return the loaded auth providers in the order the login page offers them.
+
+        Home Assistant comes first, then the others by the label of their button. One whose
+        sign-in is unavailable right now is listed too.
+        """
+        return sorted(
+            self._get_auth_providers(),
+            key=lambda provider: (
+                provider.login_provider_type != AuthProviderType.HOME_ASSISTANT.value,
+                provider.sign_in_label.casefold(),
+                provider.instance_id,
+            ),
+        )
+
+    def get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
+        """
+        Return the loaded auth provider of a sign-in method, if any.
+
+        :param sign_in_method_id: The id clients start the sign-in with.
+        """
+        return next(
+            (p for p in self._get_auth_providers() if p.sign_in_method_id == sign_in_method_id),
+            None,
+        )
 
     def get_sign_in_label(self, provider_id: str) -> str | None:
         """
@@ -1249,6 +1274,46 @@ class AuthenticationManager:
         """
         return await self.get_login_providers()
 
+    @api_command("auth/signin_methods", authenticated=False)
+    async def get_sign_in_options(self) -> SignInOptions:
+        """
+        Get what a login page offers: the sign-in methods and whether passwords work.
+
+        The methods are the loaded auth providers, Home Assistant first and then by name. One
+        that can not be used right now is listed with the reason. password_enabled tells whether
+        every user can sign in with a password; an administrator always can. The method in
+        auto_launch_provider_id is the one to start right away, None to show the login page.
+        """
+        return await self.policy.get_sign_in_options()
+
+    @api_command("auth/policy", required_scope=Scope.USERS_READ)
+    async def get_policy(self) -> AuthPolicy:
+        """
+        Get the sign-in policy as it is set (requires the users.read scope).
+
+        The auto_launch_provider_id is None while its auth provider is not loaded.
+        """
+        return await self.policy.get_policy()
+
+    @api_command("auth/policy/update", required_scope=Scope.USERS_MANAGE)
+    async def update_policy(
+        self, password_login_enabled: bool, auto_launch_provider_id: str | None
+    ) -> AuthPolicy:
+        """
+        Set the sign-in policy (requires the users.manage scope).
+
+        :param password_login_enabled: Let every user sign in with a password. It can only be
+            switched off while can_disable_password_login of the policy is true, and
+            administrators keep signing in with their password.
+        :param auto_launch_provider_id: The provider_id of the sign-in method that the login
+            page starts right away, None to show the login page.
+        :return: The new policy.
+        :raises InvalidDataError: If password sign-in can not be switched off, or the sign-in
+            method is unknown or does not sign in through the browser.
+        """
+        await self.policy.update_policy(password_login_enabled, auto_launch_provider_id)
+        return await self.policy.get_policy()
+
     @api_command("auth/authorization_url", authenticated=False)
     async def get_auth_url(
         self,
@@ -1325,7 +1390,7 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self._get_auth_provider(provider_id)
+            provider = self.get_auth_provider(provider_id)
             if not provider or not await provider.supports_remote_app():
                 return {
                     "authorization_url": None,
@@ -1390,7 +1455,7 @@ class AuthenticationManager:
         :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
-        provider = self._get_auth_provider(provider_id)
+        provider = self.get_auth_provider(provider_id)
         if not provider or not provider.requires_redirect:
             return None
 
@@ -2761,17 +2826,6 @@ class AuthenticationManager:
             if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
         ]
 
-    def _get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
-        """
-        Return the loaded auth provider of a sign-in method, if any.
-
-        :param sign_in_method_id: The id clients start the sign-in with.
-        """
-        return next(
-            (p for p in self._get_auth_providers() if p.sign_in_method_id == sign_in_method_id),
-            None,
-        )
-
     def _get_auth_provider_by_instance_id(self, instance_id: str) -> AuthProvider | None:
         """
         Return the loaded auth provider with a provider instance id, if any.
@@ -2787,7 +2841,7 @@ class AuthenticationManager:
         :param provider_id: The provider_id of the identity: the instance id of the auth
             provider, or the id clients start a sign-in with.
         """
-        return self._get_auth_provider_by_instance_id(provider_id) or self._get_auth_provider(
+        return self._get_auth_provider_by_instance_id(provider_id) or self.get_auth_provider(
             provider_id
         )
 
