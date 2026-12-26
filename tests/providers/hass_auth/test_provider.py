@@ -24,7 +24,10 @@ from music_assistant_models.errors import RateLimited
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION, HOMEASSISTANT_SYSTEM_USER
-from music_assistant.controllers.webserver.auth import AuthenticationManager
+from music_assistant.controllers.webserver.auth import (
+    SIGN_IN_EXPIRED_MESSAGE,
+    AuthenticationManager,
+)
 from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers import login_flow
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
@@ -414,7 +417,11 @@ async def test_ha_login_callback_exchanges_the_code_for_the_client_id_it_was_iss
     code_verifier = get_token.await_args.kwargs["code_verifier"]
     digest = hashlib.sha256(code_verifier.encode()).digest()
     assert query["code_challenge"] == [base64.urlsafe_b64encode(digest).rstrip(b"=").decode()]
-    assert result == AuthResult(success=False, error="No access token received from HA")
+    assert result == AuthResult(
+        success=False,
+        error="No access token received from HA",
+        return_url="https://example.com/ma/#/home",
+    )
 
 
 @pytest.mark.usefixtures("provider")
@@ -431,7 +438,7 @@ async def test_ha_login_callback_refuses_an_expired_state(
     ):
         result = await auth_manager.handle_oauth_callback("ha_code", state)
 
-    assert result == AuthResult(success=False, error="Invalid or expired state parameter")
+    assert result == AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
     get_token.assert_not_awaited()
     assert state not in auth_manager.pending_logins._pending
 
@@ -453,7 +460,7 @@ async def test_ha_login_callback_refuses_a_sign_in_that_returns_to_the_app(
     with patch.object(hass_auth, "get_token", get_token):
         result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
 
-    assert result == AuthResult(success=False, error="Invalid or expired state parameter")
+    assert result == AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
     get_token.assert_not_awaited()
 
 
