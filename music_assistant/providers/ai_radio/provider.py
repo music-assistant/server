@@ -47,6 +47,7 @@ from .constants import (
     SUPPORTED_FEATURES,
     TRANSLATION_OWNER,
 )
+from .helpers import station_custom_image
 from .hosts import AIRadioHostsMixin
 from .media import AIRadioMediaMixin
 from .models import DJQueueState
@@ -148,6 +149,8 @@ class AIRadioProvider(
             ("ai_radio/stations/get", self.get_station),
             ("ai_radio/stations/save", self.save_station),
             ("ai_radio/stations/delete", self.delete_station),
+            ("ai_radio/stations/set_image", self.set_station_image),
+            ("ai_radio/stations/remove_image", self.remove_station_image),
             ("ai_radio/stations/validate", self.validate_station),
             ("ai_radio/stations/template", self.station_template),
             ("ai_radio/sections/list", self.list_sections),
@@ -237,7 +240,7 @@ class AIRadioProvider(
     async def list_stations(self) -> list[dict[str, Any]]:
         """Return all configured AI Radio stations."""
         return sorted(
-            (deepcopy(station) for station in self._stations.values()),
+            (self._station_for_client(station) for station in self._stations.values()),
             key=lambda station: station["name"],
         )
 
@@ -245,30 +248,86 @@ class AIRadioProvider(
         """Return one station by id."""
         if station_id not in self._stations:
             raise KeyError(f"Unknown station id: {station_id}")
-        return deepcopy(self._stations[station_id])
+        return self._station_for_client(self._stations[station_id])
 
     async def save_station(self, station: dict[str, Any]) -> dict[str, Any]:
         """Create or update a station."""
         station_payload = deepcopy(station)
         async with self._station_lock:
             normalized = self._normalize_station(station_payload)
+            # the picture only changes through set_station_image and remove_station_image
+            existing = self._stations.get(normalized["id"])
+            if existing and (image := existing.get("image")):
+                normalized["image"] = image
             self._stations[normalized["id"]] = normalized
             await self._write_stations()
             # under the lock, so a concurrent save or delete cannot interleave with the
             # reconcile and leave the library out of step with the stations
             await self._sync_show_library_items()
         self.logger.info("AI Radio station saved: %s (%s)", normalized["id"], normalized["name"])
-        return deepcopy(normalized)
+        return self._station_for_client(normalized)
 
     async def delete_station(self, station_id: str) -> None:
         """Delete a station."""
         async with self._station_lock:
             if station_id not in self._stations:
                 raise KeyError(f"Unknown station id: {station_id}")
-            self._stations.pop(station_id)
+            station = self._stations.pop(station_id)
             await self._write_stations()
             await self._sync_show_library_items()
+        if custom_image := station_custom_image(station):
+            await self.mass.metadata.delete_custom_image(custom_image)
         self.logger.info("AI Radio station deleted: %s", station_id)
+
+    async def set_station_image(self, station_id: str, data: str) -> dict[str, Any]:
+        """
+        Set an uploaded picture for a station, replacing any earlier one.
+
+        The picture shows on the station and on its host's spoken breaks.
+        PNG, JPEG, WebP, GIF or BMP is accepted.
+
+        :param station_id: The id of the station.
+        :param data: Base64 encoded image bytes, optionally as a data-URL.
+        """
+        if station_id not in self._stations:
+            raise KeyError(f"Unknown station id: {station_id}")
+        new_image = await self.mass.metadata.store_custom_image(data, f"ai_radio.{station_id}")
+        async with self._station_lock:
+            station = self._stations.get(station_id)
+            if station is None:
+                # deleted while the picture was being stored
+                await self.mass.metadata.delete_custom_image(new_image)
+                raise KeyError(f"Unknown station id: {station_id}")
+            old_image = station_custom_image(station)
+            station["image"] = new_image.to_dict()
+            await self._write_stations()
+            await self._sync_show_library_items()
+            result = self._station_for_client(station)
+        if old_image:
+            await self.mass.metadata.delete_custom_image(old_image)
+        self.logger.info("AI Radio station picture set: %s", station_id)
+        return result
+
+    async def remove_station_image(self, station_id: str) -> dict[str, Any]:
+        """
+        Remove the uploaded picture of a station.
+
+        :param station_id: The id of the station.
+        """
+        async with self._station_lock:
+            if station_id not in self._stations:
+                raise KeyError(f"Unknown station id: {station_id}")
+            station = self._stations[station_id]
+            old_image = station_custom_image(station)
+            if old_image is None:
+                return self._station_for_client(station)
+            station.pop("image")
+            await self._write_stations()
+            await self._sync_show_library_items()
+            result = self._station_for_client(station)
+        await self.mass.metadata.delete_custom_image(old_image)
+        self.logger.info("AI Radio station picture removed: %s", station_id)
+        return result
 
     async def validate_station(self, station: dict[str, Any]) -> dict[str, Any]:
         """Validate station payload and return the normalized profile."""
@@ -391,6 +450,16 @@ class AIRadioProvider(
         """Return the available TTS engines for host voice selection."""
         engines = await get_tts_engines(self.mass)
         return [{"uid": engine.uid, "name": engine.name} for engine in engines]
+
+    def _station_for_client(self, station: dict[str, Any]) -> dict[str, Any]:
+        """Return a copy of a station with the proxy id a client needs to load its picture."""
+        result = deepcopy(station)
+        # a model nested in a plain dict result gets no proxy id when the reply is serialized
+        if image := result.get("image"):
+            image["proxy_id"] = self.mass.metadata.get_image_proxy_id(
+                image["provider"], image["path"]
+            )
+        return result
 
     async def _wait_for_engines(self, timeout: float | None = None) -> None:
         """

@@ -12,8 +12,9 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ProviderFeature, ProviderType
+from music_assistant_models.enums import ImageType, ProviderFeature, ProviderType
 from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.helpers.datetime import now as host_now
 from music_assistant.models.plugin import AIEngine, PluginProvider, TTSEngine
@@ -52,6 +53,8 @@ class DummyRuntime(ProviderEventRecorder, AIRadioRuntimeMixin):
         """Initialize minimal state for runtime tests."""
         self.logger = logging.getLogger("tests.ai_radio.runtime")
         self._sections: dict[str, dict[str, Any]] = {}
+        self._stations: dict[str, dict[str, Any]] = {}
+        self._armed_show_queues: dict[str, str] = {}
         self.config = cast("Any", StubConfig())
         self.instance_id = "ai_radio_test"
         self.domain = "ai_radio"
@@ -1170,6 +1173,56 @@ def test_clip_item_carries_host_id() -> None:
 
     assert item.extra_attributes[ATTR_HOST_ID] == "rick"
     assert item.extra_attributes[ATTR_SESSION_ID] == "sess"
+
+
+def _transition_section() -> PlannedSection:
+    """Create a planned song transition clip."""
+    return PlannedSection(
+        order=0,
+        clip_id="sess_000",
+        section_id="Song_Transition",
+        section_name="Song Transition",
+        when="between_songs",
+        insert_at_index=1,
+        prompt="p",
+        max_chars=0,
+        web_search_mode="disabled",
+    )
+
+
+def test_clip_item_shows_the_picture_of_the_show_on_its_queue() -> None:
+    """A clip shows the uploaded picture of the show playing on its queue, read as it is now."""
+    runtime = DummyRuntime()
+    uploaded = MediaItemImage(
+        type=ImageType.THUMB,
+        path="custom_images/ai_radio.station_a.abc.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    # the DJ plans a show's clips with a program that names no station
+    program = {"id": "", "host_id": "rick"}
+    runtime._armed_show_queues = {"queue-1": "station_a"}
+    runtime._stations = {"station_a": {"id": "station_a", "image": uploaded.to_dict()}}
+
+    item = runtime._section_to_clip_item("queue-1", "sess", program, _transition_section())
+
+    assert item.media_item is not None
+    assert item.media_item.metadata.images == [uploaded]
+
+
+def test_clip_item_without_a_station_picture_shows_the_ai_radio_cover() -> None:
+    """A clip of a show without an upload, or of a plain queue DJ, shows the AI Radio cover."""
+    runtime = DummyRuntime()
+    runtime._stations = {"station_a": {"id": "station_a"}}
+    runtime._armed_show_queues = {"queue-1": "station_a"}
+    program = {"id": "", "host_id": "rick"}
+
+    for queue_id in ("queue-1", "queue-2"):
+        item = runtime._section_to_clip_item(queue_id, "sess", program, _transition_section())
+        assert item.media_item is not None
+        images = item.media_item.metadata.images
+        assert images is not None
+        assert images[0].path.endswith("air.png")
 
 
 def test_clip_item_carries_weather_required_flag() -> None:

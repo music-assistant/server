@@ -127,6 +127,8 @@ class AIRadioStorageMixin:
                 except InvalidDataError as err:
                     self.logger.warning("Skipping invalid station profile: %s", err)
                     continue
+                if image := station.get("image"):
+                    normalized["image"] = image
                 parsed[normalized["id"]] = normalized
         self._stations = parsed
         if migrated and sections_changed:
