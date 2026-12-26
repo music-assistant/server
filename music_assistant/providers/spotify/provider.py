@@ -2048,7 +2048,7 @@ class SpotifyProvider(MusicProvider):
                 f"Items of playlist {prov_playlist_id} need the global session"
             )
         total = (items or {}).get("total", 0)
-        # the snapshot id changes on every edit, but up to a minute late; the total is right at once
+        # the snapshot id changes up to a minute after an edit, the total along with the items
         return {"checksum": f"{playlist.get('snapshot_id')}.{total}", "total": total}
 
     async def _playlist_requires_global_token(self, prov_playlist_id: str) -> bool:
