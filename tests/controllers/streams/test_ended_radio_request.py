@@ -22,6 +22,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.kept_streams import KeptStreams
 from tests.common import pass_live_dsp_through
 from tests.controllers.streams.route_rig import (
     PcmFormatRequested,
@@ -76,6 +77,7 @@ def _radio_controller() -> Any:
     ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
     ctrl.logger = MagicMock()
     ctrl._active_output_streams = 0
+    ctrl._block_streams = KeptStreams()
     ctrl._queue_stream_requests._requested_item_ids.return_value = set()
     ctrl._queue_stream_requests.release_abandoned_item_sources = AsyncMock()
     ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED

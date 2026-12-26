@@ -288,7 +288,6 @@ def _radio_rig(
     ctrl._file_streams = KeptStreams()
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
-    ctrl._block_streams = KeptStreams()
     queue_data = ctrl.mass.player_queues.queue_data.return_value
     ctrl.mass.player_queues.queue_data_or_none.return_value = queue_data
     player = ctrl.mass.players.get_output_protocol.return_value
@@ -301,7 +300,12 @@ def _radio_rig(
 
 
 async def _fetch_station(
-    ctrl: Any, byte_range: str | None, *, wanted: int | None = None, fmt: str = "mp3"
+    ctrl: Any,
+    byte_range: str | None,
+    *,
+    wanted: int | None = None,
+    fmt: str = "mp3",
+    method: str = "GET",
 ) -> tuple[web.StreamResponse, bytes]:
     """
     Let the player fetch the stream of the radio station, and return the response and its body.
@@ -310,10 +314,11 @@ async def _fetch_station(
     :param byte_range: The value of the Range header, if the request has one.
     :param wanted: The bytes after which the player hangs up, None for all it gets.
     :param fmt: The format the url of the stream names.
+    :param method: The method of the request.
     """
     download = Download(wanted)
     request = make_mocked_request(
-        "GET",
+        method,
         f"/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.{fmt}",
         # the player asks for the titles of the station in its stream
         headers={"Icy-MetaData": "1"} | ({"Range": byte_range} if byte_range else {}),
@@ -986,3 +991,29 @@ async def test_a_live_source_taken_over_is_read_no_further_by_its_block_stream(
     assert resp.status == 200
     assert provider.on_source_unselected.await_count == 2
     assert ctrl._active_output_streams == 0
+
+
+async def test_a_plain_request_for_a_station_ends_the_block_stream_of_its_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player has one stream of a station at a time: the newer request wins at once."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    # a renderer that looks at the first bytes of a stream before it asks for all of it
+    await _fetch_station(ctrl, "bytes=0-1")
+    # a probe ends nothing: the look after it is one at the same stream
+    await _fetch_station(ctrl, None, method="HEAD")
+    await _fetch_station(ctrl, "bytes=0-1")
+    assert (encoder.starts, encoder.closed) == (1, 0)
+
+    plain = asyncio.create_task(_fetch_station(ctrl, None, wanted=30_000))
+    await asyncio.sleep(0.1)
+
+    # the encode of the block stream ended, and that of the plain stream runs
+    assert (encoder.starts, encoder.closed) == (2, 1)
+    resp, body = await plain
+    assert resp.status == 200
+    assert body == AUDIO[:30_000]
+    assert ctrl._active_output_streams == 0
+    # the block stream is gone: its next block is one of a stream that does not run
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        await _fetch_station(ctrl, "bytes=128000-255999")

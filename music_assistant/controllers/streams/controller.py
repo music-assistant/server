@@ -1149,6 +1149,11 @@ class StreamsController(CoreController):
                 and (part := asked_block(request, player)) is not None
             ):
                 return await self._serve_item_blocks(request, queue, queue_item, player, plan, part)
+            if queue_item.media_type == MediaType.RADIO and request.method == "GET":
+                blocks = self._block_streams.get(player_id, _live_item_key(request, queue_item))
+                if blocks is not None:
+                    # a player has one stream of a station at a time: the newer request wins
+                    self._block_streams.discard(player_id, blocks)
 
             resp, hold_until_played_out = await self._stream_item(
                 request, queue, queue_item, player, queue_data, plan

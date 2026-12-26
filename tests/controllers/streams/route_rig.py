@@ -922,6 +922,7 @@ def single_item_handler_stopping_early(
     controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
+    controller._block_streams = KeptStreams()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
     request = MagicMock()
     request.method = "GET"
