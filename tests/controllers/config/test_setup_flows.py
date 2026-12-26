@@ -768,7 +768,7 @@ async def test_failed_server_connection_says_what_to_check(
     ("error", "logged_reason"),
     [
         (_connect_error(), "Cannot connect to host 127.0.0.1:9"),
-        (_http_error(404), "HTTP status 404"),
+        (_http_error(404), "ClientResponseError, HTTP status 404"),
         (TimeoutError(), "TimeoutError"),
     ],
 )

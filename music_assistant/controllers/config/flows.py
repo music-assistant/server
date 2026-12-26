@@ -1077,7 +1077,7 @@ def _provider_setup_error(
     if isinstance(cause, ClientConnectorError):
         details = str(cause)
     elif isinstance(cause, ClientResponseError):
-        details = f"HTTP status {cause.status}"
+        details = f"{details}, HTTP status {cause.status}"
     LOGGER.warning("Setup of %s failed: %s (%s)", session.context.domain, translation_key, details)
     return flow_error
 
