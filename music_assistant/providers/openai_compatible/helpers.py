@@ -21,6 +21,7 @@ from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.plugin import WebSearchMode
 
 # a reasoning model may narrate its thinking inline ahead of the answer, while the
 # consumers want the answer alone - some of them parse it as strict JSON
@@ -42,6 +43,9 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 # an upstream failure message is echoed into the raised error, so keep it bounded
 MAX_ERROR_DETAIL_CHARS = 200
 
+# a base URL ending in this path asks for the Responses API instead of chat completions
+RESPONSES_SUFFIX = "/responses"
+
 
 async def list_models(mass: MusicAssistant, base_url: str, api_key: str, timeout: int) -> list[str]:
     """
@@ -56,7 +60,8 @@ async def list_models(mass: MusicAssistant, base_url: str, api_key: str, timeout
     :param api_key: API key to authenticate with, empty for an endpoint without auth.
     :param timeout: Maximum request duration in seconds.
     """
-    payload = await _request(mass, "get", f"{base_url}/models", api_key, timeout=timeout)
+    api_root, _ = _api_root(base_url)
+    payload = await _request(mass, "get", f"{api_root}/models", api_key, timeout=timeout)
     data = payload.get("data")
     if not isinstance(data, list):
         return []
@@ -75,9 +80,13 @@ async def chat_completion(
     model: str,
     prompt: str,
     timeout: int,
+    *,
+    web_search: WebSearchMode = "disabled",
 ) -> str:
     """
     Return the reply of a single-turn chat completion.
+
+    A base URL that ends in /responses is answered by the Responses API instead.
 
     :param mass: The Music Assistant instance, for its shared HTTP session.
     :param base_url: Base URL of the API, without a trailing slash.
@@ -85,7 +94,14 @@ async def chat_completion(
     :param model: Id of the model to answer the prompt.
     :param prompt: The prompt to send.
     :param timeout: Maximum request duration in seconds.
+    :param web_search: Whether the model may ("allow") or must ("force") search the web.
+        Only the Responses API can search; a forced search that did not complete raises.
     """
+    api_root, use_responses = _api_root(base_url)
+    if use_responses:
+        return await _responses_completion(
+            mass, api_root, api_key, model, prompt, timeout, web_search
+        )
     payload = await _request(
         mass,
         "post",
@@ -142,6 +158,7 @@ async def image_generation(
         inline image. A model that turns out to refuse it is added, so it is asked plainly
         from then on.
     """
+    base_url, _ = _api_root(base_url)
     if not use_images_endpoint:
         try:
             return await _chat_completion_image(
@@ -161,6 +178,79 @@ async def image_generation(
     return await _images_endpoint_image(
         mass, base_url, api_key, model, prompt, timeout, no_format_models
     ), True
+
+
+def _api_root(base_url: str) -> tuple[str, bool]:
+    """
+    Return the API root of a configured address, and whether it asks for the Responses API.
+
+    An address whose path ends in /responses opts in to the Responses API; every other
+    endpoint (models, images) lives next to it, under the root returned here.
+
+    :param base_url: The configured base URL.
+    """
+    url = base_url.strip().rstrip("/")
+    try:
+        parsed = URL(url)
+    except ValueError:
+        return url, False
+    if not parsed.raw_path.rstrip("/").endswith(RESPONSES_SUFFIX):
+        return url, False
+    if parsed.raw_query_string or parsed.raw_fragment:
+        msg = "An address ending in /responses cannot carry a query string or fragment"
+        raise InvalidDataError(msg)
+    return url.removesuffix(RESPONSES_SUFFIX), True
+
+
+async def _responses_completion(
+    mass: MusicAssistant,
+    api_root: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout: int,
+    web_search: WebSearchMode,
+) -> str:
+    """Return the assistant text of a single-turn Responses API request."""
+    request: dict[str, Any] = {"model": model, "input": prompt, "store": False}
+    if web_search != "disabled":
+        request["tools"] = [{"type": "web_search"}]
+        request["tool_choice"] = "required" if web_search == "force" else "auto"
+    payload = await _request(
+        mass, "post", f"{api_root}{RESPONSES_SUFFIX}", api_key, timeout=timeout, json=request
+    )
+    if payload.get("status") != "completed":
+        msg = f"Model {model} did not complete its response"
+        raise InvalidDataError(msg)
+    output = payload.get("output")
+    searched = False
+    texts: list[str] = []
+    for item in output if isinstance(output, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "web_search_call":
+            searched = searched or item.get("status") == "completed"
+            continue
+        # only the assistant's own words are returned: reasoning and tool records are not
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "refusal":
+                msg = f"Model {model} refused to answer"
+                raise InvalidDataError(msg)
+            if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+    if web_search == "force" and not searched:
+        # an answer without the demanded search would pass off stale knowledge as researched
+        msg = f"Model {model} answered without completing the required web search"
+        raise InvalidDataError(msg)
+    if not (answer := THINK_BLOCK.sub("", "".join(texts)).strip()):
+        msg = f"Model {model} returned an empty answer"
+        raise InvalidDataError(msg)
+    return answer
 
 
 async def _chat_completion_image(

@@ -12,7 +12,7 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 
-from music_assistant.models.plugin import AIEngine, ImageEngine, PluginProvider
+from music_assistant.models.plugin import AIEngine, ImageEngine, PluginProvider, WebSearchMode
 
 from .constants import (
     CHAT_REQUEST_TIMEOUT,
@@ -129,6 +129,16 @@ class OpenAICompatibleProvider(PluginProvider):
 
     async def ai_query(self, query: str, engine_id: str | None = None) -> str:
         """Handle an AI query."""
+        return await self.ai_query_with_web_search(query, engine_id)
+
+    async def ai_query_with_web_search(
+        self,
+        query: str,
+        engine_id: str | None = None,
+        *,
+        web_search: WebSearchMode = "disabled",
+    ) -> str:
+        """Handle an AI query that may or must be answered with a web search."""
         model = engine_id or next(iter(self._configured_models()), None)
         if model is None:
             msg = "No model is selected for this provider"
@@ -140,6 +150,7 @@ class OpenAICompatibleProvider(PluginProvider):
             model=model,
             prompt=query,
             timeout=CHAT_REQUEST_TIMEOUT,
+            web_search=web_search,
         )
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:

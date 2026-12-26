@@ -1037,6 +1037,29 @@ async def test_generate_script_forwards_the_hosts_language() -> None:
     assert captured["language"] == "fr_FR"
 
 
+async def test_generate_script_forwards_the_clips_web_search_mode() -> None:
+    """The web search mode stored on the clip reaches _generate_text."""
+    renderer = DummyRenderer()
+    captured: dict[str, str] = {}
+
+    async def fake_generate_text(
+        instructions: str,  # noqa: ARG001
+        prompt: str,  # noqa: ARG001
+        web_mode: str,
+        language: str | None = None,  # noqa: ARG001
+    ) -> str:
+        captured["web_mode"] = web_mode
+        return "script"
+
+    cast("Any", renderer)._generate_text = fake_generate_text
+    item = _clip_item("sess_001", **{ATTR_PROMPT: "p", ATTR_WEB_SEARCH_MODE: "force"})
+    _attach_queue(renderer, [item])
+
+    await renderer._generate_script(item, "p", "clip_1")
+
+    assert captured["web_mode"] == "force"
+
+
 async def test_generate_script_forwards_empty_language_when_host_has_none() -> None:
     """A host with no configured language forwards an empty string, not None."""
     renderer = DummyRenderer()

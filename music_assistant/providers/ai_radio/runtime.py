@@ -11,7 +11,7 @@ import time
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from aiohttp import ClientError, ClientTimeout
@@ -88,7 +88,7 @@ if TYPE_CHECKING:
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.mass import MusicAssistant
-    from music_assistant.models.plugin import AIEngine, TTSEngine
+    from music_assistant.models.plugin import AIEngine, TTSEngine, WebSearchMode
 
 
 # the sticky queue DJ re-plans on every queue change, so an uncached forecast lookup would
@@ -935,7 +935,12 @@ class AIRadioRuntimeMixin:
         query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
         try:
             async with query_timeout:
-                response = await engine.provider.ai_query(query, engine_id=engine.id)
+                if web_mode in ("allow", "force"):
+                    response = await engine.provider.ai_query_with_web_search(
+                        query, engine_id=engine.id, web_search=cast("WebSearchMode", web_mode)
+                    )
+                else:
+                    response = await engine.provider.ai_query(query, engine_id=engine.id)
         except Exception as err:
             # expired() tells our own cap apart from a timeout raised inside the engine
             if isinstance(err, TimeoutError) and query_timeout.expired():
