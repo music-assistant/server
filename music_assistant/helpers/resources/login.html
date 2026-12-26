@@ -96,6 +96,8 @@
         function showConsentCard(show) {
             consentCard.classList.toggle('hidden', !show);
             loginContainer.classList.toggle('hidden', show);
+            // the card, not a button: a second Enter after the password must not answer the question
+            if (show) consentCard.focus();
         }
 
         if (consentCard) {
