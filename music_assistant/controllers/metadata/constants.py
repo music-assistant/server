@@ -77,8 +77,9 @@ CONF_ENABLE_RADIO_METADATA_LOOKUP = "enable_radio_metadata_lookup"
 
 CONF_LINK_PROVIDERS_VIA_MUSICBRAINZ = "link_providers_via_musicbrainz"
 
-# core config key holding, per music provider MusicBrainz links to, since when it is loaded;
-# items looked up on MusicBrainz before that still lack its links
+# core config key holding, per music provider MusicBrainz links to, since when it is linked and,
+# after an outage, from when until when it was away; items looked up on MusicBrainz before the
+# one or during the other still lack its links
 CONF_MUSICBRAINZ_LINKED_DOMAINS = "musicbrainz_linked_domains"
 
 # core config key holding when the preferred metadata language last changed; an item
@@ -99,6 +100,14 @@ METADATA_LOOKUP_TASK_ID_PREFIX = "metadata_lookup"
 MUSICBRAINZ_RELINK_TASK_ID_PREFIX = "metadata_musicbrainz_relink"
 
 METADATA_SCAN_BATCH_SIZE = 25
+
+# seconds after a library sync before the MusicBrainz link run it queues; the first sync after
+# a restart can finish before all music providers are loaded
+MUSICBRAINZ_LINK_SYNC_DELAY = 90
+
+# seconds a music provider may have been away before a MusicBrainz link run finds out: the runs
+# are an hour apart and one is skipped during a library sync
+MUSICBRAINZ_LINK_AWAY_MARGIN = 7200
 
 # how many library items one MusicBrainz link run identifies, across all of its phases
 MUSICBRAINZ_LINK_BATCH_SIZE = 50
