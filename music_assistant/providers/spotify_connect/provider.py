@@ -511,7 +511,8 @@ class SpotifyConnectProvider(PluginProvider):
             and playback_session_id == daemon.streamed_playback_session_id
         )
         paused = source_session is not None and source_session.paused
-        if (reopened or paused) and not daemon.playing and not daemon.buffering:
+        was_active = daemon.playing or daemon.buffering
+        if (reopened or paused) and not was_active:
             self.logger.debug(
                 "Not resuming Spotify for %s: the player requested this stream after the pause",
                 active_player_id,
@@ -560,8 +561,9 @@ class SpotifyConnectProvider(PluginProvider):
 
         # Externally triggered: the backend is already playing, or buffering until this
         # stream reads its audio → nothing to do (waiting for 'playing' here would hold up
-        # that stream). Otherwise acquire playback, then confirm it actually started.
-        if not daemon.playing and not daemon.buffering:
+        # that stream). A pause that came during this request stands. Otherwise acquire
+        # playback, then confirm it actually started.
+        if not was_active and not daemon.playing and not daemon.buffering:
             try:
                 if daemon.spotify_session_active:
                     # Still the active Spotify device (just paused) → resume.

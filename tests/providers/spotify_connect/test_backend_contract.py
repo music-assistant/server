@@ -1378,6 +1378,47 @@ async def test_resume_after_a_stream_requested_in_the_pause_restarts_playback(
     mass.player_queues.play_media.assert_awaited_once_with("queue1", _SOURCE_URI)
 
 
+@pytest.mark.parametrize("claim_waits_for", ["previous_player", "unread_audio"])
+async def test_a_pause_while_a_player_claims_the_source_stands(
+    monkeypatch: pytest.MonkeyPatch, claim_waits_for: str
+) -> None:
+    """A pause during a stream request does not resume Spotify, and the next play is heard."""
+    monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0)
+    backend = FakeBackend()
+    provider, daemon, mass = _make_provider(
+        backend,
+        session_active=True,
+        active_player_id="queue_old" if claim_waits_for == "previous_player" else "queue1",
+    )
+    daemon.buffering = True
+    _player_with_volume(mass, 25)
+    _source_session(mass, "queue1", "pb1")
+    mass.players.pause_audio_source = AsyncMock()
+
+    async def _pause(*_args: Any) -> None:
+        await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PAUSED))
+
+    def _mark_playing() -> None:
+        daemon.playing = True
+
+    backend.on_acquire = _mark_playing
+    if claim_waits_for == "previous_player":
+        mass.players.cmd_stop = AsyncMock(side_effect=_pause)
+    else:
+        monkeypatch.setattr(backend, "discard_unread_audio", _pause)
+
+    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    mass.players.pause_audio_source.assert_awaited_once_with("queue1", _PLAYER_ID, _INSTANCE_ID)
+    assert ("resume", None) not in backend.calls
+
+    await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))
+    task = daemon.pending_play_media_task
+    assert task is not None
+    await task
+    mass.player_queues.play_media.assert_awaited_once_with("queue1", _SOURCE_URI)
+
+
 async def test_reselected_source_resumes_paused_session() -> None:
     """Selecting the source again on its player starts a fresh selection, which resumes."""
     backend = FakeBackend()
