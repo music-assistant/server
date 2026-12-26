@@ -2021,30 +2021,34 @@ class PlayerQueuesController(
         """
         Call when the protocol that rendered the audio of a player is detached from it.
 
-        The queue stays, with its items and the position to resume from: only its audio
-        and the work that was pending for it are released. The audio is kept while the
-        provider unloads and the device still fetches the stream of the queue.
+        The queue stays, with its items and the position to resume from: only its audio, the
+        processing details of that audio and the work that was pending for it are released.
+        The audio and its details are kept while the provider unloads and the device still
+        fetches the stream of the queue.
 
         :param player_id: The player whose playback path is gone.
         :param provider_unloading: The protocol goes because its provider unloads, not because
             the provider lost the device.
         """
         queue_id = self.queue_id_for(player_id)
-        self.mass.streams.audio_processing.clear(queue_id)
+        queue_data = self._queue_data.get(queue_id)
+        # only the control of the device is gone then: without its audio the stream would
+        # cut the track off and go on with the next one
+        keep_audio = (
+            provider_unloading
+            and queue_data is not None
+            and queue_data.session_id is not None
+            and bool(self.mass.streams.requested_item_ids(queue_id, queue_data.session_id))
+        )
+        if not keep_audio:
+            self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
         self._set_transitioning(queue_id, False)
-        if (queue_data := self._queue_data.get(queue_id)) is not None:
+        if queue_data is not None:
             if player := self.mass.players.get_player(player_id):
                 self._keep_detached_position(queue_data, player)
-            if (
-                provider_unloading
-                and queue_data.session_id is not None
-                and self.mass.streams.requested_item_ids(queue_id, queue_data.session_id)
-            ):
-                # only the control of the device is gone: without its audio the stream would
-                # cut the track off and go on with the next one
-                return
-            self._release_queue_audio(queue_id, queue_data)
+            if not keep_audio:
+                self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:
         """
