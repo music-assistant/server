@@ -13,9 +13,9 @@ from music_assistant.constants import (
 # new track of a skip), so the state is read back once quickly and once more a bit later.
 COMMAND_REFRESH_DELAYS = (1, 5)
 
-# How long (in seconds) a device that got new media is taken to start it while it reports to be
-# stopped. It is over before the last read of COMMAND_REFRESH_DELAYS, which shows a device that
-# did not start.
+# How long (in seconds) after its play command a device that got new media is taken to start it
+# while it reports to be stopped. It is over before the last read of COMMAND_REFRESH_DELAYS,
+# which shows a device that did not start.
 MEDIA_START_TIMEOUT = 4
 
 # seconds between the reads of where a LinkPlay device starts a file it was just handed,

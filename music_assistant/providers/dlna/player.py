@@ -2,6 +2,7 @@
 
 import asyncio
 import functools
+import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
@@ -110,6 +111,7 @@ class DLNAPlayer(PlayerProtocol):
 
         self._observed_playback_state: PlaybackState | None = None
         # until when a stopped device is taken to be starting the media it was handed
+        # (infinite while it is being handed over)
         self._start_expected_until = 0.0
         self._playing_since: float | None = None
         # the first position the device reported for this track, and whether it moved since
@@ -351,30 +353,29 @@ class DLNAPlayer(PlayerProtocol):
         # always clear queue (by sending stop) first
         if self.device.can_stop:
             await self.stop()
+        prev_state = self._attr_playback_state
         # the renderer reports that stop (and some do so for the new media as well) at any
         # moment until it plays
-        self._start_expected_until = time.time() + MEDIA_START_TIMEOUT
-        self._schedule_state_refresh()
-        # a renderer keeps the next track it was handed, also after a stop, and would go on
-        # into that one when this media ends
-        await self._clear_next_media()
-        url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
-        media = self._with_title_to_show(media)
-        didl_metadata = create_didl_metadata(media, url, serves_as_file)
-        title = media.title or media.uri
-        # optimistically set the state here to help in case of a player
-        # that is slow or failing to report state changes.
-        prev_state = self._attr_playback_state
-        self.set_current_media(uri=url, clear_all=True)
-        self._first_position = None
-        self._position_moved = False
-        self._position_valid_from = time.time()
-        self._attr_playback_state = PlaybackState.PLAYING
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        sent_at = time.time()
+        self._start_expected_until = math.inf
         try:
+            # a renderer keeps the next track it was handed, also after a stop, and would go on
+            # into that one when this media ends
+            await self._clear_next_media()
+            url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+            serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
+            media = self._with_title_to_show(media)
+            didl_metadata = create_didl_metadata(media, url, serves_as_file)
+            title = media.title or media.uri
+            # optimistically set the state here to help in case of a player
+            # that is slow or failing to report state changes.
+            self.set_current_media(uri=url, clear_all=True)
+            self._first_position = None
+            self._position_moved = False
+            self._position_valid_from = time.time()
+            self._attr_playback_state = PlaybackState.PLAYING
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
+            sent_at = time.time()
             await self.device.async_set_transport_uri(url, title, didl_metadata)
             await self.device.async_wait_for_can_play(10)
             await self.device.async_play()
@@ -382,6 +383,12 @@ class DLNAPlayer(PlayerProtocol):
             self._start_expected_until = 0.0
             self._attr_playback_state = prev_state
             raise
+        finally:
+            # stays 0 when the player was stopped in the meantime
+            self._start_expected_until = min(
+                self._start_expected_until, time.time() + MEDIA_START_TIMEOUT
+            )
+            self._schedule_state_refresh()
         if serves_as_file and self._runs_linkplay_firmware():
             self._file_start_check = self.mass.create_task(
                 self._check_file_start(url, title, didl_metadata, sent_at)
@@ -911,7 +918,9 @@ class DLNAPlayer(PlayerProtocol):
         :param reported: The playback state the device reports.
         """
         if reported != PlaybackState.IDLE:
-            self._start_expected_until = 0.0
+            # a device that did not get the play command yet may report that it loads the media
+            if self._start_expected_until != math.inf:
+                self._start_expected_until = 0.0
         elif time.time() < self._start_expected_until:
             return PlaybackState.PLAYING
         return reported
