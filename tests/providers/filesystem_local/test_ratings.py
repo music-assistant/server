@@ -69,9 +69,9 @@ class _Source:
         )
         await self.mass.load_provider(INSTANCE_ID)
 
-    async def sync(self, **files: float | None) -> None:
+    def write(self, **files: float | None) -> None:
         """
-        Sync the source after writing a rating to its files.
+        Write a rating to files of the source.
 
         :param files: The new rating of the files to write, "song" or "copy".
         """
@@ -83,6 +83,14 @@ class _Source:
             (self.folder / path).write_bytes(b"dummy audio")
             # another time on every write, so the file reads as changed
             os.utime(self.folder / path, (self.writes, self.writes))
+
+    async def sync(self, **files: float | None) -> None:
+        """
+        Sync the source after writing a rating to its files.
+
+        :param files: The new rating of the files to write, "song" or "copy".
+        """
+        self.write(**files)
         with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=self._parse)):
             await self.provider.sync_library(MediaType.TRACK)
 
@@ -307,15 +315,62 @@ async def test_a_track_with_two_files_only_fills_in(source: _Source) -> None:
     assert await source.state() is True
 
 
-async def test_opening_a_file_gives_its_rating_but_no_like(source: _Source) -> None:
-    """Reading one file on demand gives its rating, and leaves the state of its track alone."""
+async def test_opening_a_file_gives_no_like(source: _Source) -> None:
+    """Reading one file on demand likes nothing, and leaves a new rating of its track to a sync."""
     await source.load(SWITCH_ON)
     await source.sync(song=3.0)
-    source.ratings[SONG] = 5.0
+    source.write(song=5.0, copy=5.0)
+
+    with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=source._parse)):
+        track = await source.provider.get_track(SONG)
+        not_in_library = await source.provider.get_track(COPY)
+
+    assert track.metadata.rating == 3.0
+    assert not_in_library.metadata.rating == 5.0
+    assert track.favorite is None
+    assert await source.state() is None
+
+
+async def test_opening_a_file_gives_its_rating_when_ratings_are_not_used(source: _Source) -> None:
+    """Without the setting, reading one file on demand gives the rating that is in the file."""
+    await source.load({})
+    await source.sync(song=3.0)
+    source.write(song=5.0)
 
     with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=source._parse)):
         track = await source.provider.get_track(SONG)
 
     assert track.metadata.rating == 5.0
-    assert track.favorite is None
-    assert await source.state() is None
+
+
+@pytest.mark.parametrize("refresh", ["refresh_item", "update_metadata"])
+@pytest.mark.parametrize(
+    ("before", "after", "state"), [(5.0, 1.0, False), (None, 5.0, True)], ids=["changed", "first"]
+)
+async def test_a_refresh_before_the_sync_leaves_the_rating_to_the_sync(
+    source: _Source, refresh: str, before: float | None, after: float, state: bool
+) -> None:
+    """
+    A track refreshed after its file was rated gets that rating, and its like, with the next sync.
+
+    :param refresh: How the track is refreshed: by the user, or as its metadata is.
+    :param before: The rating of the file at the last sync.
+    :param after: The rating of the file since.
+    :param state: The state the new rating gives.
+    """
+    await source.load(SWITCH_ON)
+    await source.sync(song=before)
+    source.write(song=after)
+    track = await source.mass.music.tracks.get_library_item(await source.track_id())
+
+    with patch(PARSE_TAGS_TARGET, new=AsyncMock(side_effect=source._parse)):
+        if refresh == "refresh_item":
+            await source.mass.music.refresh_item(track)
+        else:
+            await source.mass.metadata.update_metadata(track, force_refresh=True)
+    assert await source.stored_rating() == before
+
+    await source.sync()
+
+    assert await source.stored_rating() == after
+    assert await source.state() is state

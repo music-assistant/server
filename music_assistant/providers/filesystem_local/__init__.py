@@ -1210,7 +1210,9 @@ class LocalFileSystemProvider(MusicProvider):
 
         file_item = await self.resolve(prov_track_id)
         tags = await self._parse_tags(file_item)
-        return await self._parse_track(file_item, tags=tags, full_album_metadata=True)
+        track = await self._parse_track(file_item, tags=tags, full_album_metadata=True)
+        await self._leave_new_rating_to_sync(track)
+        return track
 
     async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
         """Get (full) podcast episode details by id."""
@@ -3536,6 +3538,30 @@ class LocalFileSystemProvider(MusicProvider):
             await self.mass.music.favorites.record_from_provider(
                 self.instance_id, MediaType.TRACK, int(library_track.item_id), favorite
             )
+
+    async def _leave_new_rating_to_sync(self, track: Track) -> None:
+        """Keep the stored rating on a track read from one file, when ratings are used as likes."""
+        if not (self._READS_RATINGS and self.config.get_value(CONF_ENTRY_RATINGS_AS_LIKES.key)):
+            return
+        stored = await self.mass.music.tracks.get_library_item_by_prov_id(
+            track.item_id, self.instance_id
+        )
+        if stored is None or stored.metadata.rating == track.metadata.rating:
+            return
+        # a sync tells a changed rating from the one stored on the track, so a refresh that
+        # stores this track must not get ahead of it. The stored checksum makes the next sync
+        # read the file as changed
+        track.metadata.rating = stored.metadata.rating
+        checksum = next(
+            (
+                x.details
+                for x in stored.provider_mappings
+                if x.provider_instance == self.instance_id and x.item_id == track.item_id
+            ),
+            None,
+        )
+        for mapping in track.provider_mappings:
+            mapping.details = checksum
 
     async def _drop_stale_album_links(self, track: Track, prior: Track) -> None:
         """
