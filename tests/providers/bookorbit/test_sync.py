@@ -608,7 +608,7 @@ async def test_sync_library_reuses_catalog_within_ttl(provider: BookOrbitProvide
 
 
 def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> AudiobookSyncDetails:
-    """Build sync-details like core does: provider mappings without ``details``."""
+    """Build sync-details of a stored mapping without ``details``."""
     return AudiobookSyncDetails(
         item_id=1,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
@@ -634,7 +634,7 @@ def _sync_details_without_mapping_details(provider: BookOrbitProvider) -> Audiob
 def test_library_item_needs_update_uses_applied_fingerprint_cache(
     provider: BookOrbitProvider,
 ) -> None:
-    """When sync-details omit details, compare against last-applied mass.cache fingerprints."""
+    """When the stored mapping has no details, compare against mass.cache fingerprints."""
     library = _sync_details_without_mapping_details(provider)
     prov_item = Audiobook(
         item_id="1",
@@ -658,6 +658,38 @@ def test_library_item_needs_update_uses_applied_fingerprint_cache(
     assert provider._library_item_needs_update(library, prov_item) is False
     provider._applied_mapping_details = {"1": "2026-01-01T00:00:00.000Z"}
     assert provider._library_item_needs_update(library, prov_item) is True
+
+
+def test_library_item_needs_update_compares_stored_details(
+    provider: BookOrbitProvider,
+) -> None:
+    """When sync-details carry the stored details, a change of updatedAt is a change."""
+    stored = _sync_details_without_mapping_details(provider)
+    for mapping in stored.provider_mappings:
+        mapping.details = "2026-01-01T00:00:00.000Z"
+    prov_item = Audiobook(
+        item_id="1",
+        provider=provider.instance_id,
+        name="Hatchet",
+        provider_mappings={
+            ProviderMapping(
+                item_id="1",
+                provider_domain="bookorbit",
+                provider_instance=provider.instance_id,
+                details="2026-10-14T20:00:00.000Z",
+                in_library=True,
+                is_unique=True,
+            )
+        },
+        duration=100,
+    )
+    # the stored details win over the last-applied fingerprints in mass.cache
+    provider._applied_mapping_details = {"1": "2026-10-14T20:00:00.000Z"}
+    assert provider._library_item_needs_update(stored, prov_item) is True
+    for mapping in stored.provider_mappings:
+        mapping.details = "2026-10-14T20:00:00.000Z"
+    provider._applied_mapping_details = {}
+    assert provider._library_item_needs_update(stored, prov_item) is False
 
 
 @pytest.mark.asyncio
@@ -789,6 +821,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
         return_value=Mock(get_library_items_by_prov_id=AsyncMock(return_value=[]))
     )
 
+    # the core hands the stored details of the mapping to the sync
     sync_details = AudiobookSyncDetails(
         item_id=10,
         date_added=datetime(2026, 1, 1, tzinfo=UTC),
@@ -798,6 +831,7 @@ async def test_sync_library_keeps_fingerprint_when_library_write_fails(
                 item_id=book_id,
                 provider_domain="bookorbit",
                 provider_instance=provider.instance_id,
+                details=old_fp,
                 in_library=True,
                 is_unique=True,
             )

@@ -1683,6 +1683,24 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             except Exception as err:  # noqa: BLE001 - one bad item must not stop the sync
                 self._handle_sync_item_failure(MediaType.TRACK, prov_track.uri, err)
 
+    async def replace_changed_track(
+        self, sync_details: TrackSyncDetails, prov_track: Track
+    ) -> bool:
+        """
+        Write a track the provider changed over the stored library track, if it did.
+
+        The library sync otherwise merges a provider track into the stored one, which keeps
+        the stored name, artists and album. A provider that tells changed items apart, for
+        instance by a version it keeps in the details of its provider mappings (which
+        sync_details carries), overrides this. The default changes nothing.
+
+        :param sync_details: The stored library track, as the sync reads it.
+        :param prov_track: The track as the provider lists it now, its provider mappings
+            already marked as in the library.
+        :return: Whether the stored track was replaced; the sync then leaves it as it is.
+        """
+        return False
+
     # DO NOT OVERRIDE BELOW
 
     def get_default_library_sync_schedule(self, media_type: MediaType) -> TaskSchedule:
@@ -2407,13 +2425,17 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     continue
                 # batch all writes for this item into a single commit
                 async with self.mass.music.database.deferred_commit():
+                    # what the sync stores of the track is in the library, also when the
+                    # provider writes it over the stored track
+                    for prov_map in prov_item.provider_mappings:
+                        prov_map.in_library = True
                     if not sync_details:
                         # add item to the library
-                        for prov_map in prov_item.provider_mappings:
-                            prov_map.in_library = True
                         library_item = await self.mass.music.tracks.add_item_to_library(prov_item)
                         db_id = int(library_item.item_id)
                         stored_images = library_item.metadata.images
+                    elif await self.replace_changed_track(sync_details, prov_item):
+                        db_id = sync_details.item_id
                     elif (
                         self._library_item_needs_update(sync_details, prov_item)
                         # or backfill a missing album(_tracks) link for existing tracks

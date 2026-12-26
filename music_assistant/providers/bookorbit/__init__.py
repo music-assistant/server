@@ -696,16 +696,18 @@ class BookOrbitProvider(MusicProvider):
         """Return whether a library item should be refreshed from the provider item."""
         if super()._library_item_needs_update(library_item, prov_item):
             return True
-        # Core audiobook/artist sync passes LibraryItemSyncDetails without mapping.details.
-        # Fall back to last-applied fingerprints from mass.cache (missing key => refresh).
-        lib_details = self._provider_mapping_details(library_item)
+        if not isinstance(prov_item, Audiobook):
+            return False
         prov_details = self._provider_mapping_details(prov_item)
-        return bool(
-            lib_details is None
-            and isinstance(prov_item, Audiobook)
-            and prov_details is not None
-            and self._applied_mapping_details.get(prov_item.item_id) != prov_details
-        )
+        if prov_details is None:
+            return False
+        # the stored details are those of the last update the sync applied
+        lib_details = self._provider_mapping_details(library_item)
+        if lib_details is not None:
+            return lib_details != prov_details
+        # a stored mapping without details: compare with the last-applied fingerprints from
+        # mass.cache (missing key => refresh)
+        return self._applied_mapping_details.get(prov_item.item_id) != prov_details
 
     async def _load_applied_mapping_details(self) -> None:
         """Load last-applied audiobook mapping fingerprints from mass.cache."""

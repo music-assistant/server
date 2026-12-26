@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
 
+    from music_assistant.controllers.music.media.base import TrackSyncDetails
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
     from music_assistant.models.troubleshoot import TroubleshootProblem
@@ -908,3 +909,18 @@ class MyDemoMusicprovider(MusicProvider):
         # base model should be sufficient for most (streaming) providers.
         # If you need to do some custom sync logic, you can override this method.
         # For example the filesystem provider in MA, overrides this method to scan the filesystem.
+
+    async def replace_changed_track(
+        self, sync_details: TrackSyncDetails, prov_track: Track
+    ) -> bool:
+        """Write a track that changed on the provider over the stored library track."""
+        # The default library sync merges a provider track into the stored one, which keeps
+        # the stored name, artists and album. If your provider can tell that a track changed,
+        # for example by a version (a modification time, an etag) it keeps in the details of
+        # its provider mappings, compare the stored details (sync_details.provider_mappings)
+        # with those of prov_track here. For a changed track, write it over the stored one with
+        # self.mass.music.tracks.update_item_in_library(
+        #     sync_details.item_id, prov_track, overwrite=True
+        # ) and return True; the sync then leaves the track alone.
+        # Return False to let the sync merge the track as usual.
+        return False
