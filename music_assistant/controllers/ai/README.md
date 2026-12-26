@@ -29,7 +29,7 @@ What happens when there is no room depends on who waits:
 | Limit reached | Fails at once with a "busy" error | Waits for its turn, first come, first served |
 | Engine backs off | Fails at once with a "busy" error | Fails at once with a "busy" error |
 
-The wait of a background call is not part of its deadline, which covers the reply of the engine only. A background call that waits while the engine starts to back off is refused when its turn comes.
+The wait of a background call is not part of its deadline, which covers the reply of the engine only. A background call that waits is refused when its turn comes if the engine started to back off in the meantime, or is gone by then, such as when its plugin was disabled.
 
 The error for an engine that failed tells how long the engine is not called, if at all, so a feature with a queue of its own can pause for that long. The limits and the back off are kept in memory, per engine, and only callers that go through the door count.
 

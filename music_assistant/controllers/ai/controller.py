@@ -18,6 +18,7 @@ from music_assistant.helpers.plugin_engines import (
     create_default_engine_config_entries,
     list_engine_usage,
     list_engines,
+    resolve_ai_engine,
     resolve_ai_engine_setting,
 )
 from music_assistant.models.core_controller import CoreController
@@ -125,7 +126,8 @@ class AIController(CoreController):
         :param engine: The engine to ask, None for the default text engine.
         :param background: Whether no person waits for the reply. Such a call waits for its turn
             when the engine was called too often in the last minute, on top of the timeout.
-        :raises ActionUnavailable: When no engine is given and there is no default text engine.
+        :raises ActionUnavailable: When no engine is given and there is no default text engine,
+            or when the engine is gone by the time a background call gets its turn.
         :raises ResourceBusyError: When the engine is not called, because it keeps failing
             or asked for a wait. Also when it was called too often in the last minute, unless
             this is a background call.
@@ -141,6 +143,10 @@ class AIController(CoreController):
         gate = self._text_engine_gates[engine.uid]
         if background:
             await gate.enter_background()
+            # the plugin of the engine can be unloaded during the wait
+            engine = await resolve_ai_engine(self.mass, engine.uid)
+            if engine is None:
+                raise no_text_engine_error()
         else:
             gate.enter()
         deadline = asyncio.timeout(timeout)

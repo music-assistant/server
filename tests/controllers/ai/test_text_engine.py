@@ -245,9 +245,11 @@ async def test_a_longer_back_off_stays(mass_minimal: MusicAssistant, clock: Cloc
     await _let_run()
     with pytest.raises(ResourceTemporarilyUnavailable):
         await controller.query_text_engine("prompt", timeout=5)
+    clock.now += 0.6
     fail_late.set()
     with pytest.raises(ResourceTemporarilyUnavailable) as exc_info:
         await late
+    # rounded up, so a caller that waits this long is not refused
     assert exc_info.value.backoff_time == 120
 
     clock.now += 119
@@ -506,6 +508,27 @@ async def test_no_background_call_while_the_engine_backs_off(
     for _ in range(5):
         await _query_in_background(controller)
     assert clock.waits == [60]
+
+
+async def test_no_background_call_to_an_engine_that_is_gone(
+    mass_minimal: MusicAssistant, clock: Clock
+) -> None:
+    """A background call is not made when its engine is gone by the time its turn comes."""
+    plugin = create_text_plugin("alpha")
+    controller = await set_up_controller(mass_minimal, plugin)
+    for _ in range(5):
+        await _query_in_background(controller)
+    waiting = asyncio.create_task(_query_in_background(controller))
+    await _let_run()
+    plugin.ai_query.reset_mock()
+
+    plugin.get_ai_engines.return_value = []
+    clock.now += 60
+    with pytest.raises(ActionUnavailable) as exc_info:
+        await waiting
+
+    assert exc_info.value.translation_key == "no_text_engine"
+    plugin.ai_query.assert_not_awaited()
 
 
 async def test_a_cancelled_background_call_leaves_the_line(

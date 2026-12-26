@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections import deque
 from typing import Final
@@ -116,7 +117,7 @@ class TextEngineGate:
             # a call that was under way does not shorten a longer wait
             self._backs_off_until = max(self._backs_off_until, now + backoff)
         self._last_call_failed = True
-        return max(0, round(self._backs_off_until - now))
+        return max(0, math.ceil(self._backs_off_until - now))
 
     def _check_back_off(self) -> None:
         """Raise the busy error while the engine backs off."""
@@ -127,7 +128,7 @@ class TextEngineGate:
 def no_text_engine_error() -> ActionUnavailable:
     """Return the error for a request that needs a text engine while there is none."""
     return ActionUnavailable(
-        "No default AI engine is available",
+        "No AI engine is available",
         translation_key="no_text_engine",
         translation_owner=f"core.{CONF_AI}",
     )

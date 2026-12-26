@@ -44,6 +44,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
 )
+from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.playlist_metadata import PlaylistMetadataProvider
 from music_assistant.providers.playlist_metadata.ai import KIND_COVER, _fit_title, _format_template
 from music_assistant.providers.playlist_metadata.ai_constants import (
@@ -2238,7 +2239,11 @@ def _make_provider(tmp_path: Path) -> PlaylistMetadataProvider:
     text_engine = MagicMock()
     text_engine.id = "gemini-flash"
     text_engine.uid = TEXT_ENGINE_UID
+    # a plugin the server lists, as the engine of a background call is looked up again
+    text_engine.provider = MagicMock(spec=PluginProvider)
+    text_engine.provider.get_ai_engines = AsyncMock(return_value=[text_engine])
     text_engine.provider.ai_query = AsyncMock(return_value=f' "{DESCRIPTION}"\n')
+    mass.get_providers_supporting_feature = MagicMock(return_value=[text_engine.provider])
     provider.test_text_engine = text_engine  # type: ignore[attr-defined]
     return provider
 
