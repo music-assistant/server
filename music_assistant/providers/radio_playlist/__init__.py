@@ -111,7 +111,10 @@ class RadioPlaylistProvider(PluginProvider):
         seed = await self._resolve_seed(prov_playlist_id)
         try:
             return await self.get_dynamic_tracks(
-                [seed], include_base_tracks=True, target_size=DYNAMIC_PLAYLIST_SAMPLE_SIZE
+                [seed],
+                include_base_tracks=True,
+                target_size=DYNAMIC_PLAYLIST_SAMPLE_SIZE,
+                fill_with_rejected=True,
             )
         except MusicAssistantError:
             return []
@@ -123,6 +126,7 @@ class RadioPlaylistProvider(PluginProvider):
         include_base_tracks: bool = False,
         target_size: int = 25,
         preferred_provider_instances: list[str] | None = None,
+        fill_with_rejected: bool = False,
     ) -> list[Track]:
         """
         Generate a dynamic radio track pool from one or more seed media items.
@@ -134,6 +138,8 @@ class RadioPlaylistProvider(PluginProvider):
         :param target_size: Maximum number of dynamic (similar) tracks to sample into the result.
             When ``include_base_tracks`` is True, base tracks are added on top of this cap.
         :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
+        :param fill_with_rejected: When True, fill a batch that a single track seed leaves short
+            of ``target_size`` with the tracks a published track filter rejects, behind all others.
         :raises UnsupportedFeaturedException: When no base tracks could be derived from any seed.
         """
         # the mix is fresh through its own random sampling, so a caller's cache bypass (a queue
@@ -144,6 +150,7 @@ class RadioPlaylistProvider(PluginProvider):
                 include_base_tracks=include_base_tracks,
                 target_size=target_size,
                 preferred_provider_instances=preferred_provider_instances,
+                fill_with_rejected=fill_with_rejected,
             )
 
     async def _generate_dynamic_tracks(
@@ -153,6 +160,7 @@ class RadioPlaylistProvider(PluginProvider):
         include_base_tracks: bool,
         target_size: int,
         preferred_provider_instances: list[str] | None,
+        fill_with_rejected: bool,
     ) -> list[Track]:
         """Generate the dynamic track pool, as described on `get_dynamic_tracks`."""
         seen: set[Track] = set()
@@ -181,10 +189,12 @@ class RadioPlaylistProvider(PluginProvider):
             min(DYNAMIC_RADIO_BASE_SAMPLE_SIZE, len(available_base_tracks)),
         )
 
-        if len(seeds) == 1 and seeds[0].media_type == MediaType.TRACK:
+        rejected_tracks: set[Track] = set()
+        is_track_seed = len(seeds) == 1 and seeds[0].media_type == MediaType.TRACK
+        if is_track_seed:
             # a single track seed fetches one deterministic similar list, so every batch would be
             # the same: random-walk the similarity graph from the seed instead
-            dynamic_tracks = await self._walk_similar_tracks(
+            dynamic_tracks, rejected_tracks = await self._walk_similar_tracks(
                 base_tracks, preferred_provider_instances
             )
         else:
@@ -213,6 +223,13 @@ class RadioPlaylistProvider(PluginProvider):
                     result += similar_tracks[:2]
                     del similar_tracks[:2]
         result += similar_tracks[:target_size]
+        if fill_with_rejected and is_track_seed:
+            # few similar tracks are soon all heard: a consumer that got none of those would run
+            # dry, while it can still pick the ones heard longest ago when it gets them
+            filler = random.sample(list(rejected_tracks), len(rejected_tracks))
+            if include_base_tracks:
+                filler = [track for track in base_tracks if track not in result] + filler
+            result += filler[: max(target_size - len(similar_tracks), 0)]
         return result
 
     async def _spread_similar_tracks(
@@ -273,10 +290,17 @@ class RadioPlaylistProvider(PluginProvider):
         self,
         base_tracks: list[Track],
         preferred_provider_instances: list[str] | None,
-    ) -> set[Track]:
-        """Collect better-known eligible similar tracks along a walk from a single track seed."""
+    ) -> tuple[set[Track], set[Track]]:
+        """
+        Collect similar tracks along a walk from a single track seed.
+
+        :param base_tracks: The seed track, as the only item.
+        :param preferred_provider_instances: Provider instance IDs preferred for similar lookups.
+        :return: The better-known eligible tracks, and the tracks a published filter rejects.
+        """
         active_filter = get_track_filter()
         dynamic_tracks: set[Track] = set()
+        rejected_tracks: set[Track] = set()
         walk_track = base_tracks[0]
         for _ in range(DYNAMIC_RADIO_BASE_SAMPLE_SIZE):
             try:
@@ -291,19 +315,19 @@ class RadioPlaylistProvider(PluginProvider):
                 break
             if not similar:
                 break
-            dynamic_tracks.update(
-                track
-                for track in similar
-                if track not in base_tracks
-                and track.duration <= RADIO_TRACK_MAX_DURATION_SECS
-                and (active_filter is None or active_filter.allows(track))
-            )
+            for track in similar:
+                if track in base_tracks or track.duration > RADIO_TRACK_MAX_DURATION_SECS:
+                    continue
+                if active_filter is None or active_filter.allows(track):
+                    dynamic_tracks.add(track)
+                else:
+                    rejected_tracks.add(track)
             if len(dynamic_tracks) >= DYNAMIC_RADIO_WALK_TARGET:
                 break
             # the walk deliberately ignores recency: a recently played track is still a valid
             # stepping stone, and when the mix is exhausted every direct neighbor is recent
             walk_track = random.choice(similar)  # noqa: S311 - track selection
-        return _drop_least_popular(dynamic_tracks)
+        return _drop_least_popular(dynamic_tracks), rejected_tracks
 
     async def _resolve_seed(self, prov_playlist_id: str) -> MediaItemType:
         """Resolve a radio-playlist item id (the seed's URI, raw or url-encoded) to the seed item."""
