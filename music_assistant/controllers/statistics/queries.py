@@ -5,6 +5,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
 )
@@ -74,6 +75,50 @@ PLAYED_ITEM_MAPPING_JOIN = f"""
 # the longest length stored with any play of the item, as not every play has one. None when
 # neither is known.
 PLAY_SECONDS = "CASE WHEN tracks.duration > 0 THEN tracks.duration ELSE {plays}.duration END"
+# Listening seconds per item, keyed like PLAYED_ITEM_KEY_COLUMNS.
+LISTENED_ITEMS_CTE = f"""
+    played_pairs AS (
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            SUM(seconds) AS total_seconds,
+            MAX(name) AS name,
+            MAX(image) AS image
+        FROM {DB_TABLE_LISTENING_SESSIONS}
+        WHERE userid IN :user_ids
+            AND media_type = :media_type
+            AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
+        GROUP BY provider, item_id, media_type
+    ), listened_items AS (
+        SELECT
+            {PLAYED_ITEM_KEY_COLUMNS},
+            played_pairs.media_type,
+            played_pairs.total_seconds,
+            played_pairs.name,
+            played_pairs.image
+        FROM played_pairs
+        {PLAYED_ITEM_MAPPING_JOIN}
+    )
+"""
+# Timed events for the time series: each row's `value` adds to the bucket of its `timestamp`.
+PLAY_EVENTS_QUERY = f"""
+    SELECT timestamp, 1 AS value
+    FROM {DB_TABLE_PLAY_HISTORY}
+    WHERE userid IN :user_ids
+        AND timestamp >= :cutoff_timestamp
+        AND timestamp < :end_timestamp
+        AND media_type IN :media_types
+"""
+LISTENING_EVENTS_QUERY = f"""
+    SELECT timestamp, seconds AS value
+    FROM {DB_TABLE_LISTENING_SESSIONS}
+    WHERE userid IN :user_ids
+        AND timestamp >= :cutoff_timestamp
+        AND timestamp < :end_timestamp
+        AND (:media_type IS NULL OR media_type = :media_type)
+"""
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
         SELECT

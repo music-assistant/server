@@ -5,10 +5,10 @@ from __future__ import annotations
 import time
 from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ArtistType, MediaType
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import ItemMapping
@@ -20,6 +20,8 @@ from music_assistant_models.statistics import (
 )
 
 from music_assistant.constants import (
+    DB_TABLE_ARTISTS,
+    DB_TABLE_AUDIOBOOK_ARTISTS,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_PLAY_HISTORY,
@@ -31,6 +33,9 @@ from music_assistant.controllers.statistics.base import (
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
+    LISTENED_ITEMS_CTE,
+    LISTENING_EVENTS_QUERY,
+    PLAY_EVENTS_QUERY,
     PLAY_HISTORY_EVENT_TYPE_SQL,
     PLAY_HISTORY_EVENT_TYPES,
     PLAY_SECONDS,
@@ -55,6 +60,8 @@ HOUR_BUCKET_SCAN_STEP = timedelta(minutes=15)
 # Longer than any daylight-saving shift (Antarctica/Troll moves two hours), taken off in UTC
 # so the hour scan starts before the first bucket even when its local start is in a gap.
 HOUR_BUCKET_SCAN_MARGIN = timedelta(hours=3)
+# the media types whose wall-clock listening time is recorded; an episode counts for its podcast
+LISTENED_MEDIA_TYPES = (MediaType.AUDIOBOOK, MediaType.PODCAST)
 
 
 class TimeSeriesMixin(_StatisticsBase):
@@ -85,67 +92,50 @@ class TimeSeriesMixin(_StatisticsBase):
         """
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
+        return await self._get_time_series(
+            PLAY_EVENTS_QUERY,
+            {"user_ids": user_ids, "media_types": PLAY_HISTORY_EVENT_TYPES},
+            period,
+            granularity,
+            timezone,
+        )
 
-        cutoff_timestamp = self._get_period_cutoff(period, timezone)
-        now_timestamp = time.time()
+    @api_command("statistics/listening_time_over_time", required_scope=Scope.LIBRARY_READ)
+    async def get_listening_time_over_time(
+        self,
+        period: str = "week",
+        granularity: str = "day",
+        timezone: str = "UTC",
+        users: list[str] | None = None,
+        all_users: bool = False,
+        media_type: MediaType | None = None,
+    ) -> list[TimeSeriesPoint]:
+        """
+        Get the seconds spent listening over time (time series data).
 
-        if granularity not in TIME_SERIES_DATE_FORMATS:
-            raise InvalidDataError("granularity must be hour, day, week, or month")
-        date_format = TIME_SERIES_DATE_FORMATS[granularity]
-        zone = get_timezone(timezone)
-        buckets: dict[str, int] = {}
-        if timezone != "UTC":
-            async for local_time, count in self._iter_local_play_counts(
-                user_ids, cutoff_timestamp, OPEN_END_TIMESTAMP, timezone
-            ):
-                bucket = _bucket_key(local_time, granularity)
-                buckets[bucket] = buckets.get(bucket, 0) + count
-        else:
-            bucket_seconds = 3600 if granularity == "hour" else 86400
-            bucket_expression = f"strftime('{date_format}', bucket * {bucket_seconds}, 'unixepoch')"
-            if granularity == "week":
-                bucket_expression = "date(((bucket + 3) / 7 * 7 - 3) * 86400, 'unixepoch')"
+        Counts wall-clock playback of audiobooks and podcasts through Music Assistant in the hour
+        it played in; with a timezone offset that is no whole hour, part of an hour can count in
+        the hour before. The series is complete, like `plays_over_time`.
 
-            query = f"""
-                SELECT
-                    {bucket_expression} AS time_bucket,
-                    SUM(play_count) AS play_count
-                FROM (
-                    SELECT CAST(timestamp AS INTEGER) / {bucket_seconds} AS bucket,
-                        COUNT(*) AS play_count
-                    FROM {DB_TABLE_PLAY_HISTORY}
-                    WHERE userid IN :user_ids
-                        AND timestamp >= :cutoff_timestamp
-                        AND timestamp < :end_timestamp
-                        AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
-                    GROUP BY bucket
-                )
-                GROUP BY time_bucket
-                ORDER BY time_bucket ASC
-            """
-
-            params = {
-                "user_ids": user_ids,
-                "cutoff_timestamp": cutoff_timestamp,
-                "end_timestamp": OPEN_END_TIMESTAMP,
-            }
-
-            rows = await self.mass.music.database.get_rows_from_query(query, params, limit=0)
-            buckets = {row["time_bucket"]: row["play_count"] for row in rows}
-
-        if not buckets:
+        :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
+        :param granularity: Time bucket size - 'hour', 'day', 'week', 'month'.
+        :param timezone: IANA timezone for calendar buckets and boundaries; defaults to UTC.
+        :param users: User ids or usernames whose listening is combined; defaults to the
+            current user.
+        :param all_users: Combine the listening of every user, instead of the given users.
+        :param media_type: Only count 'audiobook' or 'podcast'; both when omitted.
+        """
+        if media_type not in (None, *LISTENED_MEDIA_TYPES):
+            raise InvalidDataError("media_type must be 'audiobook' or 'podcast'")
+        if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
-        first_bucket = min(buckets)
-        if period != "all_time":
-            period_start = datetime.fromtimestamp(cutoff_timestamp, UTC).astimezone(zone)
-            first_bucket = min(first_bucket, _bucket_key(period_start, granularity))
-        current_time = datetime.fromtimestamp(now_timestamp, UTC).astimezone(zone)
-        # Plays stamped after the current bucket (clock skew) still extend the series.
-        last_bucket = max(*buckets, _bucket_key(current_time, granularity))
-        return [
-            TimeSeriesPoint(timestamp=bucket, value=buckets.get(bucket, 0))
-            for bucket in _iter_bucket_keys(first_bucket, last_bucket, granularity, zone)
-        ]
+        return await self._get_time_series(
+            LISTENING_EVENTS_QUERY,
+            {"user_ids": user_ids, "media_type": media_type.value if media_type else None},
+            period,
+            granularity,
+            timezone,
+        )
 
     @api_command("statistics/listening_activity", required_scope=Scope.LIBRARY_READ)
     async def get_listening_activity(
@@ -182,14 +172,19 @@ class TimeSeriesMixin(_StatisticsBase):
         all_users: bool = False,
     ) -> list[ListeningTimeItem]:
         """
-        Sum the length of the tracks of completed plays.
+        Sum the listening time per artist, genre, audiobook, podcast, author or narrator.
 
-        Plays of a track without a known length are omitted. Genre grouping only covers
-        library tracks with a genre. Artist results carry the artist in `item`, so
-        same-named artists stay separate; genre results have no `item`.
+        Artist and genre time is the length of the tracks of completed plays; plays of a track
+        without a known length are omitted, and genre grouping only covers library tracks with
+        a genre. Audiobook, podcast, author and narrator time is the measured wall-clock
+        playback through Music Assistant (an episode counts for its podcast); author and
+        narrator time only counts library audiobooks whose authors and narrators are artists in
+        the library, not those with plain names. All but genre results carry the item in `item`,
+        so same-named ones stay separate; genre results have no `item`.
 
         :param period: Time period - 'today', 'week', 'month', 'year', 'all_time'.
-        :param group_by: Group by 'artist' or 'genre' (default 'artist').
+        :param group_by: Group by 'artist', 'genre', 'audiobook', 'podcast', 'author' or
+            'narrator' (default 'artist').
         :param limit: Maximum number of items to return (default 10).
         :param timezone: IANA timezone for calendar boundaries; defaults to UTC.
         :param users: User ids or usernames whose plays are combined; defaults to the current user.
@@ -198,10 +193,23 @@ class TimeSeriesMixin(_StatisticsBase):
         if not (user_ids := await self._get_statistics_user_ids(users, all_users)):
             return []
         limit = validate_statistics_limit(limit)
-        if group_by not in ("artist", "genre"):
-            raise InvalidDataError("group_by must be 'artist' or 'genre'")
+        if group_by not in ("artist", "genre", "audiobook", "podcast", "author", "narrator"):
+            raise InvalidDataError(
+                "group_by must be 'artist', 'genre', 'audiobook', 'podcast', 'author' or 'narrator'"
+            )
+        media_type = MediaType.TRACK
+        if group_by in ("audiobook", "podcast"):
+            media_type = MediaType(group_by)
+        elif group_by in ("author", "narrator"):
+            media_type = MediaType.AUDIOBOOK
 
         cutoff_timestamp = self._get_period_cutoff(period, timezone)
+        params = {
+            "user_ids": user_ids,
+            "media_type": media_type.value,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": OPEN_END_TIMESTAMP,
+        }
 
         if group_by == "artist":
             query = f"""
@@ -218,14 +226,50 @@ class TimeSeriesMixin(_StatisticsBase):
                         ON tracks.item_id = track_artists.track_id
                 )
                 SELECT
-                    artist_item_id,
-                    artist_provider,
+                    artist_item_id AS item_id,
+                    artist_provider AS provider,
+                    '{MediaType.ARTIST.value}' AS media_type,
                     MAX(name) as name,
                     MAX(image) as image,
                     SUM(duration * play_count) as total_seconds
                 FROM artist_plays
                 GROUP BY artist_item_id, artist_provider
                 ORDER BY total_seconds DESC, artist_provider, artist_item_id
+            """
+        elif group_by in ("audiobook", "podcast"):
+            query = f"""
+                WITH {LISTENED_ITEMS_CTE}
+                SELECT
+                    item_id,
+                    provider,
+                    media_type,
+                    MAX(name) AS name,
+                    MAX(image) AS image,
+                    SUM(total_seconds) AS total_seconds
+                FROM listened_items
+                GROUP BY item_id, provider, media_type
+                ORDER BY total_seconds DESC, provider, item_id
+            """
+        elif group_by in ("author", "narrator"):
+            params["artist_type"] = ArtistType(group_by).value
+            query = f"""
+                WITH {LISTENED_ITEMS_CTE}
+                SELECT
+                    CAST(artists.item_id AS TEXT) AS item_id,
+                    'library' AS provider,
+                    '{MediaType.ARTIST.value}' AS media_type,
+                    artists.name AS name,
+                    json_extract(artists.metadata, '$.images[0]') AS image,
+                    SUM(listened_items.total_seconds) AS total_seconds
+                FROM listened_items
+                INNER JOIN {DB_TABLE_AUDIOBOOK_ARTISTS} AS audiobook_artists
+                    ON audiobook_artists.audiobook_id = CAST(listened_items.item_id AS INTEGER)
+                INNER JOIN {DB_TABLE_ARTISTS} AS artists
+                    ON artists.item_id = audiobook_artists.artist_id
+                    AND artists.artist_type = :artist_type
+                WHERE listened_items.provider = 'library'
+                GROUP BY artists.item_id
+                ORDER BY total_seconds DESC, artists.item_id
             """
         else:
             query = f"""
@@ -251,13 +295,6 @@ class TimeSeriesMixin(_StatisticsBase):
                 ORDER BY total_seconds DESC, name
             """
 
-        params = {
-            "user_ids": user_ids,
-            "media_type": MediaType.TRACK.value,
-            "cutoff_timestamp": cutoff_timestamp,
-            "end_timestamp": OPEN_END_TIMESTAMP,
-        }
-
         rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
         available_providers = ("library", *get_global_cache_value("available_providers", []))
         result: list[ListeningTimeItem] = []
@@ -265,17 +302,17 @@ class TimeSeriesMixin(_StatisticsBase):
             if row["total_seconds"] is None or row["total_seconds"] <= 0:
                 continue
             item_mapping = None
-            if group_by == "artist":
+            if group_by != "genre":
                 image = None
                 if row["image"] and (image_dict := json_loads(row["image"])):
                     image = MediaItemImage.from_dict(image_dict)
                 item_mapping = ItemMapping(
-                    item_id=row["artist_item_id"],
-                    provider=row["artist_provider"],
-                    media_type=MediaType.ARTIST,
+                    item_id=row["item_id"],
+                    provider=row["provider"],
+                    media_type=MediaType(row["media_type"]),
                     name=row["name"],
                     image=image,
-                    available=row["artist_provider"] in available_providers,
+                    available=row["provider"] in available_providers,
                 )
             result.append(
                 ListeningTimeItem(
@@ -289,6 +326,69 @@ class TimeSeriesMixin(_StatisticsBase):
             [entry.item for entry in result if entry.item is not None]
         )
         return result
+
+    async def _get_time_series(
+        self,
+        events_query: str,
+        params: dict[str, Any],
+        period: str,
+        granularity: str,
+        timezone: str,
+    ) -> list[TimeSeriesPoint]:
+        """Sum the values of timed events per calendar bucket, filling empty buckets."""
+        cutoff_timestamp = self._get_period_cutoff(period, timezone)
+        now_timestamp = time.time()
+
+        if granularity not in TIME_SERIES_DATE_FORMATS:
+            raise InvalidDataError("granularity must be hour, day, week, or month")
+        date_format = TIME_SERIES_DATE_FORMATS[granularity]
+        zone = get_timezone(timezone)
+        params = {
+            **params,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": OPEN_END_TIMESTAMP,
+        }
+        buckets: dict[str, int] = {}
+        if timezone != "UTC":
+            async for local_time, total in self._iter_local_totals(events_query, params, timezone):
+                bucket = _bucket_key(local_time, granularity)
+                buckets[bucket] = buckets.get(bucket, 0) + total
+        else:
+            bucket_seconds = 3600 if granularity == "hour" else 86400
+            bucket_expression = f"strftime('{date_format}', bucket * {bucket_seconds}, 'unixepoch')"
+            if granularity == "week":
+                bucket_expression = "date(((bucket + 3) / 7 * 7 - 3) * 86400, 'unixepoch')"
+
+            query = f"""
+                SELECT
+                    {bucket_expression} AS time_bucket,
+                    SUM(total) AS total
+                FROM (
+                    SELECT CAST(timestamp AS INTEGER) / {bucket_seconds} AS bucket,
+                        SUM(value) AS total
+                    FROM ({events_query})
+                    GROUP BY bucket
+                )
+                GROUP BY time_bucket
+                ORDER BY time_bucket ASC
+            """
+
+            rows = await self.mass.music.database.get_rows_from_query(query, params, limit=0)
+            buckets = {row["time_bucket"]: row["total"] for row in rows}
+
+        if not buckets:
+            return []
+        first_bucket = min(buckets)
+        if period != "all_time":
+            period_start = datetime.fromtimestamp(cutoff_timestamp, UTC).astimezone(zone)
+            first_bucket = min(first_bucket, _bucket_key(period_start, granularity))
+        current_time = datetime.fromtimestamp(now_timestamp, UTC).astimezone(zone)
+        # Events stamped after the current bucket (clock skew) still extend the series.
+        last_bucket = max(*buckets, _bucket_key(current_time, granularity))
+        return [
+            TimeSeriesPoint(timestamp=bucket, value=buckets.get(bucket, 0))
+            for bucket in _iter_bucket_keys(first_bucket, last_bucket, granularity, zone)
+        ]
 
     async def _get_listening_activity(
         self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, timezone: str
@@ -347,30 +447,31 @@ class TimeSeriesMixin(_StatisticsBase):
         media_types: tuple[str, ...] = PLAY_HISTORY_EVENT_TYPES,
     ) -> AsyncGenerator[tuple[datetime, int]]:
         """Yield completed play counts of the given media types with their local event time."""
+        params = {
+            "user_ids": user_ids,
+            "cutoff_timestamp": cutoff_timestamp,
+            "end_timestamp": end_timestamp,
+            "media_types": media_types,
+        }
+        async for local_time, count in self._iter_local_totals(PLAY_EVENTS_QUERY, params, timezone):
+            yield local_time, count
+
+    async def _iter_local_totals(
+        self, events_query: str, params: dict[str, Any], timezone: str
+    ) -> AsyncGenerator[tuple[datetime, int]]:
+        """Yield the summed values of timed events with their local event time."""
         # Recorded-history zone offsets align to 15-minute UTC buckets; grouping first keeps
         # the per-play conversion out of Python and preserves local hour/day boundaries.
         query = f"""
-            SELECT CAST(timestamp AS INTEGER) / 900 AS bucket, COUNT(*) AS play_count
-            FROM {DB_TABLE_PLAY_HISTORY}
-            WHERE userid IN :user_ids
-                AND timestamp >= :cutoff_timestamp
-                AND timestamp < :end_timestamp
-                AND media_type IN :media_types
+            SELECT CAST(timestamp AS INTEGER) / 900 AS bucket, SUM(value) AS total
+            FROM ({events_query})
             GROUP BY bucket
         """
         zone = get_timezone(timezone)
-        async for row in self.mass.music.database.iter_rows_from_query(
-            query,
-            {
-                "user_ids": user_ids,
-                "cutoff_timestamp": cutoff_timestamp,
-                "end_timestamp": end_timestamp,
-                "media_types": media_types,
-            },
-        ):
+        async for row in self.mass.music.database.iter_rows_from_query(query, params):
             yield (
                 datetime.fromtimestamp(row["bucket"] * 900, UTC).astimezone(zone),
-                row["play_count"],
+                row["total"],
             )
 
 

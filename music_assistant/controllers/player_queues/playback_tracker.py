@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import (
     EventType,
@@ -31,11 +31,13 @@ from music_assistant_models.media_items import (
     Audiobook,
     ItemMapping,
     MediaItemType,
+    Podcast,
     PodcastEpisode,
 )
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
 from music_assistant.constants import (
+    DB_TABLE_LISTENING_SESSIONS,
     PLAYBACK_REPORT_INTERVAL_SECONDS,
     VERBOSE_LOG_LEVEL,
     PlaybackMethod,
@@ -60,13 +62,14 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
-from music_assistant.controllers.player_queues.state import RunningPlay
+from music_assistant.controllers.player_queues.state import ListeningSession, RunningPlay
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
     set_impersonated_user,
 )
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.json import serialize_to_json
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.util import get_changed_keys, percentage
 from music_assistant.models.music_provider import MusicProvider
@@ -85,6 +88,9 @@ if TYPE_CHECKING:
 # so it going idle means the source stopped and not that the queue ran out (marking it
 # ended would strand a later resume)
 UNENDABLE_MEDIA_TYPES = (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+# a longer silence between player updates means the player stopped reporting (e.g. it went
+# offline), not that it kept playing; listening time only credits this much of such a gap
+MAX_LISTENING_GAP_SECONDS = PLAYBACK_REPORT_INTERVAL_SECONDS + 5
 
 # the last seconds of a play in which its player can go on to the next play of its item: a
 # standard crossfade into that play starts up to 15 seconds before the end, and a player reports
@@ -357,6 +363,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             self._queue_data[queue_id].prev_state = None
         if queue.state != PlaybackState.IDLE:
             queue_data.played_session_id = queue_data.started_session_id
+
+        # a player that goes offline changes none of the keys
+        self._update_listening_session(queue)
 
         # return early if nothing changed
         if len(changed_keys) == 0:
@@ -997,6 +1006,79 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         self.logger.info("End of queue reached for %s, marking it as ended", queue.display_name)
         self.mark_ended(queue.queue_id)
+
+    def _update_listening_session(self, queue: PlayerQueue) -> None:
+        """Record the wall-clock time an audiobook or podcast plays for the item's user."""
+        queue_data = self._queue_data[queue.queue_id]
+        now = time.time()
+        # an offline player can keep reporting that it plays
+        playing_item = (
+            queue.current_item if queue.state == PlaybackState.PLAYING and queue.available else None
+        )
+        # a player can name an item it never received audio for
+        if playing_item and playing_item.queue_item_id not in queue_data.served_item_ids:
+            playing_item = None
+        media_item = playing_item.media_item if playing_item else None
+        listened_item: Audiobook | Podcast | ItemMapping | None = None
+        if isinstance(media_item, Audiobook):
+            listened_item = media_item
+        elif isinstance(media_item, PodcastEpisode):
+            # episodes count for their podcast, so the episodes played in a row form one session
+            listened_item = media_item.podcast
+        if session := queue_data.listening_session:
+            ended = (
+                playing_item is None
+                or listened_item is None
+                or listened_item.uri != session.listened_item.uri
+                or playing_item.userid != session.userid
+                # a session stays within one hour, so the statistics count it in its own hour
+                or now // 3600 != session.started_at // 3600
+            )
+            # a clock set back takes no time off
+            session.seconds += max(0, min(now - session.last_seen_at, MAX_LISTENING_GAP_SECONDS))
+            session.last_seen_at = now
+            if session.seconds >= 1 and (
+                ended or now - session.last_written_at >= PLAYBACK_REPORT_INTERVAL_SECONDS
+            ):
+                session.last_written_at = now
+                credited_item = session.listened_item
+                self.mass.create_task(
+                    self._store_listening_session(
+                        {
+                            "item_id": credited_item.item_id,
+                            "provider": credited_item.provider,
+                            "media_type": credited_item.media_type.value,
+                            "userid": session.userid,
+                            "queue_id": queue.queue_id,
+                            "timestamp": session.started_at,
+                            "seconds": int(session.seconds),
+                            "name": credited_item.name,
+                            "image": serialize_to_json(credited_item.image.to_dict())
+                            if credited_item.image
+                            else None,
+                        },
+                    )
+                )
+            if ended:
+                queue_data.listening_session = None
+        if (
+            queue_data.listening_session is None
+            and playing_item
+            and listened_item
+            and playing_item.userid
+        ):
+            queue_data.listening_session = ListeningSession(
+                listened_item=listened_item,
+                userid=playing_item.userid,
+                started_at=now,
+                last_seen_at=now,
+                last_written_at=now,
+            )
+
+    async def _store_listening_session(self, session_row: dict[str, Any]) -> None:
+        # a queue item outlives the user who added it
+        if await self.mass.webserver.auth.get_user(session_row["userid"]):
+            await self.mass.music.database.upsert(DB_TABLE_LISTENING_SESSIONS, session_row)
 
     def _schedule_end_of_item_advance(self, queue: PlayerQueue, prev_state: CompareState) -> None:
         """

@@ -18,8 +18,10 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import (
+    Audiobook,
     ItemMapping,
     MediaItemType,
+    Podcast,
     media_from_dict,
 )
 from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
@@ -70,6 +72,18 @@ class RunningPlay(NamedTuple):
 
 
 @dataclass(slots=True)
+class ListeningSession:
+    """Uninterrupted playback of one audiobook or podcast, credited to the user who added it."""
+
+    listened_item: Audiobook | Podcast | ItemMapping
+    userid: str
+    started_at: float
+    last_seen_at: float
+    last_written_at: float
+    seconds: float = 0
+
+
+@dataclass(slots=True)
 class PlayerQueueData:
     """The complete server-side record for a queue: the wire `PlayerQueue` plus all server-only state."""
 
@@ -104,6 +118,7 @@ class PlayerQueueData:
 
     # runtime-only fields below; not persisted, reset to these defaults on restart
     prev_state: CompareState | None = None
+    listening_session: ListeningSession | None = None
     transitioning: bool = False
     # the queue's own play action runs (a skip, a seek, a resume, a replace, a play now): it
     # goes on to the track that action plays, though its player can still report a pause until
@@ -414,6 +429,7 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "play_action_refcount",
         "running_play",
         "last_counted_play",
+        "listening_session",
         "flow_buffer_completed",
         "flow_queue_exhausted",
         "flow_started_over",
