@@ -7,6 +7,7 @@ clock of the other multi-channel tests.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -17,7 +18,9 @@ from .test_multi_channel import (
     CENTER,
     DEN,
     LEFT,
+    MONO_FORMAT,
     RIGHT,
+    SPEAKER_FORMAT,
     SUB,
     _add_speaker,
     _compose,
@@ -135,6 +138,39 @@ async def test_the_candidates_are_listed_through_the_websocket_api(mass: MusicAs
     assert sorted(answer["result"]) == sorted(
         [_player_id(sendspin, LEFT), _player_id(sendspin, RIGHT)]
     )
+
+
+async def test_the_channel_counts_are_listed_through_the_websocket_api(
+    mass: MusicAssistant,
+) -> None:
+    """A client gets how many channels each speaker plays together, one channel for any of them."""
+    sendspin = _sendspin(mass)
+    six_channels = replace(SPEAKER_FORMAT, channels=6)
+    await _add_speaker(sendspin, LEFT, "Kitchen left")
+    await _add_speaker(sendspin, RIGHT, "Kitchen right", formats=[MONO_FORMAT])
+    await _add_speaker(
+        sendspin,
+        CENTER,
+        "Kitchen bar",
+        formats=[six_channels, replace(six_channels, bit_depth=16), SPEAKER_FORMAT],
+    )
+    user = await mass.webserver.auth.create_user(username="admin_user", role=UserRole.ADMIN)
+    token = await mass.webserver.auth.create_token(user, "test")
+
+    async with mass.http_session_no_ssl.ws_connect(
+        f"{mass.webserver.internal_base_url}/ws"
+    ) as client:
+        await client.receive_json(timeout=10)
+        assert "result" in await _send(client, "auth", token=token)
+        answer = await _send(
+            client, "players/multi_channel_candidate_channel_counts", provider="sendspin"
+        )
+
+    assert answer["result"] == {
+        _player_id(sendspin, LEFT): [1, 2],
+        _player_id(sendspin, RIGHT): [1],
+        _player_id(sendspin, CENTER): [1, 2, 6],
+    }
 
 
 async def test_a_subwoofer_goes_in_and_out_of_a_set_through_the_websocket_api(

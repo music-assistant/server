@@ -160,6 +160,7 @@ from music_assistant.providers.sendspin.multi_channel import (
     group_store,
     layout_of,
     new_group_id,
+    playable_channel_counts,
     read_reported_set,
     report_agrees,
     reported_group,
@@ -1392,6 +1393,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             for protocol in self.protocols
             if self._multi_channel_refusal(protocol.protocol_id) is None
         ]
+
+    def get_multi_channel_candidate_channel_counts(self, protocol_id: str) -> list[int]:
+        """
+        Return how many channels a speaker can play together, each count in ascending order.
+
+        :param protocol_id: The client id of a speaker that can go up in a multi-channel player.
+        """
+        return playable_channel_counts(self._get_multi_channel_speaker(protocol_id).api)
 
     async def get_client_session_format(
         self, client_id: str, start_streamdetails: StreamDetails

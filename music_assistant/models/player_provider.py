@@ -157,6 +157,16 @@ class PlayerProvider(Provider):
         """
         raise NotImplementedError
 
+    def get_multi_channel_candidate_channel_counts(self, protocol_id: str) -> list[int]:
+        """
+        Return how many channels a speaker can play together, each count in ascending order.
+
+        Only called for providers that support the CREATE_MULTI_CHANNEL_PLAYER feature.
+
+        :param protocol_id: An id that get_multi_channel_candidates returned.
+        """
+        raise NotImplementedError
+
     async def discover_players(self) -> None:
         """
         Register every device this provider knows of that has no attached protocol.

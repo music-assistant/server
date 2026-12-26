@@ -399,6 +399,16 @@ def takes_channels(client: SendspinClient, count: int) -> bool:
     return any(fmt.channels == count for fmt in _supported_formats(client))
 
 
+def playable_channel_counts(client: SendspinClient) -> list[int]:
+    """
+    Return how many channels of a set a client can play together, each count in ascending order.
+
+    :param client: The client.
+    """
+    # one channel needs no format of its own: a wider stream then carries it
+    return sorted({1, *(fmt.channels for fmt in _supported_formats(client))})
+
+
 def stored_speakers(values: Mapping[str, Any]) -> list[SetSpeaker]:
     """
     Return the speakers in the stored values of a multi-channel player.
