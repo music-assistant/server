@@ -223,8 +223,8 @@ when the player moved on in the meantime, the index follows that item to where i
 
 A next or previous moves the queue's current item at once, so clients show the new item, and
 plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+ignores its player's updates until then. Media that starts to play meanwhile drops the pending
+step; media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -248,6 +248,15 @@ single continuous stream of concatenated items, so the player's cumulative strea
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
 end of a stream that was streamed to its end stays at the end of its last item.
+
+Outside flow mode the player reports the time of its play of the current item, which is added to
+the position that play started at (`current_play_start`). A track that repeats itself shares its
+stream details between its plays, and the next play loads (or a fade into it starts) while the
+play before it runs on: the queue keeps the start of that play (`running_play`) until the player
+counts back from its last seconds, or reports a time past the end of the track. After a seek
+within that play, the queue waits for the player to report the position the seek went to, 10
+seconds at most, before it takes a report for that count back: until then a report can still be
+from before the seek.
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is

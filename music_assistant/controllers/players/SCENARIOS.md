@@ -1485,6 +1485,17 @@ to the next track, which starts on all three once Den has started up (GROUP-40).
   - `test_group_power_on.py::test_a_group_that_waits_for_a_member_holds_no_player_meanwhile`
   - `test_group_power_on.py::test_a_next_on_a_group_that_waits_for_a_member_runs_at_once`
 
+### BUSY-15 · A Next moves on when media is enqueued right behind it
+
+Den plays the first of its tracks. An automation tops up the queue while the user skips: each of
+two quick Nexts has media enqueued right behind it, added, set to play next, or set to replace
+what is next. The queue shows the second track and then the third, never the first one again, and
+the speaker gets only the third. The same holds when what is added is a mix, which makes the queue
+a dynamic one.
+
+- End-to-end: **yes**. Send the enqueue within a second of the Next.
+- Proven by: `test_commands.py::test_a_next_moves_on_when_media_is_enqueued_right_behind_it`
+
 ## What a stopped player keeps for a moment
 
 A player that stops still names what it played for a moment, so a playback that is replaced, and
@@ -2505,6 +2516,103 @@ Kitchen and Office.
   its own app, and a client that sends an announcement.
 - Proven by:
   `test_announcements.py::test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays`
+
+### GROUP-99 · Music that a member plays itself continues after an announcement to its idle group
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing, while Kitchen,
+Office or each of them plays its own music. An announcement to Downstairs stops that music, plays on
+both, and the music then continues where it was, also when the clip fails. A sleep timer stays set.
+A member that played nothing stays idle.
+
+- End-to-end: **possible with** two speakers that do not announce natively, and a client that sends
+  an announcement.
+- Proven by:
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_their_own_music_on_after_its_announcement`
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_on_after_its_announcement_failed`
+
+### GROUP-100 · Members of an idle group stay grouped as they were after its announcement
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing. Kitchen and
+Office were grouped by hand and play, or Office plays with Den, which is not in Downstairs. After an
+announcement to Downstairs they play on in the same group. Den plays all along: only Office leaves it
+for the clip.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_plays_on_with_the_player_it_was_grouped_with`
+
+### GROUP-101 · A member of an idle group returns to its own source after its announcement
+
+Office, a member of the idle group Downstairs, plays Spotify Connect or the TV that is connected to
+it. After an announcement to Downstairs, Spotify Connect plays on on Office, or Office is back on its
+TV input.
+
+- End-to-end: **possible with** a speaker that has an input and does not announce natively, a Spotify
+  account, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_returns_to_its_source_after_the_announcement`
+
+### GROUP-102 · A user without access to a member leaves its own music playing after an announcement
+
+A user has access to the idle group Downstairs, but not to its members Kitchen and Office. Kitchen
+plays its own music and Office plays with Den. After an announcement of that user to Downstairs,
+Kitchen plays on and Office is grouped with Den again.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a user with access to the group alone.
+- Proven by: `test_announcements.py::test_the_music_of_a_member_plays_on_after_an_announcement_of_a_user_without_access_to_it`
+
+### GROUP-103 · A member of two groups returns to the one that plays after an announcement to the other
+
+Office is a member of Downstairs, which plays nothing, and of Upstairs, a sync group that plays and
+is led by Den. Office leaves Upstairs for an announcement to Downstairs and joins it again after it.
+Upstairs plays all along, and takes no other command while Office leaves it or joins it.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_announcement`
+
+### GROUP-104 · A member of an idle Google Cast group plays on after its announcement
+
+Everywhere, a Google Cast group of Kitchen and Office, is switched off, while Office plays its own
+music or Spotify Connect. An announcement to Everywhere switches it on, and it holds its members
+until it reports that it is off again. Office then plays on, and Everywhere stays off.
+
+- End-to-end: **possible with** two Google Cast speakers in a Cast group, a Spotify account, and a
+  client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement`
+
+### GROUP-105 · A group plays on as a whole after an announcement to an idle group of its members
+
+Kitchen and Office are the members of Downstairs, which plays nothing. They also play in Upstairs, a
+sync group or a universal group, alone or with Den. An announcement to Downstairs takes all members of
+Upstairs, or the one that leads it. Upstairs then plays on where it was, on all of its members. It
+also plays on when it is a universal group whose third member was stopped on the speaker itself.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by:
+  - `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
+  - `test_announcements.py::test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_still_play`
+
+### GROUP-106 · Announcements to two groups that share a member play after each other
+
+Office is a member of Downstairs, with Kitchen, and of Upstairs, with Den. Upstairs plays, or Office
+plays its own music, or nothing plays. An announcement is sent to one of the groups, and at the same
+time or a second later to the other. Office plays both in full, one after the other, and what played
+before then plays on.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and an automation that announces to two groups.
+- Proven by: `test_announcements.py::test_announcements_to_two_groups_that_share_a_member_play_after_each_other`
+
+### GROUP-107 · A group stopped during an announcement to another group of its member stays stopped
+
+Upstairs, a group of Office and Den, plays. While an announcement plays on the idle group Downstairs,
+of which Office is a member too, Upstairs is stopped. It does not play on after the announcement.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_group_that_is_stopped_during_the_clip_that_interrupts_it_stays_stopped`
 
 ## Multi-channel players in a group
 

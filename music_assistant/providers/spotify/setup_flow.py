@@ -513,7 +513,7 @@ async def _paired_account_differs(data_dir: Path, account_id: str | None) -> boo
     # before comparing.
     if not paired or unquote(paired).casefold() == account_id.casefold():
         return False
-    LOGGER.warning("Soloist is paired with %s instead of %s", paired, account_id)
+    LOGGER.warning("Soloist is paired with another Spotify account than the sign-in")
     return True
 
 
@@ -723,7 +723,7 @@ def _credential_account_differs(credentials: str, account_id: str | None) -> boo
     username = str(stored.get("username") or "")
     if not username or unquote(username).casefold() == account_id.casefold():
         return False
-    LOGGER.warning("Playback was authorized for %s instead of %s", username, account_id)
+    LOGGER.warning("Playback was authorized for another Spotify account than the sign-in")
     return True
 
 
