@@ -317,8 +317,12 @@ class PodcastMusicprovider(MusicProvider):
         """
         if self.feed_authorization is None:
             return stream_url, []
+        assert self.feed_url is not None
         stream_path, send_login = await resolve_login_protected_stream_url(
-            session=self.mass.http_session, url=stream_url, authorization=self.feed_authorization
+            session=self.mass.http_session,
+            url=stream_url,
+            feed_url=self.feed_url,
+            authorization=self.feed_authorization,
         )
         if not send_login:
             return stream_path, []

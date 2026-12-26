@@ -1,7 +1,9 @@
 """Test the login support of the Podcast RSS Feed provider."""
 
+import ssl
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -9,6 +11,10 @@ import aiohttp
 import pytest
 from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestServer
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.errors import LoginFailed, ProviderUnavailableError
 from music_assistant_models.provider import ProviderManifest
@@ -38,6 +44,41 @@ FEED = b"""<?xml version="1.0"?>
 <item><title>Episode 1</title><guid>ep1</guid>
 <enclosure url="https://example.com/ep1.mp3" type="audio/mpeg"/></item>
 </channel></rss>"""
+
+
+@pytest.fixture(scope="module")
+def https(tmp_path_factory: pytest.TempPathFactory) -> ssl.SSLContext:
+    """Return a server context with a self-signed certificate, for hosts reached over https."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    pem_file = tmp_path_factory.mktemp("https") / "server.pem"
+    pem_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        + certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem_file)
+    return context
+
+
+def _client_session() -> aiohttp.ClientSession:
+    """Return a session that accepts the self-signed certificate of the test hosts."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False))
 
 
 class _HostChain:
@@ -84,20 +125,27 @@ class _HostChain:
 
 
 @asynccontextmanager
-async def _serve_chain(chain: _HostChain) -> AsyncIterator[aiohttp.ClientSession]:
-    """Serve each host of the chain on its own port, so each is a separate origin."""
+async def _serve_chain(
+    chain: _HostChain, login_host_ssl: ssl.SSLContext | None
+) -> AsyncIterator[aiohttp.ClientSession]:
+    """
+    Serve each host of the chain on its own port, so each is a separate origin.
+
+    :param chain: The hosts to serve.
+    :param login_host_ssl: Context to serve the login protected host over https, None for http.
+    """
     servers = [
         TestServer(chain.app("tracker", chain.tracker)),
         TestServer(chain.app("login_host", chain.login_host)),
         TestServer(chain.app("cdn", chain.cdn)),
     ]
-    for server in servers:
-        await server.start_server()
+    for server, ssl_context in zip(servers, (None, login_host_ssl, None), strict=True):
+        await server.start_server(ssl=ssl_context)
     chain.tracker_url, chain.login_host_url, chain.cdn_url = (
         str(server.make_url("")).rstrip("/") for server in servers
     )
     try:
-        async with aiohttp.ClientSession() as session:
+        async with _client_session() as session:
             yield session
     finally:
         for server in servers:
@@ -126,10 +174,10 @@ def _provider(
     return provider
 
 
-async def test_login_only_reaches_the_host_that_asks_for_it() -> None:
+async def test_login_only_reaches_the_host_that_asks_for_it(https: ssl.SSLContext) -> None:
     """The tracker and the CDN never see the login, and the stream starts at the CDN link."""
     chain = _HostChain()
-    async with _serve_chain(chain) as session:
+    async with _serve_chain(chain, https) as session:
         provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
         details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
 
@@ -142,10 +190,12 @@ async def test_login_only_reaches_the_host_that_asks_for_it() -> None:
     }
 
 
-async def test_login_goes_with_a_stream_served_by_the_host_that_asks_for_it() -> None:
+async def test_login_goes_with_a_stream_served_by_the_host_that_asks_for_it(
+    https: ssl.SSLContext,
+) -> None:
     """A host that serves the audio after the login gets the login from ffmpeg as well."""
     chain = _HostChain(login_host_serves_audio=True)
-    async with _serve_chain(chain) as session:
+    async with _serve_chain(chain, https) as session:
         provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
         details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
 
@@ -154,16 +204,28 @@ async def test_login_goes_with_a_stream_served_by_the_host_that_asks_for_it() ->
     assert chain.authorization_by_host["tracker"] == [None]
 
 
-async def test_rejected_login_raises_login_failed() -> None:
+async def test_rejected_login_raises_login_failed(https: ssl.SSLContext) -> None:
     """A wrong password is reported as a failed login."""
     chain = _HostChain()
-    async with _serve_chain(chain) as session:
+    async with _serve_chain(chain, https) as session:
         with pytest.raises(LoginFailed):
             await resolve_login_protected_stream_url(
                 session=session,
                 url=f"{chain.tracker_url}/redirect.mp3",
+                feed_url="https://example.com/feed.xml",
                 authorization=WRONG_LOGIN,
             )
+
+
+async def test_login_is_not_sent_to_another_host_over_http() -> None:
+    """A host other than the feed's own that asks for the login over http does not get it."""
+    chain = _HostChain()
+    async with _serve_chain(chain, None) as session:
+        provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
+        with pytest.raises(LoginFailed):
+            await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
+
+    assert chain.authorization_by_host == {"tracker": [None], "login_host": [None], "cdn": []}
 
 
 async def test_signed_episode_link_reaches_the_host_unchanged() -> None:
@@ -181,11 +243,15 @@ async def test_signed_episode_link_reaches_the_host_unchanged() -> None:
     app.router.add_get("/ep1.mp3", login_host)
     server = TestServer(app)
     await server.start_server()
-    episode_url = f"{str(server.make_url('')).rstrip('/')}/ep1.mp3?{signed_query}"
+    host_url = str(server.make_url("")).rstrip("/")
+    episode_url = f"{host_url}/ep1.mp3?{signed_query}"
     try:
         async with aiohttp.ClientSession() as session:
             stream_url, login_needed = await resolve_login_protected_stream_url(
-                session=session, url=episode_url, authorization=LOGIN
+                session=session,
+                url=episode_url,
+                feed_url=f"{host_url}/feed.xml",
+                authorization=LOGIN,
             )
     finally:
         await server.close()
@@ -214,7 +280,10 @@ async def test_login_follows_a_redirect_that_stays_on_the_login_host() -> None:
     try:
         async with aiohttp.ClientSession() as session:
             stream_url, login_needed = await resolve_login_protected_stream_url(
-                session=session, url=f"{host_url}/streamlink", authorization=LOGIN
+                session=session,
+                url=f"{host_url}/streamlink",
+                feed_url=f"{host_url}/feed.xml",
+                authorization=LOGIN,
             )
     finally:
         await server.close()
@@ -224,10 +293,10 @@ async def test_login_follows_a_redirect_that_stays_on_the_login_host() -> None:
     assert authorization_by_path == {"/streamlink": [None, LOGIN], "/files/ep1.mp3": [LOGIN]}
 
 
-async def test_episode_without_login_keeps_its_enclosure_url() -> None:
+async def test_episode_without_login_keeps_its_enclosure_url(https: ssl.SSLContext) -> None:
     """Without a login the enclosure url is streamed as is, without resolving it first."""
     chain = _HostChain()
-    async with _serve_chain(chain) as session:
+    async with _serve_chain(chain, https) as session:
         provider = _provider(session, f"{chain.tracker_url}/redirect.mp3")
         provider.feed_authorization = None
         details = await provider.get_stream_details("ep1", MediaType.PODCAST_EPISODE)
@@ -282,7 +351,9 @@ async def test_signed_feed_url_reaches_the_host_unchanged() -> None:
     assert parsed["title"] == "Members Show"
 
 
-async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> None:
+async def test_feed_that_moved_to_another_host_is_fetched_with_the_login(
+    https: ssl.SSLContext,
+) -> None:
     """A feed redirected to another host is fetched there with the login once that host asks."""
     new_host_authorization: list[str | None] = []
 
@@ -295,7 +366,7 @@ async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> No
     new_app = web.Application()
     new_app.router.add_get("/feed.xml", new_host)
     new_server = TestServer(new_app)
-    await new_server.start_server()
+    await new_server.start_server(ssl=https)
     new_feed_url = str(new_server.make_url("/feed.xml"))
 
     async def old_host(_request: web.Request) -> web.Response:
@@ -306,7 +377,7 @@ async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> No
     old_server = TestServer(old_app)
     await old_server.start_server()
     try:
-        async with aiohttp.ClientSession() as session:
+        async with _client_session() as session:
             parsed = await get_podcastparser_dict(
                 session=session,
                 feed_url=str(old_server.make_url("/feed.xml")),
@@ -320,8 +391,46 @@ async def test_feed_that_moved_to_another_host_is_fetched_with_the_login() -> No
     assert new_host_authorization == [None, LOGIN]
 
 
-async def test_feed_that_moved_and_rejects_the_login_is_asked_only_once_more() -> None:
+async def test_feed_that_moved_and_rejects_the_login_is_asked_only_once_more(
+    https: ssl.SSLContext,
+) -> None:
     """A feed whose new host also rejects the login is retried once and reports a failed login."""
+    new_host_authorization: list[str | None] = []
+
+    async def new_host(request: web.Request) -> web.Response:
+        new_host_authorization.append(request.headers.get("Authorization"))
+        return web.Response(status=401, headers={"WWW-Authenticate": "Basic"})
+
+    new_app = web.Application()
+    new_app.router.add_get("/feed.xml", new_host)
+    new_server = TestServer(new_app)
+    await new_server.start_server(ssl=https)
+    new_feed_url = str(new_server.make_url("/feed.xml"))
+
+    async def old_host(_request: web.Request) -> web.Response:
+        raise web.HTTPMovedPermanently(new_feed_url)
+
+    old_app = web.Application()
+    old_app.router.add_get("/feed.xml", old_host)
+    old_server = TestServer(old_app)
+    await old_server.start_server()
+    try:
+        async with _client_session() as session:
+            with pytest.raises(LoginFailed):
+                await get_podcastparser_dict(
+                    session=session,
+                    feed_url=str(old_server.make_url("/feed.xml")),
+                    authorization=LOGIN,
+                )
+    finally:
+        await old_server.close()
+        await new_server.close()
+
+    assert new_host_authorization == [None, LOGIN]
+
+
+async def test_feed_that_moved_to_another_host_over_http_does_not_get_the_login() -> None:
+    """A feed redirected to another host that asks for the login over http does not send it."""
     new_host_authorization: list[str | None] = []
 
     async def new_host(request: web.Request) -> web.Response:
@@ -353,7 +462,7 @@ async def test_feed_that_moved_and_rejects_the_login_is_asked_only_once_more() -
         await old_server.close()
         await new_server.close()
 
-    assert new_host_authorization == [None, LOGIN]
+    assert new_host_authorization == [None]
 
 
 async def test_feed_rejecting_the_login_raises_login_failed() -> None:

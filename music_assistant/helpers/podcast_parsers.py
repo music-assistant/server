@@ -93,6 +93,19 @@ CACHE_CATEGORY_PODCAST_TRANSCRIPT = 1
 PODCAST_TRANSCRIPT_CACHE_EXPIRATION = 3600 * 24 * 180
 
 
+def may_receive_feed_login(url: str | URL, feed_url: str) -> bool:
+    """
+    Return whether a host that asks for a podcast's login may receive it.
+
+    Only the feed's own site and hosts reached over https may.
+
+    :param url: The address that asks for the login.
+    :param feed_url: The podcast's feed url, as entered by the user.
+    """
+    url = URL(url)
+    return url.scheme == "https" or url.origin() == URL(feed_url).origin()
+
+
 async def get_podcastparser_dict(
     *,
     session: aiohttp.ClientSession,
@@ -844,6 +857,10 @@ async def _read_feed_with_login(
         challenge = err.headers.get(hdrs.WWW_AUTHENTICATE, "") if err.headers else ""
         if moved_url.origin() == request_url.origin() or not challenge.lower().startswith("basic"):
             raise LoginFailed("The podcast feed rejected the username or password.") from err
+        if not may_receive_feed_login(moved_url, feed_url):
+            raise LoginFailed(
+                "The podcast feed moved to a host that asks for the login without https."
+            ) from err
     # aiohttp drops the login when a redirect leaves the feed's origin, so the address the
     # feed moved to is asked once more with the login
     try:

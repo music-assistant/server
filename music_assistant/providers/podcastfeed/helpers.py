@@ -14,6 +14,7 @@ from music_assistant_models.errors import (
 from yarl import URL
 
 from music_assistant.helpers.aiohttp_client import encoded_request_url
+from music_assistant.helpers.podcast_parsers import may_receive_feed_login
 
 if TYPE_CHECKING:
     import aiohttp
@@ -36,19 +37,20 @@ def build_feed_authorization(username: str | None, password: str | None) -> str 
 
 
 async def resolve_login_protected_stream_url(
-    *, session: aiohttp.ClientSession, url: str, authorization: str
+    *, session: aiohttp.ClientSession, url: str, feed_url: str, authorization: str
 ) -> tuple[str, bool]:
     """
     Return the url to stream a login protected episode from.
 
-    The login is only sent to the host that asks for it, never to the trackers and CDNs
-    the episode passes through.
+    The login is only sent to a host that asks for it, never to the trackers and CDNs
+    the episode passes through. That host must be the feed's own site or use https.
 
     :param session: The HTTP session to resolve the url with.
     :param url: The episode's enclosure url.
+    :param feed_url: The podcast's feed url, as entered by the user.
     :param authorization: Authorization header value holding the podcast's login.
     :returns: The url to stream from, and whether the login must be sent along with it.
-    :raises LoginFailed: The host rejected the login.
+    :raises LoginFailed: The host rejected the login, or may not receive it.
     :raises MediaNotFoundError: The url redirects too often.
     :raises ProviderUnavailableError: The url could not be resolved right now.
     """
@@ -80,6 +82,8 @@ async def resolve_login_protected_stream_url(
         if status == 401 and challenge.lower().startswith("basic"):
             if login_sent:
                 raise LoginFailed("The podcast host rejected the username or password.")
+            if not may_receive_feed_login(current_url, feed_url):
+                raise LoginFailed("The podcast host asks for the login without https.")
             login_sent = True
             continue
         return current_url, login_sent
