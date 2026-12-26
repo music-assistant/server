@@ -1247,14 +1247,7 @@ class AIArtwork:
         *,
         background: bool,
     ) -> str:
-        """
-        Return a newly written description for the playlist, empty when the engine gave none.
-
-        :param playlist: The playlist to describe.
-        :param engine: The text engine that writes the description.
-        :param context: What the playlist is about, None to work it out.
-        :param background: Whether no person waits for the description.
-        """
+        """Return a newly written description for the playlist, empty when the engine gave none."""
         if context is None:
             context = await self._playlist_context(playlist)
         query = DESCRIPTION_PROMPT.format(
@@ -1316,13 +1309,7 @@ class AIArtwork:
     async def _concept(
         self, playlist: Playlist, context: PlaylistContext, *, background: bool
     ) -> str:
-        """
-        Return the visual concept sentence, written by the prompt engine when one is used.
-
-        :param playlist: The playlist the cover is for.
-        :param context: What the playlist is about.
-        :param background: Whether no person waits for the cover.
-        """
+        """Return the visual concept sentence, written by the prompt engine when one is used."""
         if not self.provider.config.get_value(CONF_USE_PROMPT_ENGINE):
             return DEFAULT_CONCEPT
         engine = await self._text_engine()
