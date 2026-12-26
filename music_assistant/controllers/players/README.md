@@ -875,7 +875,8 @@ An announcement holds the player (and its group) for as long as it plays. One th
 player in its group and holds that player alone, so announcements to several members of one group
 play at the same time. A player whose music stops for an announcement played as media stays
 published as playing, with its queue at the position the music stopped at, until the music plays
-again.
+again. A member that is stopped for an announcement to its idle group is the exception: it shows as
+stopped, and plays along with the group during the clip. Its queue does stay at that position.
 
 Play, pause, play/pause, next and previous commands received during an announcement on the player
 or its playback owner are discarded rather than waiting to act on the music afterwards. The task
