@@ -12,9 +12,10 @@ from music_assistant_models.media_items import (
     Track,
     UniqueList,
 )
+from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
-from music_assistant.constants import MASS_LOGO_ONLINE
+from music_assistant.constants import ATTR_SHOWN_AS, MASS_LOGO_ONLINE
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from tests.common import bare_queue_controller
@@ -82,6 +83,20 @@ async def test_a_hidden_item_goes_to_the_player_under_its_other_title() -> None:
     assert await ctrl.player_media_from_queue_item(queue_item) == shown
     assert (shown.title, shown.artist, shown.album) == ("Song (Live)", "Band", "Record")
     assert shown.image_url == COVER_URL
+
+
+def test_a_restart_shows_a_hidden_item_again() -> None:
+    """A stored queue comes back without the title that hid an item."""
+    queue_item = _queue_item()
+    queue_item.extra_attributes = {ATTR_SHOWN_AS: "Music Quiz", "playback_speed": 1.5}
+    queue = PlayerQueue(
+        queue_id=QUEUE_ID, active=True, display_name="Queue", available=True, items=1
+    )
+    stored = PlayerQueueData(queue=queue, items=[queue_item])
+
+    restored = PlayerQueueData.from_cache(stored.to_cache(), stored.items_to_cache())
+
+    assert [item.extra_attributes for item in restored.items] == [{"playback_speed": 1.5}]
 
 
 def test_only_a_change_is_signaled() -> None:

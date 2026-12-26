@@ -779,7 +779,7 @@ metadata a provider builds from the queue item itself. The title sits in the ite
 `extra_attributes`, so code that shows a queue item on a device reads it with
 `helpers.player.get_shown_as`. The queue list and the play history keep the real item. Showing it
 again updates the player state; a player that only takes metadata when it loads an item keeps the
-hidden title until its next item.
+hidden title until its next item. A restart shows every item again.
 
 Data flow: media item → Music controller lookups → `Track`/`QueueItem` list; queue item → Metadata
 controller → `PlayerMedia`.

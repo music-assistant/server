@@ -29,6 +29,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     MASS_LOGGER_NAME,
 )
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
@@ -341,6 +342,8 @@ class PlayerQueueData:
                 item.userid = state_data.get("userid")
             if queue_id is not None:
                 item.queue_id = queue_id
+            # whatever hid the item ended with the restart, so nothing would show it again
+            item.extra_attributes.pop(ATTR_SHOWN_AS, None)
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item
