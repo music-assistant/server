@@ -1526,12 +1526,36 @@ to the next track, which starts on all three once Den has started up (GROUP-40).
 
 Den plays the first of its tracks. An automation tops up the queue while the user skips: each of
 two quick Nexts has media enqueued right behind it, added, set to play next, or set to replace
-what is next. The queue shows the second track and then the third, never the first one again, and
-the speaker gets only the third. The same holds when what is added is a mix, which makes the queue
+what is next. The queue shows the second track and then the third, never one it already left, and
+the speaker ends up on the third. The same holds when what is added is a mix, which makes the queue
 a dynamic one.
 
 - End-to-end: **yes**. Send the enqueue within a second of the Next.
 - Proven by: `test_commands.py::test_a_next_moves_on_when_media_is_enqueued_right_behind_it`
+
+### BUSY-16 · A single Next plays at once, quick Nexts play the track they end on
+
+Den plays the first of four tracks. A Next plays the second track without a wait, and so does a
+Next or a Previous 6 s later. A Next within 5 s of another one shows its track at once and plays it
+when no further one came in for a second. Den may still be starting the track of the first Next by
+then, which can take seconds: it gives that start up, so no press waits for it. Nexts that go on
+after the queue shows its last track change nothing: the last track plays.
+
+- End-to-end: **yes**.
+- Proven by:
+  - `test_commands.py::test_a_next_or_a_previous_plays_its_track_at_once`
+  - `test_commands.py::test_a_next_soon_after_another_one_waits_a_second_for_a_further_one`
+  - `test_commands.py::test_quick_nexts_break_off_a_start_that_takes_long`
+  - `test_commands.py::test_nexts_past_the_last_track_play_the_last_track`
+
+### BUSY-17 · A pause or a stop right after a Next halts on the track of that Next
+
+Den takes a few seconds to start a track. The user presses Next once or twice and then pauses or
+stops Den, before the track the queue shows plays. Den is halted at once, the queue stays on that
+track, and nothing starts by itself. A play after that starts that track from its beginning.
+
+- End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
+- Proven by: `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
 
 ## What a stopped player keeps for a moment
 
@@ -2516,10 +2540,10 @@ on Downstairs itself. A
 user who may not use Downstairs is refused and leaves the next in place: it plays the second
 track once Den has started up.
 
-A speaker that is in no group waits for nobody, but a next still holds its track back for a
-second. Bedroom is paused on the first of two tracks and the user presses next and, within that
-second, play: the second track starts from its beginning, once, and Bedroom is not unpaused on
-the first.
+A speaker that is in no group waits for nobody, but a next soon after another one still holds its
+track back for a second (BUSY-16). Bedroom went to the second of its three tracks with a next and
+is paused on it. The user presses next again and, within that second, play: the third track starts
+from its beginning, once, and Bedroom is not unpaused on the second.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse, for the
   live source a plugin that has one, and for the refusal a user limited to one player. The play
@@ -3563,11 +3587,12 @@ queue and fails as there is nothing to move. Kitchen plays the music, and Office
 
 ### MOVE-3 · A step on a stopped player plays nowhere once its music moved away
 
-Den is stopped with two tracks. A Next on Den shows the second track and would play it after a
-second, but within that second Den's music moves to Kitchen. Kitchen holds the queue on the second
-track and stays stopped, and what the Kitchen speaker reports afterwards reaches its queue.
+Den, with three tracks, went to the second one with a Next and is stopped. Another Next soon after
+shows the third track and would play it after a second (BUSY-16), but within that second Den's
+music moves to Kitchen. Kitchen holds the queue on the third track and stays stopped, and what the
+Kitchen speaker reports afterwards reaches its queue.
 
-- End-to-end: **yes**. Send the move right behind the Next.
+- End-to-end: **yes**. Send the move right behind the second Next.
 - Proven by: `test_queue_move.py::test_a_step_on_a_stopped_player_does_not_play_on_the_player_its_queue_moved_to`
 
 ### MOVE-4 · What Autoplay still looked for on the target does not land on the source

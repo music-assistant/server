@@ -194,6 +194,12 @@ SLEEP_TIMER_STOP_LEAD = 1.5
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
 
+# A next or previous plays its item at once, unless the one before it was given at most this many
+# seconds earlier: a user who steps through the queue. The item then plays once no further one
+# came in for the length of the debounce (in seconds).
+STEP_BURST_WINDOW = 5
+STEP_DEBOUNCE = 1
+
 # A player that got all of the audio of an item and stopped with its last reported position
 # this close to the length of the item stopped at its end: reports lag and lengths are rounded.
 END_OF_ITEM_MARGIN = 5

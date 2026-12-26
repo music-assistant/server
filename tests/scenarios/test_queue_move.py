@@ -155,26 +155,33 @@ async def test_a_step_on_a_stopped_player_does_not_play_on_the_player_its_queue_
     """
     A Next on stopped Den that its music moves away from within a second plays nowhere.
 
-    The step plays its item after a second; by then Kitchen holds Den's queue, and stays
-    stopped. What Kitchen reports afterwards reaches its queue.
+    It comes soon after another one, so it plays its item after a second; by then Kitchen
+    holds Den's queue, and stays stopped. What Kitchen reports afterwards reaches its queue.
     """
-    _den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
+    den, den_id, kitchen, kitchen_id = await _two_speakers(scenario)
     queues = scenario.mass.player_queues
     await scenario.play(den_id)
-    await queues.play_media(den_id, OTHER_TRACK_URI, QueueOption.ADD)
-    await queues.stop(den_id)
-    await scenario.idle()
+    await queues.play_media(den_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], QueueOption.ADD)
     await queues.next(den_id)
+    await scenario.advance(1)
+    await queues.stop(den_id)
+    await scenario.advance(1)
+    await queues.next(den_id)
+    await scenario.advance(0.5)
+    assert _names(den)[-1] == "stop"
 
     await queues.transfer_queue(den_id, kitchen_id)
     await scenario.advance(2)
 
     assert "play_media" not in _names(kitchen)
-    assert _plays(scenario, kitchen_id) == (PlaybackState.IDLE, [TEST_TRACK_URI, OTHER_TRACK_URI])
+    assert _plays(scenario, kitchen_id) == (
+        PlaybackState.IDLE,
+        [TEST_TRACK_URI, OTHER_TRACK_URI, THIRD_TRACK_URI],
+    )
     queue = scenario.queue(kitchen_id)
     assert queue is not None
     assert queue.current_item is not None
-    assert queue.current_item.uri == OTHER_TRACK_URI
+    assert queue.current_item.uri == THIRD_TRACK_URI
 
     await scenario.report(kitchen, playback_state=PlaybackState.PAUSED)
     await scenario.idle()

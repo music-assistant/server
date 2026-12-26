@@ -750,7 +750,7 @@ group player (or the leader), not to each member.
 
 A group player does not play, for a next, a previous, a seek or a skip, when its queue does not
 read as playing at the moment the command arrives (`PlayerQueue.state`). A next and a previous
-still return at once: the move to the other item, which they put off for a second, waits for the
+still return at once: the start of the other item, which they leave to a task, waits for the
 members. Further presses meanwhile join that wait, so the group starts once, with the last item,
 and a wait that is called off ends that move without an error. A start that arrives before that
 move has played takes its place (`_drop_pending_step` of the queue controller): the move is dropped

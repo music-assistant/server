@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -28,6 +28,9 @@ from tests.common import record_lock_waits
 
 from .harness import DEFAULT_FEATURES, MUSIC_PROVIDER, TEST_TRACK_URI, FakeProtocol, Scenario
 from .test_grouping import _player_id, _speakers
+
+if TYPE_CHECKING:
+    from music_assistant_models.event import MassEvent
 
 DEN = {IdentifierType.MAC_ADDRESS: "00:11:22:33:44:55", IdentifierType.IP_ADDRESS: "192.168.1.30"}
 KITCHEN = {
@@ -834,7 +837,7 @@ async def test_a_next_moves_on_when_media_is_enqueued_right_behind_it(
     Two quick Nexts, each with media enqueued right behind it, move the queue two tracks on.
 
     The queue shows each next track at once and never the one that still plays, and the
-    speaker gets only the last one.
+    speaker ends up on the last one.
 
     :param option: How the media is enqueued.
     :param enqueued: What is enqueued: a track, or a mix, which makes the queue a dynamic one.
@@ -880,6 +883,181 @@ async def test_a_next_moves_on_when_media_is_enqueued_right_behind_it(
     await scenario.advance(2)
 
     assert [index for index, _ in itertools.groupby(shown)] == [1, 2]
-    assert _names(den).count("play_media") == 1
+    assert _names(den).count("play_media") == 2
     assert queue.state == PlaybackState.PLAYING
     assert queue.current_index == 2
+
+
+async def _four_tracks(scenario: Scenario) -> tuple[FakeProtocol, str, list[int]]:
+    """
+    Play the first of four tracks on the Den speaker.
+
+    :return: The speaker, the id of its player, and the index of each track its queue shows from
+        here on, in order.
+    """
+    sonos = await scenario.add_provider("sonos")
+    den = sonos.protocol("RINCON_DEN", "Den", identifiers=DEN)
+    await scenario.register(den)
+    await scenario.idle()
+    den_id = scenario.single_player(den).player_id
+    # the speakers of a scenario take no next track, which the queue logs when it hands one over
+    scenario.expect_log("does not support enqueueing")
+    await scenario.play(den_id)
+    await scenario.mass.player_queues.play_media(
+        den_id, [OTHER_TRACK_URI, THIRD_TRACK_URI, FOURTH_TRACK_URI], QueueOption.ADD
+    )
+    await scenario.idle()
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    shown: list[int] = []
+
+    def _on_update(event: MassEvent) -> None:
+        if [event.data.current_index] != shown[-1:]:
+            shown.append(event.data.current_index)
+
+    scenario.mass.subscribe(_on_update, EventType.QUEUE_UPDATED, queue.queue_id)
+    den.commands.clear()
+    return den, den_id, shown
+
+
+def _started(scenario: Scenario, speaker: FakeProtocol, player_id: str) -> list[int | None]:
+    """Return the index of each track of its queue the speaker started, in order."""
+    queues = scenario.mass.player_queues
+    return [
+        queues.index_by_id(queues.queue_id_for(player_id), command[1].queue_item_id)
+        for command in speaker.commands
+        if command[0] == "play_media"
+    ]
+
+
+@pytest.mark.parametrize(("command", "index"), [("next", 2), ("previous", 1)])
+async def test_a_next_or_a_previous_plays_its_track_at_once(
+    scenario: Scenario, command: str, index: int
+) -> None:
+    """
+    A Next plays its track without a wait, and so does a Next or a Previous 6 s after it.
+
+    :param command: What the user presses after 6 s; a Previous starts the track over by then.
+    :param index: The index of the track it plays.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+
+    await players.cmd_next_track(den_id)
+    await scenario.settle()
+    assert _started(scenario, den, den_id) == [1]
+
+    await scenario.advance(6)
+    await (players.cmd_next_track if command == "next" else players.cmd_previous_track)(den_id)
+    await scenario.settle()
+    assert _started(scenario, den, den_id) == [1, index]
+
+
+@pytest.mark.parametrize("pause_between", [0.3, 4])
+async def test_a_next_soon_after_another_one_waits_a_second_for_a_further_one(
+    scenario: Scenario, pause_between: float
+) -> None:
+    """
+    A Next that follows another one within 5 s shows its track at once and plays it a second later.
+
+    :param pause_between: The seconds between the two.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+    await players.cmd_next_track(den_id)
+    await scenario.advance(pause_between)
+
+    await players.cmd_next_track(den_id)
+    await scenario.advance(0.9)
+    assert shown == [1, 2]
+    assert _started(scenario, den, den_id) == [1]
+
+    await scenario.advance(0.2)
+    assert shown == [1, 2]
+    assert _started(scenario, den, den_id) == [1, 2]
+
+
+async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario) -> None:
+    """
+    Quick Nexts do not wait for the track a speaker is still starting.
+
+    Den takes 3 s to start a track. Each of three quick Nexts shows its track at once, and Den
+    gives up the start of the first one: it starts the last one a second after the last press.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    _slow(den, "play_media", 3)
+
+    for index in (1, 2, 3):
+        press = await scenario.command(scenario.mass.players.cmd_next_track(den_id))
+        assert press.done()
+        assert shown == [1, 2, 3][:index]
+        await scenario.advance(0.4)
+    await scenario.advance(3.5)
+    assert _started(scenario, den, den_id) == []
+    await scenario.advance(0.2)
+
+    assert _started(scenario, den, den_id) == [3]
+    assert shown == [1, 2, 3]
+    assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
+
+
+async def test_nexts_past_the_last_track_play_the_last_track(scenario: Scenario) -> None:
+    """Quick Nexts that go on after the queue shows its last track leave it there and play it."""
+    den, den_id, shown = await _four_tracks(scenario)
+
+    for _ in range(6):
+        await scenario.mass.players.cmd_next_track(den_id)
+        await scenario.advance(0.3)
+    await scenario.advance(2)
+
+    assert shown == [1, 2, 3]
+    assert _started(scenario, den, den_id) == [1, 3]
+
+
+@pytest.mark.parametrize("halt", ["pause", "stop", "queue stop"])
+@pytest.mark.parametrize("nexts", [1, 2], ids=["while it starts", "before it starts"])
+async def test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track(
+    scenario: Scenario, nexts: int, halt: str
+) -> None:
+    """
+    A pause or a stop right after a Next halts Den at once, on the track of that Next.
+
+    Den takes 3 s to start a track. It is halted while it starts the track of one Next, or in
+    the second that the track of a further Next still waits. Nothing starts, and a play after
+    that starts the track the queue shows from its beginning.
+
+    :param nexts: How many quick Nexts come before it.
+    :param halt: Whether Den is paused or stopped, or its queue is stopped.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+    halts = {
+        "pause": players.cmd_pause,
+        "stop": players.cmd_stop,
+        "queue stop": scenario.mass.player_queues.stop,
+    }
+    _slow(den, "play_media", 3)
+    for _ in range(nexts):
+        press = await scenario.command(players.cmd_next_track(den_id))
+        assert press.done()
+        await scenario.advance(0.4)
+
+    halted = await scenario.command(halts[halt](den_id))
+    assert halted.done()
+    assert _names(den) == ["stop"]
+    await scenario.advance(6)
+    assert _names(den) == ["stop"]
+    assert _plays(scenario, den_id)[0] == (
+        PlaybackState.PAUSED if halt == "pause" else PlaybackState.IDLE
+    )
+
+    play = await scenario.command(players.cmd_play(den_id))
+    await scenario.advance(4)
+    await play
+    assert _started(scenario, den, den_id) == [nexts]
+    assert shown == [1, 2][:nexts]
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    assert queue.current_item.streamdetails is not None
+    assert queue.current_item.streamdetails.seek_position == 0

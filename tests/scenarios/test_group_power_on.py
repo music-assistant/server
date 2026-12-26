@@ -1613,9 +1613,8 @@ def _take_over(
     return starts[start]()
 
 
-# how long after a next a start arrives: while the next still holds its item back for a second,
-# or while it waits for the members
-ARRIVES = {"in its debounce": 0.5, "in its wait": 2}
+# how long after a next a start arrives: right behind it, or well into its wait for the members
+ARRIVES = {"right behind it": 0.5, "in its wait": 2}
 
 
 @pytest.mark.parametrize(
@@ -1784,13 +1783,13 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     scenario: Scenario, play: str
 ) -> None:
     """
-    A play in the second after a next on a paused speaker starts the next track, once.
+    A play in the second after a further next on a paused speaker starts that track, once.
 
-    Bedroom, which is in no group, holds two tracks and is paused on the first. A next moves
-    its queue to the second track and holds that back for a second, for a further press. A
-    play of the queue or of the speaker within that second takes the place of the next: the
-    second track starts from its beginning, once, and the speaker is not unpaused on the
-    first.
+    Bedroom, which is in no group, holds three tracks. A next plays the second one and
+    Bedroom is paused on it. A next soon after moves its queue to the third track and holds
+    that back for a second, for a further press. A play of the queue or of the speaker within
+    that second takes the place of the next: the third track starts from its beginning, once,
+    and the speaker is not unpaused on the second.
 
     :param play: Whether the queue or the speaker is played.
     """
@@ -1801,13 +1800,16 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     # the speakers of a scenario take no next track, which the queue logs when it hands one over
     scenario.expect_log("does not support enqueueing")
     await scenario.play(bedroom_id)
-    await queues.play_media(bedroom_id, OTHER_TRACK_URI, option=QueueOption.ADD)
+    await queues.play_media(bedroom_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], option=QueueOption.ADD)
     await scenario.advance(7)
+    await queues.next(bedroom_id)
+    await scenario.advance(1)
     await _halt(scenario, bedroom_id, "paused")
     bedroom.commands.clear()
 
     await queues.next(bedroom_id)
     await scenario.advance(0.5)
+    assert bedroom.commands == []
     await (queues.play(bedroom_id) if play == "queue play" else players.cmd_play(bedroom_id))
     # what a next that was still there would play on top of it has started by now
     await scenario.advance(5)
@@ -1819,7 +1821,7 @@ async def test_a_play_right_after_a_next_on_a_paused_speaker_starts_the_next_tra
     assert queue is not None
     assert queue.current_item is not None
     assert queue.current_item.streamdetails is not None
-    assert queue.current_item.uri == OTHER_TRACK_URI
+    assert queue.current_item.uri == THIRD_TRACK_URI
     assert queue.current_item.streamdetails.seek_position == 0
     await _stop(scenario, bedroom_id)
 
