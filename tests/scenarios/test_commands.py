@@ -1001,6 +1001,45 @@ async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario)
     assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
 
 
+@pytest.mark.parametrize("halt", ["pause", "stop"])
+async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, halt: str
+) -> None:
+    """
+    A pause or a stop halts a speaker that got the track of a Next but does not report it yet.
+
+    Den is stopped. It takes the track of a Next at once and reports that it plays 2 s later.
+
+    :param halt: Whether Den is paused or stopped meanwhile.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+    await players.cmd_stop(den_id)
+    den.commands.clear()
+
+    async def _report_late(media: PlayerMedia) -> None:
+        den.commands.append(("play_media", media))
+
+    monkeypatch.setattr(den, "play_media", _report_late)
+    await players.cmd_next_track(den_id)
+    await scenario.advance(0.5)
+    halted = await scenario.command(
+        players.cmd_pause(den_id) if halt == "pause" else players.cmd_stop(den_id)
+    )
+    await scenario.advance(1.5)
+    await scenario.report(den, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(5)
+
+    assert halted.done()
+    assert _names(den) == ["play_media", "stop"]
+    assert _plays(scenario, den_id)[0] == (
+        PlaybackState.PAUSED if halt == "pause" else PlaybackState.IDLE
+    )
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert queue.current_index == 1
+
+
 async def test_nexts_past_the_last_track_play_the_last_track(scenario: Scenario) -> None:
     """Quick Nexts that go on after the queue shows its last track leave it there and play it."""
     den, den_id, shown = await _four_tracks(scenario)

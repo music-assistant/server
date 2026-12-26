@@ -1552,10 +1552,13 @@ after the queue shows its last track change nothing: the last track plays.
 
 Den takes a few seconds to start a track. The user presses Next once or twice and then pauses or
 stops Den, before the track the queue shows plays. Den is halted at once, the queue stays on that
-track, and nothing starts by itself. A play after that starts that track from its beginning.
+track, and nothing starts by itself. A play after that starts that track from its beginning. When
+Den did not play before the Next, it is halted as soon as it reports that the track plays.
 
 - End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
-- Proven by: `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
+- Proven by:
+  - `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
+  - `test_commands.py::test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next`
 
 ## What a stopped player keeps for a moment
 

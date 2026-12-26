@@ -1329,9 +1329,10 @@ class PlayerQueuesController(
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        if self._call_off_step(queue_id):
+        if (queue_data := self._queue_data.get(queue_id)) and queue_data.step is not None:
             # its player plays the item before it, or nothing: the queue pauses at the start of
             # the item it stepped to
+            self._call_off_step(queue_id)
             await self._handle_stop(queue_id, pause=True)
             return
         self._set_transitioning(queue_id, False)
@@ -2995,15 +2996,6 @@ class PlayerQueuesController(
         """Handle a step within a queue once no other command holds its player (see _step)."""
         self._handle_step(queue_id, find_index)
 
-    def _handle_step(self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]) -> None:
-        """Handle a step within a queue; one that has nowhere to go changes nothing."""
-        queue = self._require_active_queue(queue_id)
-        if (index := find_index(queue)) is None:
-            return
-        starts_player = queue.state != PlaybackState.PLAYING
-        self._set_transitioning(queue_id, True)
-        self._step_to_index(queue_id, queue, index, starts_player)
-
     def _index_of_next(self, queue: PlayerQueue) -> int | None:
         """Return the index a next goes to, None when nothing follows the current item."""
         if queue.current_index is None:
@@ -3019,14 +3011,17 @@ class PlayerQueuesController(
             return max(queue.current_index - 1, 0)
         return queue.current_index
 
-    def _step_to_index(
-        self, queue_id: str, queue: PlayerQueue, index: int, starts_player: bool
-    ) -> None:
+    def _handle_step(self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]) -> None:
         """
-        Show the item at the index as current at once and move there.
+        Show the item a step goes to as current at once and move there.
 
-        The move follows at once too, or after a debounce when the step is one in a burst.
+        The move follows at once too, or after a debounce when the step is one in a burst. A step
+        that has nowhere to go changes nothing.
         """
+        queue = self._require_active_queue(queue_id)
+        if (index := find_index(queue)) is None:
+            return
+        starts_player = queue.state != PlaybackState.PLAYING
         queue_data = self._queue_data[queue_id]
         task_id = f"queue_play_index_{queue_id}"
         now = time.monotonic()
@@ -3035,11 +3030,10 @@ class PlayerQueuesController(
             and now - queue_data.last_step_time <= STEP_BURST_WINDOW
         )
         queue_data.last_step_time = now
-        if queue_data.step == QueueStep.STARTING:
-            # take the place of the step that still starts its item
-            in_burst = True
-            self.mass.cancel_task(task_id)
+        # a step before it that did not get to play its item gives that up
+        self.mass.cancel_task(task_id)
         queue_data.step = QueueStep.WAITING
+        queue_data.transitioning = True
         # immediately update current item so UI shows the new track right away
         queue.current_index = index
         queue.current_item = self.get_item(queue_id, index)
@@ -3185,7 +3179,7 @@ class PlayerQueuesController(
             self.mass.cancel_timer(task_id)
             self.mass.cancel_task(task_id)
 
-    def _call_off_step(self, queue_id: str) -> bool:
+    def _call_off_step(self, queue_id: str) -> None:
         """
         Call off a step within a queue (next, previous) that has not played its item yet.
 
@@ -3193,21 +3187,27 @@ class PlayerQueuesController(
         stays at the start of that item, and the stop ends the transition to it.
 
         :param queue_id: The queue the step was asked for.
-        :return: Whether there was such a step.
         """
         task_id = f"queue_play_index_{queue_id}"
         queue_data = self._queue_data.get(queue_id)
         if queue_data is None or queue_data.step is None:
-            return False
+            return
         if (task := self.mass.get_task(task_id)) is not None and task is asyncio.current_task():
             # the move of the step itself, which stops the queue as its item can not start
-            return False
+            return
+        player = self.mass.players.get_player(self.player_id_for(queue_id))
+        if (
+            queue_data.step == QueueStep.STARTING
+            and player is not None
+            and player.playback_state == PlaybackState.IDLE
+        ):
+            # a player that does not report its start yet may skip a stop, so that one waits
+            return
         queue_data.step = QueueStep.WAITING
         self.mass.cancel_timer(task_id)
         self.mass.cancel_task(task_id)
         queue_data.queue.elapsed_time = 0
         queue_data.queue.elapsed_time_last_updated = time.time()
-        return True
 
     def _drop_pending_step(self, queue_id: str) -> None:
         """
@@ -3669,8 +3669,8 @@ class PlayerQueuesController(
         # the group player itself, or the group that the playback of a member goes to
         target = self.mass.players._resolve_play_media_target(player) if player else None
         if starts_player and target is not None and target.type == PlayerType.GROUP:
-            # the wait is a task of its own: the move of a further step replaces this move
-            # and joins that wait, so the members are powered on and waited for once
+            # the wait is a task of its own: a further step cancels this move and its own move
+            # joins that wait, so the members are powered on and waited for once
             power_on = self.mass.create_task(
                 self.mass.players._power_on_members(target),
                 task_id=f"queue_power_on_members_{queue_id}",
@@ -3682,10 +3682,6 @@ class PlayerQueuesController(
                 # called off by a stop, a pause or a power off: the step starts nothing
                 self.logger.debug("Not moving queue %s to another item: %s", queue_id, err)
                 self._set_transitioning(queue_id, False)
-                return
-            if (queue := self.get(queue_id)) is not None and queue.current_index != index:
-                # a further step moved the queue on in the last moment of the wait: its own
-                # move plays its item
                 return
         with self.mass.players.without_member_power_on():
             await self._play_step(queue_id, index)

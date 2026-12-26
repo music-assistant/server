@@ -346,13 +346,14 @@ when the player moved on in the meantime, the index follows that item to where i
 A next or previous (a step) moves the queue's current item at once, so clients show the new item.
 A step on its own also plays that item at once. One that follows another step within
 `STEP_BURST_WINDOW` seconds belongs to a burst: its item plays once no further step came in for
-`STEP_DEBOUNCE` seconds, so the player gets the first and the last item of the burst and none in
-between. The queue ignores its player's updates until the item plays.
+`STEP_DEBOUNCE` seconds, so the player does not get the items a user steps past. The queue ignores
+its player's updates until the item plays.
 
 A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
 before it, rather than wait for a slow player to get through it. A stop and a pause call the step
 off, also while its item starts: the queue halts at the start of that item, and as its player still
-plays the item before it, or nothing, such a pause is always a stop that stands in for one. Media
+plays the item before it, or nothing, such a pause is always a stop that stands in for one. Only a
+start on a player that reports to be idle is waited for first, as a stop could pass it by. Media
 that starts to play drops a step that did not start its item yet; media that is only enqueued
 (*add*, *next*, *replace next*) leaves it in place.
 
