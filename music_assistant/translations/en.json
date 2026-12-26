@@ -401,7 +401,7 @@
   "common.errors.join_code_invalid": "This code is invalid or has expired.",
   "common.errors.last_admin": "This is the last administrator. Make another user an administrator first.",
   "common.errors.last_sign_in_method": "This is your only way to sign in. Set a password first, then unlink it.",
-  "common.errors.login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password. To use another account, sign out at the identity provider first.",
+  "common.errors.login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password, and link this sign-in in your profile.",
   "common.errors.login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign out there and sign in with that one, or ask an administrator.",
   "common.errors.login_failed": "Login failed. Please check your credentials and try again.",
   "common.errors.login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
