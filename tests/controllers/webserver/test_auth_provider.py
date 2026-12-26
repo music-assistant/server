@@ -189,6 +189,7 @@ async def idp(mass_auth: MusicAssistant) -> AsyncGenerator[IdentityAuthProvider]
     """Load an identity provider on a server whose auth manager is set up."""
     webserver = mass_auth.webserver
     webserver.config = await mass_auth.config.get_core_config("webserver")
+    webserver._auto_base_url = "{0.scheme}://{0.netloc}".format(urlsplit(TRUSTED_RETURN_URL))
     # creating a user migrates playlog rows through the music controller
     music = MagicMock(unschedule_provider_sync=AsyncMock())
     music.database.execute = AsyncMock()
@@ -1160,6 +1161,20 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
     assert entry is not None
 
 
+async def test_the_callback_asks_before_it_returns_to_another_private_address(
+    idp: IdentityAuthProvider,
+) -> None:
+    """A client on an address of the local network other than the base URL is asked first."""
+    idp.identity = _identity("sub-1")
+    state = await _start_direct_sign_in(idp, return_url="http://192.168.1.66:8095/")
+
+    response = await _callback(idp, state, "code=idp_code")
+
+    assert response.status == 200
+    assert "Location" not in response.headers
+    assert "<b>http://192.168.1.66:8095</b>" in (response.text or "")
+
+
 async def test_the_callback_does_not_return_to_a_blocked_address(
     idp: IdentityAuthProvider,
 ) -> None:
@@ -1515,10 +1530,17 @@ async def _callback(idp: IdentityAuthProvider, state: str, query: str) -> web.Re
     :param state: The state of the sign-in.
     :param query: The query the browser returns with, next to the state.
     """
+    webserver = idp.mass.webserver
+    # the browser comes back on the callback address the sign-in was started with
+    pending = webserver.auth.pending_logins._pending.get(state)
+    callback_url = pending.redirect_uri if pending else webserver.base_url
     request = make_mocked_request(
-        "GET", f"/auth/callback?{query}&state={state}", app=web.Application()
+        "GET",
+        f"/auth/callback?{query}&state={state}",
+        headers={"Host": urlsplit(callback_url).netloc},
+        app=web.Application(),
     )
-    return await idp.mass.webserver._handle_auth_callback(request)
+    return await webserver._handle_auth_callback(request)
 
 
 def _returned_code(response: web.Response) -> str:
