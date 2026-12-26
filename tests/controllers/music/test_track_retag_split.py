@@ -283,6 +283,8 @@ async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_mat
     assert after.item_id == before.item_id
     assert _file_ids(after) == {"file-1", "spotify-1"}
     assert _recording_ids(after) == {RECORDING_B}
+    # the match is not needed to take on the new id
+    assert spotify.get_track_calls == 0
 
 
 @pytest.mark.parametrize("order", [(1, 2), (2, 1)])

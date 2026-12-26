@@ -1045,46 +1045,12 @@ class TracksController(MediaControllerBase[Track]):
             return False
         # read what is kept before anything is removed: if a file can not be read, this one stays
         # on its track and the next sync tries again
-        kept_tracks: list[Track] = []
-        # the sources that are in the library of an account, and still exist
-        saved_sources = {(x.provider_domain, x.item_id) for x in kept_mappings if x.in_library}
-        # the files that also have the new recording id
-        copies: dict[tuple[str, str], Track] = {}
-        # what is left on the track when all files with the new recording id are gone
-        remaining: list[Track] = []
-        # the albums of what is kept, by provider domain and item id
-        kept_albums: set[tuple[str, str]] = set()
-        # the providers of streaming matches that can not be read, whose album is not known
-        unread_domains: set[str] = set()
-        for source, mapping in {(x.provider_domain, x.item_id): x for x in kept_mappings}.items():
-            is_file = mapping in kept_files
-            try:
-                kept = await self.get_provider_item(
-                    mapping.item_id,
-                    mapping.provider_instance,
-                    force_refresh=is_file,
-                    allow_fallback=False,
-                    strict_provider_instance=True,
-                )
-            except MediaNotFoundError:
-                saved_sources.discard(source)
-                continue
-            except REFRESH_FETCH_ERRORS:
-                if is_file:
-                    raise
-                unread_domains.add(mapping.provider_domain)
-                continue
-            if is_file:
-                kept_tracks.append(kept)
-                if self._recording_ids(kept) & prov_recordings:
-                    copies[source] = kept
-            if source not in copies:
-                remaining.append(kept)
-            if kept.album:
-                kept_albums.add((mapping.provider_domain, kept.album.item_id))
+        files = await self._read_sources(kept_files)
+        kept_tracks = [x for x in files.values() if x]
         matching_track = next(
             (x for x in kept_tracks if self._recording_ids(x) & sync_details.recording_ids), None
         )
+        holder_id: int | None = None
         if matching_track is None:
             # no other file has the track's recording id anymore
             db_id = int(sync_details.item_id)
@@ -1094,16 +1060,32 @@ class TracksController(MediaControllerBase[Track]):
                 # stay together and others are split off
                 await self._replace_recording_ids(db_id, prov_track.external_ids)
                 return False
-            if saved_sources <= copies.keys():
-                await self._join_recording_holder(
-                    db_id,
-                    holder_id,
-                    files=[prov_track, *copies.values()],
-                    left_behind=[
-                        x for x in kept_mappings if (x.provider_domain, x.item_id) not in copies
-                    ],
-                )
-                return True
+        # only now, as a track that just takes on the new id does not need its streaming matches
+        sources = files | await self._read_sources(
+            x
+            for x in kept_mappings
+            if x not in kept_files and (x.provider_domain, x.item_id) not in files
+        )
+        # the files that also have the new recording id
+        copies = {
+            source: x
+            for source, x in files.items()
+            if x and self._recording_ids(x) & prov_recordings
+        }
+        # the sources that are in the library of an account, and still exist
+        saved_sources = {
+            (x.provider_domain, x.item_id) for x in kept_mappings if x.in_library
+        } & sources.keys()
+        if holder_id is not None and saved_sources <= copies.keys():
+            await self._join_recording_holder(
+                int(sync_details.item_id),
+                holder_id,
+                files=[prov_track, *copies.values()],
+                left_behind=[
+                    x for x in kept_mappings if (x.provider_domain, x.item_id) not in copies
+                ],
+            )
+            return True
         for mapping in shared_mappings:
             self.logger.debug(
                 "Detaching %s/%s from track %s: its recording id changed",
@@ -1120,13 +1102,15 @@ class TracksController(MediaControllerBase[Track]):
             int(sync_details.item_id),
             matching_track
             or min(
-                remaining,
+                (x for source, x in sources.items() if x and source not in copies),
                 key=lambda x: bool(self._recording_ids(x) - sync_details.recording_ids),
                 default=None,
             ),
             kept_tracks,
-            kept_albums,
-            unread_domains,
+            kept_albums={
+                (domain, x.album.item_id) for (domain, _), x in sources.items() if x and x.album
+            },
+            unread_domains={domain for (domain, _), x in sources.items() if x is None},
         )
         if matching_track is None:
             # a file that is left was retagged too, so keep the old id until that file is synced
@@ -2414,6 +2398,35 @@ class TracksController(MediaControllerBase[Track]):
             ):
                 return int(candidate.item_id)
         return None
+
+    async def _read_sources(
+        self, mappings: Iterable[ProviderMapping]
+    ) -> dict[tuple[str, str], Track | None]:
+        """
+        Return the sources of a library track that still exist, by provider domain and item id.
+
+        A streaming match that can not be read is None, a file that can not be read raises.
+
+        :param mappings: The mappings of the sources to read.
+        """
+        sources: dict[tuple[str, str], Track | None] = {}
+        for source, mapping in {(x.provider_domain, x.item_id): x for x in mappings}.items():
+            is_file = self._serves_own_files(mapping.provider_instance)
+            try:
+                sources[source] = await self.get_provider_item(
+                    mapping.item_id,
+                    mapping.provider_instance,
+                    force_refresh=is_file,
+                    allow_fallback=False,
+                    strict_provider_instance=True,
+                )
+            except MediaNotFoundError:
+                continue
+            except REFRESH_FETCH_ERRORS:
+                if is_file:
+                    raise
+                sources[source] = None
+        return sources
 
     async def _read_file(self, mapping: ProviderMapping) -> Track:
         """Return a file as its provider has it now, not as it was cached."""
