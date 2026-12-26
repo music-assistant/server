@@ -75,6 +75,7 @@ class QueueStep(Enum):
 
     WAITING = auto()  # the queue shows the item, its start on the player is still to come
     STARTING = auto()  # the item starts on the player; a further step takes its place
+    DROPPED = auto()  # the step gave way to another command, which ends the transition to the item
 
 
 @dataclass(slots=True)
@@ -121,6 +122,9 @@ class PlayerQueueData:
     # (monotonic) the last one was asked for
     step: QueueStep | None = None
     last_step_time: float | None = None
+    # when (monotonic) the player was sent the item that starts. Kept when a further step or a
+    # stop breaks that start off, as the player can still be about to play the item
+    start_sent_at: float | None = None
     # a command (a pause, a stop) halted the playback of the queue's items and it has not played
     # since: the queue keeps its place, and its player going idle is not the end of the queue
     halted_by_command: bool = False
@@ -472,6 +476,7 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
         "transitioning",
         "step",
         "last_step_time",
+        "start_sent_at",
         "session_id",
         "started_session_id",
         "played_session_id",

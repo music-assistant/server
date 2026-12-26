@@ -153,6 +153,9 @@ QUEUE_ID_PATTERN = re.compile(rf"{QUEUE_ID_PREFIX}[0-9a-f]{{16}}")
 # The play action - and with it the UI's in-progress indication - is held until the player
 # reports PLAYING, capped by this timeout so a player that never reports state can't block.
 PLAYBACK_START_TIMEOUT = 5.0
+# Seconds a stop that breaks off a next or a previous waits for the player to report that it
+# stopped. Until then it still reports the item before it, which the queue already left.
+PLAYBACK_STOP_TIMEOUT = 5.0
 # Seconds a play request may spend resolving what to play (e.g. a big artist or playlist fetched
 # through a throttled provider) while it holds the playback lock; it fails when that runs out.
 PLAY_REQUEST_RESOLVE_TIMEOUT = 60

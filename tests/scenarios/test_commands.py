@@ -17,7 +17,12 @@ from music_assistant_models.enums import (
     PlayerFeature,
     QueueOption,
 )
-from music_assistant_models.errors import PlayerCommandFailed, RateLimited, ResourceBusyError
+from music_assistant_models.errors import (
+    InvalidCommand,
+    PlayerCommandFailed,
+    RateLimited,
+    ResourceBusyError,
+)
 from music_assistant_models.media_items import Playlist
 from music_assistant_models.player import PlayerMedia, PlayerSource
 
@@ -1002,14 +1007,17 @@ async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario)
 
 
 @pytest.mark.parametrize("halt", ["pause", "stop"])
+@pytest.mark.parametrize("presses", [1, 2])
 async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, halt: str
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, presses: int, halt: str
 ) -> None:
     """
     A pause or a stop halts a speaker that got the track of a Next but does not report it yet.
 
-    Den is stopped. It takes the track of a Next at once and reports that it plays 2 s later.
+    Den is stopped. It takes the track of a Next at once and reports that it plays 2 s later. The
+    queue stays on the track of the last Next, also when Den got only the one before it.
 
+    :param presses: How many times the user presses Next, in quick succession.
     :param halt: Whether Den is paused or stopped meanwhile.
     """
     den, den_id, _shown = await _four_tracks(scenario)
@@ -1021,13 +1029,16 @@ async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(
         den.commands.append(("play_media", media))
 
     monkeypatch.setattr(den, "play_media", _report_late)
-    await players.cmd_next_track(den_id)
-    await scenario.advance(0.5)
+    for _ in range(presses):
+        await players.cmd_next_track(den_id)
+        await scenario.advance(0.5)
     halted = await scenario.command(
         players.cmd_pause(den_id) if halt == "pause" else players.cmd_stop(den_id)
     )
-    await scenario.advance(1.5)
-    await scenario.report(den, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(2 - 0.5 * presses)
+    await scenario.report(
+        den, playback_state=PlaybackState.PLAYING, current_media=den.commands[0][1]
+    )
     await scenario.advance(5)
 
     assert halted.done()
@@ -1037,7 +1048,36 @@ async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(
     )
     queue = scenario.queue(den_id)
     assert queue is not None
-    assert queue.current_index == 1
+    assert queue.current_index == presses
+
+
+async def test_a_stop_reaches_a_speaker_that_goes_idle_before_it_plays_a_next(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A stop halts a speaker that plays nothing for a moment while it changes to the track of a Next.
+
+    Den plays. It takes the track of a Next at once, reports to be idle, and plays it 3 s later.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+
+    async def _answer_once_it_plays(media: PlayerMedia) -> None:
+        den.commands.append(("play_media", media))
+        await asyncio.sleep(3)
+
+    monkeypatch.setattr(den, "play_media", _answer_once_it_plays)
+    await scenario.mass.players.cmd_next_track(den_id)
+    await scenario.advance(0.5)
+    await scenario.report(den, playback_state=PlaybackState.IDLE)
+    await scenario.advance(0.5)
+    stop = await scenario.command(scenario.mass.players.cmd_stop(den_id))
+    await scenario.advance(2)
+    await scenario.report(den, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+
+    assert stop.done()
+    assert _names(den) == ["play_media", "stop"]
+    assert _plays(scenario, den_id)[0] == PlaybackState.IDLE
 
 
 @pytest.mark.parametrize("reported", [None, PlaybackState.IDLE], ids=["nothing yet", "idle"])
@@ -1163,3 +1203,253 @@ async def test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track(
     assert queue.current_item is not None
     assert queue.current_item.streamdetails is not None
     assert queue.current_item.streamdetails.seek_position == 0
+
+
+@pytest.mark.parametrize("halt", ["pause", "stop"])
+@pytest.mark.parametrize("presses", [1, 2])
+async def test_a_queue_stays_on_the_track_of_a_next_while_its_speaker_still_stops(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, presses: int, halt: str
+) -> None:
+    """
+    A speaker that still plays for a moment does not take the queue back to the track before it.
+
+    Den plays, 37 s into its track, and takes 3 s to start another one. It takes a pause or a stop at once, but
+    reports a position in its first track after that, and that it stopped a second later.
+
+    :param presses: How many times the user presses Next before it, in quick succession.
+    :param halt: Whether Den is paused or stopped.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    players = scenario.mass.players
+    await scenario.report(den, elapsed_time=37, elapsed_time_last_updated=scenario.wall_time())
+    started_at = scenario.wall_time() - 37
+    await scenario.idle()
+    _slow(den, "play_media", 3)
+
+    async def _report_late() -> None:
+        den.commands.append(("stop",))
+
+    monkeypatch.setattr(den, "stop", _report_late)
+    for _ in range(presses):
+        await players.cmd_next_track(den_id)
+        await scenario.advance(0.4)
+    halted = await scenario.command(
+        players.cmd_pause(den_id) if halt == "pause" else players.cmd_stop(den_id)
+    )
+    now = scenario.wall_time()
+    await scenario.report(den, elapsed_time=now - started_at, elapsed_time_last_updated=now)
+    await scenario.advance(1)
+    await scenario.report(den, playback_state=PlaybackState.IDLE)
+    await scenario.idle()
+
+    assert halted.done()
+    assert _names(den) == ["stop"]
+    assert shown == [1, 2][:presses]
+    assert _plays(scenario, den_id)[0] == (
+        PlaybackState.PAUSED if halt == "pause" else PlaybackState.IDLE
+    )
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert (queue.state, queue.elapsed_time) == (_plays(scenario, den_id)[0], 0)
+
+
+@pytest.mark.parametrize("halt", ["pause", "stop"])
+async def test_a_pause_or_a_stop_that_waits_behind_a_next_keeps_the_start_of_its_track(
+    scenario: Scenario, halt: str
+) -> None:
+    """
+    A pause or a stop that waits for another command halts at the start of the track of a Next.
+
+    The track of the second of two quick Nexts still waits when a track is added to the queue,
+    which takes 3 s to look up. The time the pause or the stop waits for that is no time the
+    track played.
+
+    :param halt: Whether Den is paused or stopped.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    look_up = scenario.mass.music.get_item_by_uri
+
+    async def _look_up_slowly(uri: str, *args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(3)
+        return await look_up(uri, *args, **kwargs)
+
+    await players.cmd_next_track(den_id)
+    await scenario.advance(1.4)
+    await players.cmd_next_track(den_id)
+    scenario.mass.music.get_item_by_uri = _look_up_slowly  # type: ignore[method-assign]
+    add = await scenario.command(queues.play_media(den_id, TEST_TRACK_URI, QueueOption.ADD))
+    halted = await scenario.command(
+        players.cmd_pause(den_id) if halt == "pause" else players.cmd_stop(den_id)
+    )
+    await scenario.advance(4)
+    assert add.done()
+    assert halted.done()
+    assert _started(scenario, den, den_id) == [1]
+
+    await players.cmd_play(den_id)
+    await scenario.advance(1)
+    assert _started(scenario, den, den_id) == [1, 2]
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert queue.current_item is not None
+    assert queue.current_item.streamdetails is not None
+    assert queue.current_item.streamdetails.seek_position == 0
+
+
+@pytest.mark.parametrize("presses", [1, 2], ids=["next that starts", "next that waits"])
+async def test_a_queue_follows_its_speaker_again_after_a_refused_seek_behind_a_next(
+    scenario: Scenario, presses: int
+) -> None:
+    """
+    A command that takes the place of a Next but starts nothing leaves the queue with Den.
+
+    Den plays and takes 3 s to start another track. A seek past the end of the track of a Next
+    ends that Next and is refused, so Den plays its first track on, and a pause at Den itself
+    shows on the queue.
+
+    :param presses: How often the user presses Next before the seek.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    _slow(den, "play_media", 3)
+    for _ in range(presses):
+        await players.cmd_next_track(den_id)
+        await scenario.advance(0.4)
+    assert queue.current_index == presses
+
+    seek = await scenario.command(queues.seek(den_id, 100000))
+    with pytest.raises(InvalidCommand):
+        await seek
+    await scenario.advance(5)
+    assert _started(scenario, den, den_id) == []
+    assert (queue.state, queue.current_index) == (PlaybackState.PLAYING, 0)
+
+    await scenario.report(den, playback_state=PlaybackState.PAUSED)
+    await scenario.advance(1)
+    assert (queue.state, queue.current_index) == (PlaybackState.PAUSED, 0)
+
+
+async def test_a_queue_follows_its_speaker_again_after_a_stop_that_fails_as_busy(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A stop that gives up on a busy speaker ends the Next before it, and the queue plays on.
+
+    Den plays the second of its tracks when Kitchen joins it, which takes more than two minutes.
+    The track of a further Next waits for that, and so does a stop, which fails. A pause at Den
+    itself shows on its queue after that.
+    """
+    den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
+    await scenario.report(
+        den,
+        supported_features={*DEFAULT_FEATURES, PlayerFeature.SET_MEMBERS},
+        can_group_with={"RINCON_KITCHEN"},
+    )
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    scenario.expect_log("does not support enqueueing")
+    await scenario.play(den_id)
+    await queues.play_media(den_id, [OTHER_TRACK_URI, THIRD_TRACK_URI], QueueOption.ADD)
+    await scenario.idle()
+    answered = asyncio.Event()
+
+    async def _never_join(*_args: object, **_kwargs: object) -> None:
+        await answered.wait()
+
+    monkeypatch.setattr(den, "set_members", _never_join)
+    for _ in range(2):
+        await players.cmd_next_track(den_id)
+        await scenario.advance(0.5)
+    join = await scenario.command(players.cmd_group(kitchen_id, den_id))
+    scenario.expect_log("Gave up waiting 120s for the playback lock of player Den")
+    stop = await scenario.command(players.cmd_stop(den_id))
+    await scenario.advance(121)
+    with pytest.raises(ResourceBusyError):
+        await stop
+
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert (queue.state, queue.current_index) == (PlaybackState.PLAYING, 1)
+    await scenario.report(den, playback_state=PlaybackState.PAUSED)
+    await scenario.advance(1)
+    assert queue.state == PlaybackState.PAUSED
+    answered.set()
+    await join
+
+
+async def test_an_input_selected_right_after_a_next_ends_that_next(scenario: Scenario) -> None:
+    """
+    An input that is selected while Den starts the track of a Next leaves its queue idle.
+
+    Den takes 3 s to start a track. It plays its HDMI input instead, and its queue does not
+    show as playing beside it.
+    """
+    den, den_id = await _speaker_with_an_input(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    scenario.expect_log("does not support enqueueing")
+    await scenario.play(den_id)
+    await queues.play_media(den_id, OTHER_TRACK_URI, QueueOption.ADD)
+    await scenario.idle()
+    den.commands.clear()
+    _slow(den, "play_media", 3)
+
+    await players.cmd_next_track(den_id)
+    await scenario.advance(0.5)
+    select = await scenario.command(players.select_source(den_id, "hdmi"))
+    await scenario.advance(5)
+    await select
+    await scenario.report(den, playback_state=PlaybackState.PLAYING)
+    await scenario.advance(1)
+
+    assert _names(den)[-1] == "select_source"
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    assert (queue.active, queue.state) == (False, PlaybackState.IDLE)
+
+
+@pytest.mark.parametrize("den_plays", [True, False], ids=["playing", "stopped"])
+@pytest.mark.parametrize("command", ["next that starts", "next that waits", "play"])
+async def test_a_clear_right_after_a_next_leaves_nothing_to_play(
+    scenario: Scenario, command: str, den_plays: bool
+) -> None:
+    """
+    A clear while Den starts a track, or a Next holds one back, ends with an empty queue.
+
+    Den takes 3 s to start a track. Nothing plays once that time is over, the queue does not go
+    back to a track it no longer holds, and tracks added after the clear do not start by
+    themselves.
+
+    :param command: What the user sends before the clear.
+    :param den_plays: Whether Den plays its first track at that moment, or is stopped.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    players, queues = scenario.mass.players, scenario.mass.player_queues
+    queue = scenario.queue(den_id)
+    assert queue is not None
+    if not den_plays:
+        await players.cmd_stop(den_id)
+        await scenario.idle()
+    _slow(den, "play_media", 3)
+    sent = []
+    for _ in range(2 if command == "next that waits" else 1):
+        sent.append(
+            await scenario.command(
+                queues.play_index(den_id, 2) if command == "play" else queues.next(den_id)
+            )
+        )
+        await scenario.advance(0.4)
+    assert _names(den)[-1:] != ["play_media"]
+
+    queues.clear(den_id)
+    await scenario.advance(5)
+    await asyncio.gather(*sent)
+    assert (queue.items, queue.current_index, queue.current_item) == (0, None, None)
+    assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
+
+    den.commands.clear()
+    await queues.play_media(den_id, [THIRD_TRACK_URI, FOURTH_TRACK_URI], QueueOption.ADD)
+    await scenario.advance(5)
+    assert _names(den) == []
+    assert _plays(scenario, den_id)[0] == PlaybackState.IDLE

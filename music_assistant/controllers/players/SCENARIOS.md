@@ -1552,14 +1552,19 @@ after the queue shows its last track change nothing: the last track plays.
 
 Den takes a few seconds to start a track. The user presses Next, perhaps another Next or a Previous
 right after it, and then pauses or stops Den, before the track the queue shows plays. Den is halted
-at once, the queue stays on that track, and nothing starts by itself. A play after that starts that
-track from its beginning. When Den did not play before the Next, it is halted as soon as it reports
-that the track plays.
+at once and nothing starts by itself. The queue stays on that track, also when Den takes a moment to
+stop and still reports the track before it. A play after that starts that track from its beginning,
+also when the pause or the stop had to wait for a command before it. When Den did not play before
+the Next, or goes idle before it plays the next track, it is halted as soon as it reports to play
+what it was sent. That can be the track of an earlier Next, which the queue does not go back to.
 
 - End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
 - Proven by:
   - `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
   - `test_commands.py::test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next`
+  - `test_commands.py::test_a_stop_reaches_a_speaker_that_goes_idle_before_it_plays_a_next`
+  - `test_commands.py::test_a_queue_stays_on_the_track_of_a_next_while_its_speaker_still_stops`
+  - `test_commands.py::test_a_pause_or_a_stop_that_waits_behind_a_next_keeps_the_start_of_its_track`
 
 ### BUSY-18 · A play while a paused speaker starts a Next plays the track of that Next
 
@@ -1569,6 +1574,29 @@ position for the last one, and is not unpaused on the track before it.
 
 - End-to-end: **yes**. Send the play within a second of the Next.
 - Proven by: `test_commands.py::test_a_play_while_a_paused_speaker_starts_a_next_plays_that_track`
+
+### BUSY-19 · The queue follows its speaker again when nothing plays the track of a Next
+
+Den plays and takes a few seconds to start a track. The user presses Next and, before its track
+plays, sends something that ends that Next without playing the queue on. A position past the end of
+the track is refused: Den plays its first track on, the queue shows that track, and a pause at Den
+itself shows on the queue as well. The same holds for a stop that fails, as another command keeps
+Den busy for two minutes. An input that is selected on Den plays, and the queue is idle.
+
+- End-to-end: **yes** for the refused position. The input needs a player that has one.
+- Proven by:
+  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_refused_seek_behind_a_next`
+  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_stop_that_fails_as_busy`
+  - `test_commands.py::test_an_input_selected_right_after_a_next_ends_that_next`
+
+### BUSY-20 · A clear while Den starts a track leaves nothing to play
+
+Den plays or is stopped, and takes a few seconds to start a track. The user presses Next, or plays
+another track of the queue, and clears the queue before that track plays. Den is stopped, the queue
+is empty and shows no track, and tracks that are added after that do not start by themselves.
+
+- End-to-end: **yes**. Send the clear within a second of the Next.
+- Proven by: `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
 
 ## What a stopped player keeps for a moment
 
@@ -2529,14 +2557,15 @@ start-up time run in the same way.
 
 As in GROUP-40: Downstairs does not play, and a next has switched Den's plug on and waits. The
 user stops Downstairs, pauses it or powers it off: nothing starts, also not when Den has started
-up. Den's plug stays on, and the server logs nothing above the debug level for it. A play after the
-stop or the pause starts the track of the next from its beginning. A seek or a
-skip that waits is ended by a stop the same way and fails as called off; a skip that was called
-off does not add to a later one.
+up. Den's plug stays on, and the server logs nothing above the debug level for it. A play after
+that starts the track of the next from its beginning. A clear of the queue calls the next off as
+well: tracks added after it do not start by themselves. A seek or a skip that waits is ended by a
+stop the same way and fails as called off; a skip that was called off does not add to a later one.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by:
   - `test_group_power_on.py::test_a_stop_during_the_wait_of_a_next_starts_nothing`
+  - `test_group_power_on.py::test_a_clear_during_the_wait_of_a_next_starts_nothing`
   - `test_group_power_on.py::test_a_stop_during_the_wait_of_a_seek_ends_the_seek_and_starts_nothing`
 
 ### GROUP-43 · A start during the wait of a next takes the place of that next

@@ -322,9 +322,8 @@ for it the same way. The queue's own pause and clear take no lock: they act at o
 play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
 for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
 previous that still starts its item gives the lock up for a stop, a pause or a further step (see
-below). The lookup
-of what a play request plays (a big artist, playlist or folder fetched through a throttled provider
-can take minutes) runs under that lock, so it has a deadline of its own
+below). The lookup of what a play request plays (a big artist, playlist or folder fetched through a
+throttled provider can take minutes) runs under that lock, so it has a deadline of its own
 (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
 running command does not count. When it runs out the request fails and releases the lock, and that
 of the group holding the player, before it has changed the queue, so the queue keeps its items,
@@ -350,12 +349,18 @@ A step on its own also plays that item at once. One that follows another step wi
 its player's updates until the item plays.
 
 A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
-before it, rather than wait for a slow player to get through it. A stop and a pause call the step
-off, also while its item starts: the queue halts at the start of that item, and as its player still
-plays the item before it, or nothing, such a pause is always a stop that stands in for one. Only a
-start on a player that reports to be idle is waited for first, as a stop could pass it by. Media
-that starts to play, a play and a seek take the place of a step: they cancel it and act on the item
-it moved to. Media that is only enqueued (*add*, *next*, *replace next*) leaves it in place.
+before it, rather than wait for a slow player to get through it. A stop and a pause drop the step,
+also while its item starts: the queue halts at the start of that item, and as its player still plays
+the item before it, or nothing, such a pause is always a stop that stands in for one. The queue
+ignores its player's updates until the player has stopped, for at most `PLAYBACK_STOP_TIMEOUT`
+seconds, or it would go back to the item before it. A player that was sent an item (`start_sent_at`)
+but reports to be idle is stopped once it reports to play that item, or after
+`PLAYBACK_START_TIMEOUT` seconds, as a stop would pass it by before that. Media that starts to play,
+a play, a seek and another source take the place of a step (`_in_place_of_step`): they drop it, and
+a play and a seek act on the item it moved to. The queue stays in the transition to that item until
+one of them starts something. When none does, as for a seek that is refused, the queue follows its
+player again. Media that is only enqueued (*add*, *next*, *replace next*) leaves a step in place,
+and a clear stops the queue, also when it is idle and only about to play the item of a step.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue

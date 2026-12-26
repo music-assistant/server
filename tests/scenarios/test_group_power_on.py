@@ -1121,8 +1121,6 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     assert queue.current_index == 1
     assert plug.commands == [True]
 
-    if call_off == "power off":
-        return
     play = await scenario.command(players.cmd_play(group_id))
     await scenario.advance(5)
     await play
@@ -1131,6 +1129,38 @@ async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     assert queue.current_item.streamdetails is not None
     assert queue.current_item.streamdetails.seek_position == 0
     await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+async def test_a_clear_during_the_wait_of_a_next_starts_nothing(
+    scenario: Scenario, group: str
+) -> None:
+    """
+    A clear ends the wait of a next for the members of a group, also on a stopped group.
+
+    The group played on Kitchen and Office, without Den, and is stopped. A next switches
+    Den's plug on and waits. The user clears the queue and adds two other tracks to it: they
+    do not start by themselves once Den has started up.
+    """
+    group_id, speakers, _player_ids, plug = await _playing_without_den(scenario, group)
+    queues = scenario.mass.player_queues
+    await _stop(scenario, group_id)
+    for speaker in speakers:
+        speaker.commands.clear()
+    await queues.next(group_id)
+    await scenario.advance(2)
+    assert plug.commands == [True]
+
+    queues.clear(group_id)
+    await queues.play_media(group_id, [THIRD_TRACK_URI, OTHER_TRACK_URI], QueueOption.ADD)
+    await _come_back(scenario, speakers[2])
+    await scenario.advance(5)
+
+    assert [_starts(speaker) for speaker in speakers] == [0, 0, 0]
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    queue = scenario.queue(group_id)
+    assert queue is not None
+    assert (queue.items, queue.current_index) == (2, 0)
 
 
 @pytest.mark.parametrize("group", ["fixed sync group", "universal group"])

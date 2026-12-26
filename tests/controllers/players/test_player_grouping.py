@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, contextmanager
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,7 +47,7 @@ from tests.common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Iterator
 
     from music_assistant import MusicAssistant
     from music_assistant.models.player import Player
@@ -567,8 +567,10 @@ class _PlayingQueues(UnlinkedQueueIds):
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 
