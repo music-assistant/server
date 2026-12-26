@@ -173,6 +173,16 @@ class PlaybackQuirk(Enum):
     REQUIRES_ZERO_WAV_DATA_SIZE = "requires_zero_wav_data_size"
     """The player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
 
+    READS_STREAMS_IN_BLOCKS = "reads_streams_in_blocks"
+    """
+    The player may read a stream without a length in blocks.
+
+    Such a player reads a stream as it reads a file: with Range requests that name both
+    ends of a part. Such a request for a live source or a radio station is answered with
+    that part of one stream, which declares a length. Every other request is answered as
+    for any player.
+    """
+
 
 # the deprecated properties of a protocol that a quirk stands for
 _DEPRECATED_QUIRK_PROPERTIES = {
@@ -451,18 +461,6 @@ class PlayerProtocol(ABC):
         with its length (see `deliveries_for`) then goes to `seek`, with the position in it,
         instead of starting a new playback at the position. Override this for a player whose
         `seek` moves within such an item, with what the device reports about what it plays now.
-        """
-        return False
-
-    @property
-    def reads_streams_in_blocks(self) -> bool:
-        """
-        Return if a player of this protocol may read a stream without a length in blocks.
-
-        Such a player reads a stream as it reads a file: with Range requests that name both
-        ends of a part. For a protocol that sets this, such a request for a live source or a
-        radio station is answered with that part of one stream, which declares a length it
-        never reaches. Every other request is answered as for any player.
         """
         return False
 

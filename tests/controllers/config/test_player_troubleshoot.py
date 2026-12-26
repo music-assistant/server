@@ -1070,6 +1070,17 @@ async def test_a_player_without_delivery_options_goes_right_to_the_report(
     assert step.step_id == REPORT_STEP_ID
 
 
+def test_every_delivery_option_has_a_label_and_a_description() -> None:
+    """Each quirk a user can try is offered with a label and with what it does."""
+    strings = build_translations_source()
+    entry = f"core.config.config_entries.{CONF_DELIVERY_OPTIONS}"
+
+    for quirk in PlaybackQuirk:
+        assert strings[f"{entry}.options.{quirk.value}"]
+        description = strings[f"{entry}.option_descriptions.{quirk.value}"]
+        assert description.startswith(f"{quirk.value}: ")
+
+
 async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) -> None:
     """The form shows the quirks in effect; what is submitted counts at once, for this run only."""
     _, protocol = _attach_player(mass, _FileProtocol)

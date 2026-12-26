@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from bisect import bisect_right
 from collections import deque
 from contextlib import aclosing, suppress
 from functools import partial
+from operator import itemgetter
 from typing import TYPE_CHECKING, Final
 
 from aiohttp import web
@@ -21,6 +23,7 @@ from music_assistant_models.enums import ContentType
 from music_assistant.controllers.streams.constants import DECLARED_STREAM_LENGTH_SECONDS
 from music_assistant.controllers.streams.file_stream import is_connected
 from music_assistant.helpers.audio import calculate_content_length, wave_header_size
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     import logging
@@ -62,9 +65,12 @@ def asked_block(request: web.Request, player: PlayerProtocol) -> range | None:
     :param player: The protocol that renders the stream for the player that fetches it.
     :return: The bytes asked for, or None for a request that is answered as for any player:
         one without a Range or with one that is open at either end, a probe, and every
-        request of a protocol that does not read streams in blocks.
+        request of a player without `PlaybackQuirk.READS_STREAMS_IN_BLOCKS`.
     """
-    if request.method != "GET" or not player.reads_streams_in_blocks:
+    if (
+        request.method != "GET"
+        or PlaybackQuirk.READS_STREAMS_IN_BLOCKS not in player.playback_quirks
+    ):
         return None
     match = _BLOCK_RANGE.fullmatch(request.headers.get("Range", "").strip())
     if match is None or int(match[2]) < int(match[1]):
@@ -213,8 +219,8 @@ class BlockStream:
         self._window_bytes = window_bytes
         self._idle_timeout = idle_timeout
         self._loop = asyncio.get_running_loop()
-        # the bytes kept, which end at the offset the encode wrote up to
-        self._chunks: deque[bytes] = deque()
+        # the bytes kept, each chunk with the offset it ends at: up to what the encode wrote
+        self._chunks: deque[tuple[int, bytes]] = deque()
         self._kept_from = 0
         self._written = 0
         self._readers = 0
@@ -334,12 +340,10 @@ class BlockStream:
         try:
             async with aclosing(encoded):
                 async for chunk in encoded:
-                    self._chunks.append(chunk)
                     self._written += len(chunk)
-                    while (
-                        self._written - self._kept_from - len(self._chunks[0]) >= self._window_bytes
-                    ):
-                        self._kept_from += len(self._chunks.popleft())
+                    self._chunks.append((self._written, chunk))
+                    while self._chunks[0][0] <= self._written - self._window_bytes:
+                        self._kept_from = self._chunks.popleft()[0]
                     self._notify()
         except Exception:
             # the player gets the end of the stream, as with any other end of its audio
@@ -356,13 +360,13 @@ class BlockStream:
         :param stop: Offset to stop at.
         :return: The bytes, none when the position is not kept.
         """
-        offset = self._written
-        # a player mostly reads what was written last
-        for chunk in reversed(self._chunks):
-            offset -= len(chunk)
-            if offset <= position:
-                return chunk[position - offset : stop - offset]
-        return b""
+        if not self._kept_from <= position < self._written:
+            return b""
+        # looked up, as a scan of the window for every chunk holds the event loop when a
+        # player reads far behind the encode
+        end, chunk = self._chunks[bisect_right(self._chunks, position, key=itemgetter(0))]
+        start = end - len(chunk)
+        return chunk[position - start : stop - start]
 
     async def _wait_for_change(self) -> None:
         """Wait until the stream changes, at most a moment."""

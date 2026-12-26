@@ -125,7 +125,8 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def default_playback_quirks(self) -> set[PlaybackQuirk]:
         """Return the quirks of the renderer in how it wants its audio delivered."""
-        quirks = {PlaybackQuirk.FETCHES_FILES}
+        # some renderers read every url as a file, in parts of a fixed size
+        quirks = {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.READS_STREAMS_IN_BLOCKS}
         if self.device is None:
             return quirks
         # most renderers take a file that ends early as the end of the track and play on
@@ -141,12 +142,6 @@ class DLNAPlayer(PlayerProtocol):
     def can_seek_in_file(self) -> bool:
         """Return whether the renderer offers a seek in what it plays now."""
         return self.device is not None and self.device.can_seek_rel_time
-
-    @property
-    def reads_streams_in_blocks(self) -> bool:
-        """Return whether the renderer may read a stream without a length in blocks."""
-        # some renderers read every url as a file, in parts of a fixed size
-        return True
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

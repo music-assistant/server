@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.block_stream import (
     serve_block,
 )
 from music_assistant.helpers.audio import create_streaming_wave_header
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import Download, always_connected
 
 if TYPE_CHECKING:
@@ -147,7 +148,9 @@ def _player(*, reads_in_blocks: bool) -> MagicMock:
 
     :param reads_in_blocks: Whether a player of the protocol may read a stream in blocks.
     """
-    return MagicMock(reads_streams_in_blocks=reads_in_blocks)
+    return MagicMock(
+        playback_quirks={PlaybackQuirk.READS_STREAMS_IN_BLOCKS} if reads_in_blocks else set()
+    )
 
 
 @pytest.mark.parametrize(
@@ -333,7 +336,7 @@ async def test_the_bytes_kept_stay_within_the_window() -> None:
     for written in range(5_000, 200_001, 5_000):
         encode.write(written, chunk_size=700)
         await asyncio.sleep(0.1)
-        kept = sum(len(chunk) for chunk in blocks._chunks)
+        kept = sum(len(chunk) for _end, chunk in blocks._chunks)
         assert kept == len(blocks.window)
         assert min(written, 10_000) <= kept < 10_000 + 700
         assert await _read(blocks, written - kept, written) == AUDIO[written - kept : written]

@@ -23,6 +23,14 @@ def test_a_renderer_needs_no_content_length() -> None:
     assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks
 
 
+def test_a_renderer_may_read_a_stream_in_blocks() -> None:
+    """A renderer that asks for a part of a station or a live source gets that part."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+    player.device = None
+
+    assert PlaybackQuirk.READS_STREAMS_IN_BLOCKS in player.declared_playback_quirks
+
+
 def test_a_renderer_defaults_to_lossless_uncompressed() -> None:
     """A renderer the user picked no playback quality for is streamed lossless, uncompressed."""
     player = DLNAPlayer.__new__(DLNAPlayer)

@@ -27,6 +27,7 @@ from music_assistant.controllers.streams.block_stream import IDLE_TIMEOUT
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.common import pass_live_dsp_through
 from tests.controllers.streams.route_rig import Download
 from tests.controllers.streams.test_audio_source_route import (
@@ -184,8 +185,7 @@ def _live_source_rig(
     session.streamdetails = MagicMock()
     ctrl, provider, player, _store = _controller(session)
     player.display_name = "Renderer"
-    player.reads_streams_in_blocks = True
-    player.requires_content_length = False
+    player.playback_quirks = {PlaybackQuirk.READS_STREAMS_IN_BLOCKS}
     player.live_stream_head_start.return_value = None
     player.group_members = []
     ctrl.audio = MagicMock()
@@ -283,7 +283,7 @@ def _radio_rig(
     queue_data = ctrl.mass.player_queues.queue_data.return_value
     ctrl.mass.player_queues.queue_data_or_none.return_value = queue_data
     player = ctrl.mass.players.get_output_protocol.return_value
-    player.reads_streams_in_blocks = True
+    player.playback_quirks = {PlaybackQuirk.READS_STREAMS_IN_BLOCKS}
     encoder = _Encoder(endless=True)
     monkeypatch.setattr(
         "music_assistant.controllers.streams.controller.get_ffmpeg_stream", encoder.run
@@ -479,7 +479,7 @@ async def test_any_other_request_for_a_live_source_gets_a_stream_of_its_own(
 ) -> None:
     """Every such request selects the source and is answered with the stream from its start."""
     ctrl, provider, player, session, encoder = _live_source_rig(monkeypatch, endless=False)
-    player.reads_streams_in_blocks = reads_in_blocks
+    player.playback_quirks = {PlaybackQuirk.READS_STREAMS_IN_BLOCKS} if reads_in_blocks else set()
 
     for _ in range(2):
         resp, body = await _fetch_source(ctrl, session, byte_range)
@@ -583,7 +583,7 @@ async def test_any_other_request_for_a_queue_item_gets_a_stream_of_its_own(
 ) -> None:
     """Every such request starts an encode and is answered with the stream from its start."""
     ctrl, player, encoder = _radio_rig(monkeypatch)
-    player.reads_streams_in_blocks = reads_in_blocks
+    player.playback_quirks = {PlaybackQuirk.READS_STREAMS_IN_BLOCKS} if reads_in_blocks else set()
     ctrl.mass.player_queues.get_item.return_value.streamdetails.media_type = media_type
 
     for _ in range(2):
@@ -609,7 +609,8 @@ async def test_the_wav_header_of_a_live_source_read_in_blocks_declares_the_size_
     """The header says what the stream says over HTTP, so a player that reads a file finds one."""
     declared = WAV_DECLARED_SIZES[bit_depth]
     ctrl, player, session, encoder = _wav_live_source_rig(monkeypatch, bit_depth, filter_params)
-    player.requires_zero_wav_data_size = asks_zero_size
+    if asks_zero_size:
+        player.playback_quirks.add(PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE)
 
     resp, body = await _fetch_source(ctrl, session, "bytes=0-127999", wanted=128_000, fmt="wav")
 
@@ -640,7 +641,8 @@ async def test_the_wav_header_of_a_station_read_in_blocks_declares_the_size_of_i
     """The header says what the stream says over HTTP, so a player that reads a file finds one."""
     declared = WAV_DECLARED_SIZES[bit_depth]
     ctrl, player, encoder = _radio_rig(monkeypatch, _wav_format(bit_depth))
-    player.requires_zero_wav_data_size = asks_zero_size
+    if asks_zero_size:
+        player.playback_quirks.add(PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE)
     _encode_for_real(monkeypatch, encoder)
 
     resp, body = await _fetch_station(ctrl, "bytes=0-127999", wanted=128_000, fmt="wav")
@@ -682,7 +684,8 @@ async def test_the_wav_header_of_a_live_source_outside_blocks_declares_no_size(
 ) -> None:
     """A WAV stream that is not read in blocks has no length, said the way its player takes it."""
     ctrl, player, session, _encoder = _wav_live_source_rig(monkeypatch, 16, [])
-    player.requires_zero_wav_data_size = asks_zero_size
+    if asks_zero_size:
+        player.playback_quirks.add(PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE)
 
     resp, body = await _fetch_source(ctrl, session, None, wanted=128_000, fmt="wav")
 
@@ -696,7 +699,8 @@ async def test_the_wav_header_of_a_station_outside_blocks_declares_no_size(
 ) -> None:
     """A WAV stream that is not read in blocks has no length, said the way its player takes it."""
     ctrl, player, encoder = _radio_rig(monkeypatch, WAV_FORMAT)
-    player.requires_zero_wav_data_size = asks_zero_size
+    if asks_zero_size:
+        player.playback_quirks.add(PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE)
     _encode_for_real(monkeypatch, encoder)
 
     resp, body = await _fetch_station(ctrl, None, wanted=128_000, fmt="wav")
