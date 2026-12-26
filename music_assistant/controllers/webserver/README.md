@@ -261,10 +261,9 @@ Manages individual WebSocket connections:
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
-   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost, a
-   private network address, the configured base URL and External URL, and the allowlisted Home
-   Assistant and app URLs (see `is_allowed_redirect_url` in
-   [redirect_validation.py](../../helpers/redirect_validation.py)).
+   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
+   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
    `return_url` (`/` when none or an invalid one was given), where the client reads the token
