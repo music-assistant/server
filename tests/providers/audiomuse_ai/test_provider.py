@@ -13,6 +13,7 @@ from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     ProviderUnavailableError,
+    SetupFailedError,
 )
 
 from music_assistant.providers.audiomuse_ai import provider as provider_module
@@ -122,12 +123,44 @@ class TestHandleAsyncInit:
             CONF_BASE_URL: "http://audiomuse:8000",
         }
         client = _mock_client(
-            health=AsyncMock(return_value=True),
+            check_health=AsyncMock(),
             check_auth=AsyncMock(side_effect=LoginFailed("rejected")),
         )
         monkeypatch.setattr(provider_module, "AudioMuseClient", MagicMock(return_value=client))
         with pytest.raises(LoginFailed):
             await prov.handle_async_init()
+
+    @pytest.mark.parametrize(
+        ("cause", "translation_key"),
+        [
+            (None, "server_unexpected_answer"),
+            (TimeoutError(), SetupFailedError.translation_key),
+        ],
+    )
+    async def test_failed_health_check_tells_a_wrong_server_from_no_server(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        cause: Exception | None,
+        translation_key: str,
+    ) -> None:
+        """A wrong answer has a text of its own, a failed request is left to the setup."""
+        prov = _provider()
+        prov._client = None
+        cast("Any", prov.mass.config.get).return_value = {
+            CONF_MEDIA_PROVIDER: MEDIA_PROVIDER,
+            CONF_BASE_URL: "http://user:secret-password@audiomuse:8000",
+        }
+        error = AudioMuseError("GET /api/health failed")
+        error.__cause__ = cause
+        client = _mock_client(check_health=AsyncMock(side_effect=error))
+        monkeypatch.setattr(provider_module, "AudioMuseClient", MagicMock(return_value=client))
+        with pytest.raises(SetupFailedError) as exc_info:
+            await prov.handle_async_init()
+        assert exc_info.value.translation_key == translation_key
+        assert exc_info.value.__cause__ is error
+        logged = str(cast("Any", prov.logger).mock_calls)
+        assert ("GET /api/health failed" in logged) == (cause is None)
+        assert "secret-password" not in f"{exc_info.value} {logged}"
 
 
 class TestSeedItemId:

@@ -1517,6 +1517,10 @@
     "host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
     "connection_timeout": "Connection timed out: {0}.",
     "connect_failed": "Failed to connect to {0}.",
+    "server_address_invalid": "Enter the full address, starting with http:// or https://.",
+    "server_not_responding": "Your server did not respond. Check the address and port you entered, and make sure the server is running.",
+    "server_secure_connection_failed": "Could not open a secure connection to your server. If it only serves plain http, use an http:// address.",
+    "server_unexpected_answer": "Your server gave an unexpected answer. Check the address and port you entered.",
     "mount_failed": "Unable to connect to the remote location: {0}",
     "unmount_failed": "The previous connection to the remote location could not be closed: {0}",
     "user_not_found": "The user {0} could not be found."
