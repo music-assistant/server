@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ProviderFeature, TaskStatus
 from music_assistant_models.errors import (
+    InsufficientPermissions,
     InvalidDataError,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
@@ -114,6 +115,20 @@ async def test_a_song_removed_twice_spares_its_other_entry(mass: MusicAssistant)
         provider.resume_edit.set()
         await _settled(task)
     assert provider.track_ids == ["t2", "t1"]
+
+
+async def test_a_removal_that_waited_takes_the_picked_entry_of_a_song(mass: MusicAssistant) -> None:
+    """Of a song that is in the playlist twice, the entry goes that was picked before the shift."""
+    provider = _SlowPlaylistProvider(mass, ["x", "y", "a", "b", "a"])
+    with _with_provider(mass, provider):
+        playlist = await _library_playlist(mass)
+        remove = mass.music.playlists.remove_playlist_tracks
+        task = await remove(playlist.item_id, (1, 2), _uris("x", "y"))
+        await _wait_for(lambda: provider.removals == [(1, 2)])
+        await remove(playlist.item_id, (3,), _uris("a"))
+        provider.resume_edit.set()
+        await _settled(task)
+    assert provider.track_ids == ["b", "a"]
 
 
 async def test_a_song_that_moved_is_removed_where_it_is_now(mass: MusicAssistant) -> None:
@@ -246,6 +261,41 @@ async def test_a_removal_by_position_alone_does_not_wait(mass: MusicAssistant) -
         provider.resume_edit.set()
         await _settled(task)
     assert provider.track_ids == ["t1", "t3"]
+
+
+async def test_the_order_holds_while_a_position_is_looked_up(mass: MusicAssistant) -> None:
+    """A removal by position takes the song listed there, as no move gets in between."""
+    provider = _SlowPlaylistProvider(mass, ["t1", "t2", "t3"])
+    provider.resume_edit.set()
+    provider.gate.clear()
+    with _with_provider(mass, provider):
+        playlist = await _library_playlist(mass)
+        playlists = mass.music.playlists
+        removal = asyncio.create_task(playlists.remove_playlist_tracks(playlist.item_id, (3,)))
+        await _wait_for(lambda: provider.pages_fetched > 0)
+        with pytest.raises(ResourceBusyError):
+            await playlists.move_playlist_track(playlist.item_id, 1, 3)
+        provider.gate.set()
+        await _settled(await removal)
+    assert provider.track_ids == ["t1", "t2"]
+
+
+async def test_the_account_is_checked_when_the_removal_gets_its_turn(mass: MusicAssistant) -> None:
+    """A removal is refused once the account lost its rights while the removal waited."""
+    provider = _SlowPlaylistProvider(mass, ["t1", "t2"])
+    playlists = mass.music.playlists
+    with (
+        _with_provider(mass, provider),
+        patch.object(playlists, "_task_user", AsyncMock(return_value=None)) as task_user,
+    ):
+        playlist = await _library_playlist(mass)
+        async with playlists._order_locks[playlist.item_id]:
+            task = await playlists.remove_playlist_tracks(playlist.item_id, (1,), _uris("t1"))
+            await _wait_for(lambda: task.status is TaskStatus.RUNNING)
+            task_user.side_effect = InsufficientPermissions("the account was disabled")
+        await _settled(task)
+    assert task.status is TaskStatus.FAILED
+    assert provider.removals == []
 
 
 async def test_uris_that_do_not_match_the_positions_are_refused(mass: MusicAssistant) -> None:

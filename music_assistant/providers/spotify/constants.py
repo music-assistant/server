@@ -130,3 +130,6 @@ PLAYLIST_ITEM_TYPES = "track,episode"
 
 # Most items Spotify returns per request for a playlist
 PLAYLIST_PAGE_SIZE = 50
+
+# Most items Spotify accepts per request to remove them from a playlist
+PLAYLIST_REMOVE_LIMIT = 100

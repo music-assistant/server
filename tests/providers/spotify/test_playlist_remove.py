@@ -46,8 +46,17 @@ def _make_provider(items: list[dict[str, Any]]) -> tuple[SpotifyProvider, MagicM
 
 def _removed_uris(request: MagicMock) -> list[str]:
     """Return the uris the one removal request named."""
-    (removal,) = [call for call in request.call_args_list if call.args[0] == "DELETE"]
-    return [item["uri"] for item in removal.kwargs["json"]["items"]]
+    (removed,) = _removals(request)
+    return removed
+
+
+def _removals(request: MagicMock) -> list[list[str]]:
+    """Return the uris that each removal request named."""
+    return [
+        [item["uri"] for item in call.kwargs["json"]["items"]]
+        for call in request.call_args_list
+        if call.args[0] == "DELETE"
+    ]
 
 
 async def test_removes_the_track_the_playlist_holds() -> None:
@@ -78,3 +87,15 @@ async def test_looks_up_positions_close_to_each_other_in_one_request() -> None:
         if call.args[0] == "GET"
     ]
     assert lookups == [(10, 50), (119, 1)]
+
+
+async def test_removes_a_long_selection_in_the_portions_spotify_accepts() -> None:
+    """All positions are looked up first, then removed at most 100 per request."""
+    provider, request = _make_provider([{"id": f"t{number}"} for number in range(1, 131)])
+    await provider.remove_playlist_tracks(PLAYLIST_ID, tuple(range(1, 121)))
+    assert _removals(request) == [
+        [f"spotify:track:t{number}" for number in range(1, 101)],
+        [f"spotify:track:t{number}" for number in range(101, 121)],
+    ]
+    methods = [call.args[0] for call in request.call_args_list]
+    assert methods == ["GET"] * 3 + ["DELETE"] * 2

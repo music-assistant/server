@@ -419,10 +419,11 @@ async def test_an_add_after_a_removal_does_not_join_a_read_from_before_it(
         playlist = await _library_playlist(mass)
         await _remove(mass, playlist, 2, "t2")
         add = asyncio.create_task(_add(mass, playlist, "t2"))
-        # let the add scan the playlist before the listing gets its first page
-        await asyncio.wait({add}, timeout=0.5)
+        # the add is done before the listing gets its first page
+        await asyncio.wait_for(asyncio.shield(add), timeout=5)
+        assert not listings[0].done()
         listing_gate.set()
-        await asyncio.gather(*listings, add)
+        await listings[0]
     assert provider.track_ids == ["t1", "t3", "t2"]
 
 

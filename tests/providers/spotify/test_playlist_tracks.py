@@ -836,3 +836,32 @@ async def test_an_edit_shows_while_spotify_returns_the_old_snapshot_id(edit: str
     else:
         await harness.provider.move_playlist_track(PLAYLIST_ID, 1, 3)
         assert await listed() == ["b", "c", "a"]
+
+
+async def test_a_page_from_before_an_edit_is_not_listed_after_it() -> None:
+    """A page requested before an edit is not kept for the listings after it."""
+    harness = _make_provider()
+    playlist = ["a", "b", "c"]
+    requested, resume = asyncio.Event(), asyncio.Event()
+
+    async def get_data(endpoint: str, **_kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            # the snapshot id lags behind the edit
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        page = {
+            "total": len(playlist),
+            "items": [{"item": _spotify_track(track_id)} for track_id in playlist],
+        }
+        requested.set()
+        await resume.wait()
+        return page
+
+    _use_real_page_cache(harness, get_data)
+    before = asyncio.create_task(harness.provider.get_playlist_tracks(PLAYLIST_ID))
+    await requested.wait()
+    playlist.remove("a")
+    await harness.provider.forget_playlist_tracks(PLAYLIST_ID)
+    resume.set()
+    assert [track.item_id for track in await before] == ["a", "b", "c"]
+    after = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    assert [track.item_id for track in after] == ["b", "c"]

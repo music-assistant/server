@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, cast
 
@@ -120,6 +121,7 @@ from .constants import (
     PLAYING_ELSEWHERE_TIMEOUT,
     PLAYLIST_ITEM_TYPES,
     PLAYLIST_PAGE_SIZE,
+    PLAYLIST_REMOVE_LIMIT,
     SOLOIST_DATA_DIR_NAME,
     SOLOIST_DEVICE_NAME,
 )
@@ -150,6 +152,8 @@ class _PlaylistPaginationState:
 
     lock: asyncio.Lock
     snapshot: dict[str, Any] | None = None
+    # how often Music Assistant changed the playlist
+    edits: int = 0
 
 
 class SpotifyProvider(MusicProvider):
@@ -1211,12 +1215,15 @@ class SpotifyProvider(MusicProvider):
                     continue
                 item_type = "episode" if item_data.get("type") == "episode" else "track"
                 track_uris.append({"uri": f"spotify:{item_type}:{item_data['id']}"})
-        await self._delete_data(endpoint, data={"items": track_uris})
+        for batch in batched(track_uris, PLAYLIST_REMOVE_LIMIT, strict=False):
+            await self._delete_data(endpoint, data={"items": list(batch)})
 
     async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
         """Drop the kept pages of a playlist, so the next read fetches them anew."""
         # Spotify still hands out the old snapshot id up to a minute after an edit, so that id
         # does not tell that the pages kept under it are outdated
+        if state := self._playlist_pagination_states.get(prov_playlist_id):
+            state.edits += 1
         await self.mass.cache.delete_prefix(
             f"playlists/{prov_playlist_id}/items.", provider=self.instance_id
         )
@@ -2018,6 +2025,10 @@ class SpotifyProvider(MusicProvider):
                 meta = await self._get_playlist_snapshot(
                     prov_playlist_id, use_global_session=use_global_session
                 )
+                if state.edits:
+                    # a page requested before an edit can come in after it, while Spotify still
+                    # hands out the old snapshot id
+                    meta = {**meta, "checksum": f"{meta['checksum']}.{state.edits}"}
             state.snapshot = meta
             return meta
 

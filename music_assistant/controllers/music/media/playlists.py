@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, nullcontext
@@ -556,8 +556,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         playlist = await self._get_editable_library_item(db_playlist_id)
         if uris is None:
             # positions alone only hold while nothing else changes the order
-            self._ensure_order_idle(playlist)
-            uris = await self._uris_at_positions(playlist, positions_to_remove)
+            async with self._moving_order(playlist):
+                uris = await self._uris_at_positions(playlist, positions_to_remove)
         elif len(uris) != len(positions_to_remove):
             msg = "Pass one uri for each playlist position"
             raise InvalidDataError(msg)
@@ -2443,11 +2443,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
             Items added while the task runs are removed too; those handled are taken out.
         :param user_id: Id of the user that asked for the removal, None for an internal caller.
         """
-        set_current_user(await self._task_user(user_id))
         # the user is waiting for this, unlike for most other work done in a task
         with request_priority(RequestPriority.NORMAL):
             while items:
                 async with self._order_locks[db_playlist_id]:
+                    # the account may have changed while the removal waited its turn
+                    set_current_user(await self._task_user(user_id))
                     await self._remove_listed_items(db_playlist_id, items)
 
     async def _remove_listed_items(self, db_playlist_id: str, items: set[tuple[int, str]]) -> None:
@@ -2455,7 +2456,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Remove the given items from a playlist, and take them out of the set once that is done.
 
         :param db_playlist_id: Library playlist id.
-        :param items: The position and uri of each item to remove, as listed for the user.
+        :param items: The position and uri of each item to remove, as listed for the user. One
+            added while the removal runs stays in the set, at its position after the removal.
         """
         # the task may run well after it was queued, so the right to edit is checked again
         playlist = await self._get_editable_library_item(db_playlist_id)
@@ -2484,7 +2486,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
         finally:
             # a removal that fails or is cancelled part way can leave some of the items removed
             await self._after_tracks_change(playlist, provider, playlist_prov_item_id)
-        items.difference_update(wanted)
+        # what was added in the meantime was listed with the items that are gone now still in it
+        gone = sorted(position for position, _ in wanted)
+        added = items - wanted
+        items.clear()
+        items.update((position - bisect_left(gone, position), uri) for position, uri in added)
 
     @staticmethod
     def _current_positions(
@@ -2605,9 +2611,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
     @asynccontextmanager
     async def _moving_order(self, playlist: Playlist) -> AsyncGenerator[None]:
         """
-        Hold the playlist for a move: until it is done other moves are refused and removals wait.
+        Hold the order of a playlist: until it is let go moves are refused and removals wait.
 
-        :param playlist: Library playlist about to be moved.
+        :param playlist: Library playlist whose order has to stay as it is.
         :raises ResourceBusyError: A move or removal of the playlist is still in progress.
         """
         self._ensure_order_idle(playlist)
