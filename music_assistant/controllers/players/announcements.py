@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from math import ceil
@@ -70,7 +70,7 @@ from .constants import PlayerLockPurpose, SwitchedOffAction
 from .helpers import AnnounceData, handle_player_command
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import AsyncIterator, Iterator, Sequence
 
     from music_assistant.controllers.streams.announcements import AnnouncementRender
 
@@ -212,7 +212,10 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # member's own (see get_group_and_player_lock). A spoken message is rendered
             # under the lock as well, which keeps announcements to one player in the order
             # requested.
-            async with self.get_group_and_player_lock(player.player_id):
+            async with (
+                self._announcement_locks(player),
+                self.get_group_and_player_lock(player.player_id),
+            ):
                 if announce_data is None:
                     announce_data = await build_announce_data()
                 await self._run_announcement(
@@ -424,8 +427,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 else:
                     return True
             # use fallback/default implementation. The other group or leader that its members
-            # play with is locked up front: after the clip, the restore could find it held by an
-            # announcement to that group, which waits for one of these members in turn
+            # play with is held as well, so a stop of that one during the clip comes after its
+            # music plays again, and is not undone by it
             async with (
                 self.get_playback_locks(player.player_id, *owner_ids)
                 if (owner_ids := self._other_owner_ids(player))
@@ -1091,6 +1094,24 @@ class AnnouncementsMixin(_PlayerControllerBase):
                         volume_player, volume_level, restore_point.volumes, restore_point.muted
                     )
                 )
+
+    @asynccontextmanager
+    async def _announcement_locks(self, player: Player) -> AsyncIterator[None]:
+        """
+        Wait for other announcements on a player or its members, and hold off later ones.
+
+        Enter it before taking any playback lock.
+
+        :param player: The player the announcement is played on.
+        """
+        player_ids = {player.player_id, *(x.player_id for x in self.iter_group_members(player))}
+        async with AsyncExitStack() as stack:
+            # in a fixed order, so two announcements never wait for each other
+            for player_id in sorted(player_ids):
+                await stack.enter_async_context(
+                    self.get_player_lock(player_id, PlayerLockPurpose.ANNOUNCEMENT)
+                )
+            yield
 
     def _other_owner_ids(self, player: Player) -> set[str]:
         """

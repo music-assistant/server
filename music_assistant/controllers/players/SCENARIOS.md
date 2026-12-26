@@ -2827,15 +2827,25 @@ also plays on when it is a universal group whose third member was stopped on the
   - `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
   - `test_announcements.py::test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_still_play`
 
-### GROUP-106 · Overlapping announcements to two groups that share a member play after each other
+### GROUP-106 · Announcements to two groups that share a member play after each other
 
-Upstairs, a sync group of Office and Den, plays. Downstairs, a group of Kitchen and Office, plays
-nothing. An announcement is sent to one of them, and a second later to the other. Each group plays
-it, one after the other, and Upstairs then plays on.
+Office is a member of Downstairs, with Kitchen, and of Upstairs, with Den. Upstairs plays, or Office
+plays its own music, or nothing plays. An announcement is sent to one of the groups, and at the same
+time or a second later to the other. Office plays both in full, one after the other, and what played
+before then plays on.
 
 - End-to-end: **possible with** three speakers that group on their own protocol and do not announce
   natively, and an automation that announces to two groups.
 - Proven by: `test_announcements.py::test_announcements_to_two_groups_that_share_a_member_play_after_each_other`
+
+### GROUP-107 · A group stopped during an announcement to another group of its member stays stopped
+
+Upstairs, a group of Office and Den, plays. While an announcement plays on the idle group Downstairs,
+of which Office is a member too, Upstairs is stopped. It does not play on after the announcement.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_group_that_is_stopped_during_the_clip_that_interrupts_it_stays_stopped`
 
 ## Multi-channel players in a group
 

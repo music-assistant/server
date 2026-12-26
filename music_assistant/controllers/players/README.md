@@ -1060,7 +1060,7 @@ calls off a registration of it that still waits for the lock.
 
 ### Lock Ordering
 
-Three rules keep two commands from waiting for each other. Check a new lock acquisition against
+Four rules keep two commands from waiting for each other. Check a new lock acquisition against
 them; the cases below are where the code applies them.
 
 1. **The owner before the player.** A group player locks its members from under its own lock
@@ -1081,6 +1081,10 @@ them; the cases below are where the code applies them.
    command on a group player holds that player's volume lock and goes on as the group command,
    which locks each member the same way. Group volume is a purpose of its own because a sync
    leader is a member of its own group.
+4. **The announcement before the playback.** An announcement that does not play in place first
+   takes the announcement lock of its player and of each of its members, in the order of their ids,
+   and only then a playback lock. Announcements that share a speaker so play after each other, and
+   the next one finds the speakers as they were before the first. No other command takes this lock.
 
 A command that locks a member and only then reaches the group, such as a power off that detaches
 the player from its group, takes the group's lock up front.
@@ -1104,9 +1108,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   go of that lock first and then takes the group's and the player's as above.
 - An announcement that a group plays as media holds, besides the lock of that group, the lock of each
   other group or sync leader that its members play with (`get_playback_locks`), from before the clip
-  until all of them play again. An announcement to one of those waits for it this way. The lock of a
-  member that plays something of its own is taken under these, while it is stopped and while it is
-  restored.
+  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
+  of a member that plays something of its own is taken under these, while it is stopped and while it
+  is restored.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a

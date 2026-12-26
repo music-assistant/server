@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -634,20 +636,81 @@ async def test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_
     await _stop(scenario, playing_id)
 
 
+@pytest.mark.parametrize("seconds_apart", [0, 1])
 @pytest.mark.parametrize("first", ["Downstairs", "Upstairs"])
-@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize(
+    ("plays", "dynamic"),
+    [("Upstairs", True), ("Upstairs", False), ("Office", True), ("nothing", False)],
+)
 async def test_announcements_to_two_groups_that_share_a_member_play_after_each_other(
-    scenario: Scenario, dynamic: bool, first: str
+    scenario: Scenario, plays: str, dynamic: bool, first: str, seconds_apart: int
 ) -> None:
     """
-    Overlapping announcements to two groups that share a member both play, and the music after.
+    Announcements to two groups that share a member both play on it in full, and its music after.
 
-    Upstairs, a sync group of Office and Den, plays. An announcement goes to Upstairs and to the
-    idle group Downstairs, of which Office is a member too, one a second after the other. The
-    second plays once the first is over, without each waiting for what the other holds.
+    Office is a member of Downstairs, with Kitchen, and of Upstairs, with Den. Both get an
+    announcement at about the same time, while Upstairs plays, Office plays music of its own or
+    nothing plays. The second clip starts once the first is over, without a long wait.
 
+    :param plays: The player that plays before the announcements.
     :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
     :param first: The group that gets the announcement first.
+    :param seconds_apart: How long after that the other group gets its announcement.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, "sync_group", kitchen_id, office_id)
+    other_id = await _upstairs(scenario, "sync_group", office_id, den_id, dynamic=dynamic)
+    playing_id = {"Upstairs": other_id, "Office": office_id}.get(plays)
+    if playing_id is not None:
+        await scenario.play(playing_id)
+        await scenario.advance(PLAYED_SECONDS)
+
+    if plays == "nothing":
+        # a group that played on none of its members before holds them for a while after its clip
+        scenario.expect_log("still reports synced_to")
+    target_ids = [group_id, other_id] if first == "Downstairs" else [other_id, group_id]
+    clips = []
+    # the clip that plays on Office, every eighth of a second
+    heard: list[str | None] = []
+    # how often each clip was seen playing
+    played: Counter[str | None] = Counter()
+    with _clips_play_out(scenario, None, speakers):
+        for tick in range(160):
+            for target_id, sent_at in zip(target_ids, (0, seconds_apart * 8), strict=True):
+                if tick == sent_at:
+                    announcement = scenario.mass.players.play_announcement(
+                        target_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+                    )
+                    clips.append(await scenario.command(announcement))
+            await scenario.advance(0.125)
+            heard.append(_heard_clip(scenario, office_id))
+            played.update({_heard_clip(scenario, x) for x in (kitchen_id, office_id, den_id)})
+        assert all(clip.done() for clip in clips)
+        await asyncio.gather(*clips)
+
+    clip_urls = [scenario.mass.streams.get_announcement_url(x) for x in target_ids]
+    assert [clip_url for clip_url, _ in groupby(heard) if clip_url] == clip_urls
+    # a clip takes a second
+    assert all(played[clip_url] >= 7 for clip_url in clip_urls)
+    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
+    if playing_id is not None:
+        assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+        assert _state(scenario, playing_id).playback_state == PlaybackState.PLAYING
+        await _stop(scenario, playing_id)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_group_that_is_stopped_during_the_clip_that_interrupts_it_stays_stopped(
+    scenario: Scenario, dynamic: bool
+) -> None:
+    """
+    A group that is stopped during a clip to an idle group of its leader does not play on after it.
+
+    Upstairs, a sync group led by Office, plays, and is interrupted by an announcement to the idle
+    group Downstairs, of which Office is a member too.
+
+    :param dynamic: Whether the members of Upstairs can change; else it has a fixed member list.
     """
     _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
     kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
@@ -656,27 +719,22 @@ async def test_announcements_to_two_groups_that_share_a_member_play_after_each_o
     await scenario.play(playing_id)
     await scenario.advance(PLAYED_SECONDS)
 
-    target_ids = [group_id, playing_id] if first == "Downstairs" else [playing_id, group_id]
     with _clips_play_out(scenario, None, speakers):
-        clips = []
-        for target_id in target_ids:
-            clips.append(
-                await scenario.command(
-                    scenario.mass.players.play_announcement(
-                        target_id, url="http://clip.invalid/announcement.wav", pre_announce=False
-                    )
-                )
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                group_id, url="http://clip.invalid/announcement.wav", pre_announce=False
             )
-            await scenario.advance(1)
+        )
+        await scenario.advance(1)
+        assert _heard_clip(scenario, office_id)
+        stop = await scenario.command(scenario.mass.players.cmd_stop(playing_id))
         await scenario.advance(20)
-        assert all(clip.done() for clip in clips)
-        await asyncio.gather(*clips)
+        assert clip.done()
+        assert stop.done()
+        await asyncio.gather(clip, stop)
 
     for player_id in (playing_id, office_id, den_id):
-        assert _state(scenario, player_id).playback_state == PlaybackState.PLAYING
-    assert _state(scenario, office_id).active_group == playing_id
-    assert _state(scenario, kitchen_id).playback_state == PlaybackState.IDLE
-    await _stop(scenario, playing_id)
+        assert _state(scenario, player_id).playback_state == PlaybackState.IDLE
 
 
 @pytest.mark.parametrize("plays", ["music", "live source"])
@@ -771,6 +829,16 @@ async def _upstairs(
     )
     await scenario.idle()
     return group.player_id
+
+
+def _heard_clip(scenario: Scenario, player_id: str) -> str | None:
+    """Return the url of the announcement a speaker plays right now, None when it plays none."""
+    player = scenario.mass.players.get_player(player_id)
+    leader = scenario.mass.players.get_player(player.synced_to or player_id) if player else None
+    if leader is None or leader.own_protocol is None or leader.playback_state == PlaybackState.IDLE:
+        return None
+    media = leader.own_protocol.current_media
+    return media.uri if media and media.media_type == MediaType.ANNOUNCEMENT else None
 
 
 def _elapsed(scenario: Scenario, player_id: str) -> float:
