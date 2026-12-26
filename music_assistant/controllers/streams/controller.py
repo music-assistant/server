@@ -3231,6 +3231,13 @@ class StreamsController(CoreController):
                 # a part is cut by its place in the stream, which titles framed in would shift
                 {name: value for name, value in plan.headers.items() if name != "icy-metaint"},
                 lambda: queue_data.session_id == session_id,
+                # the station goes on where the stream of it ends: it starts again, live
+                partial(
+                    self.mass.player_queues.restart_lost_flow_stream,
+                    queue.queue_id,
+                    session_id,
+                    queue_item_id=queue_item.queue_item_id,
+                ),
                 self.logger,
             )
             self._block_streams.add(url_player_id, key, blocks)

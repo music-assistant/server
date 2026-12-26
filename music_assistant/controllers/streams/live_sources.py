@@ -848,6 +848,9 @@ class LiveSources:
                         self._audio_source_name(session, player), output_format.output_format_str
                     ),
                     source_stream.owns_session,
+                    lambda: self.mass.create_task(
+                        self._select_read_out_source_again(source_stream, session)
+                    ),
                     self.streams.logger,
                 )
                 self._block_streams.add(url_player_id, key, blocks)
@@ -907,6 +910,24 @@ class LiveSources:
             )
         finally:
             await source_stream.aclose()
+
+    async def _select_read_out_source_again(
+        self, source_stream: AudioSourceStream, session: AudioSourceSession
+    ) -> None:
+        """
+        Select a live source again on its player, which read the stream of it out.
+
+        The source goes on where the stream of it ends. As a play command does for a player
+        that stopped on a live source, and only while the stream still owns its session.
+
+        :param source_stream: The source as selected for the stream that was read out.
+        :param session: The session whose source was streamed.
+        """
+        players = self.mass.players
+        async with players.get_group_and_player_lock(session.player_id):
+            # a command that held or waited for the lock (stop, another source) went first
+            if source_stream.owns_session():
+                await players._handle_select_source(session.player_id, session.active_source)
 
     async def _open_audio_source_for_request(
         self, session: AudioSourceSession, player: PlayerProtocol

@@ -195,6 +195,7 @@ class BlockStream:
         declared_size: int,
         headers: dict[str, str],
         still_wanted: Callable[[], bool],
+        on_read_out: Callable[[], object],
         logger: logging.Logger,
         window_bytes: int = WINDOW_BYTES,
         idle_timeout: float = IDLE_TIMEOUT,
@@ -206,6 +207,8 @@ class BlockStream:
         :param headers: The response headers every part of the stream is answered with.
         :param still_wanted: Reports whether the stream is still wanted, as when the playback
             session it belongs to still plays.
+        :param on_read_out: Called once, when the player read the stream up to the size it
+            declares: it asks for no more, while the source goes on.
         :param logger: Logger for an encode that fails.
         :param window_bytes: The bytes kept behind what the encode wrote last.
         :param idle_timeout: Seconds the stream runs on without a request that reads it.
@@ -215,6 +218,7 @@ class BlockStream:
         self.ended = False
         self._declared_size = declared_size
         self._still_wanted = still_wanted
+        self._on_read_out: Callable[[], object] | None = on_read_out
         self._logger = logger
         self._window_bytes = window_bytes
         self._idle_timeout = idle_timeout
@@ -275,12 +279,16 @@ class BlockStream:
         """
         Return whether a part is a look at the last bytes of the declared size.
 
+        That is a part ahead of what the encode wrote: the last block of a player that read
+        the stream up to there gets its audio.
+
         :param part: The bytes asked for.
         """
         return (
             not self.ended
             and part.stop == self._declared_size
             and 0 < len(part) <= TAIL_PROBE_BYTES
+            and part.start > self._written
         )
 
     async def read(self, part: range, connected: Callable[[], bool]) -> AsyncGenerator[bytes]:
@@ -288,7 +296,8 @@ class BlockStream:
         Yield the bytes of a part of the stream, waiting for those its encode has not written.
 
         The part ends short when the stream ends before it, when the player left, or when its
-        bytes left the window before they were read.
+        bytes left the window before they were read. A part read up to the size the stream
+        declares reports the stream as read out.
 
         :param part: The bytes asked for.
         :param connected: Reports whether the player that asks is still there.
@@ -304,6 +313,13 @@ class BlockStream:
                     return
                 else:
                     await self._wait_for_change()
+            if position == self._declared_size and self._on_read_out is not None:
+                self._logger.info(
+                    "A stream that is read in blocks was read up to the %s bytes it declares",
+                    self._declared_size,
+                )
+                on_read_out, self._on_read_out = self._on_read_out, None
+                on_read_out()
         finally:
             self._readers -= 1
             self._last_read = self._loop.time()

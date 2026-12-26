@@ -6,12 +6,14 @@ bytes 0-127999, then for 127871-127999, then for 0-127999 again, and goes on in 
 128000 bytes. Of a station in WAV it asks for 0-127999 twice and then for 12-127999, behind
 the RIFF header. Such a player gets every part it asks for of one stream, and the header of
 a WAV stream declares the sizes that stream declares. Every other request is answered as
-for any player.
+for any player. A player that read all its stream declares asks for no more: the station or
+the source then starts again.
 """
 
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Self
 from unittest.mock import AsyncMock, MagicMock
@@ -23,6 +25,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import IcyMetadata
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.streams.block_stream import IDLE_TIMEOUT
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.kept_streams import KeptStreams
@@ -72,6 +75,8 @@ FLAC_FORMAT = AudioFormat(
     content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
 )
 FLAC_DECLARED_SIZE = 2_147_468_727
+# a size that a test can read up to: three blocks of the NP30
+SMALL_DECLARED_SIZE = 384_000
 
 
 class _Encoder:
@@ -334,6 +339,39 @@ async def _released(encoder: _Encoder) -> None:
     while encoder.closed < encoder.starts:
         await asyncio.sleep(0.1)
     assert loop.time() - released_at < 1
+
+
+def _declare_a_small_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Let the streams that are read in blocks declare a size that a test can read up to.
+
+    :param monkeypatch: The fixture that stands in for the declared size.
+    """
+    for module in ("controller", "live_sources"):
+        monkeypatch.setattr(
+            f"music_assistant.controllers.streams.{module}.declared_block_stream_size",
+            lambda _output_format: SMALL_DECLARED_SIZE,
+        )
+
+
+def _queue_that_decides_for_real(ctrl: Any) -> MagicMock:
+    """
+    Let the queue of a radio rig decide for real whether it restarts a stream.
+
+    :param ctrl: The streams controller of the rig.
+    :return: The restart of the queue, which is called once the queue decided to restart.
+    """
+    queues = ctrl.mass.player_queues
+    queue_data = queues.queue_data.return_value
+    queue_data.queue.current_item = queue_data.items[0]
+    queues._queue_data = {QUEUE_ID: queue_data}
+    queues.mass = ctrl.mass
+    ctrl.mass.streams = ctrl
+    ctrl.mass.players.get_player.return_value.offline_by_power_control = False
+    for name in ("restart_lost_flow_stream", "_lost_flow_stream_restartable"):
+        setattr(queues, name, partial(getattr(PlayerQueuesController, name), queues))
+    restart: MagicMock = queues._restart_lost_flow_stream
+    return restart
 
 
 def _expected_part(byte_range: str) -> tuple[str, bytes]:
@@ -707,3 +745,172 @@ async def test_the_wav_header_of_a_station_outside_blocks_declares_no_size(
 
     assert resp.status == 200
     assert _wav_header_sizes(body) == (0xFFFFFFFF, 0 if asks_zero_size else 0xFFFFFFFF)
+
+
+async def test_a_station_read_up_to_the_size_it_declares_starts_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that read all its stream declares asks for no more: its queue restarts, once."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    restart = _queue_that_decides_for_real(ctrl)
+
+    # the first block, the look at the end before the player plays, and the block after
+    await _fetch_station(ctrl, "bytes=0-127999", wanted=128_000)
+    _resp, body = await _fetch_station(ctrl, "bytes=383872-383999")
+    assert body == bytes(128)
+    await _fetch_station(ctrl, "bytes=128000-255999", wanted=128_000)
+    restart.assert_not_called()
+
+    resp, body = await _fetch_station(ctrl, "bytes=256000-383999", wanted=128_000)
+
+    restart.assert_called_once_with(
+        QUEUE_ID, SESSION_ID, only_while_playing=False, queue_item_id=ITEM_ID
+    )
+    assert resp.headers["Content-Range"] == f"bytes 256000-383999/{SMALL_DECLARED_SIZE}"
+    assert body == AUDIO[256_000:384_000]
+    # the player asks for its last bytes again, and for what would come after them
+    _resp, body = await _fetch_station(ctrl, "bytes=383872-383999")
+    assert body == AUDIO[383_872:384_000]
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await _fetch_station(ctrl, "bytes=384000-511999")
+    assert refusal.value.headers["Content-Range"] == f"bytes */{SMALL_DECLARED_SIZE}"
+    restart.assert_called_once()
+    # the restart plays a new session, which lets the stream of this one go
+    ctrl.mass.player_queues.queue_data.return_value.session_id = "next-session"
+    await _released(encoder)
+
+
+async def test_a_station_read_out_stays_stopped_on_a_queue_that_a_command_halted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop that came while the player read its last block is not undone by a restart."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    restart = _queue_that_decides_for_real(ctrl)
+    for byte_range in ("0-127999", "128000-255999"):
+        await _fetch_station(ctrl, f"bytes={byte_range}", wanted=128_000)
+
+    ctrl.mass.player_queues.queue_data.return_value.halted_by_command = True
+    _resp, body = await _fetch_station(ctrl, "bytes=256000-383999", wanted=128_000)
+
+    assert body == AUDIO[256_000:384_000]
+    restart.assert_not_called()
+    ctrl.release_queue_streams(QUEUE_ID, None)
+    await _released(encoder)
+
+
+async def test_a_station_whose_queue_moved_on_during_the_last_block_does_not_start_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queue that plays another session lets the stream go: its last block ends short."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    restart = _queue_that_decides_for_real(ctrl)
+    for byte_range in ("0-127999", "128000-255999"):
+        await _fetch_station(ctrl, f"bytes={byte_range}", wanted=128_000)
+    last_block = asyncio.create_task(_fetch_station(ctrl, "bytes=256000-383999"))
+    await asyncio.sleep(0.1)
+
+    ctrl.mass.player_queues.queue_data.return_value.session_id = "next-session"
+    _resp, body = await last_block
+
+    assert len(body) < 128_000
+    restart.assert_not_called()
+    await _released(encoder)
+    # and a request for the session that no longer plays is turned away at the door
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_station(ctrl, "bytes=256000-383999")
+
+
+async def test_a_station_that_ended_for_want_of_requests_does_not_start_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that stopped asking let the station go: a late last block restarts nothing."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    restart = _queue_that_decides_for_real(ctrl)
+    for byte_range in ("0-127999", "128000-255999"):
+        await _fetch_station(ctrl, f"bytes={byte_range}", wanted=128_000)
+
+    await asyncio.sleep(IDLE_TIMEOUT + 1)
+    assert encoder.closed == 1
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await _fetch_station(ctrl, "bytes=256000-383999")
+
+    assert refusal.value.headers["Content-Range"] == "bytes */256000"
+    restart.assert_not_called()
+
+
+async def test_a_live_source_read_up_to_the_size_it_declares_is_selected_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that read all its stream declares gets the source again, once."""
+    ctrl, _provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    select = ctrl.mass.players._handle_select_source = AsyncMock()
+
+    # the first block, the look at the end before the player plays, and the block after
+    await _fetch_source(ctrl, session, "bytes=0-127999", wanted=128_000)
+    _resp, body = await _fetch_source(ctrl, session, "bytes=383872-383999")
+    assert body == bytes(128)
+    await _fetch_source(ctrl, session, "bytes=128000-255999", wanted=128_000)
+    select.assert_not_awaited()
+
+    resp, body = await _fetch_source(ctrl, session, "bytes=256000-383999", wanted=128_000)
+
+    select.assert_awaited_once_with(OWNER_ID, session.active_source)
+    # under the lock of the player the source plays on, as any command for it
+    ctrl.mass.players.get_group_and_player_lock.assert_called_once_with(OWNER_ID)
+    assert resp.headers["Content-Range"] == f"bytes 256000-383999/{SMALL_DECLARED_SIZE}"
+    assert body == AUDIO[256_000:384_000]
+    # the player asks for its last bytes again
+    _resp, body = await _fetch_source(ctrl, session, "bytes=383872-383999")
+    assert body == AUDIO[383_872:384_000]
+    select.assert_awaited_once()
+    ctrl.release_live_source_streams(OWNER_ID)
+    await _released(encoder)
+
+
+async def test_a_live_source_read_out_is_not_selected_again_once_its_session_moved_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A command that took the player while the select waited for its lock keeps the player."""
+    ctrl, _provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    select = ctrl.mass.players._handle_select_source = AsyncMock()
+
+    def _select_another(*_args: Any) -> None:
+        # what a select of the source does: the url of its stream names a new selection
+        session.playback_session_id = "next-selection"
+
+    lock = ctrl.mass.players.get_group_and_player_lock.return_value
+    lock.__aenter__.side_effect = _select_another
+    for byte_range in ("0-127999", "128000-255999"):
+        await _fetch_source(ctrl, session, f"bytes={byte_range}", wanted=128_000)
+
+    _resp, body = await _fetch_source(ctrl, session, "bytes=256000-383999", wanted=128_000)
+
+    assert body == AUDIO[256_000:384_000]
+    lock.__aenter__.assert_awaited_once()
+    select.assert_not_awaited()
+    await _released(encoder)
+
+
+async def test_a_live_source_that_ended_for_want_of_requests_is_not_selected_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that stopped asking let the source go: a late last block selects nothing."""
+    ctrl, _provider, _player, session, encoder = _live_source_rig(monkeypatch)
+    _declare_a_small_size(monkeypatch)
+    select = ctrl.mass.players._handle_select_source = AsyncMock()
+    for byte_range in ("0-127999", "128000-255999"):
+        await _fetch_source(ctrl, session, f"bytes={byte_range}", wanted=128_000)
+
+    await asyncio.sleep(IDLE_TIMEOUT + 1)
+    assert encoder.closed == 1
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await _fetch_source(ctrl, session, "bytes=256000-383999")
+
+    assert refusal.value.headers["Content-Range"] == "bytes */256000"
+    select.assert_not_awaited()

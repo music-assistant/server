@@ -84,6 +84,8 @@ def _stream(
     *,
     window_bytes: int = 100_000,
     still_wanted: Callable[[], bool] = always_connected,
+    declared_size: int = DECLARED_SIZE,
+    on_read_out: Callable[[], object] | None = None,
 ) -> BlockStream:
     """
     Return a running stream that keeps what an encode writes.
@@ -91,8 +93,13 @@ def _stream(
     :param encode: The encode of the stream.
     :param window_bytes: The bytes the stream keeps.
     :param still_wanted: Reports whether the stream is still wanted.
+    :param declared_size: The size the stream declares, in bytes.
+    :param on_read_out: Called when the player read the stream up to that size, if a test
+        looks at that.
     """
-    blocks = BlockStream(DECLARED_SIZE, HEADERS, still_wanted, MagicMock(), window_bytes)
+    blocks = BlockStream(
+        declared_size, HEADERS, still_wanted, on_read_out or MagicMock(), MagicMock(), window_bytes
+    )
     blocks.start(encode.run())
     return blocks
 
@@ -464,7 +471,8 @@ async def test_a_block_is_answered_as_a_part_of_a_stream_with_the_declared_size(
 async def test_a_look_at_the_end_of_the_declared_size_gets_zeros() -> None:
     """A renderer that looks for a tag at the end of a stream that never ends finds none."""
     encode = _Encode()
-    blocks = _stream(encode)
+    on_read_out = MagicMock()
+    blocks = _stream(encode, on_read_out=on_read_out)
     encode.write(30_000)
 
     resp, body = await _fetch(blocks, f"{DECLARED_SIZE - 128}-{DECLARED_SIZE - 1}")
@@ -477,7 +485,71 @@ async def test_a_look_at_the_end_of_the_declared_size_gets_zeros() -> None:
     # more than a look at the end is a part the encode never gets to
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
         await _fetch(blocks, f"{DECLARED_SIZE - TAIL_PROBE_BYTES - 1}-{DECLARED_SIZE - 1}")
+    on_read_out.assert_not_called()
     blocks.close()
+
+
+async def test_the_last_block_of_the_declared_size_gets_its_audio_and_is_reported_once() -> None:
+    """A player that read up to the size the stream declares holds all of it, and asks no more."""
+    encode = _Encode()
+    on_read_out = MagicMock()
+    blocks = _stream(encode, declared_size=30_000, on_read_out=on_read_out)
+    encode.write(40_000)
+
+    for byte_range in ("0-9999", "10000-19999"):
+        await _fetch(blocks, byte_range)
+    on_read_out.assert_not_called()
+    resp, body = await _fetch(blocks, "20000-29999")
+
+    assert resp.headers["Content-Range"] == "bytes 20000-29999/30000"
+    assert body == AUDIO[20_000:30_000]
+    on_read_out.assert_called_once_with()
+    # a player asks for bytes it got shortly before, and a part ends at the declared size
+    for byte_range in ("20000-29999", "29872-29999", "25000-39999"):
+        assert (await _fetch(blocks, byte_range))[0].status == 206
+    on_read_out.assert_called_once_with()
+    with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
+        await _fetch(blocks, "30000-39999")
+    assert refusal.value.headers["Content-Range"] == "bytes */30000"
+    blocks.close()
+
+
+async def test_a_look_at_the_end_is_one_only_ahead_of_the_encode() -> None:
+    """The last bytes are zeros until the encode gets to them, and the audio from then on."""
+    encode = _Encode()
+    on_read_out = MagicMock()
+    blocks = _stream(encode, declared_size=30_000, on_read_out=on_read_out)
+    encode.write(29_871)
+    await asyncio.sleep(1)
+
+    assert (await _fetch(blocks, "29872-29999"))[1] == bytes(128)
+    on_read_out.assert_not_called()
+
+    # the encode is at the first byte of the part: its player read the stream up to there
+    encode.write(29_872)
+    fetch = asyncio.create_task(_fetch(blocks, "29872-29999"))
+    await asyncio.sleep(1)
+    assert not fetch.done()
+    encode.write(40_000)
+
+    assert (await fetch)[1] == AUDIO[29_872:30_000]
+    on_read_out.assert_called_once_with()
+    blocks.close()
+
+
+async def test_a_last_block_that_ends_short_is_not_reported() -> None:
+    """A player that did not get the last bytes of the declared size did not read it out."""
+    encode = _Encode()
+    on_read_out = MagicMock()
+    blocks = _stream(encode, declared_size=30_000, on_read_out=on_read_out)
+    encode.write(25_000)
+    fetch = asyncio.create_task(_fetch(blocks, "20000-29999"))
+    await asyncio.sleep(1)
+
+    blocks.close()
+
+    assert (await fetch)[1] == AUDIO[20_000:25_000]
+    on_read_out.assert_not_called()
 
 
 async def test_a_block_of_a_stream_that_does_not_run_is_refused() -> None:
