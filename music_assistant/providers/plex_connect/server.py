@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import time
@@ -155,7 +156,14 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         # Flag to prevent circular updates when we modify the queue ourselves
         self._updating_from_plex = False
 
+        # Long polls wait for the event, which is replaced at every change. The revision counts
+        # the changes, so that one between two polls of a controller is answered at the next.
+        self._timeline_changed = asyncio.Event()
+        self._timeline_revision: int = 0
+        self._polled_revisions: dict[str | None, int] = {}
+
         self._setup_routes()
+        self.app.on_shutdown.append(self._release_held_polls)
 
     async def start(self) -> None:
         """Start HTTP server and subscribe to MA events."""
@@ -252,13 +260,16 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         return web.Response(status=200)
 
     async def handle_poll(self, request: web.Request) -> web.Response:
-        """Handle timeline poll request."""
+        """Handle timeline poll request, held until the timeline changes with wait=1."""
         include_metadata = request.query.get("includeMetadata", "0") == "1"
         command_id = request.query.get("commandID", "0")
 
         client_id = request.headers.get("X-Plex-Client-Identifier")
         if client_id and client_id in self.subscriptions:
             self.subscriptions[client_id]["last_update"] = time.time()
+
+        if request.query.get("wait") in ("1", "true"):
+            await self._wait_for_timeline_change(client_id or request.remote)
 
         timeline_xml = await self._build_timeline_xml(
             include_metadata=include_metadata, command_id=command_id
@@ -324,6 +335,10 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         return web.Response(
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
+
+    async def _release_held_polls(self, _app: web.Application) -> None:
+        """Answer the held polls, as the HTTP server waits for them when it shuts down."""
+        self._signal_timeline_change()
 
     def _setup_routes(self) -> None:
         """Set up all HTTP endpoints."""

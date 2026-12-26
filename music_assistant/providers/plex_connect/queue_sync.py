@@ -42,6 +42,8 @@ class QueueSyncMixin:
 
         async def _broadcast_timeline(self) -> None: ...
 
+        def _signal_timeline_change(self) -> None: ...
+
         def _selected_item_index(self, playqueue: PlayQueue) -> int: ...
 
     def _collect_synced_keys(self, player_id: str) -> list[str]:
@@ -419,6 +421,7 @@ class QueueSyncMixin:
                     )
                     self.play_queue_item_ids = self._play_queue_item_ids_by_position(playqueue)
 
+                self._signal_timeline_change()
                 LOGGER.info(
                     "Created Plex PlayQueue %s with %s tracks", self.play_queue_id, len(plex_items)
                 )
@@ -458,7 +461,7 @@ class QueueSyncMixin:
             LOGGER.debug("Failed to sync initial queue to Plex on startup: %s", e)
 
     async def _handle_state_event(self, event: MassEvent) -> None:
-        """Forward an MA player/queue state change to the subscribed Plex controllers."""
+        """Forward an MA player/queue state change to the Plex controllers."""
         if not self._ma_player_id or event.object_id not in (
             self._ma_player_id,
             self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
@@ -466,6 +469,8 @@ class QueueSyncMixin:
             return
 
         if self._updating_from_plex:
+            # not every Plex command ends with a broadcast
+            self._signal_timeline_change()
             return
 
         try:
