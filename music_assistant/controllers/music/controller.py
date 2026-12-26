@@ -1817,6 +1817,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             ),
         )
         ctrl = self.get_controller(item.media_type)
+        if full_item.provider != "library" and (
+            library_item := await ctrl.get_visible_library_item_by_prov_id(
+                full_item.item_id, full_item.provider
+            )
+        ):
+            # get_item serves a builtin track or radio as is, also when the library holds it
+            full_item = library_item
         if full_item.provider != "library":
             if favorite is None:
                 # nothing to clear on an item that is not in the library
