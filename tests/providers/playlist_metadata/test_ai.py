@@ -1138,6 +1138,88 @@ async def test_a_busy_concept_pauses_the_text_engine_for_the_worker(
     assert provider._ai.waiting
 
 
+async def test_a_single_error_of_the_text_engine_stays_with_its_playlist(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A description the engine fails once, such as a prompt it rejects, holds up no other."""
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=[InvalidDataError("rejected"), f' "{DESCRIPTION}"']
+    )
+    first, second = _smart_playlist(item_id="1"), _smart_playlist(item_id="2")
+
+    await _metadata(provider, first)
+    await _metadata(provider, second)
+
+    assert _text_calls(provider) == 2
+    assert second.metadata.description == DESCRIPTION
+    assert "text" not in provider._ai._paused_until
+    failure, _ = _mass(provider).cache.data[("failed_description_1", INSTANCE_ID, 2)]
+    assert (failure["failures"], failure["outages"]) == (1, 0)
+
+
+async def test_a_text_engine_that_keeps_failing_is_left_alone(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """From its second error in a row the text engine rests, and the next playlists wait."""
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=InvalidDataError("rejected")
+    )
+
+    for item_id in ("1", "2", "3"):
+        await _metadata(provider, _smart_playlist(item_id=item_id))
+
+    assert _text_calls(provider) == 2
+    assert provider._ai._pending == {"3": {"description"}}
+    assert provider._ai._paused_until["text"] - time.time() > ENGINE_RETRY_SECONDS - 60
+
+
+async def test_a_text_engine_that_does_not_reply_in_time_is_left_alone(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A description that takes too long pauses the text engine, the next playlist waits."""
+
+    async def never_reply(_prompt: str, **_kwargs: str) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=never_reply
+    )
+
+    with patch("music_assistant.providers.playlist_metadata.ai.PROMPT_TIMEOUT_SECONDS", 0.01):
+        await _metadata(provider, _smart_playlist(item_id="1"))
+        await _metadata(provider, _smart_playlist(item_id="2"))
+
+    assert _text_calls(provider) == 1
+    assert provider._ai._pending == {"2": {"description"}}
+    assert provider._ai._paused_until["text"] - time.time() > ENGINE_RETRY_SECONDS - 60
+
+
+async def test_a_single_error_during_a_preview_does_not_pause_the_text_engine(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A concept the engine fails once leaves the text engine free for the description."""
+    _mass(provider).music.playlists.get_library_item = AsyncMock(return_value=_smart_playlist())
+    _set_config(
+        provider,
+        **{
+            CONF_PREVIEW_PLAYLIST: "234",
+            CONF_PREVIEW_STYLE: ["bold"],
+            CONF_USE_PROMPT_ENGINE: True,
+        },
+    )
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=[InvalidDataError("rejected"), f' "{DESCRIPTION}"']
+    )
+
+    with _no_engine_pickers():
+        entries = await provider.handle_config_action(CONF_ACTION_PREVIEW)
+
+    assert _text_calls(provider) == 2
+    assert f"{CONF_PREVIEW_IMAGE}_bold" in [entry.key for entry in entries or ()]
+    assert "text" not in provider._ai._paused_until
+
+
 async def test_a_text_engine_rests_as_long_as_it_asked(
     provider: PlaylistMetadataProvider,
 ) -> None:

@@ -1019,7 +1019,7 @@ class AIArtwork:
         :param engine: Which engine failed, the image or the text engine.
         :param err: The error, None for an engine that answered with nothing.
         """
-        if not isinstance(err, TRANSIENT_ERRORS):
+        if not isinstance(err, TRANSIENT_ERRORS) or _failed_once(err):
             return False
         # as long as the service asked for, when it said how long
         pause = max(ENGINE_RETRY_SECONDS, getattr(err, "backoff_time", 0) or 0)
@@ -1856,6 +1856,15 @@ def _wrap_title(
     if current:
         lines.append(current)
     return lines or [title]
+
+
+def _failed_once(err: BaseException) -> bool:
+    """Return whether a text engine failed without being left alone for it: a single error."""
+    return (
+        isinstance(err, ResourceTemporarilyUnavailable)
+        and err.translation_key == "text_engine_failed"
+        and not err.backoff_time
+    )
 
 
 def _vertical_gradient(
