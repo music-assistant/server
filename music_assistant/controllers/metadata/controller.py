@@ -77,6 +77,7 @@ from .constants import (
     MUSICBRAINZ_LINK_DOMAINS,
     MUSICBRAINZ_LINK_ITEM_INTERVAL,
     MUSICBRAINZ_LINK_ITEM_TIMEOUT,
+    MUSICBRAINZ_LINK_SYNC_DELAY,
     MUSICBRAINZ_LINK_TASK_ID,
     MUSICBRAINZ_RELINK_TASK_ID_PREFIX,
     PLAYLIST_METADATA_SCAN_TASK_ID,
@@ -621,7 +622,12 @@ class MetaDataController(
         """Queue the MusicBrainz link run for what a library sync has just added."""
         # a run already pending or running is not queued twice; the hourly schedule
         # covers whatever such a run misses
-        self.mass.tasks.run_task(MUSICBRAINZ_LINK_TASK_ID)
+        self.mass.call_later(
+            MUSICBRAINZ_LINK_SYNC_DELAY,
+            self.mass.tasks.run_task,
+            MUSICBRAINZ_LINK_TASK_ID,
+            task_id=f"{MUSICBRAINZ_LINK_TASK_ID}_after_sync",
+        )
 
     def _store_language(self, locale_code: str) -> None:
         """Store the preferred language, noting when it changes."""

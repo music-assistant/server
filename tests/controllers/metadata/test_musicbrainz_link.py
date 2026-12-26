@@ -43,6 +43,7 @@ from music_assistant.controllers.metadata.constants import (
     CONF_MUSICBRAINZ_LINKED_DOMAINS,
     CONF_THUMB_CACHE_MAX_SIZE,
     MUSICBRAINZ_LINK_BATCH_SIZE,
+    MUSICBRAINZ_LINK_SYNC_DELAY,
     MUSICBRAINZ_LINK_TASK_ID,
     MUSICBRAINZ_RELINK_TASK_ID_PREFIX,
     REFRESH_INTERVAL,
@@ -747,24 +748,50 @@ async def test_diagnostics_report_the_last_run_and_the_pending_counts() -> None:
 # --------------------------------------------------------------------------- #
 
 
-async def test_sync_completion_queues_the_link_run_once(
+async def test_sync_completion_queues_the_link_run_after_a_delay(
     tasks_controller: TasksController, metadata_controller: MetaDataController
 ) -> None:
-    """Every completed sync queues the run; one already running is not queued again."""
+    """A completed sync queues the run only after a delay, which gives music providers time to load."""
+    metadata_controller._register_maintenance_tasks()
+    mass = metadata_controller.mass
+    with patch.object(mass, "call_later", wraps=mass.call_later) as call_later:
+        metadata_controller._on_music_sync_completed(
+            MassEvent(event=EventType.MUSIC_SYNC_COMPLETED)
+        )
+    await asyncio.sleep(0)
+
+    assert call_later.call_args.args[0] == MUSICBRAINZ_LINK_SYNC_DELAY
+    assert tasks_controller.get_task(MUSICBRAINZ_LINK_TASK_ID).status == TaskStatus.IDLE
+    mass.cancel_timer(call_later.call_args.kwargs["task_id"])
+
+
+async def test_sync_completions_queue_the_link_run_once(
+    tasks_controller: TasksController, metadata_controller: MetaDataController
+) -> None:
+    """Syncs completing shortly after each other queue one run, as does one during a run."""
     release = asyncio.Event()
     handler = AsyncMock(side_effect=release.wait)
     event = MassEvent(event=EventType.MUSIC_SYNC_COMPLETED)
-    with patch.object(metadata_controller, "_link_library_to_musicbrainz", handler):
-        metadata_controller._register_maintenance_tasks()
-        metadata_controller._on_music_sync_completed(event)
-        await asyncio.sleep(0)
-        assert tasks_controller.get_task(MUSICBRAINZ_LINK_TASK_ID).status == TaskStatus.RUNNING
-        metadata_controller._on_music_sync_completed(event)
-        release.set()
+
+    async def _wait_for(status: TaskStatus) -> None:
         deadline = asyncio.get_running_loop().time() + 2
-        while tasks_controller.get_task(MUSICBRAINZ_LINK_TASK_ID).status != TaskStatus.SUCCESS:
+        while tasks_controller.get_task(MUSICBRAINZ_LINK_TASK_ID).status != status:
             assert asyncio.get_running_loop().time() < deadline
             await asyncio.sleep(0.01)
+
+    with (
+        patch.object(metadata_controller, "_link_library_to_musicbrainz", handler),
+        patch(f"{_CONTROLLER}.MUSICBRAINZ_LINK_SYNC_DELAY", 0.01),
+    ):
+        metadata_controller._register_maintenance_tasks()
+        metadata_controller._on_music_sync_completed(event)
+        metadata_controller._on_music_sync_completed(event)
+        await _wait_for(TaskStatus.RUNNING)
+        metadata_controller._on_music_sync_completed(event)
+        # the delay of the last sync ends while the run is still going
+        await asyncio.sleep(0.05)
+        release.set()
+        await _wait_for(TaskStatus.SUCCESS)
 
     assert handler.await_count == 1
 

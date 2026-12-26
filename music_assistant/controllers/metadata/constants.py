@@ -100,6 +100,10 @@ MUSICBRAINZ_RELINK_TASK_ID_PREFIX = "metadata_musicbrainz_relink"
 
 METADATA_SCAN_BATCH_SIZE = 25
 
+# seconds after a library sync before the MusicBrainz link run it queues; the first sync after
+# a restart can finish before all music providers are loaded
+MUSICBRAINZ_LINK_SYNC_DELAY = 90
+
 # how many library items one MusicBrainz link run identifies, across all of its phases
 MUSICBRAINZ_LINK_BATCH_SIZE = 50
 
