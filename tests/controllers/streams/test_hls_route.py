@@ -494,6 +494,25 @@ async def test_the_hls_streams_of_a_session_go_when_the_queue_moves_past_it() ->
     assert not hls.in_use
 
 
+async def test_a_track_as_hls_is_still_fetched_between_two_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that plays asks for a segment now and then; one that stopped asks no more."""
+    monkeypatch.setattr(hls_stream, "RUN_IDLE_TIMEOUT", 0.2)
+    rig = await _hls_rig()
+    assert not rig.ctrl.still_fetched(QUEUE_ID, SESSION_ID)
+    await _fetch(rig.ctrl, "0.m4s")
+
+    assert not rig.ctrl.requested_item_ids(QUEUE_ID, SESSION_ID)
+    assert rig.ctrl.still_fetched(QUEUE_ID, SESSION_ID)
+    assert not rig.ctrl.still_fetched(QUEUE_ID, "another session")
+    assert not rig.ctrl.still_fetched("another queue", SESSION_ID)
+
+    await asyncio.sleep(0.5)
+    assert not rig.ctrl.still_fetched(QUEUE_ID, SESSION_ID)
+    await _release(rig.ctrl)
+
+
 async def test_a_play_from_a_position_keeps_its_stream_when_its_repeat_loads() -> None:
     """The parts of a play from 10 s name its stream, also once the repeat that follows has one."""
     rig = SingleItemRig(make_tone(30), duration=30, output_format=FLAC_16, seek_position=10)

@@ -41,7 +41,7 @@ async def _start_flow(rig: SlotRig, gate: asyncio.Event) -> tuple[AsyncGenerator
     """
     first, _second = rig.play("track 0", "track 1")
     rig.mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
-    rig.mass.streams.requested_item_ids.return_value = {first.queue_item_id}
+    rig.mass.streams.still_fetched.return_value = True
     rig.sources["track 0"] = partial(source, 5, TRACK_SECONDS - 5, gate)
     rig.sources["track 1"] = partial(source, TRACK_SECONDS)
     queue = rig.queues._queue_data[QUEUE_ID].queue

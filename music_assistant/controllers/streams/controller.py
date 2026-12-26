@@ -886,6 +886,21 @@ class StreamsController(CoreController):
         """
         return self._queue_stream_requests.requested_item_ids(queue_id, session_id)
 
+    def still_fetched(self, queue_id: str, session_id: str) -> bool:
+        """
+        Return whether a player still fetches a stream of a queue in a playback session.
+
+        Also between two requests for the parts of an HLS stream.
+
+        :param queue_id: The queue whose streams to look at.
+        :param session_id: The playback session the streams must belong to.
+        """
+        return (
+            bool(self.requested_item_ids(queue_id, session_id))
+            or self._hls_streams.in_use(queue_id, session_id)
+            or self._live_hls_streams.in_use(queue_id, session_id)
+        )
+
     def served_to_end(self, queue_id: str, session_id: str, queue_item_id: str) -> bool:
         """
         Return whether all of the audio of a queue item went out to a player in a playback session.

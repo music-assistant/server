@@ -2039,7 +2039,7 @@ class PlayerQueuesController(
             if (
                 provider_unloading
                 and queue_data.session_id is not None
-                and self.mass.streams.requested_item_ids(queue_id, queue_data.session_id)
+                and self.mass.streams.still_fetched(queue_id, queue_data.session_id)
             ):
                 # only the control of the device is gone: without its audio the stream would
                 # cut the track off and go on with the next one

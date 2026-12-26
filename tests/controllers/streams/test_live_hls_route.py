@@ -470,6 +470,28 @@ async def test_every_part_of_a_live_stream_allows_any_origin(live_rig: _LiveRig)
     assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
 
 
+async def test_a_flow_stream_as_hls_is_still_fetched_between_two_segments(
+    live_rig: _LiveRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A player that plays asks for a part now and then; one that stopped asks no more."""
+    rig = live_rig
+    clock = ManualMonotonicTime()
+    monkeypatch.setattr(live_hls_stream, "time", clock)
+    rig.rig.player.flow_mode = True
+    rig.ctrl._get_flow_start_item.return_value = rig.rig.queue_item
+    rig.ctrl.flow_stream_blends_items.return_value = False
+    rig.ctrl.audio.select_flow_pcm_format = AsyncMock(return_value=PCM_16)
+    await _fetch_flow(rig, "index.m3u8")
+    await _fetch_flow(rig, "0.m4s")
+
+    assert not rig.ctrl.requested_item_ids(QUEUE_ID, SESSION_ID)
+    assert rig.ctrl.still_fetched(QUEUE_ID, SESSION_ID)
+
+    clock.now += live_hls_stream.IDLE_TIMEOUT
+    await asyncio.sleep(1)
+    assert not rig.ctrl.still_fetched(QUEUE_ID, SESSION_ID)
+
+
 async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> None:
     """A probe starts nothing, and a part of a stream that is not there is a 404."""
     rig = live_rig
