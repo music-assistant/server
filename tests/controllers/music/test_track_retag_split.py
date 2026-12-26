@@ -546,6 +546,23 @@ async def test_sync_joins_a_copy_that_reports_the_new_recording_later(
         }
 
 
+async def test_sync_joins_a_track_whose_file_has_no_recording_id(mass: MusicAssistant) -> None:
+    """A retagged file joins a track that has the id from AcoustID and not from its own file."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    await _sync(mass, {1: RECORDING_A, 2: None})
+    identified = next(x for x in await _library_tracks(mass) if "file-2" in _file_ids(x))
+    await mass.music.tracks.set_external_ids(
+        identified.item_id, {(ExternalID.MB_RECORDING, RECORDING_B)}
+    )
+
+    for _ in range(2):
+        await _sync(mass, {1: RECORDING_B, 2: None})
+        (joined,) = await _library_tracks(mass)
+        assert joined.item_id == identified.item_id
+        assert _file_ids(joined) == {"file-1", "file-2"}
+        assert _recording_ids(joined) == {RECORDING_B}
+
+
 async def test_sync_joins_two_files_of_one_track_to_different_tracks(mass: MusicAssistant) -> None:
     """Two files of one track that get the recordings of two other tracks each join theirs."""
     mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)

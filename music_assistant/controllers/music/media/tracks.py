@@ -2406,7 +2406,10 @@ class TracksController(MediaControllerBase[Track]):
                 if self._serves_own_files(mapping.provider_instance):
                     with suppress(MediaNotFoundError):
                         current_ids.append(self._recording_ids(await self._read_file(mapping)))
-            if not current_ids or any(x & self._recording_ids(prov_track) for x in current_ids):
+            # a file without a recording id can be on a track that was identified by AcoustID
+            if not current_ids or any(
+                not x or x & self._recording_ids(prov_track) for x in current_ids
+            ):
                 return int(candidate.item_id)
         return None
 
