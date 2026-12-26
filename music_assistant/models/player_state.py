@@ -209,6 +209,7 @@ class StateInputs:
     :param unavailable_since: Timestamp since when none of its protocols is available.
     :param power_control: The control the power of the player is resolved to.
     :param volume_control: The control the volume of the player is resolved to.
+    :param volume_control_disabled: Whether volume control was explicitly disabled.
     :param mute_control: The control the mute of the player is resolved to.
     :param powered: Power state the power control reports.
     :param volume_level: Volume level the volume control reports.
@@ -334,6 +335,8 @@ class StateInputs:
     standing_sources: tuple[AudioSource, ...]
     input_sources: tuple[AudioSource, ...]
     source_owner_ids: Mapping[str, str]
+    volume_control_features: set[PlayerFeature] | None = None
+    volume_control_disabled: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1078,10 +1081,23 @@ def _supported_features(
     # Group providers derive volume and mute capabilities from their members;
     # the group itself intentionally has no native control to resolve here.
     if inputs.player_type != PlayerType.GROUP:
-        if inputs.volume_control != PLAYER_CONTROL_NONE:
-            features.add(PlayerFeature.VOLUME_SET)
+        if inputs.volume_control_features is None:
+            # Until control capabilities are supplied, preserve the legacy absolute-volume
+            # behavior for a resolved control.
+            if inputs.volume_control != PLAYER_CONTROL_NONE:
+                features.add(PlayerFeature.VOLUME_SET)
+            else:
+                features.discard(PlayerFeature.VOLUME_SET)
         else:
+            if PlayerFeature.VOLUME_SET in inputs.volume_control_features:
+                features.add(PlayerFeature.VOLUME_SET)
+            else:
+                features.discard(PlayerFeature.VOLUME_SET)
+            if PlayerFeature.VOLUME_STEP in inputs.volume_control_features:
+                features.add(PlayerFeature.VOLUME_STEP)
+        if inputs.volume_control_disabled:
             features.discard(PlayerFeature.VOLUME_SET)
+            features.discard(PlayerFeature.VOLUME_STEP)
         if inputs.mute_control != PLAYER_CONTROL_NONE:
             features.add(PlayerFeature.VOLUME_MUTE)
         else:

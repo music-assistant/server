@@ -76,7 +76,7 @@ from .control_entities import (
     ControlEntitySearch,
     HassControlEntitySearchResult,
 )
-from .helpers import ControlCapabilities, get_control_name, is_entity_id
+from .helpers import ControlCapabilities, get_control_capabilities, get_control_name, is_entity_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -983,14 +983,32 @@ class HomeAssistantProvider(PluginProvider):
             control.power_on = partial(self._handle_player_control_power_on, entity_id)
             control.power_off = partial(self._handle_player_control_power_off, entity_id)
         if capabilities.volume:
-            control.supports_volume = True
+            if entity_platform == "media_player" and hass_state is not None:
+                if "supported_features" in hass_state["attributes"]:
+                    entity_capabilities = get_control_capabilities(hass_state, self.logger)
+                    control.supports_volume = entity_capabilities.volume
+                    control.supports_volume_step = entity_capabilities.volume_step
+                else:
+                    # Preserve the existing fallback for entities that do not report their
+                    # supported_features attribute.
+                    control.supports_volume = True
+            else:
+                control.supports_volume = True
             if not hass_state:
                 control.volume_level = 0
             elif entity_platform == "media_player":
                 control.volume_level = int(hass_state["attributes"].get("volume_level", 0) * 100)
             else:
                 control.volume_level = try_parse_int(hass_state["state"]) or 0
-            control.volume_set = partial(self._handle_player_control_volume_set, entity_id)
+            if control.supports_volume or entity_platform == "media_player":
+                control.volume_set = partial(self._handle_player_control_volume_set, entity_id)
+            if entity_platform == "media_player":
+                control.volume_up = partial(
+                    self._handle_player_control_volume_step, entity_id, increase=True
+                )
+                control.volume_down = partial(
+                    self._handle_player_control_volume_step, entity_id, increase=False
+                )
         if capabilities.mute:
             control.supports_mute = True
             if not hass_state:
@@ -1067,6 +1085,14 @@ class HomeAssistantProvider(PluginProvider):
             service_data={"value": volume_level},
         )
 
+    async def _handle_player_control_volume_step(self, entity_id: str, *, increase: bool) -> None:
+        """Handle relative volume on a Home Assistant media player control."""
+        await self.hass.call_service(
+            domain="media_player",
+            service="volume_up" if increase else "volume_down",
+            target={"entity_id": entity_id},
+        )
+
     def _update_control_from_state_msg(self, entity_id: str, state: CompressedState) -> None:
         """Update PlayerControl from state(update) message."""
         if self._player_controls is None:
@@ -1085,7 +1111,19 @@ class HomeAssistantProvider(PluginProvider):
         if "a" in state and (attributes := state["a"]):
             if "friendly_name" in attributes:
                 player_control.name = get_control_name(entity_id, attributes["friendly_name"])
-            if player_control.supports_volume and "volume_level" in attributes:
+            if "supported_features" in attributes and player_control.volume_up is not None:
+                supported_features = parse_supported_features(
+                    attributes["supported_features"], entity_id, self.logger
+                )
+                player_control.supports_volume = (
+                    MediaPlayerEntityFeature.VOLUME_SET in supported_features
+                )
+                player_control.supports_volume_step = (
+                    MediaPlayerEntityFeature.VOLUME_STEP in supported_features
+                )
+            if (
+                player_control.supports_volume or player_control.supports_volume_step
+            ) and "volume_level" in attributes:
                 player_control.volume_level = int(attributes.get("volume_level", 0) * 100)
             if player_control.supports_mute and "is_volume_muted" in attributes:
                 player_control.volume_muted = bool(attributes.get("is_volume_muted"))

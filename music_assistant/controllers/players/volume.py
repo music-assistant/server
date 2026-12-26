@@ -86,6 +86,12 @@ class VolumeMixin(_PlayerControllerBase):
         if player.type == PlayerType.GROUP:
             await self.cmd_group_volume_up(player_id)
             return
+        if (
+            PlayerFeature.VOLUME_STEP in player.supported_features
+            and PlayerFeature.VOLUME_SET not in player.supported_features
+        ):
+            await self._handle_player_volume_step(player, increase=True)
+            return
         current_volume = self._volume_nudge_base(player) or 0
         new_volume = min(100, current_volume + self._get_volume_step(current_volume))
         await self.cmd_volume_set(player_id, new_volume)
@@ -102,6 +108,12 @@ class VolumeMixin(_PlayerControllerBase):
             return
         if player.type == PlayerType.GROUP:
             await self.cmd_group_volume_down(player_id)
+            return
+        if (
+            PlayerFeature.VOLUME_STEP in player.supported_features
+            and PlayerFeature.VOLUME_SET not in player.supported_features
+        ):
+            await self._handle_player_volume_step(player, increase=False)
             return
         current_volume = self._volume_nudge_base(player) or 0
         new_volume = max(0, current_volume - self._get_volume_step(current_volume))
@@ -733,3 +745,31 @@ class VolumeMixin(_PlayerControllerBase):
                     player.name,
                     err,
                 )
+
+    async def _handle_player_volume_step(self, player: Player, *, increase: bool) -> None:
+        """Send a relative-volume command to the selected control."""
+        if (
+            control := self.get_player_control(player.volume_control)
+        ) and control.supports_volume_step:
+            callback = control.volume_up if increase else control.volume_down
+            assert callback is not None, "Relative volume controls must provide both callbacks"
+            async with self.get_player_lock(player.player_id, PlayerLockPurpose.VOLUME):
+                await callback()
+            return
+
+        protocols = [player.own_protocol, *player.audio_protocols]
+        protocol = next(
+            (
+                protocol
+                for protocol in protocols
+                if protocol is not None and PlayerFeature.VOLUME_STEP in protocol.supported_features
+            ),
+            None,
+        )
+        if protocol is None:
+            return
+        async with self.get_player_lock(player.player_id, PlayerLockPurpose.VOLUME):
+            if increase:
+                await protocol.volume_up()
+            else:
+                await protocol.volume_down()

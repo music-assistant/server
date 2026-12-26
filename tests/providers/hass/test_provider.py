@@ -39,6 +39,7 @@ from music_assistant.providers.hass.constants import (
     CONF_MUTE_CONTROLS,
     CONF_POWER_CONTROLS,
     CONF_VOLUME_CONTROLS,
+    MediaPlayerEntityFeature,
 )
 from tests.common import use_real_create_task
 
@@ -2269,6 +2270,38 @@ async def test_control_role_change_is_applied() -> None:
         control = (provider._player_controls or {})["media_player.kitchen"]
         assert control.supports_volume is True
         assert control.supports_power is False
+
+
+async def test_step_only_media_player_control_calls_relative_services() -> None:
+    """Register a step-only HA volume control and call HA's volume_up/down services."""
+    state = _state("media_player.cxnv2", "CXNv2")
+    state["attributes"]["supported_features"] = int(MediaPlayerEntityFeature.VOLUME_STEP)
+    async with _start_provider([state], **{CONF_VOLUME_CONTROLS: ["media_player.cxnv2"]}) as (
+        provider,
+        hass,
+    ):
+        await provider.loaded_in_mass()
+        control = (provider._player_controls or {})["media_player.cxnv2"]
+        assert control.supports_volume is False
+        assert control.supports_volume_step is True
+
+        call_service = AsyncMock()
+        hass.call_service = call_service  # type: ignore[attr-defined]
+        assert control.volume_up is not None
+        await control.volume_up()
+        call_service.assert_awaited_once_with(
+            domain="media_player",
+            service="volume_up",
+            target={"entity_id": "media_player.cxnv2"},
+        )
+        call_service.reset_mock()
+        assert control.volume_down is not None
+        await control.volume_down()
+        call_service.assert_awaited_once_with(
+            domain="media_player",
+            service="volume_down",
+            target={"entity_id": "media_player.cxnv2"},
+        )
 
 
 async def test_control_takes_over_the_name_home_assistant_reports() -> None:
