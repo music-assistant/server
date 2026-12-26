@@ -236,7 +236,7 @@ def _make_provider(
 
 def _source_session(mass: MagicMock, owner_player_id: str, playback_session_id: str) -> None:
     """Give the given player a live source session with the given playback session id."""
-    session = MagicMock(playback_session_id=playback_session_id)
+    session = MagicMock(playback_session_id=playback_session_id, paused=False)
     mass.players.audio_sources.get.side_effect = lambda player_id: (
         session if player_id == owner_player_id else None
     )
@@ -1322,6 +1322,30 @@ async def test_reopened_stream_leaves_paused_playback_alone(session_active: bool
     assert backend.calls == []
     assert daemon.in_use_by_player is None
     assert daemon.active_session_id is None
+
+
+@pytest.mark.parametrize("paused_while", ["before_the_request", "during_the_request"])
+async def test_a_player_that_starts_after_a_pause_does_not_resume_spotify(
+    paused_while: str,
+) -> None:
+    """A player can take a while to request the stream, and Spotify can be paused meanwhile."""
+    backend = FakeBackend()
+    provider, _daemon, mass = _make_provider(
+        backend, session_active=True, active_player_id="queue1"
+    )
+    _player_with_volume(mass, 25)
+    _source_session(mass, "queue1", "pb1")
+    session = mass.players.audio_sources.get("queue1")
+    session.paused = paused_while == "before_the_request"
+
+    async def _drain() -> None:
+        session.paused = True
+
+    backend.discard_unread_audio = _drain  # type: ignore[method-assign]
+
+    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
+
+    assert ("resume", None) not in backend.calls
 
 
 async def test_second_request_during_acquisition_takes_over_the_claim() -> None:
