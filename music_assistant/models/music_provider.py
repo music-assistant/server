@@ -628,6 +628,11 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         return True
 
     @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return False
+
+    @property
     def stream_format_supersedes_catalog(self) -> bool:
         """
         Return whether the format a stream declares replaces the one stored on a library mapping.

@@ -70,3 +70,8 @@ async def test_user_rating_is_stored(
     item = await getattr(PlexProvider, parser)(provider, plex_type(MagicMock(), data))
 
     assert item.metadata.rating == expected
+
+
+def test_provider_says_its_items_carry_a_rating() -> None:
+    """A source whose parsers store the user's rating says so."""
+    assert object.__new__(PlexProvider).provides_ratings is True

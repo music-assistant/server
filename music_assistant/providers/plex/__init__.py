@@ -481,6 +481,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         return False
 
     @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return True
+
+    @property
     def supported_features(self) -> set[ProviderFeature]:
         """Return the features supported by this Provider."""
         library_type = self._get_library_type()

@@ -33,6 +33,11 @@ async def test_resolve_image_translates_subsonic_error(provider: OpenSonicProvid
     assert exc.value.__cause__ is error
 
 
+def test_provider_says_its_items_carry_a_rating(provider: OpenSonicProvider) -> None:
+    """A source whose parsers store the user's rating says so."""
+    assert provider.provides_ratings is True
+
+
 def _make_task_capturer() -> tuple[list[asyncio.Future[Any]], Mock]:
     """Return (tasks, mock) that captures coroutines passed to mass.create_task."""
     tasks: list[asyncio.Future[Any]] = []
