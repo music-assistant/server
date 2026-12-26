@@ -7,7 +7,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.errors import ResourceTemporarilyUnavailable
+from music_assistant_models.errors import InvalidDataError, ResourceTemporarilyUnavailable
 
 from music_assistant.constants import CONF_AI
 from music_assistant.helpers.api import api_command
@@ -168,10 +168,12 @@ class AIController(CoreController):
                     translation_key="text_engine_timeout",
                     translation_owner=self.translation_owner,
                 ) from None
-            backoff = gate.report_error(
-                err.backoff_time if isinstance(err, ResourceTemporarilyUnavailable) else None
-            )
+            # an engine that refuses the request itself works, so that is not held against it
+            if not isinstance(err, InvalidDataError):
+                gate.report_error(
+                    err.backoff_time if isinstance(err, ResourceTemporarilyUnavailable) else None
+                )
             self.logger.warning("The AI engine %s failed: %s", engine.uid, type(err).__name__)
-            raise text_engine_failed_error(backoff) from None
+            raise text_engine_failed_error(gate.get_back_off()) from None
         gate.report_reply()
         return reply

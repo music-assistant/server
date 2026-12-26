@@ -1859,7 +1859,7 @@ def _wrap_title(
 
 
 def _failed_once(err: BaseException) -> bool:
-    """Return whether a text engine failed without being left alone for it: a single error."""
+    """Return whether a text engine failed without being left alone for it."""
     return (
         isinstance(err, ResourceTemporarilyUnavailable)
         and err.translation_key == "text_engine_failed"

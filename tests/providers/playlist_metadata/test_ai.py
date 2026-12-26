@@ -1141,9 +1141,9 @@ async def test_a_busy_concept_pauses_the_text_engine_for_the_worker(
 async def test_a_single_error_of_the_text_engine_stays_with_its_playlist(
     provider: PlaylistMetadataProvider,
 ) -> None:
-    """A description the engine fails once, such as a prompt it rejects, holds up no other."""
+    """A description the engine fails once holds up no other."""
     provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
-        side_effect=[InvalidDataError("rejected"), f' "{DESCRIPTION}"']
+        side_effect=[ProviderUnavailableError("down"), f' "{DESCRIPTION}"']
     )
     first, second = _smart_playlist(item_id="1"), _smart_playlist(item_id="2")
 
@@ -1162,7 +1162,7 @@ async def test_a_text_engine_that_keeps_failing_is_left_alone(
 ) -> None:
     """From its second error in a row the text engine rests, and the next playlists wait."""
     provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
-        side_effect=InvalidDataError("rejected")
+        side_effect=ProviderUnavailableError("down")
     )
 
     for item_id in ("1", "2", "3"):
@@ -1171,6 +1171,27 @@ async def test_a_text_engine_that_keeps_failing_is_left_alone(
     assert _text_calls(provider) == 2
     assert provider._ai._pending == {"3": {"description"}}
     assert provider._ai._paused_until["text"] - time.time() > ENGINE_RETRY_SECONDS - 60
+
+
+async def test_a_text_engine_that_refuses_requests_is_not_left_alone(
+    provider: PlaylistMetadataProvider,
+) -> None:
+    """A playlist of which the engine refuses both the concept and the description holds up none."""
+    _set_config(provider, **{CONF_USE_PROMPT_ENGINE: True})
+    reply = f' "{DESCRIPTION}"'
+    refused = InvalidDataError("rejected")
+    provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
+        side_effect=[refused, refused, reply, reply]
+    )
+    first, second = _smart_playlist(item_id="1"), _smart_playlist(item_id="2")
+
+    await _metadata(provider, first)
+    await _metadata(provider, second)
+
+    assert _text_calls(provider) == 4
+    assert first.metadata.description is None
+    assert second.metadata.description == DESCRIPTION
+    assert "text" not in provider._ai._paused_until
 
 
 async def test_a_text_engine_that_does_not_reply_in_time_is_left_alone(
@@ -1209,7 +1230,7 @@ async def test_a_single_error_during_a_preview_does_not_pause_the_text_engine(
         },
     )
     provider.test_text_engine.provider.ai_query = AsyncMock(  # type: ignore[attr-defined]
-        side_effect=[InvalidDataError("rejected"), f' "{DESCRIPTION}"']
+        side_effect=[ProviderUnavailableError("down"), f' "{DESCRIPTION}"']
     )
 
     with _no_engine_pickers():

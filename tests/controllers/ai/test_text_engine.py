@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.errors import (
     ActionUnavailable,
+    InvalidDataError,
     RateLimited,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
@@ -180,6 +181,23 @@ async def test_a_passed_deadline_is_no_error_and_no_reply(mass_minimal: MusicAss
     await pass_deadline()
     assert await _fail(controller) == 0
     await pass_deadline()
+    assert await _fail(controller) == 60
+
+
+async def test_a_refused_request_is_no_error_and_no_reply(mass_minimal: MusicAssistant) -> None:
+    """A request the engine refuses starts no back off, and leaves a row of errors as it was."""
+    plugin = create_text_plugin("alpha")
+    controller = await set_up_controller(mass_minimal, plugin)
+
+    async def refuse() -> None:
+        plugin.ai_query.side_effect = InvalidDataError("the prompt is too long")
+        assert await _fail(controller) == 0
+        plugin.ai_query.side_effect = ValueError
+
+    await refuse()
+    await refuse()
+    assert await _fail(controller) == 0
+    await refuse()
     assert await _fail(controller) == 60
 
 

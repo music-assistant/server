@@ -102,13 +102,12 @@ class TextEngineGate:
         """Take note that the engine replied."""
         self._last_call_failed = False
 
-    def report_error(self, asked_wait: int | None) -> int:
+    def report_error(self, asked_wait: int | None) -> None:
         """
         Take note that the engine failed, and back off when it asks for that or keeps failing.
 
         :param asked_wait: How many seconds the engine asks to be left alone, 0 when it does not
             say how long and None when it does not ask for it.
-        :return: How many seconds the engine is not called, 0 when it can be right away.
         """
         now = time.monotonic()
         # a single error can be a hiccup, which a second attempt of the caller gets past
@@ -117,11 +116,14 @@ class TextEngineGate:
             # a call that was under way does not shorten a longer wait
             self._backs_off_until = max(self._backs_off_until, now + backoff)
         self._last_call_failed = True
-        return max(0, math.ceil(self._backs_off_until - now))
+
+    def get_back_off(self) -> int:
+        """Return how many seconds the engine is not called, 0 when it can be right away."""
+        return max(0, math.ceil(self._backs_off_until - time.monotonic()))
 
     def _check_back_off(self) -> None:
         """Raise the busy error while the engine backs off."""
-        if time.monotonic() < self._backs_off_until:
+        if self.get_back_off():
             raise text_engine_busy_error()
 
 
