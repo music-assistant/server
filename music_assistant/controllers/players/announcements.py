@@ -27,7 +27,7 @@ from music_assistant_models.enums import (
     PlayerFeature,
     PlayerType,
 )
-from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import (
@@ -75,6 +75,9 @@ if TYPE_CHECKING:
 # the caller waits for this command and it holds the player's playback lock while it runs,
 # so a wedged engine must give up well before the generic (background) engine timeout
 ANNOUNCEMENT_TTS_TIMEOUT = 30
+# how long the announcement of a group waits for a member to stop what it plays: a receiver on
+# an input may never report a stop, which must not keep the clip from the other members
+MEMBER_STOP_TIMEOUT = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +106,11 @@ class _RestorePoint:
     # previous volume level per player id and the ids of the players that were muted
     volumes: dict[str, int] = field(default_factory=dict)
     muted: set[str] = field(default_factory=set)
+
+    @property
+    def followed_player_id(self) -> str | None:
+        """Return the id of the sync leader or group whose playback the player was part of."""
+        return self.synced_to or (self.group.player_id if self.group else None)
 
 
 class AnnouncementsMixin(_PlayerControllerBase):
@@ -461,10 +469,21 @@ class AnnouncementsMixin(_PlayerControllerBase):
 
     async def _end_announcement(self, player: Player, render: AnnouncementRender) -> None:
         """Release what an announcement held on the player, also when it failed."""
+        self._release_announced_player(
+            player, player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
+        )
+        await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
+
+    def _release_announced_player(self, player: Player, held_queue_id: str | None) -> None:
+        """
+        Let a player and its queue go on after an announcement.
+
+        :param player: The player that played the announcement.
+        :param held_queue_id: The queue the announcement held, if any.
+        """
         # Cleared after restore finishes: a resume during the announcement still needs the
         # position the queue was stopped at while this is set.
         player.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = False
-        held_queue_id = player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None)
         if held_queue_id is not None:
             self._release_held_queue(player, held_queue_id)
         if held_queue_id != self.mass.player_queues.queue_id_for(player.player_id):
@@ -475,7 +494,6 @@ class AnnouncementsMixin(_PlayerControllerBase):
         # the idle power off counts from here, also after a native announcement that
         # leaves the playback state as it was
         player.extra_data.pop(ATTR_IDLE_SINCE, None)
-        await self.mass.streams.announcement_renderer.unregister(player.player_id, render)
 
     async def _run_member_announcement(
         self,
@@ -808,14 +826,21 @@ class AnnouncementsMixin(_PlayerControllerBase):
         - restore the previous power and volume
         - restore playback (if needed and if possible)
 
+        The members of a group that plays nothing get back what they played on their own.
+
         This default implementation is used when the player (provider) has no native
         support for the PLAY_ANNOUNCEMENT feature, or when its native route ignores a
         requested volume (see AnnouncementFeature.SUPPORTS_VOLUME) and a level is wanted.
         """
         restore_point = self._capture_restore_point(player)
+        # the members of the group that played something of their own, in the order they were freed
+        freed_members: list[tuple[Player, _RestorePoint]] = []
         # everything from here on alters the player state, so the restore in the finally
         # block must run even when the announcement itself fails halfway through
         try:
+            if player.type == PlayerType.GROUP and not restore_point.restore_playback:
+                # a group that plays on after the clip takes its members along
+                await self._free_members_for_announcement(player, freed_members)
             await self._prepare_for_announcement(player, restore_point, volume_level)
             # play the announcement
             self.logger.debug(
@@ -860,7 +885,19 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     minimal_time=max(duration + 2 - elapsed, 0),
                 )
         finally:
-            await self._restore_after_announcement(player, restore_point)
+            try:
+                await self._restore_after_announcement(player, restore_point)
+                if freed_members:
+                    await self._restore_members_after_announcement(player, freed_members)
+            finally:
+                for member, member_restore_point in freed_members:
+                    # the queue of a player it followed was left alone
+                    held_queue_id = (
+                        self.queue_id_for_source(member.player_id, member_restore_point.source)
+                        if member_restore_point.followed_player_id is None
+                        else None
+                    )
+                    self._release_announced_player(member, held_queue_id)
 
     def _capture_restore_point(self, player: Player) -> _RestorePoint:
         """Return the state of the player that is restored after an announcement."""
@@ -924,17 +961,16 @@ class AnnouncementsMixin(_PlayerControllerBase):
             restore_playback=restore_playback,
         )
 
-    async def _prepare_for_announcement(
-        self, player: Player, restore_point: _RestorePoint, volume_level: int | None
+    async def _free_for_announcement(
+        self, player: Player, restore_point: _RestorePoint, *, for_group: bool = False
     ) -> None:
         """
-        Free up the player for an announcement and apply the temporary announcement volume.
+        Stop what a player plays and take it out of its group, for an announcement.
 
-        :param player: The player the announcement will be played on.
-        :param restore_point: The state of the player before the announcement. Its volumes
-            and muted are filled in-place, so the caller can restore them even if this call
-            fails.
-        :param volume_level: Optional volume level override for the announcement.
+        :param player: The player to free up.
+        :param restore_point: The state of the player before the announcement.
+        :param for_group: Whether the player plays the announcement as a member of a group
+            player, which needs to see the player stop.
         """
         if restore_point.lending_group is not None:
             self.logger.debug(
@@ -981,11 +1017,12 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # Stop the queue (not just the device) so resume_pos is saved.
             # _handle_stop skips the user permission check on this internal path.
             if active_queue := self.get_active_queue(player):
-                if restore_point.state == PlaybackState.PLAYING:
+                if restore_point.state == PlaybackState.PLAYING and not for_group:
                     # set before the stop, so the player never publishes the stop of the device
                     player.extra_data[ATTR_ANNOUNCEMENT_HELD_QUEUE] = active_queue.queue_id
                 await self.mass.player_queues._handle_stop(active_queue.queue_id)
-                if self.mass.player_queues.hold_for_announcement(active_queue.queue_id):
+                held = self.mass.player_queues.hold_for_announcement(active_queue.queue_id)
+                if held and not for_group:
                     player.extra_data[ATTR_ANNOUNCEMENT_HELD_QUEUE] = active_queue.queue_id
                     player.update_state(force_update=True)
                 elif player.extra_data.pop(ATTR_ANNOUNCEMENT_HELD_QUEUE, None) is not None:
@@ -995,7 +1032,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     await self._pause_source_for_announcement(player)
                 await self._handle_cmd_stop(player.player_id)
             # wait for the player to stop
-            await self._wait_for_playback_state(player, PlaybackState.IDLE, 10, 0.4)
+            await self._wait_for_playback_state(
+                player, PlaybackState.IDLE, MEMBER_STOP_TIMEOUT if for_group else 10, 0.4
+            )
         if restore_point.members:
             # members play what their leader plays, so they leave it for the clip - after
             # the stop above, which stopped the whole group at once
@@ -1005,6 +1044,20 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 restore_point.members,
             )
             await self.cmd_set_members(player.player_id, player_ids_to_remove=restore_point.members)
+
+    async def _prepare_for_announcement(
+        self, player: Player, restore_point: _RestorePoint, volume_level: int | None
+    ) -> None:
+        """
+        Free up the player for an announcement and apply the temporary announcement volume.
+
+        :param player: The player the announcement will be played on.
+        :param restore_point: The state of the player before the announcement. Its volumes
+            and muted are filled in-place, so the caller can restore them even if this call
+            fails.
+        :param volume_level: Optional volume level override for the announcement.
+        """
+        await self._free_for_announcement(player, restore_point)
         # unmute and adjust volume if needed
         # in case of a group player, we need to do this for all its members
         async with TaskManager(self.mass) as tg:
@@ -1036,6 +1089,38 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     self._unmute_and_set_announcement_volume(
                         volume_player, volume_level, restore_point.volumes, restore_point.muted
                     )
+                )
+
+    async def _free_members_for_announcement(
+        self, group_player: Player, freed: list[tuple[Player, _RestorePoint]]
+    ) -> None:
+        """
+        Free up the members of a group that play something of their own, for its announcement.
+
+        :param group_player: The group player the announcement is played on.
+        :param freed: List that is filled in-place with each member that was freed and its state
+            before that, so the caller can restore them even if this call fails.
+        """
+        for member in list(self.iter_group_members(group_player)):
+            if (
+                member.playback_state != PlaybackState.PLAYING
+                or member.active_group == group_player.player_id
+                # it was taken off the member it follows, which takes it back afterwards
+                or any(member.player_id in restore_point.members for _, restore_point in freed)
+            ):
+                continue
+            try:
+                async with self.get_group_and_player_lock(member.player_id):
+                    restore_point = self._capture_restore_point(member)
+                    freed.append((member, restore_point))
+                    member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
+                    await self._free_for_announcement(member, restore_point, for_group=True)
+            except Exception as err:  # noqa: BLE001 - the clip must still play
+                self.logger.warning(
+                    "Announcement to player %s - could not free up its member %s: %s",
+                    group_player.name,
+                    member.name,
+                    err,
                 )
 
     async def _restore_after_announcement(
@@ -1133,6 +1218,41 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 player.name,
                 err,
             )
+
+    async def _restore_members_after_announcement(
+        self, group_player: Player, freed: list[tuple[Player, _RestorePoint]]
+    ) -> None:
+        """
+        Give the members of a group back what they played before its announcement.
+
+        :param group_player: The group player the announcement was played on.
+        :param freed: The members that were freed and their state before that, in that order.
+        """
+        try:
+            # the group holds its members for a while after it played, unless it is stopped
+            await self._handle_cmd_stop(group_player.player_id)
+        except Exception as err:  # noqa: BLE001 - the members play on either way
+            self.logger.warning(
+                "Announcement to player %s - releasing its members failed: %s",
+                group_player.name,
+                err,
+            )
+        # in reverse, so a member that followed another one joins it once that plays again
+        for member, restore_point in reversed(freed):
+            # it notices with a delay that the group let it go, and its commands go there until then
+            member.update_state()
+            # a member that followed a player or a group is restored by a command on that one
+            owner_id = restore_point.followed_player_id or member.player_id
+            try:
+                async with self.get_player_lock(owner_id, PlayerLockPurpose.PLAYBACK):
+                    await self._restore_after_announcement(member, restore_point)
+            except ResourceBusyError as err:
+                self.logger.warning(
+                    "Announcement to player %s - restoring its member %s failed: %s",
+                    group_player.name,
+                    member.name,
+                    err,
+                )
 
     async def _pause_source_for_announcement(self, player: Player) -> None:
         """Give a live source a chance to pause before its output stops."""

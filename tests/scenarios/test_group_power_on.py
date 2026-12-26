@@ -2719,7 +2719,7 @@ async def _announce(
     Play an announcement on a player with the real controller, and let the clip play out.
 
     Only the rendering of the audio is stubbed, and each speaker stops by itself a second after
-    it was told to play while the announcement of the group or of the player runs.
+    it was told to play the clip, which members of a universal group get as its stream.
 
     :param player_id: The player the announcement is sent to.
     :param group_id: The group player of the speakers, None when they have none.
@@ -2733,7 +2733,9 @@ async def _announce(
             await play_media(media)
             group = scenario.mass.players.get_player(group_id) if group_id else None
             if media.media_type == MediaType.ANNOUNCEMENT or (
-                group is not None and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+                media.media_type == MediaType.FLOW_STREAM
+                and group is not None
+                and group.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
             ):
                 asyncio.get_running_loop().call_later(
                     1, lambda: speaker._apply("stop", playback_state=PlaybackState.IDLE)

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, SleepTimerMode
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature, SleepTimerMode
 from music_assistant_models.errors import PlayerCommandFailed
+from music_assistant_models.player import PlayerSource
 
 from music_assistant.controllers.streams.announcements import AnnouncementRender
 
@@ -21,6 +22,7 @@ from .test_grouping import (
     _state,
     _stop,
 )
+from .test_paused_live_source import SOURCE_ID, SOURCE_URI, LiveSource
 from .test_paused_queue import PLAYED_SECONDS, _play_in_flow_mode, _speaker
 from .test_queue_paused_by_a_stop import _watch_queue_states
 
@@ -302,3 +304,182 @@ async def test_a_player_stays_playing_while_its_music_starts_again_after_an_anno
     assert player_states <= {PlaybackState.PLAYING}
     assert set(queue_states()) <= {PlaybackState.PLAYING}
     assert _state(scenario, player_id).sleep_timer_mode == SleepTimerMode.END_OF_ITEM
+
+
+@pytest.mark.parametrize("playing", ["Kitchen", "Office", "Kitchen and Office"])
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_the_members_of_an_idle_group_play_their_own_music_on_after_its_announcement(
+    scenario: Scenario, group_type: str, playing: str
+) -> None:
+    """
+    A member that plays its own music stops for an announcement to its idle group and plays on.
+
+    Downstairs, a group of Kitchen and Office, plays nothing. What a member plays itself stops
+    for the clip and continues after it where it was, with its sleep timer. A member that
+    played nothing stays idle, and so does Downstairs.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    :param playing: The members that play their own music.
+    """
+    names = ("Kitchen", "Office")
+    _, speakers = await _speakers(scenario, *names)
+    player_ids = [_player_id(scenario, speaker) for speaker in speakers]
+    group_id = await _group(scenario, group_type, *player_ids)
+    busy = [player_ids[names.index(name)] for name in names if name in playing]
+    for player_id in busy:
+        await scenario.play(player_id)
+        scenario.mass.players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+    await scenario.advance(PLAYED_SECONDS)
+    played = {player_id: _elapsed(scenario, player_id) for player_id in busy}
+    for speaker in speakers:
+        speaker.commands.clear()
+
+    announced_at = scenario.wall_time()
+    await _announce(scenario, group_id, group_id, speakers)
+
+    for speaker, player_id in zip(speakers, player_ids, strict=True):
+        state = _state(scenario, player_id)
+        assert (state.active_group, state.synced_to) == (None, None)
+        if player_id not in busy:
+            assert state.playback_state == PlaybackState.IDLE
+            continue
+        assert _commands(speaker)[0] == ("stop",)
+        assert _commands(speaker)[-1] == ("play_media", MediaType.TRACK)
+        assert state.playback_state == PlaybackState.PLAYING
+        assert state.sleep_timer_mode == SleepTimerMode.END_OF_ITEM
+        # it missed the seconds the clip took, and no more than that
+        elapsed = _elapsed(scenario, player_id)
+        assert played[player_id] + 10 < elapsed
+        assert elapsed < played[player_id] + scenario.wall_time() - announced_at
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    for player_id in busy:
+        await _stop(scenario, player_id)
+
+
+async def test_the_members_of_an_idle_group_play_on_after_its_announcement_failed(
+    scenario: Scenario,
+) -> None:
+    """The music that a member played itself continues when the clip to its idle group fails."""
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    office_id = _player_id(scenario, office)
+    group_id = await _group(scenario, "sync_group", _player_id(scenario, kitchen), office_id)
+    await scenario.play(office_id)
+    await scenario.idle()
+    office.commands.clear()
+    clip_refused = AsyncMock(side_effect=PlayerCommandFailed("The speaker refuses the clip"))
+
+    with (
+        patch.object(AnnouncementRender, "_render", new=_rendered_clip),
+        patch.object(kitchen, "play_media", new=clip_refused),
+    ):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                group_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        await scenario.advance(20)
+        with pytest.raises(PlayerCommandFailed):
+            await clip
+
+    clip_refused.assert_awaited_once()
+    assert _commands(office) == [("stop",), ("play_media", MediaType.TRACK)]
+    assert _state(scenario, office_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, office_id)
+
+
+@pytest.mark.parametrize("leader", ["Kitchen", "Office", "Den"])
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_member_of_an_idle_group_plays_on_with_the_player_it_was_grouped_with(
+    scenario: Scenario, group_type: str, leader: str
+) -> None:
+    """
+    An announcement to an idle group leaves its members grouped as they were.
+
+    Downstairs, a group of Kitchen and Office, plays nothing. Its members were grouped by hand,
+    with each other or Office with Den, and play. They play on in that same group after the
+    clip, and Den plays all along: only Office leaves it for the clip.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    :param leader: The speaker that leads what plays: Kitchen leads Office, Office leads
+        Kitchen, or Den, which is not in Downstairs, leads Office.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen_id, office_id, den_id = (_player_id(scenario, speaker) for speaker in speakers)
+    group_id = await _group(scenario, group_type, kitchen_id, office_id)
+    leader_id = {"Kitchen": kitchen_id, "Office": office_id, "Den": den_id}[leader]
+    follower_id = kitchen_id if leader == "Office" else office_id
+    await scenario.mass.players.cmd_set_members(leader_id, player_ids_to_add=[follower_id])
+    await scenario.idle()
+    await scenario.play(leader_id)
+    follower = next(x for x in speakers if _player_id(scenario, x) == follower_id)
+    # it plays on for a moment after it was taken off its leader, as a real speaker does
+    await scenario.report(follower, playback_state=PlaybackState.PLAYING)
+    await scenario.idle()
+    scenario.clear_events()
+
+    await _announce(scenario, group_id, group_id, speakers)
+
+    assert _state(scenario, leader_id).playback_state == PlaybackState.PLAYING
+    assert _state(scenario, leader_id).group_members == [leader_id, follower_id]
+    assert _state(scenario, follower_id).synced_to == leader_id
+    if leader == "Den":
+        states = {state.playback_state for state in scenario.player_updates(leader_id)}
+        assert states <= {PlaybackState.PLAYING}
+    await _stop(scenario, leader_id)
+
+
+@pytest.mark.parametrize("plays", ["live source", "TV input"])
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_member_of_an_idle_group_returns_to_its_source_after_the_announcement(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, group_type: str, plays: str
+) -> None:
+    """
+    A member that played a source of its own returns to it after a clip to its idle group.
+
+    Office, a member of the idle group Downstairs, plays Spotify Connect, or the TV that is
+    connected to it. Spotify Connect is paused for the clip and told to play on after it, and
+    is never let go. The TV input is selected again.
+
+    :param group_type: ``"sync_group"`` or ``"universal_group"``.
+    :param plays: What Office plays.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office")
+    office = speakers[1]
+    office_id = _player_id(scenario, office)
+    group_id = await _group(scenario, group_type, _player_id(scenario, speakers[0]), office_id)
+    live_source = LiveSource(scenario, monkeypatch)
+    live_source.provider.pause_for_announcement = AsyncMock()
+    live_source.provider.resume_after_announcement = AsyncMock(return_value=True)
+    select_input = AsyncMock()
+    if plays == "live source":
+        await live_source.play(office_id)
+    else:
+        monkeypatch.setattr(office, "select_source", select_input)
+        await scenario.report(
+            office,
+            supported_features=office.supported_features | {PlayerFeature.SELECT_SOURCE},
+            source_list=[PlayerSource(id="tv", name="TV", is_input=True)],
+            active_source="tv",
+            playback_state=PlaybackState.PLAYING,
+        )
+        await scenario.idle()
+
+    await _announce(scenario, group_id, group_id, speakers)
+
+    if plays == "live source":
+        assert _state(scenario, office_id).active_source == SOURCE_URI
+        live_source.provider.pause_for_announcement.assert_awaited_once_with(SOURCE_ID, office_id)
+        live_source.provider.resume_after_announcement.assert_awaited_once_with(
+            SOURCE_ID, office_id
+        )
+        live_source.provider.on_source_released.assert_not_awaited()
+    else:
+        select_input.assert_awaited_once_with("tv")
+    await _stop(scenario, office_id)
+
+
+def _elapsed(scenario: Scenario, player_id: str) -> float:
+    """Return how far the queue of a player is in its track."""
+    queue = scenario.queue(scenario.mass.player_queues.queue_id_for(player_id))
+    assert queue is not None
+    return queue.corrected_elapsed_time

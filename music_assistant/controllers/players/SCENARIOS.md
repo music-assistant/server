@@ -2750,6 +2750,40 @@ Kitchen and Office.
 - Proven by:
   `test_announcements.py::test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays`
 
+### GROUP-99 · Music that a member plays itself continues after an announcement to its idle group
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing, while Kitchen,
+Office or each of them plays its own music. An announcement to Downstairs stops that music, plays on
+both, and the music then continues where it was, also when the clip fails. A sleep timer stays set.
+A member that played nothing stays idle.
+
+- End-to-end: **possible with** two speakers that do not announce natively, and a client that sends
+  an announcement.
+- Proven by:
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_their_own_music_on_after_its_announcement`
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_on_after_its_announcement_failed`
+
+### GROUP-100 · Members of an idle group stay grouped as they were after its announcement
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing. Kitchen and
+Office were grouped by hand and play, or Office plays with Den, which is not in Downstairs. After an
+announcement to Downstairs they play on in the same group. Den plays all along: only Office leaves it
+for the clip.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_plays_on_with_the_player_it_was_grouped_with`
+
+### GROUP-101 · A member of an idle group returns to its own source after its announcement
+
+Office, a member of the idle group Downstairs, plays Spotify Connect or the TV that is connected to
+it. After an announcement to Downstairs, Spotify Connect plays on on Office, or Office is back on its
+TV input.
+
+- End-to-end: **possible with** a speaker that has an input and does not announce natively, a Spotify
+  account, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_returns_to_its_source_after_the_announcement`
+
 ## Multi-channel players in a group
 
 In these scenarios Kitchen is a multi-channel player of Sendspin speakers, which plays in a

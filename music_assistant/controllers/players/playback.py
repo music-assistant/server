@@ -35,7 +35,11 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerOptionValueType  # noqa: TC002
 
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, OUTPUT_PROTOCOL_NATIVE
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+    OUTPUT_PROTOCOL_NATIVE,
+)
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -843,7 +847,11 @@ class PlaybackMixin(_PlayerControllerBase):
         # announcement is the exception: it interrupts the player and hands it straight
         # back, so releasing the source would tear down a session that is about to
         # resume — and one that cannot be re-selected once its plugin has let go.
-        if media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.ANNOUNCEMENT):
+        # A member of a universal group gets it as part of the stream of the group.
+        if media.media_type not in (
+            MediaType.AUDIO_SOURCE,
+            MediaType.ANNOUNCEMENT,
+        ) and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             await self._release_audio_source(player_id)
         if player.fake_paused:
             player.end_fake_pause()

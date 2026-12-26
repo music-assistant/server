@@ -862,6 +862,11 @@ members play it through protocols of one provider, the first one in the order th
 prefers that all of them can start it in step through, also when the own protocol of a member
 would play an announcement on the member itself.
 
+While a group plays nothing, its members can play music of their own, alone or in another group.
+An announcement that the group plays as media stops each of those members for the clip and gives it
+back what it played afterwards, as after an announcement to that member itself. The group is
+stopped first, as it would hold its members for a while after the clip.
+
 An announcement holds the player (and its group) for as long as it plays. One that plays in place
 (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
 player in its group and holds that player alone, so announcements to several members of one group
@@ -1091,6 +1096,8 @@ A command holds the lock of the player it works on, and of no player it only pas
   out of its group, the queue play actions and the restart that applies a changed DSP setting
   (the resume of the player's queue, or the stop and play of a player without one) use it, and so
   does the queue controller where it stops, resumes or moves on a queue by itself.
+- An announcement that a group plays as media takes, under the lock of that group, those same locks
+  for each member that plays something of its own, while it frees and while it restores that member.
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
