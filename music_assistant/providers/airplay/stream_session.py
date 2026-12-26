@@ -367,8 +367,8 @@ class AirPlayStreamSession:
             # so the binary keeps its stdin reader alive across the seek.
             if self._audio_source_task and not self._audio_source_task.done():
                 self._audio_source_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._audio_source_task
+                # unlike suppressing the error, this lets a cancellation of this start through
+                await asyncio.gather(self._audio_source_task, return_exceptions=True)
             unflushed = await self._restart_member_feeds(media)
             await self._remove_unflushed_silent_members(unflushed)
             self.media = media
@@ -382,6 +382,10 @@ class AirPlayStreamSession:
             await self._start_members(position_ms, self._anchor_start_unix_ms(warm=True))
             self._join_silent_members()
         except asyncio.CancelledError:
+            if media.media_type == MediaType.AUDIO_SOURCE:
+                # left alone, the feed would still open the source and have it play again. For
+                # other media the session stays: a newer skip cancels this one and goes on with it
+                await self.stop()
             raise
         except AudioSourceRefusedError:
             # logged by the streams controller, and a cold restart would only be refused again
@@ -1711,13 +1715,12 @@ class AirPlayStreamSession:
 
         :param live_feed: The feed of the source.
         :raises AudioSourceRefusedError: When the source refuses to play.
-        :raises PlayerCommandFailed: When the source ended without any audio.
+        :raises PlayerCommandFailed: When the source gave no audio.
         """
         await self._wait_feed_reached(live_feed.opened)
         if self._source_refusal is not None:
             raise self._source_refusal
-        task = self._audio_source_task
-        if task and task.done() and not live_feed.opened.is_set():
+        if not live_feed.opened.is_set():
             raise PlayerCommandFailed("the live source handed over no audio")
 
     async def _wait_feed_reached(self, reached: asyncio.Event) -> None:

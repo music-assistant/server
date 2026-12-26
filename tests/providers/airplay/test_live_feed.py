@@ -20,6 +20,7 @@ from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSou
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.airplay.constants import (
     AIRPLAY_COLD_GROUP_START_LEAD_MS,
+    AIRPLAY_FEED_START_TIMEOUT,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LIVE_LEAD_BUFFERED_MS,
     AIRPLAY_LIVE_LEAD_MS,
@@ -1004,22 +1005,23 @@ async def test_the_delay_follows_the_members_of_the_moment(
 
 
 @pytest.mark.parametrize(
-    ("failure", "raised"),
+    ("answers_after", "failure", "raised"),
     [
-        (AudioSourceRefusedError("Not the active device"), AudioSourceRefusedError),
-        (AudioError("Failed to acquire the source"), PlayerCommandFailed),
-        (None, PlayerCommandFailed),
+        (1, AudioSourceRefusedError("Not the active device"), AudioSourceRefusedError),
+        (1, AudioError("Failed to acquire the source"), PlayerCommandFailed),
+        (1, None, PlayerCommandFailed),
+        (AIRPLAY_FEED_START_TIMEOUT + 5, None, PlayerCommandFailed),
     ],
 )
 async def test_a_source_that_does_not_play_fails_the_start(
-    failure: Exception | None, raised: type[Exception]
+    answers_after: float, failure: Exception | None, raised: type[Exception]
 ) -> None:
     """It is only opened once the members play, and the start waits for its answer."""
     session, (member,), _ = _make_group(0.0, timed=False)
     member.player.stream.write_audio_eof = AsyncMock()
 
     async def _source() -> AsyncGenerator[bytes]:
-        await asyncio.sleep(1)
+        await asyncio.sleep(answers_after)
         if failure:
             raise failure
         for chunk in list[bytes]():
@@ -1049,3 +1051,71 @@ async def test_a_source_that_takes_over_from_queue_music_has_the_short_delay() -
     frames, times = member.heard()
     assert len(frames) == pytest.approx(3 * _RATE, abs=_CHUNK)
     assert line.delay_ms(frames, times) == pytest.approx(AIRPLAY_LIVE_SOLO_LEAD_MS, abs=1)
+
+
+@pytest.mark.parametrize("cancelled_while", ["music_ends", "flushing", "timeline_runs"])
+async def test_a_warm_start_that_is_cancelled_does_not_open_the_source(
+    cancelled_while: str,
+) -> None:
+    """A source that was paused while it started is not made to play again."""
+    session, (member,), sender = _make_group(0.0, media_type=MediaType.TRACK, timed=False)
+    line = _LineIn(session)
+    live = PlayerMedia(uri="live", media_type=MediaType.AUDIO_SOURCE, source_id="player")
+    reached = asyncio.Event()
+
+    async def _music() -> AsyncGenerator[bytes]:
+        try:
+            async for chunk in sender.play(20, lead=0):
+                yield chunk
+        finally:
+            if cancelled_while == "music_ends":
+                reached.set()
+                await asyncio.sleep(1)
+
+    async def _flush() -> bool:
+        if cancelled_while == "flushing":
+            reached.set()
+            await asyncio.sleep(1)
+        return True
+
+    member.player.stream.flush.side_effect = _flush
+
+    async with _playing(session, _music()):
+        await asyncio.sleep(3)
+        start = asyncio.create_task(session.replace(_then_quiet(line.play(3)), live))
+        if cancelled_while == "timeline_runs":
+            while session._live_feed is None or not session.timeline_started.is_set():
+                await asyncio.sleep(0.01)
+        else:
+            await reached.wait()
+        assert not line.handed_over
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start
+        await asyncio.sleep(5)
+
+    assert not line.handed_over
+    assert not session.sync_clients
+    member.player.stream.stop.assert_awaited_once_with(force=True)
+
+
+async def test_a_skip_that_is_cancelled_by_the_next_one_keeps_the_session() -> None:
+    """The next track of a quick series of skips starts warm as well."""
+    session, (member,), sender = _make_group(0.0, media_type=MediaType.TRACK, timed=False)
+    track = PlayerMedia(uri="track", media_type=MediaType.TRACK, source_id="player")
+
+    async with _playing(session, _then_quiet(sender.play(20, lead=0))):
+        await asyncio.sleep(3)
+        member.start_takes = [1]
+        skip = asyncio.create_task(session.replace(_then_quiet(sender.play(5, lead=0)), track))
+        await asyncio.sleep(0.5)
+        skip.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await skip
+
+        assert await session.replace(_then_quiet(sender.play(5, lead=0)), track)
+        assert session._audio_source_task is not None
+        session._audio_source_task.cancel()
+        await asyncio.gather(session._audio_source_task, return_exceptions=True)
+
+    member.player.stream.stop.assert_not_awaited()
