@@ -88,20 +88,6 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         """
         return self._streams.get(player_id, {}).get(key)
 
-    def in_use(self, owner_id: str, session_id: str) -> bool:
-        """
-        Return whether a stream of an owner is in use in a playback session.
-
-        :param owner_id: The queue, or the player of a live source, whose streams to look at.
-        :param session_id: The playback session the stream must belong to.
-        """
-        return any(
-            stream.in_use
-            for streams in self._streams.values()
-            for key, stream in streams.items()
-            if key.owner_id == owner_id and key.session_id == session_id
-        )
-
     def add(self, player_id: str, key: KeptStreamKey, stream: StreamT) -> None:
         """
         Add the stream a player fetches an item as, in place of the oldest it has too many.

@@ -10,8 +10,6 @@ import pytest
 from music_assistant_models.enums import EventType, IdentifierType, PlaybackState, QueueOption
 from music_assistant_models.player_queue import PlayLogEntry
 
-from music_assistant.controllers.streams.kept_streams import KeptStreamKey
-
 from .harness import TEST_TRACK_URI, Event, FakeProtocol, Scenario, VisiblePlayer
 
 if TYPE_CHECKING:
@@ -419,21 +417,14 @@ async def test_a_pause_is_not_counted_for_a_device_that_returns_without_a_positi
 
 @pytest.mark.parametrize(
     ("provider_reloads", "fetches", "kept"),
-    [
-        (True, "stream", True),
-        (True, "hls", True),
-        (True, "live_hls", True),
-        (True, None, False),
-        (False, "stream", False),
-        (False, "hls", False),
-        (False, "live_hls", False),
-    ],
+    [(True, True, True), (True, False, False), (False, True, False)],
+    ids=["provider_reloads", "provider_reloads_without_a_stream", "device_lost"],
 )
 async def test_audio_is_kept_only_for_a_device_that_still_fetches_it(
     scenario: Scenario,
     monkeypatch: pytest.MonkeyPatch,
     provider_reloads: bool,
-    fetches: str | None,
+    fetches: bool,
     kept: bool,
 ) -> None:
     """The audio of a queue outlives a detach only if its device still fetches it."""
@@ -449,21 +440,10 @@ async def test_audio_is_kept_only_for_a_device_that_still_fetches_it(
     assert streamdetails is not None
     # no audio is streamed here
     streamdetails.buffer = audio_buffer = MagicMock(clear=AsyncMock())
-    streams = scenario.mass.streams
-    item_id = queue.current_item.queue_item_id
-    # an HLS stream is fetched in parts: no request is open between two of them
-    hls_stream = MagicMock(in_use=True)
-    if fetches == "stream":
-        monkeypatch.setattr(streams, "requested_item_ids", lambda _queue_id, _session_id: {item_id})
-    elif fetches is not None:
-        session_id = scenario.mass.player_queues.queue_data(queue.queue_id).session_id
-        assert session_id is not None
-        registry = streams._hls_streams if fetches == "hls" else streams._live_hls_streams
-        registry.add(
-            satellite.protocol_id,
-            KeptStreamKey(session_id, queue.queue_id, item_id, 0),
-            hls_stream,
-        )
+    requested = {queue.current_item.queue_item_id} if fetches else set()
+    monkeypatch.setattr(
+        scenario.mass.streams, "requested_item_ids", lambda _queue_id, _session_id: requested
+    )
 
     if provider_reloads:
         await scenario.reload_provider(hass_players)
@@ -473,4 +453,3 @@ async def test_audio_is_kept_only_for_a_device_that_still_fetches_it(
 
     assert (streamdetails.buffer is audio_buffer) is kept
     assert audio_buffer.clear.await_count == (0 if kept else 1)
-    assert hls_stream.close.called is (not kept and fetches in ("hls", "live_hls"))

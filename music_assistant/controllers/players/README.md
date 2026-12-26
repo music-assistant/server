@@ -577,9 +577,9 @@ saved queue right after `PLAYER_ADDED`, so a subscriber of that event can not co
 yet; `QUEUE_ADDED` tells when it can. The id of the queue is known earlier: the player gets it
 before its first state is calculated. When the protocol that rendered the audio of the player is
 detached, the queue releases its audio and pending work and keeps its items and position. It keeps
-its audio as well when the provider unloads while the device still fetches a stream of the queue.
-The queue goes with the player object, and its saved state when the player is removed (not when it
-is disabled).
+its audio as well when the provider unloads while the device still has a request open for the stream
+of the queue. The queue goes with the player object, and its saved state when the player is removed
+(not when it is disabled).
 
 ## Commands, Outputs, Volume and Power
 

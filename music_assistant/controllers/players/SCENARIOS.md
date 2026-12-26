@@ -224,10 +224,9 @@ speaker, before the restart or after it, is not counted: the queue holds its pos
 
 ### AWAY-37 · The audio a device still fetches is kept while its provider reloads
 
-The Kitchen speaker fetches the stream of its queue, in one request or in parts as HLS. When its
-provider reloads, the audio of the queue is kept, so the speaker can fetch the rest of the track.
-When the provider loses the speaker, or reloads while the speaker fetches nothing, the audio is
-released at once.
+The Kitchen speaker fetches the stream of its queue. When its provider reloads, the audio of the
+queue is kept, so the track plays to its end. When the provider loses the speaker, or reloads while
+the speaker fetches nothing, the audio is released at once.
 
 - End-to-end: **no**: no virtual player plays on while its provider is away.
 - Proven by: `test_attach_detach.py::test_audio_is_kept_only_for_a_device_that_still_fetches_it`
