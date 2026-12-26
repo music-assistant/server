@@ -5,7 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from music_assistant_models.enums import DashboardType
+from music_assistant_models.enums import DashboardType, MediaType
+from music_assistant_models.media_items import (
+    BrowseFolder,
+    ItemMapping,
+    MediaItemType,
+    Playlist,
+    ProviderMapping,
+    Track,
+)
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.helpers.api import parse_value
 
@@ -126,3 +135,39 @@ def test_parse_value_dict_names_the_failing_key() -> None:
     """A dict key that does not fit its type is reported with the argument it belongs to."""
     with pytest.raises(TypeError, match="invalid for supported_types key"):
         parse_value("supported_types", {1: "a"}, dict[str, str])
+
+
+def test_parse_value_unique_list() -> None:
+    """A json list is parsed into a UniqueList when the annotation is UniqueList[...]."""
+    result = parse_value("values", ["a", "b", "a"], UniqueList[str])
+    assert isinstance(result, UniqueList)
+    assert result == ["a", "b"]
+
+
+def test_parse_value_unique_list_of_media_items() -> None:
+    """A cached recommendation row is parsed back into a UniqueList of media items."""
+    track = Track(
+        item_id="1",
+        provider="qqmusic",
+        name="Track",
+        provider_mappings={
+            ProviderMapping(item_id="1", provider_domain="qqmusic", provider_instance="qqmusic")
+        },
+    )
+    playlist = Playlist(
+        item_id="2",
+        provider="qqmusic",
+        name="Playlist",
+        provider_mappings={
+            ProviderMapping(item_id="2", provider_domain="qqmusic", provider_instance="qqmusic")
+        },
+    )
+    result = parse_value(
+        "get_recommendation_items",
+        [track.to_dict(), playlist.to_dict()],
+        UniqueList[MediaItemType | ItemMapping | BrowseFolder],
+    )
+    assert isinstance(result, UniqueList)
+    assert isinstance(result[0], Track)
+    assert result[0].media_type == MediaType.TRACK
+    assert isinstance(result[1], Playlist)
