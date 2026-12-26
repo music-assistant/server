@@ -17,6 +17,7 @@ from hass_client.exceptions import BaseHassClientError, FailedCommand, NotConnec
 from multidict import CIMultiDict
 from music_assistant_models.enums import EventType, ProviderFeature
 from music_assistant_models.errors import (
+    InvalidDataError,
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
@@ -711,6 +712,15 @@ async def test_ai_query_uses_the_requested_engine() -> None:
 
         service_data = hass.send_command.call_args.kwargs["service_data"]
         assert service_data["entity_id"] == "ai_task.second"
+
+
+async def test_ai_query_without_data_is_a_refused_request() -> None:
+    """An answer without data tells the query got no reply to use, not that the engine is down."""
+    async with _start_provider([_state("ai_task.first", "First")]) as (provider, hass):
+        hass.send_command = AsyncMock(return_value={"response": {"data": ""}})
+
+        with pytest.raises(InvalidDataError):
+            await provider.ai_query("What is this song?")
 
 
 async def test_ai_query_not_advertised_without_entity() -> None:

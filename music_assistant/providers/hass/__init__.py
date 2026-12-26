@@ -43,6 +43,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    InvalidDataError,
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
@@ -728,7 +729,7 @@ class HomeAssistantProvider(PluginProvider):
         data = response.get("data") if isinstance(response, dict) else None
         if not data:
             msg = f"AI Task returned no data in response: {result}"
-            raise MusicAssistantError(msg)
+            raise InvalidDataError(msg)
         return str(data)
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:

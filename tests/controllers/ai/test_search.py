@@ -13,6 +13,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import (
     ActionUnavailable,
     InsufficientPermissions,
+    RateLimited,
     ResourceBusyError,
     ResourceTemporarilyUnavailable,
 )
@@ -412,9 +413,7 @@ async def test_answers_are_kept_for_an_hour(mass_minimal: MusicAssistant, clock:
     assert plugin.ai_query.await_count == 2
 
 
-async def test_an_empty_answer_is_kept_and_an_error_is_not(
-    mass_minimal: MusicAssistant, clock: Clock
-) -> None:
+async def test_an_empty_answer_is_kept_and_an_error_is_not(mass_minimal: MusicAssistant) -> None:
     """Asking again after an empty answer costs no call, asking again after an error does."""
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
@@ -430,7 +429,6 @@ async def test_an_empty_answer_is_kept_and_an_error_is_not(
     plugin.ai_query.side_effect = ValueError
     with pytest.raises(ResourceTemporarilyUnavailable):
         await controller.get_search_suggestions("queen mama song")
-    clock.now += 60
     plugin.ai_query.side_effect = None
     plugin.ai_query.return_value = _reply(QUEEN)
     assert await controller.get_search_suggestions("queen mama song") == [QUEEN_SUGGESTION]
@@ -533,7 +531,8 @@ async def test_a_refused_call_does_not_count_for_the_user(
     """A request that the engine never saw leaves the calls of the user as they were."""
     plugin = create_text_plugin("alpha")
     controller = await set_up_controller(mass_minimal, plugin)
-    plugin.ai_query.side_effect = ValueError
+    # an engine that asks for a wait is left alone from its first error
+    plugin.ai_query.side_effect = RateLimited("slow down")
     with pytest.raises(ResourceTemporarilyUnavailable):
         await controller.get_search_suggestions("question")
     plugin.ai_query.side_effect = None

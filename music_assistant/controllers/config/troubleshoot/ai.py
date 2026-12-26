@@ -12,7 +12,6 @@ The answer notes it when the engine suggests settings that are not offered.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from dataclasses import dataclass, field, replace
@@ -20,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
+from music_assistant_models.errors import MusicAssistantError
 
 from music_assistant.controllers.config.troubleshoot.helpers import (
     describe_settings,
@@ -336,24 +336,24 @@ async def _get_reply(session: SetupSession, engine: AIEngine, prompt: str) -> AI
     while True:
         try:
             return await session.progress_until(
-                _ask_engine(engine, prompt), step_id=AI_THINKING_STEP_ID
+                _ask_engine(session.mass, engine, prompt), step_id=AI_THINKING_STEP_ID
             )
-        except Exception as err:  # noqa: BLE001 - the engine is a plugin, whose failure ends the same way
+        except (MusicAssistantError, ValueError) as err:
             LOGGER.warning("The AI engine %s gave no answer: %r", engine.uid, err)
         actions = [ACTION_RETRY, ACTION_REPORT]
         if await _ask_action(session, AI_FAILED_STEP_ID, [failed], actions) != ACTION_RETRY:
             return None
 
 
-async def _ask_engine(engine: AIEngine, prompt: str) -> AIReply:
+async def _ask_engine(mass: MusicAssistant, engine: AIEngine, prompt: str) -> AIReply:
     """
     Return the reply of the engine to a prompt.
 
+    :param mass: The MusicAssistant instance.
     :param engine: The AI engine.
     :param prompt: The prompt.
     """
-    async with asyncio.timeout(AI_QUERY_TIMEOUT):
-        reply = await engine.provider.ai_query(prompt, engine_id=engine.id)
+    reply = await mass.ai.query_text_engine(prompt, timeout=AI_QUERY_TIMEOUT, engine=engine)
     return parse_ai_reply(reply)
 
 
