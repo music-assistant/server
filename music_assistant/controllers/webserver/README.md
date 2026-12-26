@@ -260,14 +260,18 @@ Manages individual WebSocket connections:
    code after step 3, see below), a short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
    the `return_url` with the token appended as `code` parameter
-7. **Client Handling**: The page asks for consent first when `return_url` is valid but not
-   trusted. Trusted are the same origin, localhost, a private network address, the configured
-   base URL and External URL, and the allowlisted Home Assistant and app URLs (see
-   `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
+7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
+   question of the one-time code flow below (its step 2). Trusted are the same origin, localhost, a
+   private network address, the configured base URL and External URL, and the allowlisted Home
+   Assistant and app URLs (see `is_allowed_redirect_url` in
+   [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
    `return_url` (`/` when none or an invalid one was given), where the client reads the token
    from the `code` parameter
+8. **Failure**: The callback answers with [error.html](../../helpers/resources/error.html), which
+   gives the reason and leads back to the `return_url`, or to the start page of the server when the
+   sign-in is not known (any more) or has no valid `return_url`
 
 ### Login Flow (redirect sign-in with a one-time code)
 
@@ -281,12 +285,17 @@ and trades it for its token. This works for every auth provider.
    with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
    or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
    added to its query: with a redirect when that URL is trusted, else from a page that names its
-   origin and asks first. A sign-in to link is only redirected to this server itself (the address
-   of the callback, the base URL or the External URL) or to the mobile app, and asks first for
-   any other address
+   origin and asks first
+   ([sign_in_consent.html](../../helpers/resources/sign_in_consent.html)). An address stops being
+   asked about once it is set as the External URL. Cancel on that page returns to the `return_url`
+   with `error=access_denied`, `error_description` and `state`, and leaves the code to expire. The
+   page is never shown in a frame. A sign-in to link is only redirected to this server itself (the
+   address of the callback, the base URL or the External URL) or to the mobile app, and asks first
+   for any other address
 3. **Failure**: When the identity provider returns an error or the sign-in can not be verified, a
    trusted `return_url` gets `error` (a translation key), `error_description` (the reason in
-   English) and `state` instead. For any other the callback answers with its error page
+   English) and `state` instead. For any other the callback answers with its error page,
+   whose button names the origin of the `return_url` and leads there without them
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)`. Any attempt that
    is not throttled uses the code up. An unknown or expired code, another state and a wrong
    verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,

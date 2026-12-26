@@ -284,7 +284,11 @@ async def test_a_role_that_is_deleted_keeps_its_entry_when_other_options_are_sav
             "The identity provider did not accept the sign-in of Music Assistant",
             "token_exchange_failed",
         ),
-        ("refused", "The identity provider refused the sign-in", "idp_refused"),
+        (
+            "refused",
+            "The sign-in was cancelled or refused at the identity provider.",
+            "idp_refused",
+        ),
         (
             "changed",
             "The identity provider can no longer be used the way it is set up",
