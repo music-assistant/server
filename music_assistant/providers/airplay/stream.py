@@ -369,6 +369,11 @@ class AirPlayStream:
         return self._connected.is_set()
 
     @property
+    def started(self) -> bool:
+        """Return whether the last start of playback on this stream was answered."""
+        return self._started.is_set()
+
+    @property
     def receiver_closed(self) -> bool:
         """Whether the receiver ended the session itself, e.g. when another sender took over."""
         return self._receiver_closed

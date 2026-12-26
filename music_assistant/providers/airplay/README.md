@@ -671,6 +671,11 @@ When `device-prevent-playback=1` is received:
 - Device is powered off
 - Streaming session removes the player from the active session
 
+It only counts once playback on the stream has started. A Denon AVR-X2700H and a Sonos Port also
+send it, with a `0` right behind it, while a session is set up: the Port when it still holds the
+session it lost the network on. A source that is chosen on the device in that short time is
+therefore not noticed.
+
 ## External CLI Binaries
 
 ### Why External Binaries?

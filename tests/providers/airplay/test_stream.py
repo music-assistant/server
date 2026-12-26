@@ -2521,6 +2521,27 @@ async def test_start_failure_does_not_outlive_its_command() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_counts_as_started_once_its_start_is_answered() -> None:
+    """A connected stream only counts as started when the binary answered its START."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._handle_status_line("[STATUS] connected")
+    assert stream.connected
+    assert not stream.started
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=True):
+        start_task = asyncio.create_task(stream.start(START_UNIX_MS, 0))
+        await asyncio.sleep(0)
+        assert not stream.started
+        stream._handle_status_line(
+            f"[STATUS] started requested_unix_ms={START_UNIX_MS} at_unix_ms={START_UNIX_MS}"
+        )
+        await start_task
+
+    assert stream.started
+
+
+@pytest.mark.asyncio
 async def test_start_returns_the_instant_the_binary_scheduled() -> None:
     """A corrected ack, not the commanded instant, is what the caller maps content onto."""
     stream = AirPlayStream(_make_player())
