@@ -69,7 +69,8 @@ mapping that can not be read turns creating users off.
 
 1. `preset`: the identity provider, for its defaults.
 2. `issuer`: the issuer URL, which is checked by reading its discovery document.
-3. `client`: the client ID and secret, with the redirect URIs to register.
+3. `client`: the client ID and secret, with the redirect URIs to register: a single one to copy,
+   several as a list.
 4. `provisioning` (a new instance only): `create_users`, `default_role` and `role_mapping`. A
    mapping that can not be used is refused with `role_mapping_invalid` or `role_unknown`. Later
    these are changed in the settings of the provider.
@@ -80,6 +81,8 @@ mapping that can not be read turns creating users off.
    unless another user holds it. A test that fails shows why on the `test` step, with the keys of
    What a failed sign-in says, `idp_refused` when the identity provider turned the sign-in down,
    or `test_timed_out` after 10 minutes. It can be repeated or left out; it never ends the setup.
+6. The last step says whether the sign-in was linked (`finish_linked`, `finish_not_linked`) when
+   the user could choose that.
 
 A test signs nobody in and stores nothing. It returns to the address a sign-in from the same browser
 returns to (see Redirect URIs), so that address must be registered as a redirect URI. Over Ingress,

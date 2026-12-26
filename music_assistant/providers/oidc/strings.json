@@ -73,7 +73,7 @@
     },
     "client": {
       "title": "Connect Music Assistant",
-      "description": "Register Music Assistant as an application (client) at your identity provider, with these redirect URIs:\n\n{0}\n\nThen enter the client ID and client secret you get for it."
+      "description": "Register Music Assistant as an application (client) at your identity provider, and allow every redirect URI below. Then enter the client ID and client secret you get for it.\n\n{0}"
     },
     "provisioning": {
       "title": "Who can sign in",
@@ -90,6 +90,12 @@
     "test_result": {
       "title": "The sign-in works",
       "description": "Your identity provider signed you in with these claims:\n\n{0}"
+    },
+    "finish_linked": {
+      "description": "This sign-in is linked to your account. From now on it signs you in as the user you are now."
+    },
+    "finish_not_linked": {
+      "description": "This sign-in is not linked to your account. To link it later, reconfigure this sign-in method, test it again and choose to link it."
     }
   },
   "errors": {

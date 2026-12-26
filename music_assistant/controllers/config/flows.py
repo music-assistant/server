@@ -671,7 +671,9 @@ class SetupFlowMixin:
             )
         except Exception as err:
             raise _setup_flow_error(err) from err
-        session.finish_step_id = self._provider_finish_step_id(config.instance_id)
+        # a flow that chose its own ending keeps it
+        if session.finish_step_id == "finish":
+            session.finish_step_id = self._provider_finish_step_id(config.instance_id)
         return {"instance_id": config.instance_id}
 
     async def _finish_provider_reconfigure(

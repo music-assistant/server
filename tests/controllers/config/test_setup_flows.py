@@ -373,6 +373,22 @@ async def test_finish_step_id_reflects_library_import(
     assert finish_step.step_id == expected_step_id
 
 
+async def test_a_flow_that_chooses_its_ending_keeps_it(flow_mass: MusicAssistant) -> None:
+    """The FINISH step a flow sets is not replaced when its provider is created."""
+
+    async def run_setup(session: SetupSession) -> None:
+        session.finish_step_id = "finish_own"
+        await session.finish({})
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        _use_provider_module((), {ProviderFeature.LIBRARY_TRACKS}),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+    assert step.type == FlowStepType.FINISH
+    assert step.step_id == "finish_own"
+
+
 async def test_zero_input_library_provider_finish_step_id(flow_mass: MusicAssistant) -> None:
     """A flow-less provider's synthesized FINISH step carries the library-import copy too."""
     with (
