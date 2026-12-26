@@ -19,6 +19,7 @@ from .constants import (
     SPECTRUM_F_MIN,
     SPECTRUM_SCALE,
     SPECTRUM_SMOOTHING,
+    STALE_FEATURES_US,
     WLED_MULTICAST_GROUP,
 )
 from .packet import (
@@ -91,6 +92,7 @@ class WledBridge(SendspinLightBridge):
         self._latest_f_peak_freq = 0
         self._latest_f_peak_amp = 0
         self._peak_pending = False
+        self._last_frame_us: int | None = None
 
     async def start(self) -> None:
         """Open the UDP transport and register with Sendspin."""
@@ -143,7 +145,16 @@ class WledBridge(SendspinLightBridge):
     def _render(self) -> None:
         """Send one Audio Sync packet for the features due at the current playhead."""
         # Send slightly ahead of the playhead to offset the speaker's output latency.
-        self._drain_pending(self.sendspin_server.clock.now_us() + self._latency_us)
+        now_us = self.sendspin_server.clock.now_us() + self._latency_us
+        self._drain_pending(now_us)
+        if (
+            self._last_frame_us is not None
+            and not self._pending_frames
+            and now_us - self._last_frame_us > STALE_FEATURES_US
+        ):
+            # Frames stopped coming without the stream ending: WLED would show the last
+            # values as live audio for as long as they are repeated.
+            self._reset_features()
         self._send_current_state()
         self._peak_pending = False
 
@@ -177,11 +188,13 @@ class WledBridge(SendspinLightBridge):
         self._latest_f_peak_freq = 0
         self._latest_f_peak_amp = 0
         self._peak_pending = False
+        self._last_frame_us = None
 
     def _drain_pending(self, now_us: int) -> None:
         """Promote queued frames up to ``now_us`` into the latest sendable state."""
         while self._pending_frames and self._pending_frames[0].timestamp_us <= now_us:
             frame = self._pending_frames.popleft()
+            self._last_frame_us = frame.timestamp_us
             if frame.loudness is not None:
                 previous = self._latest_loudness
                 if previous is None:
