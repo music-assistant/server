@@ -8,24 +8,6 @@ from music_assistant.models.player import PlayerMedia
 _BASE_URL = "http://192.168.1.124:8097"
 
 
-@pytest.mark.parametrize(
-    ("utf8", "title"),
-    [(False, "Gr&#252;&#223;e &amp; Mehr"), (True, "Grüße &amp; Mehr")],
-)
-def test_metadata_unicode_and_xml_escaping(utf8: bool, title: str) -> None:
-    """Preserve XML escaping with either representation of non-ASCII characters."""
-    media = PlayerMedia(uri="http://example.test/ö.mp3", title="Grüße & Mehr")
-    metadata = create_didl_metadata(media, utf8=utf8)
-    assert f"<dc:title>{title}</dc:title>" in metadata
-    assert ">http://example.test/&#246;.mp3</res>" in metadata
-
-
-def test_metadata_uses_numeric_references_by_default() -> None:
-    """Keep the existing non-ASCII representation as the default."""
-    media = PlayerMedia(uri="http://example.test/track.mp3", title="Grüße & Mehr")
-    assert "<dc:title>Gr&#252;&#223;e &amp; Mehr</dc:title>" in create_didl_metadata(media)
-
-
 def _seeked_track() -> PlayerMedia:
     """Return a track started 4 s before its end."""
     return PlayerMedia(

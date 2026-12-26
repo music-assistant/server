@@ -1,17 +1,8 @@
 {
   "config_entries": {
-    "dlna_title_format": {
-      "label": "DLNA title display",
-      "description": "Choose whether the DLNA title includes the artist and album.",
-      "options": {
-        "title": "Title only",
-        "title-artist-album": "Title - Artist - Album",
-        "title-artist-album-slash": "Title / Artist / Album"
-      }
-    },
-    "dlna_title_utf8": {
-      "label": "Send DLNA metadata as UTF-8",
-      "description": "Send non-ASCII characters directly in title, artist and album metadata for compatible devices."
+    "full_track_info_in_title": {
+      "label": "Show title, artist and album on one line",
+      "description": "For a device that shows only the title of a track. It then shows Title - Artist - Album. Does not work with the playback method Continuous stream."
     },
     "manual_discovery_ip_addresses": {
       "label": "Manual device addresses (IP or description URL)",

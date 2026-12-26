@@ -27,6 +27,7 @@ from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     COMMAND_REFRESH_DELAYS,
+    CONF_FULL_TRACK_INFO_IN_TITLE,
     FILE_START_CHECK_INTERVAL,
     FILE_START_CHECK_TIMEOUT,
     PLAYER_CONFIG_ENTRIES,
@@ -353,7 +354,8 @@ class DLNAPlayer(PlayerProtocol):
         await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
-        media, didl_metadata = self._display_metadata(media, url, serves_as_file)
+        media = self._with_title_to_show(media)
+        didl_metadata = create_didl_metadata(media, url, serves_as_file)
         title = media.title or media.uri
         # optimistically set the state here to help in case of a player
         # that is slow or failing to report state changes.
@@ -387,7 +389,8 @@ class DLNAPlayer(PlayerProtocol):
             # a second handover of the current file must not come after the next track
             await asyncio.wait([check])
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        media, didl_metadata = self._display_metadata(
+        media = self._with_title_to_show(media)
+        didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
         )
         title = media.title or media.uri
@@ -530,23 +533,21 @@ class DLNAPlayer(PlayerProtocol):
         self._cancel_file_start_check()
         await self._device_disconnect()
 
-    def _display_metadata(
-        self, media: PlayerMedia, url: str, serves_as_file: bool
-    ) -> tuple[PlayerMedia, str]:
-        """Build DLNA metadata for the selected title format."""
-        title_format = self.get_config_value("dlna_title_format", return_type=str)
-        separators = {"title-artist-album": " - ", "title-artist-album-slash": " / "}
-        if (separator := separators.get(title_format)) and media.title:
-            media = replace(
-                media, title=separator.join(filter(None, (media.title, media.artist, media.album)))
-            )
-        metadata = create_didl_metadata(
-            media,
-            url,
-            serves_as_file,
-            utf8=self.get_config_value("dlna_title_utf8", return_type=bool),
+    def _with_title_to_show(self, media: PlayerMedia) -> PlayerMedia:
+        """
+        Return the media with the title the device gets to show.
+
+        :param media: The media to hand to the device.
+        """
+        if (
+            not media.title
+            or self.flow_mode
+            or not self.get_config_value(CONF_FULL_TRACK_INFO_IN_TITLE, return_type=bool)
+        ):
+            return media
+        return replace(
+            media, title=" - ".join(filter(None, (media.title, media.artist, media.album)))
         )
-        return media, metadata
 
     async def _device_connect(self) -> None:
         """Connect DLNA/DMR Device."""
