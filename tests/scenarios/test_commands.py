@@ -1332,15 +1332,18 @@ async def test_a_queue_follows_its_speaker_again_after_a_refused_seek_behind_a_n
     assert (queue.state, queue.current_index) == (PlaybackState.PAUSED, 0)
 
 
-async def test_a_queue_follows_its_speaker_again_after_a_stop_that_fails_as_busy(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stops", [True, False], ids=["a stop behind it", "on its own"])
+async def test_a_queue_follows_its_speaker_again_after_a_next_on_a_busy_speaker(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, stops: bool
 ) -> None:
     """
-    A stop that gives up on a busy speaker ends the Next before it, and the queue plays on.
+    A Next that a busy speaker never gets to play ends, and the queue plays on.
 
     Den plays the second of its tracks when Kitchen joins it, which takes more than two minutes.
-    The track of a further Next waits for that, and so does a stop, which fails. A pause at Den
-    itself shows on its queue after that.
+    The track of a further Next waits for that and gives up, or a stop behind it does. A pause at
+    Den itself shows on its queue after that.
+
+    :param stops: Whether the user stops Den while the Next waits.
     """
     den, den_id, _kitchen, kitchen_id = await _two_speakers(scenario)
     await scenario.report(
@@ -1364,10 +1367,14 @@ async def test_a_queue_follows_its_speaker_again_after_a_stop_that_fails_as_busy
         await scenario.advance(0.5)
     join = await scenario.command(players.cmd_group(kitchen_id, den_id))
     scenario.expect_log("Gave up waiting 120s for the playback lock of player Den")
-    stop = await scenario.command(players.cmd_stop(den_id))
-    await scenario.advance(121)
-    with pytest.raises(ResourceBusyError):
-        await stop
+    if stops:
+        stop = await scenario.command(players.cmd_stop(den_id))
+        await scenario.advance(121)
+        with pytest.raises(ResourceBusyError):
+            await stop
+    else:
+        scenario.expect_log("Player Den is still busy")
+        await scenario.advance(122)
 
     queue = scenario.queue(den_id)
     assert queue is not None

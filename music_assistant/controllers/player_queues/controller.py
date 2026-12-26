@@ -3725,8 +3725,16 @@ class PlayerQueuesController(
                 self.logger.debug("Not moving queue %s to another item: %s", queue_id, err)
                 self._set_transitioning(queue_id, False)
                 return
-        with self.mass.players.without_member_power_on():
-            await self._play_step(queue_id, index)
+        try:
+            with self.mass.players.without_member_power_on():
+                await self._play_step(queue_id, index)
+        except Exception:
+            queue_data = self._queue_data.get(queue_id)
+            if queue_data is not None and queue_data.step == QueueStep.WAITING:
+                # its start never came, such as on a player that another command kept busy
+                queue_data.step = QueueStep.DROPPED
+                self._end_dropped_step(queue_id)
+            raise
 
     @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
     async def _play_step(self, queue_id: str, index: int) -> None:

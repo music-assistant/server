@@ -358,9 +358,10 @@ but reports to be idle is stopped once it reports to play that item, or after
 `PLAYBACK_START_TIMEOUT` seconds, as a stop would pass it by before that. Media that starts to play,
 a play, a seek and another source take the place of a step (`_in_place_of_step`): they drop it, and
 a play and a seek act on the item it moved to. The queue stays in the transition to that item until
-one of them starts something. When none does, as for a seek that is refused, the queue follows its
-player again. Media that is only enqueued (*add*, *next*, *replace next*) leaves a step in place,
-and a clear stops the queue, also when it is idle and only about to play the item of a step.
+one of them starts something. When none does, as for a seek that is refused, or when the step itself
+gives up on a busy player, the queue follows its player again. Media that is only enqueued (*add*,
+*next*, *replace next*) leaves a step in place, and a clear stops the queue, also when it is idle
+and only about to play the item of a step.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue

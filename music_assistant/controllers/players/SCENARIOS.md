@@ -1580,13 +1580,14 @@ position for the last one, and is not unpaused on the track before it.
 Den plays and takes a few seconds to start a track. The user presses Next and, before its track
 plays, sends something that ends that Next without playing the queue on. A position past the end of
 the track is refused: Den plays its first track on, the queue shows that track, and a pause at Den
-itself shows on the queue as well. The same holds for a stop that fails, as another command keeps
-Den busy for two minutes. An input that is selected on Den plays, and the queue is idle.
+itself shows on the queue as well. The same holds when another command keeps Den busy for two
+minutes, so that the Next, or a stop behind it, gives up. An input that is selected on Den plays,
+and the queue is idle.
 
 - End-to-end: **yes** for the refused position. The input needs a player that has one.
 - Proven by:
   - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_refused_seek_behind_a_next`
-  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_stop_that_fails_as_busy`
+  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_next_on_a_busy_speaker`
   - `test_commands.py::test_an_input_selected_right_after_a_next_ends_that_next`
 
 ### BUSY-20 · A clear while Den starts a track leaves nothing to play
