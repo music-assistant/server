@@ -19,7 +19,11 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.provider import ProviderManifest
 
-from music_assistant.constants import DB_TABLE_EXTERNAL_ID_LOOKUP
+from music_assistant.constants import (
+    DB_TABLE_EXTERNAL_ID_LOOKUP,
+    DB_TABLE_FAVORITES,
+    DB_TABLE_TRACKS,
+)
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
@@ -249,6 +253,7 @@ async def test_sync_keeps_a_retagged_file_that_has_its_track_alone(mass: MusicAs
     (after,) = await _library_tracks(mass)
     assert after.item_id == before.item_id
     assert _file_ids(after) == {"file-1"}
+    assert _recording_ids(after) == {RECORDING_B}
 
 
 async def test_sync_keeps_a_lone_file_that_shares_its_track_with_a_streaming_match(
@@ -322,8 +327,16 @@ async def test_sync_splits_a_retagged_file_that_two_accounts_see(mass: MusicAssi
     for instance in accounts:
         mass._providers[instance] = _FilesStub(mass, streaming=False, instance=instance)
     for recording in (RECORDING_A, RECORDING_B):
+        files = {1: RECORDING_A, 2: recording}
         for instance in accounts:
-            await _sync(mass, {1: RECORDING_A, 2: recording}, instance=instance)
+            # the server has the same files for every account, also before that one syncs
+            stub = mass.get_provider(instance)
+            assert isinstance(stub, _FilesStub)
+            stub.files = {
+                f"file-{n}": _file_track(n, x, instance=instance) for n, x in files.items()
+            }
+        for instance in accounts:
+            await _sync(mass, dict(files), instance=instance)
 
     tracks = await _library_tracks(mass)
     assert [_recording_ids(track) for track in tracks] == [{RECORDING_A}, {RECORDING_B}]
@@ -446,6 +459,174 @@ async def test_sync_keeps_the_album_of_a_streaming_match(
     kept = await mass.music.tracks.get_library_item(shared.item_id)
     assert {x.provider_instance for x in kept.provider_mappings} == {INSTANCE, "spotify--test"}
     assert await _album_names(mass, kept) == {"Some album", f"Some {match_album}"}
+
+
+@pytest.mark.parametrize("match_album", ["album", "compilation"])
+async def test_sync_splits_while_the_streaming_match_can_not_be_read(
+    mass: MusicAssistant, match_album: str
+) -> None:
+    """The file is split off, and an album stays while the unreadable match may be on it."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    spotify = _FilesStub(mass, streaming=True, instance="spotify--test")
+    mass._providers["spotify--test"] = spotify
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A}, {2: "compilation"})
+    await _sync(mass, {1: RECORDING_A}, {1: match_album}, instance="spotify--test")
+    (shared,) = await _library_tracks(mass)
+
+    spotify.available = False
+    spotify.get_track_error = ResourceTemporarilyUnavailable("timeout")
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_B}, {2: "compilation"})
+
+    by_id = {track.item_id: track for track in await _library_tracks(mass)}
+    assert len(by_id) == 2
+    kept = by_id.pop(shared.item_id)
+    assert {(x.provider_instance, x.item_id) for x in kept.provider_mappings} == {
+        (INSTANCE, "file-1"),
+        ("spotify--test", "file-1"),
+    }
+    assert await _album_names(mass, kept) == {"Some album", f"Some {match_album}"}
+    (split,) = by_id.values()
+    assert _file_ids(split) == {"file-2"}
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+async def test_sync_joins_a_copy_that_reports_the_new_recording_later(
+    mass: MusicAssistant, copies: int
+) -> None:
+    """A song is in the library once when two servers report its new recording one after another."""
+    # another domain, so that the servers do not count as two accounts that see one file
+    second = "plex--test"
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    mass._providers[second] = _FilesStub(mass, streaming=False, instance=second)
+    on_second: dict[int, str | None] = dict.fromkeys(range(1, copies + 1), RECORDING_A)
+    await _sync(mass, {1: RECORDING_A})
+    await _sync(mass, on_second, instance=second)
+    assert len(await _library_tracks(mass)) == 1
+
+    # the first server sees the retag before the second one does
+    await _sync(mass, {1: RECORDING_B})
+    assert len(await _library_tracks(mass)) == 2
+    for _ in range(2):
+        await _sync(mass, dict.fromkeys(on_second, RECORDING_B), instance=second)
+        (joined,) = await _library_tracks(mass)
+        assert _recording_ids(joined) == {RECORDING_B}
+        assert {(x.provider_instance, x.item_id) for x in joined.provider_mappings} == {
+            (INSTANCE, "file-1"),
+            *((second, f"file-{number}") for number in on_second),
+        }
+
+
+async def test_sync_joins_without_the_details_of_the_old_recording(mass: MusicAssistant) -> None:
+    """A lone file that joins another track does not bring its old artist and album along."""
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    await _sync(mass, {1: RECORDING_A, 3: RECORDING_B}, {1: "wrong"}, artists={1: "Other Band"})
+    old = next(x for x in await _library_tracks(mass) if "file-1" in _file_ids(x))
+    await mass.music.favorites.set(MediaType.TRACK, int(old.item_id), True, ["user-a"])
+
+    await _sync(mass, dict.fromkeys((1, 3), RECORDING_B))
+
+    (joined,) = await _library_tracks(mass)
+    assert _file_ids(joined) == {"file-1", "file-3"}
+    assert _recording_ids(joined) == {RECORDING_B}
+    assert [artist.name for artist in joined.artists] == ["Some Band"]
+    assert await _album_names(mass, joined) == {"Some album"}
+    favorites = await mass.music.database.get_rows(DB_TABLE_FAVORITES, {"user_id": "user-a"})
+    assert [row["item_id"] for row in favorites] == [int(joined.item_id)]
+
+
+@pytest.mark.parametrize(
+    "other_source", ["saved streaming track", "saved in one of two accounts", "unloaded provider"]
+)
+async def test_sync_joins_only_the_retagged_file(mass: MusicAssistant, other_source: str) -> None:
+    """The other sources of the old track do not move along to the track the file joins."""
+    streaming = other_source != "unloaded provider"
+    second = "spotify--test" if streaming else "plex--test"
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    mass._providers[second] = _FilesStub(mass, streaming, instance=second)
+    await _sync(mass, {1: RECORDING_A})
+    await _sync(mass, {2: RECORDING_A}, instance=second)
+    await _sync(mass, {1: RECORDING_A, 3: RECORDING_B})
+    assert len(await _library_tracks(mass)) == 2
+    if other_source == "unloaded provider":
+        del mass._providers[second]
+    if other_source == "saved in one of two accounts":
+        shared = next(x for x in await _library_tracks(mass) if "file-1" in _file_ids(x))
+        mapping = _prov_mapping("file-2", "spotify--other")
+        mapping.in_library = False
+        await mass.music.tracks.add_provider_mappings(shared.item_id, [mapping])
+
+    await _sync(mass, dict.fromkeys((1, 3), RECORDING_B))
+
+    by_recording = {
+        recording: _file_ids(track)
+        for track in await _library_tracks(mass)
+        for recording in _recording_ids(track)
+    }
+    assert by_recording == {RECORDING_A: {"file-2"}, RECORDING_B: {"file-1", "file-3"}}
+
+
+@pytest.mark.parametrize("left_behind", ["unsaved match", "deleted file"])
+async def test_sync_joins_with_the_favorite_and_the_albums_of_every_copy(
+    mass: MusicAssistant, left_behind: str
+) -> None:
+    """Copies that join another track bring their albums, the favorite and the play count along."""
+    second = "spotify--test" if left_behind == "unsaved match" else "plex--test"
+    mass._providers[INSTANCE] = _FilesStub(mass, streaming=False)
+    other = _FilesStub(mass, streaming=left_behind == "unsaved match", instance=second)
+    mass._providers[second] = other
+    albums = {2: "compilation"}
+    await _sync(mass, {1: RECORDING_A, 2: RECORDING_A, 3: RECORDING_B}, albums)
+    old = next(x for x in await _library_tracks(mass) if "file-1" in _file_ids(x))
+    if left_behind == "unsaved match":
+        other.files = {"file-4": _file_track(4, RECORDING_A, "single", second)}
+    else:
+        other.get_track_error = MediaNotFoundError("deleted")
+    mapping = _prov_mapping("file-4", second)
+    mapping.in_library = left_behind == "deleted file"
+    await mass.music.tracks.add_provider_mappings(old.item_id, [mapping])
+    await mass.music.favorites.set(MediaType.TRACK, int(old.item_id), True, ["user-a"])
+    await mass.music.database.update(
+        DB_TABLE_TRACKS, {"item_id": int(old.item_id)}, {"play_count": 7}
+    )
+
+    for _ in range(2):
+        await _sync(mass, dict.fromkeys((1, 2, 3), RECORDING_B), albums)
+
+        (joined,) = await _library_tracks(mass)
+        assert _file_ids(joined) == {"file-1", "file-2", "file-3"}
+        assert await _album_names(mass, joined) == {"Some album", "Some compilation"}
+        favorites = await mass.music.database.get_rows(DB_TABLE_FAVORITES, {"user_id": "user-a"})
+        assert [row["item_id"] for row in favorites] == [int(joined.item_id)]
+        row = await mass.music.database.get_row(DB_TABLE_TRACKS, {"item_id": int(joined.item_id)})
+        assert row is not None
+        assert row["play_count"] == 7
+
+
+@pytest.mark.parametrize("error", [None, ResourceTemporarilyUnavailable("timeout")])
+@pytest.mark.parametrize("others", [{}, {2: RECORDING_A}, {3: RECORDING_B}])
+async def test_sync_leaves_files_of_two_servers_with_the_same_item_id_together(
+    mass: MusicAssistant, others: dict[int, str | None], error: Exception | None
+) -> None:
+    """A retagged file does not take another server's file with the same item id along."""
+    first, second = "plex--first", "plex--second"
+    for instance in (first, second):
+        mass._providers[instance] = _FilesStub(mass, streaming=False, instance=instance)
+    await _sync(mass, {1: RECORDING_A, **others}, instance=first)
+    await _sync(mass, {1: RECORDING_A}, instance=second)
+    stub = mass.get_provider(second)
+    assert isinstance(stub, _FilesStub)
+
+    stub.get_track_error = error
+    await _sync(mass, {1: RECORDING_B, **others}, instance=first)
+    stub.get_track_error = None
+    await _sync(mass, {1: RECORDING_A}, instance=second)
+
+    shared = next(x for x in await _library_tracks(mass) if "file-1" in _file_ids(x))
+    assert _recording_ids(shared) == {RECORDING_A}
+    assert {x.provider_instance for x in shared.provider_mappings if x.item_id == "file-1"} == {
+        first,
+        second,
+    }
 
 
 async def test_sync_keeps_the_shared_track_when_only_the_id_format_differs(
