@@ -542,6 +542,23 @@ async def test_a_verified_email_links_the_identity_to_its_user(idp: IdentityAuth
     assert len(await auth.list_users()) == 1
 
 
+async def test_a_user_created_without_a_password_signs_in_with_its_verified_email(
+    idp: IdentityAuthProvider,
+) -> None:
+    """The first sign-in finds the user an administrator created without a password."""
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user_with_api("alice", email="alice@example.com")
+
+    result = await _sign_in(idp, _identity("sub-1", email="alice@example.com", email_verified=True))
+
+    assert result.user is not None
+    assert result.user.user_id == user.user_id
+    assert not result.user.has_password
+    user_info = await auth.get_user_info(user.user_id)
+    assert user_info is not None
+    assert len(user_info.login_methods) == 1
+
+
 @pytest.mark.parametrize("first", ["linked_user", "created_user"])
 async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
     idp: IdentityAuthProvider, caplog: pytest.LogCaptureFixture, first: str

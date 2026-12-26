@@ -21,7 +21,7 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from music_assistant.controllers.webserver.auth import AuthenticationManager
     from music_assistant.controllers.webserver.helpers.login_flow import (
@@ -171,15 +171,32 @@ class IdentityManager:
 
         :param user_id: The user ID.
         """
-        links = await self._auth.database.get_rows(
-            "user_auth_providers",
-            {"user_id": user_id, "provider_type": AuthProviderType.HOME_ASSISTANT.value},
-        )
-        linked = [
-            *(self._linked_from_stored(row) for row in await self.get_user_identities(user_id)),
-            *(self._linked_from_home_assistant(row) for row in links),
-        ]
-        return sorted(linked, key=lambda identity: identity.created_at)
+        return await self._get_linked_identities({"user_id": user_id})
+
+    async def fill_login_methods(self, users: Collection[User]) -> None:
+        """
+        Set the login_methods of users to the ways each of them can sign in.
+
+        That is "password" for a user who has one, then the provider_id of each linked identity
+        that can sign in, in the order they were linked.
+
+        :param users: The users to set them on.
+        """
+        # one user is looked up by its id, a listing reads the identities of all users at once
+        match = {"user_id": next(iter(users)).user_id} if len(users) == 1 else {}
+        methods: dict[str, list[str]] = {
+            user.user_id: ["password"] if user.has_password else [] for user in users
+        }
+        for identity in await self._get_linked_identities(match):
+            user_methods = methods.get(identity.user_id)
+            if (
+                user_methods is not None
+                and identity.provider_id not in user_methods
+                and self._can_sign_in(identity)
+            ):
+                user_methods.append(identity.provider_id)
+        for user in users:
+            user.login_methods = methods[user.user_id]
 
     async def unlink_identity(
         self, user_id: str, identity_id: str, *, keep_last: bool
@@ -311,6 +328,24 @@ class IdentityManager:
             raise AuthenticationFailed("This user can not have a sign-in linked")
         return user
 
+    async def _get_linked_identities(self, match: dict[str, str]) -> list[UserIdentity]:
+        """
+        Return the linked identities whose rows match, oldest first.
+
+        :param match: The columns to match, which both tables have; empty for all of them.
+        """
+        stored = await self._auth.database.get_rows("user_identities", match or None, limit=0)
+        links = await self._auth.database.get_rows(
+            "user_auth_providers",
+            {**match, "provider_type": AuthProviderType.HOME_ASSISTANT.value},
+            limit=0,
+        )
+        linked = [
+            *(self._linked_from_stored(_identity_from_row(row)) for row in stored),
+            *(self._linked_from_home_assistant(row) for row in links),
+        ]
+        return sorted(linked, key=lambda identity: identity.created_at)
+
     def _linked_from_stored(self, stored: StoredIdentity) -> UserIdentity:
         """
         Return a stored identity as clients get it, without its subject and claims.
@@ -370,12 +405,8 @@ class IdentityManager:
 
         :param user_id: The user ID.
         """
-        return bool(
-            await self._auth.database.get_row(
-                "user_auth_providers",
-                {"user_id": user_id, "provider_type": AuthProviderType.BUILTIN.value},
-            )
-        )
+        user = await self._auth.get_user(user_id, include_disabled=True)
+        return bool(user and user.has_password)
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """

@@ -778,6 +778,7 @@ class WebserverController(CoreController):
             live_user.display_name = user.display_name
             live_user.avatar_url = user.avatar_url
             live_user.email = user.email
+            live_user.has_password = user.has_password
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)

@@ -144,6 +144,17 @@ JOIN_CODE_GLOBAL_RATE_LIMIT_KEY = "all-connections"
 JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 
+# The rows a User is built from: a user has a password when it has a builtin auth provider row.
+# The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
+USER_ROWS_QUERY = f"""
+    SELECT users.*, EXISTS(
+        SELECT 1 FROM user_auth_providers AS link
+        WHERE link.user_id = users.user_id
+        AND +link.provider_type = '{AuthProviderType.BUILTIN.value}'
+    ) AS has_password
+    FROM users
+"""
+
 
 type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
 
@@ -355,10 +366,14 @@ class AuthenticationManager:
         """
         Get user by ID (requires the users.read scope).
 
+        The login_methods are the ways the user can sign in: "password", and the provider_id of
+        each linked identity whose sign-in method is available.
+
         :param user_id: The user ID.
         :return: User object or None if not found.
         """
         if user := await self.get_user(user_id):
+            await self.identities.fill_login_methods([user])
             return with_derived_provider_filter(self.mass, user)
         return None
 
@@ -369,7 +384,7 @@ class AuthenticationManager:
         :param user_id: The user ID.
         :param include_disabled: Also return a disabled user.
         """
-        user_row = await self.database.get_row("users", {"user_id": user_id})
+        user_row = await self._get_user_row(user_id)
         if not user_row or not (user_row["enabled"] or include_disabled):
             return None
 
@@ -521,6 +536,7 @@ class AuthenticationManager:
             preferences=preferences,
             player_filter=player_filter,
             email=normalized_email,
+            has_password=False,
         )
 
         # If this is the first non-system user, migrate playlog entries to them
@@ -955,12 +971,16 @@ class AuthenticationManager:
         """
         Get all users (requires the users.read scope).
 
-        The Home Assistant system user is listed as well, with the service role.
+        The Home Assistant system user is listed as well, with the service role. The
+        login_methods of a user are the ways it can sign in: "password", and the provider_id of
+        each linked identity whose sign-in method is available.
 
         :return: List of user objects.
         """
-        user_rows = await self.database.get_rows("users", limit=1000)
-        return [with_derived_provider_filter(self.mass, _user_from_row(row)) for row in user_rows]
+        user_rows = await self.database.get_rows_from_query(USER_ROWS_QUERY, limit=1000)
+        users = [_user_from_row(row) for row in user_rows]
+        await self.identities.fill_login_methods(users)
+        return [with_derived_provider_filter(self.mass, user) for user in users]
 
     async def update_user_role(self, user_id: str, new_role: str, admin_user: User) -> bool:
         """
@@ -980,7 +1000,7 @@ class AuthenticationManager:
             return False
 
         self._ensure_role_exists(new_role)
-        user_row = await self.database.get_row("users", {"user_id": user_id})
+        user_row = await self._get_user_row(user_id)
         if not user_row:
             return False
 
@@ -1051,7 +1071,7 @@ class AuthenticationManager:
 
         async with self._last_admin_lock:
             # Look up the user before disabling (get_user hides disabled accounts)
-            user_row = await self.database.get_row("users", {"user_id": user_id})
+            user_row = await self._get_user_row(user_id)
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
@@ -1207,6 +1227,7 @@ class AuthenticationManager:
                 "username": auth_result.user.username,
                 "display_name": auth_result.user.display_name,
                 "role": auth_result.user.role,
+                "has_password": auth_result.user.has_password,
             },
         }
 
@@ -1566,6 +1587,7 @@ class AuthenticationManager:
                 "username": user.username,
                 "display_name": user.display_name,
                 "role": user.role,
+                "has_password": user.has_password,
             },
         }
 
@@ -1616,7 +1638,7 @@ class AuthenticationManager:
     async def create_user_with_api(
         self,
         username: str,
-        password: str,
+        password: str | None = None,
         role: str = "user",
         display_name: str | None = None,
         avatar_url: str | None = None,
@@ -1624,27 +1646,45 @@ class AuthenticationManager:
         email: str | None = None,
     ) -> User:
         """
-        Create a new user with built-in authentication (admin only).
+        Create a new user (admin only).
+
+        A user without a password signs in at an identity provider: the first sign-in with the
+        email address of the user, verified by that provider, is linked to it. That needs an
+        email address and a role other than administrator, guest or service.
 
         :param username: The username (minimum 2 characters, must not be in use).
-        :param password: The password (minimum 8 characters).
+        :param password: The password (minimum 8 characters), None for a user without one.
         :param role: The id of the (builtin or custom) role to assign (default: "user").
         :param display_name: Optional display name.
         :param avatar_url: Optional avatar URL.
         :param player_filter: Optional list of player IDs user has access to.
-        :param email: Optional email address (must not be in use by another user).
+        :param email: Email address (must not be in use by another user), only optional for a
+            user with a password.
         :return: Created user object.
         """
         # Validation
         await self.ensure_valid_username(username)
 
-        if not password or len(password) < 8:
+        if password is not None and len(password) < 8:
             raise InvalidDataError("Password must be at least 8 characters")
 
         self._ensure_role_exists(role)
         email = _normalize_email(email) if email else None
         if email:
             await self._ensure_valid_email(email)
+
+        if password is None:
+            _ensure_can_sign_in_by_email(role, email)
+            user = await self.create_user(
+                username,
+                role=role,
+                display_name=display_name,
+                avatar_url=avatar_url,
+                player_filter=player_filter,
+                email=email,
+            )
+            self.logger.info("User created by admin: %s (role: %s, no password)", username, role)
+            return user
 
         # Get built-in provider
         builtin_provider = self.login_providers.get("builtin")
@@ -1690,7 +1730,7 @@ class AuthenticationManager:
 
         async with self._last_admin_lock:
             # Look up the username before deleting
-            user_row = await self.database.get_row("users", {"user_id": user_id})
+            user_row = await self._get_user_row(user_id)
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
@@ -1968,6 +2008,7 @@ class AuthenticationManager:
         preferences: dict[str, Any] | None = None,
         player_filter: list[str] | None = None,
         email: str | None = None,
+        current_password: str | None = None,
     ) -> User:
         """
         Update user profile information.
@@ -1975,6 +2016,7 @@ class AuthenticationManager:
         Users can update their own profile. Admins can update any user including role and password.
         The username, role and password of the Home Assistant system user can not be changed.
         A guest can not change its own username or password.
+        Users who have a password (admins included) need it to change their own password.
         Only a caller with the users.manage scope may set or change an email address.
 
         :param user_id: User ID to update (optional, defaults to current user).
@@ -1986,7 +2028,12 @@ class AuthenticationManager:
         :param preferences: User preferences dict (completely replaces existing, optional).
         :param player_filter: List of player IDs user has access to (set by admin only, optional).
         :param email: New email address (set by admin only, optional, an empty string clears it).
+        :param current_password: The current password, required with a new password for the own
+            account when it has one. Ignored otherwise.
         :return: Updated user object.
+        :raises InvalidDataError: If a value is refused, or the current password is missing or
+            wrong.
+        :raises RateLimited: If a wrong current password was given too many times.
         """
         current_user_obj = get_current_user()
         if not current_user_obj:
@@ -2044,6 +2091,12 @@ class AuthenticationManager:
                 raise InvalidDataError("Failed to refresh user after role update")
             target_user = refreshed_user
 
+        # Before the other profile fields, so a wrong current password leaves those as they were
+        if password:
+            target_user = await self._update_profile_password(
+                target_user, password, current_password, current_user_obj
+            )
+
         # Update basic profile fields
         if (
             username is not None
@@ -2073,12 +2126,6 @@ class AuthenticationManager:
                     "The users.manage scope is required to update player filters"
                 )
             target_user = await self.update_user_filters(target_user, player_filter)
-
-        # Update password if provided
-        if password:
-            await self._update_profile_password(
-                target_user, password, may_manage_users, current_user_obj
-            )
 
         return with_derived_provider_filter(self.mass, target_user)
 
@@ -2973,6 +3020,17 @@ class AuthenticationManager:
                 f"The email address {email} is already in use", translation_key="email_taken"
             )
 
+    async def _get_user_row(self, user_id: str) -> Mapping[str, Any] | None:
+        """
+        Return the row a user is built from, None if there is no such user.
+
+        :param user_id: The user ID.
+        """
+        rows = await self.database.get_rows_from_query(
+            f"{USER_ROWS_QUERY} WHERE users.user_id = :user_id", {"user_id": user_id}, limit=1
+        )
+        return rows[0] if rows else None
+
     async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
         """
         Return the user whose identities the current user asks for.
@@ -3115,10 +3173,21 @@ class AuthenticationManager:
         self,
         target_user: User,
         password: str,
-        is_admin_update: bool,
+        current_password: str | None,
         current_user: User,
-    ) -> None:
-        """Update user password (helper method)."""
+    ) -> User:
+        """
+        Set the password of a user and return the updated user.
+
+        :param target_user: The user to set the password of.
+        :param password: The new password.
+        :param current_password: The current password, which a user who has one needs to change
+            it for itself.
+        :param current_user: The user performing the action.
+        :raises InvalidDataError: If the new password is too short, or the current password is
+            missing or wrong.
+        :raises RateLimited: If a wrong current password was given too many times.
+        """
         if len(password) < 8:
             raise InvalidDataError("Password must be at least 8 characters")
 
@@ -3126,10 +3195,23 @@ class AuthenticationManager:
         if not builtin_provider or not isinstance(builtin_provider, BuiltinLoginProvider):
             raise InvalidDataError("Built-in auth not available")
 
-        # Update password (used for both admin resets and user password changes)
-        await builtin_provider.reset_password(target_user, password)
+        is_own_password = target_user.user_id == current_user.user_id
+        stored_user = await self.get_user(target_user.user_id)
+        if is_own_password and stored_user and stored_user.has_password:
+            if not current_password:
+                raise InvalidDataError(
+                    "The current password is required to change the password",
+                    translation_key="current_password_required",
+                )
+            if not await builtin_provider.change_password(target_user, current_password, password):
+                raise InvalidDataError(
+                    "The current password is not correct",
+                    translation_key="current_password_incorrect",
+                )
+        else:
+            await builtin_provider.reset_password(target_user, password)
 
-        if is_admin_update:
+        if not is_own_password:
             self.logger.info(
                 "Password reset for user %s by admin %s",
                 target_user.username,
@@ -3137,6 +3219,12 @@ class AuthenticationManager:
             )
         else:
             self.logger.info("Password changed for user %s", target_user.username)
+
+        updated_user = await self.get_user(target_user.user_id)
+        if not updated_user:
+            raise InvalidDataError("Failed to refresh user after password update")
+        self.webserver.update_active_user(updated_user)
+        return updated_user
 
     async def _check_join_code_rate_limit(self, key: str) -> AuthFailure | None:
         """
@@ -3420,11 +3508,32 @@ def _refuse_system_user(username: str) -> None:
         )
 
 
+def _ensure_can_sign_in_by_email(role: str, email: str | None) -> None:
+    """
+    Raise when a new user without a password could never sign in.
+
+    :param role: The id of the role of the user.
+    :param email: The email address of the user, if any.
+    :raises InvalidDataError: If an email address does not sign in a user with the role, or the
+        user has none.
+    """
+    if role == UserRole.ADMIN or role in IDENTITY_FREE_ROLES:
+        raise InvalidDataError(
+            "A user with this role can not be created without a password",
+            translation_key="role_requires_password",
+        )
+    if not email:
+        raise InvalidDataError(
+            "A user without a password needs an email address",
+            translation_key="email_or_password_required",
+        )
+
+
 def _user_from_row(row: Mapping[str, Any]) -> User:
     """
-    Build a user from its users row.
+    Build a user from its row.
 
-    :param row: The users row.
+    :param row: A row of USER_ROWS_QUERY.
     """
     return User(
         user_id=row["user_id"],
@@ -3437,6 +3546,7 @@ def _user_from_row(row: Mapping[str, Any]) -> User:
         preferences=json_loads(row["preferences"]),
         player_filter=json_loads(row["player_filter"]),
         email=row["email"],
+        has_password=bool(row["has_password"]),
     )
 
 

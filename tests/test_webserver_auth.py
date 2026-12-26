@@ -24,6 +24,7 @@ from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
+    RateLimited,
     SetupFailedError,
     UserNotFoundError,
 )
@@ -669,6 +670,137 @@ async def test_change_password(auth_manager: AuthenticationManager) -> None:
         {"username": "pwdchange", "password": "new_password_456"},
     )
     assert result.success is True
+
+
+def _builtin(auth_manager: AuthenticationManager) -> BuiltinLoginProvider:
+    """
+    Return the username and password login provider.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    provider = auth_manager.login_providers["builtin"]
+    assert isinstance(provider, BuiltinLoginProvider)
+    return provider
+
+
+async def _can_log_in(auth_manager: AuthenticationManager, username: str, password: str) -> bool:
+    """
+    Return whether a username and password sign in.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param username: The username.
+    :param password: The password.
+    """
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": username, "password": password}
+    )
+    return result.success
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+async def test_a_user_changes_its_password_with_the_current_one(
+    auth_manager: AuthenticationManager, role: UserRole
+) -> None:
+    """
+    Users, administrators included, only change their own password with the current one.
+
+    :param role: The role of the user.
+    """
+    user = await auth_manager.create_user_with_api("person", "password123", role=role)
+    set_current_user(user)
+
+    for current_password, key in (
+        (None, "current_password_required"),
+        ("", "current_password_required"),
+        ("wrong-password", "current_password_incorrect"),
+    ):
+        for user_id in (None, user.user_id):
+            with pytest.raises(InvalidDataError) as excinfo:
+                await auth_manager.update_user_profile(
+                    user_id=user_id,
+                    display_name="Changed",
+                    password="password456",
+                    current_password=current_password,
+                )
+            assert excinfo.value.translation_key == key
+        # the failures count per user, start over for the next case
+        await _builtin(auth_manager)._password_change_rate_limiter.clear_attempts(user.user_id)
+    stored = await auth_manager.get_user(user.user_id)
+    assert stored is not None
+    assert stored.display_name is None
+    assert await _can_log_in(auth_manager, "person", "password123")
+
+    updated = await auth_manager.update_user_profile(
+        password="password456", current_password="password123"
+    )
+
+    assert updated.has_password
+    assert await _can_log_in(auth_manager, "person", "password456")
+    assert not await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_guessing_the_current_password_is_throttled(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Wrong current passwords are throttled, also at once and after a change of username."""
+    user = await auth_manager.create_user_with_api("person", "password123")
+    set_current_user(user)
+
+    results = await asyncio.gather(
+        *(
+            auth_manager.update_user_profile(
+                password="password456", current_password=f"wrong-password-{number}"
+            )
+            for number in range(5)
+        ),
+        return_exceptions=True,
+    )
+    assert [type(result) for result in results] == [InvalidDataError] * 3 + [RateLimited] * 2
+
+    set_current_user(await auth_manager.update_user_profile(username="renamed"))
+    with pytest.raises(RateLimited):
+        await auth_manager.update_user_profile(
+            password="password456", current_password="password123"
+        )
+    assert await _can_log_in(auth_manager, "renamed", "password123")
+
+
+async def test_a_user_without_a_password_sets_one(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """The first password needs no current one, and reaches the live session of the user."""
+    user = await auth_manager.create_user(username="person")
+    session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(session.authenticated_user)
+    assert not (await auth_manager.get_current_user_info()).has_password
+
+    updated = await auth_manager.update_user_profile(password="password123")
+
+    assert updated.has_password
+    assert (await auth_manager.get_current_user_info()).has_password
+    assert await _can_log_in(auth_manager, "person", "password123")
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(password="password456")
+    assert excinfo.value.translation_key == "current_password_required"
+
+
+@pytest.mark.parametrize("password", ["password123", None])
+async def test_an_admin_sets_the_password_of_another_user_without_the_current_one(
+    auth_manager: AuthenticationManager, password: str | None
+) -> None:
+    """
+    A reset needs no current password, whether or not the user has a password.
+
+    :param password: The password the user has before the reset, if any.
+    """
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    user = await auth_manager.create_user_with_api("person", password, email="person@example.com")
+    set_current_user(admin)
+
+    updated = await auth_manager.update_user_profile(user_id=user.user_id, password="password456")
+
+    assert updated.has_password
+    assert await _can_log_in(auth_manager, "person", "password456")
 
 
 async def test_revoke_token(auth_manager: AuthenticationManager) -> None:
@@ -2281,6 +2413,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         "username": "remote",
         "display_name": "Remote User",
         "role": user.role,
+        "has_password": False,
     }
     assert await auth_manager.authenticate_with_token(result["access_token"]) is not None
     oauth_provider.complete_authorization.assert_awaited_once_with(pending, {"code": "idp_code"})
