@@ -121,6 +121,27 @@ async def test_parse_tags_skips_tls_verify_on_request(probe_process: MagicMock) 
     assert tls_index < args.index("-i")
 
 
+@pytest.mark.parametrize(
+    ("verify_ssl", "expect_skip"), [(True, False), (False, True)], ids=["verify", "skip"]
+)
+async def test_get_embedded_image_skips_tls_verify_on_request(
+    probe_process: MagicMock, verify_ssl: bool, expect_skip: bool
+) -> None:
+    """Embedded art of an https source is read without certificate verification when asked."""
+    probe_process.return_value.read = AsyncMock(return_value=b"\xff\xd8cover")
+
+    img_data = await get_embedded_image("https://192.168.1.10/a.mp3", verify_ssl=verify_ssl)
+
+    assert img_data == b"\xff\xd8cover"
+    args = probe_process.call_args.args[0]
+    if expect_skip:
+        tls_index = args.index("-tls_verify")
+        assert args[tls_index + 1] == "0"
+        assert tls_index < args.index("-i")
+    else:
+        assert "-tls_verify" not in args
+
+
 async def test_parse_tags_identifies_as_music_assistant_on_urls(probe_process: MagicMock) -> None:
     """Tag parsing of a URL sends the Music Assistant user agent, of a local file none."""
     with pytest.raises(InvalidDataError):
@@ -2020,27 +2041,6 @@ async def test_mp4_cover_art_without_an_image_type_is_found(
 
     assert (await tags.async_parse_tags(str(dest))).has_cover_image
     assert await get_embedded_image(str(dest), opener=opener) == cover.getvalue()
-
-
-@pytest.mark.parametrize(
-    ("verify_ssl", "expect_skip"), [(True, False), (False, True)], ids=["verify", "skip"]
-)
-async def test_get_embedded_image_skips_tls_verify_on_request(
-    probe_process: MagicMock, verify_ssl: bool, expect_skip: bool
-) -> None:
-    """Embedded art of an https source is read without certificate verification when asked."""
-    probe_process.return_value.read = AsyncMock(return_value=b"\xff\xd8cover")
-
-    img_data = await get_embedded_image("https://192.168.1.10/a.mp3", verify_ssl=verify_ssl)
-
-    assert img_data == b"\xff\xd8cover"
-    args = probe_process.call_args.args[0]
-    if expect_skip:
-        tls_index = args.index("-tls_verify")
-        assert args[tls_index + 1] == "0"
-        assert tls_index < args.index("-i")
-    else:
-        assert "-tls_verify" not in args
 
 
 def _create_mp3_with_cover(tmp_path: pathlib.Path, track_path: str) -> None:
