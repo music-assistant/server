@@ -251,7 +251,8 @@ class IdentityManager:
                 user = await self._create_user_for_identity(identity, provisioning)
             if not user:
                 raise AuthenticationFailed(
-                    "No Music Assistant account belongs to this sign-in",
+                    "No Music Assistant account belongs to this sign-in. Please ask an administrator. "
+                    "To use another account, sign out at the identity provider first.",
                     translation_key="login_no_account",
                 )
             await self.add_identity(
@@ -402,8 +403,9 @@ class IdentityManager:
                 user.username,
             )
             raise AuthenticationFailed(
-                "This sign-in has to be linked to the administrator account with this email "
-                "address first",
+                "An administrator account has your email address, and this sign-in is not linked to "
+                "it yet. Sign in another way, for example with your password, and link this "
+                "sign-in in your profile.",
                 translation_key="login_admin_not_linked",
             )
         # an identity provider gives every person one account, so a second one that has the
@@ -419,7 +421,9 @@ class IdentityManager:
                 identity.issuer,
             )
             raise AuthenticationFailed(
-                "The Music Assistant account with this email address belongs to another sign-in",
+                "The Music Assistant account with your email address already belongs to another "
+                "account at this sign-in service. Sign out there and sign in with that one, or "
+                "ask an administrator.",
                 translation_key="login_email_linked_elsewhere",
             )
         return user

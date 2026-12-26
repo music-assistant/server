@@ -105,9 +105,40 @@ async def test_auth_callback_idp_error_consumes_state(
     assert response.status == 400
     assert response.text is not None
     assert "<script>" not in response.text
-    assert "localhost:8095" not in response.text
+    # a known sign-in leads back to where it was started, any other to the server itself
+    assert ('href="http://localhost:8095/"' in response.text) is known_state
+    assert ('href="/"' in response.text) is not known_state
     # only the sign-in named by the state is consumed
     assert (webserver.auth.pending_logins.pop(pending.state) is None) is known_state
+
+
+async def test_auth_callback_keeps_placeholders_of_an_address_as_text(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A placeholder in the return URL is not filled in, on the page that asks and on an error."""
+    return_url = "https://other.example.com/{TOKEN}/{MESSAGE}/{REDIRECT_URL}"
+    webserver = WebserverController(mass_minimal)
+    mass_minimal.webserver = webserver
+    request = make_mocked_request(
+        "GET", "/auth/callback?code=fakecode&state=fakestate", app=web.Application()
+    )
+    user = User(user_id="test", username="test", role=UserRole.USER)
+    pages = []
+    for result in (
+        AuthResult(success=True, user=user, return_url=return_url, provider_id="homeassistant"),
+        AuthResult(success=False, error="The reason", return_url=return_url),
+    ):
+        with (
+            patch.object(
+                webserver.auth, "handle_oauth_callback", new=AsyncMock(return_value=result)
+            ),
+            patch.object(webserver.auth, "create_token", new=AsyncMock(return_value="TOKEN")),
+        ):
+            response = await webserver._handle_auth_callback(request)
+        pages.append(response.text or "")
+
+    assert f'href="{return_url}?code=TOKEN"' in pages[0]
+    assert f'href="{return_url}"' in pages[1]
 
 
 async def test_auth_callback_idp_error_without_state(mass_minimal: MusicAssistant) -> None:
@@ -120,5 +151,5 @@ async def test_auth_callback_idp_error_without_state(mass_minimal: MusicAssistan
     response = await webserver._handle_auth_callback(request)
     assert response.status == 400
     assert response.text is not None
-    assert "Authentication Failed" in response.text
+    assert "Sign-in failed" in response.text
     assert "access_denied" not in response.text

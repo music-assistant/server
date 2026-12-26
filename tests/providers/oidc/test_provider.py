@@ -379,7 +379,8 @@ async def test_a_sign_in_without_a_user_is_refused_unless_users_are_created(
     result = await _sign_in(auth_manager, idp)
 
     assert not result.success
-    assert result.error == "No Music Assistant account belongs to this sign-in"
+    assert result.error is not None
+    assert result.error.startswith("No Music Assistant account belongs to this sign-in.")
     assert await auth_manager.list_users() == []
     assert await auth_manager.identities.get_identity(idp.issuer, "subject-1") is None
 

@@ -187,6 +187,7 @@ async def test_set_up_test_and_sign_in(mass: MusicAssistant, idp: IdentityProvid
     assert await auth.identities.get_identity(idp.issuer, "subject-1") is None
     step = await _submit(mass, step, link_to_my_account=True)
     assert step.type is FlowStepType.FINISH, step
+    assert step.step_id == "finish_linked"
     assert step.result is not None
     instance_id = step.result["instance_id"]
 
@@ -284,7 +285,11 @@ async def test_a_role_that_is_deleted_keeps_its_entry_when_other_options_are_sav
             "The identity provider did not accept the sign-in of Music Assistant",
             "token_exchange_failed",
         ),
-        ("refused", "The identity provider refused the sign-in", "idp_refused"),
+        (
+            "refused",
+            "The sign-in was cancelled or refused at the identity provider.",
+            "idp_refused",
+        ),
         (
             "changed",
             "The identity provider can no longer be used the way it is set up",
@@ -353,7 +358,31 @@ async def test_a_test_without_a_user_to_link_to_only_shows_its_result(
     assert step.entries == []
     step = await _submit(mass, step)
     assert step.type is FlowStepType.FINISH, step
+    assert step.step_id == "finish"
     assert await auth.identities.get_user_identities(holder.user_id) == []
+
+
+async def test_a_set_up_tells_that_the_sign_in_was_not_linked(
+    mass: MusicAssistant, idp: IdentityProvider
+) -> None:
+    """A tested sign-in that the user leaves unlinked ends with a step that says so."""
+    auth = mass.webserver.auth
+    admin = await auth.create_user("admin", role=UserRole.ADMIN)
+    set_current_user(admin)
+    try:
+        step = await _go_to_the_test(mass, idp)
+    finally:
+        set_current_user(None)
+    step = await _submit(mass, step, test_sign_in=True)
+    assert step.url is not None
+    await _return_from_idp(mass, idp, step.url)
+    step = await _wait_for_step(mass, step, "test_result")
+
+    step = await _submit(mass, step, link_to_my_account=False)
+
+    assert step.type is FlowStepType.FINISH, step
+    assert step.step_id == "finish_not_linked"
+    assert await auth.identities.get_user_identities(admin.user_id) == []
 
 
 def test_the_test_shows_that_a_claim_is_cut_off() -> None:
@@ -432,12 +461,12 @@ async def test_google_needs_an_https_external_url(start: StartFlow, flow_mass: M
 async def test_a_single_redirect_uri_can_be_copied(
     start: StartFlow, flow_mass: MagicMock, idp: IdentityProvider
 ) -> None:
-    """A server with one address offers its redirect URI to copy."""
+    """A server with one address shows its redirect URI once, to copy."""
     flow_mass.webserver.external_url = None
     flow = start()
     await flow.submit(preset="generic")
     step = await flow.submit(issuer=idp.issuer)
-    assert step.translation_params == [f"- `{BASE_URL}/auth/callback`"]
+    assert step.translation_params == [""]
     assert step.copy_text == f"{BASE_URL}/auth/callback"
 
 

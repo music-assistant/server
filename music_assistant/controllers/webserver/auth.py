@@ -143,6 +143,8 @@ JOIN_CODE_ANONYMOUS_RATE_LIMIT_KEY = "no-connection"
 JOIN_CODE_GLOBAL_RATE_LIMIT_KEY = "all-connections"
 JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
+# Shown to the user when the browser returns for a sign-in that is not pending (any more)
+SIGN_IN_EXPIRED_MESSAGE = "This sign-in has expired or was already used. Please sign in again."
 
 
 type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
@@ -1444,18 +1446,19 @@ class AuthenticationManager:
 
         :param state: The state the browser returned with.
         """
-        reason = LoginFlowError("idp_refused", "The identity provider refused the sign-in")
+        reason = LoginFlowError(
+            "idp_refused", "The sign-in was cancelled or refused at the identity provider."
+        )
         pending = self.pending_logins.pop(state)
         if test := self._sign_in_tests.pop(state, None):
             _, identity = test
             if not identity.done():
                 identity.set_exception(reason)
-        return AuthResult(
-            success=False,
-            error=str(reason),
-            translation_key=reason.translation_key,
-            return_url=pending.return_url if pending and pending.uses_one_time_code else None,
-        )
+        if not pending:
+            return AuthResult(
+                success=False, error=str(reason), translation_key=reason.translation_key
+            )
+        return _get_failed_sign_in(pending, str(reason), reason.translation_key)
 
     async def handle_oauth_callback(
         self, code: str, state: str, issuer: str | None = None
@@ -1479,29 +1482,23 @@ class AuthenticationManager:
             or pending.redirect_target != "server"
             or (pending.purpose == "link" and not pending.uses_one_time_code)
         ):
-            return AuthResult(success=False, error="Invalid or expired state parameter")
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
         params = {"code": code}
         if issuer is not None:
             params["iss"] = issuer
         if pending.purpose == "test":
             return await self._complete_sign_in_test(pending, code, params)
-        # the client of a sign-in with a one-time code is told at its return URL why it failed
-        failure_return_url = pending.return_url if pending.uses_one_time_code else None
         provider = self._get_auth_provider_by_instance_id(pending.provider_id)
         if not provider:
-            return AuthResult(
-                success=False, error="Invalid provider", return_url=failure_return_url
-            )
+            return _get_failed_sign_in(pending, "Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
-            return AuthResult(
-                success=False, error="Invalid authorization code", return_url=failure_return_url
-            )
+            return _get_failed_sign_in(pending, "Invalid authorization code")
         if pending.uses_one_time_code:
             return await self._issue_authorization_code(provider, pending, params)
         try:
             user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
-            return AuthResult(success=False, error=str(err))
+            return _get_failed_sign_in(pending, str(err))
         return AuthResult(
             success=True,
             user=user,
@@ -2751,13 +2748,7 @@ class AuthenticationManager:
             identity = await provider.complete_authorization(pending, params)
             authorization_code = self.authorization_codes.issue(pending, identity)
         except (LoginFlowError, RateLimited) as err:
-            return AuthResult(
-                success=False,
-                error=str(err),
-                translation_key=err.translation_key,
-                return_url=pending.return_url,
-                purpose=pending.purpose,
-            )
+            return _get_failed_sign_in(pending, str(err), err.translation_key)
         return AuthResult(
             success=True,
             authorization_code=authorization_code,
@@ -2778,7 +2769,7 @@ class AuthenticationManager:
         """
         test = self._sign_in_tests.pop(pending.state, None)
         if not test:
-            return AuthResult(success=False, error="Invalid or expired state parameter")
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
         authorizer, waiting = test
         error: LoginFlowError | None = None
         identity: ExternalIdentity | None = None
@@ -2799,7 +2790,7 @@ class AuthenticationManager:
                 raise
         # the setup flow may have stopped waiting while the identity provider was asked
         if waiting.done():
-            return AuthResult(success=False, error="Invalid or expired state parameter")
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
         if identity is None:
             assert error is not None  # for type checking
             waiting.set_exception(error)
@@ -3375,6 +3366,26 @@ class AuthenticationManager:
         else:
             user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
         return user, pending.purpose
+
+
+def _get_failed_sign_in(
+    pending: PendingLogin, error: str, translation_key: str | None = None
+) -> AuthResult:
+    """
+    Return the failure of a redirect sign-in, with where its client returns to.
+
+    :param pending: The sign-in that failed.
+    :param error: The reason in English.
+    :param translation_key: The translation key of the reason, if any.
+    """
+    return AuthResult(
+        success=False,
+        error=error,
+        translation_key=translation_key,
+        return_url=pending.return_url,
+        uses_one_time_code=pending.uses_one_time_code,
+        purpose=pending.purpose,
+    )
 
 
 def _client_rate_limit_key() -> tuple[str, bool]:

@@ -14,6 +14,7 @@ import inspect
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import time
@@ -167,22 +168,21 @@ SIGN_IN_TEST_DONE_HTML: Final = """
 </body>
 </html>
 """
-# The page that asks before a sign-in returns to an address that is not known to the server
-SIGN_IN_CONSENT_HTML: Final = """
-<html>
-<body>
-    <h1>Authorization Required</h1>
-    <p>The application at <b>{origin}</b> {request}</p>
-    <p>Only authorize if you trust this application.</p>
-    <a href="{redirect_url}">Authorize &amp; Continue</a>
-    <a href="/">Cancel</a>
-</body>
-</html>
-"""
-SIGN_IN_CONSENT_REQUESTS: Final = {
-    "login": "is requesting access to your Music Assistant instance.",
-    "link": "wants to add the account you just signed in with to a Music Assistant user. "
-    "Continue only if you started this yourself.",
+# What the page says that asks before a sign-in returns to an address the server does not know
+SIGN_IN_CONSENT_TEXTS: Final = {
+    "login": {
+        "{TITLE}": "Sign in at this address?",
+        "{TEXT}": "You are signing in to Music Assistant at:",
+        "{QUESTION}": "Continue if this is where you opened Music Assistant. "
+        "If not, choose Cancel.",
+    },
+    "link": {
+        "{TITLE}": "Add this account to your user?",
+        "{TEXT}": "You are adding the account you just signed in with to your Music Assistant "
+        "user, and go back to:",
+        "{QUESTION}": "Continue only if you started this yourself at this address. "
+        "If not, choose Cancel.",
+    },
 }
 # A click on that page hands a sign-in over, so it is never shown inside another page, and the
 # address it links to does not learn the callback address
@@ -1303,19 +1303,37 @@ class WebserverController(CoreController):
         swagger_html_path = str(RESOURCES_DIR.joinpath("swagger_ui.html"))
         return await self._server.serve_static(swagger_html_path, request)
 
-    async def _render_error_page(self, error_message: str, status: int = 403) -> web.Response:
+    async def _render_error_page(
+        self,
+        error_message: str,
+        status: int = 403,
+        *,
+        title: str = "Access Denied",
+        back_url: str = "/",
+        back_label: str = "Go to Home",
+        root: str = "",
+    ) -> web.Response:
         """
         Render a user-friendly error page with the given message.
 
         :param error_message: The error message to display to the user.
         :param status: HTTP status code for the response.
+        :param title: The title above the message.
+        :param back_url: The (validated) address the button leads to.
+        :param back_label: The text of the button.
+        :param root: The relative path from the page to the root of the server.
         """
-        error_html_path = str(RESOURCES_DIR.joinpath("error.html"))
-        async with aiofiles.open(error_html_path) as f:
-            html_content = await f.read()
-        # Replace placeholder with the actual error message (escape to prevent XSS)
-        html_content = html_content.replace("{{ERROR_MESSAGE}}", html.escape(error_message))
-        return web.Response(text=html_content, content_type="text/html", status=status)
+        page = await _render_template(
+            "error.html",
+            {
+                "{TITLE}": html.escape(title),
+                "{MESSAGE}": html.escape(error_message),
+                "{BACK_URL}": html.escape(back_url),
+                "{BACK_LABEL}": html.escape(back_label),
+                "{ROOT}": html.escape(root),
+            },
+        )
+        return web.Response(text=page, content_type="text/html", status=status)
 
     async def _handle_index(self, request: web.Request) -> web.StreamResponse:
         """Handle request for index page (Vue frontend)."""
@@ -1557,24 +1575,13 @@ class WebserverController(CoreController):
             state = request.query.get("state")
 
             if error := request.query.get("error"):
-                refused = self.auth.refuse_sign_in(state) if state else None
+                refused = (
+                    self.auth.refuse_sign_in(state)
+                    if state
+                    else AuthResult(success=False, error="The sign-in was cancelled or refused")
+                )
                 self.logger.warning("Sign-in not completed, provider returned: %r", error[:100])
-                if (
-                    state
-                    and refused
-                    and (url := self._get_failure_redirect_url(request, state, refused))
-                ):
-                    return web.Response(status=302, headers={"Location": url})
-                error_html = """
-                <html>
-                <body>
-                    <h1>Authentication Failed</h1>
-                    <p>The sign-in was cancelled or refused</p>
-                    <a href="/login">Back to Login</a>
-                </body>
-                </html>
-                """
-                return web.Response(text=error_html, content_type="text/html", status=400)
+                return await self._answer_failed_sign_in(request, state, refused)
 
             if not code or not state:
                 return web.Response(status=400, text="code and state required")
@@ -1589,21 +1596,8 @@ class WebserverController(CoreController):
             if auth_result.success and auth_result.authorization_code:
                 return await self._hand_back_authorization_code(request, state, auth_result)
 
-            if url := self._get_failure_redirect_url(request, state, auth_result):
-                return web.Response(status=302, headers={"Location": url})
-
             if not auth_result.success or not auth_result.user:
-                # Return error page
-                error_html = f"""
-                <html>
-                <body>
-                    <h1>Authentication Failed</h1>
-                    <p>{html.escape(auth_result.error or "Unknown error")}</p>
-                    <a href="/login">Back to Login</a>
-                </body>
-                </html>
-                """
-                return web.Response(text=error_html, content_type="text/html", status=400)
+                return await self._answer_failed_sign_in(request, state, auth_result)
 
             # Create token
             device_name = f"OAuth ({auth_result.provider_id})"
@@ -1611,7 +1605,7 @@ class WebserverController(CoreController):
 
             # Determine redirect URL (use return_url from OAuth flow or default to root)
             final_redirect_url = auth_result.return_url or "/"
-            requires_consent = False
+            consent_card = ""
 
             # Validate redirect URL for security
             if auth_result.return_url:
@@ -1623,36 +1617,32 @@ class WebserverController(CoreController):
                     final_redirect_url = "/"
                 elif category == "external":
                     # External domain - require user consent
-                    requires_consent = True
+                    consent_card = await self._render_consent_card(
+                        auth_result.return_url,
+                        state,
+                        build_code_redirect_url(auth_result.return_url, token),
+                    )
             final_redirect_url = build_code_redirect_url(final_redirect_url, token)
 
-            # Load OAuth callback success page template and inject token and redirect URL
-            oauth_callback_html_path = str(RESOURCES_DIR.joinpath("oauth_callback.html"))
-            async with aiofiles.open(oauth_callback_html_path) as f:
-                success_html = await f.read()
-
-            # Replace the redirect last so its untrusted contents cannot match another placeholder.
-            success_html = success_html.replace(
-                "{REQUIRES_CONSENT}", "true" if requires_consent else "false"
+            success_html = await _render_template(
+                "oauth_callback.html",
+                {
+                    "{CONSENT_CARD}": consent_card,
+                    "{REQUIRES_CONSENT}": "true" if consent_card else "false",
+                    "{TOKEN}": _serialize_script_value(token),
+                    "{REDIRECT_URL}": _serialize_script_value(final_redirect_url),
+                },
             )
-            success_html = success_html.replace("{TOKEN}", _serialize_script_value(token))
-            success_html = success_html.replace(
-                "{REDIRECT_URL}", _serialize_script_value(final_redirect_url)
+            return web.Response(
+                text=success_html,
+                content_type="text/html",
+                headers=SIGN_IN_CONSENT_HEADERS if consent_card else None,
             )
-
-            return web.Response(text=success_html, content_type="text/html")
         except Exception:
             self.logger.exception("Error during OAuth callback")
-            error_html = """
-            <html>
-            <body>
-                <h1>Authentication Failed</h1>
-                <p>An error occurred during authentication</p>
-                <a href="/login">Back to Login</a>
-            </body>
-            </html>
-            """
-            return web.Response(text=error_html, content_type="text/html", status=500)
+            return await self._render_sign_in_error_page(
+                "Something went wrong while signing in. Please try again.", status=500
+            )
 
     async def _hand_back_authorization_code(
         self, request: web.Request, state: str, result: AuthResult
@@ -1669,7 +1659,7 @@ class WebserverController(CoreController):
             return_url, request, self.base_url, self.external_url
         )
         if not is_valid or not result.authorization_code:
-            return await self._render_error_page("Invalid return_url", status=400)
+            return await self._render_sign_in_error_page("Invalid return_url")
         redirect_url = build_code_redirect_url(
             return_url, result.authorization_code, {"state": state}
         )
@@ -1680,39 +1670,99 @@ class WebserverController(CoreController):
             or is_own_redirect_url(return_url, request, self.base_url, self.external_url)
         ):
             return web.Response(status=302, headers={"Location": redirect_url})
-        consent_html = SIGN_IN_CONSENT_HTML.format(
-            origin=html.escape(str(URL(return_url).origin())),
-            request=SIGN_IN_CONSENT_REQUESTS["link" if is_link else "login"],
-            redirect_url=html.escape(redirect_url),
+        consent_card = await self._render_consent_card(
+            return_url, state, redirect_url, is_link=is_link
         )
-        return web.Response(
-            text=consent_html, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS
+        page = await _render_template("sign_in_consent.html", {"{CONSENT_CARD}": consent_card})
+        return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
+
+    async def _render_consent_card(
+        self, return_url: str, state: str, continue_url: str, *, is_link: bool = False
+    ) -> str:
+        """
+        Return the HTML that asks whether a sign-in may go to an address.
+
+        :param return_url: The validated http(s) URL the client returns to.
+        :param state: The state of the sign-in.
+        :param continue_url: The URL that hands the sign-in over.
+        :param is_link: Whether the sign-in adds an account to a user.
+        """
+        cancel_url = build_query_redirect_url(
+            return_url,
+            {
+                "error": "access_denied",
+                "error_description": "The sign-in was cancelled",
+                "state": state,
+            },
+        )
+        return await _render_template(
+            "sign_in_consent_card.html",
+            {
+                **SIGN_IN_CONSENT_TEXTS["link" if is_link else "login"],
+                "{ADDRESS}": html.escape(str(URL(return_url).origin())),
+                "{CONTINUE_URL}": html.escape(continue_url),
+                "{CANCEL_URL}": html.escape(cancel_url),
+            },
         )
 
-    def _get_failure_redirect_url(
-        self, request: web.Request, state: str, result: AuthResult
-    ) -> str | None:
+    async def _answer_failed_sign_in(
+        self, request: web.Request, state: str | None, result: AuthResult
+    ) -> web.Response:
         """
-        Return the URL that tells the client of a sign-in why it failed, if it is told there.
+        Tell the client of a sign-in why it failed, else the user on a page that leads back to it.
 
         :param request: The callback request.
-        :param state: The state of the sign-in.
-        :param result: The result of the sign-in.
+        :param state: The state of the sign-in, if the browser returned with one.
+        :param result: The failed sign-in.
         """
-        if result.success or not result.return_url:
-            return None
-        _, category = is_allowed_redirect_url(
+        reason = result.error or "Unknown error"
+        if not result.return_url:
+            return await self._render_sign_in_error_page(reason)
+        is_valid, category = is_allowed_redirect_url(
             result.return_url, request, self.base_url, self.external_url
         )
+        if not is_valid:
+            return await self._render_sign_in_error_page(reason)
         if category != "trusted":
-            return None
-        return build_query_redirect_url(
+            origin = str(URL(result.return_url).origin())
+            return await self._render_sign_in_error_page(
+                reason, back_url=result.return_url, back_label=f"Back to {origin}"
+            )
+        if not state or not result.uses_one_time_code:
+            return await self._render_sign_in_error_page(reason, back_url=result.return_url)
+        redirect_url = build_query_redirect_url(
             result.return_url,
             {
                 "error": result.translation_key or "authentication_failed",
-                "error_description": result.error or "Unknown error",
+                "error_description": reason,
                 "state": state,
             },
+        )
+        return web.Response(status=302, headers={"Location": redirect_url})
+
+    async def _render_sign_in_error_page(
+        self,
+        reason: str,
+        status: int = 400,
+        *,
+        back_url: str = "/",
+        back_label: str = "Back to Music Assistant",
+    ) -> web.Response:
+        """
+        Render the error page of a sign-in that failed at the callback.
+
+        :param reason: Why the sign-in failed.
+        :param status: HTTP status code for the response.
+        :param back_url: The (validated) address that leads back.
+        :param back_label: The text of the button that leads back.
+        """
+        return await self._render_error_page(
+            reason,
+            status,
+            title="Sign-in failed",
+            back_url=back_url,
+            back_label=back_label,
+            root="../",
         )
 
     async def _handle_setup_page(self, request: web.Request) -> web.StreamResponse:
@@ -1928,6 +1978,20 @@ def _error_status(error: MusicAssistantError) -> int:
     # the caller's own sign-in was checked before the command ran, so an authentication
     # error raised by a command concerns another account (a provider's) and is no 401
     return 400
+
+
+async def _render_template(name: str, values: dict[str, str]) -> str:
+    """
+    Return a HTML template of the server with its placeholders filled in.
+
+    :param name: The file name of the template.
+    :param values: The text of each placeholder, already escaped for the place it has.
+    """
+    async with aiofiles.open(str(RESOURCES_DIR.joinpath(name))) as f:
+        template = await f.read()
+    # in one pass, so that a placeholder inside a value stays as it is
+    pattern = "|".join(re.escape(placeholder) for placeholder in values)
+    return re.sub(pattern, lambda match: values[match.group()], template)
 
 
 def _serialize_script_value(value: str) -> str:

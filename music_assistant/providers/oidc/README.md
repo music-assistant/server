@@ -69,7 +69,8 @@ mapping that can not be read turns creating users off.
 
 1. `preset`: the identity provider, for its defaults.
 2. `issuer`: the issuer URL, which is checked by reading its discovery document.
-3. `client`: the client ID and secret, with the redirect URIs to register.
+3. `client`: the client ID and secret, with the redirect URIs to register: a single one to copy,
+   several as a list.
 4. `provisioning` (a new instance only): `create_users`, `default_role` and `role_mapping`. A
    mapping that can not be used is refused with `role_mapping_invalid` or `role_unknown`. Later
    these are changed in the settings of the provider.
@@ -80,6 +81,8 @@ mapping that can not be read turns creating users off.
    unless another user holds it. A test that fails shows why on the `test` step, with the keys of
    What a failed sign-in says, `idp_refused` when the identity provider turned the sign-in down,
    or `test_timed_out` after 10 minutes. It can be repeated or left out; it never ends the setup.
+6. The last step says whether the sign-in was linked (`finish_linked`, `finish_not_linked`) when
+   the user could choose that.
 
 A test signs nobody in and stores nothing. It returns to the address a sign-in from the same browser
 returns to (see Redirect URIs), so that address must be registered as a redirect URI. Over Ingress,
@@ -175,8 +178,9 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   holds its email address as verified, and `create_users` is off. Store the email address for the
   user, let the user link the sign-in, or turn `create_users` on. The test of a reconfigure shows
   whether the identity provider sends `email_verified`.
-- **"An administrator account has your email address"**: sign in to Music Assistant another way as
-  that administrator, reconfigure the provider, test the sign-in and link it to your account.
+- **"An administrator account has your email address"**: that administrator has to link the
+  sign-in. Sign in to Music Assistant another way as that administrator, reconfigure the provider,
+  test the sign-in and link it to your account.
 - **"The Music Assistant account with your email address already belongs to another account"**: the
   user is linked to another account (`sub`) at this identity provider, for example one that was
   deleted and created again there. The log names the user.
@@ -186,5 +190,7 @@ seconds, and a fetch that fails keeps the keys that are there for another 30 sec
   this client. A user that exists keeps its role.
 - **"No account could be created the way this sign-in method is set up"**: the role for this
   user no longer exists. The log names it; correct `default_role` or `role_mapping`.
+- **The same refusal comes back at once**: the identity provider remembers who is signed in there.
+  Sign out at the identity provider to use another account.
 - **The test does not come back**: the identity provider refused the redirect URI, or the browser
   can not reach the address it was sent back to. See Setup above.
