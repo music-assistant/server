@@ -217,7 +217,7 @@ def handle_player_command[PlayerControllerT: "_PlayerControllerBase", **P, R](  
                     ):
                         # the start takes the place of a step (next, previous) within the queue
                         # the group plays that has not played yet
-                        self.mass.player_queues._drop_pending_step(queue_id)
+                        showing.enter_context(self.mass.player_queues._in_place_of_step(queue_id))
                         if self._members_to_power_on(target):
                             showing.enter_context(
                                 self.mass.player_queues._show_play_action(queue_id)

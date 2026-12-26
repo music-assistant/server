@@ -6,8 +6,8 @@ import asyncio
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
@@ -2478,8 +2478,10 @@ class _LoadingQueue(UnlinkedQueueIds):
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 

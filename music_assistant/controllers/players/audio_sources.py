@@ -13,7 +13,7 @@ are kept by AudioSourceSessions, reached as ``mass.players.audio_sources``.
 
 from __future__ import annotations
 
-from contextlib import nullcontext, suppress
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING
 
 from music_assistant_models.auth import Scope
@@ -220,17 +220,20 @@ class PlayerAudioSourcesMixin(_PlayerControllerBase):
             await self.mass.player_queues.transfer_queue(named_queue.queue_id, own_queue_id)
             source = player_id
         is_queue = named_queue is not None
-        if not is_queue:
-            # a source that plays takes the place of a step (next, previous) that has not
-            # played yet within the queue the player plays
-            self.mass.player_queues._drop_pending_step(
-                self.queue_id_for_source(player_id, player.active_source)
-            )
-        # no lock while a player starts up: a switched-off player is powered on first,
-        # and so are the switched-off members of a group player for a source that plays.
-        # A queue that is selected only becomes the source: that starts nothing
-        own = player.own_protocol
-        async with own.prepare_select_source(source) if own else nullcontext():
+        async with AsyncExitStack() as stack:
+            if not is_queue:
+                # a source that plays takes the place of a step (next, previous) that has not
+                # played yet within the queue the player plays
+                stack.enter_context(
+                    self.mass.player_queues._in_place_of_step(
+                        self.queue_id_for_source(player_id, player.active_source)
+                    )
+                )
+            if (own := player.own_protocol) is not None:
+                await stack.enter_async_context(own.prepare_select_source(source))
+            # no lock while a player starts up: a switched-off player is powered on first,
+            # and so are the switched-off members of a group player for a source that plays.
+            # A queue that is selected only becomes the source: that starts nothing
             if player.offline_by_power_control:
                 player = await self._power_on_switched_off_player(player_id)
             elif player.type == PlayerType.GROUP and not is_queue:
