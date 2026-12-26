@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import datetime
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from music_assistant_models.enums import MediaType
+    from music_assistant_models.media_items import MediaItemCollection
 
     from music_assistant.controllers.music.media.base import AudiobookSyncDetails
     from music_assistant.helpers.database import DatabaseConnection
@@ -48,6 +50,32 @@ MIN_FTS_TERM_LENGTH: Final[int] = 3
 _GENRE_LOOKUP_TABLE: Final[str] = "temp.genre_lookup"
 # the TEMP table is shared by everything on the library connection, so one user at a time
 _genre_lookup_lock = asyncio.Lock()
+
+
+def merge_audiobook_collections(
+    stored: Collection[MediaItemCollection],
+    incoming: Collection[MediaItemCollection],
+    *,
+    replace_existing: bool,
+) -> UniqueList[MediaItemCollection]:
+    """Keep known numbers and only allow a sole provider to replace shared series."""
+
+    def has_number(entry: MediaItemCollection) -> bool:
+        return entry.sequence is not None and bool(str(entry.sequence).strip())
+
+    if not replace_existing:
+        # A second provider may add a series or fill a missing number. Conflicting
+        # numbers must settle on the stored value regardless of sync order.
+        numbered = {entry.title: entry for entry in chain(incoming, stored) if has_number(entry)}
+        return UniqueList(
+            numbered.get(entry.title) or replace(entry, sequence=None)
+            for entry in chain(stored, incoming)
+        )
+    numbered = {entry.title: entry for entry in chain(stored, incoming) if has_number(entry)}
+    return UniqueList(
+        entry if has_number(entry) else numbered.get(entry.title) or replace(entry, sequence=None)
+        for entry in incoming
+    )
 
 
 class ResumePoint(NamedTuple):
