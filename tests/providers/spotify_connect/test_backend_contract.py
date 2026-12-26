@@ -234,9 +234,11 @@ def _make_provider(
     return provider, daemon, mass
 
 
-def _source_session(mass: MagicMock, owner_player_id: str, playback_session_id: str) -> None:
+def _source_session(
+    mass: MagicMock, owner_player_id: str, playback_session_id: str, *, paused: bool = False
+) -> None:
     """Give the given player a live source session with the given playback session id."""
-    session = MagicMock(playback_session_id=playback_session_id, paused=False)
+    session = MagicMock(playback_session_id=playback_session_id, paused=paused)
     mass.players.audio_sources.get.side_effect = lambda player_id: (
         session if player_id == owner_player_id else None
     )
@@ -1302,8 +1304,11 @@ async def test_source_selected_does_not_wait_for_volume_push() -> None:
     [True, False],
     ids=["paused_session_not_resumed", "playback_not_taken_back"],
 )
-async def test_reopened_stream_leaves_paused_playback_alone(session_active: bool) -> None:
-    """A renderer reopening a stream it already played (Sonos) starts and claims nothing."""
+@pytest.mark.parametrize("reopened", [True, False], ids=["reopened", "requested_late"])
+async def test_stream_requested_after_a_pause_leaves_playback_alone(
+    session_active: bool, reopened: bool
+) -> None:
+    """A stream requested during a pause, again (Sonos) or late (Cast), claims nothing."""
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(
         backend,
@@ -1312,9 +1317,9 @@ async def test_reopened_stream_leaves_paused_playback_alone(session_active: bool
         last_context_uri="spotify:playlist:ctx",
     )
     _player_with_volume(mass, 25)
-    # the same selection the provider streamed before
-    daemon.streamed_playback_session_id = "pb1"
-    _source_session(mass, "queue1", "pb1")
+    # reopened: the same selection the provider streamed before
+    daemon.streamed_playback_session_id = "pb1" if reopened else None
+    _source_session(mass, "queue1", "pb1", paused=not reopened)
 
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess2")
 
@@ -1322,30 +1327,6 @@ async def test_reopened_stream_leaves_paused_playback_alone(session_active: bool
     assert backend.calls == []
     assert daemon.in_use_by_player is None
     assert daemon.active_session_id is None
-
-
-@pytest.mark.parametrize("paused_while", ["before_the_request", "during_the_request"])
-async def test_a_player_that_starts_after_a_pause_does_not_resume_spotify(
-    paused_while: str,
-) -> None:
-    """A player can take a while to request the stream, and Spotify can be paused meanwhile."""
-    backend = FakeBackend()
-    provider, _daemon, mass = _make_provider(
-        backend, session_active=True, active_player_id="queue1"
-    )
-    _player_with_volume(mass, 25)
-    _source_session(mass, "queue1", "pb1")
-    session = mass.players.audio_sources.get("queue1")
-    session.paused = paused_while == "before_the_request"
-
-    async def _drain() -> None:
-        session.paused = True
-
-    backend.discard_unread_audio = _drain  # type: ignore[method-assign]
-
-    await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess1")
-
-    assert ("resume", None) not in backend.calls
 
 
 async def test_second_request_during_acquisition_takes_over_the_claim() -> None:
@@ -1373,16 +1354,17 @@ async def test_second_request_during_acquisition_takes_over_the_claim() -> None:
     assert ("deactivate", None) not in backend.calls
 
 
-async def test_resume_after_reopened_stream_restarts_playback(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("reopened", [True, False], ids=["reopened", "requested_late"])
+async def test_resume_after_a_stream_requested_in_the_pause_restarts_playback(
+    monkeypatch: pytest.MonkeyPatch, reopened: bool
 ) -> None:
-    """A resume restarts playback; the teardown of a reopened stream releases nothing."""
+    """A resume restarts playback; the teardown of a stream from the pause releases nothing."""
     monkeypatch.setattr(provider_mod, "PLAY_MEDIA_DEBOUNCE_S", 0)
     backend = FakeBackend()
     provider, daemon, mass = _make_provider(backend, session_active=True, active_player_id="queue1")
-    daemon.streamed_playback_session_id = "pb1"
-    _source_session(mass, "queue1", "pb1")
-    # the speaker reopens its stream during the pause and drops it again unnoticed
+    daemon.streamed_playback_session_id = "pb1" if reopened else None
+    _source_session(mass, "queue1", "pb1", paused=not reopened)
+    # the speaker requests its stream during the pause and drops it again unnoticed
     await provider.on_source_selected(_PLAYER_ID, "proto1", "queue1", "sess2")
 
     await provider._handle_backend_event(daemon, BackendEvent(BackendEventType.PLAYING))

@@ -498,19 +498,23 @@ class SpotifyConnectProvider(PluginProvider):
         )
 
         # A second stream request for the same selection is the renderer reopening its
-        # stream on its own, as Sonos does with a radio stream. While Spotify is paused it
-        # gets the silent stream but no claim: it must not resume or take back playback,
-        # and its teardown must not release anything. Every selection from MA starts a new
-        # playback session. Read before any await, while the session is still this one.
+        # stream on its own, as Sonos does with a radio stream. A first one can come after
+        # the pause that already ended the start, as a Cast loads the stream before it
+        # requests it. While Spotify is paused both get the silent stream but no claim: they
+        # must not resume or take back playback, and their teardown must not release
+        # anything. Every selection from MA starts a new playback session.
+        # Read before any await, while the session is still this one.
         source_session = self.mass.players.audio_sources.get(owner_player_id)
         playback_session_id = source_session.playback_session_id if source_session else None
         reopened = (
             playback_session_id is not None
             and playback_session_id == daemon.streamed_playback_session_id
         )
-        if reopened and not daemon.playing and not daemon.buffering:
+        paused = source_session is not None and source_session.paused
+        if (reopened or paused) and not daemon.playing and not daemon.buffering:
             self.logger.debug(
-                "Not resuming Spotify for %s: the player reopened its stream", active_player_id
+                "Not resuming Spotify for %s: the player requested this stream after the pause",
+                active_player_id,
             )
             return
 
@@ -556,10 +560,8 @@ class SpotifyConnectProvider(PluginProvider):
 
         # Externally triggered: the backend is already playing, or buffering until this
         # stream reads its audio → nothing to do (waiting for 'playing' here would hold up
-        # that stream). Otherwise acquire playback, then confirm it actually started. A pause
-        # while the player was starting stands: its request for the stream only comes later.
-        paused = source_session is not None and source_session.paused
-        if not daemon.playing and not daemon.buffering and not paused:
+        # that stream). Otherwise acquire playback, then confirm it actually started.
+        if not daemon.playing and not daemon.buffering:
             try:
                 if daemon.spotify_session_active:
                     # Still the active Spotify device (just paused) → resume.
