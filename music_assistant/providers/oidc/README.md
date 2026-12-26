@@ -86,10 +86,11 @@ mapping that can not be read turns creating users off.
 6. The last step says whether the sign-in was linked (`finish_linked`, `finish_not_linked`) when
    the user could choose that.
 
-A test signs nobody in and stores nothing. It returns to the address a sign-in from the same browser
-returns to (see Redirect URIs), so that address must be registered as a redirect URI. Over Ingress,
-which offers no sign-in, it returns to the base URL, or to the External URL for an identity provider
-that needs https. The browser has to reach that address.
+A test signs nobody in and stores nothing. It returns to the server itself, also when the setup runs
+in the remote app: to the address that a sign-in which the remote app did not start returns to over
+the same connection (see Redirect URIs). That address must be registered as a redirect URI. Over
+Ingress, which offers no sign-in, it returns to the base URL, or to the External URL for an identity
+provider that needs https. The browser has to reach that address.
 
 ## Redirect URIs
 

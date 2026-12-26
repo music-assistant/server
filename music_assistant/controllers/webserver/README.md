@@ -414,8 +414,9 @@ carries to the callback:
 - `test` is started by a setup flow (`AuthenticationManager.start_sign_in_test`), before its
   provider exists. The callback hands the verified identity to the flow that waits for it, or the
   reason the sign-in failed; nobody is signed in and nothing is stored. The flow ends the test
-  (`end_sign_in_test`) whatever came of it. A test returns to the address a sign-in over the same
-  connection returns to; over Ingress, which offers no redirect sign-in, to the one of a direct
+  (`end_sign_in_test`) whatever came of it. A test returns to the callback of the server, never to
+  the remote app: to the address a sign-in over the same connection returns to when it does not
+  ask for the app; over Ingress, which offers no redirect sign-in, to the one of a direct
   connection
 
 ### Ingress Authentication (Home Assistant Add-on)
