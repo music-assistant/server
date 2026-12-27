@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import struct
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -758,13 +759,24 @@ async def test_integer_pcm_becomes_the_floats_ffmpeg_makes(
         input_format=AudioFormat(content_type=content_type, bit_depth=sample_size * 8),
         output_format=AudioFormat(content_type=ContentType.PCM_F32LE, bit_depth=32),
     )
-    assert pcm_to_float(pcm, content_type) == b"".join([chunk async for chunk in converted])
+    assert pcm_to_float(pcm, content_type).tobytes() == b"".join(
+        [chunk async for chunk in converted]
+    )
 
 
-def test_only_integer_pcm_becomes_floats() -> None:
+def test_floating_point_pcm_becomes_a_writable_copy() -> None:
+    """The samples can be changed without changing the audio they come from."""
+    pcm = struct.pack("<2f", 0.5, -1.0)
+    samples = pcm_to_float(pcm, ContentType.PCM_F32LE)
+    samples *= 0.5
+    assert samples.tolist() == [0.25, -0.5]
+    assert pcm == struct.pack("<2f", 0.5, -1.0)
+
+
+def test_only_pcm_becomes_floats() -> None:
     """Audio in another encoding is refused rather than read as samples."""
-    with pytest.raises(ValueError, match="No integer PCM"):
-        pcm_to_float(bytes(8), ContentType.PCM_F32LE)
+    with pytest.raises(ValueError, match="No PCM samples"):
+        pcm_to_float(bytes(8), ContentType.FLAC)
 
 
 async def test_a_measured_duration_is_written_only_when_it_changes(mass: MusicAssistant) -> None:

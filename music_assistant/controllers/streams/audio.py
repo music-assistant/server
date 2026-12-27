@@ -183,7 +183,7 @@ from music_assistant.controllers.streams.stream_sources import (
     read_stream_source_policy,
 )
 from music_assistant.helpers.audio import (
-    INTEGER_PCM_BITS,
+    PCM_FULL_SCALE,
     arriving_audio_format,
     audio_source_silence_keepalive,
     build_concat_filelist,
@@ -6210,8 +6210,9 @@ class StreamsAudio:
         source_format = streamdetails.audio_format
         # ffmpeg holds PCM back until it has a block of it, which is up to 0.1 s
         to_float = (
-            pcm_format.content_type == ContentType.PCM_F32LE
-            and source_format.content_type in INTEGER_PCM_BITS
+            source_format != pcm_format
+            and pcm_format.content_type == ContentType.PCM_F32LE
+            and source_format.content_type in PCM_FULL_SCALE
             and source_format.sample_rate == pcm_format.sample_rate
             and source_format.channels == pcm_format.channels
         )
@@ -6226,7 +6227,7 @@ class StreamsAudio:
                         continue
                     pending.extend(chunk)
                     if aligned := take_aligned_pcm(pending, source_format):
-                        yield pcm_to_float(aligned, source_format.content_type)
+                        yield pcm_to_float(aligned, source_format.content_type).tobytes()
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
         stereo_source_filter = (

@@ -35,6 +35,7 @@ from .process import communicate
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import numpy as np
     import numpy.typing as npt
     from music_assistant_models.streamdetails import StreamDetails
 
@@ -70,10 +71,12 @@ _PCM_SAMPLE_TYPES: Final[dict[ContentType, str]] = {
     ContentType.PCM_S32LE: "<i4",
     ContentType.PCM_F32LE: "<f4",
 }
-INTEGER_PCM_BITS: Final[dict[ContentType, int]] = {
-    ContentType.PCM_S16LE: 16,
-    ContentType.PCM_S24LE: 24,
-    ContentType.PCM_S32LE: 32,
+# the PCM encodings whose samples can be read, with the value of full scale
+PCM_FULL_SCALE: Final[dict[ContentType, int]] = {
+    ContentType.PCM_S16LE: 1 << 15,
+    ContentType.PCM_S24LE: 1 << 23,
+    ContentType.PCM_S32LE: 1 << 31,
+    ContentType.PCM_F32LE: 1,
 }
 # KSDATAFORMAT_SUBTYPE_PCM
 _WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
@@ -373,19 +376,18 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     return packed.tobytes()
 
 
-def pcm_to_float(pcm: bytes, content_type: ContentType) -> bytes:
+def pcm_to_float(pcm: bytes, content_type: ContentType) -> npt.NDArray[np.float32]:
     """
-    Return integer PCM audio as f32le.
+    Return the samples of PCM audio as a writable f32le array, with full scale at 1.
 
     :param pcm: Interleaved PCM in whole samples.
-    :param content_type: Encoding of that audio: s16le, s24le or s32le.
+    :param content_type: Encoding of that audio, one of PCM_FULL_SCALE.
     :raises ValueError: For audio in another encoding.
     """
-    if content_type not in INTEGER_PCM_BITS:
-        raise ValueError(f"No integer PCM: {content_type.value}")
-    samples = _read_pcm_samples(pcm, content_type)
-    full_scale = 1 << (INTEGER_PCM_BITS[content_type] - 1)
-    return (samples.astype("<f4") / full_scale).tobytes()
+    samples: npt.NDArray[np.float32] = _read_pcm_samples(pcm, content_type).astype("<f4")
+    if (full_scale := PCM_FULL_SCALE[content_type]) != 1:
+        samples /= full_scale
+    return samples
 
 
 def parse_extinf_metadata(extinf_line: str) -> dict[str, str]:
@@ -1158,7 +1160,7 @@ def _read_pcm_samples(pcm: bytes, content_type: ContentType) -> npt.NDArray[Any]
     Return the samples of PCM audio, in the value range of its encoding.
 
     :param pcm: PCM in whole samples.
-    :param content_type: Encoding of that audio: s16le, s24le, s32le or f32le.
+    :param content_type: Encoding of that audio, one of PCM_FULL_SCALE.
     :raises ValueError: For audio in another encoding.
     """
     # numpy is imported here to keep it off the server startup path
