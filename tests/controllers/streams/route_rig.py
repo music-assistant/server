@@ -130,7 +130,7 @@ def mock_protocol(**attributes: Any) -> MagicMock:
 
     :param attributes: The attributes of the protocol.
     """
-    protocol = MagicMock(**attributes)
+    protocol = MagicMock(**{"needs_short_hls_segments": False, **attributes})
     protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
     return protocol
 

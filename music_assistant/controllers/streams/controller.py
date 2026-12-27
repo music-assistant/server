@@ -2648,6 +2648,7 @@ class StreamsController(CoreController):
                 lambda: _source_read_out(queue_item, mix),
                 queue_item.name,
                 self.logger,
+                short_segments=player.needs_short_hls_segments,
                 realtime=profile == PacingProfile.REALTIME,
                 start_position=key.start_position,
             )
