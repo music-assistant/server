@@ -2466,7 +2466,6 @@ class TracksController(MediaControllerBase[Track]):
         item = cast("TrackSummary", super()._parse_summary_row(db_row, hidden_sources))
         item.version = db_row["version"] or ""
         item.duration = db_row["duration"] or 0
-        item.play_count = db_row["play_count"] or 0
         item.metadata.explicit = None if db_row["explicit"] is None else bool(db_row["explicit"])
         if raw_release_date := db_row["release_date"]:
             item.metadata.release_date = datetime.fromisoformat(raw_release_date)

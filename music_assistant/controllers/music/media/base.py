@@ -920,10 +920,15 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             # a library item is either served above, or on no source the user may see
             raise MediaNotFoundError(f"{self.media_type.value} {item_id} not found in library")
         # grab full details from the provider
-        return await self.get_provider_item(
+        item = await self.get_provider_item(
             item_id,
             provider_instance_id_or_domain,
         )
+        # plays are credited to the library row, so a provider copy shows the
+        # count of its library twin (if any) rather than a meaningless zero
+        if library_item := await self.get_library_item_by_prov_mappings(item.provider_mappings):
+            item.play_count = library_item.play_count
+        return item
 
     async def search(
         self,
@@ -4357,6 +4362,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             name=db_row["name"],
             sort_name=db_row["sort_name"],
             favorite=parse_optional_bool(db_row["favorite"]),
+            play_count=db_row["play_count"] or 0,
             provider_mappings=provider_mappings,
             available=self._summary_available(provider_mappings),
             metadata=self._parse_summary_metadata(db_row, hidden_sources),

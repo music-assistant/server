@@ -7,12 +7,14 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
+from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import (
     ContentType,
     ExternalID,
     ImageType,
     MediaType,
     ProviderFeature,
+    ProviderType,
 )
 from music_assistant_models.errors import (
     InvalidDataError,
@@ -36,6 +38,7 @@ from music_assistant_models.media_items import (
     Track,
     UniqueList,
 )
+from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import DB_TABLE_TRACKS
 from music_assistant.controllers.music import MusicController
@@ -3969,6 +3972,39 @@ async def test_merge_keeps_an_album_thumb_the_source_track_stores(mass: MusicAss
     assert await _stored_image_paths(mass, target.item_id) == [TRACK_THUMB.path, NEW_THUMB.path]
 
 
+def _stub_track_provider(mass: MusicAssistant, track: Track) -> MusicProvider:
+    """
+    Register a minimal music provider serving one given track as its own item.
+
+    The library-only fixture has no provider behind the ``builtin--1`` mappings
+    the create helpers build, so a provider lookup needs a stub that answers.
+    """
+    stub = MusicProvider(
+        mass,
+        ProviderManifest(
+            type=ProviderType.MUSIC,
+            domain="builtin",
+            name="Play Count Stub",
+            description="Play Count Stub",
+            codeowners=[],
+        ),
+        ProviderConfig(
+            values={},
+            type=ProviderType.MUSIC,
+            domain="builtin",
+            instance_id="builtin--1",
+            name="Play Count Stub",
+        ),
+    )
+    stub.available = True
+    stub.get_track = AsyncMock(return_value=track)
+    # the track controller's full get() also resolves audio analysis
+    mass.streams = MagicMock()
+    mass.streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
+    mass._providers[stub.instance_id] = stub
+    return stub
+
+
 async def test_library_track_reports_its_stored_play_count(mass: MusicAssistant) -> None:
     """The play counter the library maintains for sorting is reported on the track."""
     probe = create_track("builtin--1", "pc1", name="Play Count Probe")
@@ -3986,6 +4022,38 @@ async def test_library_track_reports_its_stored_play_count(mass: MusicAssistant)
     listed = await mass.music.tracks.library_items(search="Play Count Probe", summary=True)
     mine = next(item for item in listed if item.item_id == created.item_id)
     assert mine.play_count == 7
+
+
+async def test_provider_track_reports_its_library_play_count(mass: MusicAssistant) -> None:
+    """
+    A track opened via its provider copy reports the library twin's stored count.
+
+    Plays are credited to the library row; opening the provider copy resolves
+    to that row, and a copy with no visible twin is stamped with its count.
+    """
+    probe = create_track("builtin--1", "pc2", name="Play Count Stamp Probe")
+    for mapping in probe.provider_mappings:
+        mapping.in_library = True
+    created = await mass.music.tracks.add_item_to_library(probe)
+    await mass.music.database.execute_write(
+        f"UPDATE {DB_TABLE_TRACKS} SET play_count = 4 WHERE item_id = :item_id",
+        {"item_id": int(created.item_id)},
+    )
+    stub = _stub_track_provider(mass, probe)
+
+    fetched = await mass.music.tracks.get("pc2", stub.instance_id)
+
+    assert fetched.play_count == 4
+
+
+async def test_unlinked_provider_track_reports_zero(mass: MusicAssistant) -> None:
+    """A provider track with no library twin keeps a zero count."""
+    probe = create_track("builtin--1", "pc-orphan", name="Unlinked Play Count Probe")
+    stub = _stub_track_provider(mass, probe)
+
+    fetched = await mass.music.tracks.get("pc-orphan", stub.instance_id)
+
+    assert fetched.play_count == 0
 
 
 async def test_unplayed_library_track_reports_zero(mass: MusicAssistant) -> None:
