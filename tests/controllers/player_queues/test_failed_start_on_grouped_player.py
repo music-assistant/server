@@ -7,7 +7,7 @@ on that queue and only then takes a out of its group. While the owner of the gro
 that allows one stream, a request for that source on a fails to load while a still plays the
 group's stream. The failed start must not stop a's device, which would silence the group. With
 the source's take-over setting on, the same request stops the owner's playback and plays, while
-the restore after an announcement stops nobody.
+the restore after an announcement and the resume after a leader left its group stop nobody.
 
 The real queue and players controllers, the real audio buffer and the real source-slot code run;
 only the source audio, the stream details lookup and the devices are fakes.
@@ -42,6 +42,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
+import music_assistant.controllers.players.group_commands as group_commands_mod
 import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, CONF_TAKE_OVER_PLAYBACK
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
@@ -603,6 +604,57 @@ async def test_the_restore_after_an_announcement_takes_no_stream_over() -> None:
             await setup.players._restore_after_announcement(
                 setup.players._players["a"], restore_point
             )
+        await asyncio.sleep(0)
+
+        assert setup.device_stops == []
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"
+
+
+async def test_the_resume_after_a_leader_leaves_its_group_takes_no_stream_over() -> None:
+    """
+    The music of a group whose leader left does not resume on its new leader by stopping b.
+
+    c led a group with a and b started the account meanwhile: with the take-over setting on, the
+    queue that moves to a is refused, as playback the server resumes by itself.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        leaving = setup.queues._queue_data["c"]
+        item = QueueItem(
+            queue_id="c",
+            queue_item_id="moved",
+            name="Moved",
+            duration=180,
+            media_item=_track("moved"),
+        )
+        leaving.items = [item]
+        leaving.queue.items = 1
+        leaving.queue.state = PlaybackState.PLAYING
+        leaving.queue.current_index = 0
+        leaving.queue.current_item = item
+        setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+        setup.refresh()
+
+        async def _transfer(_source_id: str, target_id: str, **_kwargs: Any) -> None:
+            target = setup.queues._queue_data[target_id]
+            item.queue_id = target_id
+            target.items, leaving.items = [item], []
+            target.queue.items, leaving.queue.items = 1, 0
+            target.queue.current_index = 0
+            target.queue.current_item = item
+            leaving.queue.state = PlaybackState.IDLE
+
+        setup.queues.transfer_queue = AsyncMock(side_effect=_transfer)
+        setup.players._own_queue_handed_over = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        setup.players._session_to_hand_over = Mock(return_value=None)  # type: ignore[method-assign]
+
+        with (
+            patch.object(group_commands_mod, "elect_ad_hoc_leader", return_value="a"),
+            pytest.raises(ProviderStreamHeldError),
+        ):
+            await setup.players._transfer_ad_hoc_leadership(setup.players._players["c"], ["a"])
         await asyncio.sleep(0)
 
         assert setup.device_stops == []
