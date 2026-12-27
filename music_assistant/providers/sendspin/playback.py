@@ -178,6 +178,9 @@ _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # A live source may only know whether it has play times once its first audio arrives, after
 # the server already sent some silence; until then, keep checking.
 _LIVE_TIMING_RESOLVE_US = 2_000_000
+# How much earlier than the players need it a live source has to hand its audio over: what it
+# takes to get to the push stream, with room for a short stall of the server.
+_LIVE_SOURCE_MARGIN_US = 150_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
@@ -2139,7 +2142,8 @@ class SendspinPlaybackSession:
             if now_us - last_timeline_log_us >= _LIVE_TIMING_LOG_INTERVAL_US:
                 self.player.logger.debug("Live source timeline: %s", live_timeline.summary())
                 last_timeline_log_us = now_us
-            live_timeline.set_players_lead(_players_live_lead_us(self.player.api.group.clients))
+            players_lead_us = _players_live_lead_us(self.player.api.group.clients)
+            live_timeline.set_players_lead(players_lead_us)
             offset = 0
             placement: Placement | None = None
             if self._announcement is not None:
@@ -2150,6 +2154,10 @@ class SendspinPlaybackSession:
                 # the source times its audio on the raw clock of the host, Sendspin on the
                 # server's timeline, which runs at the rate the server corrects it to
                 play_us = self.player.mass.timeline_clock.from_raw_ns(play_ns) / 1000
+                if timing.max_lead is not None:
+                    # a source that hands its audio over later than the players need plays later
+                    lead_us = players_lead_us + _LIVE_SOURCE_MARGIN_US
+                    play_us += max(0, lead_us - timing.max_lead * 1e6)
                 placement = live_timeline.place(play_us, frames - offset, now_us)
             if placement is None or (offset := offset + placement.skip_frames) == frames:
                 # inserted silence, audio the source flushed or repeats, or audio that is late

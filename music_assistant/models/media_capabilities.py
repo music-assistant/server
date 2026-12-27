@@ -407,10 +407,12 @@ class AudioSourceMixin(AudioStreamMixin):
     @property
     def gives_play_times(self) -> bool:
         """
-        Return whether the AudioSources of this provider come with play times.
+        Return whether the AudioSources of this provider have to be heard at set times.
 
-        Players ask this before they open a stream; the times of an open stream come from
-        ``get_audio_source_timing``.
+        Such as in step with the other speakers of the device that sends them. Players ask this
+        before they open a stream; the times of an open stream come from
+        ``get_audio_source_timing``. A source that can be heard at any time leaves this False,
+        also when it gives times to have its audio played at an even pace.
         """
         return False
 

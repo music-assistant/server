@@ -376,7 +376,7 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """What one player had the whole group wait for is won back once it left the group."""
-    chunks = 20
+    chunks = 40
     timing = LiveTiming(_SAMPLE_RATE)
     for i in range(chunks):
         timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
@@ -391,15 +391,46 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
                 del clients[0]
                 push_stream.players_lead_us = 200_000
             yield _CHUNK
-            await push_stream.wait_for_commits(min(i, chunks // 2))
-            push_stream._now_us += 100_000
+            # by then the players catch up, and the audio skipped for that is not committed
+            if i <= chunks - 10:
+                await push_stream.wait_for_commits(i)
+            if i <= chunks - 9:
+                push_stream._now_us += 100_000
 
     await _play(monkeypatch, timing, _source, push_stream=push_stream, clients=clients)
 
     _, start_us, _ = push_stream.commits[5]
     assert start_us - (_PLAY_US + 500_000) >= 500_000
+    # caught up in one cut: the audio the resampler holds back comes first
     _, start_us, _ = push_stream.commits[-1]
-    assert start_us == pytest.approx(_PLAY_US + (chunks - 1) * 100_000, abs=1_000)
+    held_us = _HELD * 1_000_000 // _SAMPLE_RATE
+    assert start_us == pytest.approx(_PLAY_US + (chunks - 1) * 100_000 - held_us, abs=1_000)
+
+
+@pytest.mark.parametrize(
+    ("max_lead", "later_us"),
+    [
+        pytest.param(None, 0, id="unknown"),
+        pytest.param(0.0, 850_000, id="handed_over_when_it_is_due"),
+        pytest.param(0.5, 350_000, id="handed_over_too_late"),
+        pytest.param(2.0, 0, id="handed_over_early_enough"),
+    ],
+)
+async def test_a_source_that_hands_its_audio_over_late_plays_later(
+    monkeypatch: pytest.MonkeyPatch, max_lead: float | None, later_us: int
+) -> None:
+    """The audio plays as much later as the players need, instead of being moved again and again."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    timing.max_lead = max_lead
+    timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+
+    async def _source(_push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        yield _CHUNK
+
+    clients = [_client(min_buffer_us=700_000), _client(min_buffer_us=300_000)]
+    push_stream, _ = await _play(monkeypatch, timing, _source, clients=clients)
+
+    assert push_stream.explicit_starts == [_PLAY_US + later_us]
 
 
 @pytest.mark.parametrize(

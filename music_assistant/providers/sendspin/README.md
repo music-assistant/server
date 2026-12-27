@@ -44,8 +44,17 @@ steady stream in the source's own format.
   channels differs.
 - **Clock bridge.** The client's capture clock (its ADC) and the consuming
   player's clock drift relative to each other, and capture timestamps can be
-  gappy. The bridge holds a target latency of 500 ms and folds drift
-  correction into a phase-continuous variable-rate resample (soxr).
+  gappy. The bridge holds some audio back for that and folds drift correction
+  into a phase-continuous variable-rate resample (soxr). How much it holds is
+  the *Delay of the input* setting of the device (`BRIDGE_LATENCY_MS`): the
+  network of the device decides what it takes, and no player that plays the
+  input can make up for what the bridge ran out of.
+- **An even pace.** The bridge is read at playback speed, and each chunk has a
+  play time, the moment it is due to be read, so a session plays the input with
+  the same delay all the time (see
+  [Live sources with play times](#live-sources-with-play-times)). When the
+  server itself was held up, the stream first lets in the audio that waited and
+  then catches up with those moments.
 - **Silence-hold.** A real line-in goes silent when unplugged, it does not
   stop. The stream mirrors that: when source audio stops flowing (stream
   end, disconnect, client unavailable) it keeps playing silence rather
@@ -248,8 +257,13 @@ stream is logged as a warning, at most once a minute.
 A live source can tell when each part of its audio has to be heard (`LiveTiming` in
 `helpers/live_timing.py`): the AirPlay Receiver passes on the times of the sending device. The
 session then plays at those times, so its players are in step with the other speakers that
-device plays to. `LiveTimeline` (`helpers/live_timeline.py`) decides where each chunk goes:
+device plays to. A line-in gives the times its audio is due, for the same delay all the time.
+`LiveTimeline` (`helpers/live_timeline.py`) decides where each chunk goes:
 
+- **A source that hands its audio over late.** A line-in has its audio at its play time and not
+  before (`LiveTiming.max_lead`), while the players need it ahead of that. All its audio then
+  plays later by the lead the players need plus a margin (`_LIVE_SOURCE_MARGIN_US`), which
+  covers a short stall of the server.
 - **Following the source.** The first audio is sent for its play time and the rest follows
   without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
   players play a gap up to it, or the audio that repeats is skipped. Silence the server
@@ -260,9 +274,10 @@ device plays to. `LiveTimeline` (`helpers/live_timeline.py`) decides where each 
   of pitch) and steered slowly, so nothing is cut or repeated.
 - **Delay and catching up.** A source that sends its audio with less lead than the players
   need gets it moved later by the push stream (see [Sending ahead](#sending-ahead)). The
-  session keeps that delay, as skipping audio would only get it moved again. Once the lead is
-  40 ms more than the players need, the audio that is too late is skipped in one cut. The
-  margin keeps a lead that varies a little from causing a delay and a cut over and over. What
+  session keeps that delay, as skipping audio would only get it moved again. Once the lead has
+  been 40 ms more than the players need for a second, the audio that is too late is skipped in
+  one cut. That keeps a lead that varies, as that of audio that comes in blocks does, from
+  causing a delay and a cut over and over. What
   the players need follows the group: when a player with a long minimum buffer leaves, the
   others catch up.
 - **Announcements.** While one is mixed in, all audio plays in the order it came in, also

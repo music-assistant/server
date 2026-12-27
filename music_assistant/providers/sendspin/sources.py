@@ -14,7 +14,8 @@ import asyncio
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
+from weakref import WeakKeyDictionary
 
 from aiosendspin.audio import AsrcSourceBridge
 from aiosendspin.audio import AudioFormat as SendspinAudioFormat
@@ -45,13 +46,19 @@ from music_assistant_models.media_items import AudioFormat, AudioSource, Provide
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS
+from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.helpers.player import get_available_player
+from music_assistant.helpers.timeline_clock import raw_clock_ns
 
 from .constants import (
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_NAME,
     DEFAULT_SOURCE_NAME,
     SOURCE_AUTOSTART_OFF,
+    SOURCE_DELAY_HIGH,
+    SOURCE_DELAY_LOW,
+    SOURCE_DELAY_NORMAL,
 )
 
 if TYPE_CHECKING:
@@ -86,10 +93,21 @@ OUTPUT_FORMAT = AudioFormat(
 # Left unnamed, FFmpeg reads 3 and 4 channels in another order.
 FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
 
-# Source audio the clock bridge buffers before playback starts, to absorb network jitter.
-TARGET_LATENCY_MS = 500
+# Source audio the clock bridge holds, to absorb the jitter of the network to the client. A
+# client sends up to 150 ms at a time, so less than 100 ms would run dry between its chunks.
+BRIDGE_LATENCY_MS: Final[dict[str, int]] = {
+    SOURCE_DELAY_LOW: 100,
+    SOURCE_DELAY_NORMAL: 200,
+    SOURCE_DELAY_HIGH: 1000,
+}
+
+# Audio the clock bridge takes on top of that, so what a stall held up is not dropped at once.
+BRIDGE_HEADROOM_MS = 500
 
 CHUNK_DURATION_MS = 25
+
+# Audio that a stall of the server held up reaches the clock bridge within this time.
+STALL_CATCH_UP_S = 0.02
 
 # Give up and end the stream after this long without source audio (client
 # disconnected or reports unavailable). Outlasts the time the server needs to notice
@@ -128,6 +146,10 @@ class _SourceSession:
     start_event: SourceStreamStartedEvent | None = None
     # The format Music Assistant plays this session in, which every bridge converts to.
     output_format: AudioFormat | None = None
+    # What the current bridge holds, None before the first one.
+    bridge_latency_ms: int | None = None
+    # The play times of the current stream, None before it is opened.
+    timing: LiveTiming | None = None
 
 
 @dataclass
@@ -156,6 +178,9 @@ class SendspinSources:
         self.mass: MusicAssistant = provider.mass
         self.logger = provider.logger.getChild("sources")
         self._clients: dict[str, _SourceClientState] = {}
+        self._stream_timings: WeakKeyDictionary[AsyncGenerator[bytes], LiveTiming] = (
+            WeakKeyDictionary()
+        )
         # Playback session of the last stream released per source, to tell a retry from a selection.
         self._released_playback_sessions: dict[str, str] = {}
         self._server_unsubscribe: Callable[[], None] | None = None
@@ -368,59 +393,43 @@ class SendspinSources:
             state.suppressed_autostart_claim = None
             self._drop_empty_client_state(source_id, state)
 
-    async def get_audio_stream(self, streamdetails: StreamDetails) -> AsyncGenerator[bytes]:
+    def get_audio_stream(self, streamdetails: StreamDetails) -> AsyncGenerator[bytes]:
         """
-        Yield PCM in the format of ``streamdetails`` pulled from the source's clock bridge.
+        Return the PCM of a source in the format of ``streamdetails``, at playback speed.
 
-        The pull cadence of this loop is the master clock: the bridge converts
-        the client's drifting capture stream to it and pads silence on underrun,
-        so the stream keeps playing through gaps (an unplugged line-in is silent,
-        not stopped) until SOURCE_TIMEOUT_S passes without source audio. Pulling at
-        the output rate here holds the stream to playback speed.
+        The stream plays silence while the source sends nothing, and ends once that takes
+        SOURCE_TIMEOUT_S.
+
+        :param streamdetails: The stream details of the source.
         """
-        session = self._get_session(streamdetails.item_id)
-        if session is None:
-            raise AudioError(f"Sendspin source is not selected: {streamdetails.item_id}")
-        generation = session.generation
-        play_format = streamdetails.audio_format
-        # The player keeps its stream details across pauses, and a source that answered
-        # late got the fallback format, so a running bridge may convert to another format.
-        if session.output_format != play_format:
-            session.output_format = play_format
-            if session.start_event is not None:
-                await self._attach_stream(session, session.start_event)
-        await self._await_first_audio(session)
-        if self._get_session(session.client_id) is not session or session.generation != generation:
-            return
-        frames_per_chunk = play_format.sample_rate * CHUNK_DURATION_MS // 1000
-        # Pace by the frames read, which round down at rates like 44.1 kHz.
-        period = frames_per_chunk / play_format.sample_rate
-        loop = self.mass.loop
-        next_deadline = loop.time()
-        while True:
-            if (
-                self._get_session(session.client_id) is not session
-                or session.generation != generation
-            ):
-                break
-            if time.monotonic() - session.last_pcm_monotonic > SOURCE_TIMEOUT_S:
-                self.logger.info(
-                    "No audio from Sendspin source %s for %.0fs, ending stream",
-                    session.client_id,
-                    SOURCE_TIMEOUT_S,
-                )
-                break
-            if (bridge := session.bridge) is None:
-                break
-            yield bridge.read(frames_per_chunk)
-            next_deadline += period
-            delay = next_deadline - loop.time()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            elif -delay * 1_000_000 > bridge.occupancy_us:
-                # Consumer stalled beyond the buffered audio. Catch-up reads past this
-                # point would fabricate silence into the timeline, so re-anchor instead.
-                next_deadline = loop.time()
+        timing = LiveTiming(streamdetails.audio_format.sample_rate)
+        # a chunk is due when it is pulled, so players that need a lead play it that much later
+        timing.max_lead = 0.0
+        if (session := self._get_session(streamdetails.item_id)) is not None:
+            session.timing = timing
+        stream = self._iter_audio(streamdetails, timing)
+        self._stream_timings[stream] = timing
+        return stream
+
+    def get_timing(self, source_id: str) -> LiveTiming | None:
+        """
+        Return the play times of the stream of a source, None while it has none.
+
+        :param source_id: The id of the source.
+        """
+        session = self._get_session(source_id)
+        return session.timing if session is not None else None
+
+    def on_silence(self, stream: AsyncGenerator[bytes], position: int, frames: int) -> None:
+        """
+        Account for silence the server inserts into the stream of a source.
+
+        :param stream: The stream ``get_audio_stream`` returned.
+        :param position: Frames the stream yielded before the silence.
+        :param frames: Frames of silence inserted.
+        """
+        if (timing := self._stream_timings.get(stream)) is not None:
+            timing.add_silence(position, frames)
 
     def on_player_config_updated(self, player_id: str) -> None:
         """
@@ -451,6 +460,10 @@ class SendspinSources:
             return
         # the session publishes the source it was selected with, so hand it the new one
         self.mass.players.audio_sources.refresh(session.owner_player_id, self._audio_source(client))
+        if session.start_event is not None and session.bridge_latency_ms != (
+            self._bridge_latency_ms(client_id)
+        ):
+            self.mass.create_task(self._attach_stream(session, session.start_event))
 
     def _get_client(self, client_id: str) -> SendspinClient | None:
         return self.provider.server_api.get_client(client_id)
@@ -497,6 +510,11 @@ class SendspinSources:
             return protocol.get_config_value(key, default)
         return self.mass.config.get_protocol_value(client_id, key, default)
 
+    def _bridge_latency_ms(self, client_id: str) -> int:
+        """Return how much audio of a client its clock bridge has to hold."""
+        delay = self._protocol_config_value(client_id, CONF_SOURCE_DELAY, SOURCE_DELAY_NORMAL)
+        return BRIDGE_LATENCY_MS.get(delay, BRIDGE_LATENCY_MS[SOURCE_DELAY_NORMAL])
+
     async def _is_selectable(self, client: SendspinClient) -> bool:
         return self._get_source_role(client) is not None or await self._can_reclaim(client)
 
@@ -526,6 +544,62 @@ class SendspinSources:
             return False
         self.logger.info("Taking Sendspin source %s over from another server", client_id)
         return True
+
+    async def _iter_audio(
+        self, streamdetails: StreamDetails, timing: LiveTiming
+    ) -> AsyncGenerator[bytes]:
+        """Yield the audio of a source from its clock bridge, with its play times in ``timing``."""
+        # The pull cadence of this loop is the master clock: the bridge converts the client's
+        # drifting capture stream to it and pads silence on underrun, so the stream plays on
+        # through gaps (an unplugged line-in is silent, not stopped).
+        session = self._get_session(streamdetails.item_id)
+        if session is None:
+            raise AudioError(f"Sendspin source is not selected: {streamdetails.item_id}")
+        generation = session.generation
+        play_format = streamdetails.audio_format
+        # The player keeps its stream details across pauses, and a source that answered
+        # late got the fallback format, so a running bridge may convert to another format.
+        if session.output_format != play_format:
+            session.output_format = play_format
+            if session.start_event is not None:
+                await self._attach_stream(session, session.start_event)
+        await self._await_first_audio(session)
+        if self._get_session(session.client_id) is not session or session.generation != generation:
+            return
+        frames_per_chunk = play_format.sample_rate * CHUNK_DURATION_MS // 1000
+        # Pace by the frames read, which round down at rates like 44.1 kHz.
+        period = frames_per_chunk / play_format.sample_rate
+        loop = self.mass.loop
+        next_deadline = loop.time()
+        while True:
+            if (
+                self._get_session(session.client_id) is not session
+                or session.generation != generation
+            ):
+                break
+            if time.monotonic() - session.last_pcm_monotonic > SOURCE_TIMEOUT_S:
+                self.logger.info(
+                    "No audio from Sendspin source %s for %.0fs, ending stream",
+                    session.client_id,
+                    SOURCE_TIMEOUT_S,
+                )
+                break
+            if (bridge := session.bridge) is None:
+                break
+            late_ns = round((loop.time() - next_deadline) * 1e9)
+            timing.add_audio(frames_per_chunk, raw_clock_ns() - late_ns)
+            yield bridge.read(frames_per_chunk)
+            next_deadline += period
+            delay = next_deadline - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            elif -delay * 1_000_000 > bridge.occupancy_us:
+                # A stall of the server held up the source's audio too, so let that in first.
+                await asyncio.sleep(STALL_CATCH_UP_S)
+                if (loop.time() - next_deadline) * 1_000_000 > bridge.occupancy_us:
+                    # Catch-up reads past the buffered audio would fabricate silence into the
+                    # timeline, so re-anchor instead.
+                    next_deadline = loop.time()
 
     async def _await_first_audio(self, session: _SourceSession) -> None:
         """
@@ -782,12 +856,15 @@ class SendspinSources:
                 bit_depth=event.audio_format.bit_depth,
                 channels=event.audio_format.channels,
             )
-        session.bridge = self._create_bridge(event.audio_format, session.output_format)
+        session.bridge_latency_ms = self._bridge_latency_ms(session.client_id)
+        session.bridge = self._create_bridge(
+            event.audio_format, session.output_format, session.bridge_latency_ms
+        )
         session.last_pcm_monotonic = time.monotonic()
         session.ingest_task = self.mass.create_task(self._ingest(session, event.handle))
 
     def _create_bridge(
-        self, input_format: SendspinAudioFormat, output_format: AudioFormat
+        self, input_format: SendspinAudioFormat, output_format: AudioFormat, latency_ms: int
     ) -> SourceBridge:
         return AsrcSourceBridge(
             input_format=input_format,
@@ -796,7 +873,8 @@ class SendspinSources:
                 bit_depth=output_format.bit_depth,
                 channels=output_format.channels,
             ),
-            target_latency_ms=TARGET_LATENCY_MS,
+            target_latency_ms=latency_ms,
+            max_latency_ms=latency_ms + BRIDGE_HEADROOM_MS,
         )
 
     async def _ingest(self, session: _SourceSession, handle: SourceStream) -> None:

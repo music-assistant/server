@@ -139,6 +139,7 @@ from .constants import (
     CONF_PAIRING_TOKEN,
     CONF_SENDSPIN_STATIC_DELAY,
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_INPUT_ACTION,
     CONF_SOURCE_INPUT_DECLINED,
     CONF_SOURCE_NAME,
@@ -154,6 +155,9 @@ from .constants import (
     PAIR_METHOD_PIN,
     PAIR_METHOD_TOKEN,
     SOURCE_AUTOSTART_OFF,
+    SOURCE_DELAY_HIGH,
+    SOURCE_DELAY_LOW,
+    SOURCE_DELAY_NORMAL,
     SOURCE_INPUT_DISMISS,
     SOURCE_INPUT_PAIR,
     TROUBLESHOOT_SENDSPIN_SYNC_STEP_ID,
@@ -627,6 +631,17 @@ class SendspinBasePlayer(PlayerProtocol):
                         default_value=DEFAULT_SOURCE_NAME,
                     )
                 )
+            entries.append(
+                ConfigEntry(
+                    key=CONF_SOURCE_DELAY,
+                    type=ConfigEntryType.STRING,
+                    options=[
+                        ConfigValueOption(delay)
+                        for delay in (SOURCE_DELAY_LOW, SOURCE_DELAY_NORMAL, SOURCE_DELAY_HIGH)
+                    ],
+                    default_value=SOURCE_DELAY_NORMAL,
+                )
+            )
             entries.append(
                 ConfigEntry(
                     key=CONF_ALLOW_AUDIO_ANALYSIS,

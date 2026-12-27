@@ -32,6 +32,9 @@ _FLOOR_MARGIN_US = 20_000
 # lead beyond the floor at which the latency is won back: a win back is an audible cut, so a
 # lead that jitters by up to 20 ms must not have the audio moved and won back over and over
 _WIN_BACK_MARGIN_US = 40_000
+# how long the lead has to be that much beyond the floor first, as audio that comes in blocks
+# has a lead that goes up and down by the length of a block
+_WIN_BACK_AFTER_US = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +84,8 @@ class LiveTimeline:
         self._floor_us: int | None = None
         # lead the players ask for, which the floor follows when their group changes
         self._players_lead_us = 0
+        # since when the source's lead is enough to win the latency back, None while it is not
+        self._spare_since_us: int | None = None
         # the source's lead grew, so the audio that plays too late is being skipped
         self._winning_back = False
         self._generation = 0
@@ -118,7 +123,11 @@ class LiveTimeline:
             if self._end_us is None:
                 # nothing committed holds a new anchor back: take only the latency it needs
                 self.latency_us = round(short_us) + _FLOOR_MARGIN_US if short_us > 0 else 0
-            elif self.latency_us and -short_us >= _WIN_BACK_MARGIN_US:
+            elif not self.latency_us or -short_us < _WIN_BACK_MARGIN_US:
+                self._spare_since_us = None
+            elif self._spare_since_us is None:
+                self._spare_since_us = now_us
+            elif now_us - self._spare_since_us >= _WIN_BACK_AFTER_US:
                 # the audio that now plays too late is skipped below, in one cut
                 self.latency_us = 0
                 self._winning_back = True

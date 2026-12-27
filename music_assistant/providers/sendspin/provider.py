@@ -7,7 +7,6 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, ip_address
@@ -198,6 +197,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.helpers.live_timing import LiveTiming
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
     from music_assistant.providers.sendspin.announce import GroupAnnouncement
@@ -1894,18 +1894,27 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         await self.sources.on_source_unselected(source_id, owner_player_id, stream_session_id)
 
-    async def get_audio_stream(
+    def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
         """Return the PCM of a Sendspin line-in or the calibration track; neither can seek."""
-        source = (
-            self.calibration.get_audio_stream()
-            if streamdetails.item_id == CALIBRATION_SOURCE_ID
-            else self.sources.get_audio_stream(streamdetails)
-        )
-        async with aclosing(source) as stream:
-            async for chunk in stream:
-                yield chunk
+        if streamdetails.item_id == CALIBRATION_SOURCE_ID:
+            return self.calibration.get_audio_stream()
+        return self.sources.get_audio_stream(streamdetails)
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """Return the play times of a Sendspin line-in; the calibration track has none."""
+        return self.sources.get_timing(streamdetails.item_id)
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """Account for silence the server inserts while a line-in sends nothing."""
+        self.sources.on_silence(stream, position, frames)
 
     def _static_delay_player(self, protocol_id: str) -> SendspinPlayer:
         """

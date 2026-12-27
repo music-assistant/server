@@ -925,6 +925,7 @@ def _make_anchor_stream(
     stream.wait_clock_ready = AsyncMock(return_value=(ClockReadiness.PROJECTED, ready_at_unix_ms))
     stream.start = AsyncMock(side_effect=_ack_start)
     stream.warm_lead_ms = warm_lead_ms
+    stream.queue_depth_ms = 0
     stream.flushed_head_unix_ms = flushed_head_unix_ms
     stream.audio_pending_ms = audio_pending_ms
     # A real format: a process is only kept for the format the bridge plays.
@@ -2522,6 +2523,7 @@ def _make_kept_stream(
     stream.cumulative_shift_seconds = 0.0
     # A real int, as a buffered stream reports it: the warm lead compares it with 0.
     stream.warm_lead_ms = 0
+    stream.queue_depth_ms = 0
     # A real format: a process is only kept for the format the bridge plays.
     stream.pcm_format = AIRPLAY_PCM_FORMAT
     return stream
@@ -2822,6 +2824,41 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     role.set_timing.assert_called_once_with(
         required_lead_time_ms=WARM_LEAD_MS, min_buffer_ms=BRIDGE_MIN_BUFFER_MS
     )
+
+
+@pytest.mark.parametrize(
+    ("sync_adjust", "extra_ms"), [(-200, 0), (200, 200)], ids=["plays_later", "plays_earlier"]
+)
+def test_bridge_timing_reports_the_buffer_a_sync_offset_needs(
+    sync_adjust: int, extra_ms: int
+) -> None:
+    """A device that plays earlier than its group gets its audio that much sooner."""
+    bridge, role = _make_timed_bridge(sync_adjust=sync_adjust)
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == BRIDGE_MIN_BUFFER_MS + extra_ms
+
+
+@pytest.mark.parametrize(
+    ("depth_ms", "min_buffer_ms"),
+    [
+        pytest.param(BRIDGE_MIN_BUFFER_MS - 200, BRIDGE_MIN_BUFFER_MS, id="shallower"),
+        pytest.param(2000, 2000, id="deeper"),
+    ],
+)
+def test_bridge_timing_reports_the_buffer_a_deep_receiver_queue_needs(
+    depth_ms: int, min_buffer_ms: int
+) -> None:
+    """A receiver queue that is set deeper than the usual buffer has to be filled as well."""
+    bridge, role = _make_timed_bridge()
+    stream = _make_kept_stream()
+    stream.queue_depth_ms = depth_ms
+    _transport(bridge)._airplay_stream = stream
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == min_buffer_ms
 
 
 def _reported_lead_ms(role: MagicMock) -> int:
