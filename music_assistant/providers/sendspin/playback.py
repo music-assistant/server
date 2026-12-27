@@ -68,6 +68,8 @@ from music_assistant.providers.sendspin.bridge_role import (
     BRIDGE_SAMPLE_RATE,
     BridgePlayerRole,
 )
+from music_assistant.providers.sendspin.constants import CONF_SMOOTH_TRANSITIONS
+from music_assistant.providers.sendspin.pause_fade import PauseFade
 
 if TYPE_CHECKING:
     import logging
@@ -174,6 +176,10 @@ _ANNOUNCEMENT_MARGIN_US = 300_000
 # source was sent ahead, or the rest of an item before one in another format. This is the
 # longest such wait. An announcement that would start later than that is not mixed in.
 _ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
+# A pause whose fade would start later than this after the pause is not faded but cut.
+_PAUSE_FADE_MAX_DELAY_US = 2_000_000
+# The longest a pause waits for its fade to play out, also when the source stalls meanwhile.
+_PAUSE_FADE_TIMEOUT_S = 5.0
 _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # A live source may only know whether it has play times once its first audio arrives, after
 # the server already sent some silence; until then, keep checking.
@@ -649,8 +655,8 @@ class SendspinPlaybackSession:
         self._faded_in_offsets: set[int] = set()
         self._producer_task: asyncio.Task[None] | None = None
         self._replacement: _ItemReplacement | None = None
-        # the announcement mixed into the session audio
-        self._announcement: AnnouncementOverlay | None = None
+        # the announcement mixed into the session audio, or the fade of a pause
+        self._announcement: AnnouncementOverlay | PauseFade | None = None
         # whether the running stream plays at the play times of its live source
         self._timed_live_audio = False
         # wakes a commit loop that waits for audio, while a playback runs
@@ -853,6 +859,45 @@ class SendspinPlaybackSession:
             self._announcement = None
             # also one that was not placed yet, which nothing waits for any longer then
             overlay.cancel()
+
+    async def fade_out(self) -> None:
+        """
+        Fade the audio out to silence, from the first audio the players can still take anew.
+
+        The progress the players show stands still from the start of the fade. Returns once the
+        fade played out, or at once when the player of the session has smooth transitions
+        switched off or the audio cannot be faded, which leaves the audio and the progress as
+        they were. After the fade the audio stays silent until the playback is cancelled.
+        """
+        push_stream = self._push_stream
+        wake_commit_loop = self._wake_commit_loop
+        if (
+            push_stream is None
+            or wake_commit_loop is None
+            or self._announcement is not None
+            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
+            # a source that pauses ends its audio itself, so there is nothing left to fade
+            or any(media.media_type == MediaType.AUDIO_SOURCE for _, media in self._item_starts)
+            or not self._group_takes_timed_clears()
+            or (start_us := self.earliest_announcement_us()) is None
+            or start_us - push_stream.now_us() > _PAUSE_FADE_MAX_DELAY_US
+        ):
+            return
+        fade = self._announcement = PauseFade(self._pcm_format)
+        if (metadata_role := self.player._metadata_role) is not None:
+            # the players show where the pause was pressed, not the audio that fades out
+            metadata_role.freeze_progress()
+        wake_commit_loop()
+        try:
+            async with asyncio.timeout(_PAUSE_FADE_TIMEOUT_S):
+                await fade.wait_ended(push_stream.now_us)
+        except TimeoutError:
+            self.player.logger.debug("The fade of the pause did not play out in time")
+        except asyncio.CancelledError:
+            if self._announcement is fade:
+                self._announcement = None
+            fade.cancel()
+            raise
 
     @property
     def pcm_format(self) -> AudioFormat:
@@ -1842,6 +1887,9 @@ class SendspinPlaybackSession:
         async def _report_timeline(anchor_us: int, now_us: int) -> None:
             nonlocal last_elapsed_update_s, reported_anchor_us, reported_upcoming
             nonlocal first_heard_scheduled, first_heard_reported, report_when_heard
+            if isinstance(self._announcement, PauseFade):
+                # the player shows the pause, not the audio that fades out
+                return
             # The first commit reports too, since beats published before it were timed
             # from an estimated start. Later moves are compared against the last reported
             # anchor so small ones add up.
@@ -3523,7 +3571,7 @@ class SendspinPlaybackSession:
 
     async def _place_announcement(
         self,
-        overlay: AnnouncementOverlay,
+        overlay: AnnouncementOverlay | PauseFade,
         push_stream: PushStream,
         pending_chunks: _PendingQueue,
         pending_backlog: deque[_PendingChunk],
@@ -3534,7 +3582,7 @@ class SendspinPlaybackSession:
         Audio that was sent from there on is taken back and queued again, with the
         announcement mixed in.
 
-        :param overlay: The announcement to place.
+        :param overlay: The announcement, or the fade of a pause, to place.
         :param push_stream: The stream of the running playback.
         :param pending_chunks: The chunks waiting for commit.
         :param pending_backlog: The mirror of that queue.
@@ -3596,14 +3644,14 @@ class SendspinPlaybackSession:
         await self._feed_member_pipelines_again(pending_backlog)
 
     def _mix_into_pulled(
-        self, overlay: AnnouncementOverlay, pulled: bytes, offset_us: int
+        self, overlay: AnnouncementOverlay | PauseFade, pulled: bytes, offset_us: int
     ) -> bytes:
         """
         Return the audio of a chunk as it was pulled in a layout, with an announcement mixed in.
 
         The music goes down on every channel and the clip plays on the front pair.
 
-        :param overlay: The announcement.
+        :param overlay: The announcement, or the fade of a pause, which fades every channel.
         :param pulled: The audio of the chunk in the 5.1 or 7.1 layout it was pulled in.
         :param offset_us: Where the chunk starts in the session audio.
         """
@@ -3897,6 +3945,19 @@ class SendspinPlaybackSession:
         if keep_stream:
             ps.clear(end_roles=self._roles_ended_by_a_clear())
         ps.stop(keep_stream=keep_stream)
+
+    def _group_takes_timed_clears(self) -> bool:
+        """Return whether every player of the group keeps the audio before a timed clear."""
+        return all(
+            # a client on a wire from before Sendspin spec #177 drops all of its audio
+            (client.connection is None or not client.connection.uses_pre_spec_177_wire)
+            and all(
+                role.supports_timestamped_clear()
+                for role in client.active_roles
+                if role.get_audio_requirements() is not None
+            )
+            for client in self.player.api.group.clients
+        )
 
     def _roles_ended_by_a_clear(self) -> set[Role]:
         """Return the roles whose stream has to end when the audio they were sent is cleared."""
