@@ -237,11 +237,24 @@ async def test_library_sync_refreshes_the_row(provider: LibraryRecommendationsPr
     _mass(provider).tasks.run_task.assert_called_once_with(LATEST_EPISODES_TASK_ID)
 
 
-@pytest.mark.parametrize(("in_library", "latest"), [(True, "e2"), (False, "e1")])
-async def test_updated_podcast_is_read_right_away(
-    provider: LibraryRecommendationsProvider, in_library: bool, latest: str
+@pytest.mark.parametrize(
+    ("event_type", "in_library", "latest"),
+    [
+        (EventType.MEDIA_ITEM_ADDED, True, "e2"),
+        (EventType.MEDIA_ITEM_UPDATED, True, "e2"),
+        (EventType.MEDIA_ITEM_UPDATED, False, "e1"),
+    ],
+)
+async def test_changed_podcast_is_read_right_away(
+    provider: LibraryRecommendationsProvider, event_type: EventType, in_library: bool, latest: str
 ) -> None:
-    """An update of a library podcast refreshes its latest episode and leaves the others."""
+    """A new or updated library podcast refreshes its latest episode and leaves the others."""
+    await provider.handle_async_init()
+    (on_podcast_changed,) = (
+        x.args[0]
+        for x in _mass(provider).subscribe.call_args_list
+        if isinstance(x.args[1], tuple) and event_type in x.args[1]
+    )
     _set_library(
         provider, {"pod": [_episode("e1", "prov", 1)], "other": [_episode("o1", "prov", 1)]}
     )
@@ -267,7 +280,7 @@ async def test_updated_podcast_is_read_right_away(
         },
     )
 
-    provider._on_media_item_updated(MassEvent(EventType.MEDIA_ITEM_UPDATED, podcast.uri, podcast))
+    on_podcast_changed(MassEvent(event_type, podcast.uri, podcast))
     for call in _mass(provider).call_later.call_args_list:
         _delay, target, *args = call.args
         await target(*args)

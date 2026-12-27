@@ -112,8 +112,8 @@ class LibraryRecommendationsProvider(PluginProvider):
             (x["podcast_id"], PodcastEpisode.from_dict(x["episode"])) for x in cached or []
         ]
         self._latest_episodes_lock = asyncio.Lock()
-        self._unsubscribe_podcast_updated = self.mass.subscribe(
-            self._on_media_item_updated, EventType.MEDIA_ITEM_UPDATED
+        self._unsubscribe_podcast_changed = self.mass.subscribe(
+            self._on_media_item_changed, (EventType.MEDIA_ITEM_ADDED, EventType.MEDIA_ITEM_UPDATED)
         )
         # a library sync does not signal the podcasts it updates
         self._unsubscribe_sync_completed = self.mass.subscribe(
@@ -133,7 +133,7 @@ class LibraryRecommendationsProvider(PluginProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         """Unload the provider."""
-        self._unsubscribe_podcast_updated()
+        self._unsubscribe_podcast_changed()
         self._unsubscribe_sync_completed()
         self.mass.tasks.unregister_scheduled_task(
             LATEST_EPISODES_TASK_ID, clear_persisted_state=is_removed
@@ -424,7 +424,7 @@ class LibraryRecommendationsProvider(PluginProvider):
     async def _refresh_latest_episodes(self) -> None:
         """Store the newest episode of every library podcast, newest release first."""
         async with self._latest_episodes_lock:
-            podcasts = [x async for x in self.mass.music.podcasts.iter_library_items()]
+            podcasts = await collect_cooperatively(self.mass.music.podcasts.iter_library_items())
             latest_episodes: list[tuple[str, PodcastEpisode]] = []
             for index, podcast in enumerate(podcasts):
                 update_current_task_progress_from_index(index, len(podcasts), podcast.name)
@@ -435,8 +435,8 @@ class LibraryRecommendationsProvider(PluginProvider):
         """Look for the new episodes a library sync may have found."""
         self.mass.tasks.run_task(LATEST_EPISODES_TASK_ID)
 
-    def _on_media_item_updated(self, event: MassEvent) -> None:
-        """Look for a new episode of a library podcast its provider reported a change of."""
+    def _on_media_item_changed(self, event: MassEvent) -> None:
+        """Look for a new episode of a library podcast that was added or changed."""
         podcast = event.data
         if not isinstance(podcast, Podcast) or not any(
             mapping.in_library for mapping in podcast.provider_mappings
