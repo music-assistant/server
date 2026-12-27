@@ -87,28 +87,30 @@ def _controller(item: QueueItem, preferences: dict[str, Any]) -> PlayerQueuesCon
 
 
 @pytest.mark.parametrize(
-    ("item", "preferences", "expected"),
+    ("paused_for", "speed", "preferences", "expected"),
     [
-        pytest.param(_book_item(paused_for=1800), {"rewind_on_resume": 30}, 970, id="fixed"),
+        pytest.param(1800, 1.0, {"rewind_on_resume": 30}, 970, id="fixed"),
         pytest.param(
-            _book_item(paused_for=1800),
+            1800,
+            1.0,
             {"rewind_on_resume": 30, "rewind_grows_with_pause": True},
             982,
             id="growing",
         ),
-        pytest.param(_book_item(speed=2.0), {"rewind_on_resume": 30}, 940, id="scaled_by_speed"),
-        pytest.param(_book_item(paused_for=10), {"rewind_on_resume": 30}, 1000, id="short_pause"),
-        pytest.param(_book_item(paused_for=None), {"rewind_on_resume": 30}, 1000, id="no_time"),
-        pytest.param(_book_item(), {}, 1000, id="off_by_default"),
-        pytest.param(_book_item(), {"rewind_on_resume": "x"}, 1000, id="invalid_preference"),
+        pytest.param(3600, 2.0, {"rewind_on_resume": 30}, 940, id="scaled_by_speed"),
+        pytest.param(10, 1.0, {"rewind_on_resume": 30}, 1000, id="short_pause"),
+        pytest.param(None, 1.0, {"rewind_on_resume": 30}, 1000, id="no_time"),
+        pytest.param(3600, 1.0, {}, 1000, id="off_by_default"),
+        pytest.param(3600, 1.0, {"rewind_on_resume": "x"}, 1000, id="invalid_preference"),
         # not 0, which would start at the resume position
-        pytest.param(_book_item(), {"rewind_on_resume": 2000}, 1, id="start_of_the_book"),
+        pytest.param(3600, 1.0, {"rewind_on_resume": 2000}, 1, id="start_of_the_book"),
     ],
 )
 async def test_start_at_stored_progress_rewinds_once(
-    item: QueueItem, preferences: dict[str, Any], expected: int
+    paused_for: int | None, speed: float, preferences: dict[str, Any], expected: int
 ) -> None:
     """A start at the stored progress rewinds, a second start without a new pause does not."""
+    item = _book_item(paused_for, speed)
     controller = _controller(item, preferences)
 
     first = await controller._get_resume_position(item)
