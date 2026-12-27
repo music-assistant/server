@@ -60,6 +60,7 @@ every scenario test once and that every test it names exists.
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
 - [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
 - [Moving music to another player](#moving-music-to-another-player) (MOVE)
+- [Songs of a Music Quiz](#songs-of-a-music-quiz) (QUIZ)
 
 ## A device appears
 
@@ -3916,3 +3917,27 @@ music, and Bedroom keeps its own empty queue as its source.
 
 - End-to-end: **possible with** a user limited to one player of the lab.
 - Proven by: `tests/controllers/webserver/test_legacy_player_ids.py::test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player`
+
+## Songs of a Music Quiz
+
+A Music Quiz plays its songs through the queue of the player it runs on. What a display shows must
+not give a song away.
+
+### QUIZ-1 · A song people have to guess is hidden on displays until its answer is shown
+
+A quiz without a name plays a song on Kitchen. The speaker and the clients get "Music Quiz" with
+the Music Assistant logo, without an artist or an album. The next song is queued behind it and goes
+to the speaker the same way. When the answer is shown, the player shows the title, artist, album
+and cover of the song, and the next one stays hidden.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz.
+- Proven by: `test_music_quiz_display.py::test_a_song_is_hidden_from_the_speaker_until_it_is_shown`
+
+### QUIZ-2 · The song of a Trivia answer shows what it is
+
+A Trivia question is answered and its song starts on Kitchen. It is part of the answer, so the
+speaker gets its own title and artist.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_song_of_a_trivia_reveal_is_shown`

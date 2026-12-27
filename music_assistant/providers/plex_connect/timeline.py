@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 from aiohttp import ClientError, ClientTimeout
 from music_assistant_models.enums import PlaybackState, RepeatMode
 
+from music_assistant.helpers.player import get_shown_as
+
 from .parsing import plex_key_for_item
 
 if TYPE_CHECKING:
@@ -179,6 +181,8 @@ class TimelineMixin:
             and queue
             and queue.current_item
             and queue.current_item.media_item
+            # a controller looks up what plays by its Plex key
+            and not get_shown_as(queue.current_item)
         ):
             track = queue.current_item.media_item
             duration = round(track.duration * 1000) if track.duration else 0

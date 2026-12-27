@@ -69,6 +69,7 @@ from music_assistant.constants import (
     DLNA_CONTENT_FEATURES_FILE,
     DLNA_CONTENT_FEATURES_REALTIME,
     ICY_HEADERS,
+    MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
     IcyMetadata,
@@ -171,6 +172,7 @@ from music_assistant.helpers.ffmpeg import (
     get_layout_stream_channels,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -1680,7 +1682,7 @@ class StreamsController(CoreController):
         headers = {
             **DEFAULT_STREAM_HEADERS,
             **(icy.headers if icy else {}),
-            "icy-name": sanitize_http_header_value(queue_item.name),
+            "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
             "contentFeatures.dlna.org": dlna_features,
             "Content-Type": get_mime_type(output_format.output_format_str),
         }
@@ -2768,7 +2770,7 @@ class StreamsController(CoreController):
         headers = {
             **_HLS_HEADERS,
             "Content-Type": get_mime_type("mp4"),
-            "icy-name": sanitize_http_header_value(queue_item.name),
+            "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
         }
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
@@ -4053,6 +4055,8 @@ def _icy_track_info(
     :param audio_analysis: The controller that tells the metadata shown for a stream.
     :param current_item: The item the stream plays, if any.
     """
+    if shown_as := get_shown_as(current_item):
+        return shown_as, MASS_LOGO_ONLINE
     stream_metadata = (
         audio_analysis.shown_stream_metadata(current_item.streamdetails)
         if current_item and current_item.streamdetails
