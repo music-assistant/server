@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from aiosxm import AuthenticationError, NotEntitledError, SxmClient, SxmError
@@ -40,6 +42,8 @@ from .constants import (
     TRACK_QUEUE_TYPES,
 )
 from .parsers import (
+    is_legacy_channel_id,
+    normalize_channel_name,
     parse_radio,
     parse_station,
     parse_track,
@@ -98,6 +102,7 @@ class SiriusXMProvider(MusicProvider):
 
     _server: Webserver
     _proxy_base_url: str
+    _migrate_task: asyncio.Task[None] | None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the (options) config entries for this provider instance."""
@@ -123,6 +128,7 @@ class SiriusXMProvider(MusicProvider):
         self._tracks = {}
         self._streams = {}
         self._upcoming = {}
+        self._migrate_task = None
         self.client = SxmClient(username, password, session=self.mass.http_session)
 
         try:
@@ -148,8 +154,20 @@ class SiriusXMProvider(MusicProvider):
         self._proxy_base_url = f"http://{PROXY_BIND_IP}:{self._server.port}"
         self.logger.debug("SiriusXM stream proxy listening on %s", self._proxy_base_url)
 
+    async def loaded_in_mass(self) -> None:
+        """Call after the provider has been loaded."""
+        self._migrate_task = self.mass.create_task(
+            self._migrate_legacy_radios(),
+            task_id=f"siriusxm_migrate_legacy_radios_{self.instance_id}",
+            task_name="siriusxm_migrate_legacy_radios",
+        )
+
     async def unload(self, is_removed: bool = False) -> None:
         """Handle unload/close of the provider."""
+        if self._migrate_task and not self._migrate_task.done():
+            self._migrate_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._migrate_task
         await self._server.close()
         await self.client.disconnect()
         await super().unload(is_removed)
@@ -186,6 +204,11 @@ class SiriusXMProvider(MusicProvider):
             await self.get_channels()
         if channel := self.channels_by_id.get(channel_id):
             return channel
+        if is_legacy_channel_id(channel_id):
+            raise MediaNotFoundError(
+                f"Channel {channel_id} was saved by an older version of the SiriusXM "
+                "provider, re-add it from SiriusXM browse or search"
+            )
         raise MediaNotFoundError(f"Channel {channel_id} not found")
 
     async def get_genres(self) -> dict[str, int]:
@@ -558,3 +581,82 @@ class SiriusXMProvider(MusicProvider):
             del self._tracks[key]
         for track in tracks:
             self._tracks[track_item_id(entity_type, entity_id, track.id)] = (now, track)
+
+    async def _migrate_legacy_radios(self) -> None:
+        """
+        Move library radios saved before the switch to aiosxm onto current channel ids.
+
+        Mappings that cannot be matched are marked unavailable and logged. Never raises.
+        """
+        controller = self.mass.music.radio
+        legacy: list[tuple[Radio, ProviderMapping]] = []
+        try:
+            async for radio in controller.iter_library_items_by_prov_id(self.instance_id):
+                legacy.extend(
+                    (radio, mapping)
+                    for mapping in radio.provider_mappings
+                    if mapping.provider_instance == self.instance_id
+                    and is_legacy_channel_id(mapping.item_id)
+                )
+            if not legacy:
+                return
+            channels = await self.get_channels()
+        except Exception as err:  # noqa: BLE001 - a failed check waits for the next load
+            self.logger.warning("Could not check for SiriusXM radios to migrate: %s", err)
+            return
+        if not channels:
+            return
+
+        by_name: dict[str, list[Channel]] = {}
+        for channel in channels:
+            names = {normalize_channel_name(channel.title)}
+            if channel.title_short:
+                names.add(normalize_channel_name(channel.title_short))
+            for name in names - {""}:
+                by_name.setdefault(name, []).append(channel)
+
+        unmapped: list[str] = []
+        for radio, mapping in legacy:
+            # an id the catalog still serves is not legacy, whatever its shape
+            if mapping.item_id in self.channels_by_id:
+                continue
+            matches = by_name.get(normalize_channel_name(radio.name), [])
+            try:
+                if len(matches) == 1 and matches[0].type not in TRACK_QUEUE_TYPES:
+                    await self._remap_legacy_radio(radio, mapping, matches[0])
+                elif mapping.available:
+                    await controller.update_provider_mapping(
+                        radio.item_id, self.instance_id, mapping.item_id, available=False
+                    )
+                    unmapped.append(radio.name)
+            except Exception as err:  # noqa: BLE001 - one radio must not stop the rest
+                self.logger.warning("Could not migrate SiriusXM radio %s: %s", radio.name, err)
+        if unmapped:
+            self.logger.warning(
+                "%s SiriusXM radio(s) saved by an older version of the provider match no "
+                "current channel and are now unavailable, re-add them from SiriusXM browse "
+                "or search: %s",
+                len(unmapped),
+                ", ".join(sorted(unmapped)),
+            )
+
+    async def _remap_legacy_radio(
+        self, radio: Radio, mapping: ProviderMapping, channel: Channel
+    ) -> None:
+        """
+        Point a library radio's legacy mapping at a current channel.
+
+        :param radio: The library radio holding the legacy mapping.
+        :param mapping: The legacy mapping to replace.
+        :param channel: The current channel the radio matched.
+        """
+        controller = self.mass.music.radio
+        new_mapping = next(
+            iter(parse_radio(channel, self.instance_id, self.domain).provider_mappings)
+        )
+        new_mapping.in_library = mapping.in_library
+        # Added before the legacy one goes: removing an item's last mapping deletes the
+        # item. A library item already holding the new id is merged into this one.
+        await controller.add_provider_mapping(radio.item_id, new_mapping)
+        await controller.remove_provider_mapping(radio.item_id, self.instance_id, mapping.item_id)
+        self.logger.info("Migrated SiriusXM radio %s to channel %s", radio.name, channel.id)

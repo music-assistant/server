@@ -145,6 +145,9 @@ def _loader(similar: list[Artist], tracks: dict[str, list[Track]]) -> Any:
         QueueLoaderMixin._fill_autoplay_similar_artist(loader, queue_id)
     )
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     return loader
 
 
@@ -161,13 +164,17 @@ async def _fill(loader: Any, disliked: set[str] | None = None) -> None:
         ),
         patch(
             "music_assistant.controllers.player_queues.queue_loader.build_queue_item",
-            side_effect=lambda _queue_id, item, origin, **_kwargs: (
-                item.name,
-                origin.container.name,
+            side_effect=lambda _queue_id, item, origin, **_kwargs: SimpleNamespace(
+                name=item.name, artist=origin.container.name
             ),
         ),
     ):
         await QueueLoaderMixin._fill_autoplay_music_tracks(loader, "q1")
+
+
+def _added(loader: Any) -> list[tuple[str, str]]:
+    """Return the name and artist of each track the refill added."""
+    return [(item.name, item.artist) for item in loader.load.await_args.args[1]]
 
 
 async def test_queues_the_similar_artist_the_same_way_as_playing_it() -> None:
@@ -180,11 +187,8 @@ async def test_queues_the_similar_artist_the_same_way_as_playing_it() -> None:
 
     await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [
-        ("Stayin' Alive", "Bee Gees"),
-        ("Night Fever", "Bee Gees"),
-    ]
-    assert loader.load.await_args.kwargs == {"insert_at_index": 2}
+    assert _added(loader) == [("Stayin' Alive", "Bee Gees"), ("Night Fever", "Bee Gees")]
+    assert loader.load.await_args.kwargs == {"insert_at_index": 1}
 
 
 async def test_leaves_out_disliked_tracks() -> None:
@@ -197,7 +201,7 @@ async def test_leaves_out_disliked_tracks() -> None:
 
     await _fill(loader, disliked={"Stayin' Alive"})
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]
 
 
 async def test_adds_nothing_without_a_similar_artist() -> None:
@@ -223,7 +227,7 @@ async def test_tries_the_next_artist_when_one_fails_to_load() -> None:
 
     await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]
 
 
 async def test_adds_a_similar_artist_to_a_queue_started_from_a_genre() -> None:
@@ -234,4 +238,4 @@ async def test_adds_a_similar_artist_to_a_queue_started_from_a_genre() -> None:
 
     await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]

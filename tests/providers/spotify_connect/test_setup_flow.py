@@ -1,15 +1,17 @@
-"""Tests for the Spotify Connect setup flow (backend choice, soloist branch, reconfigure)."""
+"""Tests for the Spotify Connect setup flow (backend, soloist branch, players, reconfigure)."""
 
 from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import pytest
-from music_assistant_models.enums import ConfigEntryType, FlowStepType
+from music_assistant_models.enums import ConfigEntryType, FlowStepType, PlayerType
 
+from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.models.setup_flow import SetupFlowContext, SetupFlowError, SetupSession
 from music_assistant.providers.spotify_connect import (
     BACKEND_GO_LIBRESPOT,
@@ -32,6 +34,11 @@ _SOLOIST_SETUP_DATA = {
     CONF_SOLOIST_CONSENT: True,
 }
 
+_PLAYERS = [
+    SimpleNamespace(player_id=player_id, name=name, type=PlayerType.PLAYER, session_only=False)
+    for player_id, name in (("player_b", "Player B"), ("player_a", "Player A"))
+]
+
 
 def _make_session(
     *,
@@ -39,11 +46,13 @@ def _make_session(
     setup_data: dict[str, Any] | None = None,
     values: dict[str, Any] | None = None,
     finish: Any | None = None,
+    players: list[Any] | None = None,
 ) -> tuple[SetupSession, dict[str, Any]]:
     """Return a real setup session and the values collected by its finish handler."""
     mass = mock.Mock()
     # a server without other provider configs, so no Soloist key to take over
     mass.config.get.return_value = {}
+    mass.players.all_players.return_value = players or []
     collected: dict[str, Any] = {}
 
     async def _default_finish(_session: SetupSession, submitted: dict[str, Any]) -> dict[str, str]:
@@ -359,3 +368,100 @@ async def test_unsupported_platform_bounces_back_to_choice() -> None:
     assert _entry(step, CONF_BACKEND).value == BACKEND_GO_LIBRESPOT
 
     await _cancel(task)
+
+
+async def test_new_setup_asks_for_players_and_stores_them_as_options() -> None:
+    """Adding the plugin ends with the players step; the pick is stored as the option."""
+    session, collected = _make_session(players=_PLAYERS)
+    task, _step = await _start_flow(session)
+
+    step = await _submit(session, {CONF_BACKEND: BACKEND_GO_LIBRESPOT})
+    assert step.step_id == "players"
+    assert step.last_step is True
+    players_entry = _entry(step, CONF_CONNECTED_PLAYERS)
+    assert [option.value for option in players_entry.options] == ["player_a", "player_b"]
+    assert players_entry.value == []
+
+    session.handle_submit({CONF_CONNECTED_PLAYERS: ["player_b"]})
+    await _wait_finished(session)
+    await task
+
+    assert collected == {CONF_BACKEND: BACKEND_GO_LIBRESPOT}
+    assert session.finish_options == {CONF_CONNECTED_PLAYERS: ["player_b"]}
+
+
+async def test_new_setup_soloist_path_ends_with_players_step() -> None:
+    """On the soloist branch the players step follows the API key step."""
+    session, collected = _make_session(players=_PLAYERS)
+    with mock.patch.object(spotify_flow, "verify_platform_supported"):
+        task, _step = await _start_flow(session)
+        await _submit(session, {CONF_BACKEND: BACKEND_SOLOIST})
+        await _submit(session, {CONF_SOLOIST_CONSENT: True})
+        step = await _submit(session, {CONF_API_KEY: _VALID_API_KEY})
+        assert step.step_id == "players"
+
+        session.handle_submit({CONF_CONNECTED_PLAYERS: ["player_a", "player_b"]})
+        await _wait_finished(session)
+        await task
+
+    assert collected[CONF_API_KEY] == _VALID_API_KEY
+    assert session.finish_options == {CONF_CONNECTED_PLAYERS: ["player_a", "player_b"]}
+
+
+async def test_new_setup_without_players_skips_players_step() -> None:
+    """Without a player to pick the flow finishes right after the backend choice."""
+    session, collected = _make_session()
+    task, _step = await _start_flow(session)
+
+    session.handle_submit({CONF_BACKEND: BACKEND_GO_LIBRESPOT})
+    await _wait_finished(session)
+    await task
+
+    assert collected == {CONF_BACKEND: BACKEND_GO_LIBRESPOT}
+    assert session.finish_options == {CONF_CONNECTED_PLAYERS: []}
+
+
+async def test_reconfigure_does_not_ask_for_players() -> None:
+    """Changing the engine never shows the players step nor touches the connected players."""
+    session, collected = _make_session(
+        kind="reconfigure",
+        setup_data={CONF_BACKEND: BACKEND_GO_LIBRESPOT},
+        values={CONF_CONNECTED_PLAYERS: ["player_a"]},
+        players=_PLAYERS,
+    )
+    task, _step = await _start_flow(session)
+
+    session.handle_submit({CONF_BACKEND: BACKEND_GO_LIBRESPOT})
+    await _wait_finished(session)
+    await task
+
+    assert collected == {CONF_BACKEND: BACKEND_GO_LIBRESPOT}
+    assert session.finish_options == {}
+
+
+async def test_finish_failure_shows_picked_players_again() -> None:
+    """After a failed finish the retry shows the players step with the earlier pick."""
+    failures = iter([True, False])
+
+    async def finish(_session: SetupSession, _submitted: dict[str, Any]) -> dict[str, str]:
+        if next(failures):
+            raise SetupFlowError("boom")
+        return {"instance_id": "spotify_connect--test"}
+
+    session, _unused = _make_session(finish=finish, players=_PLAYERS)
+    task, _step = await _start_flow(session)
+
+    await _submit(session, {CONF_BACKEND: BACKEND_GO_LIBRESPOT})
+    step = await _submit(session, {CONF_CONNECTED_PLAYERS: ["player_a"]})
+    assert step.step_id == "backend"
+    assert step.errors == {"base": "boom"}
+
+    step = await _submit(session, {CONF_BACKEND: BACKEND_GO_LIBRESPOT})
+    assert step.step_id == "players"
+    assert _entry(step, CONF_CONNECTED_PLAYERS).value == ["player_a"]
+
+    session.handle_submit({CONF_CONNECTED_PLAYERS: ["player_a"]})
+    await _wait_finished(session)
+    await task
+
+    assert session.finish_options == {CONF_CONNECTED_PLAYERS: ["player_a"]}

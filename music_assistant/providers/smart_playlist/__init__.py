@@ -26,7 +26,6 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import ClientError
-from hass_client.exceptions import BaseHassClientError
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
@@ -286,6 +285,10 @@ class SmartPlaylistProvider(PluginProvider):
         for unregister in self._unregister_handles:
             unregister()
         self._unregister_handles.clear()
+        # a description that is still to be written would store the playlists as this instance
+        # holds them, over what a newly loaded one saved since
+        for playlist_id in self._rules_store:
+            self.mass.cancel_task(f"smart_playlist_ai_desc_{playlist_id}")
         if is_removed:
             # Remove all library entries — MA has no other mechanism to clean them up on removal.
             for playlist_id in list(self._rules_store):
@@ -333,6 +336,7 @@ class SmartPlaylistProvider(PluginProvider):
                 provider=self.instance_id,
                 name="Smart Playlists",
                 translation_key="smart_playlists",
+                enabled_by_default=True,
             )
         ]
 
@@ -1596,18 +1600,12 @@ class SmartPlaylistProvider(PluginProvider):
         if engine is None:
             return None
         prompt = self._build_ai_prompt(name, rules, locale)
-        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
         try:
-            async with query_timeout:
-                response = await engine.provider.ai_query(prompt, engine_id=engine.id)
-        except (MusicAssistantError, BaseHassClientError, TimeoutError) as exc:
-            # expired() tells our own cap apart from a timeout raised inside the engine
-            details: str | Exception = (
-                f"no response within {AI_QUERY_TIMEOUT_SECONDS}s"
-                if isinstance(exc, TimeoutError) and query_timeout.expired()
-                else exc
+            response = await self.mass.ai.query_text_engine(
+                prompt, timeout=AI_QUERY_TIMEOUT_SECONDS, engine=engine, background=True
             )
-            self.logger.debug("AI description generation failed for '%s': %s", name, details)
+        except MusicAssistantError as exc:
+            self.logger.debug("AI description generation failed for '%s': %s", name, exc)
             return None
         description = response.strip()
         if len(description.encode("utf-8")) > MAX_AI_DESCRIPTION_BYTES:

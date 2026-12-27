@@ -99,6 +99,7 @@ def provider(book_audiobook: dict[str, Any], book_multifile: dict[str, Any]) -> 
     prov = BookOrbitProvider(mass, manifest, config, SUPPORTED_FEATURES)
     prov.base_url = "http://bo"
     prov._client = Mock()
+    prov._client.api_key = None
     details = {book_audiobook["id"]: book_audiobook, book_multifile["id"]: book_multifile}
     manifests = {book_id: manifest_from_book(book) for book_id, book in details.items()}
     prov._client.get_book = AsyncMock(side_effect=lambda book_id: details[book_id])

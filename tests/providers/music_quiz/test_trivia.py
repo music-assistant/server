@@ -7,11 +7,11 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import AlbumType, ExternalID, MediaType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import InvalidDataError, ResourceBusyError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -39,6 +39,7 @@ from music_assistant.providers.music_quiz.models import (
     MusicQuizAnswerType,
     MusicQuizConfig,
     MusicQuizDifficulty,
+    MusicQuizRound,
     TimelineBonusMode,
 )
 from music_assistant.providers.music_quiz.quiz_types import get_quiz_type
@@ -59,6 +60,7 @@ from music_assistant.providers.music_quiz.quiz_types.trivia import (
     TriviaTrackFacts,
     _has_untrusted_release_facts,
 )
+from tests.common import use_ai_controller
 
 
 def _track(
@@ -194,6 +196,7 @@ def _mass(providers: Sequence[object] | None = None) -> MagicMock:
     """Return a mock MusicAssistant with deterministic AI providers."""
     mass = MagicMock()
     mass.get_providers_supporting_feature.return_value = list(providers or [])
+    use_ai_controller(mass)
     mass.music.search = AsyncMock()
     mass.music.recency.snapshot = AsyncMock(return_value=RecencySnapshot(now=0))
     return mass
@@ -1084,6 +1087,59 @@ async def test_musicbrainz_lookups_do_not_scale_with_the_source_pool() -> None:
     await quiz.prepare_round(0, [])
 
     assert musicbrainz.get_release_year_by_isrc.await_count == 1
+
+
+def test_opening_tracks_are_playable_and_not_about_the_first_question() -> None:
+    """Pick random selected songs that play, leaving out every version of the first answer."""
+    question_track = _track("question", "Yesterday", "The Beatles")
+    unavailable = _track("unavailable", "Gone", "Someone")
+    unavailable.provider_mappings = {
+        replace(mapping, available=False) for mapping in unavailable.provider_mappings
+    }
+    unplayable = _track("unplayable", "Blocked", "Someone")
+    unplayable.is_playable = False
+    playable = [_track(f"song-{index}", f"Song {index}", "Someone") for index in range(8)]
+    quiz, mass = _quiz(
+        [
+            question_track,
+            _track("remaster", "Yesterday (Remastered 2009)", "The Beatles"),
+            unavailable,
+            unplayable,
+            *playable,
+        ]
+    )
+    first_round = MusicQuizRound(
+        round_index=0,
+        answer_label="Yesterday",
+        answer_state=MultipleChoiceRoundState(suggestions=[]),
+        track_uri=question_track.uri,
+    )
+
+    playable_uris = {track.uri for track in playable}
+    assert set(quiz.pick_opening_tracks(first_round, 20)) == playable_uris
+    limited = quiz.pick_opening_tracks(first_round, 3)
+    assert len(set(limited)) == 3
+    assert set(limited) <= playable_uris
+    assert len({tuple(quiz.pick_opening_tracks(first_round, 1)) for _ in range(100)}) > 2
+    mass.music.get_item.assert_not_called()
+
+
+def test_opening_tracks_are_empty_without_music_or_another_song() -> None:
+    """Open in silence with the music off, or when the question's song is the only one."""
+    question_track = _track("question", "Yesterday", "The Beatles")
+    first_round = MusicQuizRound(
+        round_index=0,
+        answer_label="Yesterday",
+        answer_state=MultipleChoiceRoundState(suggestions=[]),
+        track_uri=question_track.uri,
+    )
+    single, _ = _quiz([question_track])
+    assert single.pick_opening_tracks(first_round, 5) == []
+
+    silent, _ = _quiz(
+        [question_track, _track("other", "Other", "Someone")], play_reveal_audio=False
+    )
+    assert silent.pick_opening_tracks(first_round, 5) == []
 
 
 @pytest.mark.asyncio
@@ -2028,6 +2084,32 @@ async def test_generation_stays_on_the_configured_engine() -> None:
 
 
 @pytest.mark.asyncio
+async def test_generation_retries_after_a_passed_deadline() -> None:
+    """A query that takes too long costs one attempt, leaving the next one to succeed."""
+    calls = 0
+
+    async def _stall_once(_prompt: str, **_kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return _valid_response()
+
+    provider = _ai_provider()
+    provider.ai_query.side_effect = _stall_once
+    quiz, _ = _quiz([], providers=[provider])
+
+    with patch(
+        "music_assistant.providers.music_quiz.quiz_types.trivia.AI_QUERY_TIMEOUT_SECONDS",
+        AI_QUERY_TIMEOUT_SECONDS / 30_000,
+    ):
+        result = await quiz._generate_question(_artist_fact())
+
+    assert result.question == "Which artist recorded this selected track?"
+    assert calls == AI_GENERATION_ATTEMPTS
+
+
+@pytest.mark.asyncio
 async def test_generation_retries_after_provider_exception() -> None:
     """A raising query costs one attempt, leaving the next one to succeed."""
     provider = _ai_provider()
@@ -2038,6 +2120,22 @@ async def test_generation_retries_after_provider_exception() -> None:
 
     assert result.question == "Which artist recorded this selected track?"
     assert provider.ai_query.await_count == AI_GENERATION_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_generation_asks_the_configured_engine_as_a_person_who_waits() -> None:
+    """The configured engine is asked, with the deadline of the quiz and not in the background."""
+    provider = _ai_provider()
+    quiz, mass = _quiz([], providers=[provider])
+    mass.ai = MagicMock()
+    # any refusal of the engine costs an attempt
+    mass.ai.query_text_engine = AsyncMock(side_effect=[ResourceBusyError, _valid_response()])
+
+    await quiz._generate_question(_artist_fact())
+
+    [engine] = provider.get_ai_engines.return_value
+    expected = call(ANY, timeout=30, engine=engine)
+    assert mass.ai.query_text_engine.await_args_list == [expected, expected]
 
 
 @pytest.mark.asyncio

@@ -426,6 +426,11 @@ class SegueGenerator(CandidateGenerator):
             ideal = ctx.segue.overlap
         else:
             return
+        if ctx.early_downbeat:
+            # With no usable mix-out downbeat, try just one short phrase at
+            # the audible end. A long quiet outro can still carry a melody.
+            ideal = min(ideal, ctx.segue.overlap, _SEGUE_STEP_BARS * bar_out)
+            floor = max(_SEGUE_MIN_SECONDS, ideal)
         step = _SEGUE_STEP_BARS * bar_out if ctx.segue.snapped_out else _SEGUE_STEP_SECONDS
         overlaps = _segue_steps(ideal, floor, step)
         if ideal > ctx.segue.overlap >= floor:
@@ -680,7 +685,7 @@ class CandidateFactory:
         ctx = self._ctx
         anchor = anchor_s if anchor_s is not None else ctx.default_anchor
         effective_end, fadeout_trim = self._tail_end(min(anchor, ctx.audio_end))
-        protective = np.asarray(ctx.protective_downbeats, dtype=np.float32)
+        protective = np.asarray(ctx.protective_downbeats, dtype=np.float64)
         return _AnchoredTail(
             effective_end=effective_end,
             fadeout_trim=fadeout_trim,
@@ -704,8 +709,8 @@ class CandidateFactory:
         """Choose where the incoming track enters, aligned to its beat grid."""
 
         def calculate_beat_positions(
-            fade_out_beats: npt.NDArray[np.float32],
-            fade_in_beats: npt.NDArray[np.float32],
+            fade_out_beats: npt.NDArray[np.float64],
+            fade_in_beats: npt.NDArray[np.float64],
             num_beats: int,
         ) -> float | None:
             """Calculate start positions from beat arrays."""
@@ -980,9 +985,21 @@ class CandidateFactory:
             # groove enters beyond the buffered head — unreachable defensively
             return True, fadein_trim_start
         deep_trim = entry - crossfade_duration
-        downbeats = self._ctx.incoming.downbeats
+        incoming = self._ctx.incoming
+        downbeats = incoming.downbeats
         if len(downbeats):
-            deep_trim = float(downbeats[np.argmin(np.abs(downbeats - deep_trim))])
+            index = int(np.argmin(np.abs(downbeats - deep_trim)))
+            # Rounding to the next downbeat can push an otherwise reachable
+            # groove past the buffered head. Keep the previous bar in play.
+            end = float(downbeats[index]) + crossfade_duration
+            bar = incoming.beats_per_bar * 60.0 / incoming.bpm
+            if (
+                index > 0
+                and entry <= self._ctx.incoming_limit < end
+                and deep_trim - float(downbeats[index - 1]) <= bar
+            ):
+                index -= 1
+            deep_trim = float(downbeats[index])
         guarded = self._guard_deep_trim(deep_trim, crossfade_duration)
         if guarded is None:
             self._logger.log(
@@ -1044,11 +1061,19 @@ class CandidateFactory:
             style=TransitionStyle.SEGUE,
             fadeout_trim=tail.fadeout_trim,
         )
-        # within the quiet material a side already quiet at its own edge plays as
-        # recorded: fading it again only buries it, while a side still loud there fades
-        # equal-power. A longer overlap reaches loud parts on both sides, so both fade
-        # equal-power (unless the record's own mastered fade covers the outgoing side)
-        # and two loud parts are never summed at full gain
+        # An uncertain exit needs a fade on both sides, even on quiet music.
+        if not ctx.early_downbeat:
+            plan = self._segue_curves(plan)
+        return Candidate(
+            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
+        )
+
+    def _segue_curves(self, plan: TransitionPlan) -> TransitionPlan:
+        """Leave naturally quiet edges at full gain while fading the louder side."""
+        ctx = self._ctx
+        assert ctx.segue is not None
+        # A longer overlap reaches loud parts on both sides. Fade both unless
+        # the record's own mastered fade already covers the outgoing side.
         within_material = (
             plan.crossfade_duration <= ctx.segue.quiet_tail + ctx.segue.quiet_head + 1e-6
         )
@@ -1062,9 +1087,7 @@ class CandidateFactory:
         bar_in = ctx.incoming.beats_per_bar * 60.0 / ctx.incoming.bpm
         if within_material and _quiet_over(ctx.incoming.analysis, 0.0, bar_in):
             plan = replace(plan, fadein_curve="nofade")
-        return Candidate(
-            spec=spec, plan=plan, metrics=self._score(spec, plan), ideal_bars=spec.ideal_bars
-        )
+        return plan
 
     def _build_echo_out(self, spec: CandidateSpec) -> Candidate | None:
         """
@@ -1200,7 +1223,7 @@ class CandidateFactory:
         """Whether a buffer-local position sits within tolerance of an outgoing downbeat."""
         import numpy as np  # noqa: PLC0415
 
-        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float32)
+        downbeats = np.asarray(self._ctx.protective_downbeats, dtype=np.float64)
         return bool(len(downbeats) and np.min(np.abs(downbeats - position)) <= tolerance)
 
 
@@ -1210,9 +1233,9 @@ class _AnchoredTail:
 
     effective_end: float
     fadeout_trim: FadeOutTrim | None
-    beats: npt.NDArray[np.float32]
-    downbeats: npt.NDArray[np.float32]
-    extrapolated_downbeats: npt.NDArray[np.float32]
+    beats: npt.NDArray[np.float64]
+    downbeats: npt.NDArray[np.float64]
+    extrapolated_downbeats: npt.NDArray[np.float64]
 
 
 def _vocal_duties(ctx: TransitionContext) -> tuple[float, float] | None:
@@ -1247,20 +1270,11 @@ def _window_duties(ctx: TransitionContext, seconds: float) -> tuple[float | None
     in_duty: float | None = None
     if ctx.vocal_out_scoring is not None:
         out_duty = (
-            sum(
-                max(0.0, min(right, effective_end) - max(left, effective_end - span))
-                for left, right in ctx.vocal_out_scoring.windows
-            )
+            _covered_seconds(ctx.vocal_out_scoring.windows, effective_end - span, effective_end)
             / span
         )
     if ctx.vocal_in_scoring is not None:
-        in_duty = (
-            sum(
-                max(0.0, min(right, span) - max(left, 0.0))
-                for left, right in ctx.vocal_in_scoring.windows
-            )
-            / span
-        )
+        in_duty = _covered_seconds(ctx.vocal_in_scoring.windows, 0.0, span) / span
     return out_duty, in_duty
 
 
@@ -1438,3 +1452,37 @@ def _quiet_over(analysis: AudioAnalysisData, start_s: float, end_s: float) -> bo
     last = max(first + 1, int(np.ceil(end_s / bin_duration)))
     level = float(np.median(rms[first:last]))
     return level < SEGUE_ENERGY_FRACTION * sustained_energy_floor(rms)
+
+
+def _both_decks_kick(ctx: TransitionContext, plan: TransitionPlan) -> bool:
+    """
+    Whether both decks kick in a blend's overlap. A deck without band data counts as kicking.
+
+    :param ctx: The transition's context.
+    :param plan: A timed blend, with or without a tempo ramp.
+    """
+    # a ramped overlap plays at the ramp's final ratio, so it spans this much outgoing input
+    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
+    overlap_start = plan.fade_out_window - plan.crossfade_duration * ratio
+    trim = plan.fadein_trim_start or 0.0
+    # a window that only grazes a kick bar, by less than a beat, holds no beat to match
+    out_kicks = ctx.kick_out is None or (
+        _covered_seconds(ctx.kick_out, overlap_start, plan.fade_out_window)
+        >= 60.0 / ctx.outgoing.bpm
+    )
+    in_kicks = ctx.kick_in is None or (
+        _covered_seconds(ctx.kick_in, trim, trim + plan.crossfade_duration)
+        >= 60.0 / ctx.incoming.bpm
+    )
+    return out_kicks and in_kicks
+
+
+def _covered_seconds(runs: Iterable[tuple[float, float]], start_s: float, end_s: float) -> float:
+    """
+    Return how many seconds of the window fall inside the runs.
+
+    :param runs: Disjoint runs, in the window's time base.
+    :param start_s: Window start.
+    :param end_s: Window end.
+    """
+    return sum(max(0.0, min(right, end_s) - max(left, start_s)) for left, right in runs)

@@ -19,6 +19,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
@@ -152,12 +153,13 @@ def _player() -> MagicMock:
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.mass.streams.audio.fade_pending.return_value = False
+    player.mass.streams.audio.is_dsp_live.return_value = False
     player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
         session_id=None, queue=SimpleNamespace(flow_mode=False)
     )
     player.api.group.stop = AsyncMock()
     player.provider.is_silent_client.return_value = False
-    player.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.provider.speaker_output.side_effect = SpeakerOutput
     return player
 
 
@@ -612,10 +614,33 @@ def test_beats_of_a_track_resumed_mid_way_start_before_its_audio() -> None:
     player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
 
     anchor_us = SendspinPlayer._timeline_track_anchor_us(
-        player, cast("Any", SimpleNamespace(flow_mode=False)), cast("Any", item), _T0
+        player,
+        cast("Any", SimpleNamespace(flow_mode=False, current_item=None, queue_id="queue")),
+        cast("Any", item),
+        _T0,
     )
 
     assert anchor_us == _T0 - 5_000_000
+
+
+def test_beats_of_a_repeating_track_start_where_the_play_that_runs_started() -> None:
+    """The repeat that loads from the start does not move the beats of the play from 30 s."""
+    player = MagicMock()
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    player.playback_session.item_start_us.return_value = _T0
+    player.mass.player_queues.current_play_start.return_value = 30.0
+    # the repeat that follows is loaded from the start of the track
+    item = SimpleNamespace(queue_item_id="item-1", streamdetails=SimpleNamespace(seek_position=0))
+    queue = SimpleNamespace(flow_mode=False, current_item=item, queue_id="queue")
+
+    player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
+
+    anchor_us = SendspinPlayer._timeline_track_anchor_us(
+        player, cast("Any", queue), cast("Any", item), _T0
+    )
+
+    assert anchor_us == _T0 - 30_000_000
+    player.mass.player_queues.current_play_start.assert_called_once_with("queue")
 
 
 async def test_the_next_leader_follows_the_items_of_the_session_it_takes_over() -> None:

@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
+    MediaType,
     ProviderFeature,
     ProviderSharing,
     ProviderType,
@@ -75,6 +76,23 @@ async def test_track_albums_follow_the_listing_contract(mass: MusicAssistant) ->
         assert await _albums(limit=1, offset=2) == ["Apple"]
         assert await _albums(limit=0) == ["Zebra", "Library", "Apple"]
         assert await _albums(in_library_only=True) == ["Library"]
+
+
+async def test_track_albums_leave_out_a_track_named_alike(mass: MusicAssistant) -> None:
+    """The albums of a track are not those of a library track with a name that comes close."""
+    in_library = create_track("qobuz_1", "intro", name="Intro")
+    in_library.album = create_album("qobuz_1", "mansion", name="Mansion", artist_name="NF")
+    in_library.artists = in_library.album.artists
+    for mapping in in_library.provider_mappings:
+        mapping.in_library = True
+    await mass.music.tracks.add_item_to_library(in_library)
+    asked = create_track("qobuz_1", "intro_2", name="Intro 2")
+    asked.artists = in_library.artists
+    found = await mass.music.search("NF - Intro 2", [MediaType.TRACK])
+    assert [track.name for track in found.tracks] == ["Intro"]
+
+    with patch.object(mass.music.tracks, "get", AsyncMock(return_value=asked)):
+        assert await mass.music.tracks.albums("intro_2", "qobuz_1") == []
 
 
 async def test_track_albums_reject_an_unsupported_sort_before_searching(

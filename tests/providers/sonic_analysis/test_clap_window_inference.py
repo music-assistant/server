@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pyloudnorm
 import pytest
 import torch
 
@@ -48,6 +49,37 @@ def _make_provider(
 
 def _make_session() -> SonicSessionData:
     return SonicSessionData(streamdetails=MagicMock(), audio_format=MagicMock())
+
+
+@pytest.mark.parametrize(("sample_rate", "amplitude"), [(44100, 0.5), (SR, 0.005)])
+def test_clap_normalizes_only_model_input(sample_rate: int, amplitude: float) -> None:
+    """Boost and attenuate mono windows without changing the original samples."""
+    provider, model, _ = _make_provider()
+    time = np.arange(CLAP_WINDOW_SECONDS * sample_rate) / sample_rate
+    window = (amplitude * np.sin(2 * np.pi * 440 * time)).astype(np.float32)
+    original = window.copy()
+
+    provider._single_window_inference_sync(window, sample_rate)
+
+    model.get_audio_embeddings_from_tensor.assert_called_once()
+    (tensor,), rate = model.get_audio_embeddings_from_tensor.call_args.args
+    assert rate == sample_rate
+    assert tensor.dtype == torch.float32
+    meter = pyloudnorm.Meter(rate, filter_class="DeMan")
+    assert meter.integrated_loudness(tensor.numpy()) == pytest.approx(-26, abs=0.01)
+    np.testing.assert_array_equal(window, original)
+
+
+@pytest.mark.parametrize(("length", "amplitude"), [(WINDOW_SAMPLES, 0.0), (SR // 4, 0.5)])
+def test_clap_passes_unmeasurable_windows_through(length: int, amplitude: float) -> None:
+    """Silence and incomplete gating blocks still reach the encoder unchanged."""
+    provider, model, _ = _make_provider()
+    window = np.full(length, amplitude, dtype=np.float32)
+
+    provider._single_window_inference_sync(window, SR)
+
+    (tensor,), _rate = model.get_audio_embeddings_from_tensor.call_args.args
+    np.testing.assert_array_equal(tensor.numpy(), window)
 
 
 @pytest.mark.asyncio

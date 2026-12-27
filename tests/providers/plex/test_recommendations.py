@@ -195,6 +195,23 @@ async def test_hub_without_parseable_items_is_skipped() -> None:
 
 
 @pytest.mark.asyncio
+async def test_only_the_mixes_hub_is_enabled_by_default() -> None:
+    """The Mixes For You hub is on by default, every other hub is off."""
+    hubs = [_FakeHub("hub.music.mixes", "Mixes For You", [object()]), *_make_hubs()]
+    provider, background_tasks = _make_provider(hubs)
+    provider._mix_playlist_fields = Mock(return_value=("/mix/1", "Mix 1", None))
+
+    rows = await provider.get_recommendations()
+    await asyncio.gather(*background_tasks)
+
+    assert [(row.name, row.enabled_by_default) for row in rows] == [
+        ("Mixes For You", True),
+        ("Recently Played", False),
+        ("New Releases", False),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_backend_error_propagates() -> None:
     """
     A failing hubs fetch raises so the mixin/controller can serve stale data instead.

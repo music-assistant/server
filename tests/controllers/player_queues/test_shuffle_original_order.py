@@ -22,9 +22,9 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 # the queue as the user loaded it, its first track playing
 ORIGINAL = ["A", "B", "C", "D", "E", "F", "G", "H"]
@@ -71,7 +71,7 @@ def ctrl(monkeypatch: pytest.MonkeyPatch) -> Any:
     Starting playback is stubbed: the queue only moves onto the item it was asked to play.
     """
     monkeypatch.setattr(random, "sample", _scramble)
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = Mock()
     controller.mass = MagicMock()
     controller.mass.players.get_player = Mock(
@@ -350,18 +350,20 @@ async def test_a_transferred_queue_keeps_its_original_order(ctrl: Any) -> None:
 
     await ctrl.transfer_queue("q1", "q2", auto_play=False)
 
-    target_data = ctrl._queue_data["q2"]
-    assert ctrl._queue_data["q1"].items == []
+    # the player "q2" holds the queue "q1" now
+    target_queue_id = ctrl.queue_id_for("q2")
+    target_data = ctrl._queue_data[target_queue_id]
+    assert target_queue_id == "q1"
+    assert ctrl._queue_data[ctrl.queue_id_for("q1")].items == []
     assert target_data.items == source_items
-    assert _order(ctrl, "q2") == shuffled
-    assert {item.queue_id for item in target_data.items} == {"q2"}
+    assert _order(ctrl, target_queue_id) == shuffled
     assert target_data.queue.items == len(source_items)
     assert target_data.queue.shuffle_enabled is True
     assert target_data.queue.current_index == 0
 
-    await ctrl.set_shuffle("q2", False)
+    await ctrl.set_shuffle(target_queue_id, False)
 
-    assert _order(ctrl, "q2") == ORIGINAL
+    assert _order(ctrl, target_queue_id) == ORIGINAL
 
 
 async def test_a_restored_queue_keeps_its_original_order(ctrl: Any) -> None:

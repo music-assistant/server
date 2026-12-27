@@ -27,7 +27,7 @@ from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
 from music_assistant.controllers.streams.inband_titles import record_inband_title
-from tests.common import use_real_create_task
+from tests.common import bare_queue_controller, use_real_create_task
 
 if TYPE_CHECKING:
     import pytest
@@ -69,7 +69,7 @@ def _controller() -> tuple[PlayerQueuesController, StreamDetails, AsyncMock]:
         ),
         streamdetails=streamdetails,
     )
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID,

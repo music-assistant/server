@@ -262,7 +262,9 @@ async def _hand_over_old_protocol(
     run.clear_outputs(rules.leaving_outputs(removed))
     old_players = [player_id for _, player_id in old.members] if old is not None else []
     if handover.was_playing:
-        await players.cmd_resume(target_id)
+        # resumed by the server itself, so it takes no other player's stream
+        with players.without_member_power_on():
+            await players.cmd_resume(target_id)
     if old_players:
         await players._handle_set_members(run.player(target_id), player_ids_to_add=old_players)
     if handover.was_playing or old_players:
@@ -559,6 +561,7 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
     own = player.own_protocol
     return PlayerView(
         player_id=player.player_id,
+        own_queue_id=players.mass.player_queues.queue_id_for(player.player_id),
         name=player.name,
         type=player.type,
         iterated=state.available and state.enabled and player.initialized.is_set(),

@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
+from music_assistant_models.config_entries import (
+    ConfigEntry,
+    ConfigValueOption,
+    ConfigValueType,
+    ProviderConfig,
+)
 from music_assistant_models.enums import ConfigEntryType, PlayerType
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant import constants as _constants
 from music_assistant.constants import CONF_ENABLED, CONF_PLUGIN_KEY_SPLITTER, CONF_PROVIDERS
-from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.config_entries import (
+    CONF_CONNECTED_PLAYERS,
+    create_connected_players_entry,
+)
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.plugin import PluginProvider
 
@@ -127,13 +138,26 @@ def test_referenced_strings_exist() -> None:
 async def test_toggle_on_adds_the_player_to_the_plugin(mass_minimal: MusicAssistant) -> None:
     """Enabling the toggle appends the player to the plugin's connected players."""
     mass_minimal.config.set(_CONNECTED_PLAYERS_KEY, ["other_player"])
+    player = _make_player()
+    player.name = "Test Player"
+    cast("MagicMock", mass_minimal.players).get_player.return_value = player
     values: dict[str, ConfigValueType] = {_PLUGIN_KEY: True, "some_setting": 5}
-    with patch.object(
-        mass_minimal.config, "_update_provider_config", new_callable=AsyncMock
-    ) as update_call:
+    with (
+        patch.object(
+            type(mass_minimal),
+            "providers",
+            new_callable=PropertyMock,
+            return_value=[_make_plugin_provider()],
+        ),
+        patch.object(
+            mass_minimal.config, "_update_provider_config", new_callable=AsyncMock
+        ) as update_call,
+    ):
         result = await mass_minimal.config._update_audio_source_config(_PLAYER_ID, values)
     update_call.assert_awaited_once_with(
-        _PLUGIN_INSTANCE_ID, {CONF_CONNECTED_PLAYERS: ["other_player", _PLAYER_ID]}
+        _PLUGIN_INSTANCE_ID,
+        {CONF_CONNECTED_PLAYERS: ["other_player", _PLAYER_ID]},
+        also_offer={CONF_CONNECTED_PLAYERS: ConfigValueOption(_PLAYER_ID, title="Test Player")},
     )
     # the plugin provider is the canonical store, so the toggle never reaches the player values
     assert result == {"some_setting": 5}
@@ -206,3 +230,108 @@ async def test_plugin_values_are_extracted_from_the_entries(
     ]
     values = mass_minimal.config._get_audio_source_config_values(entries)
     assert values == {_PLUGIN_KEY: True}
+
+
+def _plugin_config(mass: MusicAssistant, connected: list[str]) -> ProviderConfig:
+    """Return the plugin's provider config as a save rebuilds it, with its player picker."""
+    return cast(
+        "ProviderConfig",
+        ProviderConfig.parse(
+            [create_connected_players_entry(mass, connected)],
+            {
+                "type": "plugin",
+                "domain": "spotify_connect",
+                "instance_id": _PLUGIN_INSTANCE_ID,
+                "values": {CONF_CONNECTED_PLAYERS: connected},
+            },
+        ),
+    )
+
+
+@pytest.mark.parametrize("left_out_as", ["browser", "offline"])
+@pytest.mark.parametrize(
+    ("enabled", "connected", "expected"),
+    [
+        (True, ["other_player"], ["other_player", _PLAYER_ID]),
+        (False, ["other_player", _PLAYER_ID], ["other_player"]),
+    ],
+)
+async def test_toggle_saves_a_player_the_plugin_picker_leaves_out(
+    mass_minimal: MusicAssistant,
+    left_out_as: str,
+    enabled: bool,
+    connected: list[str],
+    expected: list[str],
+) -> None:
+    """A browser or offline player switches a plugin on and off, next to a regular player."""
+    regular = SimpleNamespace(
+        player_id="other_player",
+        name="Other",
+        type=PlayerType.PLAYER,
+        session_only=False,
+        available=True,
+    )
+    player = _make_player()
+    player.name = "Browser"
+    player.session_only = left_out_as == "browser"
+    player.available = left_out_as == "browser"
+    players = cast("MagicMock", mass_minimal.players)
+    players.get_player.return_value = player
+    # the players controller leaves offline players out of the list the picker is built from
+    players.all_players.side_effect = lambda *_args: [
+        candidate for candidate in (regular, player) if candidate.available
+    ]
+    mass_minimal.config.set(_CONNECTED_PLAYERS_KEY, connected)
+    with (
+        patch.object(
+            type(mass_minimal),
+            "providers",
+            new_callable=PropertyMock,
+            return_value=[_make_plugin_provider()],
+        ),
+        patch.object(
+            mass_minimal.config,
+            "get_provider_config",
+            AsyncMock(return_value=_plugin_config(mass_minimal, connected)),
+        ),
+        patch.object(mass_minimal, "load_provider_config", AsyncMock()) as load_call,
+    ):
+        await mass_minimal.config._update_audio_source_config(_PLAYER_ID, {_PLUGIN_KEY: enabled})
+
+    stored = mass_minimal.config.get_raw_provider_config_value(
+        _PLUGIN_INSTANCE_ID, CONF_CONNECTED_PLAYERS
+    )
+    assert stored == expected
+    load_call.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        # a provider that offers the player no audio source
+        f"other_plugin--aabbcc{CONF_PLUGIN_KEY_SPLITTER}{CONF_ENABLED}",
+        # a plugin of the player, for a player that is gone
+        _PLUGIN_KEY,
+    ],
+)
+async def test_a_toggle_the_player_does_not_offer_is_rejected(
+    mass_minimal: MusicAssistant, key: str
+) -> None:
+    """Switching on a plugin through a toggle the player has not got changes nothing."""
+    players = cast("MagicMock", mass_minimal.players)
+    players.get_player.return_value = _make_player() if key != _PLUGIN_KEY else None
+    with (
+        patch.object(
+            type(mass_minimal),
+            "providers",
+            new_callable=PropertyMock,
+            return_value=[_make_plugin_provider()],
+        ),
+        patch.object(
+            mass_minimal.config, "_update_provider_config", new_callable=AsyncMock
+        ) as update_call,
+        pytest.raises(InvalidDataError),
+    ):
+        await mass_minimal.config._update_audio_source_config(_PLAYER_ID, {key: True})
+
+    update_call.assert_not_awaited()

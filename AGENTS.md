@@ -61,6 +61,8 @@ Each provider has at least `__init__.py` (logic) and `manifest.json` (metadata/c
 
 Check `helpers/` for reusable utilities before writing new ones.
 
+A recommendation row is off by default (`enabled_by_default=False`). Turning a row on for every user needs the core team's agreement, so a new row from a contribution stays off.
+
 ## Code Style
 
 ### Comments
@@ -106,6 +108,16 @@ The server runs on one event loop, which also feeds audio to the players. Code t
 - Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
 - Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
 
+## Library queries
+
+Playback, browsing and sync share one SQLite connection. A slow query can stall all three.
+
+- Use indexed joins and lookups. Avoid issuing a query per item in a loop.
+- For non-trivial queries, check `EXPLAIN QUERY PLAN` and time the query on a realistically
+  sized library.
+- If `IN (SELECT ...)` scans a large list for each row, try `EXISTS (SELECT 1 ...)` on an
+  indexed key that links the two tables. Compare timings before choosing.
+
 ## Data changes need migrations
 
 Config entries and database rows are live user data. A renamed key, a changed type, a value that
@@ -124,6 +136,7 @@ library migration resets the database and costs the user a full rescan.
 
 - All PRs target `dev` (primary development branch). `stable` is for production releases.
 - PRs labeled `bugfix` + `backport-to-stable` are automatically backported to `stable` — use only for bugs also present in `stable`.
+- Tick the `noteworthy-change` box in the PR template for a change users would want to read about in the release blog post. CI applies the label.
 - Backporting a **schema change** permanently diverges `DB_SCHEMA_VERSION` between the branches and needs an extra dev-side guard migration; see `music_assistant/controllers/music/README.md`.
 
 ## Debugging

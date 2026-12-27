@@ -75,7 +75,7 @@ async def _drive_to_finish(session: SetupSession) -> None:
     """Submit the locale and post-login-url forms so the flow reaches finish()."""
     await _wait_for_form(session, "user")
     session.handle_submit({CONF_LOCALE: "de"})
-    await _wait_for_form(session, "authenticate")
+    await _wait_for_form(session, "sign_in")
     session.handle_submit({CONF_POST_LOGIN_URL: "https://example.com/?code=dummy"})
 
 
@@ -135,7 +135,7 @@ async def test_failed_finish_keeps_previous_registration(tmp_path: Path) -> None
         await _drive_to_finish(session)
 
         # first finish fails: the rejected token file is gone, the old one is untouched
-        await _wait_for_form(session, "authenticate", with_errors=True)
+        await _wait_for_form(session, "sign_in", with_errors=True)
         rejected_file = attempts[0][CONF_AUTH_FILE]
         assert not Path(rejected_file).exists()
         assert old_file.exists()

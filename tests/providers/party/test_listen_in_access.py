@@ -98,7 +98,9 @@ async def test_listen_in_with_own_client_player_is_permitted(plugin: PartyPlugin
         await _api(plugin, "party/listen_in")("pl_w")
 
     players = plugin.mass.players
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], ["pl_w"], None)
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], ["pl_w"], None, on_request=False
+    )
 
 
 async def test_stop_listen_in_with_another_player_is_refused(plugin: PartyPlugin) -> None:
@@ -133,4 +135,6 @@ async def test_stop_listen_in_with_permitted_player_detaches_it(plugin: PartyPlu
     with as_user(["a"], client_player_id="w"):
         await _api(plugin, "party/stop_listen_in")("a")
 
-    _set_members(plugin).assert_awaited_once_with(players._players["v"], None, ["a"])
+    _set_members(plugin).assert_awaited_once_with(
+        players._players["v"], None, ["a"], on_request=False
+    )

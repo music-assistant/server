@@ -4,7 +4,9 @@ Reusable bridge roles for in-process Sendspin integrations.
 Provides a BridgePlayerRole that receives audio from Sendspin's PushStream
 and forwards it to an external player via callbacks. This role can be used
 by any bridge implementation (AirPlay, etc.) to integrate external players
-with Sendspin's synchronization and timing.
+with Sendspin's synchronization and timing. A bridge whose player takes more
+than one format builds its role on SelectableFormatBridgeRole, which plays
+the format Sendspin selects from the ones it lists.
 
 Also provides BridgeVisualizerRole and BridgeColorRole for in-process
 consumers of the visualization pipeline (e.g. Hue Entertainment): feature
@@ -29,9 +31,11 @@ from music_assistant.mass import LOGGER
 
 if TYPE_CHECKING:
     from aiosendspin.models.core import ServerStatePayload
-    from aiosendspin.models.types import ServerMessage
+    from aiosendspin.models.player import SupportedAudioFormat
+    from aiosendspin.models.types import AudioCodec, PlayerCommand, ServerMessage
     from aiosendspin.models.visualizer import BeatTiming, VisualizerStatePayload
     from aiosendspin.server import SendspinClient
+    from aiosendspin.server.audio import AudioFormat
     from aiosendspin.server.roles import AudioChunk
     from aiosendspin.server.roles.visualizer.features import ExtractedFrame
 
@@ -74,6 +78,7 @@ class BridgePlayerRole(Role):
         self._replace_lead_ms_cb: Callable[[], int] | None = None
         self._on_stream_end_cb: Callable[[], None] | None = None
         self._on_explicit_stop_cb: Callable[[], None] | None = None
+        self._on_hold_cb: Callable[[], None] | None = None
         self._audio_requirements: AudioRequirements | None = None
         self._volume: int = 100
         self._muted: bool = False
@@ -92,6 +97,7 @@ class BridgePlayerRole(Role):
         on_stream_end: Callable[[], None],
         on_stream_clear: Callable[[], None] | None = None,
         on_explicit_stop: Callable[[], None] | None = None,
+        on_hold: Callable[[], None] | None = None,
         initial_volume: int = 100,
         initial_muted: bool = False,
     ) -> None:
@@ -108,6 +114,9 @@ class BridgePlayerRole(Role):
         :param on_explicit_stop: Callback when playback was ended by an explicit
             user command (stop, or removal from the group), so the bridge can
             silence its player at once instead of keeping its transport warm.
+        :param on_hold: Callback when playback was paused by ending the stream, so the
+            bridge can silence its player while keeping its transport for the resume.
+            Without it, the bridge gets on_explicit_stop instead.
         :param initial_volume: Initial volume level (0-100).
         :param initial_muted: Initial mute state.
         """
@@ -118,6 +127,7 @@ class BridgePlayerRole(Role):
         self._on_stream_end_cb = on_stream_end
         self._on_stream_clear_cb = on_stream_clear
         self._on_explicit_stop_cb = on_explicit_stop
+        self._on_hold_cb = on_hold
         self.update_player_state(volume=initial_volume, muted=initial_muted)
 
     def take_timed_clears(
@@ -329,9 +339,105 @@ class BridgePlayerRole(Role):
         if self._on_explicit_stop_cb:
             self._on_explicit_stop_cb()
 
+    def notify_hold(self) -> None:
+        """
+        Notify the bridge that playback was paused by ending the stream.
+
+        Call this after the hold has ended the stream. A bridge without a hold
+        callback is notified of an explicit stop instead.
+        """
+        if self._on_hold_cb is None:
+            self.notify_explicit_stop()
+            return
+        LOGGER.debug("BridgePlayerRole hold for client %s", self._client.client_id)
+        self._on_hold_cb()
+
     def _emit_volume_changed(self) -> None:
         """Emit VolumeChangedEvent so the SendspinPlayer stays in sync."""
         self.emit_client_event(VolumeChangedEvent(volume=self._volume, muted=self._muted))
+
+
+class SelectableFormatBridgeRole(BridgePlayerRole):
+    """
+    Bridge player role that plays the format Sendspin selects from the ones it lists.
+
+    Next to what a bridge player role does, it is a player role as aiosendspin defines one
+    (``PlayerRoleProtocol``): that is what the Sendspin provider selects formats on.
+    """
+
+    @property
+    def state_supported_commands(self) -> list[PlayerCommand]:
+        """Return the commands the client declares in its state: none, its hello lists them."""
+        return []
+
+    def get_supported_formats(self) -> list[SupportedAudioFormat] | None:
+        """Return the formats of the hello of the client, the one it plays by default first."""
+        if (support := self._client.info.player_support) is None:
+            return None
+        return list(support.supported_formats)
+
+    def set_preferred_format(
+        self,
+        audio_format: AudioFormat | None,
+        codec: AudioCodec | None = None,
+    ) -> bool:
+        """
+        Play another of the listed formats from the next stream on.
+
+        A stream that plays is started again by Sendspin, in the format asked for.
+
+        :param audio_format: The format to play, None for the default format.
+        :param codec: The codec of that format.
+        :return: Whether the role plays that format now, False for one it does not list.
+        """
+        formats = self.get_supported_formats() or []
+        chosen = next(
+            (
+                fmt
+                for fmt in formats
+                if audio_format is None
+                or (
+                    fmt.codec == codec
+                    and fmt.sample_rate == audio_format.sample_rate
+                    and fmt.bit_depth == audio_format.bit_depth
+                    and fmt.channels == audio_format.channels
+                )
+            ),
+            None,
+        )
+        if chosen is None:
+            return False
+        chosen = self._played_format(chosen)
+        previous = self.preferred_format
+        self.setup_audio_requirements(chosen.sample_rate, chosen.bit_depth, chosen.channels)
+        if previous is not None and (
+            previous.sample_rate,
+            previous.bit_depth,
+            previous.channels,
+        ) != (chosen.sample_rate, chosen.bit_depth, chosen.channels):
+            self._client.group.on_role_format_changed(self)
+        return True
+
+    def get_output_delay_ms(self) -> int:
+        """Return the output delay Sendspin applies for the player: its bridge applies its own."""
+        return 0
+
+    def set_output_delay(self, delay_ms: int) -> None:
+        """
+        Take an output delay for the player, which goes unused.
+
+        The bridge applies the delay of its player itself.
+
+        :param delay_ms: The output delay in milliseconds.
+        """
+
+    def _played_format(self, chosen: SupportedAudioFormat) -> SupportedAudioFormat:
+        """
+        Return the format the role plays for the one selected: that one.
+
+        :param chosen: The listed format Sendspin selected, or the default one.
+        """
+        return chosen
 
 
 class BridgeVisualizerRole(Role):

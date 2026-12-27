@@ -11,6 +11,12 @@
       }
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to Qobuz",
+      "description": "Enter the username and password you sign in with at [qobuz.com](https://www.qobuz.com). You need a Qobuz subscription."
+    }
+  },
   "media": {
     "recommendations": {
       "favorite_artist_releases": {

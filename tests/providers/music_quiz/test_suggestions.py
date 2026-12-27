@@ -7,6 +7,7 @@ import random
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.errors import ResourceBusyError, ResourceTemporarilyUnavailable
 
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.music_quiz.ai_distractors import (
@@ -466,6 +467,39 @@ async def test_ai_distractor_request_rejects_oversized_prompt_before_provider_lo
     assert response is None
     mass.get_providers_supporting_feature.assert_not_called()
     provider.ai_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ai_distractor_request_asks_the_configured_engine_as_a_person_who_waits() -> None:
+    """The configured engine is asked, with the deadline of the quiz and not in the background."""
+    mass = MagicMock()
+    provider = MagicMock(spec=PluginProvider)
+    provider.instance_id = "ai--1"
+    engine = AIEngine(id="engine", name="ai--1", provider=provider)
+    provider.get_ai_engines = AsyncMock(return_value=[engine])
+    mass.get_providers_supporting_feature.return_value = [provider]
+    mass.ai.query_text_engine = AsyncMock(return_value="the reply")
+
+    response = await request_ai_distractors(mass, "prompt", engine_uid="ai--1/engine")
+
+    assert response == "the reply"
+    mass.ai.query_text_engine.assert_awaited_once_with("prompt", timeout=30, engine=engine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ResourceBusyError, ResourceTemporarilyUnavailable])
+async def test_ai_distractor_request_goes_without_a_reply(error: type[Exception]) -> None:
+    """An engine that is busy or failed gives no distractors, without an error."""
+    mass = MagicMock()
+    provider = MagicMock(spec=PluginProvider)
+    provider.instance_id = "ai--1"
+    provider.get_ai_engines = AsyncMock(
+        return_value=[AIEngine(id="engine", name="ai--1", provider=provider)]
+    )
+    mass.get_providers_supporting_feature.return_value = [provider]
+    mass.ai.query_text_engine = AsyncMock(side_effect=error)
+
+    assert await request_ai_distractors(mass, "prompt", engine_uid="ai--1/engine") is None
 
 
 @pytest.mark.asyncio

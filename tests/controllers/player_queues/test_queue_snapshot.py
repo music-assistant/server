@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.media_items import (
+    Album,
     AudioFormat,
     ItemMapping,
     Playlist,
@@ -28,10 +29,16 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import CompareState
+from music_assistant.constants import ATTR_MIXED_IN
+from music_assistant.controllers.player_queues.helpers import (
+    CompareState,
+    origin_for,
+    played_as_part_of_album,
+    played_from_album,
+)
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -88,7 +95,7 @@ def _controller() -> Any:
 
     The queue has three items, a resume position, autoplay seeds, credited albums and an owner.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     tasks: dict[str, asyncio.Task[Any]] = {}
@@ -183,6 +190,24 @@ def _take_over_like_a_quiz(ctrl: Any) -> None:
     queue.repeat_mode = RepeatMode.ALL
 
 
+def _mix_in_a_used_up_album(ctrl: Any) -> Album:
+    """Let the queue's last item be a song the mix picked from an album it used up, return it."""
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    album = Album(
+        item_id="top40",
+        provider="test",
+        name="Top 40",
+        provider_mappings={
+            ProviderMapping(item_id="top40", provider_domain="test", provider_instance="test")
+        },
+    )
+    queue_data.items[2].origin = origin_for(album, queue_data.items[2].media_item)
+    queue_data.items[2].extra_attributes[ATTR_MIXED_IN] = True
+    queue_data.retired_source_items = [album]
+    ctrl.store_sources(queue_data.queue, queue_data.source_items)
+    return album
+
+
 async def test_restore_puts_back_the_content_a_takeover_replaced() -> None:
     """Items, position, shuffle, seeds, sources and owner come back; later settings stay."""
     ctrl = _controller()
@@ -243,6 +268,27 @@ async def test_restore_puts_back_the_play_next_picks() -> None:
     await ctrl.restore(QUEUE_ID, snapshot)
 
     assert queue_data.play_next_item_ids == {picked}
+
+
+async def test_restore_puts_back_a_used_up_source_whose_song_is_still_to_play() -> None:
+    """A source the mix used up is listed again, as the song that comes from it is still to play."""
+    ctrl = _controller()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    album = _mix_in_a_used_up_album(ctrl)
+    snapshot = ctrl.snapshot(QUEUE_ID)
+    _take_over_like_a_quiz(ctrl)
+    assert queue_data.retired_source_items == []
+
+    await ctrl.restore(QUEUE_ID, snapshot)
+
+    assert [item.uri for item in queue_data.retired_source_items] == [album.uri]
+    assert [source.uri for source in queue_data.queue.sources] == [
+        "test://playlist/radio",
+        album.uri,
+    ]
+    # the song still plays on its own, as the mix picked it
+    assert played_from_album(queue_data.items[2]) is not None
+    assert played_as_part_of_album(queue_data.items[2]) is None
 
 
 async def test_restore_keeps_its_position_when_the_stopped_player_reports_late() -> None:

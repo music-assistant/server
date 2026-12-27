@@ -19,15 +19,16 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.constants import (
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
 )
-from tests.common import use_real_create_task
+from tests.common import bare_queue_controller, use_real_create_task
 
 if TYPE_CHECKING:
     import pytest
+
+    from music_assistant.controllers.player_queues import PlayerQueuesController
 
 QUEUE_ID = "player-1"
 UPDATE_INTERVAL = 15
@@ -72,7 +73,7 @@ def _controller() -> tuple[
         ),
         streamdetails=streamdetails,
     )
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     queue = PlayerQueue(
         queue_id=QUEUE_ID,

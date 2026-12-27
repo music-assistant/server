@@ -408,12 +408,14 @@ class IHeartRadioProvider(MusicProvider):
                 provider=self.instance_id,
                 name="Artist radio for you",
                 translation_key=REC_ARTIST_RADIO,
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id=REC_LIVE_RADIO,
                 provider=self.instance_id,
                 name="Live radio for you",
                 translation_key=REC_LIVE_RADIO,
+                enabled_by_default=True,
             ),
         ]
 

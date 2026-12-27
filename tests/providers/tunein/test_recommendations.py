@@ -94,6 +94,7 @@ async def test_get_recommendations_static_row_without_backend_calls(
     assert row.provider == provider.instance_id
     assert row.name == "Trending"
     assert row.translation_key == "trending_stations"
+    assert row.enabled_by_default is False
     assert len(row.items) == 0
 
 

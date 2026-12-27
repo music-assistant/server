@@ -282,13 +282,16 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         Return the id of the protocol of a player that the given protocol takes the place of.
 
         That is a protocol of the same provider that is not attached: the device came
-        back under another id.
+        back under another id. A protocol that rides on another one is never replaced: it
+        is no earlier id of the device.
 
         :param protocol: The protocol that attaches to the player.
         :param player_id: Id of the player.
         """
         for other_id in self._get_protocol_ids(player_id):
             if other_id == protocol.protocol_id or other_id in self._protocols:
+                continue
+            if self._rides_on_another(other_id):
                 continue
             other_record = self.mass.config.get_protocol_record(other_id) or {}
             if other_record.get("provider") == protocol.provider_id:
@@ -330,7 +333,8 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         Return whether a player has an attached protocol of the domain of the given one.
 
         This prevents a second protocol of the same domain (e.g., a second AirPlay
-        instance on the same host) from ending up on the same player.
+        instance on the same host) from ending up on the same player. A protocol that rides
+        on another one never holds the place of its domain against one that does not.
 
         :param protocol: The protocol that attaches.
         :param player_id: Id of the player.
@@ -338,8 +342,11 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
             unless the user switched them off.
         """
         domain = protocol.provider.domain
+        rides = protocol.underlying_protocol_id is not None
         if include_away:
             for other_id in self._get_protocol_ids(player_id) - {protocol.protocol_id}:
+                if not rides and self._rides_on_another(other_id):
+                    continue
                 known = self._protocols.get(other_id) or self._unattached.get(other_id)
                 if not self._link_applies(known, player_id):
                     continue
@@ -359,9 +366,22 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
         # Being offline doesn't make it a different device — it's still occupying
         # this domain slot. The provider should remove stale protocols explicitly.
         return any(
-            other.provider.domain == domain and other is not protocol
+            other.provider.domain == domain
+            and other is not protocol
+            and (rides or other.underlying_protocol_id is None)
             for other in player.attached_protocols.values()
         )
+
+    def _rides_on_another(self, protocol_id: str) -> bool:
+        """
+        Return whether a protocol rides on another one, attached or not.
+
+        :param protocol_id: Id of the protocol.
+        """
+        if protocol := self._protocols.get(protocol_id) or self._unattached.get(protocol_id):
+            return protocol.underlying_protocol_id is not None
+        record = self.mass.config.get_protocol_record(protocol_id) or {}
+        return bool((record.get("values") or {}).get(CONF_UNDERLYING_PLAYER_ID))
 
     def _get_protocol_ids(self, player_id: str) -> set[str]:
         """

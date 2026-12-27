@@ -390,6 +390,38 @@ class TestPodcastEpisodePositions:
             ("oldest_pid", 1),
         ]
 
+    async def test_episode_numbers_win_over_release_dates(
+        self, provider: BBCSoundsProvider
+    ) -> None:
+        """Test a repeated first episode, released after the rest, is still positioned first."""
+        _mock(provider.client.content).get_podcast.return_value = Podcast(
+            id="brand_pid",
+            titles=Titles(primary="Oliver Twist"),
+            sub_items=[
+                SoundsPodcastEpisode(
+                    id=pid,
+                    pid=pid,
+                    titles=Titles(primary="Oliver Twist", tertiary=pid),
+                    episode_number=number,
+                    release={"date": released},
+                    container=Podcast(id="brand_pid", titles=Titles(primary="Oliver Twist")),
+                )
+                for pid, number, released in [
+                    ("first_pid", 1, "2015-01-16T00:00:00Z"),
+                    ("second_pid", 2, "2013-01-25T00:00:00Z"),
+                    ("third_pid", 3, "2013-02-01T00:00:00Z"),
+                ]
+            ],
+        )
+
+        episodes = [episode async for episode in provider.get_podcast_episodes("brand_pid")]
+
+        assert [(episode.item_id, episode.position) for episode in episodes] == [
+            ("first_pid", 1),
+            ("second_pid", 2),
+            ("third_pid", 3),
+        ]
+
 
 @pytest.mark.usefixtures("cache_tasks")
 class TestLookupErrors:
@@ -463,6 +495,29 @@ class TestMenuActionsListenFromStart:
             RADIO_FOUR_SERVICE_ID, "m0031hzl", int(start.timestamp()), int(end.timestamp())
         )
         assert episode.item_id == programme.item_id
+
+    async def test_programme_is_played_from_its_service(
+        self, provider: BBCSoundsProvider, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression test for live rewind for stations whose service ID differs from their network ID."""
+        play_media = _open_radio_four(provider, monkeypatch)
+        start = datetime.now(UTC) - timedelta(minutes=30)
+        _mock(provider.client.schedules).on_air.return_value = ScheduleItem(
+            id="p0p6m2kp",
+            urn="urn:bbc:radio:episode:m0031hzl",
+            titles=Titles(primary="Today"),
+            network=Network(id="bbc_radio_four"),
+            service_id=RADIO_FOUR_SERVICE_ID,
+            start=start,
+            end=start + timedelta(hours=1),
+        )
+
+        await provider.handle_menu_action("listen_from_start", "library://radio/1", "player")
+
+        assert play_media.await_args is not None
+        programme_id = LiveProgrammeId.parse(play_media.await_args.args[1].item_id)
+        assert programme_id is not None
+        assert programme_id.station_id == RADIO_FOUR_SERVICE_ID
 
     async def test_nothing_on_air_is_an_error(
         self, provider: BBCSoundsProvider, monkeypatch: pytest.MonkeyPatch

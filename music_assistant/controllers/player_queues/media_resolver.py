@@ -812,21 +812,33 @@ class MediaResolver:
             for album_track in await self.mass.music.albums.tracks(
                 item_id=album.item_id,
                 provider_instance_id_or_domain=album.provider,
-                in_library_only=self._album_library_tracks_only(),
+                in_library_only=await self._album_library_tracks_only(album),
                 limit=None,
             )
             if album_track.available
         ]
 
-    def _album_library_tracks_only(self) -> bool:
-        """Return whether an album plays only its tracks that are in the library."""
-        return (
+    async def _album_library_tracks_only(self, album: Album) -> bool:
+        """Return whether the given album plays only its tracks that are in the library."""
+        if (
             self.mass.config.get_raw_core_config_value(
                 self.queues.domain,
                 CONF_DEFAULT_ENQUEUE_SELECT_ALBUM,
                 ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
             )
-            == "library_tracks"
+            != "library_tracks"
+        ):
+            return False
+        # an album stored without being added to the library plays all of its tracks
+        library_album = (
+            album
+            if album.provider == "library"
+            else await self.mass.music.albums.get_library_item_by_prov_id(
+                album.item_id, album.provider
+            )
+        )
+        return library_album is not None and any(
+            mapping.in_library for mapping in library_album.provider_mappings
         )
 
     async def _shuffled_artist_tracks(self, artist: Artist, artist_items_conf: str) -> list[Track]:
@@ -1179,12 +1191,14 @@ class MediaResolver:
             of dropping them, so the full album is returned with start_item first.
         :param find_copy: Link an album its own sources give as unplayable to the same album on
             another streaming service, and play it from there.
+        :raises MediaNotFoundError: When the album plays only its library tracks and none of its
+            tracks are in the library.
         """
         self.logger.info(
             "Fetching tracks to play for album %s",
             album.name,
         )
-        library_tracks_only = self._album_library_tracks_only()
+        library_tracks_only = await self._album_library_tracks_only(album)
         listing = await self.mass.music.albums.playback_listing(
             album.item_id,
             album.provider,
@@ -1192,6 +1206,12 @@ class MediaResolver:
             sort_field=sort_field,
             sort_direction=sort_direction,
         )
+        if library_tracks_only and not listing.tracks:
+            raise MediaNotFoundError(
+                f"None of the tracks of album {album.name} are in the library",
+                translation_key="no_library_tracks_in_album",
+                translation_owner=self.queues.translation_owner,
+            )
         tracks = [track for track in listing.tracks if track.available]
         if (
             find_copy

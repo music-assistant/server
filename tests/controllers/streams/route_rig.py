@@ -31,6 +31,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -42,7 +43,13 @@ from music_assistant.controllers.streams.kept_streams import KeptStreamKey, Kept
 from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
+from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator, Mapping
@@ -318,12 +325,14 @@ class SingleItemRig:
         self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
-            fetches_files=True,
-            requires_complete_files=False,
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
         )
         self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
         self.pacing: list[list[str]] = []
+        # the start the queue keeps of a play that runs on while the next play of the track
+        # loaded, None while the play the player is in starts where the stream details do
+        self.running_play_start: float | None = None
 
         ctrl = self.ctrl = real_streams_controller(MagicMock(), MagicMock(), ROUTE_STUBS)
         # a spy: tests check what the route logs
@@ -348,6 +357,7 @@ class SingleItemRig:
         ctrl.mass.player_queues.queue_data.return_value = self.queue_data
         ctrl.mass.player_queues.queue_data_or_none.return_value = self.queue_data
         ctrl.mass.player_queues.get_item.return_value = self.queue_item
+        ctrl.mass.player_queues.current_play_start.side_effect = self._current_play_start
         ctrl.mass.players.get_output_protocol.return_value = self.player
         ctrl.mass.config.get_raw_core_config_value.return_value = 8
         ctrl.audio.select_pcm_format = AsyncMock(return_value=pcm_format)
@@ -357,6 +367,7 @@ class SingleItemRig:
         ctrl.audio.get_player_output_plan.return_value = MagicMock(
             filter_params=list(filter_params)
         )
+        pass_live_dsp_through(ctrl.audio)
         ctrl.audio.get_queue_item_stream = MagicMock(side_effect=self._item_stream)
         # a source that is asked to open has nothing more to tell, unless a test lets it
         ctrl.audio.get_audio_buffer = AsyncMock(return_value=self.buffer)
@@ -464,6 +475,12 @@ class SingleItemRig:
             output_format=pcm_format, seek_position_ms=seek_position_ms, exact_seek=True
         )
 
+    def _current_play_start(self, _queue_id: str) -> float:
+        if self.running_play_start is not None:
+            return self.running_play_start
+        assert self.queue_item.streamdetails is not None
+        return self.queue_item.streamdetails.seek_position
+
 
 def require_complete_files(
     rig: SingleItemRig,
@@ -480,7 +497,7 @@ def require_complete_files(
     :param crossfade: Whether the queue fades its tracks into each other.
     :param fade_pending: Whether the item before has mixed a fade into the track.
     """
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK} if gapless else set()
     if crossfade:
         rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
@@ -567,8 +584,7 @@ class CrossfadeQueueRig:
         self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
-            fetches_files=True,
-            requires_complete_files=False,
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
             supported_features={PlayerFeature.GAPLESS_PLAYBACK},
         )
 
@@ -884,6 +900,7 @@ def single_item_handler_stopping_early(
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
     protocol = MagicMock(protocol_id="player-1", display_name="Player")
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.provider.domain = player_provider_domain
     protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
     mass.players.get_output_protocol.return_value = protocol
@@ -899,6 +916,7 @@ def single_item_handler_stopping_early(
     audio = MagicMock()
     audio.select_pcm_format = _select_pcm_format
     audio.fade_into_pending = MagicMock(return_value=False)
+    pass_live_dsp_through(audio)
     controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
@@ -918,11 +936,13 @@ def single_item_handler_stopping_early(
                 content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
             )
         )
-        protocol.requires_content_length = False
+        protocol.playback_quirks = set()
         controller._update_audio_processing_context = MagicMock()
+        audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
 
         def _capture_ffmpeg_args(**kwargs: Any) -> None:
             seen["extra_input_args"] = kwargs["extra_input_args"]
+            seen["audio_input"] = kwargs["audio_input"]
             raise FfmpegArgsCaptured
 
         capture_ffmpeg.setattr(controller_mod, "get_ffmpeg_stream", _capture_ffmpeg_args)
@@ -965,9 +985,9 @@ def flow_handler_stopping_at_encode(
     )
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = start_queue_item
-    mass.config.get_protocol_value.return_value = "disabled"
     protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
-    protocol.requires_content_length = False
+    protocol.icy_metadata = IcyMetadata.DISABLED
+    protocol.playback_quirks = set()
     mass.players.get_output_protocol.return_value = protocol
 
     audio = MagicMock()
@@ -978,6 +998,7 @@ def flow_handler_stopping_at_encode(
         )
     )
     audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
+    pass_live_dsp_through(audio)
 
     controller = real_streams_controller(mass, audio, {})
     controller.logger = MagicMock()
@@ -1081,13 +1102,13 @@ def native_handler_stopping_at_output_plan(
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
-    mass.config.get_protocol_value.return_value = "disabled"
 
     group_members = ["protocol-1", "protocol-2"]
     protocol = MagicMock(protocol_id="protocol-1", display_name="Player")
     protocol.group_members = group_members
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.supported_features = set()
-    protocol.requires_content_length = False
+    protocol.playback_quirks = set()
     mass.players.get_output_protocol.return_value = protocol
     # the queue's player is no group that shares one stream with its members
     mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
@@ -1136,7 +1157,6 @@ def serve_flac_as_hls(ctrl: Any, player: MagicMock) -> None:
     player.playable_formats = [FLAC_AS_HLS]
     player.output_codec_for.return_value = ContentType.FLAC
     player.flow_mode = False
-    player.requires_content_length = False
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
 

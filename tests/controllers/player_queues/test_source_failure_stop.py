@@ -20,8 +20,8 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 SESSION = "session-1"
@@ -55,7 +55,7 @@ class _Rig:
         self.queue = queue
         self.queue_data = PlayerQueueData(queue=queue, items=self.items)
         self.queue_data.session_id = SESSION
-        ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl = bare_queue_controller()
         ctrl._queue_data = {QUEUE_ID: self.queue_data}
         self.logger = MagicMock()
         ctrl.logger = self.logger

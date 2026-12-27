@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 _CONTROL_RECONNECT_INITIAL_DELAY: Final[float] = 30.0
 _CONTROL_RECONNECT_MAX_DELAY: Final[float] = 600.0
 _WAKE_TIMEOUT: Final[float] = 10.0
+_CONNECTION_WAIT_TIMEOUT: Final[float] = 10.0
 _SPEAKER_CONNECT_TIMEOUT: Final[float] = 10.0
 _VOLUME_READ_TIMEOUT: Final[float] = 2.0
 
@@ -195,6 +196,9 @@ class AirPlayControlPlayer(AirPlayPlayer):
         self._speaker_listener: _AirPlayStateListener | None = None
         self._connection_task: asyncio.Task[None] | None = None
         self._connection_lock = asyncio.Lock()
+        # set while no connection pass runs, so a command can wait for the one that does
+        self._connection_idle = asyncio.Event()
+        self._connection_idle.set()
         self._reconnect_delay = _CONTROL_RECONNECT_INITIAL_DELAY
         self._reconnect_wakeup = asyncio.Event()
         self._power_on_event = asyncio.Event()
@@ -305,6 +309,11 @@ class AirPlayControlPlayer(AirPlayPlayer):
         """Turn the controlled device on or off."""
         feature = FeatureName.TurnOn if powered else FeatureName.TurnOff
         device = self._device_for_power_feature(feature)
+        if device is None and not self._connection_idle.is_set():
+            # POWER is advertised for a stored pairing that may still be connecting
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._connection_idle.wait(), _CONNECTION_WAIT_TIMEOUT)
+            device = self._device_for_power_feature(feature)
         if device is None:
             raise PlayerCommandFailed(f"Power control is unavailable for {self.display_name}")
         if powered:
@@ -563,18 +572,25 @@ class AirPlayControlPlayer(AirPlayPlayer):
 
     async def _connection_loop(self) -> None:
         """Connect control services and retry transient failures."""
-        while not self._unloading:
-            self._reconnect_wakeup.clear()
-            retry = await self._connect_control_services()
-            if self._reconnect_wakeup.is_set():
-                # a channel dropped during this pass
-                continue
-            if not retry:
-                return
-            delay = self._reconnect_delay
-            self._reconnect_delay = min(delay * 2, _CONTROL_RECONNECT_MAX_DELAY)
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._reconnect_wakeup.wait(), delay)
+        try:
+            while not self._unloading:
+                self._reconnect_wakeup.clear()
+                self._connection_idle.clear()
+                retry = await self._connect_control_services()
+                if self._reconnect_wakeup.is_set():
+                    # a channel dropped during this pass
+                    continue
+                if not retry:
+                    return
+                delay = self._reconnect_delay
+                self._reconnect_delay = min(delay * 2, _CONTROL_RECONNECT_MAX_DELAY)
+                self._connection_idle.set()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._reconnect_wakeup.wait(), delay)
+        finally:
+            # a forced reconnect replaced this loop, and the pass of its successor still runs
+            if self._connection_task is asyncio.current_task():
+                self._connection_idle.set()
 
     async def _connect_control_services(self) -> bool:
         """Connect Companion, MRP and a speaker of the home theater set independently."""
@@ -1405,22 +1421,17 @@ class AirPlayControlPlayer(AirPlayPlayer):
             DeviceState.Seeking: PlaybackState.PLAYING,
             DeviceState.Paused: PlaybackState.PAUSED,
         }.get(playing.device_state, PlaybackState.IDLE)
-        # Loading only means "about to play" while playback is already going on
-        # (buffering between tracks). HomePods can get stuck in a perpetual
-        # Loading state carrying the cached metadata of a long-dead session, so
-        # a Loading snapshot on a player that is not already playing must map
-        # to idle (matching Home Assistant's apple_tv handling), not playing.
-        if (
-            playing.device_state == DeviceState.Loading
-            and self._attr_playback_state == PlaybackState.PLAYING
-        ):
-            playback_state = PlaybackState.PLAYING
         # Many tvOS apps (e.g. Netflix) report Idle rather than Paused when
         # paused. While the same app stays the active source, keep it paused
         # instead of going idle so transport controls resume the app itself
         # rather than falling back to the Music Assistant queue.
+        # Loading is pyatv's name for an interrupted session, which is no pause: a HomePod
+        # dropped from another sender's session, or holding a long-dead one, stays Loading
+        # with its cached metadata and sends nothing after it. Like Home Assistant's
+        # apple_tv integration, it maps to idle.
         if (
             playback_state == PlaybackState.IDLE
+            and playing.device_state != DeviceState.Loading
             and app is not None
             and self._attr_active_source == app.identifier
         ):

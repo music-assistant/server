@@ -16,6 +16,7 @@ import asyncio
 import re
 import time
 from asyncio import FIRST_COMPLETED
+from collections import deque
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +27,6 @@ from music_assistant_models.enums import ContentType, RepeatMode, StreamType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.constants import LIVE_SOURCE_INPUT_BURST
 from music_assistant.helpers.process import AsyncProcess
 from music_assistant.helpers.pulse_capture import (
     CAPTURE_CHANNELS,
@@ -53,6 +53,7 @@ from music_assistant.providers.spotify_connect.models import (
 from .prefs import write_audio_prefs
 from .runtime import (
     EXIT_CODE_BUILD_EXPIRED,
+    KNOWN_ENGINE_MESSAGES,
     BuildExpiredError,
     SoloistAuthState,
     SoloistBinaryManager,
@@ -72,6 +73,7 @@ from .runtime import (
 if TYPE_CHECKING:
     import logging
 
+    from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.pulse_capture import PulseCaptureServer
     from music_assistant.mass import MusicAssistant
     from music_assistant.providers.spotify_connect.models import (
@@ -116,6 +118,9 @@ GENERATION_WATCH_INTERVAL_S: Final = 5
 # How long play() waits for the session state the activation brought over; a session playing
 # on another device takes about a second to move.
 ACTIVATION_STATE_TIMEOUT_S: Final = 3.0
+
+# how many of the daemon's last exit codes the diagnostics show
+DIAGNOSTICS_EXIT_CODES: Final = 5
 
 # item uri prefixes Spotify never serves losslessly, whatever the tier is set to.
 _SPOKEN_URI_PREFIXES: Final = ("spotify:episode:", "spotify:chapter:")
@@ -224,6 +229,14 @@ class SoloistBackend(SpotifyConnectBackend):
         self._watcher_task: asyncio.Task[None] | None = None
         self._proc: AsyncProcess | None = None
         self._restart_error_count = 0
+        # every daemon spawned, and how the last ones exited
+        self._spawn_count = 0
+        self._exit_codes: deque[int] = deque(maxlen=DIAGNOSTICS_EXIT_CODES)
+        # what the running daemon reported last, None until it does
+        self._logged_in: bool | None = None
+        self._last_status: str | None = None
+        # the known engine messages that appeared, in order
+        self._engine_messages: list[str] = []
         # set when a daemon close is intentional (sink replaced), so the
         # supervisor respawns immediately instead of counting a failure
         self._respawn_requested: bool = False
@@ -241,6 +254,8 @@ class SoloistBackend(SpotifyConnectBackend):
         self._device_active: bool | None = None
         # the device became active and no snapshot has reported the session's position since
         self._session_position_pending: bool = False
+        # a playback_changed announced the next position_sync
+        self._position_announced: bool = False
         # the activation play() runs, shared by a play() made while it is still under way
         self._activation: asyncio.Task[SoloistPlaybackState | None] | None = None
         # resolved with the first session state reported after play() activated this device
@@ -366,9 +381,8 @@ class SoloistBackend(SpotifyConnectBackend):
         read here — (re)creation is owned by the daemon supervisor and the
         generation watcher.
 
-        ffmpeg reads the FIFO directly and is the single pacing owner:
-        ``-readrate 1`` paces the read to realtime with a small initial burst
-        as jitter headroom — nothing else may sleep-pace this audio path.
+        The streams controller reads the FIFO at playback speed, as the provider's
+        stream details set ``needs_pacing``; nothing else may pace this audio path.
 
         :raises AudioError: No usable capture sink is currently available.
         """
@@ -376,16 +390,7 @@ class SoloistBackend(SpotifyConnectBackend):
         server = self._server
         if sink is None or server is None or self._sink_generation != server.generation:
             raise AudioError("Spotify Connect capture sink is not available")
-        return BackendStreamSource(
-            stream_type=StreamType.NAMED_PIPE,
-            path=str(sink.fifo_path),
-            extra_input_args=[
-                "-readrate",
-                "1",
-                "-readrate_initial_burst",
-                str(LIVE_SOURCE_INPUT_BURST),
-            ],
-        )
+        return BackendStreamSource(stream_type=StreamType.NAMED_PIPE, path=str(sink.fifo_path))
 
     async def discard_unread_audio(self) -> None:
         """Empty the capture sink's FIFO of the audio left from before this stream."""
@@ -549,6 +554,18 @@ class SoloistBackend(SpotifyConnectBackend):
         assert self._client is not None
         await self._client.get_queue(limit)
 
+    def get_diagnostics(self) -> dict[str, SerializableType]:
+        """Return the daemon's state for diagnostics (no names, uris or engine output)."""
+        return {
+            "running": self._proc is not None and self._proc.returncode is None,
+            "restarts": max(0, self._spawn_count - 1),
+            "last_exit_codes": list(self._exit_codes),
+            "logged_in": self._logged_in,
+            "active_device": self._device_active,
+            "last_status": self._last_status,
+            "engine_messages": list(self._engine_messages),
+        }
+
     async def _activate(self) -> SoloistPlaybackState | None:
         """Make this device the active one; return the session state it took over, if reported."""
         # a renderer can reopen its stream while playback is still being acquired
@@ -709,6 +726,9 @@ class SoloistBackend(SpotifyConnectBackend):
                     env=server.child_env(sink.sink_name),
                 )
                 await proc.start()
+                self._spawn_count += 1
+                self._logged_in = None
+                self._last_status = None
                 self.logger.info("Started Spotify Connect background daemon [%s]", self.name)
                 await self._reset_volume_state(sink)
                 await self._await_daemon_exit(proc)
@@ -720,6 +740,10 @@ class SoloistBackend(SpotifyConnectBackend):
                 if proc:
                     await proc.close()
                     returncode = proc.returncode
+                    if returncode is not None and not (
+                        self._stop_called or self._respawn_requested
+                    ):
+                        self._exit_codes.append(returncode)
                 # The daemon — and thus the Spotify session — is gone. Tell the
                 # provider so a dead/restarting daemon isn't treated as active and
                 # controllable; a fresh 'active' event re-establishes it on reconnect.
@@ -810,6 +834,11 @@ class SoloistBackend(SpotifyConnectBackend):
             # the third-party binary's own output may echo argv (which carries
             # the api key), so redact it before logging
             text = line.replace(self._api_key, "<redacted>") if self._api_key else line
+            self._engine_messages.extend(
+                message
+                for message in KNOWN_ENGINE_MESSAGES
+                if message in text and message not in self._engine_messages
+            )
             self.logger.debug("[%s] %s", self.name, text)
 
     async def _reset_volume_state(self, sink: PipeSink) -> None:
@@ -918,6 +947,8 @@ class SoloistBackend(SpotifyConnectBackend):
         # from a previous run, so the reset cannot happen on wait_until_ready.)
         self._restart_error_count = 0
         data = event.data
+        if isinstance(data, SoloistAuthState):
+            self._logged_in = data.logged_in
         if (active := _reported_active(data)) is not None:
             became_active = active and self._device_active is not True
             self._device_active = active
@@ -940,6 +971,8 @@ class SoloistBackend(SpotifyConnectBackend):
             self._cache_uris(context=getattr(data, "context", None))
             await self._event_callback(self._make_event(BackendEventType.OTHER))
             return
+        if isinstance(data, SoloistPlaybackState):
+            self._last_status = data.status
         if isinstance(event.data, SoloistVolumeChanged):
             await self._handle_volume_changed(event.data.volume)
             return
@@ -1061,13 +1094,20 @@ class SoloistBackend(SpotifyConnectBackend):
         if isinstance(data, SoloistPlaybackState):
             # covers both the playback_state snapshot and the playback_changed delta
             self._cache_uris(track=data.item, context=data.context)
+            if event.type == "playback_changed":
+                self._position_announced = True
             return self._make_event(_STATUS_EVENTS.get(data.status, BackendEventType.OTHER))
         if isinstance(data, SoloistTrackChanged) and data.item is not None:
             self._cache_uris(track=data.item)
             return self._make_event(BackendEventType.METADATA, metadata=_entity_metadata(data.item))
         if isinstance(data, SoloistPositionSync):
+            # a seek changes the playback state first; a position sent on its own corrects an
+            # earlier one, such as a track a Spotify Mix transition started seconds in
+            announced, self._position_announced = self._position_announced, False
             return self._make_event(
-                BackendEventType.POSITION, position=data.position.position_ms / 1000
+                BackendEventType.POSITION,
+                position=data.position.position_ms / 1000,
+                correction=not announced,
             )
         if isinstance(data, SoloistErrorMessage):
             return self._make_event(BackendEventType.ERROR, error=data.message)

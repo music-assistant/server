@@ -165,18 +165,21 @@ keeps its new delay, because that value was computed to replace exactly the one
 the restore would put back. Only members left unmeasured, or whose write failed,
 go back to what they had.
 
-Two things can keep a delay from going back to a speaker, and neither leaves it at
-zero:
+Two things can keep a delay from going back to a speaker:
 
 - **The speaker is not there.** It dropped off mid-session, or its client no longer
   accepts a delay. The delay goes into what is stored of its Sendspin output
-  (`store_player_static_delay`), which is what the client is given when it
-  registers again. Nothing is stored of a browser tab or an app that has gone, and
-  that one lost the zero along with everything else.
+  (`store_player_static_delay`), which a bridge is given when it registers again.
+  A Sendspin client of its own keeps its own delay, and Music Assistant takes the one
+  it reports when it registers, so a speaker that was away comes back at the zero.
+  Its delay is logged by value for the user to set by hand. Nothing is stored of a
+  browser tab or an app that has gone, and that one lost the zero along with
+  everything else.
 - **The server went down.** The zero is stored with the speaker, and the delay it
   replaced would only be in memory. So every delay a session still owes is
   stored among the values of the provider, before the zero is written and at once rather
-  than with the next save of the config, and puts them back when it loads.
+  than with the next save of the config, and puts them back when it loads. A speaker
+  that is not connected yet gets it as one that is not there does.
 
 A delay that still could not be put back is logged by value for the user to set by
 hand, as is a speaker left muted or at volume zero because it was away when the

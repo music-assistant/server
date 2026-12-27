@@ -136,7 +136,7 @@
     },
     "default_enqueue_order_artist": {
       "label": "Order to play an artist in",
-      "description": "With an album order, an artist plays its albums in your library, each as it plays on its own. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
+      "description": "With an album order, an artist plays its albums in your library one after the other. Singles are left out. Top tracks, or an artist without albums in your library, play shuffled tracks.",
       "options": {
         "shuffled_tracks": "Shuffled tracks",
         "random_albums": "Albums in random order, each album in track order",
@@ -144,7 +144,7 @@
       }
     },
     "default_enqueue_select_album": {
-      "label": "Tracks to play for an album",
+      "label": "Tracks to play for an in-library album",
       "options": {
         "library_tracks": "Only tracks in your library",
         "all_tracks": "All tracks of the album"
@@ -213,6 +213,7 @@
   },
   "errors": {
     "play_request_timeout": "Loading what you asked to play took longer than {0} seconds and was cancelled.",
+    "no_library_tracks_in_album": "None of this album's tracks are in your library, check your settings.",
     "player_queue_empty": "The queue of {0} is empty.",
     "queue_not_active": "{0} is not playing from its queue.",
     "player_cannot_play_audio": "{0} can not play audio.",

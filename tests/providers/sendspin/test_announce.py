@@ -178,8 +178,7 @@ def _make_player(
     player.player.volume_level = volume_level
     player.player.volume_control = "native"
     # the volume of the player is that of its Sendspin client
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = player
+    player.player.output_owns_volume = MagicMock(return_value=True)
     player.player.attached_protocols = {name: player}
     player.player.logger = player.logger
     player.session_players = MagicMock(return_value=[player])
@@ -1019,7 +1018,7 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     player = _make_player(
         "solo", session, mass, _provider(), volume_level=20, output_delay_us=5_000_000
     )
-    player.player.volume_control_for_output = MagicMock(return_value="media_player.amplifier")
+    player.player.output_owns_volume = MagicMock(return_value=False)
     events = _record_timeline(monkeypatch, mass)
 
     await announce.play_announcement(player, _announcement(), 50)
@@ -1039,7 +1038,3 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
     mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
     assert mixed[0] == pytest.approx(0.5 * 10 ** (ANNOUNCEMENT_DUCK_DB / 20) + 0.25, abs=1e-6)
-    # neither does the native volume of a device this client is only an output of
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = MagicMock()
-    assert announce._volume_gain(player, 50) == 1.0
