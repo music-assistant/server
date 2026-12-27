@@ -2087,7 +2087,8 @@ class SonosPlayer(PlayerProtocol):
                     name="External source" if source_id == SOURCE_EXTERNAL else source_id,
                     passive=True,
                     # the speaker reports the action for its current state only
-                    can_play_pause=actions.get("canPlay", False) or actions.get("canPause", False),
+                    can_play_pause=active_group.playback_actions.can_play
+                    or active_group.playback_actions.can_pause,
                     can_seek=actions.get("canSeek", False),
                     # one flag for both buttons: kept while either direction works, as the
                     # speaker offers no previous on the first track and no next on the last
