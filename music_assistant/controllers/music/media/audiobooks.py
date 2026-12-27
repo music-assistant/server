@@ -712,9 +712,12 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             }
             # a started book that was finished in another app is a play, also when the sync
             # sees it before the provider reports it. Without a time from the provider,
-            # it can be an old finish of a book that was started again.
+            # it can be an old finish of a book that was started again. Providers also list
+            # books nobody started, at the beginning.
             if (
                 provider_point.timestamp is not None
+                and cur_entry
+                and cur_entry["seconds_played"]
                 and await self.mass.music._record_completed_play(
                     {**progress, "artists": None, "queue_id": None, "user_initiated": False},
                     int(media_item.duration) or None,
