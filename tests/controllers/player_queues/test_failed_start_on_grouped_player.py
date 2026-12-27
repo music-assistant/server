@@ -67,6 +67,10 @@ from tests.common import (
     grouping_player_controller,
 )
 
+# on the virtual clock the wait budget of a start (see _setup) runs out only while the loop
+# waits, however slow the runner
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 INSTANCE = "svc--one"
 PCM = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
 KINDS = ["synced", "dynamic", "static"]
