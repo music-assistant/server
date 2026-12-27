@@ -92,7 +92,7 @@ async def test_search_matches_station_names(provider: FipProvider) -> None:
 
 
 async def test_browse_lists_all_fourteen_stations(provider: FipProvider) -> None:
-    """Browsing lists FIP and its twelve webradios."""
+    """Browsing lists FIP and its fourteen webradios."""
     items = await provider.browse("fip://")
     assert len(items) == 14
     assert items[0].name == "FIP"
