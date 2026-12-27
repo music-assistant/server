@@ -187,7 +187,8 @@ The modules, by concern:
 - [merging.py](merging.py): merging two players, and taking a protocol off its player.
 - [state_updates.py](state_updates.py): publishing the state of a player, acting on its changes,
   and polling.
-- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does.
+- [config_changes.py](config_changes.py): what a changed player, protocol or DSP config does,
+  and the playback quirks a user tries on a protocol until the server restarts.
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
   renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live
@@ -318,6 +319,12 @@ while that protocol is away. It waits, however long that takes, while there is n
 that player has a protocol of the same domain already: attached, or away and not switched off by
 the user. Once that one is removed or switched off, it attaches.
 
+It never holds the place of its domain against a protocol that does not ride on another one, such as
+the Sendspin client a device runs itself next to a Sendspin bridge on its AirPlay receiver. When that
+one attaches to the player, the protocol that rides is detached first and waits like above, so the
+player never has both attached. Its record stays, with its settings, and is never taken over as an
+earlier id of the device.
+
 An audio protocol that matches no player and has no globally administered MAC address yet waits up
 to 15 seconds for identifiers that tie it to other protocols of its device; it attaches as soon as
 one arrives or another protocol creates the player of its device, and gets a player of its own when
@@ -387,7 +394,8 @@ which is detached to move: one that leaves its stream when it is detached, as Ai
 silent until it joins the playback again, at the latest when the group or the player is started
 again. The attach rules decide whether two players can be one: not when
 both have a protocol that stands for the device and neither ranks above the other, or both have a
-protocol of the same domain, when a strong
+protocol of the same domain (one that rides on another protocol does not count against one that does
+not: it waits on the merged player), when a strong
 identifier of one rules the other out, and never for a group or a player that only exists while
 connected. What is stored changes in one step, right after that check, and is saved before
 anything else of the player that goes is deleted, so after a crash either both players are as
@@ -538,7 +546,8 @@ that is published, the controller ([state_updates.py](state_updates.py)):
 1. schedules the update of the queue of the player;
 2. runs its reactions: the palette of what it plays, the DSP of a leader whose members changed,
    membership cleanup and an external power off when availability, reachability or power changed,
-   the idle power off count, the volume limits, a check for a source takeover;
+   the idle power off count, the volume limits, telling a live source the new volume of its group,
+   a check for a source takeover;
 3. calls the internal subscribers (`subscribe_player_state_update`);
 4. emits the events;
 5. forwards the change to the related players: the members of a group or sync leader, the groups
@@ -567,8 +576,10 @@ The queue of a player lives as long as the player object. It is created and rest
 saved queue right after `PLAYER_ADDED`, so a subscriber of that event can not count on the queue
 yet; `QUEUE_ADDED` tells when it can. The id of the queue is known earlier: the player gets it
 before its first state is calculated. When the protocol that rendered the audio of the player is
-detached, the queue releases its audio and pending work and keeps its items and position. It goes
-with the player object, and its saved state when the player is removed (not when it is disabled).
+detached, the queue releases its audio and pending work and keeps its items and position. It keeps
+its audio as well when the provider unloads while the device still has a request open for the stream
+of the queue. The queue goes with the player object, and its saved state when the player is removed
+(not when it is disabled).
 
 ## Commands, Outputs, Volume and Power
 
@@ -630,6 +641,9 @@ the own protocol back in reach ends that; the own protocol's level counts again 
 The group volume of a group player or sync leader is set on its powered members together, keeping
 their balance. It has a lock purpose of its own, so it runs next to the volume commands of the
 members.
+
+A live source that plays on a group player, such as Spotify Connect, is told the group volume, also
+when that changed because of a single member, whether by a command or on the device itself.
 
 ### Power
 
@@ -742,10 +756,10 @@ group player (or the leader), not to each member.
 
 A group player does not play, for a next, a previous, a seek or a skip, when its queue does not
 read as playing at the moment the command arrives (`PlayerQueue.state`). A next and a previous
-still return at once: the move to the other item, which they put off for a second, waits for the
+still return at once: the start of the other item, which they leave to a task, waits for the
 members. Further presses meanwhile join that wait, so the group starts once, with the last item,
 and a wait that is called off ends that move without an error. A start that arrives before that
-move has played takes its place (`_drop_pending_step` of the queue controller): the move is dropped
+move has played takes its place (`_in_place_of_step` of the queue controller): the move is dropped
 while its wait goes on, and the start waits for the same members.
 
 A member that no protocol reaches after its start-up time, or whose control fails to switch it on,
@@ -854,12 +868,21 @@ members play it through protocols of one provider, the first one in the order th
 prefers that all of them can start it in step through, also when the own protocol of a member
 would play an announcement on the member itself.
 
+While a group plays nothing, its members can play music of their own, alone or in another group.
+An announcement that the group plays as media stops each of those members for the clip and gives it
+back what it played afterwards. A member steps out of another group, or off its sync leader, when
+that plays on without it. A group that can not (the clip takes its leader or all that play it)
+stops for the clip, and plays on as a whole. The announced group is stopped before anything is
+restored, as it would hold its members for a while after the clip. The server does this by itself:
+a user who sends an announcement to a group needs no access to its members.
+
 An announcement holds the player (and its group) for as long as it plays. One that plays in place
 (natively and lined up with other players, see `AnnouncementFeature.COORDINATES_START`) leaves the
 player in its group and holds that player alone, so announcements to several members of one group
 play at the same time. A player whose music stops for an announcement played as media stays
 published as playing, with its queue at the position the music stopped at, until the music plays
-again.
+again. A member that is stopped for an announcement to its idle group is the exception: it shows as
+stopped, and plays along with the group during the clip. Its queue does stay at that position.
 
 Play, pause, play/pause, next and previous commands received during an announcement on the player
 or its playback owner are discarded rather than waiting to act on the music afterwards. The task
@@ -989,29 +1012,39 @@ A sync leader that leaves its own group while it plays its own queue hands the g
 when that queue plays or is paused, and also when it is idle if the leader is taken out on request
 (unchecked in the member list of the group, which reaches the server as `players/cmd/set_members`).
 Members taken out in the same change leave the leader as well, after the hand-over.
-Of the members left that can be played to, the new leader is the first that renders audio and can
-play on the protocol the group plays on, else the first that renders audio. It takes a queue with
+Unless the protocol's devices pick it (below), the new leader is, of the members left that can be
+played to, the first that renders audio and can play on the protocol the group plays on, else the
+first that renders audio. It takes a queue with
 items over (a stopped one stays stopped at its position), the other members join it, and it plays
-on when the music was playing. With an empty queue nothing moves: the new leader is released from
-the old leader's group, keeps its own queue, and the other members join it. Without such a member,
-or with an idle queue when the leader leaves in another way (ungrouped, powered off, reporting
-itself off, taken by an external source), the group dissolves and the leader stops. How a sync
-group replaces a leader it loses is in
+on when the music was playing and was not paused or stopped by then. With an empty queue nothing
+moves: the new leader is released from the old leader's group, keeps its own queue, and the other
+members join it. Without such a member, or with an idle queue when the leader leaves in another
+way (ungrouped, powered off, reporting itself off, taken by an external source), the group
+dissolves and the leader stops. How a sync group replaces a leader it loses is in
 [providers/sync_group/README.md](../../providers/sync_group/README.md).
 
-A playing queue reaches the new leader in one of two ways. When the new leader can lead the
-session on (`_session_to_hand_over`), the leader steps out of the session and nothing stops: the
-queue moves to the new leader while it plays (`move_playing_queue`), in the same playback session,
-and the new leader takes the other members over. That needs a protocol that hands its session over
+A playing queue reaches the new leader in one of three ways. On a protocol that moves the leader's
+own queue itself (`hands_over_own_queue`, Sonos), with a session that holds exactly the members that
+stay and a queue that is not about to start another item, Music Assistant picks no new leader: the
+leader steps out of its group (`set_members` with only its own id to remove), its devices pick the
+member that leads on, and the protocol moves the queue to that member's player while it plays
+(`move_playing_queue`) before the call returns. Nothing
+is regrouped, and a power off that follows finds the leader with the emptied queue. When the call
+returns with the queue still on the leader, the elected member takes it over as above;
+when it fails, the command fails. When the new leader can lead the session on
+(`_session_to_hand_over`), the leader steps out of the session and nothing stops: the queue moves to
+the new leader while it plays (`move_playing_queue`), in the same playback session, and the new
+leader takes the other members over. That needs a protocol that hands its session over
 (`can_hand_over_session`), a queue that plays the session as one stream (in flow mode, or a radio
 station or live source on a protocol that is handed no next item), a session that holds exactly the
 members that stay, each on the session's protocol and able to play on it, a new leader that can play
 that stream as it is (on a protocol without `MULTI_DEVICE_DSP`: no DSP or room correction of its own
-and the same output channels) and no overlay on the leader's queue or the new leader's. The check
-and the steps run under the playback locks of the leader and of every member that stays. When the
-step-out fails, the queue stays with the leader; when the take-over fails, it stays with the new
-leader. Either way both queues follow what their players report from then on. In every other case
-the leader stops and the new leader starts the queue again where it was, with a short gap.
+and the same output channels) and no overlay on the leader's queue or the new leader's. Both ways
+of stepping out, with the check before them, run under the playback locks of the leader and of
+every member that stays. When the step-out of a session fails, the queue stays with the leader; when
+the take-over fails, it stays with the new leader. Either way both queues follow what their players
+report from then on. In every other case the leader stops and the new leader takes the queue over as
+above, with a short gap when it plays on.
 
 ## Locking
 
@@ -1034,7 +1067,7 @@ calls off a registration of it that still waits for the lock.
 
 ### Lock Ordering
 
-Three rules keep two commands from waiting for each other. Check a new lock acquisition against
+Four rules keep two commands from waiting for each other. Check a new lock acquisition against
 them; the cases below are where the code applies them.
 
 1. **The owner before the player.** A group player locks its members from under its own lock
@@ -1055,6 +1088,10 @@ them; the cases below are where the code applies them.
    command on a group player holds that player's volume lock and goes on as the group command,
    which locks each member the same way. Group volume is a purpose of its own because a sync
    leader is a member of its own group.
+4. **The announcement before the playback.** An announcement that does not play in place first
+   takes the announcement lock of its player and of each of its members, in the order of their ids,
+   and only then a playback lock. Announcements that share a speaker so play after each other, and
+   the next one finds the speakers as they were before the first. No other command takes this lock.
 
 A command that locks a member and only then reaches the group, such as a power off that detaches
 the player from its group, takes the group's lock up front.
@@ -1076,6 +1113,11 @@ A command holds the lock of the player it works on, and of no player it only pas
 - An announcement that plays in place leaves the player in its group and holds the player's lock
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
+- An announcement that a group plays as media holds, besides the lock of that group, the lock of each
+  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
+  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
+  of a member that plays something of its own is taken under these, while it is stopped and while it
+  is restored.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
@@ -1095,10 +1137,11 @@ A command holds the lock of the player it works on, and of no player it only pas
   on), does not take the lock of the players it takes, so a player that a transfer holds can still
   get another owner. The transfer then starts the target once it let go of both players, as a
   play action of its own, which takes the new owner's lock first.
-- The hand-over of a sync leader's group to a new leader takes no lock of its own. It runs
-  under the locks its caller holds (a member change on the old leader, such as its ungroup, holds
-  that leader's); a queue move inside it holds both leaders while it moves the queue, and the
-  regroup and the resume take their own locks, so a play action can come between them.
+- The hand-over of a sync leader's group to a new leader runs under the locks its caller holds
+  (a member change on the old leader, such as its ungroup, holds that leader's). A leader that
+  steps out of its group or its session does so under the playback locks of itself and of every
+  member that stays. When the queue starts again on a new leader, its move holds both leaders,
+  and the regroup and the resume take their own locks, so a play action can come between them.
 
 Either way the command never holds a player's lock while it waits for the lock of that player's
 owner:
@@ -1208,8 +1251,16 @@ example.
    rates and bit depths of a `PlayableFormat` hold for every channel count it lists, so a layout
    with other limits gets an entry of its own. The output channels setting of the protocol then
    offers 5.1 or 7.1, and a stream in that layout arrives in the order FL FR FC LFE BL BR, in
-   7.1 followed by SL SR. A protocol that syncs players itself always gets stereo (see
-   [Multi-channel Streams](../streams/README.md#multi-channel-streams)).
+   7.1 followed by SL SR. A stream starts in that layout only while the player of the protocol
+   plays alone: while it leads other players or plays along with one, a stream that starts is
+   stereo (see [Multi-channel Streams](../streams/README.md#multi-channel-streams)). A change
+   of width alone asks nothing of the protocol: the stream that plays keeps its layout, and
+   the next one it is given has the layout the members give by then. That next one can be the
+   restart a change of members brings a player with DSP on a protocol without
+   `MULTI_DEVICE_DSP`. A protocol that pulls raw PCM (`StreamsController.get_stream()`) and
+   converts it for each of its players itself overrides `pull_channel_count()` with the channel
+   count it asks for in each pull, so the audio of an item is kept ready in that count and two
+   items are mixed only when both are pulled in the same one.
 9. Leave the power of other players to the controller (see [Power](#power)). Whether another
    player takes part in what a protocol does (a member of its group, the target of a handover) is
    the `available` that player published. A player that is off or starting up at a power control

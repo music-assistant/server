@@ -315,6 +315,17 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         async for item in self.library.get_playlists():
             yield item
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        """
+        if media_type == MediaType.PLAYLIST:
+            # the tracks of a playlist change while the listing stays the same
+            return None
+        return await self.library.get_sync_marker(media_type)
+
     async def library_add(self, item: MediaItemType) -> bool:
         """Add item to library."""
         return await self.library.add_item(item)
@@ -472,6 +483,16 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
             persistent=True,
             expiration=TRACK_REDIRECT_EXPIRATION,
         )
+        if self._stale_mapping_in_library(lib_track, item_id):
+            # the user collection keeps storing the track under the stale id
+            await self.mass.cache.set(
+                key=live_id,
+                data=item_id,
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
+                persistent=True,
+                expiration=TRACK_REDIRECT_EXPIRATION,
+            )
 
         self.mass.create_task(
             self._heal_track_mapping(lib_track.item_id, item_id, live_id),
@@ -536,6 +557,12 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                 return
 
             await self.mass.music.tracks.add_provider_mappings(db_item_id, [new_mapping])
+            # read after the add: a membership a running sync just took away stays away
+            lib_track = await self.mass.music.tracks.get_library_item(db_item_id)
+            if self._stale_mapping_in_library(lib_track, stale_id):
+                await self.mass.music.tracks.update_provider_mapping(
+                    db_item_id, self.instance_id, new_mapping.item_id, in_library=True
+                )
             await self.mass.music.tracks.remove_provider_mapping(
                 db_item_id, self.instance_id, stale_id
             )
@@ -547,3 +574,10 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                 live_id,
                 err,
             )
+
+    def _stale_mapping_in_library(self, lib_track: Track, stale_id: str) -> bool:
+        """Return whether a library track is in the user's library through a stale Tidal id."""
+        return any(
+            m.in_library and m.provider_instance == self.instance_id and m.item_id == stale_id
+            for m in lib_track.provider_mappings
+        )

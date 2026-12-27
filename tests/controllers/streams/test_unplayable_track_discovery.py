@@ -64,9 +64,11 @@ from tests.controllers.streams.stream_slot_rig import source as slot_source
 QUEUE_ID = "q1"
 IHEART = "iheartradio--free"
 SPOTIFY = "spotify--ogg"
+MUSICME = "musicme--own"
 LIBRARY_ID = "42"
 IHEART_ID = "catalog-1"
 SPOTIFY_ID = "spotify-1"
+MUSICME_ID = "musicme-1"
 LINKED_ID = "3n3Ppam7vgaVa1iaRUc9Lp"
 
 OGG = AudioFormat(content_type=ContentType.OGG, bit_rate=320)
@@ -176,6 +178,38 @@ def _spotify_mapping() -> ProviderMapping:
     )
 
 
+def _musicme_mapping(*, available: bool = True) -> ProviderMapping:
+    """
+    Build the copy of the track found on MusicMe.
+
+    :param available: Whether the service gives the copy as playable.
+    """
+    return ProviderMapping(
+        item_id=MUSICME_ID,
+        provider_domain="musicme",
+        provider_instance=MUSICME,
+        available=available,
+    )
+
+
+def _matches(found: dict[str, list[ProviderMapping]]) -> AsyncMock:
+    """
+    Build a match search that finds the given copies.
+
+    :param found: The copies found per provider instance, none for any other.
+    """
+
+    async def _match(_track: Track, provider: MagicMock, **_kwargs: Any) -> list[ProviderMapping]:
+        return list(found.get(provider.instance_id, []))
+
+    return AsyncMock(side_effect=_match)
+
+
+def _searched(mass: MagicMock) -> list[str]:
+    """Return the provider instances searched for a match, in order."""
+    return [call.args[1].instance_id for call in mass.music.tracks.match_provider.await_args_list]
+
+
 def _queue_item(*, provider: str = IHEART, available: bool = False) -> QueueItem:
     """
     Build a queue item of a track with a single copy on iHeartRadio.
@@ -231,6 +265,53 @@ async def test_an_unplayable_track_plays_from_a_copy_the_strict_match_found() ->
     assert search.kwargs["strict"] is True
     # any copy will do, so the search stops at the first match
     assert search.kwargs["first_match_only"] is True
+
+
+async def test_a_service_with_only_an_unplayable_match_leaves_the_search_to_the_next() -> None:
+    """A match that can not be played does not end the search, and counts as a miss."""
+    mass = _mass([_provider(IHEART), _provider(MUSICME), _provider(SPOTIFY)])
+    mass.music.tracks.match_provider = _matches(
+        {MUSICME: [_musicme_mapping(available=False)], SPOTIFY: [_spotify_mapping()]}
+    )
+    audio = StreamsAudio(mass)
+
+    streamdetails = await audio.get_stream_details(_queue_item())
+    await _background_tasks()
+
+    assert (streamdetails.provider, streamdetails.item_id) == (SPOTIFY, SPOTIFY_ID)
+    assert _searched(mass) == [MUSICME, SPOTIFY]
+    assert mass.music.tracks.store_found_copies.await_args.args[1] == [_spotify_mapping()]
+    track_uri = f"{IHEART}://track/{IHEART_ID}"
+    assert mass.cache.stored == {(f"{track_uri}/{MUSICME}", CACHE_CATEGORY_NO_TRACK_MATCH): True}
+
+
+async def test_a_playable_match_ends_the_search_at_the_first_service() -> None:
+    """The next service is not asked once a service has a copy that plays."""
+    mass = _mass([_provider(IHEART), _provider(MUSICME), _provider(SPOTIFY)])
+    mass.music.tracks.match_provider = _matches(
+        {MUSICME: [_musicme_mapping()], SPOTIFY: [_spotify_mapping()]}
+    )
+    audio = StreamsAudio(mass)
+
+    streamdetails = await audio.get_stream_details(_queue_item())
+
+    assert (streamdetails.provider, streamdetails.item_id) == (MUSICME, MUSICME_ID)
+    assert _searched(mass) == [MUSICME]
+
+
+async def test_a_track_no_service_can_play_fails_and_is_not_searched_again() -> None:
+    """Without a playable match anywhere the track does not play, and a replay does not search."""
+    mass = _mass([_provider(IHEART), _provider(MUSICME), _provider(SPOTIFY)])
+    mass.music.tracks.match_provider = _matches({MUSICME: [_musicme_mapping(available=False)]})
+    audio = StreamsAudio(mass)
+
+    for _ in range(2):
+        with pytest.raises(MediaNotFoundError):
+            await audio.get_stream_details(_queue_item())
+        await _background_tasks()
+
+    assert _searched(mass) == [MUSICME, SPOTIFY]
+    mass.music.tracks.store_found_copies.assert_not_awaited()
 
 
 async def test_a_track_whose_source_is_unreachable_is_not_searched() -> None:

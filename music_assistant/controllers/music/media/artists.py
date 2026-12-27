@@ -79,12 +79,10 @@ from music_assistant.helpers.compare import (
     compare_external_ids,
     compare_strings,
     compare_track,
-    match_ranked_tracks,
 )
 from music_assistant.helpers.database import UNSET
 from music_assistant.helpers.external_ids import (
     external_item_id,
-    normalize_external_id,
     normalize_external_ids,
 )
 from music_assistant.helpers.json import serialize_to_json
@@ -94,13 +92,13 @@ from music_assistant.helpers.uri import canonical_mapping_url
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
     MusicProvider,
+    describe_sync_error,
     provider_fetch_log_level,
 )
 from music_assistant.providers.musicbrainz.constants import (
     MUSICBRAINZ_WEB_URL,
     REVERSE_URL_DOMAINS,
 )
-from music_assistant.providers.musicbrainz.listenbrainz import ListenBrainzClient
 
 from .base import MediaControllerBase
 
@@ -110,7 +108,6 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models.media_capabilities import MusicDiscoveryMixin
     from music_assistant.providers.musicbrainz import MusicbrainzProvider, MusicBrainzReleaseGroup
-    from music_assistant.providers.musicbrainz.listenbrainz import TopRecording
     from music_assistant.providers.musicbrainz.models import MusicBrainzReleaseLinks
 
 
@@ -132,7 +129,6 @@ class ArtistsController(MediaControllerBase[Artist]):
         # later in the scan never gets one, and dropped with the object, so the next add asks
         # again (through the MusicBrainz cache)
         self._match_lookups: dict[int, _ArtistLookups] = {}
-        self._listenbrainz = ListenBrainzClient(mass)
         # register (extra) api handlers
         api_base = self.api_base
         self.mass.register_api_command(
@@ -1259,12 +1255,10 @@ class ArtistsController(MediaControllerBase[Artist]):
         Return the top tracks for an in-library artist, aggregated across its providers.
 
         The result combines (and deduplicates, preserving order) the top tracks from the music
-        providers attached to the artist. When those return nothing, the recordings of the
-        artist that are listened to most on ListenBrainz are listed, unless the result is
-        limited to a provider: those the user does not have only when one of the user's music
-        providers can be asked for them. Only without those are the metadata and plugin
-        providers implementing the feature consulted. Empty when no source yields a result,
-        incomplete when a source failed or a provider is not loaded.
+        providers attached to the artist. Only when those return nothing are the metadata and
+        plugin providers implementing the feature consulted, and is the longest of their
+        rankings returned. Empty when no provider yields a result, incomplete when a provider
+        failed or is not loaded.
 
         :param item_id: The library item ID of the artist.
         :param provider_filter: Optional provider instance ID, or IDs, to limit the result to.
@@ -1279,8 +1273,7 @@ class ArtistsController(MediaControllerBase[Artist]):
                 mapping.item_id, mapping.provider_instance
             ),
             lambda prov: prov.get_artist_toptracks(ref_item),
-            # ListenBrainz is none of the providers a filter names
-            None if provider_filter else lambda: self._most_listened_tracks(ref_item),
+            longest_only=True,
         )
         # interleave the providers' rankings by position (zip), deduplicating with the compare
         # helper (which also matches on version/duration)
@@ -1350,7 +1343,7 @@ class ArtistsController(MediaControllerBase[Artist]):
         mappings, unanswered = self._provider_mappings_for_feature(
             ref_item, ProviderFeature.ARTIST_TOPALBUMS, allowed
         )
-        fetches = [
+        fetches: list[Awaitable[list[Album]]] = [
             self.get_provider_artist_topalbums(mapping.item_id, mapping.provider_instance)
             for mapping in mappings
         ]
@@ -1362,20 +1355,9 @@ class ArtistsController(MediaControllerBase[Artist]):
             if allowed is not None and prov.instance_id not in allowed:
                 continue
             fetches.append(cast("MusicDiscoveryMixin", prov).get_artist_topalbums(ref_item))
-        per_provider = await asyncio.gather(*fetches, return_exceptions=True)
-        # drop (and log) any provider that failed so one bad provider can't sink the listing
-        listings: list[list[Album]] = []
-        failed = False
-        for listing in per_provider:
-            if isinstance(listing, BaseException):
-                failed = True
-                self.logger.warning(
-                    "Error fetching top albums for artist %s from a provider",
-                    ref_item.name,
-                    exc_info=listing,
-                )
-                continue
-            listings.append(listing)
+        listings, failed = await self._gather_provider_listings(
+            ref_item, ProviderFeature.ARTIST_TOPALBUMS, fetches
+        )
         # interleave the providers' rankings by position (zip), deduplicating with the compare
         # helper (which also matches on version/duration)
         result: list[Album] = []
@@ -1862,23 +1844,21 @@ class ArtistsController(MediaControllerBase[Artist]):
         allowed: list[str] | None,
         music_fetch: Callable[[ProviderMapping], Awaitable[list[T]]],
         discovery_fetch: Callable[[MusicDiscoveryMixin], Awaitable[list[T]]],
-        fallback_fetch: Callable[[], Awaitable[list[T]]] | None = None,
+        longest_only: bool = False,
     ) -> tuple[list[list[T]], bool]:
         """
         Return the per-provider listings of a feature for an in-library artist.
 
-        The music providers attached to the artist are queried in parallel. When those all
-        answered and returned nothing, the fallback listing is fetched, and only when that is
-        empty too (or failed) the metadata and plugin providers implementing the feature are
-        queried. Providers that fail are logged and left out.
+        The music providers attached to the artist are queried in parallel. Only when those all
+        answered and returned nothing are the metadata and plugin providers implementing the
+        feature queried. Providers that fail are logged and left out.
 
         :param ref_item: The in-library artist.
         :param feature: The feature the listing is for.
         :param allowed: Optional provider instance IDs to limit the providers to.
         :param music_fetch: Fetches the listing for one of the artist's provider mappings.
         :param discovery_fetch: Fetches the listing from a metadata or plugin provider.
-        :param fallback_fetch: Fetches a listing that takes the place of the metadata and
-            plugin providers' when it is not empty.
+        :param longest_only: Return just the longest listing of the metadata and plugin providers.
         :returns: The listings of the providers that answered, and whether they are incomplete:
             a provider failed, or a mapped source is not loaded.
         """
@@ -1890,13 +1870,6 @@ class ArtistsController(MediaControllerBase[Artist]):
             # a music provider that failed (e.g. rate limited) must not turn into more
             # requests against the same services through a metadata provider
             return listings, failed or unanswered
-        fallback_failed = False
-        if fallback_fetch is not None:
-            listings, fallback_failed = await self._gather_provider_listings(
-                ref_item, feature, [fallback_fetch()]
-            )
-            if any(listings):
-                return listings, unanswered
         # a metadata provider such as Last.fm may resolve its items through music-service
         # searches (similar artists), so it is a fallback rather than a parallel source
         listings, failed = await self._gather_provider_listings(
@@ -1910,7 +1883,11 @@ class ArtistsController(MediaControllerBase[Artist]):
                 if allowed is None or prov.instance_id in allowed
             ],
         )
-        return listings, failed or fallback_failed or unanswered
+        if longest_only:
+            # such a provider may leave out what the user does not have, so the same position in
+            # two of their rankings says nothing about how the items compare
+            listings = [max(listings, key=len, default=[])]
+        return listings, failed or unanswered
 
     async def _gather_provider_listings[T](
         self, ref_item: Artist, feature: ProviderFeature, fetches: list[Awaitable[list[T]]]
@@ -1931,10 +1908,11 @@ class ArtistsController(MediaControllerBase[Artist]):
             if isinstance(listing, BaseException):
                 failed = True
                 self.logger.warning(
-                    "Error fetching %s for artist %s from a provider",
+                    "Error fetching %s for artist %s from a provider: %s",
                     feature,
                     ref_item.name,
-                    exc_info=listing,
+                    describe_sync_error(listing),
+                    exc_info=listing if self.logger.isEnabledFor(logging.DEBUG) else None,
                 )
                 continue
             listings.append(listing)
@@ -2557,118 +2535,6 @@ class ArtistsController(MediaControllerBase[Artist]):
         db_artist.provider_mappings.update(new_mappings)
         await self.update_item_in_library(db_artist.item_id, db_artist)
 
-    async def _most_listened_tracks(self, artist: Artist) -> list[Track]:
-        """
-        Return the recordings of an artist that are listened to most on ListenBrainz, as tracks.
-
-        A recording the user has in the library is listed as that library track, and one found
-        on a music provider before as the track stored then, while a copy of it is available.
-        Any other is listed as a track known only by its recording id, which is looked up when
-        it is opened or played, but only when one of the user's music providers can be asked
-        for it. Empty for an artist without a MusicBrainz id, or one ListenBrainz has no list
-        for.
-
-        :param artist: The in-library artist.
-        :raises RetriesExhausted: ListenBrainz rate limited the request.
-        :raises aiohttp.ClientError: ListenBrainz could not be asked, or answered with an error.
-        :raises TimeoutError: ListenBrainz did not answer in time.
-        """
-        if not artist.mbid:
-            return []
-        top = await self._listenbrainz.get_top_recordings(artist.mbid)
-        if not top.recordings:
-            return []
-        artist_mbid = normalize_external_id(ExternalID.MB_ARTIST, artist.mbid)
-        credited = await self.get_library_items_by_external_id_batch(
-            ExternalID.MB_ARTIST,
-            {mbid for recording in top.recordings for mbid in recording.artist_mbids}
-            - {artist_mbid},
-        )
-        artist_mapping = ItemMapping.from_item(artist)
-        external_tracks = {
-            recording.recording_mbid: _external_top_track(recording, artist_mapping, credited)
-            for recording in top.recordings
-        }
-        if top.fetched:
-            # kept for a client that plays one by its uri alone; what it is listed as only
-            # changes with the answer, which is fetched anew once a week
-            await asyncio.gather(
-                *(
-                    self.mass.music.tracks.store_listed_external_item(track)
-                    for track in external_tracks.values()
-                )
-            )
-        found_tracks = await self._library_tracks_of_recordings(artist, top.recordings)
-        # a track found on a music provider before is stored outside the library under its
-        # recording id; once its copies are gone, the recording is listed (and looked up) as
-        # an external track again
-        found_tracks.update(
-            await self.mass.music.tracks.get_library_items_by_external_id_batch(
-                ExternalID.MB_RECORDING,
-                [
-                    recording.recording_mbid
-                    for recording in top.recordings
-                    if recording.recording_mbid not in found_tracks
-                ],
-                in_library_or_available=True,
-            )
-        )
-        if not self.mass.music.tracks.can_look_up_recordings():
-            # a track the user does not have could never be found for them
-            return [
-                found_tracks[recording.recording_mbid]
-                for recording in top.recordings
-                if recording.recording_mbid in found_tracks
-            ]
-        return [
-            found_tracks.get(recording.recording_mbid) or external_tracks[recording.recording_mbid]
-            for recording in top.recordings
-        ]
-
-    async def _library_tracks_of_recordings(
-        self, artist: Artist, recordings: Sequence[TopRecording]
-    ) -> dict[str, Track]:
-        """
-        Return the library tracks on the user's sources that are the given recordings.
-
-        A recording is found by its MusicBrainz id, else by its title among the library tracks
-        of the artist.
-
-        :param artist: The in-library artist the recordings are ranked for.
-        :param recordings: The recordings to find.
-        :returns: The tracks by recording id, for the recordings that were found.
-        """
-        found = await self.mass.music.tracks.get_library_items_by_external_id_batch(
-            ExternalID.MB_RECORDING,
-            {recording.recording_mbid for recording in recordings},
-            in_library_only=True,
-        )
-        unmatched = [recording for recording in recordings if recording.recording_mbid not in found]
-        if not unmatched:
-            return found
-        matched_ids = {track.item_id for track in found.values()}
-        artist_tracks = [
-            track
-            for track in await self.get_library_artist_tracks(artist.item_id)
-            if track.item_id not in matched_ids
-        ]
-        # comparing every title with every track takes too long for the event loop once an
-        # artist has many tracks
-        by_title = await asyncio.to_thread(
-            lambda: list(
-                match_ranked_tracks(
-                    ((recording.name, recording.recording_mbid) for recording in unmatched),
-                    artist_tracks,
-                )
-            )
-        )
-        found.update(
-            (recording.recording_mbid, track)
-            for recording, track in zip(unmatched, by_title, strict=True)
-            if track
-        )
-        return found
-
 
 _SHORT_FORM_TYPES = {AlbumType.SINGLE, AlbumType.EP}
 
@@ -2763,55 +2629,6 @@ def _album_from_release_group(
             )
         )
     return album
-
-
-def _external_top_track(
-    recording: TopRecording, artist: ItemMapping, credited: Mapping[str, Artist]
-) -> Track:
-    """
-    Return a recording ListenBrainz ranks as a track known only by its recording id.
-
-    :param recording: The recording, as ranked.
-    :param artist: The library artist the recording is ranked for.
-    :param credited: The other library artists, by MusicBrainz id; the ones credited for the
-        recording are named after the artist.
-    """
-    track = Track(
-        item_id=external_item_id(ExternalID.MB_RECORDING, recording.recording_mbid),
-        provider=EXTERNAL_ID_PROVIDER,
-        name=recording.name,
-        duration=recording.duration or 0,
-        artists=UniqueList(
-            [
-                artist,
-                *(
-                    ItemMapping.from_item(credited[mbid])
-                    for mbid in recording.artist_mbids
-                    if mbid in credited
-                ),
-            ]
-        ),
-        external_ids={(ExternalID.MB_RECORDING, recording.recording_mbid)},
-        provider_mappings=set(),
-    )
-    if recording.release_mbid and recording.release_name:
-        # the release is looked up when it is opened
-        track.album = ItemMapping(
-            media_type=MediaType.ALBUM,
-            item_id=external_item_id(ExternalID.MB_ALBUM, recording.release_mbid),
-            provider=EXTERNAL_ID_PROVIDER,
-            name=recording.release_name,
-        )
-    if recording.cover_url:
-        track.metadata.add_image(
-            MediaItemImage(
-                type=ImageType.THUMB,
-                path=recording.cover_url,
-                provider="coverartarchive",
-                remotely_accessible=True,
-            )
-        )
-    return track
 
 
 @dataclass

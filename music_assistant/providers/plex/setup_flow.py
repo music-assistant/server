@@ -188,6 +188,7 @@ async def _authenticate(session: SetupSession) -> str:
                         ConfigValueOption(value=AUTH_METHOD_MYPLEX),
                         ConfigValueOption(value=AUTH_METHOD_LOCAL),
                     ],
+                    expanded_options=True,
                 )
             ],
             step_id="auth_method",

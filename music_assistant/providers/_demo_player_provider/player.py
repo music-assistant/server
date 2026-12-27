@@ -125,7 +125,37 @@ class DemoPlayer(PlayerProtocol):
         #     PlayableFormat(ContentType.FLAC, (44100, 48000, 88200, 96000), (16, 24)),
         #     PlayableFormat(ContentType.MP3, (44100, 48000), (16,)),
         # ]
-        return super().playable_formats
+        # A device that plays 5.1 or 7.1 lists 6 or 8 next to 2 in the channels of each format
+        # it takes that layout in: FLAC, WAV and raw PCM carry a layout. The sample rates and
+        # bit depths of a format hold for every channel count it lists, so a layout the device
+        # takes in other rates or depths gets an entry of its own:
+        # [
+        #     PlayableFormat(ContentType.FLAC, (44100, 48000), (16, 24), channels=(6,)),
+        #     PlayableFormat(ContentType.FLAC, (44100, 48000, 88200, 96000), (16, 24)),
+        # ]
+        # The output channels setting of the player then offers the listed layouts, with
+        # stereo as its default. Once the user picked one, a stream arrives in that layout
+        # when the codec it goes out in lists it, in the order FL FR FC LFE BL BR, in 7.1
+        # followed by SL SR, with a stereo source on the front pair. A stream that starts
+        # while the player leads other players or plays along with one is stereo. A change
+        # of its members leaves the stream that plays as it is, also where that stream goes
+        # on into a next track: the next stream that is opened for the player has the layout
+        # the members give by then.
+        formats = super().playable_formats
+        # the first demo player is the surround example: a lossless codec lists
+        # stereo, 5.1 and 7.1. The other demo players stay stereo.
+        if getattr(self, "protocol_id", "") != "demo_0":
+            return formats
+        return [
+            PlayableFormat(
+                playable.codec,
+                playable.sample_rates,
+                playable.bit_depths,
+                playable.deliveries,
+                channels=(2, 6, 8) if playable.codec.is_lossless() else playable.channels,
+            )
+            for playable in formats
+        ]
 
     @property
     def declares_supported_sample_rates(self) -> bool:

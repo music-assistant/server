@@ -34,7 +34,7 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.models.player as player_module
-from music_assistant.constants import CONF_LEGACY_IDS
+from music_assistant.constants import ATTR_SHOWN_AS, CONF_LEGACY_IDS, MASS_LOGO_ONLINE
 from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import Player
 from music_assistant.models.player_state import derive_player_state
@@ -743,6 +743,29 @@ class TestMediaUpdatedCallback:
         player.set_resolved_palette("http://img", MagicMock())
         player.update_state(force_update=True, signal_event=False)
 
+        assert any(
+            call.kwargs.get("task_id") == f"player_media_updated_{player.player_id}"
+            for call in mock_mass.call_later.call_args_list
+        )
+
+    def test_showing_a_hidden_queue_item_fires_media_updated(self, mock_mass: MagicMock) -> None:
+        """A hidden item shows its other title and the logo, until it is shown again."""
+        queue_item = _queue_item(extra_attributes={ATTR_SHOWN_AS: "Music Quiz"})
+        player = _queue_item_player(mock_mass, queue_item)
+        player.update_state(signal_event=False)
+        hidden = player.state.current_media
+        assert hidden is not None
+        assert (hidden.title, hidden.image_url) == ("Music Quiz", MASS_LOGO_ONLINE)
+        mock_mass.call_later.reset_mock()
+
+        del queue_item.extra_attributes[ATTR_SHOWN_AS]
+        player.mark_state_dirty()
+        player.update_state(signal_event=False)
+
+        shown = player.state.current_media
+        assert shown is not None
+        assert (shown.title, shown.image_url) == ("Song", "http://ma/track.jpg")
+        assert (shown.uri, shown.duration) == (hidden.uri, hidden.duration)
         assert any(
             call.kwargs.get("task_id") == f"player_media_updated_{player.player_id}"
             for call in mock_mass.call_later.call_args_list

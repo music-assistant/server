@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from music_assistant_models.enums import PlayerFeature, PlayerType, ProtocolRole
 
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.config.controller import ConfigController
 from music_assistant.controllers.config.troubleshoot import ai
 from music_assistant.controllers.diagnostics import DiagnosticsController
@@ -53,9 +54,26 @@ def use_ai_engine(
     )
     engine = AIEngine(id="ai_task.test", name="AI Task", provider=provider)
     monkeypatch.setattr(ai, "get_default_engine", AsyncMock(return_value=engine))
+    mass.ai = AIController(mass)
+    use_diagnostics(mass)
+    return cast("AsyncMock", provider.ai_query)
+
+
+def use_diagnostics(mass: MusicAssistant) -> None:
+    """
+    Set up the diagnostics that the troubleshooter reads and sanitizes errors with.
+
+    Starts without the errors that earlier tests logged, on a server that has no network shares
+    and no users.
+
+    :param mass: A server with a real config controller (the ``mass_minimal`` fixture).
+    """
+    mass.storage = MagicMock()
+    mass.storage.get_locations.return_value = []
+    mass.webserver = MagicMock()
+    mass.webserver.auth.list_users = AsyncMock(return_value=[])
     mass.diagnostics = DiagnosticsController(mass)
     install_diagnostics_log_handler().clear()
-    return cast("AsyncMock", provider.ai_query)
 
 
 def build_bare_config_controller(mock_mass: MagicMock) -> ConfigController:

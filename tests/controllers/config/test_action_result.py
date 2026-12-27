@@ -10,11 +10,17 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from music_assistant_models.auth import Scope, UserRole
 from music_assistant_models.config_entries import ConfigActionResult
+from music_assistant_models.provider import ProviderPage
 
 from music_assistant.constants import CONF_PROTOCOL_KEY_SPLITTER
+from tests.common import as_user
 
 from .helpers import build_action_player, build_bare_config_controller
+
+PAGE = ProviderPage(label="Settings page", scope=Scope.LIBRARY_READ)
 
 
 async def test_provider_action_result_is_returned_with_the_provider_owner() -> None:
@@ -49,6 +55,26 @@ async def test_provider_action_result_keeps_a_preset_owner() -> None:
 
     assert result is action_result
     assert action_result.translation_owner == "common"
+
+
+@pytest.mark.parametrize(
+    ("path", "kept"), [("item?uri=library%3A//track/1", True), ("/api", False)]
+)
+async def test_provider_action_result_opens_a_path_of_its_page(path: str, kept: bool) -> None:
+    """A provider action result opens a path of the provider's page that stays inside it."""
+    mock_mass = MagicMock()
+    provider = MagicMock()
+    provider.domain = "some_provider"
+    provider.manifest.page = PAGE
+    provider.handle_config_action = AsyncMock(return_value=ConfigActionResult(open_page=path))
+    mock_mass.get_provider.return_value = provider
+    controller = build_bare_config_controller(mock_mass)
+
+    with as_user([], role=UserRole.ADMIN):
+        result = await controller.invoke_provider_config_action("some_instance", "some_action")
+
+    assert isinstance(result, ConfigActionResult)
+    assert result.open_page == (path if kept else None)
 
 
 async def test_core_action_result_is_returned_with_the_core_owner() -> None:
@@ -107,6 +133,19 @@ async def test_player_action_result_keeps_a_preset_owner() -> None:
         await controller.invoke_player_config_action("player_1", "some_action")
 
     assert action_result.translation_owner == "common"
+
+
+async def test_player_action_result_opens_no_page() -> None:
+    """A player action result opens no page, even of a provider that declares one."""
+    action_result = ConfigActionResult(message="done", open_page="item")
+    controller, own, _ = build_action_player(own_result=action_result)
+    own.provider.manifest.page = PAGE
+
+    with patch.object(controller, "get_player_config_entries", AsyncMock()):
+        result = await controller.invoke_player_config_action("player_1", "some_action")
+
+    assert isinstance(result, ConfigActionResult)
+    assert (result.message, result.open_page) == ("done", None)
 
 
 async def test_protocol_action_result_is_returned_without_rerendering_the_player() -> None:

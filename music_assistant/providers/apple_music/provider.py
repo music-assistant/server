@@ -26,7 +26,6 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
-from music_assistant.controllers.tasks.context import get_current_task
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.external_ids import normalize_external_id
 from music_assistant.models.music_provider import MusicProvider, NothingToSync
@@ -38,8 +37,7 @@ from .constants import (
     CONF_MUSIC_APP_TOKEN,
     CONF_MUSIC_USER_MANUAL_TOKEN,
     CONF_MUSIC_USER_TOKEN,
-    LIBRARY_FULL_SYNC_INTERVAL,
-    LIBRARY_SYNC_INTERVAL_HOURS,
+    FAVOURITES_MARKER_KEY,
     MUSIC_APP_TOKEN,
     SUPPORTED_FEATURES,
 )
@@ -54,7 +52,6 @@ from .streaming import AppleMusicStreamingManager
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-    from music_assistant_models.background_task import TaskSchedule
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.enums import ExternalID
     from music_assistant_models.provider import ProviderManifest
@@ -325,66 +322,45 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
     # Library generators
     # ------------------------------------------------------------------
 
-    def get_default_library_sync_schedule(self, media_type: MediaType) -> TaskSchedule:
-        """Return the default recurring schedule for library sync tasks of this provider."""
-        schedule = super().get_default_library_sync_schedule(media_type)
-        schedule.every = LIBRARY_SYNC_INTERVAL_HOURS
-        return schedule
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the library artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        """
+        if media_type == MediaType.PLAYLIST:
+            # costs about as much as a marker, and a marker would miss playlist content changes
+            return None
+        return await self.library_manager.get_sync_marker(media_type)
 
     async def sync_library(self, media_type: MediaType) -> None:
         """
         Run library sync for this provider.
 
-        A scheduled artist, album or track run is skipped by raising NothingToSync when the
-        library did not change since the last full sync. A skipped album run, and a skipped
-        track run after a song rating changed, still record the current Apple Music ratings.
-        A manual run always syncs.
+        A skipped album run, and a skipped track run after a song rating changed, still record
+        the current Apple Music ratings.
 
         :param media_type: The media type to sync.
         """
-        if media_type == MediaType.PLAYLIST:
-            # costs about as much as a marker, and a marker would miss playlist content changes
-            await super().sync_library(media_type)
-            return
         favourites: str | None = None
-        try:
-            marker: str | None = await self.library_manager.get_sync_marker(media_type)
-            if media_type == MediaType.TRACK:
+        if media_type == MediaType.TRACK:
+            try:
                 favourites = await self.library_manager.get_favourites_marker()
-        except (MusicAssistantError, ClientError, KeyError) as err:
-            # a failed check must never become a skip
-            self.logger.warning(
-                "Could not check %s library for changes, running a full sync: %s",
-                media_type.value,
-                err,
-            )
-            marker = None
-        key = f"library_sync_state.{media_type.value}"
-        task = get_current_task()
-        manual_run = task is not None and task.last_run_user_id is not None
-        if marker is not None and not manual_run:
-            state = await self.mass.cache.get(key, provider=self.instance_id)
-            if (
-                state
-                and state["marker"] == marker
-                and time.time() - state["full_sync_at"] < LIBRARY_FULL_SYNC_INTERVAL
+            except (MusicAssistantError, ClientError, KeyError) as err:
+                # an unknown marker refreshes the ratings on a skipped run
+                self.logger.warning("Could not check song ratings for changes: %s", err)
+        try:
+            await super().sync_library(media_type)
+        except NothingToSync:
+            # ratings made in the Apple Music app change no marker
+            if media_type == MediaType.ALBUM or (
+                media_type == MediaType.TRACK
+                and (favourites is None or favourites != await self._stored_favourites_marker())
             ):
-                # ratings made in the Apple Music app change no marker
-                if media_type == MediaType.ALBUM or (
-                    media_type == MediaType.TRACK and state.get("favourites") != favourites
-                ):
-                    await self._refresh_favourites(
-                        media_type, key, {**state, "favourites": favourites}
-                    )
-                raise NothingToSync
-        await super().sync_library(media_type)
-        if marker is not None:
-            await self.mass.cache.set(
-                key=key,
-                data={"marker": marker, "full_sync_at": time.time(), "favourites": favourites},
-                expiration=LIBRARY_FULL_SYNC_INTERVAL,
-                provider=self.instance_id,
-            )
+                await self._refresh_favourites(media_type, favourites)
+            raise
+        if favourites is not None:
+            await self._store_favourites_marker(favourites)
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve library artists from the provider."""
@@ -475,19 +451,29 @@ class AppleMusicProvider(RecommendationPayloadMixin, MusicProvider):
         """Fetch and parse the full recommendations payload (folders with items)."""
         return await self.recommendation_manager.get_personal_recommendations()
 
-    async def _refresh_favourites(
-        self, media_type: MediaType, key: str, state: dict[str, Any]
-    ) -> None:
-        """Record the current ratings on a skipped sync, then store its sync state."""
+    async def _refresh_favourites(self, media_type: MediaType, favourites: str | None) -> None:
+        """Record the current ratings on a skipped sync, then store the favourites marker."""
         self.logger.debug("Refreshing %s favourites on a skipped sync", media_type.value)
         try:
             await self.library_manager.refresh_favourites(media_type)
         except (MusicAssistantError, ClientError) as err:
-            # the skip stands; leaving the state unstored retries the refresh on the next check
+            # the skip stands; leaving the marker unstored retries the refresh on the next check
             self.logger.warning("Could not refresh %s favourites: %s", media_type.value, err)
             return
+        if favourites is not None:
+            await self._store_favourites_marker(favourites)
+
+    async def _stored_favourites_marker(self) -> str | None:
+        """Return the favourites marker stored at the last recorded ratings."""
+        return cast(
+            "str | None",
+            await self.mass.cache.get(FAVOURITES_MARKER_KEY, provider=self.instance_id),
+        )
+
+    async def _store_favourites_marker(self, favourites: str) -> None:
+        """Store the favourites marker of the ratings just recorded."""
         await self.mass.cache.set(
-            key=key, data=state, expiration=LIBRARY_FULL_SYNC_INTERVAL, provider=self.instance_id
+            key=FAVOURITES_MARKER_KEY, data=favourites, provider=self.instance_id
         )
 
     async def _counted_listing[T](

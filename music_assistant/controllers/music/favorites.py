@@ -3,9 +3,10 @@ Per-user favorites store for the Music controller.
 
 Every user has their own like, dislike or nothing on a library item, stored as one row per
 user in the favorites table. A row with favorite 1 is a like, 0 a dislike and NULL a state
-the user explicitly cleared; no row at all means the user never expressed anything. The
+that was explicitly cleared; no row at all means the user never expressed anything. The
 NULL row is what keeps a provider sync, which only ever fills in what it has not seen
-before, from re-liking something the user removed or from overriding a dislike.
+before, from re-liking something the user removed or from overriding a dislike. Only a state
+that changed at its source, such as the rating in a file, replaces what the user has.
 
 This store owns every statement on that table; reading a user's own state into the media
 items themselves happens in the listing queries of the media controllers.
@@ -109,13 +110,7 @@ class FavoritesStore:
         :param item_id: Library (database) id of the item.
         :param favorite: True for a like, False for a dislike.
         """
-        access = source_access(self.mass, provider_instance_id)
-        if access and access.owner:
-            user_ids = [access.owner]
-        else:
-            users = await self._recent_users()
-            user_ids = [user.user_id for user in users if _holds_favorites_for(access, user)]
-        if not user_ids:
+        if not (user_ids := await self._user_ids_of_source(provider_instance_id)):
             return
         timestamp = int(time.time())
         rows = ", ".join(
@@ -133,6 +128,35 @@ class FavoritesStore:
                 **{f"user_{idx}": user_id for idx, user_id in enumerate(user_ids)},
             },
         )
+
+    async def replace_from_provider(
+        self,
+        provider_instance_id: str,
+        media_type: MediaType,
+        item_id: int,
+        favorite: bool | None,
+    ) -> None:
+        """
+        Replace the state on a library item with what a music source reports now.
+
+        The state goes to the same users as with :meth:`record_from_provider`, but also
+        replaces a choice they made themselves. Only for a state that changed at the source.
+
+        :param provider_instance_id: The music source reporting the state.
+        :param media_type: Media type of the library item.
+        :param item_id: Library (database) id of the item.
+        :param favorite: True for a like, False for a dislike, None to clear the state.
+        """
+        user_ids = await self._user_ids_of_source(provider_instance_id)
+        if favorite is None:
+            # a user without a state has nothing to clear, and a cleared state would keep
+            # another source from filling one in
+            rows = await self.mass.music.database.get_rows(
+                DB_TABLE_FAVORITES, {"media_type": media_type.value, "item_id": item_id}, limit=0
+            )
+            holders = {row["user_id"] for row in rows if row["favorite"] is not None}
+            user_ids = [user_id for user_id in user_ids if user_id in holders]
+        await self.set(media_type, item_id, favorite, user_ids)
 
     async def disliked_track_keys(self, user_id: str) -> DislikedTrackKeys:
         """
@@ -317,6 +341,14 @@ class FavoritesStore:
                 {"user_id": user.user_id, "pending_user_id": PENDING_USER_ID, **configured},
             )
         await self.release_user(PENDING_USER_ID)
+
+    async def _user_ids_of_source(self, provider_instance_id: str) -> list[str]:
+        """Return the users that get the states a source reports: its owner, else all it serves."""
+        access = source_access(self.mass, provider_instance_id)
+        if access and access.owner:
+            return [access.owner]
+        users = await self._recent_users()
+        return [user.user_id for user in users if _holds_favorites_for(access, user)]
 
     async def _recent_users(self) -> list[User]:
         """

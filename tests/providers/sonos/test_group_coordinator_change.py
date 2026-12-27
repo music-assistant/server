@@ -120,6 +120,9 @@ class _Household:
         self.mass.player_queues.transfer_queue = AsyncMock(side_effect=_transfer_queue)
         self.mass.player_queues.play_index = AsyncMock()
         use_queue_id_binding(self.mass.player_queues)
+        # a track not served in parts: the new coordinator can not play it on by itself, so
+        # the queue is loaded there again
+        self.mass.streams.serves_in_parts.return_value = False
         self.office = self._player(OFFICE, OFFICE_QUEUE, _subscribe)
         self.office.cloud_queue_id = OFFICE_QUEUE
         self.bathroom = self._player(BATHROOM, BATHROOM_QUEUE, _subscribe)
@@ -147,9 +150,11 @@ class _Household:
         player.connected = True
         player.cloud_queue_id = None
         player.cloud_queue_path_tag = None
+        player._loaded_session_id = None
         player._renders_group_queue = False
         player._flow_queue_id = None
         player._flow_media = None
+        player.cloud_queue_version = 1.0
         player.cloud_queue_item_generation = 1
         player._window_item_ids = {}
         player._window_open_end = None
@@ -620,6 +625,48 @@ def test_a_move_long_after_an_eviction_is_left_alone() -> None:
     home.office._on_group_coordinator_changed(_moved())
 
     assert home.scheduled == []
+
+
+@pytest.mark.parametrize(
+    ("state", "plays_on"),
+    [
+        ("plays its own queue", True),
+        ("plays the queue as one stream", False),
+        ("plays a queue that is not its player's own", False),
+        ("released its queue on an eviction just before", False),
+        ("loads its queue again", False),
+    ],
+)
+def test_only_an_own_queue_the_new_coordinator_holds_plays_on_without_a_reload(
+    monkeypatch: pytest.MonkeyPatch, state: str, plays_on: bool
+) -> None:
+    """Only the player's own queue, loaded and named by the group, is handed over at the move."""
+    monkeypatch.setattr(SonosPlayer, "flow_mode", property(lambda _self: False))
+    home = _Household()
+    # the group plays an item of the current load, served in parts
+    home.mass.streams.serves_in_parts.return_value = True
+    group = cast("MagicMock", home.office.client).player.group
+    group.playback_item_id = "track0@1"
+    group.playback_metadata = {"currentItem": {"id": "track0@1"}}
+    if state == "plays the queue as one stream":
+        home.office.cloud_queue_id = None
+        home.office._flow_queue_id = OFFICE_QUEUE
+    elif state == "plays a queue that is not its player's own":
+        home.office.cloud_queue_id = SYNC_GROUP
+    elif state == "released its queue on an eviction just before":
+        home.office._on_session_error(_evicted())
+    elif state == "loads its queue again":
+        # what play_media does first: the group still names the item of the load it replaces
+        home.office.cloud_queue_item_generation += 1
+
+    home.office._on_group_coordinator_changed(_moved())
+    for coro in home.scheduled:
+        coro.close()
+
+    assert len(home.scheduled) == 1
+    # the speaker asks the new coordinator for the rest of the track at once
+    assert home.office._stepping_out is plays_on
+    assert (home.bathroom.cloud_queue_id is not None) is plays_on
 
 
 def test_a_move_to_a_speaker_waiting_for_its_player_is_only_logged() -> None:

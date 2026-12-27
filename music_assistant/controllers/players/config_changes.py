@@ -6,6 +6,8 @@ player and to what it plays.
 
 This module provides the ConfigChangesMixin class which is inherited by
 PlayerController to add the handling of config changes.
+
+It also holds the playback quirks a user tries on a protocol until the server restarts.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from .constants import DSP_RESTART_FOLLOW_UP_RETRIES, DSP_RESTART_SETTLE_SECONDS
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
+
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 
 # How long a queue that is restarted for a changed setting waits after its stop before it
@@ -119,7 +123,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
             if player_id:
                 # a protocol switched on again ranks above others again
                 self._schedule_protocol_roles(player_id)
-            await self._hold_derived_protocols_without_place(protocol_id)
+                if player := self._players.get(player_id):
+                    # and gets its place back from one that rides on another protocol
+                    await self._hold_derived_protocols_without_place(player)
             if protocol is None or protocol.player is None:
                 # its provider registers it when it looks for its devices again
                 stored = self.mass.config.get_protocol_record(protocol_id) or {}
@@ -161,6 +167,48 @@ class ConfigChangesMixin(_PlayerControllerBase):
         heard: asyncio.Future[float] = self.mass.loop.create_future()
         heard.set_result(self.mass.loop.time() if heard_at is None else heard_at)
         return heard
+
+    def get_playback_quirks_override(self, protocol_id: str) -> set[PlaybackQuirk] | None:
+        """
+        Return the playback quirks that are tried on a protocol instead of the declared ones.
+
+        :param protocol_id: The id of the protocol.
+        :return: The quirks, None while the declared ones count.
+        """
+        override = self._playback_quirks_overrides.get(protocol_id)
+        return None if override is None else set(override)
+
+    async def override_playback_quirks(
+        self, protocol: PlayerProtocol, quirks: set[PlaybackQuirk]
+    ) -> None:
+        """
+        Deliver audio by other playback quirks than the declared ones, until the server restarts.
+
+        The declared quirks of the protocol end its override. What its player plays starts again
+        when anything changes, unless the player is synced to a leader.
+
+        :param protocol: The protocol to deliver the audio of.
+        :param quirks: The quirks to deliver its audio by.
+        """
+        if quirks == protocol.playback_quirks:
+            return
+        declared = protocol.declared_playback_quirks
+        if quirks == declared:
+            previous = set(self._playback_quirks_overrides.pop(protocol.protocol_id))
+            action, added, removed = "cleared, was", previous - declared, declared - previous
+        else:
+            self._playback_quirks_overrides[protocol.protocol_id] = frozenset(quirks)
+            action, added, removed = "set", quirks - declared, declared - quirks
+        self.logger.info(
+            "Playback quirks override of %s %s (added: %s, removed: %s)",
+            protocol.protocol_id,
+            action,
+            ", ".join(sorted(quirk.value for quirk in added)) or "none",
+            ", ".join(sorted(quirk.value for quirk in removed)) or "none",
+        )
+        # a synced player renders the stream its leader fetches
+        if protocol.player is not None and not protocol.player.synced_to:
+            await self._restart_playback_after_config_change(protocol.player, requires_restart=True)
 
     async def _apply_dsp_change(
         self, player_id: str, after_group_change: bool
@@ -260,7 +308,7 @@ class ConfigChangesMixin(_PlayerControllerBase):
         """
         Restart the queue a player is playing, for a changed setting that needs it.
 
-        :param player: The player whose config changed.
+        :param player: The player whose config or playback quirks changed.
         :param requires_restart: Whether a setting changed that only applies to a new stream.
         """
         if not requires_restart or not player.active_source:

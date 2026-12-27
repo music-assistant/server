@@ -14,6 +14,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.constants import ATTR_SHOWN_AS
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.hls_stream import SEGMENT_SUFFIX, HlsStream, encode_silence
@@ -388,6 +389,11 @@ async def test_every_part_names_the_item() -> None:
     parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
 
     assert all(part.headers["icy-name"] == "Artist - Title" for part in parts)
+
+    rig.queue_item.extra_attributes[ATTR_SHOWN_AS] = "Music Quiz"
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+
+    assert playlist.headers["icy-name"] == "Music Quiz"
     await _release(rig.ctrl)
 
 

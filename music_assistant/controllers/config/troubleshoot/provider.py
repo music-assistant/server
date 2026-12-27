@@ -274,7 +274,7 @@ async def _troubleshoot_described(
     target = AITarget(
         details=[
             f"It is about a provider of the type {manifest.type.value}.",
-            *_get_provider_details(conf, manifest),
+            *await _get_provider_details(session.mass, conf, manifest),
         ],
         settings=conf.values,
         logger_names=logger_names,
@@ -357,7 +357,7 @@ async def _finish_with_provider_report(
     :param description: The problem in the user's own words, empty without one.
     :param ai_analysis: The analysis of an AI engine, empty without one.
     """
-    lines = [*_get_provider_details(conf, manifest), *(extra_details or [])]
+    lines = [*await _get_provider_details(session.mass, conf, manifest), *(extra_details or [])]
     await finish_with_report(
         session,
         problem=problem,
@@ -370,20 +370,24 @@ async def _finish_with_provider_report(
     )
 
 
-def _get_provider_details(conf: ProviderConfig, manifest: ProviderManifest) -> list[str]:
+async def _get_provider_details(
+    mass: MusicAssistant, conf: ProviderConfig, manifest: ProviderManifest
+) -> list[str]:
     """
     Return the details of a provider, in plain English: its name, status and error.
 
     Names the provider by its manifest, never by the name of its instance, which can be
     personal.
 
+    :param mass: The MusicAssistant instance.
     :param conf: The config of the provider.
     :param manifest: The manifest of the provider.
     """
     lines = [f"Provider: {manifest.name}", f"Status: {conf.status}"]
     if (error := conf.last_error) is not None:
         lines.append(f"Error code: {error.error_code}")
-        lines.append(f"Error: {sanitize_text(error.message)}")
+        personal_data = await mass.diagnostics.get_personal_data()
+        lines.append(f"Error: {sanitize_text(error.message, personal_data)}")
     return lines
 
 

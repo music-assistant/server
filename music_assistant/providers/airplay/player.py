@@ -107,6 +107,7 @@ from .helpers import (
     get_decoded_property,
     get_protocol_id,
     get_sync_offset_ms,
+    is_homepod,
     is_macos_device,
     parse_airplay_features,
     parse_set_membership,
@@ -172,6 +173,9 @@ class AirPlayPlayer(PlayerProtocol):
         # Audio formats the receiver advertises, learned from its /info response;
         # zero until that lands (or when the device publishes no format tables).
         self.advertised_audio_formats = 0
+        # Whether the receiver can be sent AAC: what its /info response lists, then what the
+        # binary reports of the streams it played. None while neither told.
+        self.aac_supported: bool | None = None
         self._attr_enabled_by_default = not is_macos_device(manufacturer, model)
         super().__init__(provider, protocol_id)
         self.address = address
@@ -312,6 +316,16 @@ class AirPlayPlayer(PlayerProtocol):
         return None
 
     @property
+    def buffer_depth_ms(self) -> int:
+        """Return how deep the receiver queue (ms) is set on the AirPlay 2 route, 0 for automatic."""
+        # Automatic resolves through the same device-family table that seeds the default of
+        # the setting, so selecting it never downgrades a device
+        return (
+            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
+            or self._family_buffer_depth
+        )
+
+    @property
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
@@ -326,21 +340,23 @@ class AirPlayPlayer(PlayerProtocol):
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:
-        """Return ALAC, in its 24 bit sample rates while hi-res playback is enabled."""
-        # the cliairplay binary always encodes ALAC
+        """
+        Return ALAC, in its 24 bit sample rates while hi-res playback is enabled, and AAC.
+
+        AAC only when every device the player is heard on can be sent it.
+        """
+        base_pair = (AIRPLAY_PCM_FORMAT.sample_rate, AIRPLAY_PCM_FORMAT.bit_depth)
         # Both 24-bit rates, also for a receiver that lists one: every member
         # converts the shared session audio to its own stream format (see
         # get_stream_pcm_format), and a narrower list could leave a group without
         # a common rate.
-        if self.hires_playback_enabled:
-            return playable_formats_for((ContentType.ALAC,), AIRPLAY_HIRES_SAMPLE_RATES)
-        return [
-            PlayableFormat(
-                ContentType.ALAC,
-                (AIRPLAY_PCM_FORMAT.sample_rate,),
-                (AIRPLAY_PCM_FORMAT.bit_depth,),
-            )
-        ]
+        formats = playable_formats_for(
+            (ContentType.ALAC,),
+            AIRPLAY_HIRES_SAMPLE_RATES if self.hires_playback_enabled else [base_pair],
+        )
+        if (endpoints := self.endpoints) and all(endpoint._takes_aac for endpoint in endpoints):
+            formats += playable_formats_for((ContentType.AAC,), [base_pair])
+        return formats
 
     @property
     def declares_supported_sample_rates(self) -> bool:
@@ -356,6 +372,16 @@ class AirPlayPlayer(PlayerProtocol):
     def uses_http_streaming(self) -> bool:
         """Return False: the audio is pushed to it over RAOP or AirPlay 2."""
         return False
+
+    @property
+    def follows_source_play_times(self) -> bool:
+        """Return True: a live source plays at the play times it gives."""
+        return True
+
+    @property
+    def keeps_live_source_reserve(self) -> bool:
+        """Return True: the session keeps a live source at a fixed lead."""
+        return True
 
     @property
     def needs_setup(self) -> bool:
@@ -851,7 +877,7 @@ class AirPlayPlayer(PlayerProtocol):
 
     async def resync_live_source(self, get_position: Callable[[], float | None]) -> None:
         """
-        Drop the audio queued for a live source and re-anchor on a short lead.
+        Play on from what a live source delivers now, at its new position.
 
         A player that cannot re-anchor after dropping the queued audio is stopped:
         it would otherwise stay silent while it reports playing.
@@ -981,9 +1007,7 @@ class AirPlayPlayer(PlayerProtocol):
         """Handle VOLUME_MUTE command on the player."""
         self._attr_volume_muted = muted
         volume = 0 if muted else (self.volume_level or 0)
-        for endpoint in self.endpoints:
-            if endpoint.stream and endpoint.stream.running:
-                await endpoint.stream.send_cli_command(f"VOLUME={volume}")
+        await self._send_to_streams(f"VOLUME={volume}")
         self.update_state()
         self._sync_bridge_volume()
 
@@ -1174,24 +1198,41 @@ class AirPlayPlayer(PlayerProtocol):
 
     def update_volume_from_device(self, volume: int, airplay_volume: float | None = None) -> None:
         """
-        Update volume from device feedback.
+        Update volume and mute from device feedback.
 
         :param volume: The level the device reported, on the 0-100 scale.
-        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
+        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one. It also
+            tells whether the device is muted; a mute leaves the level as it is.
         """
         if self.ignore_volume_reports:
             return
+        if airplay_volume is not None and airplay_volume <= AIRPLAY_VOLUME_MUTE:
+            self._mute_from_device()
+            return
+        unmuted = airplay_volume is not None and bool(self._attr_volume_muted)
+        if unmuted:
+            self._attr_volume_muted = False
 
         # A new level goes back to the device whichever control owns the volume: a Sonos holds
         # a change made with its own controls (app, buttons, its API) until the sender sets it.
         # A repeat of the level we hold right after a command is the device confirming it.
-        write_back = volume != self.volume_level or (time.time() - self.last_command_sent) > 3
+        write_back = (
+            unmuted or volume != self.volume_level or (time.time() - self.last_command_sent) > 3
+        )
         self._attr_volume_level = volume
         self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
         self.update_state()
         self._sync_bridge_volume()
-        if write_back:
-            self.mass.create_task(self._adopt_device_volume(volume, airplay_volume))
+        if write_back and not self._attr_volume_muted:
+            # Handed back exactly as reported: rounded to a whole percent it can move the device
+            # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
+            self.mass.create_task(
+                self._adopt_device_volume(
+                    f"VOLUME={volume}"
+                    if airplay_volume is None
+                    else f"VOLUME_DB={airplay_volume:.6f}"
+                )
+            )
 
     def set_discovery_info(self, discovery_info: AsyncServiceInfo, display_name: str) -> None:
         """
@@ -1279,6 +1320,7 @@ class AirPlayPlayer(PlayerProtocol):
                 continue
             if receiver.audio_formats:
                 self.advertised_audio_formats = receiver.audio_formats
+                self.aac_supported = receiver.lists_aac
             if address != self.address:
                 self._take_address(address)
                 self.update_state()
@@ -1326,10 +1368,23 @@ class AirPlayPlayer(PlayerProtocol):
         self.update_state()
 
     @property
+    def stream_codec(self) -> ContentType:
+        """Return the codec this player is to be sent, that of its set for a speaker of one."""
+        # the Apple TV of a set is not heard, so it keeps the default
+        if not self.renders_audio or (owner := self.owner) is None:
+            return ContentType.ALAC
+        return owner.output_codec
+
+    @property
     def stream_pcm_formats(self) -> list[AudioFormat]:
         """Return the PCM formats this player's cliairplay process takes, its default first."""
+        # AAC goes out in the base format, whatever the 24-bit toggle says, and
         # the Apple TV of a set is not heard, so it keeps the base format
-        if not self.hires_playback_enabled or not self.renders_audio:
+        if (
+            not self.hires_playback_enabled
+            or not self.renders_audio
+            or self.stream_codec == ContentType.AAC
+        ):
             return [AIRPLAY_PCM_FORMAT]
         # 24-bit: the binary expects raw s32le input on stdin (--bitdepth 24)
         # and truncates to 24-bit ALAC internally.
@@ -1651,23 +1706,29 @@ class AirPlayPlayer(PlayerProtocol):
         self._attr_current_media = None
         self.update_state()
 
-    async def _adopt_device_volume(self, volume: int, airplay_volume: float | None) -> None:
-        """
-        Hand the device back a level it set itself.
+    def _mute_from_device(self) -> None:
+        """Take over a mute the device reports."""
+        if self._attr_volume_muted:
+            # the device confirming a mute we already hold
+            return
+        self._attr_volume_muted = True
+        self.update_state()
+        self._sync_bridge_volume()
+        self.mass.create_task(self._adopt_device_volume("VOLUME=0"))
 
-        :param volume: The level the device reported, on the 0-100 scale.
-        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
+    async def _adopt_device_volume(self, command: str) -> None:
+        """
+        Hand the device back a level or mute it set itself.
+
+        :param command: The cliairplay volume command.
         """
         ignored_until = self._volume_reports_ignored_until
-        # Handed back exactly as reported: rounded to a whole percent it can move the device
-        # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
-        await self._send_volume_command(
-            f"VOLUME={volume}" if airplay_volume is None else f"VOLUME_DB={airplay_volume:.6f}"
-        )
+        await self._send_to_streams(command)
         # Writing the level back is a volume command like any other and opens the echo
         # window, but this one only hands the device its own level: leaving the window
-        # open would swallow the rest of a volume the user is still turning up. A longer
-        # window opened while this was in flight (an announcement) still stands.
+        # open would swallow the rest of a volume the user is still turning up, or the
+        # unmute right after a mute. A longer window opened while this was in flight
+        # (an announcement) still stands.
         if self._volume_reports_ignored_until <= time.time() + AIRPLAY_VOLUME_ECHO_GRACE_S:
             self._volume_reports_ignored_until = ignored_until
 
@@ -1679,6 +1740,14 @@ class AirPlayPlayer(PlayerProtocol):
         """
         if self.volume_muted is True:
             return
+        await self._send_to_streams(command)
+
+    async def _send_to_streams(self, command: str) -> None:
+        """
+        Send a command to the streams this player is heard on.
+
+        :param command: The cliairplay command.
+        """
         for endpoint in self.endpoints:
             if endpoint.stream and endpoint.stream.running:
                 await endpoint.stream.send_cli_command(command)
@@ -2346,6 +2415,20 @@ class AirPlayPlayer(PlayerProtocol):
         )
 
     @property
+    def _takes_aac(self) -> bool:
+        """Return whether this device can be sent AAC on its current streaming route."""
+        # only the native AirPlay 2 flow with PTP timing carries it
+        if self.protocol != StreamingProtocol.AIRPLAY2 or self.streaming_mode in (
+            STREAMING_MODE_AP2_COMPAT,
+            STREAMING_MODE_AP2_NTP,
+        ):
+            return False
+        if self.aac_supported is None:
+            # a HomePod takes it, but does not answer the /info probe
+            return is_homepod(self.device_info.manufacturer or "", self.device_info.model or "")
+        return self.aac_supported
+
+    @property
     def _hires_default_enabled(self) -> bool:
         """Return the per-device default for the 24-bit toggle."""
         # the speakers of a set are HomePods, which default to 16-bit
@@ -2369,11 +2452,7 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def _deeper_buffer_depth(self) -> int | None:
         """Return the next buffer depth in ms past the one in effect, None at the deepest."""
-        depth = (
-            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
-            or self._family_buffer_depth
-            or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
-        )
+        depth = self.buffer_depth_ms or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
         return next((option for option in AIRPLAY_BUFFER_DEPTHS_MS if option > depth), None)
 
 

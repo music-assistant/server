@@ -35,7 +35,11 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerOptionValueType  # noqa: TC002
 
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, OUTPUT_PROTOCOL_NATIVE
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+    OUTPUT_PROTOCOL_NATIVE,
+)
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -79,7 +83,16 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        async with self._playback_owner_locks(player_id, hold_player=False):
+        async with contextlib.AsyncExitStack() as stack:
+            if active_queue := self.get_active_queue(self._get_player_with_redirect(player_id)):
+                # a step (next, previous) that still starts its item ends here: the stop does not
+                # wait for that item to play
+                stack.enter_context(
+                    self.mass.player_queues._in_place_of_step(active_queue.queue_id)
+                )
+            await stack.enter_async_context(
+                self._playback_owner_locks(player_id, hold_player=False)
+            )
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
@@ -843,7 +856,11 @@ class PlaybackMixin(_PlayerControllerBase):
         # announcement is the exception: it interrupts the player and hands it straight
         # back, so releasing the source would tear down a session that is about to
         # resume — and one that cannot be re-selected once its plugin has let go.
-        if media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.ANNOUNCEMENT):
+        # A member of a universal group gets it as part of the stream of the group.
+        if media.media_type not in (
+            MediaType.AUDIO_SOURCE,
+            MediaType.ANNOUNCEMENT,
+        ) and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             await self._release_audio_source(player_id)
         if player.fake_paused:
             player.end_fake_pause()

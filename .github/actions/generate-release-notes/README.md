@@ -79,7 +79,7 @@ All the complexity (server PRs, frontend PRs, contributor merging) is handled in
 ✅ **Full control** - We explicitly specify which tag to compare against
 ✅ **Reliable** - No mysterious "entire history" issues
 ✅ **Consistent** - Uses same config format as Release Drafter
-✅ **Faster** - Only fetches the PRs we need
+✅ **Fast** - Fetches the PRs in bulk, so a release with thousands of them takes about a minute
 ✅ **Maintainable** - Clear Python code instead of black-box action
 ✅ **Flexible** - Easy to customize formatting or add features
 

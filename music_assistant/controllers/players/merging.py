@@ -200,6 +200,8 @@ class PlayerMergingMixin(_PlayerControllerBase):
         if keeper := self._players.get(keep_id):
             # a protocol that moved here while away may rank above one that is attached
             await self._attach_in_changed_roles(keeper)
+            # and holds the place of its domain against one that rides on another protocol
+            await self._hold_derived_protocols_without_place(keeper)
         if (keeper := self._players.get(keep_id)) and keeper.initialized.is_set():
             # the player caches its legacy ids with its config
             keeper.set_config(await self.mass.config.get_player_object_config(keeper))
@@ -433,7 +435,7 @@ class PlayerMergingMixin(_PlayerControllerBase):
             msg = f"{names[0]} and {names[1]} each stand for a device of their own"
             return self._refused(msg, "merge_two_own_protocols", *names)
         if shared := self._domains_of(keep_id) & self._domains_of(absorb_id):
-            domain = min(shared)
+            domain, _ = min(shared)
             with suppress(KeyError):
                 domain = self.mass.get_provider_manifest(domain).name
             msg = f"{names[0]} and {names[1]} both have a {domain} output"
@@ -494,18 +496,24 @@ class PlayerMergingMixin(_PlayerControllerBase):
                 ranks.add(_native_rank(provider_id))
         return ranks
 
-    def _domains_of(self, player_id: str) -> set[str]:
+    def _domains_of(self, player_id: str) -> set[tuple[str, bool]]:
         """
         Return the domains of the protocols of a player, attached or not.
 
+        Each comes with whether the protocol rides on another one: such a protocol leaves the
+        place of its domain to one that does not, so the two do not stand in each other's way.
+
         :param player_id: Id of the player.
         """
-        domains: set[str] = set()
+        domains: set[tuple[str, bool]] = set()
         for protocol_id in self._get_protocol_ids(player_id):
             if protocol := self._protocols.get(protocol_id):
-                domains.add(protocol.provider.domain)
+                domain = protocol.provider.domain
             elif record := self.mass.config.get_protocol_record(protocol_id):
-                domains.add(str(record.get("provider") or "").split("--", maxsplit=1)[0])
+                domain = str(record.get("provider") or "").split("--", maxsplit=1)[0]
+            else:
+                continue
+            domains.add((domain, self._rides_on_another(protocol_id)))
         return domains
 
     def _stored_player_name(self, player_id: str) -> str:
