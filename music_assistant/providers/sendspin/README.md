@@ -406,8 +406,8 @@ A skip cuts it too when the setting is off, when the player plays its queue as o
 stream (the queue starts that stream anew for any item), when a player of the group takes no
 timed clear, when the group has a bridged player, when the crossfade would start more than
 2 seconds after the skip or the players take no cut in time, while an announcement, the fade of
-a pause or another crossfade plays, for an item pulled in a 5.1 or 7.1 layout, and for a live
-source.
+a pause or another crossfade plays, once the last audio of the queue was sent (about 5 seconds
+before it plays out), for an item pulled in a 5.1 or 7.1 layout, and for a live source.
 
 ## Files
 

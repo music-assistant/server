@@ -1866,6 +1866,9 @@ class SendspinPlaybackSession:
                             first_audio.set_result(True)
                             # a fade that started meanwhile goes before the audio
                             await late_fade
+                            # the item's start is final now, also for what the player
+                            # published of it before the skip got here
+                            self.player.on_flow_timeline_changed()
                         yield chunk
                 except MusicAssistantError:
                     if not first_audio.done():

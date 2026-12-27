@@ -24,6 +24,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import PlaybackMethod
 from music_assistant.providers.sendspin import playback
+from music_assistant.providers.sendspin.player import SendspinPlayer
 from music_assistant.providers.sendspin.skip_crossfade import SKIP_CROSSFADE_S, SkipCrossfade
 from tests.providers.sendspin.test_announcement_mix import _left, _MixHarness, _music, _overlay
 from tests.providers.sendspin.test_dsp_channel_alignment import (
@@ -753,6 +754,213 @@ async def test_new_item_publishes_its_position_from_where_it_starts(
 
         assert player._attr_elapsed_time == pytest.approx(0.25)
         player.update_state.assert_called_once()
+    finally:
+        await harness.close()
+
+
+class _PublishingPlayer:
+    """
+    A Sendspin player that publishes the item its queue shows, on the timeline of a session.
+
+    Its metadata and visualizer roles record what the clients get. The queue shows an item the
+    moment it is pressed for and counts its position from then, as for a Next.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, harness: _SkipHarness) -> None:
+        self.harness = harness
+        self.metadata_role = MagicMock()
+        self.visualizer_role = MagicMock()
+        self.shown: PlayerMedia | None = None
+        self.pressed_us = 0
+        # where each metadata update puts position 0 of the item, on the server clock
+        self.progress_anchors: list[int] = []
+        self.tasks: list[asyncio.Task[Any]] = []
+        clock = SimpleNamespace(now_us=harness.clock.now_us)
+        properties: dict[str, Callable[[SendspinPlayer], object]] = {
+            "provider": lambda _self: SimpleNamespace(server_api=SimpleNamespace(clock=clock)),
+            "protocol_id": lambda _self: "sendspin-1",
+            "synced_to": lambda _self: None,
+            "available": lambda _self: True,
+            "playback_methods": lambda _self: {PlaybackMethod.PLAYER_QUEUE},
+            "corrected_elapsed_time": lambda _self: (clock.now_us() - self.pressed_us) / 1e6,
+            "_player_media": lambda _self: self.shown,
+            "_player_playing": lambda _self: True,
+            "_metadata_role": lambda _self: self.metadata_role,
+            "_visualizer_role": lambda _self: self.visualizer_role,
+            "_controller_role": lambda _self: None,
+            "_color_role": lambda _self: None,
+        }
+        for name, getter in properties.items():
+            monkeypatch.setattr(SendspinPlayer, name, property(getter), raising=False)
+        monkeypatch.setattr(SendspinPlayer, "_send_album_artwork", AsyncMock())
+        monkeypatch.setattr(SendspinPlayer, "_send_artist_artwork", AsyncMock())
+        monkeypatch.setattr(SendspinPlayer, "_album_artist", AsyncMock(return_value=None))
+        monkeypatch.setattr(SendspinPlayer, "on_upcoming_item_changed", MagicMock())
+        player = self.player = SendspinPlayer.__new__(SendspinPlayer)
+        player._published_item = None
+        player._published_metadata = None
+        player._published_effective_us = None
+        player._published_held_queue_id = None
+        player._scheduled_item = None
+        player._metadata_generation = 0
+        player._content_takeover_pending = False
+        player._metadata_lock = asyncio.Lock()
+        player._last_beat_queue_item_id = None
+        player._last_beat_anchor_us = None
+        player._beat_retry_task = None
+        player._beat_retry_queue_item_id = None
+        player.playback_session = harness.session
+        self.queue_items = {
+            f"item-{item}": SimpleNamespace(
+                queue_item_id=f"item-{item}",
+                media_item=None,
+                extra_attributes={},
+                streamdetails=SimpleNamespace(
+                    seek_position=0,
+                    stream_metadata=None,
+                    item_id=f"track-{item}",
+                    provider="test",
+                    media_type=MediaType.TRACK,
+                ),
+            )
+            for item in range(1, 4)
+        }
+        self.queue = SimpleNamespace(
+            queue_id="queue-1",
+            flow_mode=False,
+            extra_attributes={},
+            current_item=None,
+            repeat_mode=None,
+            shuffle_enabled=False,
+        )
+        mass = player.mass = MagicMock()
+        mass.create_task.side_effect = self._create_task
+        mass.player_queues.get.return_value = self.queue
+        mass.player_queues.get_item.side_effect = lambda _queue_id, item_id: self.queue_items[
+            item_id
+        ]
+        mass.player_queues.current_play_start.return_value = 0
+        mass.get_providers.return_value = [SimpleNamespace(available=True, domain="smart_fades")]
+        mass.streams.audio_analysis.get_audio_analysis = AsyncMock(
+            return_value=SimpleNamespace(beats=[float(beat) for beat in range(600)], downbeats=[])
+        )
+        self.metadata_role.set_metadata.side_effect = self._record_metadata
+        # the session tells the player this protocol is attached to
+        session_player = cast("MagicMock", harness.session.player)
+        session_player.on_flow_timeline_changed.side_effect = player.on_flow_timeline_changed
+
+    @property
+    def beat_anchor_us(self) -> int | None:
+        """Return where the beats published last put position 0 of the item, on the server clock."""
+        return self.player._last_beat_anchor_us
+
+    def press(self, item: int) -> None:
+        """Show an item of the queue from now on, as the queue does when it is pressed for."""
+        self.shown = _media(item)
+        self.queue.current_item = self.queue_items[f"item-{item}"]
+        self.pressed_us = self.harness.clock.now_us()
+
+    async def publish(self) -> None:
+        """Publish the item shown, as the player does a second after the queue shows it."""
+        await self.player.send_current_media_metadata()
+        await self.settle()
+
+    async def settle(self) -> None:
+        """Wait until every publish that was started is done."""
+        while pending := [task for task in self.tasks if not task.done()]:
+            await asyncio.gather(*pending)
+
+    def _create_task(self, coro: Any, *_args: object, **_kwargs: object) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.tasks.append(task)
+        return task
+
+    def _record_metadata(self, metadata: Any, *, timestamp_us: int | None = None) -> None:
+        effective_us = self.harness.clock.now_us() if timestamp_us is None else timestamp_us
+        self.progress_anchors.append(effective_us - metadata.track_progress * 1000)
+
+
+async def _skip_published_before(
+    harness: _SkipHarness, publisher: _PublishingPlayer, item: int
+) -> None:
+    """
+    Skip to an item a second after it was pressed for, once the player published it.
+
+    The queue takes another 0.2 s to load the item before it hands it to the player.
+    """
+    publisher.press(item)
+    harness.clock.advance_us(1_000_000)
+    await publisher.publish()
+    harness.clock.advance_us(200_000)
+    assert await harness.skip(_media(item))
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_item_published_before_the_skip_is_published_again_from_where_it_starts(
+    monkeypatch: pytest.MonkeyPatch, *, late: bool
+) -> None:
+    """
+    An item published before its start was known gets its position and beats from that start.
+
+    :param late: Whether the item's audio comes too late for the cut, so it starts at the end of
+        the fade out.
+    """
+    harness = _SkipHarness(monkeypatch)
+    session = harness.session
+    publisher = _PublishingPlayer(monkeypatch, harness)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        cleared = _record_clears(harness, monkeypatch)
+        if late:
+            harness.target_ready.clear()
+
+        await _skip_published_before(harness, publisher, 2)
+        start_us = _cut_us(cleared)
+        if late:
+            start_us += CROSSFADE_US
+            await harness.until(lambda: session.item_start_us("item-2", 0) == start_us)
+            harness.target_ready.set()
+        await harness.until(lambda: session._opening_item is None)
+        await publisher.settle()
+
+        # what went out a second after the press counted from the press
+        assert publisher.progress_anchors[0] == publisher.pressed_us
+        assert publisher.progress_anchors[-1] == pytest.approx(start_us, abs=1_000)
+        assert publisher.beat_anchor_us == start_us
+        beats = publisher.visualizer_role.append_beat_schedule.call_args.args[0]
+        assert beats[0].timestamp_us == start_us
+    finally:
+        await harness.close()
+
+
+async def test_quick_next_published_before_its_skip_is_published_again_from_where_it_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A Next soon after another one is published from the press, and again once the item starts.
+
+    The queue shows its item at once and plays it when no further Next came for a second.
+    """
+    harness = _SkipHarness(monkeypatch)
+    publisher = _PublishingPlayer(monkeypatch, harness)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        cleared = _record_clears(harness, monkeypatch)
+        await _skip_published_before(harness, publisher, 2)
+        await harness.commit(20)
+        await publisher.settle()
+
+        await _skip_published_before(harness, publisher, 3)
+        await harness.commit(20)
+        await publisher.settle()
+
+        start_us = cleared.await_args_list[1].args[0]
+        # what went out a second after the press counted from the press
+        assert publisher.pressed_us in publisher.progress_anchors
+        assert publisher.progress_anchors[-1] == pytest.approx(start_us, abs=1_000)
+        assert publisher.beat_anchor_us == start_us
     finally:
         await harness.close()
 
