@@ -138,11 +138,13 @@ class ChromecastProvider(PlayerProvider):
 
         :param device_id: The UUID of the device, which needs no player of its own.
         """
-        if isinstance(castplayer := self.get_protocol(device_id), ChromecastPlayer):
+        # a group can list its members by an id without dashes
+        uuid = UUID(device_id)
+        if isinstance(castplayer := self.get_protocol(str(uuid)), ChromecastPlayer):
             return castplayer.cast_info
         # a disabled player and the speakers of a stereo pair are only known to the discovery
         assert self.browser is not None  # for type checking
-        return self.browser.devices.get(UUID(device_id))
+        return self.browser.devices.get(uuid)
 
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""

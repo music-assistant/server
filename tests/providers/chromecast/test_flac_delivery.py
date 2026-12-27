@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -73,6 +74,19 @@ def test_a_member_without_a_player_counts_by_what_the_discovery_knows(
     group = _group([member], with_players=False)
 
     assert group.deliveries_for(ContentType.FLAC) == deliveries
+
+
+def test_a_member_listed_by_an_id_without_dashes_is_found() -> None:
+    """A group may list its members so, while their players have an id with dashes."""
+    members = [_player("Speaker", CAST_TYPE_AUDIO, brand) for brand in (GOOGLE, SAMSUNG)]
+    group = _group(members)
+    # the discovery knows no brand for a model that is not in the list of pychromecast
+    devices = cast("Any", group.provider).browser.devices
+    samsung = members[1].cast_info.uuid
+    devices[samsung] = replace(devices[samsung], manufacturer=None)
+    cast("Any", group.mz_controller).members = [member.cast_info.uuid.hex for member in members]
+
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
 
 
 def test_a_group_with_unknown_members_gets_flac_as_a_plain_stream() -> None:
