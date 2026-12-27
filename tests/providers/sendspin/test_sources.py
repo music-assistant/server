@@ -16,6 +16,7 @@ from aiosendspin.server import (
     ClientDisconnectedEvent,
     SignalState,
     SourceSignalChangedEvent,
+    SourceStream,
     SourceStreamEndedEvent,
     SourceStreamStartedEvent,
 )
@@ -541,17 +542,22 @@ async def _start_streaming(
 async def test_bridge_holds_what_the_delay_of_the_input_asks_for(
     fake_client: _FakeClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The clock bridge follows the setting, also when it changes while the input plays."""
+    """The clock bridge follows the setting, and a change of it while the input plays."""
     latencies: list[int] = []
+    bridges: list[_StubBridge] = []
 
     def _bridge(**kwargs: Any) -> _StubBridge:
         latencies.append(kwargs["target_latency_ms"])
-        return _StubBridge()
+        bridges.append(_StubBridge())
+        return bridges[-1]
 
     monkeypatch.setattr(sources_module, "AsrcSourceBridge", _bridge)
     sources = await make_sources([fake_client])
     await sources.on_source_selected("client-1", "player-1", "queue-1", "session-1")
-    fake_client.emit(SourceStreamStartedEvent(audio_format=NATIVE_FORMAT, handle=_fake_handle([])))
+    handle = SourceStream(NATIVE_FORMAT)
+    fake_client.emit(SourceStreamStartedEvent(audio_format=NATIVE_FORMAT, handle=handle))
+    before, after = (b"\x01\x02\x03\x04", 1_000_000), (b"\x05\x06\x07\x08", 1_020_000)
+    handle._push(*before)
     await _settle()
     assert latencies == [BRIDGE_LATENCY_MS[SOURCE_DELAY_NORMAL]]
 
@@ -564,6 +570,10 @@ async def test_bridge_holds_what_the_delay_of_the_input_asks_for(
     sources.on_client_config_updated("client-1")
     await _settle()
     assert latencies[1:] == [BRIDGE_LATENCY_MS[SOURCE_DELAY_LOW]]
+    # the client sends on in the same stream
+    handle._push(*after)
+    await _settle()
+    assert [bridge.fed for bridge in bridges] == [[before], [after]]
 
 
 async def test_stream_fails_when_the_source_never_starts(
