@@ -25,7 +25,7 @@ from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.providers.sendspin.pause_fade import SKIP_FADE_S, PauseFade
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
-from tests.providers.sendspin.test_announcement_mix import _MixHarness, _music, _overlay
+from tests.providers.sendspin.test_announcement_mix import _left, _MixHarness, _music, _overlay
 from tests.providers.sendspin.test_dsp_channel_alignment import SAMPLE_RATE
 from tests.providers.sendspin.test_pause_fade import (
     _bridge_client,
@@ -303,6 +303,53 @@ async def test_skip_called_off_while_its_fade_is_sent_still_cuts_after_the_fade(
         assert harness.session._play_not_before_us == cut_us
         assert [keep_stream for keep_stream, _, _ in stops] == [True]
         assert not _cut_at_once(harness)
+    finally:
+        await harness.close()
+
+
+async def test_skip_whose_audio_ends_while_its_fade_is_sent_leaves_no_fade_to_the_next_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The next item plays in full when the audio of the skipped item ends while its fade is sent.
+
+    A queue ends its flow stream once it moves to another item, so that playback can end by
+    itself just before the skip cuts it.
+    """
+    harness = _MixHarness(monkeypatch)
+    try:
+        # 30 chunks wait for commit: with the audio the fade sends again, the queue is full
+        await harness.start(source_limit=80)
+        await harness.commit(50)
+        task = harness.session.playback_task
+        assert task is not None
+        skipping = asyncio.create_task(
+            harness.session.cancel("new media requested", keep_stream=True, fade_out=True)
+        )
+        await harness.settle()
+        fade = harness.session._announcement
+        assert isinstance(fade, PauseFade)
+        harness.commit_permits.release()
+        await harness.settle()
+        assert not fade.pending
+
+        harness.end_source()
+        await harness.settle()
+        await _commit_until_done(harness, skipping)
+        await skipping
+        next_stream = _next_push_stream(harness, monkeypatch)
+        harness.source_ended = False
+        harness.allow_source(40)
+        await harness.session.start(MagicMock())
+        await harness._until(lambda: len(next_stream.get_cached_pcm_chunks()) >= 30)
+
+        assert task.done()
+        assert fade.cancelled
+        assert harness.session._announcement is None
+        heard = np.concatenate(
+            [_left(chunk.pcm_data) for chunk in next_stream.get_cached_pcm_chunks()]
+        )
+        np.testing.assert_array_equal(heard, _music(0, len(heard)))
     finally:
         await harness.close()
 

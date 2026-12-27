@@ -2451,24 +2451,29 @@ class SendspinPlaybackSession:
                     replacement.done.set_result(True)
             remove_dsp_handler()
             if producer_stopped_cleanly and not self._cancel_requested and not commit_task.done():
-                # Mark EOF so that catchup processors promoted after this
-                # point also get flushed (see _promote_join_catchup_processor).
-                self._producer_eof_sent = True
-                await self._write_eof_to_member_pipelines()
-                # Producer finished normally; send a None sentinel so the
-                # consumer exits cleanly.  The queue may be full, so retry
-                # with a deadline before falling back to cancellation.
-                sentinel_sent = False
-                deadline = time.monotonic() + 1.0
-                while not sentinel_sent and not commit_task.done():
-                    try:
-                        pending_chunks.put_nowait(None)
-                        sentinel_sent = True
-                    except asyncio.QueueFull:
-                        if time.monotonic() >= deadline:
-                            break
-                        await asyncio.sleep(0.01)
-                if not sentinel_sent:
+                try:
+                    # Mark EOF so that catchup processors promoted after this
+                    # point also get flushed (see _promote_join_catchup_processor).
+                    self._producer_eof_sent = True
+                    await self._write_eof_to_member_pipelines()
+                    # Producer finished normally; send a None sentinel so the
+                    # consumer exits cleanly.  The queue may be full, so retry
+                    # with a deadline before falling back to cancellation.
+                    sentinel_sent = False
+                    deadline = time.monotonic() + 1.0
+                    while not sentinel_sent and not commit_task.done():
+                        try:
+                            pending_chunks.put_nowait(None)
+                            sentinel_sent = True
+                        except asyncio.QueueFull:
+                            if time.monotonic() >= deadline:
+                                break
+                            await asyncio.sleep(0.01)
+                    if not sentinel_sent:
+                        commit_task.cancel()
+                except asyncio.CancelledError:
+                    # a new playback can take over here too, as in the drain below
+                    producer_stopped_cleanly = False
                     commit_task.cancel()
             else:
                 commit_task.cancel()
