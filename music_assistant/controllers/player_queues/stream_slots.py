@@ -180,9 +180,9 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         :param queue_id: The queue that needs the slot.
         :param stop_playback: Ask instead for a queue whose playback holds the only slot
             (see refuse_held_stream_slot), on a player the caller may control, which the given
-            queue's own play action stops when the provider's take-over setting is on.
-            Playback the server continues by itself, such as to the next item of a queue,
-            stops nothing.
+            queue's own play action for a user stops when the provider's take-over setting is
+            on. Anonymous playback, and playback the server continues by itself, such as to the
+            next item of a queue, stop nothing.
         """
         return (
             self._stream_slot_to_take_over(provider_instance, queue_id, stop_playback) is not None
@@ -212,8 +212,8 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         """
         Raise when playback on other queues holds the slot of every source of an item.
 
-        A source whose take-over setting is on counts as free when that playback is on a player
-        the caller may control: the start stops it.
+        A source whose take-over setting is on counts as free when the play is for a user and
+        that playback is on a player the caller may control: the start stops it.
 
         :param media_item: The playlist, album or track about to be played.
         :param queue_id: The queue that is about to play it.
@@ -222,6 +222,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             free slot.
         """
         sources = playback_sources_for(self.mass, user)
+        userid = user.user_id if user else None
         refusal: ProviderStreamLimitError | None = None
         for mapping in media_item.provider_mappings:
             if not mapping.available:
@@ -232,8 +233,8 @@ class StreamSlotsMixin(_PlayerQueuesBase):
                     self._refuse_held_stream_slot(
                         provider.instance_id,
                         queue_id,
-                        user.user_id if user else None,
-                        takes_over=self._takes_over_playback(provider),
+                        userid,
+                        takes_over=self._takes_over_playback(provider, userid),
                     )
                 except ProviderStreamLimitError as err:
                     refusal = refusal or err
@@ -595,7 +596,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
                 provider.max_concurrent_streams != 1
                 or queue_data is None
                 or not queue_data.own_play_action
-                or not self._takes_over_playback(provider)
+                or not self._takes_over_playback(provider, userid)
             ):
                 return None
             return next(
@@ -636,16 +637,21 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             ):
                 yield holder_id
 
-    def _takes_over_playback(self, provider: Provider) -> bool:
+    def _takes_over_playback(self, provider: Provider, userid: str | None) -> bool:
         """
         Return whether a start that runs now stops other playback that holds the provider's slot.
 
+        Only a start for a user does: anonymous playback, such as a Music Quiz round, stops
+        nobody.
+
         :param provider: The provider instance whose only slot is held.
+        :param userid: The user the start is for, None for anonymous playback.
         """
         # playback the server continues by itself, such as the next item of a queue, stops
         # nothing
         return (
-            provider.config.get_value(CONF_TAKE_OVER_PLAYBACK) is True
+            userid is not None
+            and provider.config.get_value(CONF_TAKE_OVER_PLAYBACK) is True
             and not self.mass.players.continues_playback()
         )
 

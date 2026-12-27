@@ -642,14 +642,15 @@ by default, shown only for such an account). With it off, a start is refused whi
 source paced by playback holds the slot, and the apps ask the user whether to stop that player.
 With it on, a start that a command asked for (an app, the API, Home Assistant, a player's own
 buttons) stops that queue instead, when the user who starts may control its player; otherwise it
-is refused as before. This is the last resort: another account of the item that has a free slot
-plays it first, and the holder must have audio before it is stopped. The stopped queue keeps its
-items and position, and is not resumed on another source. A play command is not refused early
-over such a queue. Playback the server continues by itself (`continues_playback`: the next track
-of a queue that played out, a restart that applies a changed setting or follows a stall, a next or
-previous step, the resume after an announcement, a voice request, a calibration, a room correction
-measurement or a regroup) and a player that fetches the stream of the next track never stop another
-queue: a command that regroups players asks for no start.
+is refused as before. Anonymous playback, such as a Music Quiz round, never stops another player.
+This is the last resort: another account of the item that has a free slot plays it first, and the
+holder must have audio before it is stopped. The stopped queue keeps its items and position, and is
+not resumed on another source. A play command is not refused early over such a queue. Playback the
+server continues by itself (`continues_playback`: the next track of a queue that played out, a
+restart that applies a changed setting or follows a stall, a next or previous step, the resume after
+an announcement, a voice request, a calibration, a room correction measurement or a regroup) and a
+player that fetches the stream of the next track never stop another queue: a command that regroups
+players asks for no start.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the

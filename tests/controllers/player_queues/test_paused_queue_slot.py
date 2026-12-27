@@ -80,6 +80,7 @@ STARTING_QUEUE = "kitchen"
 BORROWING_QUEUE = "office"
 OWNER = "owner"
 BORROWER = "housemate"
+LISTENER = "listener"
 PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
 # how the playback that holds the slot keeps it until its item ends
 REALTIME = "realtime"
@@ -1330,9 +1331,10 @@ def _set_take_over(rig: _Rig, value: object = True, continues_playback: bool = F
 
 
 def _start_by_command(rig: _Rig) -> QueueItem:
-    """Register the queue whose own play action needs the provider's only slot."""
+    """Register the queue whose own play action for a user needs the provider's only slot."""
     item = rig.add_queue(STARTING_QUEUE, PlaybackState.IDLE)
     rig.queues._queue_data[STARTING_QUEUE].own_play_action = True
+    rig.queues._queue_data[STARTING_QUEUE].userid = LISTENER
     return item
 
 
@@ -1377,11 +1379,13 @@ async def test_a_start_with_the_take_over_setting_off_is_refused_as_before(
     holder_buffer = await _hold_the_slot(rig, holder)
     starting_item = _start_by_command(rig)
 
+    listener = User(user_id=LISTENER, username=LISTENER, role=UserRole.USER)
+
     started = asyncio.get_running_loop().time()
     with pytest.raises(ProviderStreamHeldError):
         await rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=15)
     with pytest.raises(ProviderStreamHeldError):
-        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
+        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, listener)
 
     assert asyncio.get_running_loop().time() - started < 1
     rig.stop_device.assert_not_awaited()
@@ -1417,18 +1421,23 @@ async def test_a_start_with_the_take_over_setting_on_leaves_a_player_out_of_reac
 
 
 @pytest.mark.parametrize(
-    ("own_play_action", "continues_playback"),
-    [(False, False), (True, True)],
-    ids=["the-stream-of-an-item-it-plays-on-to", "playback-the-server-continues"],
+    ("own_play_action", "continues_playback", "userid"),
+    [(False, False, LISTENER), (True, True, LISTENER), (True, False, None)],
+    ids=["the-stream-of-an-item-it-plays-on-to", "playback-the-server-continues", "anonymous"],
 )
 async def test_a_queue_that_plays_on_by_itself_takes_no_playback_over(
-    rig: _Rig, own_play_action: bool, continues_playback: bool, holder: str
+    rig: _Rig, own_play_action: bool, continues_playback: bool, userid: str | None, holder: str
 ) -> None:
-    """Only a start a command asked for stops other playback: a queue moving on is refused."""
+    """
+    Only a start for a user that a command asked for stops other playback.
+
+    A queue moving on is refused, and so is anonymous playback, such as a Music Quiz round.
+    """
     _set_take_over(rig, continues_playback=continues_playback)
     holder_buffer = await _hold_the_slot(rig, holder)
     next_item = rig.add_queue(STARTING_QUEUE, PlaybackState.PLAYING)
     rig.queues._queue_data[STARTING_QUEUE].own_play_action = own_play_action
+    rig.queues._queue_data[STARTING_QUEUE].userid = userid
 
     with pytest.raises(ProviderStreamHeldError):
         await rig.audio.get_audio_buffer(next_item, reason="streaming", capacity_wait_timeout=15)
@@ -1439,19 +1448,30 @@ async def test_a_queue_that_plays_on_by_itself_takes_no_playback_over(
 
 
 @pytest.mark.parametrize(
-    ("stored", "continues_playback", "refused"),
-    [(True, False, False), (False, False, True), (True, True, True)],
-    ids=["on", "off", "on-for-playback-the-server-continues"],
+    ("stored", "continues_playback", "userid", "refused"),
+    [
+        (True, False, LISTENER, False),
+        (False, False, LISTENER, True),
+        (True, True, LISTENER, True),
+        (True, False, None, True),
+    ],
+    ids=["on", "off", "on-for-playback-the-server-continues", "on-for-anonymous-playback"],
 )
 async def test_a_play_is_refused_early_only_when_it_may_not_take_the_playback_over(
-    rig: _Rig, stored: object, continues_playback: bool, refused: bool, holder: str
+    rig: _Rig,
+    stored: object,
+    continues_playback: bool,
+    userid: str | None,
+    refused: bool,
+    holder: str,
 ) -> None:
     """A play that takes the held source over goes ahead to its tracks."""
     _set_take_over(rig, stored, continues_playback)
     holder_buffer = await _hold_the_slot(rig, holder)
+    user = User(user_id=userid, username=userid, role=UserRole.USER) if userid else None
 
     with pytest.raises(ProviderStreamHeldError) if refused else contextlib.nullcontext():
-        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
+        rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, user)
 
     await holder_buffer.clear()
 
