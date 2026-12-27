@@ -7,7 +7,7 @@ import html
 import logging
 import re
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -88,7 +88,7 @@ async def passkey(auth_manager: AuthenticationManager, user: User) -> SoftAuthen
 @pytest.fixture
 async def browser(auth_manager: AuthenticationManager) -> AsyncGenerator[Browser]:
     """
-    Provide a browser that opens the sign-in pages of the server over HTTP.
+    Provide a browser that opens the sign-in pages of the server, by the routes it registers.
 
     :param auth_manager: The authentication manager.
     """
@@ -96,12 +96,18 @@ async def browser(auth_manager: AuthenticationManager) -> AsyncGenerator[Browser
     webserver.mass.translations = AsyncMock()
     command: Any = auth_manager.start_passkey_sign_in
     webserver.mass.register_api_command(command.api_cmd, command, authenticated=False)
+    server = MagicMock(setup=AsyncMock(), port=8095, bind_ip="127.0.0.1")
+    with (
+        patch.object(webserver, "_server", server),
+        patch.object(auth_manager, "setup", AsyncMock()),
+        patch.object(webserver.remote_access, "setup", AsyncMock()),
+        patch.object(webserver.mass, "get_server_info", MagicMock()),
+    ):
+        await webserver.setup(webserver.config)
     app = web.Application(client_max_size=MAX_FORM_SIZE)
-    app.router.add_get("/auth/authorize", webserver._handle_auth_authorize)
-    app.router.add_get("/auth/callback", webserver._handle_auth_callback)
-    app.router.add_get("/auth/passkey", webserver._handle_passkey_page)
-    app.router.add_post("/auth/passkey", webserver._handle_passkey_answer)
-    app.router.add_post("/api", webserver._handle_jsonrpc_api_command)
+    for method, path, handler in server.setup.call_args.kwargs["static_routes"]:
+        if path == "/api" or path.startswith("/auth/"):
+            app.router.add_route(method, path, handler)
     async with TestClient(TestServer(app)) as client:
         yield client
 
@@ -256,6 +262,9 @@ async def test_a_state_signs_in_once_and_expires(
         started = await _start(auth_manager)
         late = await _start(auth_manager)
         assert (await _answer(browser, started["state"], passkey)).status == 302
+        again = await _answer(browser, started["state"], passkey)
+        assert again.status == 400
+        assert EXPIRED in await again.text()
 
         clock.monotonic.return_value = 1000.0 + PENDING_LOGIN_TTL
         for state in (started["state"], late["state"], "unknown"):
@@ -272,11 +281,24 @@ async def test_two_answers_at_once_sign_in_once(
     """The state decides, also when each answer has a challenge of its own."""
     started = await _start(auth_manager)
     challenges = [await _get_challenge(browser) for _ in range(2)]
+    verify = auth_manager.passkeys.finish_sign_in
+    verified: list[User] = []
+    both_verified = asyncio.Event()
 
-    answers = await asyncio.gather(
-        *(_answer(browser, started["state"], passkey, challenge=one) for one in challenges)
-    )
+    async def _verify_together(challenge_id: str, credential: dict[str, Any]) -> User:
+        user = await verify(challenge_id, credential)
+        verified.append(user)
+        if len(verified) == 2:
+            both_verified.set()
+        await asyncio.wait_for(both_verified.wait(), timeout=10)
+        return user
 
+    with patch.object(auth_manager.passkeys, "finish_sign_in", _verify_together):
+        answers = await asyncio.gather(
+            *(_answer(browser, started["state"], passkey, challenge=one) for one in challenges)
+        )
+
+    assert len(verified) == 2
     assert sorted(answer.status for answer in answers) == [302, 400]
 
 
