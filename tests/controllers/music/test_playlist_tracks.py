@@ -545,6 +545,7 @@ async def test_track_playlists_returns_library_playlists_containing_the_track(
     mass: MusicAssistant,
 ) -> None:
     """A library track resolves to the visible library playlists that list it."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
     db_playlist = await mass.music.playlists.add_item_to_library(
         _in_library(_playlist(INSTANCE, PLAYLIST_ID))
     )
