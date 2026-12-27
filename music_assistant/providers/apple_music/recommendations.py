@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 _STATION_BATCH_SIZE = 25
 # content types of the personal recommendations that are kept
 _RECOMMENDED_TYPES = ("stations", "albums", "playlists")
+# the leading sections, in Apple's order, are the rows shown by default
+_DEFAULT_ENABLED_SECTIONS = 2
 
 
 def _slugify_title(title: str) -> str:
@@ -154,6 +156,7 @@ class AppleMusicRecommendationManager:
                     item_id=_slugify_title(title),
                     provider=self.provider.instance_id,
                     name=title,
+                    enabled_by_default=len(folders) < _DEFAULT_ENABLED_SECTIONS,
                 )
             folders[title].items.append(media_item)
         return list(folders.values())

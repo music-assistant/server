@@ -21,7 +21,13 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    request_priority,
+)
 from music_assistant.providers.lastfm_recommendations import (
     SUPPORTED_FEATURES,
     LastFMRecommendationsProvider,
@@ -99,6 +105,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Based on your top 5 artists",
             icon="mdi-account-music-outline",
+            enabled_by_default=True,
         ),
         RecommendationFolder(
             item_id=f"{INSTANCE_ID}_chart_top_tracks",
@@ -117,6 +124,7 @@ def _make_folders() -> list[RecommendationFolder]:
             ),
             subtitle="Most popular tracks worldwide",
             icon="mdi-chart-box",
+            enabled_by_default=False,
         ),
     ]
 
@@ -142,6 +150,7 @@ async def test_get_recommendations_returns_rows_without_items(
     assert similar_artists.translation_params == ["5"]
     assert similar_artists.icon == "mdi-account-music-outline"
     assert similar_artists.subtitle == "Based on your top 5 artists"
+    assert [row.enabled_by_default for row in rows] == [True, False]
     # stripping produced fresh copies: the in-memory folders keep their items
     assert similar_artists is not folders[0]
     assert len(folders[0].items) == 1
@@ -293,6 +302,7 @@ async def test_artist_toptracks_rank_library_tracks_with_one_lastfm_request(
     # one library read, no search on a music provider and no MusicBrainz lookup
     assert mass_mock.music.mock_calls == [call.artists.get_library_artist_tracks("1")]
     mass_mock.get_provider.assert_not_called()
+    assert not mass_mock.metadata.musicbrainz.mock_calls
     # the second "Nude" lists the remaining (live) version, "Lucky" falls outside the limit
     assert [track.item_id for track in tracks] == ["2", "4", "5", "3"]
 
@@ -538,6 +548,31 @@ async def test_rate_limited_toptracks_are_not_cached(
     assert not responses
 
 
+async def test_held_back_background_request_is_repeated(
+    provider: LastFMRecommendationsProvider, mass_mock: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background request the proxy budget holds back for a short wait is sent again."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(provider_proxy_controller, "sleep", fake_sleep)
+    responses = _use_http_responses(
+        provider,
+        mass_mock,
+        [
+            ProxyBudgetUsedUpError("held back", backoff_time=4),
+            (200, '{"toptracks": {"track": [{"name": "Creep"}]}}'),
+        ],
+    )
+
+    with request_priority(RequestPriority.LOW):
+        assert await provider.api.get_artist_top_tracks("Radiohead") == [{"name": "Creep"}]
+    assert not responses
+    assert slept == [4]
+
+
 class _FakeResponse:
     """A canned Last.fm HTTP response."""
 
@@ -575,8 +610,8 @@ class _FakeResponse:
 def _use_http_responses(
     provider: LastFMRecommendationsProvider,
     mass_mock: Mock,
-    responses: list[tuple[int, str] | tuple[int, str, dict[str, str]] | TimeoutError],
-) -> list[tuple[int, str] | tuple[int, str, dict[str, str]] | TimeoutError]:
+    responses: list[tuple[int, str] | tuple[int, str, dict[str, str]] | Exception],
+) -> list[tuple[int, str] | tuple[int, str, dict[str, str]] | Exception]:
     """
     Give the provider a real Last.fm API client that gets the given responses in order.
 
@@ -590,7 +625,7 @@ def _use_http_responses(
 
     def _get(*_args: Any, **_kwargs: Any) -> _FakeResponse:
         response = remaining.pop(0)
-        if isinstance(response, TimeoutError):
+        if isinstance(response, Exception):
             raise response
         return _FakeResponse(*response)
 

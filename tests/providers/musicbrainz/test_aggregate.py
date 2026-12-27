@@ -251,7 +251,10 @@ async def test_album_and_its_digital_edition_from_the_answer(rig: Rig) -> None:
     assert len(edition.relations or []) == 3
     rig.mirror.assert_not_awaited()
     rig.proxy.aggregate.assert_awaited_once_with(
-        MediaType.ALBUM, rig.provider.aggregate_evidence(album), STREAMING_DOMAINS
+        MediaType.ALBUM,
+        rig.provider.aggregate_evidence(album),
+        STREAMING_DOMAINS,
+        group_listing=True,
     )
 
 
@@ -369,6 +372,19 @@ async def test_the_proxy_is_asked_only_on_a_cache_miss(rig: Rig) -> None:
     async with rig.client.aggregate_scope(MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID)):
         await rig.client.get_data(RELEASE_KEY)
     rig.proxy.aggregate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("group_listing", [True, False])
+async def test_the_answer_passes_on_whether_the_group_listing_is_asked(
+    rig: Rig, group_listing: bool
+) -> None:
+    """The aggregate is asked with the group listing unless the answer leaves it out."""
+    rig.mirror_answers({RELEASE_KEY: {"id": RELEASE_ID}})
+    async with rig.provider.aggregate_answer(
+        MediaType.ALBUM, AggregateEvidence(mbid=RELEASE_ID), group_listing=group_listing
+    ):
+        await rig.client.get_data(RELEASE_KEY)
+    assert rig.proxy.aggregate.await_args.kwargs == {"group_listing": group_listing}
 
 
 async def test_concurrent_and_nested_requests_share_one_aggregate(rig: Rig) -> None:
@@ -499,7 +515,7 @@ async def test_a_call_joining_an_aggregate_only_fetch_asks_again(rig: Rig) -> No
     """A normal call that shares the fetch of an aggregate-only call still gets its answer."""
     proxy_asked, proxy_answers = asyncio.Event(), asyncio.Event()
 
-    async def _slow_aggregate(*_args: Any) -> None:
+    async def _slow_aggregate(*_args: Any, **_kwargs: Any) -> None:
         proxy_asked.set()
         await proxy_answers.wait()
 

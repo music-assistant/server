@@ -572,6 +572,22 @@ class TestRestart:
         client_class.assert_not_called()
         provider.try_add_player.assert_not_awaited()
 
+    async def test_only_the_set_of_a_leader_without_a_config_is_dropped(self) -> None:
+        """A set whose leader was removed is forgotten at the start, another one is kept."""
+        provider = _provider(stored={LEFT_ID: {RIGHT_UUID: 2}, THIRD_ID: {FOURTH_UUID: 2}})
+        provider.mass.config.get_protocol_record = MagicMock(
+            side_effect={THIRD_ID: {"protocol_id": THIRD_ID}}.get
+        )
+        coordinator: NativeGroupCoordinator = provider.native_groups
+
+        await coordinator.load_native_sets()
+
+        assert not coordinator.is_native_set_member(RIGHT_ID)
+        assert coordinator.is_native_set_member(FOURTH_ID)
+        provider.mass.cache.delete.assert_awaited_once_with(
+            LEFT_ID, category=CACHE_CATEGORY_NATIVE_SETS, provider=INSTANCE_ID
+        )
+
 
 class TestFollowsUnreadLeader:
     """A follower is decided on once the slave list of its leader was read."""
@@ -781,6 +797,21 @@ class TestDiscovery:
         provider.mass.call_later.assert_not_called()
         provider.try_add_player.assert_awaited_once()
 
+    async def test_a_speaker_of_a_removed_leader_is_added(self) -> None:
+        """A speaker of a set is added as a player of its own once its leader was removed."""
+        provider = _discovery_provider(stored={LEFT_ID: {RIGHT_UUID: 2}})
+        await provider.native_groups.load_native_sets()
+
+        await WiimProvider.on_protocol_removed(provider, LEFT_ID)
+        with patch(
+            "music_assistant.providers.wiim.provider.WiiMClient",
+            return_value=_client("solo", []),
+        ):
+            await WiimProvider._discover_device(provider, RIGHT_IP, (RIGHT_IP,))
+
+        provider.schedule_discovery.assert_called_once_with()
+        provider.try_add_player.assert_awaited_once()
+
     async def test_a_speaker_of_a_disabled_player_is_not_contacted(
         self, provider: MagicMock
     ) -> None:
@@ -796,13 +827,17 @@ class TestDiscovery:
         provider.try_add_player.assert_not_awaited()
 
 
-async def test_the_player_of_a_pair_is_published_as_a_stereo_multi_channel_player(
-    scenario: Scenario,
-) -> None:
-    """The player of the leader of a pair shows as one stereo multi-channel player."""
+async def _pair_on_server(scenario: Scenario) -> tuple[Any, WiimPlayer]:
+    """
+    Attach the leader of a pair to its player on a running server.
+
+    :param scenario: The running server.
+    :return: The WiiM provider and the protocol of the leader.
+    """
     wiim: Any = await scenario.add_provider("wiim")
     wiim.wiim_controller = MagicMock(add_device=AsyncMock(), remove_device=AsyncMock())
     wiim.native_groups = NativeGroupCoordinator(wiim)
+    wiim.on_protocol_removed = partial(WiimProvider.on_protocol_removed, wiim)
     device = MagicMock(
         udn=f"uuid:{LEFT_UUID}",
         ip_address=LEFT_IP,
@@ -843,9 +878,75 @@ async def test_the_player_of_a_pair_is_published_as_a_stereo_multi_channel_playe
     ):
         await scenario.mass.players.register(protocol)
         await scenario.settle()
+    return wiim, protocol
+
+
+async def test_the_player_of_a_pair_is_published_as_a_stereo_multi_channel_player(
+    scenario: Scenario,
+) -> None:
+    """The player of the leader of a pair shows as one stereo multi-channel player."""
+    _, protocol = await _pair_on_server(scenario)
 
     player = protocol.player
     assert player is not None
     assert player.type == PlayerType.MULTI_CHANNEL
     assert player.channel_layout == ChannelLayout.STEREO
     assert player.group_members == []
+
+
+@pytest.mark.parametrize("available", [True, False], ids=["online", "offline"])
+async def test_the_set_is_forgotten_when_the_player_of_its_leader_is_removed(
+    scenario: Scenario, available: bool
+) -> None:
+    """The other speaker of a pair is no set speaker once the leader's player is removed."""
+    wiim, protocol = await _pair_on_server(scenario)
+    assert protocol.player is not None
+    player_id = protocol.player.player_id
+    assert await _stored_sets(scenario, wiim) == {LEFT_ID: {RIGHT_UUID: 2}}
+    if not available:
+        await scenario.mass.players.unregister(LEFT_ID)
+        await scenario.settle()
+
+    with patch.object(wiim, "schedule_discovery") as schedule_discovery:
+        await scenario.mass.players.remove(player_id)
+        await scenario.settle()
+
+    assert not wiim.native_groups.is_native_set_member(RIGHT_ID)
+    assert await _stored_sets(scenario, wiim) == {}
+    schedule_discovery.assert_called()
+
+
+async def test_the_set_is_kept_while_its_leader_is_away(scenario: Scenario) -> None:
+    """A pair stays known when its leader goes offline and when the provider starts again."""
+    wiim, _ = await _pair_on_server(scenario)
+
+    await scenario.mass.players.unregister(LEFT_ID)
+    await scenario.settle()
+    known_offline = wiim.native_groups.is_native_set_member(RIGHT_ID)
+    restarted = NativeGroupCoordinator(wiim)
+    await restarted.load_native_sets()
+
+    assert known_offline
+    assert restarted.is_native_set_member(RIGHT_ID)
+    assert await _stored_sets(scenario, wiim) == {LEFT_ID: {RIGHT_UUID: 2}}
+
+
+async def test_the_set_is_kept_when_its_leader_is_disabled(scenario: Scenario) -> None:
+    """A pair stays known when the user disables its player, also after a restart."""
+    wiim, protocol = await _pair_on_server(scenario)
+    assert protocol.player is not None
+
+    await scenario.mass.config.save_player_config(protocol.player.player_id, {"enabled": False})
+    await scenario.settle()
+    restarted = NativeGroupCoordinator(wiim)
+    await restarted.load_native_sets()
+
+    assert wiim.native_groups.is_native_set_member(RIGHT_ID)
+    assert restarted.is_native_set_member(RIGHT_ID)
+
+
+async def _stored_sets(scenario: Scenario, wiim: Any) -> dict[str, Any]:
+    """Return the native sets the cache of the server holds."""
+    return await scenario.mass.cache.get_all(
+        provider=wiim.instance_id, category=CACHE_CATEGORY_NATIVE_SETS
+    )

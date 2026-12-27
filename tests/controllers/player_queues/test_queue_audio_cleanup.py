@@ -1,10 +1,9 @@
 """
 Tests for which buffers a queue's audio cleanup is allowed to clear.
 
-A stop tears down the audio of the session it was issued for. When playback restarts
-before that teardown gets to run - only possible once the playback lock gives up on a
-wedged holder - the replacement session's producers must survive it, while the stopped
-session's producers still have to be killed.
+A stop tears down the audio of the session it was issued for, in a task of its own. When
+playback restarts before that teardown gets to run, the replacement session's producers must
+survive it, while the stopped session's producers still have to be killed.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -55,7 +55,7 @@ def _controller(items: list[QueueItem], playing: str | None = None) -> PlayerQue
     :param items: The queue's items.
     :param playing: Session the queue is playing now, or None once the stop cleared it.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl._queue_data = {
         QUEUE_ID: PlayerQueueData(queue=MagicMock(), items=items, session_id=playing)

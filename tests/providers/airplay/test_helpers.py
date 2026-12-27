@@ -50,19 +50,24 @@ ALAC_48000_24 = 1 << 21
 def test_cli_clock_time_ignores_wall_clock_steps() -> None:
     """A wall clock step does not move the cliairplay timeline."""
     clock = TimelineClock()
-    before = cli_clock_time(clock)
-    with (
-        patch("time.time", return_value=time.time() + 3600),
-        patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
-    ):
-        during = cli_clock_time(clock)
+    with patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14):
+        before = cli_clock_time(clock)
+        with (
+            patch("time.time", return_value=time.time() + 3600),
+            patch("time.time_ns", return_value=time.time_ns() + 3600 * 10**9),
+        ):
+            during = cli_clock_time(clock)
 
-    assert 0 <= during - before < 1
+    assert during == before
 
 
 def test_cli_clock_time_starts_at_unix_time() -> None:
     """The cliairplay timeline reads as unix time when the clock is created."""
-    assert abs(cli_clock_time(TimelineClock()) - time.time()) < 0.1
+    with (
+        patch("music_assistant.helpers.timeline_clock.raw_clock_ns", return_value=4 * 10**14),
+        patch("time.time_ns", return_value=1_700_000_000 * 10**9),
+    ):
+        assert cli_clock_time(TimelineClock()) == 1_700_000_000
 
 
 @pytest.mark.parametrize("rate_ppb", [0, 857_000, -857_000, 2_000_000])
@@ -255,6 +260,29 @@ async def test_probe_receiver_info_formats(info: dict[str, Any], expected_hires:
     assert bool(receiver.audio_formats & (ALAC_44100_24 | ALAC_48000_24)) is expected_hires
     mass.http_session.get.assert_called_once()
     assert mass.http_session.get.call_args.args[0] == "http://10.0.0.5:7000/info"
+
+
+@pytest.mark.parametrize(
+    ("info", "lists_aac"),
+    [
+        # Sonos: AAC at 44.1 kHz for both streams
+        (
+            {"supportedAudioFormatsExtended": {"audioStream": [18, 22], "bufferStream": [18, 22]}},
+            True,
+        ),
+        ({"supportedFormats": {"bufferStream": 1 << 22}}, True),
+        # a realtime stream carries no AAC, whatever the receiver lists for it
+        ({"supportedAudioFormatsExtended": {"audioStream": [22], "bufferStream": [21]}}, False),
+        # AAC at 48 kHz only, which is not the rate it is sent in
+        ({"supportedAudioFormatsExtended": {"bufferStream": [21, 23]}}, False),
+        ({}, False),
+    ],
+)
+async def test_probe_receiver_info_lists_aac(info: dict[str, Any], lists_aac: bool) -> None:
+    """A receiver lists AAC when its buffered stream takes it at 44.1 kHz."""
+    receiver = await probe_receiver_info(_mass_serving_info(info), "10.0.0.5", 7000)
+
+    assert receiver.lists_aac is lists_aac
 
 
 async def test_probe_receiver_info_reads_the_device_id_from_the_same_answer() -> None:

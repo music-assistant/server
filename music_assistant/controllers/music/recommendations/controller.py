@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from dataclasses import replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, cast
+from urllib.parse import unquote
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ProviderFeature
@@ -33,6 +35,11 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.media_capabilities import RecommendationsMixin
+
+
+# the filters a row's browse path may end in, after a "?"
+_ROW_FILTER = r"(?:providers=[^?&]*|hide_played=true)"
+_ROW_FILTERS_SUFFIX = re.compile(rf"\?({_ROW_FILTER}(?:&{_ROW_FILTER})*)\Z")
 
 
 class RecommendationsController:
@@ -99,11 +106,14 @@ class RecommendationsController:
 
         :param sub_path: The path after discover://: empty for the providers owning rows,
             "<provider>" for the rows of that provider, "<provider>/<item_id>" for all
-            items of that row.
+            items of that row. A row path may end in the filters of its Discover row, as
+            "?providers=<id>,<id>&hide_played=true" (each id percent-encoded), with the same
+            meaning as the `providers` and `hide_played` arguments of the row items command.
         :param random_seed: Keep the order of a random row stable across pages.
         """
         provider, _, item_id = sub_path.partition("/")
         if item_id:
+            item_id, providers, hide_played = _split_row_filters(item_id)
             # the browse view pages through the row, so a random row needs a seed even
             # when the caller does not ask for one: its own identity keeps it stable
             seed = random_seed if random_seed is not None else _row_seed(provider, item_id)
@@ -111,8 +121,10 @@ class RecommendationsController:
                 await self._get_row_items(
                     provider,
                     item_id,
+                    providers,
                     limit=RECOMMENDATIONS_BROWSE_LIMIT,
                     random_seed=seed,
+                    hide_played=hide_played,
                 )
             )
         rows = await self.get_recommendations()
@@ -235,6 +247,30 @@ def _row_seed(provider: str, item_id: str) -> int:
     """
     digest = hashlib.blake2s(f"{provider}/{item_id}".encode(), digest_size=4).digest()
     return int.from_bytes(digest, "big")
+
+
+def _split_row_filters(row_path: str) -> tuple[str, list[str] | None, bool]:
+    """
+    Split a row's browse path into its row id and the filters of its Discover row.
+
+    :param row_path: The part of a discover:// path after the provider.
+    :returns: The row id, the provider instance ids to keep items of (None for all) and
+        whether to leave out fully played items.
+    """
+    # only a suffix made of these filters counts, so a row id with a question mark of
+    # its own stays whole
+    if not (match := _ROW_FILTERS_SUFFIX.search(row_path)):
+        return row_path, None, False
+    providers = None
+    hide_played = False
+    for row_filter in match.group(1).split("&"):
+        if row_filter == "hide_played=true":
+            hide_played = True
+        else:
+            # an empty list hides every source, as on the Discover row
+            ids = row_filter.removeprefix("providers=").split(",")
+            providers = [unquote(prov) for prov in ids if prov]
+    return row_path[: match.start()], providers, hide_played
 
 
 def _without_played(

@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 import pytest
 from music_assistant_models.enums import IdentifierType
 
+from music_assistant.models.player_protocol import PlaybackQuirk
+
 # the real server with fake providers, for a player whose id is also that of its protocol
 from tests.scenarios.conftest import scenario  # noqa: F401
 from tests.scenarios.harness import FakeProtocol
@@ -20,8 +22,14 @@ def dlna_requires_content_length(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let the fake DLNA protocols need a content length, and no other fake protocol."""
     monkeypatch.setattr(
         FakeProtocol,
-        "requires_content_length",
-        property(lambda protocol: protocol.provider.domain == "dlna"),
+        "default_playback_quirks",
+        property(
+            lambda protocol: (
+                {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
+                if protocol.provider.domain == "dlna"
+                else set()
+            )
+        ),
     )
 
 

@@ -30,7 +30,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
+from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import PlayerFeature
 from music_assistant_models.errors import PlayerCommandFailed
 
@@ -481,12 +481,8 @@ def _volume_is_of_client(player: SendspinPlayer) -> bool:
 
     :param player: The player the announcement targets.
     """
-    if (target := player.player) is None:
-        return False
-    volume_control = target.volume_control_for_output(player.protocol_id)
-    if volume_control == PLAYER_CONTROL_NATIVE:
-        return target.own_protocol is player
-    return bool(volume_control == player.protocol_id)
+    target = player.player
+    return target is not None and target.output_owns_volume(player.protocol_id)
 
 
 async def _volume_around_clip(

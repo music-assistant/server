@@ -297,6 +297,41 @@ def test_compare_artist_name_normalization() -> None:
     assert compare.compare_artist(artist_a, artist_b) is True
 
 
+def test_compare_artist_ignores_leading_the() -> None:
+    """A leading 'The' does not block a strict artist match."""
+    artist_a = media_items.Artist(
+        item_id="1", provider="test1", name="The Traveling Wilburys", provider_mappings=set()
+    )
+    artist_b = media_items.Artist(
+        item_id="2", provider="test2", name="Traveling Wilburys", provider_mappings=set()
+    )
+    assert compare.compare_artist(artist_a, artist_b) is True
+    # 'The The' still differs from 'The Who'
+    artist_a.name = artist_b.name = "The The"
+    assert compare.compare_artist(artist_a, artist_b) is True
+    artist_b.name = "The Who"
+    assert compare.compare_artist(artist_a, artist_b) is False
+
+
+def test_artist_credits_ignore_leading_the() -> None:
+    """A leading 'The' does not block a station credit or a track's artist credits."""
+    wilburys = (
+        media_items.ItemMapping(
+            item_id="1", provider="spotify", name="Traveling Wilburys", media_type=MediaType.ARTIST
+        ),
+    )
+    assert compare.compare_artist_credit("The Traveling Wilburys", wilburys) is True
+    assert compare.compare_artist_credit("The Who", wilburys) is False
+
+    iheart = _provider_track(
+        "1", "iheartradio", name="Last Night", artist_names=("The Traveling Wilburys",)
+    )
+    spotify = _provider_track(
+        "2", "spotify", name="Last Night", artist_names=("Traveling Wilburys",)
+    )
+    assert compare.compare_track_evidence(iheart, spotify) == compare.TrackMatchConfidence.LIKELY
+
+
 def test_compare_album() -> None:
     """Test album comparison."""
     album_a = media_items.Album(
@@ -2106,6 +2141,19 @@ def test_compare_strings_punctuation_and_spacing_drift_matches() -> None:
     assert compare.compare_strings("All-4-One", "All4One") is True
 
 
+def test_compare_strings_ampersand_matches_and() -> None:
+    """An '&' and the word 'and' do not distinguish two names."""
+    assert (
+        compare.compare_strings("Tom Petty & The Heartbreakers", "Tom Petty and the Heartbreakers")
+        is True
+    )
+    assert compare.compare_strings("Love & Theft", "Love and Theft") is True
+    # a dropped '&' still matches a credit list
+    assert compare.compare_strings("Calvin Harris & Rihanna", "Calvin Harris, Rihanna") is True
+    # a leading 'The' still counts in a title
+    assert compare.compare_strings("The Wall", "Wall") is False
+
+
 def test_compare_strings_symbol_only_names_stay_distinct() -> None:
     """Names that normalize to nothing are compared raw, so only real duplicates match."""
     assert compare.compare_strings("!!!", "...") is False
@@ -2390,3 +2438,54 @@ def test_compare_track_duration_tolerance_counts_the_fraction(
     compare_item = _albumless_track("2", "test2", compare_duration)
 
     assert compare.compare_track(base_item, compare_item, strict=False) is expected
+
+
+def _credit_artists(*names: str) -> list[media_items.Artist]:
+    """Return the separately listed artists of one credit."""
+    return [
+        media_items.Artist(item_id=str(index), provider="test", name=name, provider_mappings=set())
+        for index, name in enumerate(names)
+    ]
+
+
+def test_compare_artist_credit_combined_credit_matches_separate_artists() -> None:
+    """A station credits several artists as one name where a provider lists them apart."""
+    artists = _credit_artists("FISHER", "LAUREL")
+
+    assert compare.compare_artist_credit("FISHER & LAUREL", artists) is True
+    assert compare.compare_artist_credit("LAUREL & FISHER", artists) is True
+    assert compare.compare_artist_credit("FISHER feat. LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER FT LAUREL", artists) is True
+    assert compare.compare_artist_credit("FISHER", artists) is True
+    # artists the track does not credit are no match
+    assert compare.compare_artist_credit("FISHER & SOMEONE", artists) is False
+    assert compare.compare_artist_credit("", artists) is False
+    assert compare.compare_artist_credit("FISHER & LAUREL", []) is False
+
+
+def test_compare_artist_credit_never_splits_a_band_name() -> None:
+    """A band name is one artist: part of it is not a credit of that band."""
+    # 'Mumford & Sons' and 'FISHER & LAUREL' are band names, not two artists each
+    assert compare.compare_artist_credit("Mumford", _credit_artists("Mumford & Sons")) is False
+    assert compare.compare_artist_credit("FISHER", _credit_artists("FISHER & LAUREL")) is False
+    # a structured artist list is comma-separated, so those are separate artists
+    assert (
+        compare.compare_artist_credit("FISHER & LAUREL", _credit_artists("FISHER, LAUREL")) is True
+    )
+
+
+def test_compare_artist_credit_primary_artist_covers_an_omitted_feature() -> None:
+    """A provider listing only the primary artist still matches a featured credit."""
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris")
+        )
+        is True
+    )
+    # a track that credits several artists must name them all
+    assert (
+        compare.compare_artist_credit(
+            "Calvin Harris feat. Rihanna", _credit_artists("Calvin Harris", "Someone Else")
+        )
+        is False
+    )

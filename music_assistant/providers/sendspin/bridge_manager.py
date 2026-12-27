@@ -8,9 +8,10 @@ rides on the protocol it bridges (its underlying protocol) and belongs to the
 player of that protocol.
 
 A player has one Sendspin output, whichever of its protocols can be bridged. One of
-them carries it: the first in BRIDGE_ORDER that holds it (see select_carrier). The
+them carries it: the one with the best bridge priority that holds it (see select_carrier). The
 stored output names its carrier, and a bridge only exists for the carrier, while that
-protocol is attached to its player and the user wants the Sendspin output.
+protocol is attached to its player and the user wants the Sendspin output. A player whose
+device is a Sendspin client itself plays through that client and gets no bridge.
 
 SendspinBridgeManagerBase reconciles that in one place. Providers subclass it and
 only supply policy (does this protocol qualify for a bridge?) and a bridge factory;
@@ -26,7 +27,7 @@ import logging
 from abc import ABC, abstractmethod
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, cast
 
 from music_assistant_models.enums import EventType
 
@@ -36,10 +37,12 @@ from music_assistant.constants import (
     CONF_PLAYERS,
     CONF_PROTOCOL_EXPERIMENTAL_NOTE,
     CONF_PROTOCOL_OFF_BY_DEFAULT,
+    CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
 )
 
 from .constants import (
+    BRIDGE_PREFIX,
     CONF_SENDSPIN_BRIDGE_STATIC_DELAYS,
     CONF_SENDSPIN_CAST_OPT_IN,
     CONF_SENDSPIN_STATIC_DELAY,
@@ -61,8 +64,8 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
-# The providers whose bridges carry the Sendspin output of a player, the first choice first.
-BRIDGE_ORDER: tuple[str, ...] = ("squeezelite", "airplay", "chromecast")
+# The bridge priority of a bridge manager that declares none.
+DEFAULT_BRIDGE_PRIORITY: Final[int] = 100
 
 # The players reported to have more than one stored Sendspin output, by those outputs.
 _REPORTED_OUTPUTS: set[tuple[str, ...]] = set()
@@ -95,6 +98,10 @@ class BridgeConnection:
     attached: bool
     # its bridge manager wants a bridge for it, which is only known while it is attached
     qualifies: bool = False
+    # the bridge priority of its manager, None while its provider is not loaded
+    priority: int | None = DEFAULT_BRIDGE_PRIORITY
+    # its provider is not loaded because loading it failed, not because it still loads
+    load_failed: bool = False
 
 
 def select_carrier(
@@ -103,9 +110,11 @@ def select_carrier(
     """
     Return the id of the protocol that carries the Sendspin output of a player.
 
-    That is the first connection in BRIDGE_ORDER that holds the output. A connection the
-    user has switched on holds it when it qualifies while it is attached, and when it is
-    the one that carried the output before while it is away.
+    That is the connection with the best (lowest) bridge priority that holds the output. A
+    connection the user has switched on holds it when it qualifies while it is attached, and
+    when it is the one that carried the output before while it is away. One whose provider
+    still loads comes first, as its priority is not known yet; one whose provider failed to
+    load comes last.
 
     :param connections: The protocols of the player that can be bridged.
     :param stored_carrier_id: Id of the protocol the stored output rides on, if any.
@@ -221,6 +230,22 @@ def store_static_delay(
     return True
 
 
+def bridge_returns_to_group(mass: MusicAssistant, protocol_id: str, group_id: str) -> bool:
+    """
+    Return whether the Sendspin bridge on a protocol brings itself back to a group player.
+
+    :param mass: The Music Assistant instance.
+    :param protocol_id: Id of the protocol the bridge rides on.
+    :param group_id: Id of the group player.
+    """
+    if (protocol := mass.players.get_protocol(protocol_id)) is None:
+        return False
+    manager = getattr(protocol.provider, "bridge_manager", None)
+    return isinstance(manager, SendspinBridgeManagerBase) and manager.returns_to_group(
+        protocol_id, group_id
+    )
+
+
 async def evaluate_bridge_of(mass: MusicAssistant, protocol_id: str) -> None:
     """
     Bring the Sendspin bridges of the player of a protocol in line with what is wanted.
@@ -257,7 +282,8 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
 
     Owns the desired-state reconciliation: a bridge exists if and only if its protocol
     carries the Sendspin output of its player and the lifecycle allows it (bridged
-    protocol attached, the Sendspin output wanted, Sendspin provider available).
+    protocol attached, the Sendspin output wanted, no Sendspin client of the device itself
+    on the player, Sendspin provider available).
     Subclasses provide the policy and the bridge factory. Every id is the id of the
     provider's own protocol that is bridged.
     """
@@ -266,6 +292,10 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
     # carries. Such a bridge is experimental: the output is switched off by default until
     # the user switches it on once while a bridge of this provider carries it.
     experimental_note: str | None = None
+
+    # The rank of this provider's bridges when more than one protocol of a player can carry
+    # its Sendspin output (lower is preferred).
+    bridge_priority: ClassVar[int] = DEFAULT_BRIDGE_PRIORITY
 
     # Player state fields a change of which evaluates the bridges of the player again.
     _policy_state_fields: frozenset[str] = frozenset({"output_protocols"})
@@ -409,6 +439,15 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
         :param protocol_id: The id of the bridged protocol.
         """
         return self._bridges.get(protocol_id)
+
+    def returns_to_group(self, protocol_id: str, group_id: str) -> bool:
+        """
+        Return whether the bridge of a protocol brings itself back to a group player.
+
+        :param protocol_id: The id of the bridged protocol.
+        :param group_id: Id of the group player.
+        """
+        return False
 
     def bridge_client_id(self, protocol: PlayerProtocol) -> str | None:
         """
@@ -670,6 +709,8 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
         if protocol.player is None:
             # a bridge belongs to the player of the protocol it rides on
             return False
+        if _has_own_sendspin_client(self.mass, protocol.player):
+            return False
         if client_id := self._client_ids.get(protocol.protocol_id):
             carrier_id = self.mass.config.get_protocol_value(client_id, CONF_UNDERLYING_PLAYER_ID)
             if isinstance(carrier_id, str) and carrier_id != protocol.protocol_id:
@@ -768,11 +809,11 @@ class SendspinBridgeManagerBase[BridgeT: SendspinBridge](ABC):
                 self.mass.create_task(self.evaluate_bridge(protocol))
 
 
-def _place_in_order(connection: BridgeConnection) -> int:
-    """Return the place of a connection in BRIDGE_ORDER, after the last for an unlisted one."""
-    if connection.domain in BRIDGE_ORDER:
-        return BRIDGE_ORDER.index(connection.domain)
-    return len(BRIDGE_ORDER)
+def _place_in_order(connection: BridgeConnection) -> tuple[int, int, str, str]:
+    """Return the sort key of a connection: a loading provider first, a failed one last."""
+    if connection.priority is None:
+        return (2 if connection.load_failed else 0, 0, connection.domain, connection.protocol_id)
+    return (1, connection.priority, connection.domain, connection.protocol_id)
 
 
 def _is_bridge_output(record: Any) -> bool:
@@ -789,6 +830,36 @@ def _is_bridge_output(record: Any) -> bool:
         and isinstance(values, dict)
         and isinstance(values.get(CONF_UNDERLYING_PLAYER_ID), str)
     )
+
+
+def _has_own_sendspin_client(mass: MusicAssistant, player: Player) -> bool:
+    """
+    Return whether a player has a Sendspin client that is no bridge: its device is one itself.
+
+    That client is attached to the player, or away while the user has it switched on.
+
+    :param mass: The Music Assistant instance.
+    :param player: The player.
+    """
+    for protocol_id in mass.config.get_protocol_ids_of_player(player.player_id):
+        # a client under the id of a bridge is one the bridge may still claim, such as a Cast
+        # receiver app that connected before it
+        if protocol_id.startswith(BRIDGE_PREFIX):
+            continue
+        record = mass.config.get_protocol_record(protocol_id)
+        if (
+            not isinstance(record, dict)
+            or str(record.get("provider") or "").split("--", maxsplit=1)[0] != "sendspin"
+            or _is_bridge_output(record)
+            or not mass.config.is_protocol_switched_on(protocol_id)
+        ):
+            continue
+        client = mass.players.get_protocol(protocol_id)
+        if client is not None and client.session_only:
+            # connected as a player of its own for now, it is no output of this player
+            continue
+        return True
+    return False
 
 
 def _get_managed_protocols(
@@ -819,16 +890,33 @@ def _get_connections(mass: MusicAssistant, player: Player) -> list[BridgeConnect
     connections: dict[str, BridgeConnection] = {}
     for protocol_id in mass.config.get_protocol_ids_of_player(player.player_id):
         record = mass.config.get_protocol_record(protocol_id)
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or not (provider_id := str(record.get("provider") or "")):
             continue
-        domain = str(record.get("provider") or "").split("--", maxsplit=1)[0]
-        if domain in BRIDGE_ORDER:
-            connections[protocol_id] = BridgeConnection(
-                protocol_id,
-                domain,
-                switched_on=mass.config.is_protocol_switched_on(protocol_id),
-                attached=False,
-            )
+        domain = provider_id.split("--", maxsplit=1)[0]
+        if domain == "sendspin":
+            continue
+        switched_on = mass.config.is_protocol_switched_on(protocol_id)
+        if (provider := mass.get_provider(provider_id, return_unavailable=True)) is not None:
+            if not isinstance(
+                manager := getattr(provider, "bridge_manager", None), SendspinBridgeManagerBase
+            ):
+                continue
+            priority: int | None = manager.bridge_priority
+        elif switched_on:
+            # whether it can be bridged is only known once its provider is loaded
+            priority = None
+        else:
+            continue
+        connections[protocol_id] = BridgeConnection(
+            protocol_id,
+            domain,
+            switched_on=switched_on,
+            attached=False,
+            priority=priority,
+            # a successful load clears the error of the provider
+            load_failed=priority is None
+            and mass.config.get(f"{CONF_PROVIDERS}/{provider_id}/last_error") is not None,
+        )
     for protocol, manager in _get_managed_protocols(player):
         connections[protocol.protocol_id] = BridgeConnection(
             protocol.protocol_id,
@@ -837,6 +925,7 @@ def _get_connections(mass: MusicAssistant, player: Player) -> list[BridgeConnect
             attached=True,
             qualifies=manager.qualifies(protocol)
             and manager._client_ids.get(protocol.protocol_id) is not None,
+            priority=manager.bridge_priority,
         )
     return list(connections.values())
 

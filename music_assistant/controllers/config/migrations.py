@@ -6,11 +6,12 @@ import logging
 import re
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, TypeIs
 
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     CrossfadeMode,
+    ProviderType,
     TaskScheduleType,
     VolumeNormalizationMode,
 )
@@ -23,25 +24,32 @@ from music_assistant.constants import (
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_CACHED_ARP_MAC,
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
     CONF_DEFAULT_IMAGE_ENGINE,
     CONF_DEFAULT_SPEECH_ENGINE,
     CONF_DEFAULT_TEXT_ENGINE,
+    CONF_DSP_GAINS_MIGRATED,
+    CONF_DSP_LIMITER_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED,
     CONF_EMBY_ALBUM_ARTISTS_HEAL_PENDING,
     CONF_ENABLE_ICY_METADATA,
     CONF_ENABLED,
     CONF_ICON,
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED,
+    CONF_LIBRARY_SYNC_SCHEDULE_PENDING,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
+    CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_DSP,
+    CONF_PLAYER_DSP_PRESETS,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
@@ -62,7 +70,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    NON_HTTP_PROVIDERS,
+    MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
     PlaybackMethod,
     PlaybackQuality,
@@ -79,6 +87,7 @@ from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
     CONF_FILE_NAMES_REREAD_DUE,
+    CONF_FOLDER_NAMES_REREAD_DUE,
     CONF_REREAD_ALL_FILES_DUE,
     CONF_VARIOUS_ARTISTS_REREAD_DUE,
 )
@@ -94,9 +103,6 @@ LOGGER = logging.getLogger(__name__)
 # removed automatic-player-selection sentinel of the connected-player plugins, only
 # referenced by their migration
 LEGACY_PLAYER_ID_AUTO = "__auto__"
-
-# shared prefix of the removed per-player Bose SoundTouch preset keys
-LEGACY_BOSE_PRESET_KEY_PREFIX = "preset_"
 
 # removed MSX Bridge provider config keys, only referenced by their migration
 LEGACY_MSX_BRIDGE_KEYS = ("enable_player_grouping", "enable_sendspin_bridge")
@@ -183,12 +189,18 @@ RETIRED_BUILTIN_PROVIDER_DOMAINS = ("builtin_player", "universal_player", "sends
 # own, only referenced by the migration that folds those outputs into one
 LEGACY_SENDSPIN_BRIDGE_ORDER = ("airplay", "squeezelite", "chromecast")
 
-# values of a Sendspin output that the migration to one output per player reads and writes
+# the provider domains that did not stream over HTTP when the migrations below were written
+LEGACY_NON_HTTP_PROVIDERS: Final[tuple[str, ...]] = ("airplay", "sendspin", "snapcast")
+
+# values of a Sendspin output that the Sendspin migrations read and write
 _SENDSPIN_STATIC_DELAY = "sendspin_static_delay"
 _SENDSPIN_BRIDGE_STATIC_DELAYS = "sendspin_bridge_static_delays"
 _SENDSPIN_CAST_OPT_IN = "sendspin_cast_opt_in"
 # value of a Cast protocol whose bridge had yet to switch its new output off
 _LEGACY_SENDSPIN_OPT_OUT_PENDING = "sendspin_opt_out_pending"
+# how much later the Sendspin Cast receiver used to play than the one that replaced it, at the
+# same static delay
+_LEGACY_CAST_RECEIVER_LATENESS_MS = 200
 
 # values of a Sendspin output that describe that output only, which no other one inherits
 _SENDSPIN_OUTPUT_OWN_KEYS = frozenset(
@@ -658,7 +670,7 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # provider key whose config had already been removed (e.g. removing an unsupported provider
     # while a load/retry was still in flight), leaving an entry with only a last_error and no
     # 'domain'. Such stubs are dead data and crash get_provider_configs on startup.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     all_provider_configs = data.get(CONF_PROVIDERS, {})
     if isinstance(all_provider_configs, dict):
         orphaned = [
@@ -672,34 +684,29 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
             changed = True
 
     # Move queue-scoped settings (crossfade duration, volume normalization) from the per-player
-    # config to the new per-queue config (queue_id == player_id, so the id maps 1:1).
-    # TODO: remove after 2.11 release
+    # config to the new per-queue config, under the player id: the queue of the player moves
+    # them to its own id when the player registers.
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_queue_settings(data):
         changed = True
 
     # Promote local_audio attribution stubs to regular players and fold the settings of
     # their (now obsolete) universal player wrappers back onto them.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_local_audio_attribution_stubs(data):
         changed = True
 
     # Give Apple TVs paired before native power control existed the current
     # default ("native") instead of the stale "none" that hid their power button.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_airplay_apple_power_control(data):
         changed = True
 
         # Move player-owned credential/pairing keys (AirPlay creds, Fully Kiosk / MPD password)
     # from the player config `values` into the player's encrypted `setup_data`, so those reads
     # switch to Player.get_setup_value now that pairing/credentials are owned by the setup flows.
-    # TODO: remove after 2.11 release
+    # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
     if _migrate_player_setup_data(data):
-        changed = True
-
-    # Drop the per-player Bose SoundTouch preset mappings; presets are now mapped once on
-    # the provider config and shared by all its speakers.
-    # TODO: remove after 2.11 release
-    if _migrate_bose_soundtouch_presets(data):
         changed = True
 
     # Rewrite stored player icons from legacy values (mdi-* names and pre-1.0 picker
@@ -736,6 +743,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # artists; the provider heals and clears the marker on its next album sync.
     # TODO: remove after 2.13 release
     if _migrate_emby_album_artists_heal(data):
+        changed = True
+
+    # Mark each music provider instance so the music controller moves its library sync tasks
+    # still on the former 12 hour default to 24 hours once it loads, if it is a streaming provider.
+    # TODO: remove after 2.13 release
+    if _migrate_library_sync_schedule(data):
         changed = True
 
     # Drop the nicovideo mail/password/MFA credentials, which are no longer used since the
@@ -826,6 +839,13 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_sendspin_one_output(data):
         changed = True
 
+    # Lower the stored static delay of every Sendspin output on a Cast protocol by how much
+    # later the old Sendspin Cast receiver played. It reads the split tree, so it runs after
+    # the split.
+    # TODO: remove after 2.13 release
+    if _migrate_cast_sendspin_static_delays(data):
+        changed = True
+
     # Drop the stored value of the removed fixed content length setting from every player
     # and protocol.
     # TODO: remove after 2.13 release
@@ -892,6 +912,28 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # name alone: the names of the files of a folder are now judged together.
     # TODO: remove after 2.13 release
     if _migrate_local_files_file_names(data):
+        changed = True
+
+    # Let each Local files source read the files again that may take their album or artist from
+    # the other files of their folder now.
+    # TODO: remove after 2.13 release
+    if _migrate_local_files_folder_names(data):
+        changed = True
+
+    # Raise a stored crossfade duration below the shortest one the setting offers to that minimum:
+    # a shorter crossfade was never played.
+    # TODO: remove after 2.13 release
+    if _migrate_crossfade_duration_minimum(data):
+        changed = True
+
+    # Move the DSP input and output gains, which no longer play, into Gain filters, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_gains(data):
+        changed = True
+
+    # Give stored DSP configs and presets the Safety Limiter a new config starts with, once.
+    # TODO: remove after 2.13 release
+    if _migrate_dsp_default_limiter(data):
         changed = True
 
     return changed
@@ -1528,7 +1570,7 @@ def _migrate_output_codec_to_playback_quality(data: dict[str, Any]) -> bool:
             if not isinstance(values, dict):
                 continue
             # the protocols of these providers never used their own output codec value
-            skip_own_value = _provider_domain(data, record) in NON_HTTP_PROVIDERS
+            skip_own_value = _provider_domain(data, record) in LEGACY_NON_HTTP_PROVIDERS
             for key in [
                 key
                 for key in values
@@ -1634,7 +1676,7 @@ def _migrate_flow_mode_to_playback_method(data: dict[str, Any]) -> bool:
                     protocol_id = key.removesuffix(protocol_key_suffix)
                     owner = protocols.get(protocol_id) if isinstance(protocols, dict) else None
                 domain = _provider_domain(data, owner)
-                if domain in NON_HTTP_PROVIDERS:
+                if domain in LEGACY_NON_HTTP_PROVIDERS:
                     # these do not offer the switch, so a value they still hold is not in use
                     continue
                 if flow_mode:
@@ -1739,41 +1781,6 @@ def _migrate_msx_bridge_settings(data: dict[str, Any]) -> bool:
         if len(kept_ids) != len(cached_ids):
             player_values[LEGACY_LINKED_PROTOCOL_IDS] = kept_ids
             changed = True
-    return changed
-
-
-def _migrate_bose_soundtouch_presets(data: dict[str, Any]) -> bool:
-    """
-    Remove the per-player Bose SoundTouch preset mappings.
-
-    The physical preset buttons are now mapped once on the provider config, so the same
-    button plays the same content on every speaker. The old per-player values are dropped
-    rather than promoted: several speakers can hold conflicting mappings and there is no
-    correct winner, so the user maps the buttons once more on the provider.
-    """
-    all_player_configs = data.get(CONF_PLAYERS, {})
-    if not isinstance(all_player_configs, dict):
-        return False
-    changed = False
-    for player_id, player_cfg in all_player_configs.items():
-        if not isinstance(player_cfg, dict):
-            continue
-        if str(player_cfg.get("provider", "")).split("--", 1)[0] != "bose_soundtouch":
-            continue
-        values = player_cfg.get("values")
-        if not isinstance(values, dict):
-            continue
-        preset_keys = [key for key in values if key.startswith(LEGACY_BOSE_PRESET_KEY_PREFIX)]
-        if not preset_keys:
-            continue
-        for key in preset_keys:
-            del values[key]
-        LOGGER.info(
-            "Removed the per-player preset mappings for Bose SoundTouch player %s; "
-            "map the preset buttons on the provider settings instead",
-            player_id,
-        )
-        changed = True
     return changed
 
 
@@ -1940,6 +1947,42 @@ def _migrate_emby_album_artists_heal(data: dict[str, Any]) -> bool:
         return False
     LOGGER.info("Scheduled an album artist heal for %d Emby provider(s)", marked)
     data[CONF_EMBY_ALBUM_ARTISTS_HEAL_MIGRATED] = True
+    return True
+
+
+def _migrate_library_sync_schedule(data: dict[str, Any]) -> bool:
+    """
+    Mark each music provider instance for a move of its library sync schedule, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Whether a provider streams is only known once it loads,
+    so the music controller acts on the marker and clears it. Guarded by
+    CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED so a 12 hour schedule the user picks afterwards is kept.
+    Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        all_provider_configs = {}
+    marked = 0
+    for provider_cfg in all_provider_configs.values():
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("type") != ProviderType.MUSIC.value
+            # its own migration already moved the former default, so 12 hours is a user's choice
+            or provider_cfg.get("domain") == "apple_music"
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_LIBRARY_SYNC_SCHEDULE_PENDING] = True
+        marked += 1
+    if marked:
+        LOGGER.info("Scheduled a library sync schedule check for %d music provider(s)", marked)
+    # claim the marker even when nothing was marked, so a provider added later keeps its schedule
+    data[CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED] = True
     return True
 
 
@@ -2217,6 +2260,37 @@ def _migrate_local_files_file_names(data: dict[str, Any]) -> bool:
     return True
 
 
+def _migrate_local_files_folder_names(data: dict[str, Any]) -> bool:
+    """
+    Let every Local files source read the files again that may take an album or artist now, once.
+
+    Guarded by CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED, which a new installation starts with and
+    which is claimed even when no source exists, so a source added afterwards reads nothing
+    again. Returns True when the settings were modified, including the first run's marker.
+    """
+    if data.get(CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED):
+        return False
+    all_provider_configs = data.get(CONF_PROVIDERS)
+    sources = 0
+    for provider_cfg in (
+        all_provider_configs.values() if isinstance(all_provider_configs, dict) else ()
+    ):
+        if (
+            not isinstance(provider_cfg, dict)
+            or provider_cfg.get("domain") not in FILESYSTEM_PROVIDER_DOMAINS
+        ):
+            continue
+        values = provider_cfg.setdefault("values", {})
+        if not isinstance(values, dict):
+            continue
+        values[CONF_FOLDER_NAMES_REREAD_DUE] = True
+        sources += 1
+    if sources:
+        LOGGER.info("Let %d Local files source(s) read their files without album again", sources)
+    data[CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED] = True
+    return True
+
+
 def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> bool:
     """Move a stored Dynamic volume normalization method to Automatic."""
     core_cfg = data.get(CONF_CORE)
@@ -2232,6 +2306,25 @@ def _migrate_dynamic_volume_normalization_to_automatic(data: dict[str, Any]) -> 
     if changed:
         LOGGER.info("Moved the Dynamic volume normalization method to Automatic")
     return changed
+
+
+def _migrate_crossfade_duration_minimum(data: dict[str, Any]) -> bool:
+    """Raise a stored crossfade duration below MIN_CROSSFADE_DURATION to that minimum."""
+    core_cfg = data.get(CONF_CORE)
+    queues_cfg = core_cfg.get(CONF_PLAYER_QUEUES) if isinstance(core_cfg, dict) else None
+    values = queues_cfg.get("values") if isinstance(queues_cfg, dict) else None
+    if not isinstance(values, dict):
+        return False
+    duration = values.get(CONF_CROSSFADE_DURATION)
+    if not isinstance(duration, int | float) or duration >= MIN_CROSSFADE_DURATION:
+        return False
+    values[CONF_CROSSFADE_DURATION] = MIN_CROSSFADE_DURATION
+    LOGGER.info(
+        "Raised the crossfade duration from %s to %s seconds, the shortest one offered",
+        duration,
+        MIN_CROSSFADE_DURATION,
+    )
+    return True
 
 
 def _migrate_remove_retired_builtin_providers(data: dict[str, Any]) -> bool:
@@ -2280,6 +2373,51 @@ def _migrate_sendspin_one_output(data: dict[str, Any]) -> bool:
     except Exception:
         LOGGER.exception("Could not migrate the Sendspin outputs to one per player")
     data[CONF_SENDSPIN_ONE_OUTPUT_MIGRATED] = True
+    return True
+
+
+def _migrate_cast_sendspin_static_delays(data: dict[str, Any]) -> bool:
+    """
+    Lower every stored static delay of a Sendspin output for a Cast protocol, once.
+
+    The Sendspin Cast receiver that replaced the old one plays _LEGACY_CAST_RECEIVER_LATENESS_MS
+    earlier at the same static delay. A delay does not go below 0. Guarded by
+    CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED, which is claimed even when nothing moved, so a
+    value stored afterwards is kept. Returns True when the settings were modified, including
+    the first run's marker.
+    """
+    if data.get(CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED):
+        return False
+    migrated: list[str] = []
+    try:
+        for output_id, output in _sendspin_outputs(data).items():
+            values = output["values"]
+            # each delay with the carrier it belongs to: the one in use, then the set-aside ones
+            slots = [(values, _SENDSPIN_STATIC_DELAY, values[CONF_UNDERLYING_PLAYER_ID])]
+            set_aside = values.get(_SENDSPIN_BRIDGE_STATIC_DELAYS)
+            if isinstance(set_aside, dict):
+                slots += [(set_aside, carrier_id, carrier_id) for carrier_id in set_aside]
+            for owner, key, carrier_id in slots:
+                delay = owner.get(key)
+                if (
+                    not isinstance(delay, int)
+                    or delay <= 0
+                    or _provider_domain(data, data[CONF_PLAYER_PROTOCOLS].get(carrier_id))
+                    != "chromecast"
+                ):
+                    continue
+                owner[key] = max(0, delay - _LEGACY_CAST_RECEIVER_LATENESS_MS)
+                migrated.append(f"{output_id} ({delay} -> {owner[key]})")
+    except Exception:
+        LOGGER.exception("Could not lower the static delays of the Sendspin outputs on Cast")
+    if migrated:
+        LOGGER.info(
+            "Lowered the static delay of the Sendspin outputs on Cast by %s ms, which the new "
+            "Sendspin Cast receiver plays early otherwise: %s",
+            _LEGACY_CAST_RECEIVER_LATENESS_MS,
+            ", ".join(migrated),
+        )
+    data[CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED] = True
     return True
 
 
@@ -2677,3 +2815,101 @@ def _engine_provider_enabled(uid: str, all_provider_configs: dict[str, Any]) -> 
     instance_id, separator, _engine_id = uid.partition("/")
     provider_cfg = all_provider_configs.get(instance_id) if separator else None
     return isinstance(provider_cfg, dict) and bool(provider_cfg.get("enabled", True))
+
+
+def _migrate_dsp_gains(data: dict[str, Any]) -> bool:
+    """
+    Move the DSP input and output gains of player configs and presets into Gain filters, once.
+
+    Each config gets a Gain filter at the start, also for an input gain of 0 dB, like a new
+    DSP config. Guarded by CONF_DSP_GAINS_MIGRATED, which every install gets, so a 0 dB Gain
+    filter the user removes afterwards stays removed. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_DSP_GAINS_MIGRATED):
+        return False
+    data[CONF_DSP_GAINS_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    moved = sum(
+        _move_dsp_gains_to_filters(dsp_config)
+        for dsp_config in stored
+        if isinstance(dsp_config, dict)
+    )
+    if moved:
+        LOGGER.info("Added Gain filters to %d DSP config(s)", moved)
+    return True
+
+
+def _move_dsp_gains_to_filters(dsp_config: dict[str, Any]) -> bool:
+    """
+    Replace the input and output gain of a DSP config dict by Gain filters.
+
+    The input gain goes to the start of the filters, also at 0 dB. The output gain goes to the
+    end, ahead of a last Safety Limiter, and adds no filter at 0 dB. Returns True when the
+    config changed.
+    """
+    filters = dsp_config.get("filters", [])
+    if not isinstance(filters, list):
+        return False
+    changed = False
+    input_gain = dsp_config.get("input_gain", 0.0)
+    if _is_gain(input_gain):
+        filters.insert(0, {"type": "gain", "enabled": True, "gain": float(input_gain)})
+        dsp_config["input_gain"] = 0.0
+        changed = True
+    output_gain = dsp_config.get("output_gain")
+    if _is_gain(output_gain) and output_gain != 0:
+        index = len(filters)
+        if (
+            filters
+            and isinstance(filters[-1], dict)
+            and filters[-1].get("type") == "safety_limiter"
+        ):
+            index -= 1
+        filters.insert(index, {"type": "gain", "enabled": True, "gain": float(output_gain)})
+        dsp_config["output_gain"] = 0.0
+        changed = True
+    if changed:
+        dsp_config["filters"] = filters
+    return changed
+
+
+def _migrate_dsp_default_limiter(data: dict[str, Any]) -> bool:
+    """
+    Add a Safety Limiter to the end of stored player DSP configs and presets that have none, once.
+
+    Guarded by CONF_DSP_LIMITER_MIGRATED, which every install gets, so a Safety Limiter the
+    user removes afterwards stays removed. Returns True when the settings were modified,
+    including the first run's marker.
+    """
+    if data.get(CONF_DSP_LIMITER_MIGRATED):
+        return False
+    data[CONF_DSP_LIMITER_MIGRATED] = True
+    dsp_configs = data.get(CONF_PLAYER_DSP)
+    presets = data.get(CONF_PLAYER_DSP_PRESETS)
+    stored = list(dsp_configs.values()) if isinstance(dsp_configs, dict) else []
+    if isinstance(presets, dict):
+        stored += [preset.get("config") for preset in presets.values() if isinstance(preset, dict)]
+    added = 0
+    for dsp_config in stored:
+        if not isinstance(dsp_config, dict):
+            continue
+        filters = dsp_config.setdefault("filters", [])
+        if not isinstance(filters, list) or any(
+            isinstance(dsp_filter, dict) and dsp_filter.get("type") == "safety_limiter"
+            for dsp_filter in filters
+        ):
+            continue
+        filters.append({"type": "safety_limiter", "enabled": True})
+        added += 1
+    if added:
+        LOGGER.info("Added a Safety Limiter to %d DSP config(s)", added)
+    return True
+
+
+def _is_gain(value: Any) -> TypeIs[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)

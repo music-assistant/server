@@ -135,6 +135,7 @@ async def test_get_recommendations_static_rows_without_backend_calls(
         "recommended_new_songs",
         "recommended_playlists",
     ]
+    assert [folder.enabled_by_default for folder in result] == [True, True, False]
     assert all(not folder.items for folder in result)
 
 

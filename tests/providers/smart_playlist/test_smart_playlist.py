@@ -7,11 +7,14 @@ import json
 import logging
 import random
 import time
+from functools import partial
+from types import MethodType
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
+from music_assistant_models.access import PlaylistAccess
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
@@ -41,7 +44,13 @@ from music_assistant_models.media_items.metadata import MediaItemMetadata
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import DYNAMIC_PLAYLIST_SAMPLE_SIZE
+from music_assistant.controllers.music.media.playlists import PlaylistController
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.helpers.track_filter import track_filter
+from music_assistant.mass import MusicAssistant
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 from music_assistant.providers.smart_playlist import (
@@ -58,7 +67,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     validate_rules,
     write_json,
 )
-from tests.common import set_music_source_access, use_real_create_task
+from tests.common import set_music_source_access, use_ai_controller, use_real_create_task
 
 # ---------------------------------------------------------------------------
 # SmartPlaylistRules unit tests
@@ -2436,6 +2445,7 @@ def _make_ai_plugin(
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     providers = [ai_provider] if ai_provider is not None else []
     mass.get_providers_supporting_feature = MagicMock(return_value=providers)
+    use_ai_controller(mass)
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
     config = MagicMock()
@@ -2561,7 +2571,7 @@ async def test_generate_ai_description_stalled_provider_returns_none(
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" in caplog.text
+    assert "The AI engine did not reply in time" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2577,7 +2587,22 @@ async def test_generate_ai_description_reports_a_provider_side_timeout_as_a_fail
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" not in caplog.text
+    assert "AI description generation failed for 'X'" in caplog.text
+    assert "The AI engine did not reply in time" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_generate_ai_description_asks_in_the_background(tmp_path: Any) -> None:
+    """The configured engine is asked with the deadline of a description, while nobody waits."""
+    ai_provider = _make_ai_provider()
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    query = AsyncMock(return_value="Chill evening vibes.")
+    cast("Any", plugin.mass).ai = MagicMock(query_text_engine=query)
+
+    await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
+
+    [engine] = ai_provider.get_ai_engines.return_value
+    query.assert_awaited_once_with(ANY, timeout=60, engine=engine, background=True)
 
 
 @pytest.mark.asyncio
@@ -2943,6 +2968,37 @@ async def test_refresh_ai_description_stores_and_updates(tmp_path: Any) -> None:
     assert (
         cast("Any", plugin)._update_playlist_description.await_args.args[1] == "Fresh AI summary."
     )
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_a_description_that_is_still_to_be_written(tmp_path: Any) -> None:
+    """A description the engine still works on is not stored once the provider is unloaded."""
+    asked = asyncio.Event()
+
+    async def never_reply(_prompt: str, **_kwargs: str) -> str:
+        asked.set()
+        await asyncio.Event().wait()
+        return ""
+
+    ai_provider = _make_ai_provider()
+    ai_provider.ai_query.side_effect = never_reply
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    use_real_create_task(mass)
+    mass.cancel_task = MethodType(MusicAssistant.cancel_task, mass)
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True)
+    plugin._schedule_ai_description_refresh("abc")
+    await asked.wait()
+    task = mass._tracked_tasks["smart_playlist_ai_desc_abc"]
+
+    await plugin.unload()
+
+    done, _ = await asyncio.wait([task], timeout=1)
+    # so a description that was left to run does not outlive the test
+    task.cancel()
+    assert done
+    assert "abc" not in plugin._descriptions_store
 
 
 @pytest.mark.asyncio
@@ -3569,3 +3625,143 @@ async def test_exclude_favorites_cache_evaluation_restores_user(
     assert result == []
     mass.webserver.auth.get_user.assert_awaited_once_with("user-a")
     assert mass.music.database.get_rows_from_query.await_args.args[1]["user_id"] == "user-a"
+
+
+# ---------------------------------------------------------------------------
+# Sharing tests
+# ---------------------------------------------------------------------------
+
+
+def _library_playlist(name: str, db_id: str) -> Playlist:
+    """Build a library playlist of a smart playlist."""
+    return Playlist(
+        item_id=db_id,
+        provider="library",
+        name=name,
+        provider_mappings={
+            ProviderMapping(
+                item_id=name.lower(),
+                provider_domain="smart_playlist",
+                provider_instance="smart_playlist",
+            )
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_smart_playlist_records_the_creator_as_owner(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new smart playlist is owned by its creator and shared with all users except guests."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    mass.create_task = MagicMock(side_effect=_capture_scheduled([]))
+    mass.music.playlists.add_item_to_library = AsyncMock(return_value=MagicMock())
+    mass.music.playlists.new_playlist_access = partial(
+        PlaylistController.new_playlist_access, mass.music.playlists
+    )
+    creator = User(user_id="user-a", username="a", role=UserRole.USER)
+    monkeypatch.setattr(
+        "music_assistant.providers.smart_playlist.get_current_user", lambda: creator
+    )
+
+    await plugin.create_smart_playlist("Mine", {"favorites_only": True})
+
+    added = mass.music.playlists.add_item_to_library.await_args.args[0]
+    assert added.access == PlaylistAccess(owner=creator.user_id, sharing=ProviderSharing.MEMBERS)
+
+
+@pytest.mark.asyncio
+async def test_listings_leave_out_a_smart_playlist_the_caller_may_not_see(
+    tmp_path: Any,
+) -> None:
+    """Browse, recommendations, the list and the rules only serve visible smart playlists."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    library_items = {
+        "shown": _library_playlist("Shown", "1"),
+        "hidden": _library_playlist("Hidden", "2"),
+    }
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(
+        side_effect=lambda pid, _instance: library_items[pid]
+    )
+    mass.music.playlists.visible_to_caller = MagicMock(
+        side_effect=lambda item: item is not library_items["hidden"]
+    )
+    for pid in library_items:
+        plugin._rules_store[pid] = SmartPlaylistRules(favorites_only=True)
+        plugin._names_store[pid] = pid.title()
+
+    browsed = await plugin.browse("")
+    recommended = await plugin.get_recommendation_items("smart_playlists")
+    listed = await plugin.list_smart_playlists()
+
+    assert [x.name for x in browsed] == ["Shown"]
+    assert [x.name for x in recommended] == ["Shown"]
+    assert [x["playlist_id"] for x in listed] == ["shown"]
+    assert await plugin.get_smart_playlist_rules("shown") is not None
+    assert await plugin.get_smart_playlist_rules("hidden") is None
+
+
+@pytest.mark.asyncio
+async def test_update_rules_needs_the_right_to_edit_the_playlist(tmp_path: Any) -> None:
+    """Only who may edit the playlist changes its rules, and a collaborator's edit is described."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    mass.create_task = MagicMock(side_effect=_capture_scheduled([]))
+    mass.call_later = MagicMock()
+    stored_rules = SmartPlaylistRules(favorites_only=True)
+    plugin._rules_store["abc"] = stored_rules
+    plugin._names_store["abc"] = "Shared"
+    library_item = _make_library_item(plugin, "abc")
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=library_item)
+    existing = _library_playlist("Shared", "7")
+    existing.metadata = MediaItemMetadata(description="Old text.")
+    mass.music.playlists.get_library_item = AsyncMock(return_value=existing)
+    writers: list[User | None] = []
+    mass.music.playlists.update_item_in_library = AsyncMock(
+        side_effect=lambda *_args, **_kwargs: writers.append(get_current_user())
+    )
+    set_music_source_access(mass, {})
+    collaborator = User(user_id="user-b", username="b", role=UserRole.USER)
+
+    mass.music.playlists.check_edit_allowed = MagicMock(
+        side_effect=InsufficientPermissions("Only the owner of Shared may change it")
+    )
+    with user_auth_context(collaborator), pytest.raises(InsufficientPermissions):
+        await plugin.update_smart_playlist_rules("abc", {"genre_ids": [1]})
+    assert plugin._rules_store["abc"] is stored_rules
+    mass.music.playlists.check_edit_allowed.assert_called_once_with(library_item)
+
+    mass.music.playlists.check_edit_allowed = MagicMock()
+    with user_auth_context(collaborator):
+        await plugin.update_smart_playlist_rules("abc", {"genre_ids": [1]})
+    assert plugin._rules_store["abc"].genre_ids == [1]
+    # the description follows from the rule change, so it is written by the server itself
+    assert writers == [None]
+    written = mass.music.playlists.update_item_in_library.await_args.args[1]
+    assert written.metadata.description.startswith("[Smart Playlist]")
+
+
+@pytest.mark.asyncio
+async def test_plugin_does_not_serve_a_smart_playlist_the_caller_may_not_see(
+    tmp_path: Any,
+) -> None:
+    """A hidden smart playlist is not handed out by its id on the plugin or its library id."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True)
+    plugin._names_store["abc"] = "Hidden"
+    library_item = _make_library_item(plugin, "abc")
+    mass.music.playlists.get_library_item = AsyncMock(return_value=library_item)
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=library_item)
+    mass.music.playlists.visible_to_caller = MagicMock(return_value=False)
+
+    assert await plugin.get_playlist_tracks("7") == []
+    for playlist_id in ("abc", "7"):
+        with pytest.raises(MediaNotFoundError):
+            await plugin.get_playlist(playlist_id)

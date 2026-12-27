@@ -24,6 +24,7 @@ from music_assistant.constants import (
     DEFAULT_POWER_ON_STARTUP_TIME,
 )
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.announcements import _RestorePoint
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from tests.common import (
     MockProtocol,
@@ -460,15 +461,19 @@ async def test_an_announcement_leaves_the_volume_of_a_switched_off_member_alone(
 
     await controller._prepare_for_announcement(
         setup.group,
-        volume_level=None,
-        prev_state=PlaybackState.IDLE,
-        prev_synced_to=None,
-        prev_group=None,
-        lending_group=None,
-        prev_members=[],
-        prev_media_name=None,
-        prev_volumes={},
-        prev_muted=set(),
+        _RestorePoint(
+            state=PlaybackState.IDLE,
+            power=True,
+            synced_to=None,
+            group=None,
+            lending_group=None,
+            members=[],
+            source=None,
+            media=None,
+            media_name=None,
+            restore_playback=False,
+        ),
+        None,
     )
 
     assert [call.args[0].player_id for call in set_volume.await_args_list] == ["kitchen"]

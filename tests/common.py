@@ -9,11 +9,12 @@ import pathlib
 import weakref
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from functools import partial
-from types import CoroutineType, MethodType
+from types import CoroutineType, MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiofiles.os
+from aiosqlite.core import Connection as SqliteConnection
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import PlayerConfig
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
@@ -33,7 +34,9 @@ from music_assistant_models.player import Player as PlayerState
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY, CONF_PROVIDERS
+from music_assistant.controllers.ai import AIController
 from music_assistant.controllers.config import ConfigController
+from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -73,6 +76,25 @@ OFFERED_FORMAT_CODECS: tuple[ContentType | None, ...] = (
     ContentType.OPUS,
     ContentType.PCM,
     ContentType.PCM_S16LE,
+)
+
+# the links between players and their queue ids a queue controller keeps
+_QUEUE_ID_LINKS = (
+    "_queue_id_by_player",
+    "_player_by_queue_id",
+    "_retired_queue_id_by_player",
+    "_retired_player_by_queue_id",
+)
+# the methods of the queue controller that read or make those links
+_QUEUE_ID_METHODS = (
+    "queue_id_for",
+    "player_id_for",
+    "ensure_queue_id",
+    "_new_queue_id",
+    "_is_free_queue_id",
+    "_stored_player_configs",
+    "_store_queue_id_link",
+    "_bind_queue_id",
 )
 
 # every value of a published state: its fields and its calculated properties
@@ -320,13 +342,41 @@ def bare_player_controller() -> PlayerController:
     return players
 
 
+def bare_queue_controller() -> PlayerQueuesController:
+    """
+    Return a queue controller built without its initializer.
+
+    Only its id binding is set up, and no queue changes hands (see `changing_hands`).
+    """
+    queues = PlayerQueuesController.__new__(PlayerQueuesController)
+    use_queue_id_binding(queues)
+    queues._queues_changing_hands = set()
+    return queues
+
+
+class UnlinkedQueueIds:
+    """
+    The lookups between queue and player ids, for a class that stands in for the queue controller.
+
+    No queue has an id of its own there: the queue of each player has the player's id.
+    """
+
+    _queue_id_by_player: Mapping[str, str] = MappingProxyType({})
+    _player_by_queue_id: Mapping[str, str] = MappingProxyType({})
+    _retired_queue_id_by_player: Mapping[str, str] = MappingProxyType({})
+    _retired_player_by_queue_id: Mapping[str, str] = MappingProxyType({})
+    queue_id_for = PlayerQueuesController.queue_id_for
+    player_id_for = PlayerQueuesController.player_id_for
+
+
 def mock_player_mass() -> MagicMock:
     """
     Return a mocked MusicAssistant for tests of players and protocols without a server.
 
     Nothing is stored in its config, no queue or player control exists, a stream shows
     only its own metadata, and its players controller looks players and protocols up for
-    real, in what ``attach_mock()`` registers for a provider of it.
+    real, in what ``attach_mock()`` registers for a provider of it. Queue and player ids
+    map onto each other as in the server.
     """
     mass = MagicMock()
     mass.closing = False
@@ -343,6 +393,7 @@ def mock_player_mass() -> MagicMock:
     config.get_protocol_ids_of_player = MagicMock(return_value=[])
     config.get_primary_protocol_id = MagicMock(return_value=None)
     mass.player_queues.get = MagicMock(return_value=None)
+    use_queue_id_binding(mass.player_queues)
     use_player_registry(mass)
     return mass
 
@@ -362,6 +413,7 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players._players = {}
     players._protocols = {}
     players._legacy_ids = {}
+    players._playback_quirks_overrides = {}
     for lookup in (
         "get_player",
         "resolve_player_id",
@@ -375,9 +427,10 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
         "get_audio_source_shown_owner",
         "get_audio_source_name",
         "may_use_audio_source",
+        "get_playback_quirks_override",
     ):
         setattr(players, lookup, MethodType(getattr(PlayerController, lookup), players))
-    players.get_audio_source_session = MagicMock(return_value=None)
+    players.audio_sources.get = MagicMock(return_value=None)
     players.is_live_audio_source = MagicMock(return_value=False)
     players.get_player_control = MagicMock(return_value=None)
     players.player_controls = MagicMock(return_value=[])
@@ -387,6 +440,55 @@ def use_player_registry(mass: MagicMock | MusicAssistant) -> MagicMock:
     players.scale_volume_from_device = MagicMock(side_effect=lambda _player_id, volume: volume)
     mass.players = players
     return players
+
+
+def use_queue_id_binding(queues: Any) -> None:
+    """
+    Give a stand-in for the queue controller the real binding between queue and player ids.
+
+    It starts without links: an id passes the binding unchanged until its player gets a queue
+    id of its own, through ``ensure_queue_id`` (as a player that registers) or bind_queue_id.
+
+    :param queues: The stand-in (a mock, a namespace or an instance of a fake class), or a
+        queue controller built without its initializer.
+    """
+    for links in _QUEUE_ID_LINKS:
+        setattr(queues, links, {})
+    queues._unsaved_queue_ids = set()
+    queues._adoption_locks = {}
+    if not issubclass(type(queues), PlayerQueuesController):
+        for method in _QUEUE_ID_METHODS:
+            setattr(queues, method, MethodType(getattr(PlayerQueuesController, method), queues))
+
+
+def bind_queue_id(queues: Any, player_id: str) -> str:
+    """
+    Return the queue id of a player, given before a test builds its queue or items by hand.
+
+    The player gets a queue id of its own, as at its registration; the test fails when it
+    does not.
+
+    :param queues: The queue controller, or a stand-in with use_queue_id_binding.
+    :param player_id: The id of the player.
+    """
+    queue_id: str = queues.ensure_queue_id(player_id)
+    assert queue_id != player_id, f"the queue of {player_id} has no id of its own"
+    return queue_id
+
+
+def bind_queue_id_for_registration(queues: Any, player_id: str) -> str:
+    """
+    Return the queue id of a player whose queue a test registers without a players controller.
+
+    The player gets its queue id as the players controller gives it before the queue registers.
+    Nothing is stored under the player id, so the queue restores what is saved under its id.
+
+    :param queues: A stand-in for the queue controller, or one built without its initializer,
+        with use_queue_id_binding.
+    :param player_id: The id of the player.
+    """
+    queues._adopt_stored_queue = AsyncMock(side_effect=lambda _player_id, queue_id: queue_id)
+    return bind_queue_id(queues, player_id)
 
 
 def use_api_command_registry(mass: MagicMock, *command_owners: object) -> None:
@@ -434,6 +536,7 @@ def grouping_player_controller(*player_ids: str) -> PlayerController:
         side_effect=lambda _player_id, _key, default=None: default
     )
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
+    use_queue_id_binding(mass.player_queues)
     controller = PlayerController(mass)
     mass.players = controller
     provider = MockProvider("test", instance_id="test", mass=mass)
@@ -477,14 +580,51 @@ def record_lock_waits(players: PlayerController) -> list[str]:
 
 
 @contextlib.contextmanager
+def track_thread_work() -> Iterator[Callable[[], int]]:
+    """
+    Count the work the running loop runs in a thread: its executor jobs and database queries.
+
+    Yields a function that returns how many jobs run now. A job counts until its thread is done.
+    """
+    loop = asyncio.get_running_loop()
+    run_in_executor = loop.run_in_executor
+    sqlite_execute: Any = SqliteConnection._execute
+    busy = 0
+
+    def _done(_future: asyncio.Future[Any]) -> None:
+        nonlocal busy
+        busy -= 1
+
+    def _track[T](operation: asyncio.Future[T]) -> asyncio.Future[T]:
+        nonlocal busy
+        # a cancelled caller leaves the thread running, so it counts until it is done
+        busy += 1
+        operation.add_done_callback(_done)
+        return asyncio.shield(operation)
+
+    def _run_in_executor(executor: Any, func: Callable[..., Any], *args: Any) -> Any:
+        return _track(run_in_executor(executor, func, *args))
+
+    async def _sqlite_execute(connection: SqliteConnection, *args: Any, **kwargs: Any) -> Any:
+        return await _track(asyncio.ensure_future(sqlite_execute(connection, *args, **kwargs)))
+
+    with (
+        patch.object(loop, "run_in_executor", _run_in_executor),
+        # the database runs its queries on a thread of its own, not on the loop's executor
+        patch.object(SqliteConnection, "_execute", _sqlite_execute),
+    ):
+        yield lambda: busy
+
+
+@contextlib.contextmanager
 def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
     """
     Run the running loop on a clock that moves only while the loop has nothing else to do.
 
-    The clock (loop.time()) stands still while anything is runnable; once the loop would wait,
-    it jumps to the next timer. Sleeps, timers and timeouts then fire in the order they fall due,
-    however fast or busy the machine is. For tests without thread or socket work, as the loop
-    no longer waits for that.
+    The clock (loop.time()) stands still while anything is runnable or work runs in a thread
+    (see track_thread_work); once the loop would only wait for a timer, it jumps to that timer.
+    Sleeps, timers and timeouts then fire in the order they fall due, however fast or busy the
+    machine is. For tests without socket or subprocess work, as the loop no longer waits for that.
 
     Yields a function that moves the clock on by the given seconds. Called from a loop callback,
     it stalls the loop as a blocking call does: the timers that fell due meanwhile fire after it,
@@ -503,13 +643,14 @@ def virtual_loop_clock() -> Iterator[Callable[[float], None]]:
 
     def _select(timeout: float | None = None) -> Any:
         nonlocal now
-        if timeout:
+        if timeout and not threads_busy():
             # nothing is runnable before the next timer: let the clock jump to it
             now += timeout
             timeout = 0
         return real_select(timeout)
 
     with (
+        track_thread_work() as threads_busy,
         patch.object(loop, "time", _time),
         patch.object(loop._selector, "select", _select),  # type: ignore[attr-defined]
     ):
@@ -520,7 +661,7 @@ def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) 
     """
     Hold the running loop's clock still until a condition is met, then let it run on from there.
 
-    For tests with socket or thread work, which `virtual_loop_clock` does not fit: a bound armed
+    For tests with socket or subprocess work, which `virtual_loop_clock` does not fit: a bound armed
     while the clock is held only starts to run once the condition is met, however long the loop
     stalls before that. No timer fires while the clock is held, the test's own included.
 
@@ -540,6 +681,21 @@ def hold_loop_clock(monkeypatch: pytest.MonkeyPatch, until: Callable[[], bool]) 
         return held_at if held_for is None else real_time() - held_for
 
     monkeypatch.setattr(loop, "time", _time)
+
+
+def use_ai_controller(mass: Any) -> AIController:
+    """
+    Give a mocked server a real AI controller, so text engine calls reach the engine of the test.
+
+    :param mass: The mocked server.
+    """
+    # the controller reads its log level from the config when it is created
+    config = MagicMock()
+    config.get_raw_core_config_value.return_value = "GLOBAL"
+    controller = AIController(MagicMock(config=config))
+    controller.mass = mass
+    mass.ai = controller
+    return controller
 
 
 @contextlib.contextmanager
@@ -564,6 +720,13 @@ def as_user(
     finally:
         sendspin_player_id.reset(client_token)
         current_user.reset(token)
+
+
+def pass_live_dsp_through(audio: MagicMock) -> None:
+    """Let a mocked streams audio controller hand a stream on without a live DSP stage."""
+    audio.get_live_dsp_stream = MagicMock(
+        side_effect=lambda stream, plan, *_args, **_kwargs: (stream, plan.filter_params)
+    )
 
 
 def set_music_source_access(
@@ -603,13 +766,42 @@ def set_music_source_access(
     )
 
 
+# the protocol priorities of the built-in protocol providers, which MockProvider declares
+_BUILTIN_PROTOCOL_PRIORITIES = {
+    "airplay": 10,
+    "squeezelite": 20,
+    "chromecast": 30,
+    "sendspin": 40,
+    "dlna": 50,
+}
+# what MockProvider takes for a protocol_priority that is not given
+_BUILTIN_PRIORITY = object()
+
+
 class MockProvider:
     """Mock player provider for testing."""
 
     def __init__(
-        self, domain: str, instance_id: str = "test_instance", mass: MagicMock | None = None
+        self,
+        domain: str,
+        instance_id: str = "test_instance",
+        mass: MagicMock | None = None,
+        protocol_priority: int | object | None = _BUILTIN_PRIORITY,
     ) -> None:
-        """Initialize the mock provider."""
+        """
+        Initialize the mock provider.
+
+        :param domain: Domain of the provider.
+        :param instance_id: Instance id of the provider.
+        :param mass: The (mocked) Music Assistant instance.
+        :param protocol_priority: The protocol priority the provider declares; that of the
+            built-in provider of the domain by default.
+        """
+        self.protocol_priority: int | None = (
+            protocol_priority
+            if protocol_priority is None or isinstance(protocol_priority, int)
+            else _BUILTIN_PROTOCOL_PRIORITIES.get(domain)
+        )
         self.domain = domain
         self.instance_id = instance_id
         self.name = f"Mock {domain.title()}"
@@ -936,6 +1128,7 @@ def make_state_inputs(**values: Any) -> StateInputs:
         "protocols": [],
         "active_output_protocol": None,
         "active_mass_source": None,
+        "own_queue_id": player_id,
         "fake_paused": False,
         "fake_pause_ending": False,
         "sleep_timer_expires_at": None,

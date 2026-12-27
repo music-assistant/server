@@ -30,9 +30,9 @@
     },
     "volume_mode": {
       "label": "Spotify app volume behavior",
-      "description": "'Player volume only' keeps the volume slider in the Spotify app pinned at 100% so the audio always arrives untouched; you control the volume on the Music Assistant player instead. 'Sync Spotify app volume' keeps the Spotify app's volume slider and the player volume in sync, so you can use either. Note: with volume sync, a large upward volume jump in the Spotify app can cause a very brief loud artifact while the volume correction catches up.",
+      "description": "How the volume slider in the Spotify app works. With Player volume only, it stays at 100% so the audio arrives untouched, and you set the volume on the player in Music Assistant. With Sync Spotify app volume, the slider and the player volume follow each other, but a big jump up in the app can sound loud for a moment.",
       "options": {
-        "player_only": "Player volume only (quality-first, default)",
+        "player_only": "Player volume only (default)",
         "sync_spotify": "Sync Spotify app volume"
       }
     },
@@ -67,6 +67,10 @@
     "soloist_api_key": {
       "title": "Create your Soloist API key",
       "description": "Soloist needs a personal API key, created with a Spotify **Premium** account:\n\n1. Open the [Soloist API key page](https://developer.spotify.com/dashboard/soloist) and sign in with your Spotify account.\n2. Accept Spotify's terms if you are asked to.\n3. Choose **Generate API Key**.\n4. Copy the key and paste it below.\n\nMusic Assistant stores the key encrypted and only shares it with the Soloist app. Your Spotify username and password are never asked for."
+    },
+    "players": {
+      "title": "Choose your speakers",
+      "description": "Pick the speakers you want to play to from the Spotify app. You can change this later in the Spotify Connect settings."
     }
   },
   "errors": {

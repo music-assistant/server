@@ -63,7 +63,7 @@ jobs:
       statuses: write
     steps:
       - name: Check out the PR lookup
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
@@ -76,7 +76,7 @@ jobs:
             const { findPullRequest } = require(
               `${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-event.cjs`);
             const pr = await findPullRequest({ github, context, core });
-            if (!pr || !['dev', 'stable'].includes(pr.base.ref)) {
+            if (!pr || !['dev', 'rc', 'stable'].includes(pr.base.ref)) {
               return;
             }
 
@@ -161,16 +161,26 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            const headSha = context.payload.workflow_run.head_sha;
+            const run = context.payload.workflow_run;
+            const headSha = run.head_sha;
 
             const assoc = await github.paginate(
               github.rest.repos.listPullRequestsAssociatedWithCommit,
               { owner, repo, commit_sha: headSha, per_page: 100 },
             );
-            const openPrs = assoc.filter(p =>
+            // GitHub does not link a fork's commit to its open PR, so a fork PR
+            // is only found by the run's head branch, set by GitHub like head_sha.
+            const byBranch = run.head_repository
+              ? await github.paginate(github.rest.pulls.list, {
+                  owner, repo, state: 'open', per_page: 100,
+                  head: `${run.head_repository.owner.login}:${run.head_branch}`,
+                })
+              : [];
+            const openPrs = [...assoc, ...byBranch].filter((p, i, all) =>
               p.state === 'open' &&
               p.head.sha === headSha &&
-              ['dev', 'stable'].includes(p.base.ref)
+              ['dev', 'rc', 'stable'].includes(p.base.ref) &&
+              all.findIndex(q => q.number === p.number) === i
             );
             if (openPrs.length === 0) {
               core.info(`No open PR found for head ${headSha}; nothing to report.`);

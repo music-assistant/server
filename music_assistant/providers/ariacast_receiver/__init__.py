@@ -787,7 +787,7 @@ class AriaCastReceiver(PluginProvider):
             # member whose stream we were consumed over, while the session hangs
             # off the owner
             owner_player_id = self._in_use_by_player
-            source_session = self.mass.players.get_audio_source_session(owner_player_id)
+            source_session = self.mass.players.audio_sources.get(owner_player_id)
             # Clear the guard before the stop so a fast resume can re-trigger
             self._in_use_by_player = None
             self.mass.create_task(
@@ -815,7 +815,7 @@ class AriaCastReceiver(PluginProvider):
         self._meta_sockets -= dead
 
         if self._in_use_by_player:
-            self.mass.players.update_source_metadata(
+            self.mass.players.audio_sources.update_metadata(
                 self._in_use_by_player, AUDIO_SOURCE_ID, self.instance_id, self._stream_meta
             )
 
@@ -924,7 +924,9 @@ class AriaCastReceiver(PluginProvider):
         uri = str(self._audio_source.uri)
         self.logger.debug("play_media %s → %s", uri, target)
         try:
-            await self.mass.player_queues.play_media(target, uri)
+            await self.mass.player_queues.play_media(
+                self.mass.player_queues.queue_id_for(target), uri
+            )
         except MusicAssistantError as exc:
             self.logger.warning("play_media failed for player %s: %s", target, exc)
             if self._in_use_by_player == target:

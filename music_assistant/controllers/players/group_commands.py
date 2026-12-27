@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Any, cast
 from music_assistant_models.auth import Scope
 from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
+    MediaType,
     PlaybackState,
+    PlayerFeature,
     PlayerType,
     ProviderFeature,
-    SpeakerChannel,
 )
 from music_assistant_models.errors import (
-    InvalidDataError,
     PlayerUnavailableError,
     ProviderUnavailableError,
     UnsupportedFeaturedException,
@@ -36,6 +36,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     system_auth_context,
 )
 from music_assistant.helpers.api import api_command
+from music_assistant.helpers.audio import two_channel_output_mode
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -72,6 +73,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         target_player: str,
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
+        *,
+        on_request: bool = False,
     ) -> None:
         """
         Join/unjoin given player(s) to/from target player.
@@ -84,6 +87,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param target_player: player_id of the syncgroup leader or group player.
         :param player_ids_to_add: List of player_id's to add to the target player.
         :param player_ids_to_remove: List of player_id's to remove from the target player.
+        :param on_request: The user asked for the change in the member list of the group: a
+            sync leader taken out of its own group hands it to a member also when its queue
+            is stopped or empty.
 
         :raises UnsupportedFeaturedException: if the target player does not support grouping.
         :raises PlayerUnavailableError: if the target player is not available.
@@ -122,7 +128,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         # A target whose group leaves member changes to it (a static group) is changed under
         # that group's lock too: moving its output to another protocol resumes the group.
         async with self.get_group_and_player_lock(parent_player.player_id):
-            await self._handle_set_members(parent_player, player_ids_to_add, player_ids_to_remove)
+            await self._handle_set_members(
+                parent_player, player_ids_to_add, player_ids_to_remove, on_request=on_request
+            )
 
     def check_grouping_access(
         self,
@@ -174,8 +182,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle GROUP command for given player.
 
         Join/add the given player(id) to the given (leader) player/sync group.
-        If the target player itself is already synced to another player, this may fail.
-        If the player can not be synced with the given target player, this may fail.
+        A player that is synced to another player is released from it first. So is a synced
+        target player, unless it plays in a group player: that group player then takes the join.
+        If the player can not be grouped with the target player, it is left out with a warning.
 
         NOTE: This is a convenience helper for cmd_set_members.
 
@@ -183,9 +192,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param target_player: player_id of the syncgroup leader or group player.
 
         :raises UnsupportedFeaturedException: if the target player does not support grouping.
-        :raises PlayerCommandFailed: if the target player is already synced to another player.
         :raises PlayerUnavailableError: if the target player is not available.
-        :raises PlayerCommandFailed: if the player is already grouped to another player.
+        :raises PlayerCommandFailed: if the join moves a playing group to a protocol a member lacks.
         :raises InsufficientPermissions: if the user may not use the player or target player.
         """
         self.check_grouping_access(target_player, player_ids_to_add=[player_id])
@@ -211,6 +219,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Handle UNGROUP command for given player.
 
         Remove the given player from any (sync)groups it currently is synced to.
+        On a group player, or a static member of the group player it plays in, this ends the
+        session of that group: the group player is powered off, or stopped without power control.
         If the player is not currently grouped to any other player,
         this will silently be ignored.
         """
@@ -244,97 +254,6 @@ class GroupCommandsMixin(_PlayerControllerBase):
             )
         return await provider_instance.create_group_player(name, members, dynamic)
 
-    @api_command("players/create_multi_channel_player", required_scope=Scope.CONFIG_PLAYERS_WRITE)
-    async def create_multi_channel_player(
-        self, provider: str, name: str, members: dict[str, SpeakerChannel]
-    ) -> Player:
-        """
-        Combine speakers into one new multi-channel player.
-
-        The output of each speaker on the provider moves into the new player. A player that
-        has no other output left is removed, with its settings and its queue.
-
-        :param provider: The provider (id) whose speakers to combine.
-        :param name: Name of the new player.
-        :param members: The channel each speaker plays, by the player id of the speaker.
-        """
-        provider_instance = self._get_multi_channel_provider(provider)
-        if not (name := name.strip()):
-            raise InvalidDataError("A multi-channel player needs a name")
-        speakers: dict[str, SpeakerChannel] = {}
-        for player_id, channel in members.items():
-            protocol_id = self._get_multi_channel_speaker(player_id, provider_instance)
-            if channel == SpeakerChannel.UNKNOWN or channel in speakers.values():
-                raise InvalidDataError("Every speaker needs a channel of its own")
-            speakers[protocol_id] = channel
-        return await provider_instance.create_multi_channel_player(name, speakers)
-
-    @api_command("players/add_multi_channel_speaker", required_scope=Scope.CONFIG_PLAYERS_WRITE)
-    async def add_multi_channel_speaker(
-        self, player_id: str, speaker: str, channel: SpeakerChannel
-    ) -> None:
-        """
-        Add a speaker to a multi-channel player, on a channel of its own.
-
-        The output of the speaker on the provider of the player moves into the player. A player
-        that has no other output left is removed, with its settings and its queue.
-
-        :param player_id: The player id of the multi-channel player.
-        :param speaker: The player id of the speaker.
-        :param channel: The channel the speaker plays.
-        """
-        provider_instance, protocol_id = self._get_multi_channel_player(player_id)
-        speaker_protocol_id = self._get_multi_channel_speaker(speaker, provider_instance)
-        if channel == SpeakerChannel.UNKNOWN:
-            raise InvalidDataError("A speaker needs a channel")
-        await provider_instance.add_multi_channel_speaker(protocol_id, speaker_protocol_id, channel)
-
-    @api_command("players/remove_multi_channel_speaker", required_scope=Scope.CONFIG_PLAYERS_WRITE)
-    async def remove_multi_channel_speaker(self, player_id: str, number: int) -> None:
-        """
-        Remove a speaker from a multi-channel player, which plays on with its other speakers.
-
-        The speaker comes back as a player of its own. A speaker without which the others make
-        up no layout stays: taking the player apart is removing the player.
-
-        :param player_id: The player id of the multi-channel player.
-        :param number: The number of the speaker, as its settings name it (speaker_<number>_*).
-        """
-        provider_instance, protocol_id = self._get_multi_channel_player(player_id)
-        await provider_instance.remove_multi_channel_speaker(protocol_id, number)
-
-    @api_command("players/multi_channel_candidates", required_scope=Scope.PLAYERS_READ)
-    def multi_channel_candidates(self, provider: str) -> list[str]:
-        """
-        Return the players whose speaker can go up in a new multi-channel player.
-
-        :param provider: The provider (id) whose speakers to combine.
-        :return: The player ids, of the players the current user may use.
-        """
-        provider_instance = self._get_multi_channel_provider(provider)
-        current_user = get_current_user()
-        player_ids: list[str] = []
-        for protocol_id in provider_instance.get_multi_channel_candidates():
-            player = self.get_player_by_protocol(protocol_id)
-            if (
-                player is not None
-                and player.player_id not in player_ids
-                and has_player_access(current_user, player.player_id, player)
-            ):
-                player_ids.append(player.player_id)
-        return player_ids
-
-    @api_command("players/multi_channel_layouts", required_scope=Scope.PLAYERS_READ)
-    def multi_channel_layouts(self, provider: str) -> dict[str, list[SpeakerChannel]]:
-        """
-        Return the layouts a provider combines speakers into, each with its channels in order.
-
-        :param provider: The provider (id) whose speakers to combine.
-        :return: The channels of each layout, by the value of the layout (such as "2.1").
-        """
-        layouts = self._get_multi_channel_provider(provider).get_multi_channel_layouts()
-        return {layout.value: list(channels) for layout, channels in layouts.items()}
-
     @api_command("players/remove_group_player", required_scope=Scope.CONFIG_PLAYERS_WRITE)
     async def remove_group_player(self, player_id: str) -> None:
         """
@@ -345,6 +264,27 @@ class GroupCommandsMixin(_PlayerControllerBase):
         if (player := self.get_player(player_id)) and player.type != PlayerType.GROUP:
             raise UnsupportedFeaturedException(f"Player {player.name} is not a group player")
         await self.remove(player_id)
+
+    async def handle_session_leader_loss(self, player: Player, protocol: PlayerProtocol) -> None:
+        """
+        Take a player whose protocol lost the stream of the session it leads out of that session.
+
+        The group player it plays in hands the session to a member when it can, and keeps the
+        player as a member. Otherwise the player leaves its group, which plays on under another
+        member or ends. Skips permission checks; the caller holds the
+        get_group_and_player_lock of the player.
+
+        :param player: The player that leads the session.
+        :param protocol: Its protocol that lost the stream.
+        """
+        group = self.get_player(player.active_group) if player.active_group else None
+        if (
+            group
+            and group.own_protocol
+            and await group.own_protocol.on_session_leader_lost(protocol)
+        ):
+            return
+        await self._handle_set_members(player, player_ids_to_remove=[player.player_id])
 
     def _handle_membership_cleanup_on_state_change(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
@@ -424,7 +364,9 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :raises InsufficientPermissions: if the user may not use a player whose grouping changes.
         """
         self.check_grouping_access(target_player, player_ids_to_add, player_ids_to_remove)
-        await self.cmd_set_members(target_player, player_ids_to_add, player_ids_to_remove)
+        await self.cmd_set_members(
+            target_player, player_ids_to_add, player_ids_to_remove, on_request=True
+        )
 
     async def _handle_set_members(
         self,
@@ -433,6 +375,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
         player_ids_to_remove: list[str] | None = None,
         *,
         new_content: bool = False,
+        on_request: bool = False,
     ) -> tuple[PlayerProtocol, object] | None:
         """
         Handle the actual set_members logic.
@@ -444,6 +387,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         :param player_ids_to_remove: List of player_id's to remove from the parent player.
         :param new_content: Set when the caller is about to publish new content, so the
             protocol owner can clear its stale metadata before the member joins.
+        :param on_request: The user asked for the change in the member list of the group
+            (see cmd_set_members).
         :return: The opened takeover transaction as a ``(owner, token)`` pair, or None
             when there is nothing to finish. On success the caller owns the returned
             transaction and must call ``on_group_content_takeover_finished`` or
@@ -457,6 +402,7 @@ class GroupCommandsMixin(_PlayerControllerBase):
                 add=_member_ids(player_ids_to_add),
                 remove=_member_ids(player_ids_to_remove),
                 new_content=new_content,
+                on_request=on_request,
             ),
             parent_player,
         )
@@ -468,97 +414,259 @@ class GroupCommandsMixin(_PlayerControllerBase):
         Transfer leadership of an ad-hoc sync group to a remaining member.
 
         Called when the sync leader of an ad-hoc group is unjoined while other
-        members remain and playback is active. The queue is moved to a newly
-        selected leader, the remaining members are regrouped under it and playback
-        resumes at the saved position (accepting a brief audio gap).
+        members remain. On a protocol that hands its own queue over (see
+        _own_queue_handed_over) the leader steps out, and the queue moves while it plays to
+        the member its devices pick. A queue that plays in a session the new leader can lead on
+        (see _session_to_hand_over) moves to it without a stop: the old leader steps out of the
+        session. Otherwise a queue with items is moved to a newly selected leader, which
+        resumes it at the saved position when it played and was not paused or stopped since
+        (accepting a brief audio gap).
+        An empty queue stays with the old leader, and the new leader keeps its own.
+        The other remaining members are regrouped under the new leader.
 
         :param leader: The current sync leader being removed from the group.
         :param remaining_members: Available group members (excluding the leader)
             that should keep playing under a new leader.
         """
         active_queue = self.get_active_queue(leader)
+        # read before the leader steps out, which ends its own playback
         was_playing = active_queue is not None and active_queue.state == PlaybackState.PLAYING
-        new_leader_id = elect_ad_hoc_leader(
-            grouping_snapshot(self), leader.player_id, remaining_members
-        )
-        self.logger.info(
-            "Transferring leadership of %s to %s (%s remaining member(s))",
-            leader.name,
-            new_leader_id,
-            len(remaining_members),
-        )
-        # Move the queue to the new leader. transfer_queue frees the new leader from
-        # the old leader's group and stops the old leader; the playback position
-        # survives because stop() stores it in resume_pos.
         # The user's permission was checked on the player they acted on; the new leader
         # is the server's choice, so these steps run as the server.
         with system_auth_context():
-            await self.mass.player_queues.transfer_queue(
-                leader.player_id, new_leader_id, auto_play=False
-            )
+            async with self.get_playback_locks(leader.player_id, *remaining_members):
+                if await self._own_queue_handed_over(leader, remaining_members):
+                    return
+                new_leader_id = elect_ad_hoc_leader(
+                    grouping_snapshot(self), leader.player_id, remaining_members
+                )
+                self.logger.info(
+                    "Transferring leadership of %s to %s (%s remaining member(s))",
+                    leader.name,
+                    new_leader_id,
+                    len(remaining_members),
+                )
+                hand_over = self._session_to_hand_over(leader, new_leader_id, remaining_members)
+                if hand_over is not None:
+                    session, new_leader_protocol, other_protocol_ids = hand_over
+                    await self._hand_over_session(
+                        leader, session, new_leader_protocol, other_protocol_ids
+                    )
+                    return
+            # a queue that was just cleared can still read as playing: it has no music to hand over
+            moved_queue = active_queue if active_queue is not None and active_queue.items else None
+            # a queue that a command halted by now (a pause, or a stop its player does not show
+            # yet) does not play on
+            if (
+                moved_queue is None
+                or self.mass.player_queues.queue_data(moved_queue.queue_id).halted_by_command
+            ):
+                was_playing = False
+            if moved_queue is not None:
+                # Move the queue to the new leader. transfer_queue frees the new leader from
+                # the old leader's group and stops the old leader; the playback position
+                # survives because stop() stores it in resume_pos.
+                await self.mass.player_queues.transfer_queue(
+                    self.mass.player_queues.queue_id_for(leader.player_id),
+                    self.mass.player_queues.queue_id_for(new_leader_id),
+                    auto_play=False,
+                )
+            else:
+                # nothing to move: free the new leader from the old leader's group the way
+                # transfer_queue frees its target
+                async with self.wait_for_player_update(
+                    new_leader_id, attribute_name="synced_to", attribute_value=None, timeout=5
+                ):
+                    await self.cmd_ungroup(new_leader_id)
             # regroup the other remaining members under the new leader
             other_members = [m for m in remaining_members if m != new_leader_id]
             if other_members:
                 await self.cmd_set_members(new_leader_id, player_ids_to_add=other_members)
             if was_playing:
-                await self.mass.player_queues.resume(new_leader_id)
+                # resumed by the server itself, so it takes no other player's stream
+                with self.without_member_power_on():
+                    await self.mass.player_queues.resume(
+                        self.mass.player_queues.queue_id_for(new_leader_id)
+                    )
 
-    def _get_multi_channel_player(self, player_id: str) -> tuple[PlayerProvider, str]:
+    async def _own_queue_handed_over(self, leader: Player, remaining_members: list[str]) -> bool:
         """
-        Return the provider and the own protocol of a multi-channel player it combined.
+        Let a leader step out of its group for its devices to pick the member that leads on.
 
-        :param player_id: The player id of the multi-channel player.
-        :raises PlayerUnavailableError: When the player is not there.
-        :raises UnsupportedFeaturedException: When it is no multi-channel player a provider
-            combined.
-        """
-        if not (player := self.get_player(player_id)):
-            raise PlayerUnavailableError(f"Player {player_id} not found")
-        if player.type != PlayerType.MULTI_CHANNEL or (protocol := player.own_protocol) is None:
-            raise UnsupportedFeaturedException(f"Player {player.name} is no multi-channel player")
-        return self._get_multi_channel_provider(protocol.provider_id), protocol.protocol_id
+        That is a leader whose session protocol hands its own queue over, in a session that
+        holds exactly the members that stay, while its queue is not about to start another item.
+        Skips permission checks and locking (internal use only); the caller holds the playback
+        locks of the leader and of every member that stays.
 
-    def _get_multi_channel_speaker(self, player_id: str, provider: PlayerProvider) -> str:
+        :param leader: The leader that leaves its group.
+        :param remaining_members: The members that stay.
+        :return: Whether the leader's queue moved to the player of a member that stays; False
+            when the leader did not step out, or stepped out without that move.
         """
-        Return the id of the protocol of a speaker on the provider that combines it.
-
-        :param player_id: The player id of the speaker.
-        :param provider: The provider that combines speakers.
-        :raises PlayerUnavailableError: When the player is not there.
-        :raises UnsupportedFeaturedException: When the player has no output of the provider.
-        """
-        if not (player := self.get_player(player_id)):
-            raise PlayerUnavailableError(f"Player {player_id} not found")
-        protocol = next(
-            (
-                protocol
-                for protocol in player.attached_protocols.values()
-                if protocol.provider_id == provider.instance_id
-            ),
-            None,
+        session = leader.resolve_output_protocol()
+        if (
+            session is None
+            or not session.hands_over_own_queue
+            or self._session_protocols_of(session, remaining_members) is None
+        ):
+            return False
+        queues = self.mass.player_queues
+        queue_id = queues.queue_id_for(leader.player_id)
+        # a step within the queue that is still on its way would start its item on the leader
+        if queues.queue_data(queue_id).transitioning:
+            return False
+        self.logger.info(
+            "Transferring leadership of %s to the member its devices pick (%s remaining member(s))",
+            leader.name,
+            len(remaining_members),
         )
-        if protocol is None:
-            raise UnsupportedFeaturedException(
-                f"Player {player.name} has no output of provider {provider.instance_id}"
-            )
-        return protocol.protocol_id
+        await session.set_members(player_ids_to_remove=[session.protocol_id])
+        return queues.player_id_for(queue_id) in remaining_members
 
-    def _get_multi_channel_provider(self, provider: str) -> PlayerProvider:
+    def _session_to_hand_over(
+        self, leader: Player, new_leader_id: str, remaining_members: list[str]
+    ) -> tuple[PlayerProtocol, PlayerProtocol, list[str]] | None:
         """
-        Return the provider that combines speakers into multi-channel players.
+        Return the session a leader that leaves its group can step out of, for a member to lead.
 
-        :param provider: The provider (id).
-        :raises ProviderUnavailableError: When the provider is not loaded.
-        :raises UnsupportedFeaturedException: When the provider can not combine speakers.
+        That is a session that plays the leader's own queue as one stream, on a protocol that
+        hands its session over, to exactly the members that stay, which can all play on it now,
+        and whose stream the new leader can play as it is.
+
+        :param leader: The leader that leaves its group.
+        :param new_leader_id: The member that takes the group over.
+        :param remaining_members: The members that stay, the new leader among them.
+        :return: The protocol of the session, that of the new leader in it and those of the
+            other members that stay; None when the music has to stop and start again.
         """
-        if not (provider_instance := self.mass.get_provider(provider)):
-            raise ProviderUnavailableError(f"Provider {provider} not found")
-        provider_instance = cast("PlayerProvider", provider_instance)
-        if ProviderFeature.CREATE_MULTI_CHANNEL_PLAYER not in provider_instance.supported_features:
-            raise UnsupportedFeaturedException(
-                f"Provider {provider} does not support creating multi-channel players"
+        queues = self.mass.player_queues
+        queue = queues.get(queues.queue_id_for(leader.player_id))
+        # a queue that was just cleared can still read as playing: it has no music to hand over
+        if queue is None or not queue.items or queue.state != PlaybackState.PLAYING:
+            return None
+        queue_data = queues.queue_data(queue.queue_id)
+        # a queue that reads as playing just after a stop has no session left, and a step
+        # within the queue moves its position on by itself
+        if queue_data.session_id is None or queue_data.transitioning:
+            return None
+        session = leader.resolve_output_protocol()
+        if session is None or not session.can_hand_over_session:
+            return None
+        # only a stream that plays on by itself is handed over: the flow stream of the queue, or
+        # a radio station or live source (never in flow mode) on a protocol that is handed no
+        # next item ahead of time, which would open through the new leader
+        live_item = queue.current_item is not None and queue.current_item.media_type in (
+            MediaType.RADIO,
+            MediaType.AUDIO_SOURCE,
+        )
+        if not queue.flow_mode and (
+            not live_item or PlayerFeature.ENQUEUE in session.supported_features
+        ):
+            return None
+        if (protocols := self._session_protocols_of(session, remaining_members)) is None:
+            return None
+        new_leader_protocol = protocols[new_leader_id]
+        # without multi-device DSP the session plays one stream, built for the leader that
+        # started it, which the new leader would have to restart for its DSP, room correction or
+        # channels
+        output_channels = self.mass.streams.audio.get_output_channels
+        if PlayerFeature.MULTI_DEVICE_DSP not in session.supported_features and (
+            self.mass.streams.audio.player_dsp_active(new_leader_id)
+            or two_channel_output_mode(
+                output_channels(new_leader_protocol, new_leader_protocol.protocol_id)
             )
-        return provider_instance
+            != two_channel_output_mode(output_channels(session, session.protocol_id))
+        ):
+            return None
+        # the overlay is mixed into the stream when it opens, and goes with each player
+        new_leader_queue = queues.get(queues.queue_id_for(new_leader_id))
+        if queue.overlay_enabled or (
+            new_leader_queue is not None and new_leader_queue.overlay_enabled
+        ):
+            return None
+        other_protocol_ids = [
+            protocols[member_id].protocol_id
+            for member_id in remaining_members
+            if member_id != new_leader_id
+        ]
+        return session, new_leader_protocol, other_protocol_ids
+
+    def _session_protocols_of(
+        self, session: PlayerProtocol, remaining_members: list[str]
+    ) -> dict[str, PlayerProtocol] | None:
+        """
+        Return the protocols in a session of the members that stay when its leader leaves.
+
+        :param session: The protocol of the session the leader leads.
+        :param remaining_members: The members that stay.
+        :return: The protocol of each member that stays, by its player id; None when the session
+            does not hold exactly those members, each on the session's protocol and able to
+            play on it now.
+        """
+        domain = session.provider.domain
+        protocols: dict[str, PlayerProtocol] = {}
+        for member_id in remaining_members:
+            if (member := self.get_player(member_id)) is None:
+                return None
+            protocol = next(
+                (
+                    attached
+                    for attached in member.attached_protocols.values()
+                    if attached.provider.domain == domain
+                ),
+                None,
+            )
+            # when a member can not play on the session, the provider may pass the session on to
+            # that member while the queue goes to the new leader
+            if protocol is None or not protocol.available_for_playback:
+                return None
+            protocols[member_id] = protocol
+        live_ids = set(session.live_session_members) - {session.protocol_id}
+        if live_ids != {protocol.protocol_id for protocol in protocols.values()}:
+            return None
+        return protocols
+
+    async def _hand_over_session(
+        self,
+        leader: Player,
+        session: PlayerProtocol,
+        new_leader_protocol: PlayerProtocol,
+        other_protocol_ids: list[str],
+    ) -> None:
+        """
+        Let a leader step out of its playing session, for the new leader to lead it on.
+
+        The leader's queue moves to the new leader while it plays, and the new leader takes
+        the other members that stay over. Skips permission checks and locking (internal use
+        only); the caller holds the playback locks of the leader and of every member that stays.
+
+        :param leader: The leader that leaves its group.
+        :param session: The protocol of the session (see _session_to_hand_over).
+        :param new_leader_protocol: The protocol of the new leader in the session.
+        :param other_protocol_ids: The protocols of the other members that stay.
+        """
+        new_leader = new_leader_protocol.player
+        assert new_leader is not None  # it is a protocol of a member
+        queues = self.mass.player_queues
+        moved_queue_id = queues.queue_id_for(leader.player_id)
+        new_leader_queue_id = queues.queue_id_for(new_leader.player_id)
+        self.logger.debug(
+            "%s steps out of its playing session, which %s leads on",
+            leader.name,
+            new_leader.name,
+        )
+        with queues.changing_hands(moved_queue_id, new_leader_queue_id):
+            if (
+                new_leader.active_output_protocol is None
+                or new_leader.resolve_output_protocol() is not new_leader_protocol
+            ):
+                await self._activate_output_protocol(new_leader, new_leader_protocol.protocol_id)
+            await session.set_members(player_ids_to_remove=[session.protocol_id])
+            # it plays nothing anymore, so its own protocol is its output again
+            self.schedule_active_output_protocol_clear(leader)
+            queues.move_playing_queue(moved_queue_id, new_leader_queue_id)
+            if other_protocol_ids:
+                await new_leader_protocol.set_members(player_ids_to_add=other_protocol_ids)
 
     async def _release_group_session(self, group_id: str) -> None:
         """
@@ -574,5 +682,8 @@ class GroupCommandsMixin(_PlayerControllerBase):
         async with self.get_player_lock(group.player_id, PlayerLockPurpose.PLAYBACK):
             if group.power_control != PLAYER_CONTROL_NONE:
                 await self._handle_cmd_power(group.player_id, False)
+            elif group.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+                # as at a power off, a group that plays stops along with its queue
+                await self._stop_player_or_its_queue(group)
             else:
                 await self._handle_cmd_stop(group.player_id)

@@ -253,9 +253,8 @@ def _harness(
     mass.music.tracks.search = track_search
     mass.music.albums.search = album_search
     mass.music.providers = list(providers)
-    mass.get_provider = Mock(
-        side_effect=lambda domain, **_kwargs: musicbrainz if domain == "musicbrainz" else None
-    )
+    mass.metadata.musicbrainz = musicbrainz
+    mass.get_provider = Mock(return_value=None)
     ctrl = ArtistsController.__new__(ArtistsController)
     ctrl.logger = logging.getLogger("test.artists.match")
     ctrl.mass = mass

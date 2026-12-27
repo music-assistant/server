@@ -60,6 +60,7 @@ class _AggregateSession:
     kind: MediaType
     evidence: AggregateEvidence
     services: tuple[str, ...]
+    group_listing: bool = True
     asked: bool = False
     responses: Mapping[str, Any] | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -162,6 +163,17 @@ class MusicBrainzAPIClient:
         """
         return await self._fetch(endpoint, kwargs)
 
+    async def fetch_data(self, /, endpoint: str, **kwargs: str) -> Any:
+        """
+        Fetch data from the MusicBrainz API without caching it.
+
+        For a caller that caches what it derives from the answer instead.
+
+        :param endpoint: API endpoint path (e.g. ``release``).
+        :param kwargs: Additional query parameters forwarded as URL params.
+        """
+        return await self._fetch(endpoint, kwargs)
+
     @asynccontextmanager
     async def aggregate_scope(
         self,
@@ -169,6 +181,8 @@ class MusicBrainzAPIClient:
         evidence: AggregateEvidence,
         services: Collection[str] = (),
         aggregate_only: bool = False,
+        *,
+        group_listing: bool = True,
     ) -> AsyncGenerator[None]:
         """
         Answer the requests within the block from the provider proxy's aggregate of one item.
@@ -183,6 +197,8 @@ class MusicBrainzAPIClient:
         :param services: Domains of the install's streaming providers.
         :param aggregate_only: Raise AggregateMissError for a request the aggregate and MA's
             own cache do not answer, instead of asking MusicBrainz.
+        :param group_listing: Whether an album's aggregate includes the first page of its release
+            group's releases.
         """
         active = _AGGREGATE_SCOPE.get()
         if (
@@ -197,7 +213,9 @@ class MusicBrainzAPIClient:
             session = active.session
             aggregate_only = aggregate_only or active.aggregate_only
         else:
-            session = _AggregateSession(kind, evidence, tuple(services))
+            session = _AggregateSession(
+                kind, evidence, tuple(services), group_listing=group_listing
+            )
         token = _AGGREGATE_SCOPE.set(_AggregateScope(session, aggregate_only))
         try:
             yield
@@ -250,7 +268,10 @@ class MusicBrainzAPIClient:
             if not session.asked:
                 session.asked = True
                 answer = await self.mass.provider_proxy.aggregate(
-                    session.kind, session.evidence, session.services
+                    session.kind,
+                    session.evidence,
+                    session.services,
+                    group_listing=session.group_listing,
                 )
                 session.responses = answer.responses if answer else None
         return session.responses

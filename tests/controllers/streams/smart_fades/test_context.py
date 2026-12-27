@@ -277,6 +277,19 @@ def test_context_mix_out_anchor_is_downbeat_snapped() -> None:
     assert float(np.min(np.abs(context.outgoing.downbeats - anchor))) < 0.05
 
 
+def test_context_keeps_a_usable_mix_out_when_the_downbeat_is_too_early() -> None:
+    """A downbeat at seven seconds must not discard an otherwise usable 8.5s anchor."""
+    bins = np.full(1800, 0.5, dtype=np.float32)
+    bins[np.linspace(0, 240.0, 1800) >= 203.5] = 0.2
+
+    ctx = _context(_analysis(120.0, rms_energy=bins), _analysis(120.0))
+
+    assert ctx.audio_end == 45.0
+    assert ctx.default_anchor == pytest.approx(8.5, abs=0.1)
+    assert ctx.mix_out_anchor == ctx.default_anchor
+    assert ctx.early_downbeat
+
+
 def test_context_quiet_audible_outro_anchors_at_its_audible_end(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -357,6 +370,20 @@ def test_context_tier_folds_kick_anchor_like_the_old_planner() -> None:
     assert plan.tier is TransitionTier.FULL_BLEND
     assert plan.fade_out_window == pytest.approx(context.audio_end, abs=0.1)
     assert plan.metrics.audible_outgoing_trim <= plan.crossfade_duration
+
+
+def test_context_kick_anchor_keeps_eighth_downbeat() -> None:
+    """The downbeat at the kick cutoff counts toward the minimum for a blend."""
+    # This fractional buffer offset rounds the eighth downbeat past its anchor in float32.
+    duration = 241.9
+    low = np.where(np.linspace(0, duration, 1800) < 214.0, 1.0, 0.05)
+    out = analysis_with_bands(low, 0.5, 0.5, 0.3, duration=duration, bpm=126.0)
+    inc = analysis_with_bands(1.0, 0.5, 0.5, 0.3, bpm=126.0)
+
+    context = _context(out, inc)
+
+    assert context.default_anchor == context.kick_anchor
+    assert context.tier is TransitionTier.FULL_BLEND
 
 
 def _quiet_from(start: float, duration: float = 240.0) -> np.ndarray:

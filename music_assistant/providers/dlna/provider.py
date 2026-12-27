@@ -4,7 +4,7 @@ import asyncio
 import time
 from dataclasses import replace
 from ipaddress import AddressValueError, IPv4Address
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError
@@ -18,7 +18,7 @@ from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.helpers.json import SerializableType
 from music_assistant.models.player_provider import PlayerProvider
 
-from .helpers import DLNANotifyServer
+from .helpers import DLNANotifyServer, standardize_state_variables
 from .player import DLNAPlayer
 
 if TYPE_CHECKING:
@@ -34,6 +34,7 @@ MANUAL_RESCAN_INTERVAL = 60
 class DLNAPlayerProvider(PlayerProvider):
     """DLNA Player provider."""
 
+    protocol_priority: ClassVar[int | None] = 50
     _ignored_udns: set[str]
     _manual_udns: dict[str, str]
     _manual_rescan_task_id: str
@@ -54,7 +55,11 @@ class DLNAPlayerProvider(PlayerProvider):
         self._manual_udns = {}
         self._manual_rescan_task_id = f"dlna_manual_rescan_{self.instance_id}"
         self.requester = AiohttpSessionRequester(self.mass.http_session, with_sleep=True)
-        self.upnp_factory = UpnpFactory(self.requester, non_strict=True)
+        self.upnp_factory = UpnpFactory(
+            self.requester,
+            non_strict=True,
+            on_post_receive_service_spec=standardize_state_variables,
+        )
         self.notify_server = DLNANotifyServer(self.requester, self.mass)
 
     async def unload(self, is_removed: bool = False) -> None:
@@ -97,6 +102,7 @@ class DLNAPlayerProvider(PlayerProvider):
                 "available": player.available,
                 "eventing": not player.force_poll,
                 "last_seen_age_sec": round(now - player.last_seen),
+                "listed_formats": player.listed_formats,
             }
             for player in self.protocols
             if isinstance(player, DLNAPlayer)

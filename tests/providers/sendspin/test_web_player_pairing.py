@@ -31,6 +31,8 @@ _CLIENT_ID = b64url_encode(bytes(range(32)))
 _PAIRING_PSK = bytes(range(100, 100 + PSK_SIZE))
 _TOKEN = encode_psk_token(PSKPairingToken(client_id=_CLIENT_ID, pairing_psk=_PAIRING_PSK))
 
+pytestmark = pytest.mark.usefixtures("virtual_clock")
+
 
 class _FakePairingStore:
     """Pairing store stand-in answering only the pairing-record lookup."""
@@ -65,7 +67,7 @@ def _make_web_provider(
     api: _WebPlayerServerApi,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    is_web_player: bool = True,
+    is_builtin_client: bool = True,
     registered: bool = True,
     attached: bool = True,
     psk_category: PskCategory | None = PskCategory.SENTINEL,
@@ -79,7 +81,7 @@ def _make_web_provider(
     cast("Any", provider).manifest = SimpleNamespace(domain="sendspin")
     player = SendspinBasePlayer.__new__(SendspinBasePlayer)
     player._provider = provider
-    player.is_web_player = is_web_player
+    player.is_builtin_client = is_builtin_client
     security = None if psk_category is None else SimpleNamespace(psk_category=psk_category)
     player.api = cast("SendspinClient", SimpleNamespace(connection_security=security))
     # a protocol that still waits for its player is not attached yet
@@ -189,10 +191,10 @@ async def test_pair_web_player_waits_for_a_connection_still_landing(
 
 
 async def test_pair_web_player_refuses_a_non_web_player(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A client whose hello does not classify it as a web player keeps the operator gesture."""
+    """A client whose hello does not classify it as a built-in client keeps the operator gesture."""
     api = _WebPlayerServerApi()
-    provider, refreshed = _make_web_provider(api, monkeypatch, is_web_player=False)
-    with pytest.raises(InvalidCommand, match="not a built-in web player"):
+    provider, refreshed = _make_web_provider(api, monkeypatch, is_builtin_client=False)
+    with pytest.raises(InvalidCommand, match="not a built-in client"):
         await provider.pair_web_player(_TOKEN)
     assert api.attempts == []
     assert refreshed == []

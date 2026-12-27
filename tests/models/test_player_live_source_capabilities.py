@@ -18,7 +18,7 @@ import pytest
 from music_assistant_models.enums import ProtocolRole, RepeatMode
 from music_assistant_models.media_items import AudioSource, ProviderMapping
 
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
@@ -132,7 +132,7 @@ def _playing(mock_mass: MagicMock, source: AudioSource, **state: object) -> None
         provider_instance_id="spotify_connect--test",
         **state,  # type: ignore[arg-type]
     )
-    mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+    mock_mass.players.audio_sources.get = MagicMock(return_value=session)
 
 
 def test_a_shuffle_report_tells_subscribers(mock_mass: MagicMock, provider: MockProvider) -> None:
@@ -152,7 +152,7 @@ def test_a_shuffle_report_tells_subscribers(mock_mass: MagicMock, provider: Mock
 
     _playing(mock_mass, source, shuffle_enabled=True, repeat_mode=RepeatMode.ALL)
     # the session lives outside the player's own attributes, so the real path
-    # (update_source_options -> trigger_player_update) marks it dirty first
+    # (audio_sources.update_options -> trigger_player_update) marks it dirty first
     player.mark_state_dirty()
     player.update_state()
 

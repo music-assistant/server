@@ -83,6 +83,8 @@ async def test_get_recommendations_static_rows_without_backend_calls(
     assert all(f.provider == "bandcamp_test" for f in rows)
     assert feed.is_playable is True
     assert wishlist.is_playable is False
+    assert feed.enabled_by_default is True
+    assert wishlist.enabled_by_default is False
     assert all(not f.items for f in rows)
 
 

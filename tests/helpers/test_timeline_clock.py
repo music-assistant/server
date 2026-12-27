@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, cast
@@ -102,8 +101,9 @@ def test_clock_without_a_rate_is_the_raw_clock() -> None:
 
 def test_clock_starts_at_unix_time() -> None:
     """The timeline plus its unix offset reads as unix time when the clock is created."""
-    clock = TimelineClock()
-    assert abs(clock.now_ns() + clock.unix_offset_ns - time.time_ns()) < 100_000_000
+    with _raw_at(5 * HOUR_NS), patch("time.time_ns", return_value=1_700_000_000 * NS):
+        clock = TimelineClock()
+        assert clock.now_ns() + clock.unix_offset_ns == 1_700_000_000 * NS
 
 
 @pytest.mark.parametrize("rate_ppb", [857_000, -857_000, 18_257, MAX_RATE_PPB, -MAX_RATE_PPB])
@@ -139,6 +139,20 @@ def test_clock_offset_carries_the_timeline_across_a_rate_change() -> None:
     with _raw_at(raw_ns):
         assert clock.now_ns() == raw_ns + rate_term_ns(raw_ns, 857_000) + clock.offset_ns
     assert clock.offset_ns == -rate_term_ns(3 * HOUR_NS, 857_000)
+
+
+def test_a_raw_time_stamp_lands_where_the_timeline_reads_it() -> None:
+    """A time another process stamped on the raw clock maps to the timeline as now_ns() would."""
+    clock = TimelineClock()
+    with _raw_at(3 * HOUR_NS):
+        clock.set_rate(-18_257)
+    # e.g. a play time 1.5 s ahead of now, stamped by shairport-sync
+    raw_ns = 7 * HOUR_NS + 1_500_000_042
+    with _raw_at(raw_ns):
+        assert clock.from_raw_ns(raw_ns) == clock.now_ns()
+    assert clock.from_raw_ns(raw_ns) - clock.from_raw_ns(raw_ns - 1000 * NS) == (
+        1000 * NS - 1000 * 18_257
+    )
 
 
 def test_rate_listeners_follow_a_rate_change() -> None:

@@ -85,11 +85,10 @@ class DemoPlayerprovider(PlayerProvider):
         # relevant or leave out completely if not needed.
         # it will be called when the provider is unloaded from Music Assistant.
         # this means also when the provider is getting reloaded
-        for protocol in self.protocols:
-            # if you have any cleanup logic for your devices, you can do that here.
-            # e.g. disconnecting from the device, closing connections, etc.
-            # The player controller detaches the protocols of an unloading provider itself.
-            self.logger.debug("Unloading %s", protocol.display_name)
+        # The player controller detaches the protocols of an unloading provider itself before
+        # this is called, so cleanup for each device goes in on_detach of the protocol.
+        # Here you close what the provider holds itself, e.g. a connection or a listener
+        # that all of its devices share.
 
     async def on_mdns_service_state_change(
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
@@ -155,6 +154,9 @@ class DemoPlayerprovider(PlayerProvider):
         # the protocol at all: not for a player the user disabled.
         # if not self.mass.players.wants_protocol(protocol_id):
         #     return
+        # Then create the protocol object for the device and register it, as
+        # discover_players does below:
+        # await self.mass.players.register(DemoPlayer(provider=self, protocol_id=protocol_id))
 
     async def discover_players(self) -> None:
         """Register every device this provider knows of that has no attached protocol."""

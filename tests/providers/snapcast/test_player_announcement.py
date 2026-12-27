@@ -11,6 +11,7 @@ from music_assistant_models.enums import PlaybackState
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.providers.snapcast.player import SnapCastPlayer
+from tests.common import use_queue_id_binding
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -44,6 +45,7 @@ def _make_player(queue: SimpleNamespace) -> tuple[SnapCastPlayer, MagicMock]:
     player._provider = cast("SnapCastProvider", provider)
     mass = MagicMock()
     mass.player_queues.get.return_value = queue
+    use_queue_id_binding(mass.player_queues)
 
     async def play_index(*_: object) -> None:
         await player.play_media(PlayerMedia(uri="music.flac"))

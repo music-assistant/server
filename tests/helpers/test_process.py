@@ -23,6 +23,7 @@ from music_assistant.helpers.process import (
     open_in_thread,
     parse_child_process_name,
 )
+from tests.common import hold_loop_clock
 
 # Comfortably beyond the OS pipe capacity plus asyncio's default high-water mark,
 # so the bytes are guaranteed to still be queued in our own write buffer.
@@ -41,12 +42,11 @@ _NOISY_CHILD = (
     "import sys, time; sys.stdout.write('x' * 300000); sys.stdout.flush(); time.sleep(30)"
 )
 
-# Exits on SIGINT, but only after a pause, so a reader is still blocked on stdout
-# once close() stops waiting for it (the tests shorten that wait to well below the
-# pause), and then writes more than a pipe holds: unless something keeps reading,
-# it blocks on the full pipe instead of exiting. The handler only flags the signal:
-# SIGINT can land while "ready" is still being flushed, and a write from the handler
-# would then fail as reentrant.
+# Exits on SIGINT, but only after a pause, so it is still running when close() starts
+# to wait for its exit, and then writes more than a pipe holds: unless something keeps
+# reading, it blocks on the full pipe instead of exiting. The handler only flags the
+# signal: SIGINT can land while "ready" is still being flushed, and a write from the
+# handler would then fail as reentrant.
 _SLOW_EXIT_LINE = "bye" * 21
 _SLOW_EXIT_LINES = 5000
 _SLOW_EXIT_CHILD = f"""
@@ -237,6 +237,23 @@ async def test_stdin_quiesced_keeps_writes_out_of_the_block(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("buffer_stdin", [True, False])
+async def test_buffer_stdin_decides_whether_a_write_can_return_before_the_pipe_took_it(
+    buffer_stdin: bool,
+) -> None:
+    """Without a stdin buffer of ours, the drain of a write waits until all of it is in the pipe."""
+    proc = AsyncProcess(["cat"], stdin=True, stdout=True, buffer_stdin=buffer_stdin)
+    await proc.start()
+    try:
+        assert proc.proc is not None
+        assert proc.proc.stdin is not None
+        _, high = proc.proc.stdin.transport.get_write_buffer_limits()
+        assert (high == 0) is not buffer_stdin
+    finally:
+        await proc.close()
+
+
+@pytest.mark.asyncio
 async def test_stdin_quiesced_restores_normal_writing(
     piped_process: tuple[AsyncProcess, int],
 ) -> None:
@@ -328,6 +345,62 @@ async def test_iter_stdout_drains_lines_buffered_after_exit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_iter_stderr_drains_lines_buffered_after_exit() -> None:
+    """Log lines written just before the process exits are still delivered."""
+    proc = AsyncProcess(["sh", "-c", "for i in $(seq 1 50); do echo line$i >&2; done"], stderr=True)
+    await proc.start()
+    await proc.wait()
+
+    lines = [line async for line in proc.iter_stderr()]
+
+    assert lines == [f"line{index}" for index in range(1, 51)]
+    await proc.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_returns_once_the_attached_stderr_reader_has_every_line() -> None:
+    """A caller reading the log after wait() sees the lines written just before the exit."""
+    proc = AsyncProcess(["sh", "-c", "for i in $(seq 1 5); do echo line$i >&2; done"], stderr=True)
+    await proc.start()
+    lines: list[str] = []
+
+    async def slow_reader() -> None:
+        async for line in proc.iter_stderr():
+            await asyncio.sleep(0.05)  # a busy event loop
+            lines.append(line)
+
+    proc.attach_stderr_reader(asyncio.create_task(slow_reader()))
+
+    await proc.wait()
+
+    assert lines == [f"line{index}" for index in range(1, 6)]
+    await proc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_wait_leaves_the_attached_stderr_reader_running() -> None:
+    """A wait that times out while the stderr reader catches up does not cut the log short."""
+    proc = AsyncProcess(["sh", "-c", "echo line1 >&2; echo line2 >&2"], stderr=True)
+    await proc.start()
+    lines: list[str] = []
+
+    async def slow_reader() -> None:
+        async for line in proc.iter_stderr():
+            await asyncio.sleep(0.2)
+            lines.append(line)
+
+    reader = asyncio.create_task(slow_reader())
+    proc.attach_stderr_reader(reader)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(proc.wait(), 0.1)
+    await asyncio.wait_for(reader, 5)
+
+    assert lines == ["line1", "line2"]
+    await proc.close()
+
+
+@pytest.mark.asyncio
 async def test_write_eof_marks_stdin_closed_while_the_process_lives() -> None:
     """
     A process that was sent EOF keeps running but can no longer be fed.
@@ -359,6 +432,16 @@ async def test_read_stdout_stops_once_the_process_is_closed() -> None:
     await proc.close()
 
     assert await proc.read_stdout() == b""
+
+
+@pytest.mark.asyncio
+async def test_read_stderr_stops_once_the_process_is_closed() -> None:
+    """A closed process reports EOF on stderr instead of waiting on the lock close() holds."""
+    proc = AsyncProcess(["sh", "-c", "sleep 30"], stderr=True)
+    await proc.start()
+    await proc.close()
+
+    assert await asyncio.wait_for(proc.read_stderr(), 1) == b""
 
 
 @pytest.mark.asyncio
@@ -541,7 +624,8 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     SIGINT by itself is then reaped as such rather than SIGKILLed, and the
     reader sees everything it wrote on the way out.
     """
-    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0.2)
+    # close() leaves the pipe to the reader at once
+    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0)
     proc = AsyncProcess(
         [sys.executable, "-c", _SLOW_EXIT_CHILD], stdout=True, stderr=asyncio.subprocess.STDOUT
     )
@@ -549,6 +633,9 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     lines: list[str] = []
     ready = asyncio.Event()
     reader = asyncio.create_task(_collect_lines(proc.iter_stdout(), lines, ready))
+    # the loop's clock stands still until the reader has read the child out, so close()
+    # never gets to its SIGKILL of a child that is exiting, however slow the machine is
+    hold_loop_clock(monkeypatch, until=reader.done)
     await asyncio.wait_for(ready.wait(), 5)
 
     async with asyncio.timeout(5):
@@ -611,6 +698,27 @@ async def test_close_reaps_a_child_while_its_attached_stderr_reader_is_blocked(
 
     assert proc.returncode == -SIGKILL
     assert reader.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_close_lets_its_attached_stderr_reader_read_through_the_stdout_drain() -> None:
+    """Log lines the child writes while close() drains stdout still reach the attached reader."""
+    child = (
+        "import sys, time; sys.stdin.read()\n"
+        "for i in range(20):\n"
+        "    sys.stderr.write(f'line{i}\\n'); sys.stderr.flush(); time.sleep(0.01)"
+    )
+    proc = AsyncProcess([sys.executable, "-c", child], stdin=True, stdout=True, stderr=True)
+    await proc.start()
+    lines: list[str] = []
+    reader = asyncio.create_task(_collect_lines(proc.iter_stderr(), lines, asyncio.Event()))
+    proc.attach_stderr_reader(reader)
+    await asyncio.sleep(0)  # let the reader block on the (silent) stderr
+
+    async with asyncio.timeout(10):
+        await proc.close()
+
+    assert lines == [f"line{index}" for index in range(20)]
 
 
 @pytest.mark.asyncio

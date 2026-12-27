@@ -113,7 +113,7 @@ def _held_error(instance: str) -> ProviderStreamHeldError:
     provider.instance_id = instance
     holder = MagicMock(queue_id="living_room")
     holder.display_name = "Living Room"
-    return ProviderStreamHeldError(provider, holder)
+    return ProviderStreamHeldError(provider, holder, "living_room")
 
 
 def _refuse_busy(instance: str, _queue_id: str) -> None:
@@ -416,7 +416,7 @@ async def test_the_owner_takes_the_account_back_rather_than_play_from_a_stand_in
     assert queue_item.streamdetails is not None
     assert queue_item.streamdetails.provider == BUSY_INSTANCE
     mass.player_queues.take_over_stream_slot.assert_awaited_once_with(
-        BUSY_INSTANCE, queue_item.queue_id
+        BUSY_INSTANCE, queue_item.queue_id, False
     )
     # the attempt that found the slot taken was a probe, the wait went to the freed slot
     waits = [call.kwargs["source_wait_timeout"] for call in get_buffer.await_args_list]
@@ -623,7 +623,7 @@ async def test_a_paused_queue_hands_over_the_slot_an_attempt_found_taken(
 
     assert result is expected_buffer
     mass.player_queues.take_over_stream_slot.assert_awaited_once_with(
-        BUSY_INSTANCE, queue_item.queue_id
+        BUSY_INSTANCE, queue_item.queue_id, False
     )
     waits = [call.kwargs["source_wait_timeout"] for call in get_buffer.await_args_list]
     assert waits[0] == 0

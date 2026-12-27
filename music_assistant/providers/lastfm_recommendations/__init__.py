@@ -185,6 +185,7 @@ class LastFMRecommendationsProvider(MetadataProvider):
                 translation_params=folder.translation_params,
                 icon=folder.icon,
                 subtitle=folder.subtitle,
+                enabled_by_default=folder.enabled_by_default,
             )
             for folder in self._recommendation_folders
         ]

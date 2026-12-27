@@ -51,6 +51,8 @@ def _provider() -> AmpliPiPlayerProvider:
     prov._ma_streams = {}
     prov._streams = []
     prov._stream_locks = {}
+    prov.source_lock = asyncio.Lock()
+    prov.busy_before_reload = set()
     return prov
 
 
@@ -232,6 +234,26 @@ class TestLifecycle:
         assert task.cancelled()
         assert prov._players == {}
         prov.api.delete_stream.assert_not_awaited()
+
+    async def test_reload_remembers_busy_zones(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The provider object created by a reload knows which zones were not idle."""
+        monkeypatch.setattr(AmpliPiPlayerProvider, "_busy_zones", {})
+        monkeypatch.setattr(
+            "music_assistant.providers.amplipi.provider.AmpliPi",
+            lambda **_kwargs: MagicMock(get_status=AsyncMock()),
+        )
+        monkeypatch.setattr(
+            AmpliPiPlayerProvider, "get_setup_value", MagicMock(return_value="amplipi.local")
+        )
+        prov = _provider()
+        await prov.handle_async_init()
+        assert prov.busy_before_reload == set()
+        prov._players = {0: MagicMock(is_idle=False), 1: MagicMock(is_idle=True)}
+        await prov.unload()
+
+        reloaded = _provider()
+        await reloaded.handle_async_init()
+        assert reloaded.busy_before_reload == {0}
 
     async def test_unload_removed_deletes_streams(self) -> None:
         """When the provider is removed, its MA streams are deleted from the controller."""

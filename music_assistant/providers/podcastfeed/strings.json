@@ -4,6 +4,12 @@
       "label": "RSS Feed URL"
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Add a podcast by its RSS feed",
+      "description": "Paste the address of the podcast's RSS feed. You often find it on the website of the podcast.\n\nThis adds one podcast. For the next one, add Podcast RSS Feed again."
+    }
+  },
   "manifest": {
     "description": "Subscribe to and play any podcast via its RSS feed."
   },

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 from music_assistant_models.enums import AlbumType, MediaType
@@ -50,7 +51,8 @@ CONF_DEFAULT_ENQUEUE_OPTION_SOUND_EFFECT = "default_enqueue_option_sound_effect"
 CONF_DEFAULT_ENQUEUE_OPTION_PODCAST_EPISODE = "default_enqueue_option_podcast_episode"
 CONF_DEFAULT_ENQUEUE_OPTION_FOLDER = "default_enqueue_option_folder"
 CONF_DEFAULT_ENQUEUE_OPTION_COLLECTION = "default_enqueue_option_collection"
-CONF_DEFAULT_ENQUEUE_OPTION_UNKNOWN = "default_enqueue_option_unknown"
+# an enqueue default (tracks only) that keeps a queue in use and replaces an idle one
+ENQUEUE_OPTION_AUTO = "auto"
 
 CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK = "default_play_action_album_track"
 CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK = "default_play_action_playlist_track"
@@ -65,7 +67,7 @@ CONF_AUTOPLAY_ENABLED = "autoplay_enabled"
 CONF_CROSSFADE_ENABLED = "crossfade_enabled"
 
 # global defaults the per-queue autoplay/crossfade toggles follow when not overridden
-DEFAULT_AUTOPLAY_ENABLED = False
+DEFAULT_AUTOPLAY_ENABLED = True
 DEFAULT_CROSSFADE_ENABLED = False
 
 # seconds a queue may stay paused before it is stopped. Capped a minute below the time after
@@ -116,6 +118,11 @@ MANAGED_POOL_MAX = 50
 # deque drains, so a huge playlist or a bulk manual enqueue can't balloon internal state.
 MANAGED_POOL_SOURCE_CAP = 250
 
+# A queue runs low once fewer than this many items are left, counting its current item, and is
+# topped up this many seconds later.
+RUNNING_LOW_ITEMS = 5
+REFILL_DELAY = 5
+
 # Media types that are not a pool of tracks to shuffle: an album is sequenced by its artist, a
 # podcast or audiobook only makes sense front to back, and a radio station is a single endless
 # stream. Starting one of these plays it as it comes, switching the queue's shuffle off with it,
@@ -133,6 +140,12 @@ ORDERED_MEDIA_TYPES = (
 
 CACHE_CATEGORY_PLAYER_QUEUE_STATE = 0
 CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
+# the saved state and items of a queue are user data, not a disposable cache: keep them for years
+QUEUE_CACHE_EXPIRATION = 86400 * 3650
+# A queue that has an id of its own, rather than its player's, has the prefix and 16 random
+# hex characters.
+QUEUE_ID_PREFIX = "mq_"
+QUEUE_ID_PATTERN = re.compile(rf"{QUEUE_ID_PREFIX}[0-9a-f]{{16}}")
 
 # A play command is only complete once the player actually reports playback: several player
 # implementations return from play_media as soon as the start command is out while the device
@@ -140,6 +153,9 @@ CACHE_CATEGORY_PLAYER_QUEUE_ITEMS = 1
 # The play action - and with it the UI's in-progress indication - is held until the player
 # reports PLAYING, capped by this timeout so a player that never reports state can't block.
 PLAYBACK_START_TIMEOUT = 5.0
+# Seconds a stop that breaks off a next or a previous waits for the player to report that it
+# stopped. Until then it still reports the item before it, which the queue already left.
+PLAYBACK_STOP_TIMEOUT = 5.0
 # Seconds a play request may spend resolving what to play (e.g. a big artist or playlist fetched
 # through a throttled provider) while it holds the playback lock; it fails when that runs out.
 PLAY_REQUEST_RESOLVE_TIMEOUT = 60
@@ -172,9 +188,20 @@ SKIP_END_MARGIN = 1
 # point a sleep timer stops at ended there. One that changed earlier was skipped on the device.
 SLEEP_TIMER_NATURAL_END_MARGIN = 5
 
+# A player that holds its next item starts it at the end of the current one before any report
+# says it got there. A sleep timer that stops at the end of the item stops such a player this many
+# seconds before that end.
+SLEEP_TIMER_STOP_LEAD = 1.5
+
 # An item no command cut off counts as played to its end once its last reported position is
 # this close to its duration: the last report lags the end and is truncated to whole seconds.
 PLAYED_TO_END_MARGIN = 2
+
+# A next or previous plays its item at once, unless the one before it was given at most this many
+# seconds earlier: a user who steps through the queue. The item then plays once no further one
+# came in for the length of the debounce (in seconds).
+STEP_BURST_WINDOW = 5
+STEP_DEBOUNCE = 1
 
 # A player that got all of the audio of an item and stopped with its last reported position
 # this close to the length of the item stopped at its end: reports lag and lengths are rounded.

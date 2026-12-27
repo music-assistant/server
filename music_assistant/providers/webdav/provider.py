@@ -44,6 +44,7 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
 
     # WebDAV servers often struggle with 16 parallel tag-parse GETs
     _SYNC_CONCURRENCY = 4
+    _READS_RATINGS = False
 
     def __init__(
         self,
@@ -153,7 +154,7 @@ class WebDAVFileSystemProvider(LocalFileSystemProvider):
         if ext in SUPPORTED_EXTENSIONS:
             # Use authenticated URL for ffmpeg to extract embedded image
             auth_url = self._build_authenticated_url(path)
-            if img_data := await get_embedded_image(auth_url):
+            if img_data := await get_embedded_image(auth_url, verify_ssl=self.verify_ssl):
                 return img_data
             raise MediaNotFoundError(f"No embedded image found: {path}")
 

@@ -16,6 +16,7 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 ITEM_ID = "item1"
@@ -31,7 +32,7 @@ def _controller(
     :param state: The state of the queue and of the protocol that renders it.
     :return: The controller, its queue and the protocol that renders the queue.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=1, state=state
     )
@@ -117,6 +118,29 @@ async def test_a_seek_goes_to_the_position_in_a_file_that_starts_later(
     assert queue.resume_pos == 30
 
 
+async def test_a_seek_in_a_play_from_a_position_goes_to_its_file_after_its_repeat_loads() -> None:
+    """The repeat loads the track from its start: the file that plays still starts at 30 s."""
+    ctrl, queue, protocol = _controller(seek_position=30)
+    assert queue.current_item is not None
+
+    async def _from_the_start(
+        queue_item: QueueItem, seek_position: int, **_kwargs: object
+    ) -> StreamDetails:
+        assert queue_item.streamdetails is not None
+        queue_item.streamdetails.seek_position = seek_position
+        return queue_item.streamdetails
+
+    ctrl.mass.streams.audio.get_stream_details = AsyncMock(side_effect=_from_the_start)  # type: ignore[method-assign]
+    ctrl.logger = MagicMock()
+    await ctrl._load_item(queue.current_item)
+
+    await ctrl.seek(QUEUE_ID, 45)
+
+    protocol.seek.assert_awaited_once_with(15)
+    ctrl._play_index.assert_not_awaited()  # type: ignore[attr-defined]
+    assert queue.elapsed_time == 45
+
+
 async def test_a_paused_player_seeks_in_its_file_and_stays_paused() -> None:
     """A paused player seeks by itself, and a later resume of the queue goes on from there."""
     ctrl, queue, protocol = _controller(state=PlaybackState.PAUSED)
@@ -181,3 +205,15 @@ async def test_a_seek_the_player_cannot_make_in_its_file_starts_a_new_playback(
     protocol.seek.assert_not_awaited()
     ctrl._play_index.assert_awaited_once_with(QUEUE_ID, 0, 150, fade_in=False)  # type: ignore[attr-defined]
     assert queue.elapsed_time == 150
+
+
+def test_a_new_playback_of_the_track_drops_the_position_played_before() -> None:
+    """A new playback of the current track at a position replaces the one it played up to."""
+    ctrl, queue, _protocol = _controller()
+    queue_data = ctrl._queue_data[QUEUE_ID]
+    assert queue.current_item is not None
+
+    ctrl._make_start_item_current(QUEUE_ID, queue_data, 0, queue.current_item, 30)
+
+    assert queue_data.prev_state is not None
+    assert queue_data.prev_state["last_playing_elapsed_time"] == 30

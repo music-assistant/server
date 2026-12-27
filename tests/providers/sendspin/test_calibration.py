@@ -72,6 +72,12 @@ async def test_stream_details_describe_the_generated_pcm() -> None:
     assert streamdetails.audio_format.channels == CHANNELS
 
 
+async def test_stream_details_ask_to_be_paced() -> None:
+    """The generator loops its period as fast as it is read, so the core must pace it."""
+    provider = await _setup_provider()
+    assert provider.get_stream_details().needs_pacing
+
+
 async def test_stream_details_claim_nothing() -> None:
     """Fetching stream details leaves ownership untouched, so queue preload is safe."""
     provider = await _setup_provider()

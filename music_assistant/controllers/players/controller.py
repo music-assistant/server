@@ -23,7 +23,7 @@ The controller is composed of one mixin per concern, over the registry in base.p
 - config_changes.py: what a changed player, protocol or DSP config does
 - locks.py: the player command locks
 - playback.py, outputs.py, audio_sources.py, power.py, volume.py, group_commands.py,
-  sleep_timer.py and announcements.py: the player commands
+  multi_channel.py, sleep_timer.py and announcements.py: the player commands
 """
 
 from __future__ import annotations
@@ -51,12 +51,14 @@ from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
 
 from .announcements import AnnouncementsMixin
-from .audio_sources import AudioSourceSession, PlayerAudioSourcesMixin
+from .audio_source_sessions import AudioSourceSessions
+from .audio_sources import PlayerAudioSourcesMixin
 from .config_changes import ConfigChangesMixin
 from .group_commands import GroupCommandsMixin
 from .lifecycle import PlayerLifecycleMixin, _Attach
 from .locks import PlayerLocksMixin
 from .merging import PlayerMergingMixin
+from .multi_channel import MultiChannelCommandsMixin
 from .outputs import OutputsMixin
 from .playback import PlaybackMixin
 from .power import PowerMixin, _PowerOnWait
@@ -72,7 +74,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.helpers.json import SerializableType
-    from music_assistant.models.player_protocol import PlayerProtocol
+    from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 
 class PlayerController(
@@ -88,6 +90,7 @@ class PlayerController(
     PowerMixin,
     VolumeMixin,
     GroupCommandsMixin,
+    MultiChannelCommandsMixin,
     SleepTimerMixin,
     AnnouncementsMixin,
 ):
@@ -142,8 +145,14 @@ class PlayerController(
         self._register_lock = asyncio.Lock()
         # the end of the wait of every held protocol whose identifiers may still arrive
         self._pending_protocol_evaluations: dict[str, asyncio.TimerHandle] = {}
-        # Live external AudioSource playing on a player, keyed on player_id
-        self._source_sessions: dict[str, AudioSourceSession] = {}
+        # the live external AudioSource playing on each player
+        self.audio_sources = AudioSourceSessions(mass)
+        # the playback quirks the user tries instead of the declared ones, by protocol id:
+        # only held in memory, so a restart ends the try
+        self._playback_quirks_overrides: dict[str, frozenset[PlaybackQuirk]] = {}
+        self._dsp_restarted_at: dict[str, float] = {}
+        # what waits for the follow-up of a DSP change made during a restart, by player id
+        self._dsp_follow_ups: dict[str, asyncio.Future[float]] = {}
         # the wait of each command for the switched-off members of a player, with the id
         # of that player and of those members: cancelling it calls the wait off
         self._member_power_ons: dict[asyncio.Future[list[bool]], tuple[str, frozenset[str]]] = {}
@@ -209,6 +218,8 @@ class PlayerController(
             "player_protocols": [
                 {
                     "type": player.type.value,
+                    "manufacturer": player.device_info.manufacturer,
+                    "model": player.device_info.model,
                     "available": player.available,
                     "protocols": [
                         {
@@ -216,6 +227,7 @@ class PlayerController(
                             "role": protocol.role.value,
                             "available": protocol.available,
                             "active": protocol.active,
+                            **self._get_quirks_diagnostics(protocol.protocol_id),
                         }
                         for protocol in player.protocols
                     ],
@@ -252,11 +264,19 @@ class PlayerController(
 
     @property
     def providers(self) -> list[PlayerProvider]:
-        """Return all loaded/running MusicProviders."""
+        """Return all loaded/running PlayerProviders."""
         return cast("list[PlayerProvider]", self.mass.get_providers(ProviderType.PLAYER))
 
     def __iter__(self) -> Iterator[Player]:
         """Iterate over all players."""
         return iter(self._players.values())
 
-    # Protocol linking methods are provided by ProtocolLinkingMixin (protocol_linking.py)
+    def _get_quirks_diagnostics(self, protocol_id: str) -> dict[str, SerializableType]:
+        """Return the playback quirks of a protocol, next to the declared ones during a try."""
+        if (protocol := self.get_protocol(protocol_id)) is None:
+            # detached, as while its provider is not loaded
+            return {}
+        quirks = {"playback_quirks": protocol.playback_quirks}
+        if self.get_playback_quirks_override(protocol_id) is not None:
+            quirks["declared_playback_quirks"] = protocol.declared_playback_quirks
+        return {key: sorted(quirk.value for quirk in value) for key, value in quirks.items()}

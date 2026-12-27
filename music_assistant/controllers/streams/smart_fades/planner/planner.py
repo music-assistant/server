@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
     TransitionStyle,
     TransitionTier,
 )
+from music_assistant.controllers.streams.smart_fades.vocal import SHORT_FADE_SECONDS
 
 from .assembly import EmergencyHandoffFactory, FallbackCrossfadeFactory, PlanAssembler
 from .candidates import (
@@ -38,11 +39,13 @@ from .candidates import (
     RescueAnchorGenerator,
     SegueGenerator,
     TrimClosingAnchorGenerator,
+    _both_decks_kick,
+    _covered_seconds,
     _window_duties,
     default_generators,
 )
 from .context import build_transition_context
-from .policies import default_policies
+from .policies import VOCAL_PICKUP_SECONDS, default_policies
 from .selection import CandidateSelector
 
 if TYPE_CHECKING:
@@ -69,6 +72,8 @@ class TransitionPlanner(ABC):
         fade_out_analysis: AudioAnalysisData,
         fade_in_analysis: AudioAnalysisData,
         buffer_duration: float,
+        *,
+        fade_in_duration: float | None = None,
     ) -> TransitionPlan:
         """
         Build a ``TransitionPlan`` from the two tracks' analysis data.
@@ -80,6 +85,7 @@ class TransitionPlanner(ABC):
         :param fade_out_analysis: Analysis data for the outgoing track.
         :param fade_in_analysis: Analysis data for the incoming track.
         :param buffer_duration: Length in seconds of the available fade-out holdback.
+        :param fade_in_duration: Available incoming seconds, including the entry trim.
         """
 
 
@@ -91,6 +97,8 @@ class SmartCrossFadePlanner(TransitionPlanner):
         fade_out_analysis: AudioAnalysisData,
         fade_in_analysis: AudioAnalysisData,
         buffer_duration: float,
+        *,
+        fade_in_duration: float | None = None,
     ) -> TransitionPlan:
         """
         Build a smart-crossfade ``TransitionPlan`` from the two tracks' analysis.
@@ -102,9 +110,14 @@ class SmartCrossFadePlanner(TransitionPlanner):
         :param fade_out_analysis: Analysis data for the outgoing track.
         :param fade_in_analysis: Analysis data for the incoming track.
         :param buffer_duration: Length in seconds of the available fade-out holdback.
+        :param fade_in_duration: Available incoming seconds, including the entry trim.
         """
         ctx = build_transition_context(
-            fade_out_analysis, fade_in_analysis, buffer_duration, self.logger
+            fade_out_analysis,
+            fade_in_analysis,
+            buffer_duration,
+            self.logger,
+            fade_in_duration=fade_in_duration,
         )
         factory = CandidateFactory(ctx, self.logger)
         specs = [spec for generator in default_generators() for spec in generator.generate(ctx)]
@@ -166,12 +179,14 @@ class SmartCrossFadePlanner(TransitionPlanner):
             # a segue and an echo out have no phrased bar count
             bars = (
                 None
-                if plan.style in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT)
+                if shipped.plan.style in (TransitionStyle.SEGUE, TransitionStyle.ECHO_OUT)
                 else shipped.spec.bars
             )
             if rescue_pass:
                 source += " (rescue pass)"
             replaced_cut = winner.replaced_cut
+        if ctx.early_downbeat and (winner is None or not _has_clear_handover(ctx, plan)):
+            raise SmartFadeNotApplicable("no clear handover after an early downbeat")
         self._log_plan(ctx, plan, source, bars, replaced_cut)
         # the caller reads the outgoing grid off the planner after a successful
         # plan and expects it masked to the plan's own anchor
@@ -205,7 +220,7 @@ class SmartCrossFadePlanner(TransitionPlanner):
             # shipped candidate re-anchored into a quick fade lost its beat grid
             trigger = ctx.quick_fade_trigger or QuickFadeTrigger.BEAT_GRID
         reason = None
-        if plan.style is TransitionStyle.SEGUE:
+        if plan.style in (TransitionStyle.SEGUE, TransitionStyle.VOCAL_SEGUE):
             reason = _segue_reason(ctx, plan)
         elif plan.style in DRESSED_STYLES:
             reason = (
@@ -227,10 +242,51 @@ class SmartCrossFadePlanner(TransitionPlanner):
             ctx.incoming.bpm,
             (ctx.incoming.bpm / ctx.outgoing.bpm - 1.0) * 100,
             f" stretch={'on' if plan.tempo_plan else 'off'}"
-            if plan.style is TransitionStyle.BLEND
+            if plan.style in (TransitionStyle.BLEND, TransitionStyle.BASS_BLEND)
             else "",
             f' reason="{reason}"' if reason is not None else "",
         )
+
+
+def _has_clear_handover(ctx: TransitionContext, plan: TransitionPlan) -> bool:
+    """Without a usable mix-out downbeat, keep a short handover between intact phrases."""
+    incoming = ctx.vocal_in_scoring
+    outgoing = ctx.vocal_out_scoring
+    duration = plan.crossfade_duration
+    cue = plan.fadein_trim_start or 0.0
+    if (
+        plan.style not in (TransitionStyle.CUT, TransitionStyle.SEGUE)
+        or duration > SHORT_FADE_SECONDS
+        or plan.metrics.audible_outgoing_trim > 60.0 / ctx.outgoing.bpm
+        or cue > 60.0 / ctx.incoming.bpm
+        or ctx.segue is None
+        or not ctx.vocal_collision_reliable
+        or not incoming
+        or not outgoing
+        or ctx.kick_out is None
+        or ctx.kick_in is None
+        or plan.metrics.collision_seconds
+        or plan.metrics.rhythm_clash_bars
+    ):
+        return False
+    # Keep words out of the trims and the part of each curve below half gain.
+    if _covered_seconds(incoming.windows, 0.0, cue + duration / 3) or _covered_seconds(
+        outgoing.windows, plan.outgoing_end - duration / 3, ctx.audio_end
+    ):
+        return False
+    # A snapped cue can shorten the quiet window but cannot make the music
+    # rise sooner. Check the actual levels before trusting the handover.
+    trim = plan.metrics.audible_outgoing_trim
+    if max(ctx.segue.quiet_tail - trim, ctx.segue.quiet_head - cue) <= 0.0:
+        return False
+    if min(ctx.segue.measured_tail - trim, ctx.segue.measured_head - cue) >= duration:
+        return False
+    if plan.style is TransitionStyle.SEGUE:
+        return (
+            duration <= ctx.segue.overlap
+            and plan.metrics.outgoing_vocal_fade_seconds <= VOCAL_PICKUP_SECONDS
+        )
+    return True
 
 
 def _drop_unneeded_stretch(
@@ -298,35 +354,3 @@ def _sides(out: bool | None, inc: bool | None) -> str:
 def _overlaps(runs: tuple[tuple[float, float], ...], start: float, end: float) -> bool:
     """Whether any run overlaps the window."""
     return any(left < end and right > start for left, right in runs)
-
-
-def _both_decks_kick(ctx: TransitionContext, plan: TransitionPlan) -> bool:
-    """
-    Whether both decks kick in a blend's overlap; a deck without band data counts as kicking.
-
-    :param ctx: The transition's context.
-    :param plan: A timed blend, with or without a tempo ramp.
-    """
-    # a ramped overlap plays at the ramp's final ratio, so it spans this much outgoing input
-    ratio = plan.tempo_plan.steps[-1][1] if plan.tempo_plan else 1.0
-    overlap_start = plan.fade_out_window - plan.crossfade_duration * ratio
-    trim = plan.fadein_trim_start or 0.0
-    # a window that only grazes a kick bar, by less than a beat, holds no beat to match
-    out_kicks = ctx.kick_out is None or (
-        _kick_seconds(ctx.kick_out, overlap_start, plan.fade_out_window) >= 60.0 / ctx.outgoing.bpm
-    )
-    in_kicks = ctx.kick_in is None or (
-        _kick_seconds(ctx.kick_in, trim, trim + plan.crossfade_duration) >= 60.0 / ctx.incoming.bpm
-    )
-    return out_kicks and in_kicks
-
-
-def _kick_seconds(runs: Iterable[tuple[float, float]], start_s: float, end_s: float) -> float:
-    """
-    Seconds of a window the kick runs cover.
-
-    :param runs: Disjoint kick runs, in the window's time base.
-    :param start_s: Window start.
-    :param end_s: Window end.
-    """
-    return sum(max(0.0, min(right, end_s) - max(left, start_s)) for left, right in runs)

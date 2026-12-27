@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from music_assistant_models.access import ProviderAccess
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import ProviderSharing, ProviderType, SharedPlayback
-from music_assistant_models.media_items import MediaItem
+from music_assistant_models.media_items import Album, Artist, MediaItem, Track
 
 from music_assistant.constants import CONF_PROVIDERS, EXTERNAL_ID_PROVIDER, MASS_LOGGER_NAME
 
@@ -282,35 +282,50 @@ def visible_items[T](mass: MusicAssistant, items: Iterable[T], user: User | None
     Return the items, leaving out the media items no source the user may see can serve.
 
     A media item is kept when at least one of its provider mappings resolves through
-    `visible_provider`. An item known only by an external id is always kept, as it is looked
-    up on the user's own sources, and so are other items, such as folders.
+    `visible_provider`. An artist, album or track on an account hidden from the user is
+    returned as a copy on the account that serves them, so they can play it. An item known only
+    by an external id is always kept, as it is looked up on the user's own sources, and so are
+    other items, such as folders.
 
     :param mass: The MusicAssistant instance.
     :param items: The items to narrow.
     :param user: The user to narrow the items for, None for no narrowing at all.
     """
-    if user is None or not hidden_music_sources(mass, user):
+    if user is None or not (hidden := hidden_music_sources(mass, user)):
         return list(items)
     # resolved once per provider instance, as a listing maps onto only a handful of them
-    visible: dict[str, bool] = {}
+    serving: dict[str, str | None] = {}
 
-    def _is_visible(instance_id: str) -> bool:
-        if (known := visible.get(instance_id)) is None:
-            known = visible[instance_id] = visible_provider(mass, instance_id, user) is not None
-        return known
+    def _serving_account(instance_id: str) -> str | None:
+        if instance_id not in serving:
+            provider = visible_provider(mass, instance_id, user)
+            serving[instance_id] = provider.instance_id if provider else None
+        return serving[instance_id]
 
-    return [
-        item
-        for item in items
-        if not isinstance(item, MediaItem)
-        or item.provider == EXTERNAL_ID_PROVIDER
-        # a library item is only visible through the exact accounts holding it
-        or (
-            has_visible_source(mass, item.provider_mappings, user)
-            if item.provider == "library"
-            else any(_is_visible(mapping.provider_instance) for mapping in item.provider_mappings)
-        )
-    ]
+    result: list[T] = []
+    for item in items:
+        if not isinstance(item, MediaItem) or item.provider == EXTERNAL_ID_PROVIDER:
+            result.append(item)
+            continue
+        if item.provider == "library":
+            # a library item is only visible through the exact accounts holding it
+            if has_visible_source(mass, item.provider_mappings, user):
+                result.append(item)
+            continue
+        accounts = {
+            mapping.provider_instance: account
+            for mapping in item.provider_mappings
+            if (account := _serving_account(mapping.provider_instance))
+        }
+        if not accounts:
+            continue
+        # only these are the same for every account of a service, a playlist can be personal
+        if isinstance(item, Artist | Album | Track) and not hidden.isdisjoint(accounts):
+            stand_ins = {src: account for src, account in accounts.items() if src in hidden}
+            result.append(_on_stand_ins(item, stand_ins))
+        else:
+            result.append(item)
+    return result
 
 
 def exact_provider(mass: MusicAssistant, instance_id: str) -> ProviderInstanceType | None:
@@ -423,6 +438,28 @@ def playback_sources_for(mass: MusicAssistant, user: User | None) -> PlaybackSou
     """
     allowed, stand_ins = _playback_reach(mass, user)
     return PlaybackSources(allowed, _own_enabled_sources(mass, user), stand_ins)
+
+
+def _on_stand_ins[ItemT: MediaItem](item: ItemT, stand_ins: dict[str, str]) -> ItemT:
+    """
+    Return a copy of the item, addressed on the accounts that stand in for the ones it is on.
+
+    :param item: The item to copy; it can be shared by all users and is left as it is.
+    :param stand_ins: The account that stands in, by the instance id of the account it replaces.
+    """
+    kept = {m for m in item.provider_mappings if m.provider_instance not in stand_ins}
+    moved = {
+        # whether the other account holds the item in its library is unknown
+        replace(m, provider_instance=stand_ins[m.provider_instance], in_library=None)
+        for m in item.provider_mappings - kept
+    }
+    return replace(
+        item,
+        provider=stand_ins.get(item.provider, item.provider),
+        # built anew for the provider
+        uri=None,
+        provider_mappings=kept | moved,
+    )
 
 
 class _Closeness(IntEnum):

@@ -43,6 +43,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    InvalidDataError,
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
@@ -728,7 +729,7 @@ class HomeAssistantProvider(PluginProvider):
         data = response.get("data") if isinstance(response, dict) else None
         if not data:
             msg = f"AI Task returned no data in response: {result}"
-            raise MusicAssistantError(msg)
+            raise InvalidDataError(msg)
         return str(data)
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:
@@ -987,7 +988,7 @@ class HomeAssistantProvider(PluginProvider):
             if not hass_state:
                 control.volume_level = 0
             elif entity_platform == "media_player":
-                control.volume_level = int(hass_state["attributes"].get("volume_level", 0) * 100)
+                control.volume_level = round(hass_state["attributes"].get("volume_level", 0) * 100)
             else:
                 control.volume_level = try_parse_int(hass_state["state"]) or 0
             control.volume_set = partial(self._handle_player_control_volume_set, entity_id)
@@ -1086,7 +1087,7 @@ class HomeAssistantProvider(PluginProvider):
             if "friendly_name" in attributes:
                 player_control.name = get_control_name(entity_id, attributes["friendly_name"])
             if player_control.supports_volume and "volume_level" in attributes:
-                player_control.volume_level = int(attributes.get("volume_level", 0) * 100)
+                player_control.volume_level = round(attributes.get("volume_level", 0) * 100)
             if player_control.supports_mute and "is_volume_muted" in attributes:
                 player_control.volume_muted = bool(attributes.get("is_volume_muted"))
         self.mass.players.update_player_control(entity_id)

@@ -39,6 +39,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
+    ResourceBusyError,
     ResourceTemporarilyUnavailable,
 )
 from music_assistant_models.media_items import MediaItemImage, Playlist, Track
@@ -46,6 +47,7 @@ from music_assistant_models.unique_list import UniqueList
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from PIL.Image import DecompressionBombError
 
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.json import json_dumps
 from music_assistant.helpers.plugin_engines import (
     EngineKind,
@@ -150,6 +152,8 @@ TRANSIENT_ERRORS: Final = (
     ClientError,
     ProviderUnavailableError,
     RateLimited,
+    # a text engine that is left alone, see AIController.query_text_engine
+    ResourceBusyError,
     ResourceTemporarilyUnavailable,
 )
 AI_REQUEST_ERRORS: Final = (MusicAssistantError, BaseHassClientError, ClientError, OSError)
@@ -335,8 +339,8 @@ class AIArtwork:
                 key=CONF_STYLE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                default_value=Style.MUSIC_ASSISTANT.value,
-                options=[ConfigValueOption(value=style.value) for style in Style],
+                default_value=Style.MUSIC_ASSISTANT,
+                options=[ConfigValueOption(value=style) for style in Style],
                 depends_on=template_key,
                 depends_on_value=TEMPLATE_AI,
             ),
@@ -346,7 +350,7 @@ class AIArtwork:
                 required=False,
                 default_value=DEFAULT_CUSTOM_PROMPT,
                 depends_on=CONF_STYLE,
-                depends_on_value=Style.CUSTOM.value,
+                depends_on_value=Style.CUSTOM,
             ),
             ConfigEntry(
                 key=CONF_TITLE_OVERLAY,
@@ -375,7 +379,7 @@ class AIArtwork:
                 multi_value=True,
                 required=False,
                 default_value=[style.value for style in Style if style != Style.CUSTOM],
-                options=[ConfigValueOption(value=style.value) for style in Style],
+                options=[ConfigValueOption(value=style) for style in Style],
                 immediate_apply=True,
                 depends_on=template_key,
                 depends_on_value=TEMPLATE_AI,
@@ -492,7 +496,7 @@ class AIArtwork:
             context = await self._playlist_context(playlist)
             if self._stopped:
                 raise ActionUnavailable("The provider is unloading")
-            concept = await self._concept(playlist, context)
+            concept = await self._concept(playlist, context, background=False)
             slots = asyncio.Semaphore(PREVIEW_CONCURRENCY)
             describe = asyncio.ensure_future(
                 self._preview_description(playlist, text_engine, context)
@@ -806,7 +810,9 @@ class AIArtwork:
     async def _work(self) -> None:
         """Generate the queued covers and descriptions, one playlist at a time."""
         try:
-            await self._work_queue()
+            # the worker serves the whole home, whoever queued the work that started it
+            with system_auth_context():
+                await self._work_queue()
         finally:
             self._working = False
 
@@ -912,7 +918,7 @@ class AIArtwork:
         await self._reserve(self._generated_at, CACHE_KEY_GENERATED_AT)
         try:
             context = await self._playlist_context(playlist)
-            concept = await self._concept(playlist, context)
+            concept = await self._concept(playlist, context, background=True)
             cover = await self._render(playlist, engine, self._look(), context, concept)
             await asyncio.to_thread(write_file, self._images_dir, file_name, cover)
         except (*AI_REQUEST_ERRORS, DecompressionBombError, ValueError) as err:
@@ -945,8 +951,8 @@ class AIArtwork:
         self._check_paused(KIND_DESCRIPTION)
         await self._reserve(self._described_at, CACHE_KEY_DESCRIBED_AT)
         try:
-            description = await self._write_description(playlist, engine)
-        except AI_REQUEST_ERRORS as err:
+            description = await self._write_description(playlist, engine, background=True)
+        except MusicAssistantError as err:
             self.logger.warning(
                 "Could not write a description for '%s': %s", playlist.name, err, exc_info=err
             )
@@ -1013,7 +1019,7 @@ class AIArtwork:
         :param engine: Which engine failed, the image or the text engine.
         :param err: The error, None for an engine that answered with nothing.
         """
-        if not isinstance(err, TRANSIENT_ERRORS):
+        if not isinstance(err, TRANSIENT_ERRORS) or _failed_once(err):
             return False
         # as long as the service asked for, when it said how long
         pause = max(ENGINE_RETRY_SECONDS, getattr(err, "backoff_time", 0) or 0)
@@ -1164,7 +1170,7 @@ class AIArtwork:
         for img in playlist.metadata.images or []:
             if img.type != ImageType.THUMB or self.provider._is_our_image(img):
                 continue
-            if not await self._is_unservable(img):
+            if not await self.provider._is_unservable(img):
                 return True
         return False
 
@@ -1219,9 +1225,11 @@ class AIArtwork:
         if self._stopped:
             return ""
         try:
-            return await self._write_description(playlist, engine, context)
-        except AI_REQUEST_ERRORS as err:
-            self._pause_if_unreachable(ENGINE_TEXT, err)
+            return await self._write_description(playlist, engine, context, background=False)
+        except MusicAssistantError as err:
+            # busy can just mean that the calls of this minute are used
+            if not isinstance(err, ResourceBusyError):
+                self._pause_if_unreachable(ENGINE_TEXT, err)
             # the covers are still worth showing
             self.logger.warning(
                 "Could not write a preview description for '%s': %s",
@@ -1232,7 +1240,12 @@ class AIArtwork:
             return ""
 
     async def _write_description(
-        self, playlist: Playlist, engine: AIEngine, context: PlaylistContext | None = None
+        self,
+        playlist: Playlist,
+        engine: AIEngine,
+        context: PlaylistContext | None = None,
+        *,
+        background: bool,
     ) -> str:
         """Return a newly written description for the playlist, empty when the engine gave none."""
         if context is None:
@@ -1241,8 +1254,9 @@ class AIArtwork:
             name=playlist.name,
             seeds=_description_seeds(context),
         )
-        async with asyncio.timeout(PROMPT_TIMEOUT_SECONDS):
-            answer = await engine.provider.ai_query(query, engine_id=engine.id)
+        answer = await self.mass.ai.query_text_engine(
+            query, timeout=PROMPT_TIMEOUT_SECONDS, engine=engine, background=background
+        )
         return " ".join(answer.split()).strip().strip('"')[:MAX_DESCRIPTION_CHARS]
 
     async def _stored_description(self, playlist: Playlist, checksum: str) -> str | None:
@@ -1292,7 +1306,9 @@ class AIArtwork:
         shaping = {key: rules.get(key) for key in PROMPT_RULE_KEYS}
         return hashlib.sha1(json_dumps(shaping).encode(), usedforsecurity=False).hexdigest()
 
-    async def _concept(self, playlist: Playlist, context: PlaylistContext) -> str:
+    async def _concept(
+        self, playlist: Playlist, context: PlaylistContext, *, background: bool
+    ) -> str:
         """Return the visual concept sentence, written by the prompt engine when one is used."""
         if not self.provider.config.get_value(CONF_USE_PROMPT_ENGINE):
             return DEFAULT_CONCEPT
@@ -1303,10 +1319,13 @@ class AIArtwork:
             return DEFAULT_CONCEPT
         query = CONCEPT_PROMPT.format(name=playlist.name, context=context.describe())
         try:
-            async with asyncio.timeout(PROMPT_TIMEOUT_SECONDS):
-                concept = await engine.provider.ai_query(query, engine_id=engine.id)
-        except AI_REQUEST_ERRORS as err:
-            self._pause_if_unreachable(ENGINE_TEXT, err)
+            concept = await self.mass.ai.query_text_engine(
+                query, timeout=PROMPT_TIMEOUT_SECONDS, engine=engine, background=background
+            )
+        except MusicAssistantError as err:
+            # for a preview, busy can just mean that the calls of this minute are used
+            if background or not isinstance(err, ResourceBusyError):
+                self._pause_if_unreachable(ENGINE_TEXT, err)
             self.logger.warning(
                 "The text engine could not write a visual concept for '%s': %s",
                 playlist.name,
@@ -1531,20 +1550,6 @@ class AIArtwork:
         if selected and str(selected) not in {option.value for option in options}:
             options.append(ConfigValueOption(str(selected)))
         return options
-
-    async def _is_unservable(self, img: MediaItemImage) -> bool:
-        """Return whether an image is a local file the built-in provider refuses to serve."""
-        if img.remotely_accessible:
-            return False
-        provider = self.mass.get_provider(img.provider)
-        if provider is None or provider.domain != BUILTIN_DOMAIN:
-            return False
-        # only built-in images are checked: it decides from the path alone, without reading
-        try:
-            await provider.resolve_image(img.path)
-        except FileNotFoundError:
-            return True
-        return False
 
     async def _refresh_playlist(self, playlist: Playlist) -> None:
         """Refresh the playlist's metadata, by reference so the refresh reads it as it is now."""
@@ -1838,6 +1843,15 @@ def _wrap_title(
     if current:
         lines.append(current)
     return lines or [title]
+
+
+def _failed_once(err: BaseException) -> bool:
+    """Return whether a text engine failed without being left alone for it."""
+    return (
+        isinstance(err, ResourceTemporarilyUnavailable)
+        and err.translation_key == "text_engine_failed"
+        and not err.backoff_time
+    )
 
 
 def _vertical_gradient(

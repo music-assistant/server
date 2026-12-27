@@ -93,7 +93,8 @@ FAHRENHEIT_COUNTRY_CODES = frozenset(
 )
 # last-resort guard so a wedged engine fails the clip instead of hanging the session.
 # Kept above the deadlines the engines apply themselves (120s in the OpenAI-compatible
-# providers), so their own, more specific error is the one that surfaces.
+# providers), so an engine that gives up by itself counts as failed, which a passed deadline
+# does not.
 AI_QUERY_TIMEOUT_SECONDS = 180
 
 # ffprobe reports no status code, so its message is all we have to spot a failed render
@@ -131,6 +132,9 @@ FALLBACK_TRACK_SECONDS = 210
 # or is skipped would be due before a slow engine finished it: clips this close are rendered
 # ahead instead
 RENDER_AHEAD_ITEMS = 2
+# upcoming tracks one queue DJ pass plans breaks for, which bounds how long a pass holds the
+# event loop on a very long queue
+DJ_PLAN_AHEAD_TRACKS = 500
 
 # spoken clips are handed to MA already decoded, so the filter chain runs once here
 # instead of once per output
@@ -157,6 +161,12 @@ ATTR_RENDERED_TEXT = "ai_radio_rendered_text"
 ATTR_HOST_ID = "ai_radio_host_id"
 ATTR_QUEUE_DJ = "ai_radio_queue_dj"
 ATTR_GAP_NEXT_ID = "ai_radio_gap_next_id"
+# queue attributes are scalar, so the section ids travel as a JSON array
+ATTR_SECTION_IDS = "ai_radio_section_ids"
+# the slot kind a clip was planned for: between_songs, start_of_playlist or end_of_playlist
+ATTR_SLOT_WHEN = "ai_radio_slot_when"
+# wall-clock time.time() of the moment a clip started playing
+ATTR_AIRED_AT = "ai_radio_aired_at"
 ATTR_WEATHER_REQUIRED = "ai_radio_weather_required"
 # per-section opt-in: a break from a section that allows it may carry its tail over the
 # next record's intro (a "post")

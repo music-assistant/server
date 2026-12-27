@@ -1,6 +1,6 @@
 {
   "type": "plugin",
-  "stage": "experimental",
+  "stage": "beta",
   "domain": "wled_audio_sync",
   "name": "WLED Audio Sync",
   "description": "Drive WLED's built-in audio-reactive effects from music played by Music Assistant.",

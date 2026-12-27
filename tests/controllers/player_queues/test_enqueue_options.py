@@ -27,12 +27,14 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _controller() -> PlayerQueuesController:
     """Create a bare controller instance with the noisy ``signal_update`` stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.fake_paused = False
@@ -299,6 +301,32 @@ async def test_add_under_shuffle_mixes_in_behind_the_play_next_picks() -> None:
     assert ctrl._queue_data["q1"].play_next_item_ids == {"n0", "n1"}
 
 
+async def test_add_under_shuffle_mixes_in_behind_the_play_next_picks_after_a_restart() -> None:
+    """The play next picks a queue was saved with still keep an add's mix behind them."""
+    ctrl = _controller()
+    ctrl.play_index = AsyncMock()  # type: ignore[method-assign]
+    _playing_shuffled_queue(ctrl, ["e0", "e1", "e2"])
+    await ctrl._enqueue_with_option("q1", _items("q1", ["n0", "n1"]), QueueOption.NEXT)
+    saved = ctrl._queue_data["q1"]
+    for item in saved.items:
+        item.media_item = _track(item.queue_item_id)
+
+    restored = PlayerQueueData.from_cache(saved.to_cache(), saved.items_to_cache())
+    # the player plays the restored queue from where it was
+    restored.queue.index_in_buffer = 0
+    ctrl._queue_data = {"q1": restored}
+    await ctrl._enqueue_with_option("q1", _items("q1", ["a0"]), QueueOption.ADD)
+
+    assert [item.queue_item_id for item in ctrl._queue_data["q1"].items] == [
+        "e0",
+        "n0",
+        "n1",
+        "e2",
+        "e1",
+        "a0",
+    ]
+
+
 async def test_turning_shuffle_on_forgets_the_play_next_picks() -> None:
     """Shuffling scatters a play next batch, so a later add mixes into the whole queue again."""
     ctrl = _controller()
@@ -447,7 +475,9 @@ def _dynamic_controller() -> PlayerQueuesController:
     ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
     ctrl.is_smart_shuffle_active = Mock(return_value=True)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
-    ctrl._managed_pool.fill = AsyncMock(return_value=[_track("p0"), _track("p1")])
+    ctrl._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track("p0")), ResolvedItem(_track("p1"))]
+    )
     return ctrl
 
 

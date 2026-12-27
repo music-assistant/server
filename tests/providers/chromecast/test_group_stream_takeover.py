@@ -21,6 +21,7 @@ from music_assistant.providers.chromecast.constants import (
     SENDSPIN_CAST_APP_ID,
 )
 from music_assistant.providers.chromecast.player import ChromecastPlayer
+from tests.common import use_queue_id_binding
 from tests.providers.chromecast.test_idle_volume_defer import _make_player
 from tests.providers.chromecast.test_media_status_updates import _media_status
 
@@ -40,6 +41,7 @@ def _make_member() -> tuple[ChromecastPlayer, MagicMock]:
     """Return a Cast device running Music Assistant's app, and the protocol of a group that plays."""
     player = _make_player(MASS_APP_ID, defer_idle_volume=False)
     mass = cast("MagicMock", player.mass)
+    use_queue_id_binding(mass.player_queues)
     mass.streams.base_url = STREAM_BASE_URL
     mass.streams.resolve_stream_url = AsyncMock(side_effect=lambda _protocol_id, media: media.uri)
     player._create_cc_media_item = MagicMock(return_value={})  # type: ignore[method-assign]

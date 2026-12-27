@@ -13,7 +13,7 @@ import struct
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -38,12 +38,13 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
-from music_assistant.providers.sendspin.player import SendspinPlayer
+from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
 )
 from music_assistant.providers.squeezelite.sendspin_bridge import _pack_24_bit
+from tests.providers.sendspin.test_session_sample_rate import _player as _sendspin_test_player
 
 if TYPE_CHECKING:
     from aiosendspin.server import SendspinClient
@@ -132,11 +133,15 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
         config.get(key, default)
     )
     player._session_sample_rate = None
+    player.streamed_layout = None
     player._player_role = SendspinPlayer._player_role.fget(player)  # type: ignore[attr-defined]
     for method in (
         "follow_session_sample_rate",
         "_apply_preferred_format",
+        "_set_preferred_format",
+        "layout_channel_count",
         "_session_format",
+        "_stream_formats",
         "_codec_formats",
         "_default_format",
         "_requested_format",
@@ -148,6 +153,7 @@ def _sendspin_player(role: SlimprotoBridgeRole, config: dict[str, str]) -> Any:
     # the format selection of Music Assistant itself, for whatever the content is
     audio = MagicMock()
     audio._pick_pcm_bit_depth.return_value = (ContentType.PCM_F32LE, 32)
+    audio.stream_channel_count.return_value = 2
     audio._output_format = StreamsAudio._output_format.__get__(audio, StreamsAudio)
     player.mass.streams.audio.select_flow_pcm_format = StreamsAudio.select_flow_pcm_format.__get__(
         audio, StreamsAudio
@@ -279,6 +285,7 @@ async def test_a_session_keeps_its_bit_depth_for_the_bridge(
     audio = player.mass.streams.audio.select_flow_pcm_format.__self__
     audio._pick_pcm_bit_depth = StreamsAudio._pick_pcm_bit_depth.__get__(audio, StreamsAudio)
     audio._resolve_player_dsp_config.return_value.enabled = dsp
+    audio._room_correction_plays.return_value = False
     role.limit_bit_depth(lambda: player.session_bit_depth)
     streamdetails = _track(48000, content_type, bit_depth, media_type)
     streamdetails.volume_normalization_mode = normalization
@@ -482,3 +489,14 @@ async def test_sendspin_delivers_24_bit_audio_in_32_bits(server: SendspinServer)
     samples = {int.from_bytes(packed[at : at + 3], "little") for at in range(0, len(packed), 3)}
     # half of full scale in 24 bits, give or take the dither
     assert all(abs(sample - 0x400000) <= 2 for sample in samples)
+
+
+async def test_the_playback_quality_of_the_sendspin_output_is_hidden() -> None:
+    """The setting has one level for a bridge, the squeezelite player's own quality applies."""
+    player, _ = _sendspin_test_player([])
+    cast("MagicMock", player.api).roles_by_family.return_value = [_role()]
+
+    with patch.object(SendspinBasePlayer, "get_config_entries", AsyncMock(return_value=[])):
+        entries = {entry.key: entry for entry in await player.get_config_entries()}
+
+    assert entries[CONF_PLAYBACK_QUALITY].hidden

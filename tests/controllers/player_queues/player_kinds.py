@@ -2,9 +2,10 @@
 Protocols that stand for each kind of player a queue plays on.
 
 They are the real protocol classes where a provider declares how it plays a queue (AirPlay, DLNA,
-the MSX bridge, the groups), and a protocol that declares nothing but its features for the others,
-as those providers do. What a queue reads of them (the playback method, the wait at the end of an
-item, the protocol that renders a group) then comes from the code that ships.
+the groups), a protocol of a player that asks for each next track itself, and a protocol that
+declares nothing but its features for the others, as those providers do. What a queue reads of
+them (the playback method, the wait at the end of an item, the protocol that renders a group)
+then comes from the code that ships.
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.dlna.player import DLNAPlayer
 from music_assistant.providers.mpd.player import MPDPlayer
-from music_assistant.providers.msx_bridge.player import MSXPlayer
 from music_assistant.providers.sync_group.player import SyncGroupPlayer
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 
@@ -43,6 +43,15 @@ class TrackByTrackProtocol(PlayerProtocol):
     def default_playback_method(self) -> PlaybackMethod:
         """Return track by track."""
         return PlaybackMethod.TRACK_BY_TRACK
+
+
+class RequestsNextItemProtocol(TrackByTrackProtocol):
+    """A protocol of a player that plays track by track and asks for each next track itself."""
+
+    @property
+    def requests_next_item(self) -> bool:
+        """Return True."""
+        return True
 
 
 def gapless_player_queue() -> Any:
@@ -82,9 +91,9 @@ def dlna_renderer() -> Any:
     return _protocol(DLNAPlayer, GAPLESS_QUEUE_FEATURES)
 
 
-def msx_tv() -> Any:
-    """Return a TV of the MSX bridge, whose app asks for each next track itself."""
-    return _protocol(MSXPlayer, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE})
+def asks_for_its_next_track() -> Any:
+    """Return a player that plays track by track and asks for each next track itself."""
+    return _protocol(RequestsNextItemProtocol, {PlayerFeature.PLAY_MEDIA, PlayerFeature.PAUSE})
 
 
 def mpd_server(stored: PlaybackMethod | None = None) -> Any:

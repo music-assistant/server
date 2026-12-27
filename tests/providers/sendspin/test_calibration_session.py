@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.player import OutputProtocol
 
+from music_assistant.controllers.players.power import PowerMixin
 from music_assistant.providers.sendspin.calibration_session import (
     CalibrationSession,
     CalibrationSessionState,
@@ -430,6 +432,31 @@ async def test_stop_restarts_a_group_that_cannot_take_members_back() -> None:
     mass.players.cmd_play.assert_awaited_once_with("group")
 
 
+@pytest.mark.parametrize("resumed", ["group", "player"])
+async def test_the_restore_resumes_as_playback_the_server_continues(resumed: str) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    if resumed == "group":
+        mass = _make_mass(
+            _make_player("a", active_group="group", playback_state=PlaybackState.PLAYING),
+            _make_player("group", supported_features=set(), type=PlayerType.GROUP),
+        )
+        resume = mass.players.cmd_play
+    else:
+        mass = _make_mass(
+            _make_player("a", playback_state=PlaybackState.PLAYING, active_source="a_queue")
+        )
+        resume = mass.players.cmd_resume
+    mass.players.without_member_power_on = partial(PowerMixin.without_member_power_on, mass.players)
+    mass.players.continues_playback = partial(PowerMixin.continues_playback, mass.players)
+    continued: list[bool] = []
+    resume.side_effect = lambda *_args: continued.append(mass.players.continues_playback())
+    session = await _start(mass, ["a"], force=True)
+
+    await session.stop()
+
+    assert continued == [True]
+
+
 async def test_stop_powers_a_player_back_off() -> None:
     """Grouping powers a speaker on, so one that was off is switched off again."""
     mass = _make_mass(_make_player("a", powered=False, power_control=PLAYER_CONTROL_NATIVE))
@@ -725,18 +752,19 @@ async def test_a_member_is_measured_over_the_carrier_it_started_on() -> None:
 
 async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_it() -> None:
     """
-    A speaker that went away mid-session does not come back measuring from zero.
+    A speaker that went away mid-session gets its delay in what is stored of it.
 
-    The zero is persisted in its config, so it would stay advanced by nothing until
-    something set it again - and the user has no reason to suspect it. Its client is
-    not there to take the delay, so it goes into what is stored of the speaker.
+    Its client is not there to take the delay, so it goes into what is stored of the
+    speaker, which a bridge is given when it registers again. A Sendspin client of its
+    own comes back with the delay it kept, so the delay is named for the user.
     """
+    logger = MagicMock()
     mass = _make_mass(
         _make_player("a"),
         _make_player("b"),
         static_delays_ms={"a": 250, "b": 20},
     )
-    session = await _start(mass, ["a", "b"])
+    session = await _start(mass, ["a", "b"], logger=logger)
     _vanish(mass, "a")
     _sendspin(mass).away.add("a")
 
@@ -744,6 +772,27 @@ async def test_a_member_that_vanished_gets_its_delay_back_in_what_is_stored_of_i
 
     assert _static_delays(mass) == {"a": 250, "b": 20}
     _sendspin(mass).store_player_static_delay.assert_called_once_with("a", 250, carrier_id=None)
+    delay_warnings = [
+        call.args[1:] for call in logger.warning.call_args_list if "static delay" in call.args[0]
+    ]
+    assert delay_warnings == [("a", 250)], logger.warning.call_args_list
+
+
+async def test_a_vanished_bridge_gets_its_delay_without_a_warning() -> None:
+    """A bridge is given what is stored of it when it registers again, so nothing is named."""
+    logger = MagicMock()
+    mass = _make_mass(_make_speaker("a", client_id="a_client"), static_delays_ms={"a_client": 250})
+    _sendspin(mass).get_player_static_delay_carrier.return_value = "a_airplay"
+    session = await _start(mass, ["a"], logger=logger)
+    _vanish(mass, "a")
+    _sendspin(mass).away.add("a_client")
+
+    await session.stop()
+
+    _sendspin(mass).store_player_static_delay.assert_called_once_with(
+        "a_client", 250, carrier_id="a_airplay"
+    )
+    assert not any("static delay" in call.args[0] for call in logger.warning.call_args_list)
 
 
 async def test_a_delay_that_could_not_go_back_at_all_is_named() -> None:

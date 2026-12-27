@@ -91,6 +91,17 @@ class PluginProvider(
         if ProviderFeature.SCROBBLE in self.supported_features:
             raise NotImplementedError
 
+    async def on_queue_start(self, queue_id: str, start_index: int) -> None:
+        """
+        Prepare a queue right before newly enqueued media starts playing.
+
+        The items from ``start_index`` on are not handed to the player yet, so they may
+        still be changed. Playback starts at ``start_index`` once every plugin returned.
+
+        :param queue_id: The queue that is about to start playing.
+        :param start_index: The queue index playback starts at.
+        """
+
     async def get_tts_engines(self) -> list[TTSEngine]:
         """
         Return the TTS engines this plugin exposes.
@@ -158,6 +169,9 @@ class PluginProvider(
         :param engine_id: The provider-scoped id of the engine to use (``AIEngine.id``,
             not its ``uid``). Omit or pass None to use the plugin's own default engine.
         :return: The AI response as a string.
+        :raises InvalidDataError: When the engine works but refuses this query or gives a reply
+            that can not be used.
+        :raises ResourceTemporarilyUnavailable: When the engine asks to be left alone for a while.
         """
         raise NotImplementedError
 

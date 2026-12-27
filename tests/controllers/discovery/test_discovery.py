@@ -8,9 +8,11 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     DNSAddress,
     DNSCache,
+    DNSIncoming,
     DNSOutgoing,
     DNSPointer,
     DNSService,
@@ -25,6 +27,8 @@ from zeroconf.asyncio import AsyncZeroconf
 from zeroconf.const import (
     _CLASS_IN,
     _CLASS_IN_UNIQUE,
+    _FLAGS_AA,
+    _FLAGS_QR_RESPONSE,
     _FLAGS_TC,
     _TYPE_A,
     _TYPE_PTR,
@@ -33,7 +37,15 @@ from zeroconf.const import (
 )
 
 from music_assistant.constants import CONF_SERVER_ID, VERBOSE_LOG_LEVEL
+from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    get_current_user,
+    user_auth_context,
+)
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.player_provider import PlayerProvider
+
+# a user whose action starts a discovery, which the providers must not act as
+USER = User(user_id="user-a", username="a", role=UserRole.USER)
 
 
 class StubUpnpProvider:
@@ -168,6 +180,55 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider.on_upnp_service_discovered.assert_awaited_once()
     mass._providers.pop(provider.instance_id, None)
     mass.discovery.on_provider_unload(provider.instance_id)
+
+
+async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """An SSDP result reaches its provider as the server, also in a search a user started."""
+    provider = StubUpnpProvider()
+    provider_users: list[User | None] = []
+    provider.on_upnp_service_discovered.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+
+    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
+        del target
+        await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp"})
+
+    with (
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ),
+        user_auth_context(USER),
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    assert provider_users == [None]
+
+
+async def test_a_player_provider_looks_for_its_devices_as_the_server(
+    mass: MusicAssistant,
+) -> None:
+    """A player provider looks for its devices as the server, also when a user asked for it."""
+    provider = MagicMock(spec=PlayerProvider, instance_id="stub_players")
+    provider_users: list[User | None] = []
+    provider.discover_players = AsyncMock(
+        side_effect=lambda: provider_users.append(get_current_user())
+    )
+
+    with (
+        patch.object(mass, "get_provider", return_value=provider),
+        patch.object(mass.discovery, "run_provider_discovery", new=AsyncMock()),
+        user_auth_context(USER),
+    ):
+        await mass.run_provider_discovery(provider.instance_id)
+        # the call that asked for the discovery goes on as its own user
+        assert get_current_user() is USER
+
+    assert provider_users == [None]
 
 
 async def test_discovery_controller_owns_async_zeroconf(mass_minimal: MusicAssistant) -> None:
@@ -616,6 +677,7 @@ def _mdns_provider() -> MagicMock:
     provider = MagicMock(instance_id="stub_mdns")
     provider.manifest.mdns_discovery = [AIRPLAY_TYPE]
     provider.on_mdns_service_state_change = AsyncMock()
+    provider.confirm_mdns_service_removed = AsyncMock(return_value=True)
     return provider
 
 
@@ -625,6 +687,7 @@ def fast_mdns_confirm() -> Iterator[None]:
     with (
         patch("music_assistant.controllers.discovery.controller.MDNS_CONFIRM_RESEND", 0.01),
         patch("music_assistant.controllers.discovery.controller.MDNS_CONFIRM_TIMEOUT", 0.02),
+        patch("music_assistant.controllers.discovery.controller.MDNS_RETURN_TIMEOUT", 0.2),
     ):
         yield
 
@@ -693,6 +756,112 @@ async def test_replay_trusts_a_service_heard_recently(mass: MusicAssistant) -> N
     provider.on_mdns_service_state_change.assert_awaited_once()
 
 
+async def test_a_replayed_service_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """A replayed mDNS service reaches its provider as the server, also when a user asked."""
+    zeroconf = StubZeroconf(live_names=set())
+    zeroconf.cache.async_add_records(_airplay_records(age=5))
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    provider_users: list[User | None] = []
+    provider.on_mdns_service_state_change.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+
+    with user_auth_context(USER):
+        await mass.discovery._replay_mdns_discovery(provider)
+
+    assert provider_users == [None]
+
+
+async def test_an_mdns_change_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
+    """An mDNS change reaches its provider as the server, whatever context the browser has."""
+    provider = _mdns_provider()
+    provider_users: list[User | None] = []
+    provider.on_mdns_service_state_change.side_effect = lambda *_args: provider_users.append(
+        get_current_user()
+    )
+    mass._providers[provider.instance_id] = provider
+
+    # the browser calls back in the context it was created in, such as a user's call
+    with user_auth_context(USER):
+        mass.discovery._on_mdns_service_state_change(
+            MagicMock(), AIRPLAY_TYPE, AIRPLAY_NAME, ServiceStateChange.Removed
+        )
+    await asyncio.sleep(0)
+    mass._providers.pop(provider.instance_id, None)
+
+    assert provider_users == [None]
+
+
+async def _report_mdns_change(
+    mass: MusicAssistant, name: str, state_change: ServiceStateChange
+) -> None:
+    """
+    Report an mDNS change the way the browser does and let its tasks run.
+
+    :param mass: The server.
+    :param name: The service instance name.
+    :param state_change: What happened to the service.
+    """
+    zeroconf = mass.discovery.aiozc.zeroconf
+    mass.discovery._on_mdns_service_state_change(zeroconf, AIRPLAY_TYPE, name, state_change)
+    await asyncio.sleep(0)
+
+
+async def test_devices_that_leave_together_are_confirmed_at_the_same_time(
+    mass: MusicAssistant,
+) -> None:
+    """A device that is still being asked holds up neither another removal nor a new device."""
+    zeroconf = StubZeroconf(live_names=set())
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    silent = asyncio.Event()
+
+    async def confirm(_name: str) -> bool:
+        await silent.wait()
+        return True
+
+    provider.confirm_mdns_service_removed = AsyncMock(side_effect=confirm)
+    mass._providers[provider.instance_id] = provider
+    gone = [f"speaker {index}.{AIRPLAY_TYPE}" for index in range(3)]
+    try:
+        for name in gone:
+            await _report_mdns_change(mass, name, ServiceStateChange.Removed)
+        assert provider.confirm_mdns_service_removed.await_count == len(gone)
+
+        zeroconf.cache.async_add_records(_airplay_records(age=0))
+        await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Added)
+        provider.on_mdns_service_state_change.assert_awaited_once()
+        assert provider.on_mdns_service_state_change.await_args.args[0] == AIRPLAY_NAME
+
+        silent.set()
+        await asyncio.sleep(0.01)
+    finally:
+        mass._providers.pop(provider.instance_id, None)
+
+    removed = provider.on_mdns_service_state_change.await_args_list[1:]
+    assert [call.args for call in removed] == [
+        (name, ServiceStateChange.Removed, None) for name in gone
+    ]
+
+
+async def test_a_device_that_is_still_there_is_not_reported_as_removed(
+    mass: MusicAssistant,
+) -> None:
+    """A provider that finds the device still there does not get its removal."""
+    mass.discovery._aiozc = MagicMock(zeroconf=StubZeroconf(live_names=set()))
+    provider = _mdns_provider()
+    provider.confirm_mdns_service_removed.return_value = False
+    mass._providers[provider.instance_id] = provider
+    try:
+        await _report_mdns_change(mass, AIRPLAY_NAME, ServiceStateChange.Removed)
+    finally:
+        mass._providers.pop(provider.instance_id, None)
+
+    provider.confirm_mdns_service_removed.assert_awaited_once_with(AIRPLAY_NAME)
+    provider.on_mdns_service_state_change.assert_not_awaited()
+
+
 @pytest.mark.usefixtures("fast_mdns_confirm")
 async def test_confirm_asks_in_queries_of_one_packet(mass: MusicAssistant) -> None:
     """Many services are asked for in queries of one packet each, none flagged as truncated."""
@@ -709,3 +878,140 @@ async def test_confirm_asks_in_queries_of_one_packet(mass: MusicAssistant) -> No
     asked = [question.name for out in zeroconf.sent for question in out.questions]
     assert len(asked) == 2 * len(names)
     assert set(asked) == names
+
+
+class FakeMdnsDevice(asyncio.DatagramProtocol):
+    """A device on a local port that answers the mDNS questions sent to it directly, or not."""
+
+    def __init__(self, *, answers: bool, missed: int = 0) -> None:
+        """
+        Initialize the device.
+
+        :param answers: Whether the device answers the questions it gets.
+        :param missed: How many questions the device misses before it answers.
+        """
+        self.questions: list[list[tuple[str, int]]] = []
+        self._answers = answers
+        self._missed = missed
+        self._transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Keep the transport to answer on."""
+        assert isinstance(transport, asyncio.DatagramTransport)
+        self._transport = transport
+
+    def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
+        """Keep the questions and answer them to the port they came from."""
+        query = DNSIncoming(data)
+        self.questions.append([(question.name, question.type) for question in query.questions])
+        if not self._answers or len(self.questions) <= self._missed or self._transport is None:
+            return
+        out = DNSOutgoing(_FLAGS_QR_RESPONSE | _FLAGS_AA, multicast=False, id_=query.id)
+        for record in _airplay_records(age=0):
+            out.add_answer_at_time(record, 0)
+        for packet in out.packets():
+            self._transport.sendto(packet, addr)
+
+
+async def _start_fake_device(
+    *, answers: bool, missed: int = 0
+) -> tuple[FakeMdnsDevice, asyncio.DatagramTransport]:
+    """
+    Start a fake mDNS device on a free local port.
+
+    :param answers: Whether the device answers the questions it gets.
+    :param missed: How many questions the device misses before it answers.
+    """
+    transport, device = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: FakeMdnsDevice(answers=answers, missed=missed), local_addr=("127.0.0.1", 0)
+    )
+    return device, transport
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_asked_directly_confirms_its_service(mass: MusicAssistant) -> None:
+    """A device that answers at its own address confirms the service and zeroconf gets the answer."""
+    device, transport = await _start_fake_device(answers=True)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
+
+    assert device.questions == [[(AIRPLAY_TYPE, _TYPE_PTR), (AIRPLAY_NAME, _TYPE_SRV)]]
+    # the pointer in the answer is what the browser follows the service by again
+    take_answer = aiozc.zeroconf.record_manager.async_updates_from_response
+    take_answer.assert_called_once()
+    answer = take_answer.call_args.args[0]
+    assert any(
+        record.type == _TYPE_PTR and record.alias == AIRPLAY_NAME for record in answer.answers()
+    )
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_that_restarts_its_network_confirms_its_service_once_it_is_back(
+    mass: MusicAssistant,
+) -> None:
+    """A device that misses the first questions is still asked when it is back."""
+    device, transport = await _start_fake_device(answers=True, missed=5)
+    mass.discovery._aiozc = MagicMock()
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
+
+    assert len(device.questions) == 6
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_that_announces_its_service_again_confirms_it(mass: MusicAssistant) -> None:
+    """An announcement counts too, for a device that never answers a direct question."""
+    device, transport = await _start_fake_device(answers=False)
+    zeroconf = StubZeroconf(live_names=set())
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            confirm = asyncio.create_task(
+                mass.discovery.async_confirm_mdns_service(
+                    AIRPLAY_TYPE, "Kitchen._airplay._tcp.local.", "127.0.0.1"
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert not confirm.done()
+            zeroconf.cache.async_add_records(_airplay_records(age=0))
+            assert await confirm
+    finally:
+        transport.close()
+
+    assert device.questions
+
+
+@pytest.mark.usefixtures("fast_mdns_confirm")
+async def test_a_device_that_does_not_answer_does_not_confirm_its_service(
+    mass: MusicAssistant,
+) -> None:
+    """A device that stays silent at its own address is asked a few times, then given up on."""
+    device, transport = await _start_fake_device(answers=False)
+    aiozc = MagicMock()
+    mass.discovery._aiozc = aiozc
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        with patch("music_assistant.controllers.discovery.controller._MDNS_PORT", port):
+            assert not await mass.discovery.async_confirm_mdns_service(
+                AIRPLAY_TYPE, AIRPLAY_NAME, "127.0.0.1"
+            )
+    finally:
+        transport.close()
+
+    assert len(device.questions) > 2
+    aiozc.zeroconf.record_manager.async_updates_from_response.assert_not_called()

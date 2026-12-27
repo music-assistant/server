@@ -9,7 +9,13 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType, PlayerFeature
+from music_assistant_models.enums import (
+    ContentType,
+    CrossfadeMode,
+    MediaType,
+    PlayerFeature,
+    RepeatMode,
+)
 from music_assistant_models.errors import AudioError
 from music_assistant_models.player import PlayerMedia
 
@@ -240,7 +246,7 @@ class _ClockedLiveSource:
             player_id=SOURCE_PLAYER_ID,
             source_id="line_in",
         )
-        rig.ctrl.mass.players.get_audio_source_session.return_value = session
+        rig.ctrl.mass.players.audio_sources.get.return_value = session
         rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
             session,
             rig.rig.player,
@@ -286,7 +292,9 @@ class _ClockedLiveSource:
         self.more.set()
         await asyncio.wait({live._task}, timeout=2)
 
-    async def _open(self, session: Any, _consumer_player_id: str) -> AudioSourceStream:
+    async def _open(
+        self, session: Any, _consumer_player_id: str, **_kwargs: Any
+    ) -> AudioSourceStream:
         self.events.append("select")
         return AudioSourceStream(
             self.rig.ctrl,
@@ -320,6 +328,45 @@ async def _live_rig(seconds: float, duration: int) -> _LiveRig:
     rig = SingleItemRig(make_tone(seconds), duration=duration, output_format=FLAC_16)
     await rig.decode()
     return _LiveRig(rig)
+
+
+async def _repeating_track_rig(seek_position: int) -> _LiveRig:
+    """
+    Return a rig of a track of 23 seconds that repeats itself with crossfade, as a live stream.
+
+    :param seek_position: The position the play of the track starts at.
+    """
+    rig = SingleItemRig(
+        make_tone(23), duration=23, output_format=FLAC_16, seek_position=seek_position
+    )
+    await rig.decode()
+    live_rig = _LiveRig(rig)
+    rig.queue_data.queue.repeat_mode = RepeatMode.ONE
+    rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
+    rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    return live_rig
+
+
+def _mixed_item_stream(rig: _LiveRig, fade_ends_at: int | None = None) -> None:
+    """
+    Let the stream of the track start where its stream details say, as the crossfade stream does.
+
+    :param rig: The rig.
+    :param fade_ends_at: The position a fade into the track ends at, which it moves the start
+        of the stream details to once it runs.
+    """
+
+    def _stream(**kwargs: Any) -> AsyncGenerator[bytes]:
+        streamdetails = kwargs["queue_item"].streamdetails
+        if fade_ends_at is not None:
+            streamdetails.seek_position = fade_ends_at
+        return rig.rig.buffer.get_stream(
+            output_format=kwargs["pcm_format"],
+            seek_position_ms=int(streamdetails.seek_position) * 1000,
+            exact_seek=True,
+        )
+
+    rig.ctrl.audio.get_queue_item_stream_with_smartfade.side_effect = _stream
 
 
 @pytest.fixture
@@ -480,7 +527,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     session = MagicMock(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -516,7 +563,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert audio == rig.rig.pcm[: 2 * 3 * PCM_16.pcm_sample_size]
     rig.ctrl._live_sources._open_audio_source_stream.assert_awaited_once_with(
-        session, SOURCE_PLAYER_ID
+        session, PLAYER_ID, selected_for=SOURCE_PLAYER_ID
     )
     assert rig.bursts == [3]
 
@@ -536,6 +583,61 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     source_stream.aclose.assert_awaited()
 
 
+async def test_a_live_stream_of_an_item_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes while it plays, as a plain stream of the item does."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    assert rig.ctrl.audio.select_pcm_format.call_args.kwargs["dsp_stage"] is True
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    # its head start is rounded up to whole segments, which the bound of a change counts
+    assert call.kwargs["head_start"] == 12
+
+
+async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes too, and plays outside the playback sessions of the queue."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    source_stream = MagicMock()
+    source_stream.stream.side_effect = lambda pcm_format: rig.rig.buffer.get_stream(
+        output_format=pcm_format, seek_position_ms=0, exact_seek=True
+    )
+    source_stream.aclose = AsyncMock()
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(return_value=source_stream)
+
+    async def _fetch_source(rig: _LiveRig, part: str) -> web.StreamResponse:
+        request = _part_request(
+            "source", part, session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+        )
+        return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    answered_body(await _fetch_source(rig, "index.m3u8"))
+    await _played(rig, _fetch_source, 1)
+
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] is None
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] is None
+
+
 async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig) -> None:
     """A live source that goes out as a live stream is one output stream while it runs."""
     rig = live_rig
@@ -546,7 +648,7 @@ async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig)
         player_id=SOURCE_PLAYER_ID,
         source_id="line_in",
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -595,7 +697,7 @@ async def test_releasing_the_live_source_streams_of_a_player_releases_its_source
         player_id=SOURCE_PLAYER_ID,
         source_id="line_in",
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -790,7 +892,7 @@ async def test_a_live_source_that_fails_to_open_is_logged(
     session = MagicMock(
         playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
     )
-    rig.ctrl.mass.players.get_audio_source_session.return_value = session
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
     rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
         session,
         rig.rig.player,
@@ -808,6 +910,32 @@ async def test_a_live_source_that_fails_to_open_is_logged(
 
     # a refusal is logged where the source refuses
     assert rig.ctrl.logger.error.called is not refused
+
+
+async def test_a_live_source_that_fails_to_open_with_a_multi_line_error_still_gets_a_404(
+    live_rig: _LiveRig,
+) -> None:
+    """An error text with a line break can not be a reason phrase, so the 404 carries its own."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    error = RuntimeError("plugin broke\nTraceback follows")
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(side_effect=error)
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+
+    with pytest.raises(web.HTTPNotFound) as raised:
+        await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    assert raised.value.reason == "Failed to open AudioSource"
 
 
 async def test_a_live_stream_of_an_item_whose_audio_fails_is_logged(live_rig: _LiveRig) -> None:
@@ -940,3 +1068,50 @@ async def test_a_radio_station_as_a_live_stream_goes_out_mixed_with_the_overlay(
     overlay_mix.assert_called_once_with(rig.rig.queue_data.queue, ANY, PCM_16)
     context = rig.ctrl._update_audio_processing_context.call_args.kwargs
     assert context["overlay_enabled"] is True
+
+
+async def test_a_seeked_track_keeps_its_live_stream_when_its_repeat_loads() -> None:
+    """
+    A play of a track that started further in keeps its live stream.
+
+    Loading the next play of a track that repeats itself moves the start of its stream
+    details back to 0, while the player still plays the play that started further in.
+    """
+    rig = await _repeating_track_rig(seek_position=10)
+    _mixed_item_stream(rig)
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    second = PCM_16.pcm_sample_size
+    with patch(
+        "music_assistant.controllers.streams.controller.output_pacing_args",
+        side_effect=rig.pacing_args,
+    ):
+        answered_body(await _fetch_item(rig, "index.m3u8"))
+        played = answered_body(await _fetch_item(rig, "init.mp4"))
+        played += answered_body(await _fetch_item(rig, "0.m4s"))
+        streamdetails.seek_position = 0
+        played += answered_body(await _fetch_item(rig, "1.m4s"))
+        playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+        played += answered_body(await _fetch_item(rig, "2.m4s"))
+        await rig.release()
+
+    assert rig.ctrl.audio.get_queue_item_stream_with_smartfade.call_count == 1
+    assert _segments_listed(playlist)[:3] == ["0.m4s", "1.m4s", "2.m4s"]
+    assert await decode_fmp4(played) == rig.rig.pcm[10 * second : 19 * second]
+
+
+async def test_a_fade_into_a_track_keeps_its_live_stream() -> None:
+    """A fade into a track moves the start of its stream details once its live stream runs."""
+    rig = await _repeating_track_rig(seek_position=0)
+    _mixed_item_stream(rig, fade_ends_at=6)
+    second = PCM_16.pcm_sample_size
+    with patch(
+        "music_assistant.controllers.streams.controller.output_pacing_args",
+        side_effect=rig.pacing_args,
+    ):
+        answered_body(await _fetch_item(rig, "index.m3u8"))
+        played = await _played(rig, _fetch_item, 2)
+        await rig.release()
+
+    assert rig.ctrl.audio.get_queue_item_stream_with_smartfade.call_count == 1
+    assert await decode_fmp4(played) == rig.rig.pcm[6 * second : 12 * second]

@@ -51,7 +51,7 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const ONLY_PR = (process.env.ONLY_PR || '').trim();
-            const BASES = ['dev', 'stable'];
+            const BASES = ['dev', 'rc', 'stable'];
             const REVIEWERS = ['copilot-pull-request-reviewer', 'Bot-MArley'];  // exact GraphQL reviewer logins
             const GATE_BOT = 'github-actions[bot]';            // author of this gate's comments
             const WINDOW_MS = 120 * 60 * 1000;                 // act only on criticals this recent

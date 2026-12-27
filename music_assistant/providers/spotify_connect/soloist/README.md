@@ -15,7 +15,7 @@ changes — at the cost of a managed binary download and a per-user API key.
    PulseAudio module-pipe-sink ──▶ FIFO (s32le / 44.1 kHz / 2ch)
         │
         ▼
-   MA streams controller  (NAMED_PIPE: ffmpeg reads the FIFO, -readrate paced)
+   MA streams controller  (NAMED_PIPE + needs_pacing: ffmpeg reads the FIFO, -readrate paced)
         │
         ▼
    Music Assistant player
@@ -49,6 +49,9 @@ Soloist builds **expire 90 days after their build date** (the daemon then exits 
 
 1. **Install-time**: `ensure_fresh()` replaces a build nearing/at expiry (metadata
    timestamp parsed from `--version`), keeping a still-valid binary on download failure.
+   A build older than the minimum supported version (`_MIN_BUILD_VERSION`) is replaced
+   the same way whatever its age, so every install runs the version the backends are
+   tested against.
 2. **Daily refresh loop**: replaces the build ahead of expiry and respawns the daemon.
    The comparison baseline is the digest of the build *this* daemon runs, so an update
    installed by a sibling daemon is picked up too.
@@ -68,7 +71,8 @@ a FIFO. The daemon is spawned with `PULSE_SERVER`/`PULSE_SINK` pointing at its s
 
 - `get_stream_source()` is a **pure read** (it runs when stream details are resolved): it returns
   the FIFO as a `NAMED_PIPE` source or raises when no usable sink exists. ffmpeg reads the
-  FIFO directly and is the single pacing owner (`-readrate` with a small initial burst).
+  FIFO directly and is the single pacing owner: the streams controller gives it `-readrate`
+  with a small initial burst, as the provider's stream details set `needs_pacing`.
 - A **generation watcher** detects a restarted pulse daemon and recreates the sink;
   recreation always respawns the soloist daemon (it holds the sink name in its spawn env).
 - Failed sink volume operations **fail closed**: sink and daemon are torn down and rebuilt

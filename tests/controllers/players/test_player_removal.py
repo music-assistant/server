@@ -221,8 +221,8 @@ async def test_the_group_command_only_removes_group_players(scenario: Scenario) 
 
 
 @pytest.mark.parametrize("module", [sync_group, universal_group])
-def test_the_group_providers_still_offer_the_removal_of_groups(module: object) -> None:
-    """The providers of the groups a user creates keep advertising their removal."""
+def test_the_group_providers_offer_the_removal_of_groups(module: object) -> None:
+    """The providers of the groups a user creates advertise their removal."""
     features: set[ProviderFeature] = module.SUPPORTED_FEATURES  # type: ignore[attr-defined]
 
     assert ProviderFeature.REMOVE_GROUP_PLAYER in features
@@ -237,9 +237,10 @@ async def _register_with_settings(scenario: Scenario, protocol: FakeProtocol) ->
     """
     await scenario.register(protocol)
     player_id = scenario.single_player(protocol).player_id
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     scenario.mass.config.set(f"{CONF_PLAYER_DSP}/{player_id}", {"enabled": True})
     scenario.mass.config.set(
-        f"{CONF_PLAYER_QUEUES}/{player_id}", {"queue_id": player_id, "values": {}}
+        f"{CONF_PLAYER_QUEUES}/{queue_id}", {"queue_id": queue_id, "values": {}}
     )
     assert scenario.queue(player_id) is not None
     return player_id
@@ -366,6 +367,9 @@ def _assert_removed(scenario: Scenario, player_id: str, protocol: FakeProtocol) 
     assert scenario.mass.players.get_protocol(protocol.protocol_id) is None
     assert protocol.player is None
     assert scenario.queue(player_id) is None
-    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP):
         assert scenario.mass.config.get(f"{tree}/{player_id}") is None
+    # the queue of a removed player keeps its id until the server stops
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{queue_id}") is None
     assert scenario.mass.config.get(f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}") is None

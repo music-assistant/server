@@ -232,7 +232,7 @@ async def test_server_modules_share_the_clock(scenario: Scenario) -> None:
         importlib.import_module(name)
         for name in (
             "music_assistant.controllers.players.controller",
-            "music_assistant.controllers.players.audio_sources",
+            "music_assistant.controllers.players.audio_source_sessions",
             "music_assistant.models.player",
         )
     ]

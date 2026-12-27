@@ -34,8 +34,8 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.models.player as player_module
-from music_assistant.constants import CONF_LEGACY_IDS
-from music_assistant.controllers.players.audio_sources import AudioSourceSession
+from music_assistant.constants import ATTR_SHOWN_AS, CONF_LEGACY_IDS, MASS_LOGO_ONLINE
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
 from music_assistant.models.player import Player
 from music_assistant.models.player_state import derive_player_state
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
@@ -506,7 +506,7 @@ class TestStreamMetadataPosition:
         other = MagicMock()
         other.stream_metadata.elapsed_time = 7
         other.stream_metadata.elapsed_time_last_updated = anchor
-        mock_mass.players.get_audio_source_session = MagicMock(
+        mock_mass.players.audio_sources.get = MagicMock(
             side_effect=lambda pid: other if pid == "other_player" else None
         )
         player.update_state(signal_event=False)
@@ -547,7 +547,7 @@ class TestLiveSourcePosition:
                 elapsed_time_last_updated=metadata_last_updated,
             ),
         )
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        mock_mass.players.audio_sources.get = MagicMock(return_value=session)
         provider = MockProvider("test_provider", mass=mock_mass)
         player, protocol = attach_mock(provider, "player_1", "Player 1")
         protocol._attr_playback_state = PlaybackState.PLAYING
@@ -634,7 +634,7 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=details,
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
 
         player.update_state(signal_event=False)
@@ -658,7 +658,7 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=first,
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
         player.update_state(signal_event=False)
         mock_mass.players.signal_player_state_update.reset_mock()
@@ -685,10 +685,10 @@ class TestLiveSourceAudioDetails:
             provider_instance_id="test_instance",
             active_source_audio=self._details(),
         )
-        mock_mass.players.get_audio_source_session.return_value = session
+        mock_mass.players.audio_sources.get.return_value = session
         player, _ = attach_mock(MockProvider("test_provider", mass=mock_mass), "player_1", "Player")
         player.update_state(signal_event=False)
-        mock_mass.players.get_audio_source_session.return_value = None
+        mock_mass.players.audio_sources.get.return_value = None
 
         player.mark_state_dirty()
         player.update_state(signal_event=False)
@@ -743,6 +743,29 @@ class TestMediaUpdatedCallback:
         player.set_resolved_palette("http://img", MagicMock())
         player.update_state(force_update=True, signal_event=False)
 
+        assert any(
+            call.kwargs.get("task_id") == f"player_media_updated_{player.player_id}"
+            for call in mock_mass.call_later.call_args_list
+        )
+
+    def test_showing_a_hidden_queue_item_fires_media_updated(self, mock_mass: MagicMock) -> None:
+        """A hidden item shows its other title and the logo, until it is shown again."""
+        queue_item = _queue_item(extra_attributes={ATTR_SHOWN_AS: "Music Quiz"})
+        player = _queue_item_player(mock_mass, queue_item)
+        player.update_state(signal_event=False)
+        hidden = player.state.current_media
+        assert hidden is not None
+        assert (hidden.title, hidden.image_url) == ("Music Quiz", MASS_LOGO_ONLINE)
+        mock_mass.call_later.reset_mock()
+
+        del queue_item.extra_attributes[ATTR_SHOWN_AS]
+        player.mark_state_dirty()
+        player.update_state(signal_event=False)
+
+        shown = player.state.current_media
+        assert shown is not None
+        assert (shown.title, shown.image_url) == ("Song", "http://ma/track.jpg")
+        assert (shown.uri, shown.duration) == (hidden.uri, hidden.duration)
         assert any(
             call.kwargs.get("task_id") == f"player_media_updated_{player.player_id}"
             for call in mock_mass.call_later.call_args_list
@@ -1002,7 +1025,7 @@ class TestInputCollection:
             provider_instance_id="test_instance",
             stream_metadata=StreamMetadata(title="Live Track", image_url=stream_image_url),
         )
-        mock_mass.players.get_audio_source_session = MagicMock(return_value=session)
+        mock_mass.players.audio_sources.get = MagicMock(return_value=session)
         mock_mass.metadata.get_image_url = MagicMock(return_value="http://ma/source.jpg")
         provider = MockProvider("test_provider", mass=mock_mass)
         player, _ = attach_mock(provider, "player_1", "Player 1")

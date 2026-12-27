@@ -36,8 +36,11 @@ class _FakeCache:
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
 
-    async def get(self, key: str, **_kwargs: Any) -> Any:
-        return self.data.get(key)
+    async def get(self, key: str, base_class: Any = None, **_kwargs: Any) -> Any:
+        data = self.data.get(key)
+        if base_class is not None and isinstance(data, list):
+            return [base_class.from_dict(item) for item in data]
+        return data
 
     async def set(self, key: str, data: Any, **_kwargs: Any) -> None:
         self.data[key] = data
@@ -109,7 +112,7 @@ def _mass(in_library: set[int], on_service: set[int]) -> Mock:
 
     mass = Mock()
     mass.cache = _FakeCache()
-    mass.get_provider = Mock(return_value=None)
+    mass.metadata.musicbrainz = None
     mass.music.providers = [service]
     mass.config.get_provider_configs = AsyncMock(return_value=[Mock(status=ProviderStatus.LOADED)])
     for ctrl in (mass.music.tracks, mass.music.artists):
@@ -342,3 +345,44 @@ async def test_radio_top_up_searches_a_bounded_number_of_titles(
     await radio.get_dynamic_tracks([cast("Any", album_seed)], target_size=25)
 
     assert mass.music.tracks.search.await_count <= max_searches
+
+
+@pytest.mark.parametrize(
+    ("on_service", "searches", "extra_tracks"),
+    [(set(range(50)), 10, 10), (set(), SIMILAR_ITEMS_MISS_LIMIT, 0)],
+)
+@pytest.mark.asyncio
+async def test_endless_mix_top_up_asks_lastfm_once(
+    on_service: set[int], searches: int, extra_tracks: int
+) -> None:
+    """The top-up of an Endless Mix is one Last.fm request and a bounded number of searches."""
+    mass = _mass(in_library=set(), on_service=on_service)
+    provider = await _provider(mass)
+    lastfm = AsyncMock(return_value=_lastfm_tracks(50))
+    provider.api.get_similar_tracks = lastfm  # type: ignore[method-assign]
+    mass.get_providers_supporting_feature = Mock(return_value=[provider])
+    mass.cache.handle_refresh = MagicMock()
+    lookups: list[Any] = []
+    mass.create_task = Mock(side_effect=lambda coro, **_kwargs: lookups.append(coro))
+    similar = Track(item_id="similar", provider="spotify", name="Similar", provider_mappings=set())
+    mass.music.tracks.similar_tracks = AsyncMock(return_value=[similar])
+    mass.player_queues.get_tracks_for_playback = AsyncMock(return_value=[REF_TRACK])
+    mass.music.get_item_by_uri = AsyncMock(return_value=REF_TRACK)
+    radio = RadioPlaylistProvider.__new__(RadioPlaylistProvider)
+    radio.mass = mass
+    radio.config = Mock(instance_id="radio_playlist")
+
+    first = await radio.get_playlist_tracks("library://track/ref")
+
+    assert {track.item_id for track in first} == {"ref", "similar"}
+    lastfm.assert_not_awaited()
+    mass.music.tracks.search.assert_not_awaited()
+
+    (lookup,) = lookups
+    await lookup
+    batches = [await radio.get_playlist_tracks("library://track/ref") for _ in range(3)]
+
+    assert all(len(batch) == 2 + extra_tracks for batch in batches)
+    assert len(lookups) == 1
+    assert lastfm.await_count == 1
+    assert mass.music.tracks.search.await_count == searches

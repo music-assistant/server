@@ -8,6 +8,7 @@ from music_assistant.providers.wiim.constants import (
     SOURCE_AIRPLAY,
     SOURCE_EXTERNAL,
     SOURCE_SPOTIFY,
+    SOURCE_SQUEEZELITE,
     SOURCE_UNKNOWN,
 )
 from music_assistant.providers.wiim.sources import (
@@ -261,4 +262,34 @@ def test_resolve_a_loaded_uri_still_beats_a_leftover_vendor() -> None:
             queue_has_item=True,
         )
         == QUEUE_ID
+    )
+
+
+def test_resolve_a_squeezelite_session_reports_squeezelite() -> None:
+    """A stream on the device's Squeezelite client is that protocol, not an external app."""
+    assert (
+        resolve_active_source(
+            play_mode="Network",
+            vendor="squeezelite",
+            uri="",
+            own_hosts=OWN_HOSTS,
+            queue_id=QUEUE_ID,
+            queue_has_item=False,
+        )
+        == SOURCE_SQUEEZELITE
+    )
+
+
+def test_resolve_the_squeezelite_uri_marker_reports_squeezelite() -> None:
+    """A stream starting on the Squeezelite client shows URI "SQUEEZELITE" before any vendor."""
+    assert (
+        resolve_active_source(
+            play_mode="Network",
+            vendor=None,
+            uri="SQUEEZELITE",
+            own_hosts=OWN_HOSTS,
+            queue_id=QUEUE_ID,
+            queue_has_item=False,
+        )
+        == SOURCE_SQUEEZELITE
     )

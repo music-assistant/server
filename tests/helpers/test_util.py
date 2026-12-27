@@ -616,6 +616,25 @@ def _fake_adapters(*adapters: ifaddr.Adapter) -> Iterator[None]:
         yield
 
 
+@pytest.mark.parametrize(
+    ("local_ip", "target_ip", "expected"),
+    [
+        ("192.168.3.56", "192.168.3.20", True),
+        # a player behind a router, as seen from a container on a bridged network
+        ("172.17.0.2", "192.168.1.20", False),
+        # not an address of this host
+        ("192.168.9.9", "192.168.9.20", False),
+        ("192.168.3.56", "speaker.local", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_is_on_local_subnet(local_ip: str, target_ip: str, expected: bool) -> None:
+    """A target is on the subnet of a local address by the prefix of its interface."""
+    adapters = [_adapter("eth0", "192.168.3.56"), _adapter("eth1", "172.17.0.2")]
+    with patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters):
+        assert await util.is_on_local_subnet(local_ip, target_ip) is expected
+
+
 class TestGetPublishIpCandidates:
     """get_publish_ip_candidates skips the addresses no local network device can reach."""
 
@@ -1262,6 +1281,51 @@ def _provider_mapping(item_id: str) -> ProviderMapping:
 def test_is_disc_dir(name: str, expected: bool) -> None:
     """Only a recognized disc/volume naming pattern is treated as a disc subfolder."""
     assert util.is_disc_dir(name) is expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("CD1", True),
+        ("Disc 2", True),
+        ("cd 03", True),
+        ("DVD1", True),
+        ("Album CD1", True),
+        ("Album (Disc 2)", True),
+        ("Hits Vol. 2", False),
+        ("Volume 2", False),
+        ("Bonus Disc", False),
+        ("Disco 2000", False),
+        ("ABCD 2", False),
+        ("Album", False),
+    ],
+)
+def test_has_numbered_disc(name: str, expected: bool) -> None:
+    """A numbered CD, disc or DVD counts anywhere in a name, a volume never does."""
+    assert util.has_numbered_disc(name) is expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("CD1", 1),
+        ("Disc 2", 2),
+        ("CD 02", 2),
+        ("disk_3", 3),
+        ("Disc 1 - The Early Years", 1),
+        ("DVD1", 1),
+        ("Vol. 2", None),
+        ("Volume 2", None),
+        ("Album CD1", None),
+        ("Bonus Disc", None),
+        ("Disco 2000", None),
+        ("CD1a", None),
+        ("Album", None),
+    ],
+)
+def test_disc_folder_number(name: str, expected: int | None) -> None:
+    """Only a name that starts with a numbered CD, disc or DVD gives its number."""
+    assert util.disc_folder_number(name) == expected
 
 
 _V2_FLAGS = "fpu cx16 lahf_lm popcnt sse3 ssse3 sse4_1 sse4_2"

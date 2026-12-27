@@ -47,6 +47,7 @@ from music_assistant.controllers.config.player_split import (
     remove_player_records_of_older_versions,
 )
 from music_assistant.controllers.players.lifecycle import REMOVE_UNAVAILABLE_GRACE
+from music_assistant.controllers.room_correction.models import ProfileCorrection, ProfileDetails
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 from tests.scenarios.harness import (
@@ -248,10 +249,12 @@ async def test_merge_keeps_the_name_and_settings_of_the_kept_player(scenario: Sc
 async def test_merge_carries_over_what_only_the_absorbed_player_has(scenario: Scenario) -> None:
     """A name, a setting, DSP and queue settings only the absorbed player has are kept."""
     tv = await _two_players_for_one_tv(scenario)
+    queues = scenario.mass.player_queues
+    absorbed_queue_id = queues.queue_id_for(tv.younger_id)
     await scenario.configure_player(tv.younger_id, name="Kitchen TV", **{CONF_MIN_VOLUME: 5})
     await scenario.mass.config.save_dsp_config(tv.younger_id, DSPConfig(enabled=True))
     await scenario.mass.config.save_player_queue_config(
-        tv.younger_id, {"volume_normalization": "disabled"}
+        absorbed_queue_id, {"volume_normalization": "disabled"}
     )
     # a setting of the protocol itself stays on its own config
     scenario.mass.config.set_protocol_value("cast_tv", FAKE_SETTING, "on the cast receiver")
@@ -270,15 +273,18 @@ async def test_merge_carries_over_what_only_the_absorbed_player_has(scenario: Sc
     assert config.get_value(CONF_MIN_VOLUME) == 5
     assert scenario.mass.config.get_player_dsp_config(tv.older_id).enabled
     assert (
-        scenario.mass.config.get_raw_player_queue_config_value(tv.older_id, "volume_normalization")
+        scenario.mass.config.get_raw_player_queue_config_value(
+            queues.queue_id_for(tv.older_id), "volume_normalization"
+        )
         == "disabled"
     )
     assert (scenario.protocol_config("cast_tv") or {})[FAKE_SETTING] == "on the cast receiver"
     assert scenario.mass.config.get(
         f"{CONF_PLAYERS}/{tv.older_id}/values/{CONF_DEVICE_IDENTIFIERS}"
     ) == {IdentifierType.MAC_ADDRESS.value: KITCHEN_MAC}
-    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    for tree in (CONF_PLAYERS, CONF_PLAYER_DSP):
         assert scenario.mass.config.get(f"{tree}/{tv.younger_id}") is None
+    assert scenario.mass.config.get(f"{CONF_PLAYER_QUEUES}/{absorbed_queue_id}") is None
 
 
 async def test_merge_moves_group_memberships_and_user_filters(scenario: Scenario) -> None:
@@ -315,14 +321,15 @@ async def test_merge_moves_group_memberships_and_user_filters(scenario: Scenario
 async def test_merge_of_a_player_that_plays_stops_its_queue(scenario: Scenario) -> None:
     """The queue of the absorbed player is stopped and dropped; the kept player has its own."""
     tv = await _two_players_for_one_tv(scenario)
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(tv.younger_id)
     await scenario.play(tv.younger_id)
-    assert await scenario.saved_queue(tv.younger_id)
+    assert await scenario.saved_queue(absorbed_queue_id)
     tv.cast.commands.clear()
 
     await _merge(scenario, tv.older_id, tv.younger_id)
 
     assert ("stop",) in tv.cast.commands
-    assert await scenario.saved_queue(tv.younger_id) is None
+    assert await scenario.saved_queue(absorbed_queue_id) is None
     kept = scenario.player(tv.older_id)
     assert kept is not None
     assert kept.playback_state == PlaybackState.IDLE
@@ -524,6 +531,125 @@ async def test_two_players_with_a_protocol_of_one_domain_are_not_merged(
 
     assert refused.value.translation_key == "merge_shared_domain"
     assert scenario.player_of(hall) == hall_id
+
+
+class _SplitSpeaker(NamedTuple):
+    """The two players of one speaker: its receiver with the bridge on it, and its own client."""
+
+    airplay: FakeProtocol
+    bridge: FakeProtocol
+    client: FakeProtocol
+    bridged_id: str
+    client_id: str
+
+
+async def _speaker_with_a_bridge_and_its_own_client(
+    scenario: Scenario, *, bridge_enabled: bool = True
+) -> _SplitSpeaker:
+    """
+    Let the own Sendspin client of a bridged speaker end up as a younger player of its own.
+
+    The client reports no address until it is found again (see _client_seen_with_its_address).
+
+    :param scenario: The scenario.
+    :param bridge_enabled: Whether the output of the bridge is switched on.
+    """
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    receiver = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    client = sendspin.protocol("sendspin_kitchen", "Kitchen", role="audio")
+    await scenario.register(receiver)
+    await scenario.register(bridge)
+    if not bridge_enabled:
+        await scenario.mass.config.save_protocol_config(
+            "sendspin_bridge_kitchen", {"enabled": False}
+        )
+    await scenario.advance(1)
+    await scenario.register(client)
+    await scenario.advance(15)
+    await scenario.idle()
+    return _SplitSpeaker(
+        receiver,
+        bridge,
+        client,
+        scenario.single_player(receiver).player_id,
+        scenario.single_player(client).player_id,
+    )
+
+
+async def _client_seen_with_its_address(scenario: Scenario, client: FakeProtocol) -> None:
+    """Let the own client report the address of the speaker and be found again."""
+    await scenario.report(client, identifiers=KITCHEN)
+    await scenario.unregister(client)
+    await scenario.register(client)
+    await scenario.idle()
+
+
+@pytest.mark.parametrize("bridge_enabled", [True, False], ids=["bridge_on", "bridge_off"])
+@pytest.mark.parametrize("kept", ["bridged", "client"])
+async def test_player_with_a_bridge_merges_with_the_player_of_the_own_client(
+    scenario: Scenario, kept: str, bridge_enabled: bool
+) -> None:
+    """The own client has the place on the merged player; the bridge waits, its record stays."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(
+        scenario, bridge_enabled=bridge_enabled
+    )
+    assert speaker.bridged_id != speaker.client_id
+    keep_id, absorb_id = speaker.bridged_id, speaker.client_id
+    if kept == "client":
+        keep_id, absorb_id = absorb_id, keep_id
+
+    await _merge(scenario, keep_id, absorb_id)
+
+    assert [player.player_id for player in scenario.visible_players()] == [keep_id]
+    assert scenario.player_of(speaker.airplay) == keep_id
+    assert scenario.player_of(speaker.client) == keep_id
+    assert scenario.player_of(speaker.bridge) is None
+    record = scenario.mass.config.get_protocol_record("sendspin_bridge_kitchen") or {}
+    assert record["player_id"] == keep_id
+    assert record["enabled"] is bridge_enabled
+
+
+async def test_bridge_makes_room_for_an_own_client_that_is_merged_while_it_is_away(
+    scenario: Scenario,
+) -> None:
+    """An own client that moves to the player while away holds its place for when it returns."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+    await scenario.unregister(speaker.client)
+    await scenario.idle()
+
+    await _merge(scenario, speaker.bridged_id, speaker.client_id)
+
+    assert scenario.player_of(speaker.bridge) is None
+
+    await scenario.register(speaker.client)
+    await scenario.idle()
+
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
+
+
+async def test_two_players_with_a_bridge_each_are_not_merged(scenario: Scenario) -> None:
+    """Two players that both have a Sendspin bridge stay as they are."""
+    sendspin = await scenario.add_provider("sendspin")
+    player_ids: list[str] = []
+    for domain, identifiers in (("airplay", KITCHEN), ("squeezelite", HALL)):
+        provider = await scenario.add_provider(domain)
+        carrier = provider.protocol(domain, domain, role="audio", identifiers=identifiers)
+        bridge = sendspin.protocol(
+            f"sendspin_bridge_{domain}", domain, role="audio", underlying_protocol_id=domain
+        )
+        await scenario.register(carrier)
+        await scenario.register(bridge)
+        player_ids.append(scenario.single_player(carrier, bridge).player_id)
+
+    with pytest.raises(InvalidCommand) as refused:
+        await scenario.mass.players.merge_players(*player_ids)
+
+    assert refused.value.translation_key == "merge_shared_domain"
 
 
 async def test_two_players_whose_identifiers_differ_are_not_merged(scenario: Scenario) -> None:
@@ -750,9 +876,16 @@ async def _dsp(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.mass.config.save_dsp_config(tv.younger_id, DSPConfig(enabled=True))
 
 
+async def _room_correction_profile(scenario: Scenario, tv: _TwoPlayers) -> None:
+    correction = ProfileCorrection(sample_rate=48000, channels=1, delay_samples=0)
+    details = ProfileDetails(session_id="session-1", correction=correction, level_match_db=0.0)
+    await scenario.mass.room_correction.profiles.add(tv.younger_id, "Sofa", details, b"")
+
+
 async def _queue_settings(scenario: Scenario, tv: _TwoPlayers) -> None:
     await scenario.mass.config.save_player_queue_config(
-        tv.younger_id, {"volume_normalization": "disabled"}
+        scenario.mass.player_queues.queue_id_for(tv.younger_id),
+        {"volume_normalization": "disabled"},
     )
 
 
@@ -794,6 +927,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         _protocol_setting,
         _protocol_setting_next_to_stored_state,
         _dsp,
+        _room_correction_profile,
         _queue_settings,
         _played,
         _group_member,
@@ -805,6 +939,7 @@ async def _in_active_group(scenario: Scenario, tv: _TwoPlayers) -> None:
         "protocol_setting",
         "protocol_setting_next_to_stored_state",
         "dsp",
+        "room_correction_profile",
         "queue_settings",
         "queue_items",
         "group_member",
@@ -868,6 +1003,37 @@ async def test_duplicates_with_a_protocol_of_one_domain_stay_apart(scenario: Sce
     assert first_id is not None
     assert second_id is not None
     assert first_id != second_id
+
+
+async def test_unused_player_of_an_own_client_merges_into_the_bridged_player_by_itself(
+    scenario: Scenario,
+) -> None:
+    """The bridge on the older player does not keep the player of the own client apart."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+
+    await _client_seen_with_its_address(scenario, speaker.client)
+
+    assert [player.player_id for player in scenario.visible_players()] == [speaker.bridged_id]
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
+
+
+async def test_used_player_of_an_own_client_stays_next_to_the_bridged_player(
+    scenario: Scenario,
+) -> None:
+    """A player of the own client the user named stays until the user merges it."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+    await scenario.configure_player(speaker.client_id, name="Kitchen ESP32")
+
+    await _client_seen_with_its_address(scenario, speaker.client)
+
+    assert scenario.player_of(speaker.client) == speaker.client_id
+    assert scenario.player_of(speaker.bridge) == speaker.bridged_id
+
+    await _merge(scenario, speaker.bridged_id, speaker.client_id)
+
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
 
 
 async def test_disabled_duplicate_is_not_merged_by_itself(scenario: Scenario) -> None:
@@ -1149,8 +1315,9 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
 ) -> None:
     """When the saved queue of the absorbed player goes, the settings file holds the merge."""
     tv = await _two_players_for_one_tv(scenario)
+    absorbed_queue_id = scenario.mass.player_queues.queue_id_for(tv.younger_id)
     await scenario.play(tv.younger_id)
-    assert await scenario.saved_queue(tv.younger_id)
+    assert await scenario.saved_queue(absorbed_queue_id)
     await scenario.mass.config.async_save()
     cache = scenario.mass.cache
     delete = cache.delete
@@ -1158,7 +1325,7 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
     stored_at_delete: list[bool] = []
 
     async def record_and_delete(key: str, *args: Any, **kwargs: Any) -> None:
-        if key == tv.younger_id:
+        if key == absorbed_queue_id:
             on_disk = json.loads(pathlib.Path(scenario.mass.config.filename).read_text())
             stored_at_delete.append(tv.younger_id in on_disk.get(CONF_PLAYERS, {}))
         await delete(key, *args, **kwargs)
@@ -1168,7 +1335,7 @@ async def test_merge_is_stored_before_the_queue_of_the_absorbed_player_is_delete
 
     assert stored_at_delete
     assert not any(stored_at_delete)
-    assert await scenario.saved_queue(tv.younger_id) is None
+    assert await scenario.saved_queue(absorbed_queue_id) is None
 
 
 async def test_a_user_limited_to_the_absorbed_player_learns_that_it_went(

@@ -70,6 +70,7 @@ from music_assistant.controllers.player_queues.constants import (
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
+    ENQUEUE_OPTION_AUTO,
     ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
     ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
     ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE,
@@ -189,16 +190,22 @@ def _onoff_entry(
 def _enqueue_default_entries() -> list[ConfigEntry]:
     """Per-media-type enqueue defaults: how to enqueue them, and which tracks to select."""
     enqueue_options = [
-        ConfigValueOption(QueueOption.PLAY.value),
-        ConfigValueOption(QueueOption.REPLACE.value),
+        ConfigValueOption(QueueOption.PLAY),
+        ConfigValueOption(QueueOption.REPLACE),
     ]
 
-    def _option_entry(key: str, default: str, *, hidden: bool = False) -> ConfigEntry:
+    def _option_entry(
+        key: str,
+        default: str,
+        *,
+        hidden: bool = False,
+        options: list[ConfigValueOption] | None = None,
+    ) -> ConfigEntry:
         return ConfigEntry(
             key=key,
             type=ConfigEntryType.STRING,
             default_value=default,
-            options=enqueue_options,
+            options=options or enqueue_options,
             category=CATEGORY_DEFAULT_ENQUEUE_OPTION,
             hidden=hidden,
             advanced=True,
@@ -207,7 +214,11 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
     return [
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ARTIST, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ALBUM, QueueOption.REPLACE.value),
-        _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_TRACK, QueueOption.PLAY.value),
+        _option_entry(
+            CONF_DEFAULT_ENQUEUE_OPTION_TRACK,
+            ENQUEUE_OPTION_AUTO,
+            options=[ConfigValueOption(ENQUEUE_OPTION_AUTO), *enqueue_options],
+        ),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_GENRE, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_PLAYLIST, QueueOption.REPLACE.value),
@@ -243,9 +254,9 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             type=ConfigEntryType.STRING,
             default_value=ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
             options=[
-                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS.value),
-                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS.value),
-                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE.value),
+                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS),
+                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS),
+                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE),
             ],
             category=CATEGORY_ITEMS_TO_SELECT,
         ),
@@ -348,13 +359,11 @@ def _autoplay_entries(
         mass.get_providers_supporting_feature(ProviderFeature.SIMILAR_ARTISTS)
     )
     mode_options = [
-        ConfigValueOption(AutoplayMode.AUTO.value),
-        ConfigValueOption(AutoplayMode.SIMILAR.value, disabled=not similar_available),
-        ConfigValueOption(AutoplayMode.LIBRARY.value),
-        ConfigValueOption(AutoplayMode.PLAYLIST.value),
-        ConfigValueOption(
-            AutoplayMode.SIMILAR_ARTISTS.value, disabled=not similar_artists_available
-        ),
+        ConfigValueOption(AutoplayMode.AUTO),
+        ConfigValueOption(AutoplayMode.SIMILAR, disabled=not similar_available),
+        ConfigValueOption(AutoplayMode.LIBRARY),
+        ConfigValueOption(AutoplayMode.PLAYLIST),
+        ConfigValueOption(AutoplayMode.SIMILAR_ARTISTS, disabled=not similar_artists_available),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
@@ -385,7 +394,7 @@ def _autoplay_entries(
             default_value=None,
             required=False,
             depends_on=CONF_AUTOPLAY_MODE,
-            depends_on_value=AutoplayMode.PLAYLIST.value,
+            depends_on_value=AutoplayMode.PLAYLIST,
             category=CATEGORY_AUTOPLAY,
         ),
     ]
@@ -396,8 +405,8 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
     """Crossfade entries: the global on/off default, mode select and global-only duration."""
     smart_fades_available = mass.streams.smart_fades_available
     mode_options = [
-        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE.value),
-        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE.value, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
+        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE, disabled=not smart_fades_available),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))

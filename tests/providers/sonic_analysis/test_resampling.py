@@ -37,7 +37,6 @@ def _make_provider() -> SonicAnalysisProvider:
     p._clap_model = MagicMock()
     p._clap_prompt_order = []
     p._clap_text_embeddings = None
-    p.analysis_version = 1
     p.post_analysis = AsyncMock()  # type: ignore[method-assign]
     p.config = MagicMock()
     p.config.get_value = MagicMock(return_value="fast")
