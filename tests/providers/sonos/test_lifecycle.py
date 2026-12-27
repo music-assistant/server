@@ -77,6 +77,7 @@ async def _attach_speaker(scenario: Scenario, *, portable: bool = True) -> Sonos
             "device": {
                 "id": UID,
                 "name": "Speaker A",
+                "model": "S27" if portable else "S39",
                 "modelDisplayName": "Roam" if portable else "Era 100",
                 "capabilities": [SonosCapability.PLAYBACK],
                 "deviceFeatures": [
@@ -100,6 +101,13 @@ async def _attach_speaker(scenario: Scenario, *, portable: bool = True) -> Sonos
         await protocol.setup()
     await scenario.settle()
     return protocol
+
+
+async def test_a_speaker_is_known_by_its_model_name_and_number(scenario: Scenario) -> None:
+    """The number tells two generations of a model apart, which share their name."""
+    protocol = await _attach_speaker(scenario)
+
+    assert (protocol.device_info.model, protocol.device_info.model_id) == ("Roam", "S27")
 
 
 async def test_a_zone_of_an_amp_multi_is_reached_on_its_own_ports(scenario: Scenario) -> None:

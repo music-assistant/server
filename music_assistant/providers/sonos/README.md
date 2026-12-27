@@ -15,6 +15,20 @@ The Sonos provider plays to speakers on the S2 firmware over their local API (`a
 
 An announcement plays as an audio clip (`play_announcement`). One that comes in through `play_media` instead is a cloud queue of one item under `/sonos_queue/<speaker id>/v2.3/`.
 
+## 5.1 on a soundbar
+
+A soundbar plays 5.1 only in Dolby Digital Plus (E-AC-3) over HLS: every channel comes from its own speaker, and a soundbar without surround speakers renders them with its own drivers. In the other codecs it takes, more than two channels go wrong without an error:
+
+* Of six-channel FLAC over HLS it plays front left and front right, and drops the rest. As a file, 5.1 FLAC and WAV are refused.
+* Six-channel ALAC over HLS plays silent.
+* Multi-channel AAC can leave a soundbar silent until its power is cut.
+
+The soundbar changes the volume of a Dolby Digital Plus stream to bring its dialogue level to -20 dB. Core marks the stream with that level, so 5.1 music plays about as loud as stereo music in FLAC.
+
+So `SonosPlayer.playable_formats` lists six channels for that codec and for nothing else, and only for the models it was tested on (`SURROUND_SOUNDBAR_MODEL_IDS`). Those are model numbers, `model` in the info of the local API, because both generations of the Beam are named "Beam".
+
+The user turns it on with the output channels setting of the soundbar. Core then sends an item with more than two channels in Dolby Digital Plus, while the soundbar plays alone, and everything else as before: stereo music goes out in FLAC, which the soundbar spreads over its surround speakers itself, and a group stays stereo (see "A layout in another codec" in the README of the streams controller). The format is listed behind MP3, so it is not the codec of a playback quality level. Its cloud queue item is that of a track in FLAC over HLS, apart from the codec in the URL.
+
 ## Addressing
 
 ### The cloud queue path

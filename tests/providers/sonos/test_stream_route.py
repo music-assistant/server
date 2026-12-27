@@ -18,12 +18,14 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
+    CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
-from music_assistant.models.player import Player
+from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.models.player_protocol import Delivery
 from music_assistant.providers.sonos.player import SonosPlayer
 from tests.providers.sonos.test_cloud_queue import (
@@ -619,6 +621,53 @@ async def test_a_track_goes_out_as_an_hls_stream_by_default(
     assert window.items[0].uri.endswith(f"/pos/0/{player.protocol_id}.flac/index.m3u8?round=0")
     assert item["track"]["contentType"] == "application/vnd.apple.mpegurl"
     assert item.get("policies") == {"canSeek": True}
+    assert player.is_served_in_parts("item0")
+
+
+async def test_a_5_1_track_goes_to_a_soundbar_as_an_item_like_any_hls_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 5.1 track goes out in Dolby Digital Plus, the stereo track behind it in FLAC."""
+    player, group = _make_speaker(monkeypatch)
+    player._attr_device_info = DeviceInfo(model="Beam", manufacturer="Sonos", model_id="S31")
+    # the choice of the output channels is that of the real streams controller
+    audio = cast("MagicMock", player.mass).streams.audio
+    for name in ("requested_channel_count", "stream_channel_count"):
+        setattr(audio, name, MethodType(getattr(StreamsAudio, name), audio))
+    audio.get_output_channels.side_effect = lambda *_: player.config.get_value(CONF_OUTPUT_CHANNELS)
+    cast("MagicMock", player.config).get_value = MagicMock(
+        side_effect=lambda key, default=None: "5.1" if key == CONF_OUTPUT_CHANNELS else default
+    )
+    _set_queue(player, MediaType.TRACK, MediaType.TRACK)
+    for queue_item, channels in zip(
+        cast("Any", player.mass.player_queues).items, (6, 2), strict=True
+    ):
+        queue_item.media_item = MagicMock(media_type=MediaType.TRACK, uri="library://track/0")
+        queue_item.streamdetails = StreamDetails(
+            provider="filesystem",
+            item_id=queue_item.queue_item_id,
+            audio_format=AudioFormat(content_type=ContentType.FLAC, channels=channels),
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.LOCAL_FILE,
+            path="/music/track.flac",
+            duration=180,
+            allow_seek=True,
+        )
+
+    await player.play_media(_media(MediaType.TRACK))
+    window = await player.build_cloud_queue_window(None)
+    surround, stereo = (
+        _make_cloud_queue()._parse_sonos_queue_item(player, media, "wire id")
+        for media in window.items
+    )
+
+    group.play_cloud_queue.assert_awaited_once()
+    surround_url, stereo_url = (item["track"].pop("mediaUrl") for item in (surround, stereo))
+    assert surround_url.endswith(f"/pos/0/{player.protocol_id}.eac3/index.m3u8?round=0")
+    assert stereo_url.endswith(f"/pos/1/{player.protocol_id}.flac/index.m3u8?round=0")
+    assert surround == stereo
+    assert surround["track"]["contentType"] == "application/vnd.apple.mpegurl"
+    assert surround["policies"] == {"canSeek": True}
     assert player.is_served_in_parts("item0")
 
 
