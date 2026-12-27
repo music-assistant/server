@@ -198,6 +198,9 @@ class FakeProtocol(PlayerProtocol):
         # how long the protocol takes to release what it holds when it is detached, on the
         # clock, as one that closes a connection to its device; a test sets it
         self.detach_time = 0.0
+        # the member that leads on when this leader hands its own queue over, by protocol id;
+        # its first member when None. A test sets it
+        self.picked_leader: str | None = None
         # whether the protocol exists only while attached, like a browser session
         self._attr_session_only = device.session_only
         self._device = device
@@ -306,10 +309,11 @@ class FakeProtocol(PlayerProtocol):
 
         A leader that removes only itself keeps leading its group, unless it can hand its
         session over (a test turns can_hand_over_session on): it then steps out of the session,
-        which plays on for its members.
+        which plays on for its members. One that hands its own queue over (a test turns
+        hands_over_own_queue on) steps out the same way, for the member it picks to lead on.
         """
         if (
-            self.can_hand_over_session
+            (self.can_hand_over_session or self.hands_over_own_queue)
             and player_ids_to_remove == [self.protocol_id]
             and not player_ids_to_add
             and len(self._attr_group_members) > 1
@@ -338,7 +342,9 @@ class FakeProtocol(PlayerProtocol):
         Step out of the session this leader plays, which plays on for its members.
 
         Each member reports that it plays the session's media on its own, at the session's
-        position; the leader reports that it is idle, without members.
+        position; the leader reports that it is idle, without members. A leader that hands its
+        own queue over has the member of picked_leader lead the others, and moves the queue of
+        its player to the player of that member.
         """
         protocols = cast("FakePlayerProvider", self.provider)._protocols
         members = [
@@ -353,6 +359,17 @@ class FakeProtocol(PlayerProtocol):
                 elapsed_time=self._attr_elapsed_time,
                 elapsed_time_last_updated=self._attr_elapsed_time_last_updated,
             )
+        leads_on: FakeProtocol | None = None
+        if self.hands_over_own_queue:
+            leads_on = next(
+                (member for member in members if member.protocol_id == self.picked_leader),
+                members[0],
+            )
+            leads_on._set_reported(
+                group_members=leads_on._members_without(
+                    dict.fromkeys(member.protocol_id for member in members), []
+                )
+            )
         self._apply(
             "set_members",
             None,
@@ -363,6 +380,18 @@ class FakeProtocol(PlayerProtocol):
         )
         for member in members:
             member.update_state()
+        if leads_on is not None:
+            self._hand_own_queue_to(leads_on)
+
+    def _hand_own_queue_to(self, member: FakeProtocol) -> None:
+        """Move the queue of this protocol's player to the player of a member, which plays it."""
+        queues = self.mass.player_queues
+        assert self.player is not None
+        assert member.player is not None
+        queue_id = queues.queue_id_for(self.player.player_id)
+        member_queue_id = queues.queue_id_for(member.player.player_id)
+        with queues.changing_hands(queue_id, member_queue_id):
+            queues.move_playing_queue(queue_id, member_queue_id)
 
     def _report_members(self, members: Iterable[str], removed: Iterable[str]) -> None:
         """Report the group without the removed members, the way the device reports it."""

@@ -1179,7 +1179,7 @@ async def test_rolling_buffer_drained_surfaces_producer_error() -> None:
 async def test_get_buffer_after_a_reader_took_the_start_of_a_rolling_buffer(
     media_type: MediaType, duration: int | None, joined_where_it_is: bool
 ) -> None:
-    """A station is joined where its buffer is, an item with a start is opened again."""
+    """A station is joined with what its last reader took, an item with a start is opened again."""
     opened = 0
 
     async def _endless_source() -> AsyncGenerator[bytes]:
@@ -1196,14 +1196,18 @@ async def test_get_buffer_after_a_reader_took_the_start_of_a_rolling_buffer(
     first = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
     # a player that asks twice at the start (a Sonos does) drops its first request
     async with aclosing(first.get_raw_stream()) as stream:
-        assert [await anext(stream) for _ in range(2)] == [_make_chunk(0), _make_chunk(1)]
+        assert [await anext(stream) for _ in range(5)] == [_make_chunk(n) for n in range(5)]
 
     second = await AudioBuffer.get_buffer(mass, streamdetails, wait_ready=True, reason="test")
 
     assert (second is first) is joined_where_it_is
     assert opened == (1 if joined_where_it_is else 2)
     async with aclosing(second.get_raw_stream()) as stream:
-        assert await anext(stream) == _make_chunk(2 if joined_where_it_is else 0)
+        # the station starts with its two seconds of reserve again
+        first_chunk = 3 if joined_where_it_is else 0
+        assert [await anext(stream) for _ in range(4)] == [
+            _make_chunk(first_chunk + n) for n in range(4)
+        ]
     await first.clear()
     await second.clear()
 

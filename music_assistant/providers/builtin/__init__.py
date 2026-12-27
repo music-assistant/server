@@ -8,6 +8,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlparse
@@ -18,6 +19,7 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import (
     ContentType,
+    ExternalID,
     ImageType,
     MediaType,
     PlaylistMatchPolicy,
@@ -103,11 +105,12 @@ from music_assistant.helpers.playlists import (
     parse_m3u_playlist_name,
     sanitize_playlist_filename,
 )
+from music_assistant.helpers.provider_access import has_visible_source, hidden_music_sources
 from music_assistant.helpers.security import is_safe_path
 from music_assistant.helpers.tags import AudioTags, async_parse_tags
 from music_assistant.helpers.track_filter import filter_tracks, get_track_filter
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES, parse_uri
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS, MusicProvider
 
 from .constants import (
     ALL_FAVORITE_TRACKS,
@@ -151,6 +154,7 @@ REMOTE_IMAGE_PREFIXES: Final[tuple[str, ...]] = ("http://", "https://", "data:im
 
 # maximum number of detail rows rendered per table in the import matching report
 _IMPORT_REPORT_DETAIL_LIMIT: Final[int] = 200
+_LIBRARY_QUERY_BATCH_SIZE: Final[int] = 500
 # report count bucket for each accepted track-match confidence
 _CONFIDENCE_COUNT_KEY: Final[dict[TrackMatchConfidence, str]] = {
     TrackMatchConfidence.EXACT: "exact",
@@ -582,41 +586,82 @@ class BuiltinProvider(MusicProvider):
 
     async def add_playlist_tracks(self, prov_playlist_id: str, prov_track_ids: list[str]) -> None:
         """Add track(s) to playlist with full metadata and deduplication."""
+        await self.add_playlist_items(prov_playlist_id, prov_track_ids)
+
+    async def add_playlist_items(
+        self,
+        prov_playlist_id: str,
+        uris: list[str],
+        listed_items: Mapping[str, PlaylistPlayableItem] | None = None,
+    ) -> list[tuple[str, str]]:
+        """
+        Add items of any provider to a playlist, leaving out what it already holds.
+
+        :param prov_playlist_id: The id of the playlist.
+        :param uris: The uris of the items to add.
+        :param listed_items: The items a playlist listing already gave, by uri. A track that is
+            listed in full is not looked up again.
+        :return: The title (or else the uri) and the reason of each item that was left out.
+        :raises ResourceTemporarilyUnavailable: A lookup failed after some items were resolved;
+            those are added.
+        """
+        listed_tracks = await self._usable_listed_tracks(uris, listed_items or {})
+        left_out: list[tuple[str, str]] = []
         async with self._get_playlist_lock(prov_playlist_id):
             m3u_data = await self._read_m3u_file(prov_playlist_id)
             existing_items = parse_m3u(m3u_data)
             # build dedup set from existing URIs and provider item_ids
             existing_item_ids: set[str] = set()
             for item in existing_items:
+                await asyncio.sleep(0)  # yield to eventloop
                 existing_item_ids.add(item.path)
                 for prov in item.providers:
                     existing_item_ids.add(f"{prov.domain}:{prov.item_id}")
-            entries: list[PlaylistItem] = list(existing_items)
-            for uri in prov_track_ids:
-                if uri in existing_item_ids:
-                    continue
-                try:
-                    entry = await self._build_m3u_entry_from_uri(uri)
-                except (MediaNotFoundError, InvalidDataError, ProviderUnavailableError) as err:
-                    self.logger.warning("Can't add %s to playlist - item not found", uri)
-                    report_current_task_failure(f"Can't add {uri} to playlist: {err}")
-                    continue
-                # check dedup against the newly built entry's providers too
-                new_ids = {entry.path}
-                if entry.providers:
-                    new_ids.update(f"{p.domain}:{p.item_id}" for p in entry.providers)
-                if new_ids & existing_item_ids:
-                    continue
-                existing_item_ids.update(new_ids)
-                entries.append(entry)
-            # write updated M3U file
-            playlist = await self.get_playlist(prov_playlist_id)
-            await self._write_m3u_file(
-                prov_playlist_id,
-                playlist.name,
-                entries,
-                self._get_playlist_image_url(playlist),
-            )
+            new_entries: list[PlaylistItem] = []
+            try:
+                for uri in uris:
+                    await asyncio.sleep(0)  # yield to eventloop
+                    if uri in existing_item_ids:
+                        left_out.append((uri, "Already in the playlist"))
+                        continue
+                    try:
+                        if track := listed_tracks.get(uri):
+                            entry = media_item_to_playlist_item(track)
+                        else:
+                            entry = await self._build_m3u_entry_from_uri(uri)
+                    except (MediaNotFoundError, InvalidDataError, ProviderUnavailableError) as err:
+                        self.logger.warning("Can't add %s to playlist - item not found", uri)
+                        report_current_task_failure(f"Can't add {uri} to playlist: {err}")
+                        left_out.append((uri, str(err)))
+                        continue
+                    # check dedup against the newly built entry's providers too
+                    new_ids = {entry.path}
+                    if entry.providers:
+                        new_ids.update(f"{p.domain}:{p.item_id}" for p in entry.providers)
+                    if new_ids & existing_item_ids:
+                        left_out.append((entry.title or uri, "Already in the playlist"))
+                        continue
+                    existing_item_ids.update(new_ids)
+                    new_entries.append(entry)
+            except PROVIDER_FETCH_ERRORS as err:
+                if not new_entries:
+                    raise
+                msg = (
+                    f"Added {len(new_entries)} of {len(uris)} item(s), "
+                    f"retry to add the rest: {str(err) or type(err).__name__}"
+                )
+                raise ResourceTemporarilyUnavailable(msg) from err
+            finally:
+                # a lookup that fails, or a cancelled task, keeps what was resolved before it
+                if new_entries:
+                    playlist = await self.get_playlist(prov_playlist_id)
+                    await self._write_m3u_file(
+                        prov_playlist_id,
+                        playlist.name,
+                        [*existing_items, *new_entries],
+                        self._get_playlist_image_url(playlist),
+                    )
+        return left_out
 
     async def remove_playlist_tracks(
         self, prov_playlist_id: str, positions_to_remove: tuple[int, ...]
@@ -2044,6 +2089,44 @@ class BuiltinProvider(MusicProvider):
         )
         return result
 
+    async def _usable_listed_tracks(
+        self, uris: list[str], listed_items: Mapping[str, PlaylistPlayableItem]
+    ) -> dict[str, Track]:
+        """Return the listed tracks, by uri, that can be saved without looking them up."""
+        usable: dict[str, Track] = {}
+        user = get_current_user()
+        hidden_sources = hidden_music_sources(self.mass, user) if user else set()
+        # per provider, the uri of each item id
+        uri_by_id: dict[str, dict[str, str]] = defaultdict(dict)
+        for uri in uris:
+            await asyncio.sleep(0)  # yield to eventloop
+            track = listed_items.get(uri)
+            if not isinstance(track, Track) or not _is_listed_in_full(track):
+                continue
+            _, provider_instance_id_or_domain, item_id = await parse_uri(uri)
+            if provider_instance_id_or_domain in ("library", EXTERNAL_ID_PROVIDER):
+                continue
+            # a track that is also on a source this user may not see is looked up on one they may
+            if not hidden_sources.isdisjoint(m.provider_instance for m in track.provider_mappings):
+                continue
+            usable[uri] = track
+            uri_by_id[provider_instance_id_or_domain][item_id] = uri
+        # a track of the library is looked up there, for the mappings of all its sources
+        for provider, uris_of_provider in uri_by_id.items():
+            for item_ids in batched(uris_of_provider, _LIBRARY_QUERY_BATCH_SIZE, strict=False):
+                for library_track in await self.mass.music.tracks.get_library_items_by_prov_id(
+                    provider_instance_id_or_domain=provider,
+                    provider_item_ids=list(item_ids),
+                    limit=0,
+                ):
+                    await asyncio.sleep(0)  # yield to eventloop
+                    if not has_visible_source(self.mass, library_track.provider_mappings, user):
+                        continue
+                    for mapping in library_track.provider_mappings:
+                        if provider in (mapping.provider_instance, mapping.provider_domain):
+                            usable.pop(uris_of_provider.get(mapping.item_id, ""), None)
+        return usable
+
     async def _build_m3u_entry_from_uri(self, uri: str) -> PlaylistItem:
         """Fetch a media item by URI and convert it to a PlaylistItem with full metadata."""
         full_item: MediaItemType | BrowseFolder
@@ -2328,6 +2411,20 @@ def _build_import_report(
     _add_report_table(lines, "Unmatched items", ("Item", "Reason"), unmatched_items)
     _add_report_table(lines, "Provider lookup issues", ("Track", "Issue"), provider_issues)
     return "\n".join(lines)
+
+
+def _is_listed_in_full(track: Track) -> bool:
+    """Return whether a listed track has all details that its playlist entry keeps."""
+    album = track.album
+    if not (track.duration and track.artists and album and album.year):
+        return False
+    if track.get_external_id(ExternalID.ISRC) is None:
+        return False
+    # a service can list the name of an artist or album in place of its id, and the listing of
+    # a library album refers to that album by its id in the library
+    return all(
+        item.provider != "library" and item.item_id != item.name for item in (*track.artists, album)
+    )
 
 
 def _add_report_table(

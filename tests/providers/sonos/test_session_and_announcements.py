@@ -43,13 +43,16 @@ def _player(
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.player")
     player._protocol_id = PLAYER
+    # the only speaker of its household
+    player._provider = MagicMock(protocols=[player])
     player._player = None
     player._attr_name = "Office"
     player._cache = {}
     player._config = MagicMock()
     player._config.name = None
     player.cloud_queue_id = cloud_queue_id
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._stepping_out = False
     player._taken_over_item_id = None
     player._flow_queue_id = None

@@ -158,7 +158,11 @@ class QuizType(ABC):
 
     @property
     def plays_track_on_reveal(self) -> bool:
-        """Return whether a prepared track should start when its answer is revealed."""
+        """
+        Return whether a prepared track should start when its answer is revealed.
+
+        The track plays on under the next question, until the next reveal.
+        """
         return False
 
     @classmethod
@@ -256,6 +260,17 @@ class QuizType(ABC):
         :raises InvalidDataError: If no suitable round material is available.
         :return: The prepared (not yet started) round.
         """
+
+    def pick_opening_tracks(self, first_round: MusicQuizRound, limit: int) -> list[str]:
+        """
+        Return the URIs of random tracks of which one may play under the first question.
+
+        Empty when the first question gets no music of its own.
+
+        :param first_round: The round the first question belongs to.
+        :param limit: Maximum number of tracks to return.
+        """
+        return []
 
     @classmethod
     def serialize_game_config(

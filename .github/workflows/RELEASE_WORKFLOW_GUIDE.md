@@ -44,32 +44,42 @@ RC window: it carries the release candidates and only ever moves by a fast-forwa
    from `rc` and releases exactly the commit of the newest `X.Y.0rcN` tag, then moves
    `stable` to that commit once the release is published. It fails without an `X.Y.0rcN`
    tag, and while `stable` holds commits after its latest stable tag that no release
-   shipped, because moving `stable` would drop them. Commits that only move
-   `ARG BASE_IMAGE_VERSION` in the `Dockerfile` do not count: `X.Y.0` brings its own pin.
+   shipped, because moving `stable` would drop them.
 4. **After `X.Y.0`:** once `stable` has moved, delete `rc` (`git push origin --delete rc`).
    The next RC1 creates it again.
 
 ## Base image rebuilds
 
 The base image (`Dockerfile.base`) brings Python and the Debian packages of every release.
+A change to `Dockerfile.base` itself (a new FFmpeg, shairport-sync, Snapcast or go-librespot
+version, or packages) goes into `dev` as the next minor version, `X.(Y+1).0`, built by hand
+with **Build base image**, and the pin of `dev` moves to it. The weekly refresh only makes
+patch versions, so a stable line only ever receives Python and Debian updates.
+
 **Refresh base images** runs every Sunday at 22:00 UTC, and on a manual dispatch:
 
-1. It reads `ARG BASE_IMAGE_VERSION` from the `Dockerfile` on `dev` and `stable`, and
-   rebuilds a pinned version when its Python is behind the newest
+1. It reads `ARG BASE_IMAGE_VERSION` from the `Dockerfile` on `dev` and on the next stable
+   patch release: its `backport/<next patch>` branch when that exists, otherwise `stable`.
+   It rebuilds a pinned version when its Python is behind the newest
    `python:<.python-version>-slim-trixie` or a Debian package in it has an update.
 2. **Build base image** builds it from the branch that pins it, as the next patch of its
-   `X.Y`. A version both branches pin is built once, from `stable`.
-3. The musicassistant-bot opens a pull request per branch that changes only that pin, and
+   `X.Y`. A version that `dev` and the stable side both pin is built once, from the stable
+   side.
+3. For `dev`, the musicassistant-bot opens a pull request that changes only that pin, and
    closes its previous one. Its tests run on the new base image; once they pass, the
-   auto-merge workflow merges it, into `dev` through the merge queue. On `stable` that
-   workflow runs from `stable`'s own copy.
+   auto-merge workflow merges it through the merge queue.
+4. For `stable`, the musicassistant-bot commits the pin change to `backport/<next patch>`
+   and opens or updates its `[Backport to stable]` pull request. The pin is tested with the
+   other backports there and reaches `stable` with that patch release; nothing goes into
+   `stable` by itself.
 
 `rc` gets no pull request: it takes the pin of `dev` when an RC creates or fast-forwards it.
 
 A base image version is never overwritten: **Build base image** refuses one that exists,
-and only its manual runs move `latest`. To roll back, revert the bump pull request or set
-the pin back to the previous version. `gh workflow disable refresh-base-images.yml` pauses
-the weekly run.
+and only its manual runs move `latest`. To roll back on `dev`, revert the bump pull request
+or set the pin back to the previous version; for `stable`, drop or revert the pin commit on
+the backport branch before the patch release. `gh workflow disable refresh-base-images.yml`
+pauses the weekly run.
 
 ## Publishing sequence
 

@@ -106,6 +106,9 @@ RADIO_BUFFER_SIZE: Final[int] = 15
 # Seconds of audio a live source may be read ahead of playback speed, so jitter on the way to
 # the player does not underrun it at once.
 LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
+# The same for a player that keeps a reserve of its own: next to nothing, as ffmpeg takes 0 for
+# its default of half a second.
+LIVE_SOURCE_NO_INPUT_BURST: Final[float] = 0.001
 
 # Seconds an HLS radio input may read ahead of playback, so a slow playlist reload and
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for

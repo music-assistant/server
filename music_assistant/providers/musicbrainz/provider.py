@@ -250,7 +250,12 @@ class MusicbrainzProvider(MetadataProvider):
         return None
 
     async def resolve_release(
-        self, album: Album, library_track_count: int | None = None, *, aggregate_only: bool = False
+        self,
+        album: Album,
+        library_track_count: int | None = None,
+        *,
+        explicit: bool = False,
+        aggregate_only: bool = False,
     ) -> MusicBrainzRelease | None:
         """
         Identify the exact MusicBrainz release (edition) of an album.
@@ -266,6 +271,9 @@ class MusicbrainzProvider(MetadataProvider):
         :param library_track_count: Number of tracks the album has in the library, to tell
             the editions of a release group apart. Without it an album is never searched
             by name.
+        :param explicit: Whether the album's tracks tell it is explicit. An album that is, by
+            its tracks or its own flag, is never taken for an edition MusicBrainz labels clean
+            on the strength of its release group or name.
         :param aggregate_only: Only read the provider proxy's aggregate and MA's own cache,
             never MusicBrainz itself; a lookup that needs more, or the provider proxy being
             switched off, yields None.
@@ -278,7 +286,9 @@ class MusicbrainzProvider(MetadataProvider):
             async with self.aggregate_answer(
                 MediaType.ALBUM, self.aggregate_evidence(album), aggregate_only=aggregate_only
             ):
-                return await self._identify_release(album, library_track_count)
+                return await self._identify_release(
+                    album, library_track_count, explicit or bool(album.metadata.explicit)
+                )
         except AggregateMissError:
             return None
 
@@ -451,7 +461,7 @@ class MusicbrainzProvider(MetadataProvider):
             yield
 
     async def digital_edition(
-        self, release: MusicBrainzRelease, library_track_count: int
+        self, release: MusicBrainzRelease, library_track_count: int, *, explicit: bool = False
     ) -> MusicBrainzBarcodeRelease | None:
         """
         Return the single official digital edition of a release's group with a track count.
@@ -462,6 +472,7 @@ class MusicbrainzProvider(MetadataProvider):
 
         :param release: The release, with its release group.
         :param library_track_count: Number of tracks the album has in the library.
+        :param explicit: Whether the album is explicit, which rules out the clean editions.
         :return: The edition with its URL relations, or None when the group has no single
             such edition or its releases are not at hand.
         """
@@ -472,7 +483,7 @@ class MusicbrainzProvider(MetadataProvider):
                 releases = await self.browse_releases_by_release_group(release.release_group.id)
         except AggregateMissError:
             return None
-        editions = _official_digital_editions(releases, library_track_count)
+        editions = _official_digital_editions(releases, library_track_count, explicit)
         return editions[0] if len(editions) == 1 else None
 
     @staticmethod
@@ -1343,11 +1354,13 @@ class MusicbrainzProvider(MetadataProvider):
         return None
 
     async def _release_by_release_group(
-        self, release_group_id: str, library_track_count: int | None
+        self, release_group_id: str, library_track_count: int | None, explicit: bool
     ) -> MusicBrainzRelease | None:
         """Return the official digital edition of a release group, if it has exactly one."""
         editions = _official_digital_editions(
-            await self.browse_releases_by_release_group(release_group_id), library_track_count
+            await self.browse_releases_by_release_group(release_group_id),
+            library_track_count,
+            explicit,
         )
         if len(editions) != 1:
             return None
@@ -1355,7 +1368,9 @@ class MusicbrainzProvider(MetadataProvider):
             return await self.get_release_details(editions[0].id)
         return None
 
-    async def _release_by_name(self, album: Album, track_count: int) -> MusicBrainzRelease | None:
+    async def _release_by_name(
+        self, album: Album, track_count: int, explicit: bool
+    ) -> MusicBrainzRelease | None:
         """Return the release a name search finds as the given album, if it is unambiguous."""
         if not album.artists:
             return None
@@ -1372,6 +1387,8 @@ class MusicbrainzProvider(MetadataProvider):
         # different albums by the same name, which a name alone cannot tell apart
         if len({candidate.release_group.id for candidate in candidates}) != 1:
             return None
+        if explicit:
+            candidates = [x for x in candidates if not is_clean_release(x)]
         candidates.sort(key=_edition_rank)
         for candidate in candidates[:MAX_NAME_SEARCH_DETAIL_FETCHES]:
             with suppress(InvalidDataError):
@@ -1446,7 +1463,7 @@ class MusicbrainzProvider(MetadataProvider):
         return None
 
     async def _identify_release(
-        self, album: Album, library_track_count: int | None
+        self, album: Album, library_track_count: int | None, explicit: bool
     ) -> MusicBrainzRelease | None:
         """Identify the exact MusicBrainz release of an album, see :meth:`resolve_release`."""
         if mbid := album.get_external_id(ExternalID.MB_ALBUM):
@@ -1460,9 +1477,11 @@ class MusicbrainzProvider(MetadataProvider):
             if release := await self._release_by_barcode(barcode, album):
                 return release
         if release_group_id := album.get_external_id(ExternalID.MB_RELEASEGROUP):
-            return await self._release_by_release_group(release_group_id, library_track_count)
+            return await self._release_by_release_group(
+                release_group_id, library_track_count, explicit
+            )
         if library_track_count:
-            return await self._release_by_name(album, library_track_count)
+            return await self._release_by_name(album, library_track_count, explicit)
         return None
 
     async def _identify_recording(self, track: Track) -> MusicBrainzRecording | None:
@@ -1587,6 +1606,16 @@ def is_digital_release(release: MusicBrainzBarcodeRelease) -> bool:
     :param release: The release as a barcode search or a release group browse lists it.
     """
     return any(medium.format == "Digital Media" for medium in release.media)
+
+
+def is_clean_release(release: MusicBrainzRelease | MusicBrainzBarcodeRelease) -> bool:
+    """
+    Return whether MusicBrainz labels a release as the clean edition of an album.
+
+    :param release: The release, with its disambiguation.
+    """
+    # "edited" and "censored" are left out, as they mostly describe a tracklist or an artwork
+    return bool(re.search(r"\bclean\b", release.disambiguation or "", re.IGNORECASE))
 
 
 def is_public_catalog_url(url: str) -> bool:
@@ -1721,15 +1750,24 @@ def _edition_rank(release: MusicBrainzBarcodeRelease) -> tuple[bool, bool, bool,
 
 
 def _official_digital_editions(
-    releases: Iterable[MusicBrainzBarcodeRelease], library_track_count: int | None
+    releases: Iterable[MusicBrainzBarcodeRelease],
+    library_track_count: int | None,
+    explicit: bool,
 ) -> list[MusicBrainzBarcodeRelease]:
-    """Return a release group's official digital editions, of the track count if one is given."""
+    """
+    Return a release group's official digital editions that an album can be.
+
+    :param releases: The releases of the group.
+    :param library_track_count: Only return the editions with this many tracks, if given.
+    :param explicit: Whether the album is explicit, which rules out the clean editions.
+    """
     return [
         release
         for release in releases
         if release.status == "Official"
         and is_digital_release(release)
         and (library_track_count is None or _track_count(release) == library_track_count)
+        and not (explicit and is_clean_release(release))
     ]
 
 

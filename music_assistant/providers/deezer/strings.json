@@ -1,8 +1,11 @@
 {
   "config_entries": {
     "arl_token": {
-      "label": "ARL token",
-      "description": "Your Deezer ARL cookie token. When changing these settings later, leave it empty to keep the token you already saved."
+      "label": "ARL token"
+    },
+    "arl_token_saved": {
+      "label": "[%key:provider.deezer::config_entries::arl_token::label%]",
+      "description": "Leave this empty to keep the token you entered before."
     },
     "family_profile": {
       "label": "Deezer profile",
@@ -24,11 +27,16 @@
   },
   "setup_flow": {
     "loading_profiles": {
+      "title": "Checking your account",
       "progress_text": "Loading your Deezer profiles..."
     },
     "profile": {
       "title": "Choose a profile",
       "description": "This ARL belongs to a Deezer Family. Pick the profile this source should use. To use several profiles, add Deezer once for each of them."
+    },
+    "user": {
+      "title": "Enter your Deezer ARL token",
+      "description": "Deezer has no sign-in for other apps, so you copy a token from your browser. You need a paid Deezer plan.\n\n1. Sign in at [deezer.com](https://www.deezer.com).\n\n2. Open the developer tools of your browser and find the cookies of `www.deezer.com`. In Chrome they are under **Application** > **Storage** > **Cookies**, in Firefox under **Storage** > **Cookies**.\n\n3. Copy the value of the cookie `arl` and paste it below."
     }
   },
   "media": {

@@ -194,7 +194,8 @@ class _Household:
         player.connected = True
         player._airplay_rejoin_members = set()
         player.cloud_queue_id = None
-        player.group_queue_id = None
+        player.cloud_queue_path_tag = None
+        player._renders_group_queue = False
         player._stepping_out = False
         player._taken_over_item_id = None
         player._flow_queue_id = None

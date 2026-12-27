@@ -35,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_interface
 from itertools import islice
 from pathlib import Path
 from types import ModuleType, TracebackType
@@ -1378,6 +1378,16 @@ async def get_source_ip_for_target(target_ip: str) -> str:
     return await asyncio.to_thread(_get_source_ip, target_ip)
 
 
+async def is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
+    """
+    Return whether ``target_ip`` lies in the subnet of the local interface address ``local_ip``.
+
+    :param local_ip: An address of this host.
+    :param target_ip: IP address of the device to check.
+    """
+    return await asyncio.to_thread(_is_on_local_subnet, local_ip, target_ip)
+
+
 async def get_ip_pton(ip_string: str) -> bytes:
     """Return socket pton for a local ip."""
     try:
@@ -2484,6 +2494,21 @@ def _on_mac_lookup_done(ip_address: str, lookup: asyncio.Future[str | None]) -> 
     _PENDING_MAC_LOOKUPS.pop(ip_address, None)
     if not lookup.cancelled():
         lookup.exception()
+
+
+def _is_on_local_subnet(local_ip: str, target_ip: str) -> bool:
+    """Return whether the target lies in the subnet of a local interface address (blocking)."""
+    try:
+        target = ip_address(target_ip)
+    except ValueError:
+        return False
+    for adapter in ifaddr.get_adapters():
+        for ip in adapter.ips:
+            # ifaddr returns IPv6 addresses as (address, flowinfo, scope_id) tuples
+            ip_str = ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip
+            if ip_str == local_ip:
+                return target in ip_interface(f"{ip_str}/{ip.network_prefix}").network
+    return False
 
 
 def _get_source_ip(target_ip: str) -> str:

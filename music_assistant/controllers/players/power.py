@@ -477,11 +477,12 @@ class PowerMixin(_PlayerControllerBase):
             # transfers to one of them or their group re-forms without it
             await self.cmd_ungroup(player_id)
 
-        # always stop player at power off
+        # always stop player at power off, by how it plays after the ungroup, which may have
+        # stopped a leader already
         if (
             not powered
             and not player_was_sync_child
-            and player_state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # wait for the stop command to process and prevent race conditions
             async with self.wait_for_player_update(player_id, timeout=5):
@@ -710,6 +711,9 @@ class PowerMixin(_PlayerControllerBase):
                     await asyncio.sleep(0.1)
         self._end_startup(player, called_off=False)
         player.refresh_state()
+        # a group can count on this member again, which need not show in the state of the member
+        for group_player in self._get_player_groups(player):
+            self.trigger_player_update(group_player.player_id)
 
     async def _tell_protocols(self, player: Player, *, power_is_back: bool) -> None:
         """

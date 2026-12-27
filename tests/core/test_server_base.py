@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, patch
 
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import EventType
+from music_assistant_models.enums import CoreState, EventType
 from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.constants import MASS_LOGGER_NAME
@@ -376,3 +376,27 @@ async def test_stop_closes_the_queues_while_tasks_and_timers_still_run(
 
     assert alive_at_queue_close == [True]
     assert listener.cancelled()
+
+
+async def test_stop_goes_on_after_room_correction_fails_to_close(
+    mass: MusicAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An error while room correction closes is logged, and the rest of the shutdown still runs."""
+    queues_close = mass.player_queues.close
+    queues_closed: list[bool] = []
+
+    async def record_queues_close() -> None:
+        queues_closed.append(True)
+        await queues_close()
+
+    with (
+        patch.object(
+            mass.room_correction, "close", side_effect=RuntimeError("room correction broke")
+        ),
+        patch.object(mass.player_queues, "close", record_queues_close),
+    ):
+        await mass.stop()
+
+    assert queues_closed == [True]
+    assert mass.state == CoreState.STOPPED
+    assert "room correction broke" in caplog.text

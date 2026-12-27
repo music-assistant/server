@@ -1719,6 +1719,41 @@ class TestCanGroupWith:
         assert state.active_source == "tv"
         assert state.can_group_with == {"player_2"}
 
+    def test_external_source_keeps_the_protocol_candidates_known(self) -> None:
+        """What the audio protocols can group with stays known while an external source plays."""
+        state, effects = derive_player_state(
+            make_state_inputs(
+                own=_own(active_source="tv", playback_state=PlaybackState.PLAYING),
+                linked=(make_protocol_snapshot("airplay_1"),),
+                protocol_can_group_with={"airplay_3", "airplay_4"},
+                peers={
+                    "airplay_3": _peer("player_3"),
+                    "airplay_4": _peer("player_4", available=False),
+                },
+            )
+        )
+
+        assert state.can_group_with == set()
+        assert effects.protocol_can_group_with == {"player_3"}
+
+    @pytest.mark.parametrize(
+        "values",
+        [{"own": _own(synced_to="leader")}, {"grouping_locked": True}],
+        ids=["synced", "locked"],
+    )
+    def test_no_protocol_candidates_for_a_player_that_can_not_group(
+        self, values: dict[str, Any]
+    ) -> None:
+        """A synced player, or one whose grouping is locked, has no protocol candidates either."""
+        effects = _effects(
+            linked=(make_protocol_snapshot("airplay_1"),),
+            protocol_can_group_with={"player_3"},
+            peers={"leader": _peer("leader"), "player_3": _peer("player_3")},
+            **values,
+        )
+
+        assert effects.protocol_can_group_with == set()
+
     def test_source_ma_plays_itself_keeps_the_protocol_candidates(self) -> None:
         """Another queue or a live audio source is audio MA can send to a protocol group."""
         state = _derive(
@@ -2840,6 +2875,7 @@ class TestEffects:
             fake_pause_ended=False,
             foreign_protocol_id=None,
             clear_active_output=False,
+            protocol_can_group_with=set(),
         )
 
 

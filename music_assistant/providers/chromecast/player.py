@@ -52,7 +52,12 @@ from music_assistant.constants import (
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 
 from .constants import (
     APP_LAUNCH_TIMEOUT,
@@ -186,9 +191,14 @@ class ChromecastPlayer(PlayerProtocol):
         self._attr_device_info.add_identifier(IdentifierType.CAST_UUID, str(self.cast_info.uuid))
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: a receiver pauses, resumes and seeks by asking for a part of a track."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of a receiver in how it wants its audio delivered."""
+        return {
+            # a receiver pauses, resumes and seeks by asking for a part of a track
+            PlaybackQuirk.FETCHES_FILES,
+            # a Nest Hub or Home Mini stops with an error on a file that ends early
+            PlaybackQuirk.REQUIRES_COMPLETE_FILES,
+        }
 
     @property
     def can_seek_in_file(self) -> bool:
@@ -198,11 +208,6 @@ class ChromecastPlayer(PlayerProtocol):
         if self.cast_info.is_audio_group or not is_google_device(self.cast_info):
             return False
         return bool(self.cc.media_controller.status.supports_seek)
-
-    @property
-    def requires_complete_files(self) -> bool:
-        """Return True: a Nest Hub or Home Mini stops with an error on a file that ends early."""
-        return True
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:

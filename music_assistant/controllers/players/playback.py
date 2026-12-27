@@ -35,7 +35,11 @@ from music_assistant_models.errors import (
 from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerOptionValueType  # noqa: TC002
 
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, OUTPUT_PROTOCOL_NATIVE
+from music_assistant.constants import (
+    ATTR_ANNOUNCEMENT_IN_PROGRESS,
+    CONF_PLAY_MEDIA_OVERRIDES_GROUP,
+    OUTPUT_PROTOCOL_NATIVE,
+)
 from music_assistant.controllers.player_queues.constants import SKIP_END_MARGIN
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
@@ -79,7 +83,16 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        async with self._playback_owner_locks(player_id, hold_player=False):
+        async with contextlib.AsyncExitStack() as stack:
+            if active_queue := self.get_active_queue(self._get_player_with_redirect(player_id)):
+                # a step (next, previous) that still starts its item ends here: the stop does not
+                # wait for that item to play
+                stack.enter_context(
+                    self.mass.player_queues._in_place_of_step(active_queue.queue_id)
+                )
+            await stack.enter_async_context(
+                self._playback_owner_locks(player_id, hold_player=False)
+            )
             player = self._get_player_with_redirect(player_id)
             # the player can have joined a group while waiting for the lock
             self.check_player_access(self.get_playback_owner(player).player_id)
@@ -843,7 +856,11 @@ class PlaybackMixin(_PlayerControllerBase):
         # announcement is the exception: it interrupts the player and hands it straight
         # back, so releasing the source would tear down a session that is about to
         # resume — and one that cannot be re-selected once its plugin has let go.
-        if media.media_type not in (MediaType.AUDIO_SOURCE, MediaType.ANNOUNCEMENT):
+        # A member of a universal group gets it as part of the stream of the group.
+        if media.media_type not in (
+            MediaType.AUDIO_SOURCE,
+            MediaType.ANNOUNCEMENT,
+        ) and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             await self._release_audio_source(player_id)
         if player.fake_paused:
             player.end_fake_pause()
@@ -1233,21 +1250,26 @@ class PlaybackMixin(_PlayerControllerBase):
             if current_item.media_item.media_type != MediaType.RADIO:
                 return current_item.media_item
             # if we're playing a radio station, try to resolve the currently playing track
-            if not (
-                (streamdetails := current_item.streamdetails)
-                and (stream_title := streamdetails.stream_title)
-                and " - " in stream_title
-            ):
-                # no stream title available, so we can't resolve the track
-                # this can happen if the radio station does not provide metadata
-                # or there's a commercial break
-                # Possible future improvement could be to actually detect the song with a
-                # shazam-like approach.
+            if not (streamdetails := current_item.streamdetails):
                 return None
-            # send the streamtitle into a global search query
-            search_artist, search_title_title = stream_title.split(" - ", 1)
-            # strip off any additional comments in the title (such as from Radio Paradise)
-            search_title_title = search_title_title.split(" | ")[0].strip()
+            if (stream_title := streamdetails.stream_title) and " - " in stream_title:
+                # send the streamtitle into a global search query
+                search_artist, search_title_title = stream_title.split(" - ", 1)
+                # strip off any additional comments in the title (such as from Radio Paradise)
+                search_title_title = search_title_title.split(" | ")[0].strip()
+            elif (
+                # a song recognised in the station is not part of the stream details
+                (shown := self.mass.streams.audio_analysis.shown_stream_metadata(streamdetails))
+                and shown.artist
+                and shown.title
+            ):
+                # its album is left out of the search, as that may name the station instead
+                search_artist, search_title_title = shown.artist, shown.title
+            else:
+                # no song available, so we can't resolve the track
+                # this can happen if the radio station does not provide metadata
+                # and no song is recognised in it, or there's a commercial break
+                return None
             return await self.mass.music.get_track_by_name(
                 search_title_title, search_artist, library_only=library_only
             )

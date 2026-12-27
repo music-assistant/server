@@ -57,6 +57,7 @@ async def test_leader_hands_session_to_first_player_after_a_visualizer(
     players = {"living": leader, "hue": MagicMock(spec=SendspinVisualizerPlayer)}
     players["badkamer"] = badkamer
     leader.provider.get_protocol.side_effect = lambda player_id, *_a, **_kw: players[player_id]
+    leader.provider.layout_owner.side_effect = leader.provider.get_protocol.side_effect
     leader.provider.multi_channel_player_of.return_value = None
 
     await SendspinPlayer.set_members(leader, player_ids_to_remove=["living"])
@@ -177,6 +178,7 @@ async def _leave_the_group_while_playing(
     leader.api.group.clients = _clients("living", "badkamer")
     players = {"living": leader, "badkamer": member}
     leader.provider.get_protocol.side_effect = lambda player_id, *_a, **_kw: players[player_id]
+    leader.provider.layout_owner.side_effect = leader.provider.get_protocol.side_effect
     leader.provider.multi_channel_player_of.return_value = None
     leader.provider.get_client_session_format = AsyncMock(return_value=None)
     session, push_stream = _session(monkeypatch, leader)

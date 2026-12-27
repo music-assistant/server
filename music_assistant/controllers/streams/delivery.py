@@ -32,7 +32,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_pending,
 )
 from music_assistant.helpers.audio import pcm_container_bit_depth
-from music_assistant.models.player_protocol import Delivery
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
     from music_assistant_models.player_queue import PlayerQueue
@@ -366,7 +366,7 @@ class ItemDelivery:
         # HLS stream lists a short silence for every segment past the end of its audio
         if (
             delivery == Delivery.FILE
-            and player.requires_complete_files
+            and PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
             and (
                 self.streams.audio.fade_into_pending(queue.queue_id, queue_item.queue_item_id)
                 or (

@@ -20,7 +20,11 @@ from typing import TYPE_CHECKING, Final
 from music_assistant_models.enums import ContentType, MediaType
 
 from music_assistant.controllers.streams.constants import ALLOWANCE_RATE, RUN_IN_SECONDS
-from music_assistant.helpers.audio import WAVE_HEADER_SIZE, create_streaming_wave_header
+from music_assistant.helpers.audio import (
+    WAVE_HEADER_SIZE,
+    create_streaming_wave_header,
+    wave_header_size,
+)
 from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
 
 if TYPE_CHECKING:
@@ -162,7 +166,8 @@ def fits_in_file(frames: int, output_format: AudioFormat) -> bool:
     if output_format.content_type != ContentType.WAV:
         return True
     data_size = frames * output_format.channels * (output_format.bit_depth // 8)
-    return data_size <= WAV_MAX_DATA_SIZE
+    # the header of more than two channels is longer, which leaves less room for audio
+    return data_size <= WAV_MAX_DATA_SIZE - (wave_header_size(output_format) - WAVE_HEADER_SIZE)
 
 
 def mp3_frame_count(samples: int) -> int:

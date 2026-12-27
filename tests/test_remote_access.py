@@ -1100,6 +1100,8 @@ class _FakeHttpSession:
         self.dial_kwargs: list[dict[str, Any]] = []
         self.websockets: dict[str, _FakeLocalWS] = {}
         self.requested: list[str] = []
+        # method and keyword arguments of each local request
+        self.request_args: list[tuple[str, dict[str, Any]]] = []
         self.response_body = b""
         self.bodies: dict[str, bytes] = {}
 
@@ -1110,9 +1112,10 @@ class _FakeHttpSession:
         self.websockets[url] = local_ws
         return local_ws
 
-    def request(self, _method: str, url: str, **_kwargs: Any) -> AsyncMock:
+    def request(self, method: str, url: str, **kwargs: Any) -> AsyncMock:
         """Serve this url's entry in ``bodies``, falling back to ``response_body``."""
         self.requested.append(url)
+        self.request_args.append((method, kwargs))
         response = AsyncMock()
         response.status = 200
         response.headers = {"Content-Type": "image/jpeg"}
@@ -1992,10 +1995,14 @@ async def test_remote_access_gateway_looks_up_websocket_routes_on_the_webserver(
     webserver.get_webrtc_channel_route.assert_called_once_with("session-a", "milkdrop_visualizer")
 
 
-def _proxy_request(request_id: str, path: str) -> str:
-    """Build the http-proxy-request message a client sends for a proxied path."""
+def _proxy_request(request_id: str, path: str, **fields: Any) -> str:
+    """
+    Build the http-proxy-request message a client sends for a proxied path.
+
+    :param fields: Message fields to add or override, such as ``method`` or ``body``.
+    """
     return json.dumps(
-        {"type": "http-proxy-request", "id": request_id, "method": "GET", "path": path}
+        {"type": "http-proxy-request", "id": request_id, "method": "GET", "path": path, **fields}
     )
 
 
@@ -2104,6 +2111,78 @@ async def test_http_proxy_channel_reports_a_failed_fetch_on_its_own_channel(
         assert api_channel.sent == []
     finally:
         await gateway._close_session("proxy-error-session")
+
+
+@pytest.mark.parametrize("label", ["http_proxy", "ma-api"])
+async def test_http_proxy_request_body_reaches_the_local_request(
+    cert_pems: tuple[str, str], label: str
+) -> None:
+    """A request body arrives at the local request, on either channel a client proxies over."""
+    http_session = _FakeHttpSession()
+    gateway = _routing_gateway(cert_pems, http_session)
+    _session, pc = _register_routed_session(gateway, "proxy-body-session")
+    channel = _FakeBidiChannel(label=label)
+    pc.offer_channel(channel)
+    request_body = '{"name": "Café"}'.encode()
+    try:
+        channel.feed(
+            _proxy_request(
+                "post-1",
+                "/provider_page/abc/save",
+                method="POST",
+                headers={"Content-Type": "application/json"},
+                body=base64.b64encode(request_body).decode(),
+            )
+        )
+        await _wait_for(lambda: bool(channel.sent))
+
+        assert http_session.requested == ["http://127.0.0.1:8095/provider_page/abc/save"]
+        method, kwargs = http_session.request_args[0]
+        assert method == "POST"
+        assert kwargs.get("data") == request_body
+    finally:
+        await gateway._close_session("proxy-body-session")
+
+
+async def test_http_proxy_request_without_a_body_sends_none(cert_pems: tuple[str, str]) -> None:
+    """A request without a body makes a local request without one."""
+    http_session = _FakeHttpSession()
+    gateway = _routing_gateway(cert_pems, http_session)
+    _session, pc = _register_routed_session(gateway, "proxy-no-body-session")
+    proxy_channel = _FakeBidiChannel(label="http_proxy")
+    pc.offer_channel(proxy_channel)
+    try:
+        proxy_channel.feed(_proxy_request("get-1", "/imageproxy/abc"))
+        await _wait_for(lambda: bool(proxy_channel.sent))
+
+        _method, kwargs = http_session.request_args[0]
+        assert kwargs.get("data") is None
+    finally:
+        await gateway._close_session("proxy-no-body-session")
+
+
+@pytest.mark.parametrize("encoded_body", ["not base64!", "abc", 42])
+async def test_http_proxy_request_with_an_undecodable_body_is_answered_with_400(
+    cert_pems: tuple[str, str], encoded_body: Any
+) -> None:
+    """A body that is not base64 is refused with a 400 and never reaches the local server."""
+    http_session = _FakeHttpSession()
+    gateway = _routing_gateway(cert_pems, http_session)
+    _session, pc = _register_routed_session(gateway, "proxy-bad-body-session")
+    proxy_channel = _FakeBidiChannel(label="http_proxy")
+    pc.offer_channel(proxy_channel)
+    try:
+        proxy_channel.feed(
+            _proxy_request("post-2", "/provider_page/abc/save", method="POST", body=encoded_body)
+        )
+        await _wait_for(lambda: bool(proxy_channel.sent))
+
+        response = json.loads(cast("str", proxy_channel.sent[0]))
+        assert response["id"] == "post-2"
+        assert response["status"] == 400
+        assert http_session.requested == []
+    finally:
+        await gateway._close_session("proxy-bad-body-session")
 
 
 async def test_http_proxy_channel_splits_a_large_body_into_binary_frames(

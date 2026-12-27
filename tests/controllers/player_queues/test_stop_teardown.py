@@ -36,6 +36,7 @@ def _fake_controller() -> MagicMock:
     )
     fake = MagicMock()
     use_queue_id_binding(fake)
+    fake._resolve_queue_id = lambda queue_id: queue_id
     data = PlayerQueueData(queue=cast("PlayerQueue", queue))
     data.session_id = "sess-1"
     fake._queue_data = {"q": data}

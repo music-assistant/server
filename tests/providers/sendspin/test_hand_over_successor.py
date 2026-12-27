@@ -48,9 +48,11 @@ MEMBERS = {
     "virtual_player": _Member(("player@_bridge",), PlayerType.PLAYER, ("sendspin",)),
     "multi_channel": _Member(("player@_bridge",), PlayerType.MULTI_CHANNEL, ("sendspin",)),
     "web_player": _Member(("player@v1", "metadata@v1"), PlayerType.PLAYER, ("sendspin",)),
-    "visualizer": _Member(("visualizer@v1",), PlayerType.VISUALIZER, ()),
-    "display": _Member(("metadata@v1",), PlayerType.DISPLAY, ()),
-    "light": _Member(("color@v1",), PlayerType.LIGHT, ()),
+    "visualizer": _Member(("visualizer@v1",), PlayerType.VISUALIZER, ("sendspin",)),
+    "display": _Member(("metadata@v1",), PlayerType.DISPLAY, ("sendspin",)),
+    "artwork_display": _Member(("artwork@v1",), PlayerType.DISPLAY, ("sendspin",)),
+    "light": _Member(("color@v1",), PlayerType.LIGHT, ("sendspin",)),
+    "controller": _Member(("controller@v1",), PlayerType.CONTROLLER, ("sendspin",)),
 }
 
 
