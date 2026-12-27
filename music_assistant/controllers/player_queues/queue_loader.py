@@ -643,8 +643,6 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             return position
         if not (left_at := media_item.resume_position_timestamp) or not queue_item.userid:
             return position
-        # one rewind per pause: the next pause or stop sets it again
-        media_item.resume_position_timestamp = None
         if not (user := await self.mass.webserver.auth.get_user(queue_item.userid)):
             return position
         max_rewind = user.preferences.get(PREF_REWIND_ON_RESUME)

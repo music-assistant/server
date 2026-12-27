@@ -19,7 +19,7 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues.controller import PlayerQueuesController
-from music_assistant.controllers.player_queues.helpers import rewind_seconds
+from music_assistant.controllers.player_queues.helpers import CompareState, rewind_seconds
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.helpers.datetime import utc
@@ -70,8 +70,24 @@ def _book_item(paused_for: int | None = 3600, speed: float = 1.0) -> QueueItem:
     )
 
 
+def _compare_state(state: PlaybackState, item: QueueItem) -> CompareState:
+    return CompareState(
+        queue_id=QUEUE_ID,
+        state=state,
+        current_item_id=item.queue_item_id,
+        next_item_id=None,
+        current_item=item,
+        elapsed_time=1200,
+        last_playing_elapsed_time=1200,
+        stream_title=None,
+        codec_type=None,
+        output_player_ids=None,
+    )
+
+
 def _controller(item: QueueItem, preferences: dict[str, Any]) -> PlayerQueuesController:
     controller = bare_queue_controller()
+    controller.logger = Mock()
     controller.mass = MagicMock()
     user = User(user_id="user_1", username="u", role=UserRole.USER, preferences=preferences)
     controller.mass.webserver.auth.get_user = AsyncMock(return_value=user)
@@ -106,17 +122,17 @@ def _controller(item: QueueItem, preferences: dict[str, Any]) -> PlayerQueuesCon
         pytest.param(3600, 1.0, {"rewind_on_resume": 2000}, 1, id="start_of_the_book"),
     ],
 )
-async def test_start_at_stored_progress_rewinds_once(
+async def test_start_at_stored_progress_rewinds(
     paused_for: int | None, speed: float, preferences: dict[str, Any], expected: int
 ) -> None:
-    """A start at the stored progress rewinds, a second start without a new pause does not."""
+    """A start at the stored progress rewinds, also if the queue loaded the item before."""
     item = _book_item(paused_for, speed)
     controller = _controller(item, preferences)
 
     first = await controller._get_resume_position(item)
     second = await controller._get_resume_position(item)
 
-    assert (first, second) == (expected, 1000)
+    assert (first, second) == (expected, expected)
 
 
 @pytest.mark.parametrize(
@@ -143,29 +159,31 @@ async def test_resume_of_the_queue_rewinds_unless_it_plays(
     controller.play_index.assert_awaited_once_with(QUEUE_ID, "item_1", expected, False)
 
 
-@pytest.mark.parametrize("is_playing", [True, False])
-def test_only_a_pause_or_stop_starts_a_rewind(is_playing: bool) -> None:
-    """The time to rewind from is set when the book halts, and cleared while it plays."""
+@pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
+def test_only_a_pause_or_stop_starts_a_rewind(state: PlaybackState) -> None:
+    """The time to rewind from is set when the book halts, and cleared once it plays."""
     item = _book_item()
     controller = _controller(item, {})
-    assert isinstance(item.media_item, Audiobook)
+    queue_data = controller._queue_data[QUEUE_ID]
+    queue_data.queue.state = state
+    controller.mark_item_served(QUEUE_ID, item.queue_item_id)
+    halted = state == PlaybackState.PAUSED
 
-    controller._record_play(
-        controller._queue_data[QUEUE_ID].queue,
-        controller._queue_data[QUEUE_ID],
-        item,
-        item.media_item,
-        fully_played=False,
-        seconds_played=1200,
-        is_playing=is_playing,
+    controller._handle_playback_progress_report(
+        queue_data.queue,
+        _compare_state(PlaybackState.PLAYING if halted else PlaybackState.IDLE, item),
+        _compare_state(state, item),
     )
 
+    assert isinstance(item.media_item, Audiobook)
     left_at = item.media_item.resume_position_timestamp
-    if is_playing:
-        assert left_at is None
-    else:
+    if halted:
         assert left_at is not None
         assert utc() - left_at < timedelta(seconds=5)
+    else:
+        assert left_at is None
+    # saved with the queue, so it outlives a restart of the server
+    assert queue_data.items_cache_dirty is halted
 
 
 @pytest.mark.parametrize(("start_item", "start_position"), [("1", None), (None, 600.0)])

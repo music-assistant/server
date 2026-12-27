@@ -1161,6 +1161,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         )
 
         is_playing = is_current_item and queue.state == PlaybackState.PLAYING
+        if is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
+            # one rewind per pause: a stream that restarts from here on is not a resume
+            media_item.resume_position_timestamp = None
 
         if record_play and self.logger.isEnabledFor(VERBOSE_LOG_LEVEL):
             self.logger.debug(
@@ -1359,13 +1362,12 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None,
             )
         )
-        if isinstance(media_item, Audiobook | PodcastEpisode):
-            # only set while it does not play, so a restart mid-play does not count as a pause
-            media_item.resume_position_timestamp = None if is_playing else utc()
-            if not is_playing:
-                # a later pass over the queue resumes from this, not from the enqueue-time bookmark
-                media_item.fully_played = fully_played
-                media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
+        if isinstance(media_item, Audiobook | PodcastEpisode) and not is_playing:
+            # a later pass over the queue resumes from this, not from the enqueue-time bookmark
+            media_item.fully_played = fully_played
+            media_item.resume_position_ms = 0 if fully_played else seconds_played * 1000
+            media_item.resume_position_timestamp = utc()
+            queue_data.items_cache_dirty = True
         if fully_played and not is_playing:
             if credit_album := self._claim_album_credit(queue_data, item_to_report):
                 self.mass.create_task(
