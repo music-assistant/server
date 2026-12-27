@@ -8,10 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import PlaybackState
+from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.media_items import (
     Audiobook,
+    ItemMapping,
     MediaItemChapter,
+    PodcastEpisode,
     ProviderMapping,
     Track,
 )
@@ -68,6 +71,23 @@ def _book_item(paused_for: int | None = 3600, speed: float = 1.0) -> QueueItem:
         userid="user_1",
         extra_attributes={"playback_speed": speed},
     )
+
+
+def _episode_item() -> QueueItem:
+    item = _book_item()
+    item.media_item = PodcastEpisode(
+        item_id="episode_1",
+        provider="abs_1",
+        name="Episode",
+        duration=5000,
+        position=1,
+        podcast=ItemMapping(
+            item_id="podcast_1", provider="abs_1", name="Podcast", media_type=MediaType.PODCAST
+        ),
+        provider_mappings={MAPPING},
+    )
+    item.media_item.resume_position_timestamp = utc() - timedelta(hours=1)
+    return item
 
 
 def _compare_state(state: PlaybackState, item: QueueItem) -> CompareState:
@@ -159,6 +179,37 @@ async def test_resume_of_the_queue_rewinds_unless_it_plays(
     controller.play_index.assert_awaited_once_with(QUEUE_ID, "item_1", expected, False)
 
 
+async def test_a_refused_start_rewinds_only_once() -> None:
+    """A second try after the player refused to start begins at the same position."""
+    controller = _controller(_book_item(), {"rewind_on_resume": 30})
+    controller.mass.players.play_media = AsyncMock(  # type: ignore[method-assign]
+        side_effect=PlayerCommandFailed("refused")
+    )
+    player = controller.mass.players.get_player.return_value  # type: ignore[attr-defined]
+    player.extra_data = {}
+    player.offline_by_power_control = False
+
+    with patch.object(controller, "_load_item") as load_item:
+        for _ in range(2):
+            with pytest.raises(PlayerCommandFailed):
+                await controller.resume(QUEUE_ID, fade_in=False)
+
+    assert [call.kwargs["seek_position"] for call in load_item.await_args_list] == [970, 970]
+
+
+async def test_a_seek_while_paused_does_not_rewind() -> None:
+    """The position picked while paused is where the book resumes, also after a stop."""
+    item = _book_item()
+    controller = _controller(item, {"rewind_on_resume": 30})
+    queue_data = controller._queue_data[QUEUE_ID]
+    queue_data.queue.state = PlaybackState.PAUSED
+
+    await controller._seek_in_file(queue_data.queue, AsyncMock(), 600)
+
+    assert await controller._rewind_on_resume(item, queue_data.queue.resume_pos) == 600
+    assert queue_data.items_cache_dirty
+
+
 async def test_next_book_rewinds_at_the_speed_it_takes_over() -> None:
     """The next book plays at the speed of the current one, which its rewind is scaled by."""
     current, following = _book_item(speed=2.0), _book_item()
@@ -216,6 +267,27 @@ async def test_an_explicit_start_does_not_rewind(
     await resolver._resolve_media_items(book, start_item, start_position=start_position)
 
     assert await controller._get_resume_position(item) == 599
+
+
+@pytest.mark.parametrize(("start_position", "expected"), [(None, 970), (600.0, 599)])
+async def test_an_episode_rewinds_unless_started_at_a_position(
+    start_position: float | None, expected: int
+) -> None:
+    """An episode rewinds from its stored progress, and plays a picked position from there."""
+    item = _episode_item()
+    controller = _controller(item, {"rewind_on_resume": 30})
+    controller.mass.music.get_resume_position = AsyncMock(  # type: ignore[method-assign]
+        return_value=(False, 1000500)
+    )
+    episode = item.media_item
+    assert isinstance(episode, PodcastEpisode)
+    resolver = MediaResolver.__new__(MediaResolver)
+    resolver.logger = Mock()
+    resolver.mass = controller.mass
+
+    await resolver._resolve_media_items(episode, start_position=start_position)
+
+    assert await controller._get_resume_position(item) == expected
 
 
 async def test_music_never_rewinds() -> None:

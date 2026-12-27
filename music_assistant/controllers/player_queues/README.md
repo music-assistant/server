@@ -873,8 +873,9 @@ A user can let their audiobooks and episodes rewind a little when they resume (t
 amount after an hour, without it every longer pause rewinds by the full amount. Both are scaled by
 the playback speed. The pause counts from `resume_position_timestamp` of the media item: the time
 of the stored progress, or of the last pause or stop in the queue. That time is cleared once the
-item plays, so a stream that restarts after an announcement does not rewind, and it is not set for
-an explicit start position or chapter. A player that is still paused plays on without a rewind,
+item starts or plays, so neither a second try after a refused start nor a stream that restarts
+after an announcement rewinds again. A seek while paused clears it too, and it is not set for an
+explicit start position or chapter. A player that is still paused plays on without a rewind,
 which only shows when the pause timeout is raised to over a minute. The stored progress itself
 does not change.
 

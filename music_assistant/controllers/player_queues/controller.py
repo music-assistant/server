@@ -3297,6 +3297,7 @@ class PlayerQueuesController(
         play_start = self.current_play_start(queue.queue_id)
         if queue.state == PlaybackState.PAUSED:
             queue.resume_pos = position
+            self._forget_pause(queue_data, queue.current_item)
         # a seek within the item must not keep its position from before
         self._move_position_in_item(queue_data, position)
         # a seek back in the play is no start of its next play, nor is a report from before it
@@ -3898,6 +3899,17 @@ class PlayerQueuesController(
         self._repin_sleep_timer(queue_id)
         # a seek within the item must not keep its position from before
         self._move_position_in_item(queue_data, int(queue.elapsed_time))
+        self._forget_pause(queue_data, queue_item)
+
+    @staticmethod
+    def _forget_pause(queue_data: PlayerQueueData, queue_item: QueueItem | None) -> None:
+        """Let an audiobook or episode resume at the position just set, without a rewind."""
+        media_item = queue_item.media_item if queue_item else None
+        if not isinstance(media_item, Audiobook | PodcastEpisode):
+            return
+        if media_item.resume_position_timestamp is not None:
+            media_item.resume_position_timestamp = None
+            queue_data.items_cache_dirty = True
 
     async def _only_enqueues_by_default(
         self,
