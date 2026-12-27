@@ -111,6 +111,8 @@ class ChromecastPlayer(PlayerProtocol):
     _playing_own_session: bool = False
     # the stream of a universal group the device was handed last, left once another app has it
     _group_stream: PlayerMedia | None = None
+    # whether the receiver was handed an HLS stream since its playback was last started
+    _handed_hls: bool = False
     # Cast reports the running app accurately, and only a foreign app is listed as source
     _attr_trusts_reported_source = True
     _unsub_queue_time: Callable[[], None] | None = None
@@ -349,7 +351,10 @@ class ChromecastPlayer(PlayerProtocol):
         """Handle PLAY MEDIA on given player."""
         # an app the device is taken back from can still report itself until our app runs
         self._group_stream = None
+        # a new playback gets a url of its own, for the members a group has now
+        self._handed_hls = False
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        self._handed_hls = _is_hls(stream_url)
         queuedata: dict[str, Any] = {
             "type": "LOAD",
             "media": self._create_cc_media_item(media, stream_url),
@@ -383,6 +388,8 @@ class ChromecastPlayer(PlayerProtocol):
         next_item_id = None
         status = self.cc.media_controller.status
         stream_url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        if _is_hls(stream_url):
+            self._handed_hls = True
         # lookup position of current track in cast queue
         cast_current_item_id = getattr(status, "current_item_id", 0)
         cast_queue_items = getattr(status, "items", [])
@@ -1351,6 +1358,10 @@ class ChromecastPlayer(PlayerProtocol):
         # a stereo pair is made of Google's own speakers
         if not self.cast_info.is_audio_group or self.cast_info.is_multichannel_group:
             return plays_flac_as_hls(self.cast_info)
+        # the group asks for every next segment of the stream it plays, also once a speaker of
+        # another brand joined it
+        if self._handed_hls and self._attr_playback_state != PlaybackState.IDLE:
+            return True
         # a group can hold speakers of any brand, and any of them may be the one that fetches
         provider = cast("ChromecastProvider", self.provider)
         members = self.mz_controller.members if self.mz_controller is not None else []

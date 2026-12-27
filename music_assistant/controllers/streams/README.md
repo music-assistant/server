@@ -393,7 +393,7 @@ None of the quirks is a setting, as a user can not tell which ones a player need
 |-------|----------------------|---------|
 | `PlaybackQuirk.FETCHES_FILES` | A track, a podcast episode or an audiobook as a file with its real length | Sonos S1 and S2 speakers, DLNA renderers, MusicCast devices, WiiM devices, Raumfeld rooms, Bluesound players and Cast devices |
 | `Delivery.HLS` in the `PlayableFormat.deliveries` of a codec | A track, a podcast episode or an audiobook in that codec as an HLS stream with its length | For FLAC only: Sonos S2 speakers, Bluesound players and Cast devices |
-| `Delivery.HLS` without `Delivery.STREAM` | Every stream without a length in that codec as a live HLS stream | For FLAC only: Sonos S2 speakers and Cast devices. A Cast device only takes FLAC as HLS when it is one of Google or Samsung, or a group of those; any other gets it as a stream |
+| `Delivery.HLS` without `Delivery.STREAM` | Every stream without a length in that codec as a live HLS stream | For FLAC only: Sonos S2 speakers and Cast devices. A Cast device only takes FLAC as HLS when it is one of Google or Samsung, or a group of those; any other gets it as a stream. A group that was handed an HLS stream keeps HLS while that plays or is paused, whoever joins it |
 | `Delivery.STREAM` | A stream without a length, for what goes out in no other way | Every player, apart from a codec it takes only as HLS |
 | None: the provider calls `get_stream()` | Raw PCM of the same media | AirPlay, Sendspin, Snapcast, the MSX bridge and the universal group |
 | `follows_source_play_times` | The play times of a live source that gives them, and its audio as early as the source can send it (see [Live Sources](#live-sources)) | AirPlay and Sendspin |

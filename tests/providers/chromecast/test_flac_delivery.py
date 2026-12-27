@@ -5,18 +5,21 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.player import PlayerMedia
 from pychromecast.const import CAST_TYPE_AUDIO, CAST_TYPE_GROUP
 
 from music_assistant.constants import CONF_SAMPLE_RATES
 from music_assistant.models.player_protocol import Delivery
+from music_assistant.providers.chromecast.constants import MASS_APP_ID
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 from music_assistant.providers.chromecast.provider import ChromecastProvider
 from tests.providers.chromecast.test_hls import _player
+from tests.providers.chromecast.test_media_status_updates import _media_status
 
 GOOGLE = "Google Inc."
 SAMSUNG = "Samsung"
@@ -25,6 +28,8 @@ LG = "LG Electronics"
 HLS_ONLY = (Delivery.HLS,)
 # no FLAC goes out as a file, so a player that takes files gets it as a stream
 PLAIN = (Delivery.FILE, Delivery.STREAM)
+
+MEDIA = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duration=198)
 
 
 @pytest.mark.parametrize(
@@ -101,6 +106,55 @@ def test_a_group_with_unknown_members_gets_flac_as_a_plain_stream() -> None:
     assert group.deliveries_for(ContentType.FLAC) == PLAIN
 
 
+@pytest.mark.parametrize("change", ["other_brand_joins", "members_not_listed"])
+async def test_a_group_keeps_hls_while_it_plays(change: str) -> None:
+    """The members count again once the group stopped, not while it asks for the next segment."""
+    group = await _playing_group()
+    provider, members = cast("Any", group.provider), cast("Any", group.mz_controller).members
+
+    if change == "other_brand_joins":
+        lg = _player("LG Music Flow H7", CAST_TYPE_AUDIO, LG)
+        provider.browser.devices[lg.cast_info.uuid] = lg.cast_info.to_cast_info()
+        members.append(lg.protocol_id)
+    else:
+        members.clear()
+
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+    group._handle_media_status(_media_status(paused=True))
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+    # between two tracks, and in the next one
+    group._handle_media_status(_media_status())
+    group._handle_media_status(_media_status(playing=True))
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+
+    group._handle_media_status(_media_status())
+    assert group.deliveries_for(ContentType.FLAC) == PLAIN
+
+
+async def test_a_new_playback_on_a_playing_group_counts_its_members_again() -> None:
+    """Other music gets a new url, which a speaker that joined meanwhile can play."""
+    group = await _playing_group()
+    cast("Any", group.mz_controller).members.append(str(uuid4()))
+
+    await group.play_media(MEDIA)
+
+    assert _loaded_url(group).endswith(".flac")
+    assert group.deliveries_for(ContentType.FLAC) == PLAIN
+
+
+async def test_a_group_can_go_to_hls_with_the_next_track() -> None:
+    """A group whose members were not listed at its start keeps HLS from its first HLS track on."""
+    group = await _playing_group(members_listed=False)
+    assert _loaded_url(group).endswith(".flac")
+    members = cast("Any", group.mz_controller).members
+    members += [device.hex for device in cast("Any", group.provider).browser.devices]
+
+    await group.enqueue_next_media(MEDIA)
+    members.clear()
+
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+
+
 def test_a_stereo_pair_gets_flac_as_hls() -> None:
     """A stereo pair, which lists no members, gets FLAC as its speakers do."""
     pair = _player("Google Cast Group", CAST_TYPE_GROUP, GOOGLE)
@@ -112,6 +166,40 @@ def test_a_stereo_pair_gets_flac_as_hls() -> None:
 def test_a_cast_player_needs_short_segments() -> None:
     """A Cast player asks for the segments that a Chromecast Audio has room for."""
     assert _player("Chromecast Audio", CAST_TYPE_AUDIO, GOOGLE).needs_short_hls_segments is True
+
+
+async def _playing_group(members_listed: bool = True) -> ChromecastPlayer:
+    """
+    Return a group of two Google speakers that plays a track it was handed in FLAC.
+
+    :param members_listed: Whether the group listed its members before it started.
+    """
+    group = _group([_player("Speaker", CAST_TYPE_AUDIO, GOOGLE) for _ in range(2)])
+    if not members_listed:
+        cast("Any", group.mz_controller).members.clear()
+    group.cc = MagicMock(app_id=MASS_APP_ID)
+    group._launch_app = AsyncMock()  # type: ignore[method-assign]
+
+    async def _resolve(_protocol_id: str, _media: PlayerMedia) -> str:
+        as_hls = group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+        return "http://mass/single/track.flac" + ("/index.m3u8" if as_hls else "")
+
+    streams = cast("Any", group.provider).mass.streams
+    streams.base_url = "http://mass"
+    streams.resolve_stream_url = _resolve
+    await group.play_media(MEDIA)
+    group._handle_media_status(_media_status(playing=True, content_id=_loaded_url(group)))
+    return group
+
+
+def _loaded_url(player: ChromecastPlayer) -> str:
+    """
+    Return the url a player was last told to load.
+
+    :param player: The player.
+    """
+    load = cast("Any", player.cc).media_controller.send_message.call_args.kwargs["data"]
+    return str(load["media"]["contentId"])
 
 
 def _group(members: list[ChromecastPlayer], with_players: bool = True) -> ChromecastPlayer:
