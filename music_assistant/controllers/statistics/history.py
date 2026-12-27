@@ -35,7 +35,7 @@ from music_assistant.controllers.statistics.queries import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.compare import compare_strings, compare_version
+from music_assistant.helpers.compare import compare_album_name, compare_strings, compare_version
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import visible_music_sources
 from music_assistant.helpers.util import extract_title_artist_credits, parse_title_and_version
@@ -281,6 +281,7 @@ class HistoryMixin(_StatisticsBase):
         listening time, not the actual time heard.
         The import does not update playback progress, library play counts, or last-played
         fields, and does not send play reports to providers.
+        A successful import refreshes the user's seasonal wraps on the next request.
         Provider tracks must come from a candidate search by the current user within the
         last hour. If the candidate has expired, been evicted or the server has restarted,
         search again.
@@ -298,6 +299,7 @@ class HistoryMixin(_StatisticsBase):
             raise InvalidDataError("Track ID must be a library track ID")
         if not math.isfinite(played_at) or played_at <= 0 or played_at > time.time():
             raise InvalidDataError("Play timestamp must be in the past")
+        source_provider = None
         if provider == "library":
             track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
                 track_id, "library"
@@ -305,7 +307,8 @@ class HistoryMixin(_StatisticsBase):
             if track is None:
                 raise MediaNotFoundError(f"Track not found in library: {track_id}")
         else:
-            provider = self.mass.music.resolve_visible_provider(provider, strict=True).instance_id
+            source_provider = self.mass.music.resolve_visible_provider(provider, strict=True)
+            provider = source_provider.instance_id
             cache_key = (user.user_id, provider, track_id)
             cached = self._history_candidates.get(cache_key)
             if cached is None or time.monotonic() - cached[0] >= HISTORY_CANDIDATE_CACHE_TTL:
@@ -314,6 +317,7 @@ class HistoryMixin(_StatisticsBase):
                     "History candidate is unavailable or expired; search again in a smaller batch"
                 )
             track = cached[1]
+        provider_domain = None
         if track.provider == "library":
             provider = "library"
             library_id: str | None = track.item_id
@@ -322,6 +326,19 @@ class HistoryMixin(_StatisticsBase):
                 track.item_id, provider
             )
             library_id = library_track.item_id if library_track is not None else None
+            # Some providers stamp plays with the domain instead of the account. Only
+            # catalogue IDs shared by the service's accounts are safe to match that way.
+            if isinstance(source_provider, MusicProvider) and source_provider.is_streaming_provider:
+                provider_domain = next(
+                    (
+                        mapping.provider_domain
+                        for mapping in track.provider_mappings
+                        if mapping.provider_instance == provider
+                        and mapping.item_id == track.item_id
+                        and not mapping.is_unique
+                    ),
+                    None,
+                )
 
         duration = track.duration if track.duration > 0 else None
         timestamp_match = (
@@ -340,7 +357,7 @@ class HistoryMixin(_StatisticsBase):
             WHERE history.userid = :userid AND history.media_type = :media_type
                 AND {timestamp_match}
                 AND (
-                    (history.provider = :provider AND history.item_id = :item_id)
+                    (history.item_id = :item_id AND history.provider IN (:provider, :provider_domain))
                     OR (history.provider = 'library' AND history.item_id = :library_id)
                     OR EXISTS (
                         SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS mapping
@@ -367,6 +384,7 @@ class HistoryMixin(_StatisticsBase):
             "timestamp": played_at,
             "item_id": track.item_id,
             "provider": provider,
+            "provider_domain": provider_domain,
             "library_id": library_id,
             "name": track.name,
             "artists": serialize_to_json(
@@ -388,6 +406,18 @@ class HistoryMixin(_StatisticsBase):
                 "allow_duplicate": allow_duplicate,
             }
         )
+        # Once the write is queued, finish the commit and cache update even if the caller leaves.
+        return await asyncio.shield(
+            self.mass.create_task(
+                self._write_imported_play(duplicate_query, params, user.user_id),
+                task_name="import_track_play",
+            )
+        )
+
+    async def _write_imported_play(
+        self, duplicate_query: str, params: dict[str, Any], user_id: str
+    ) -> Literal["imported", "possible_duplicate"]:
+        """Commit the import and invalidate the user's wraps when history changes."""
         cursor = await self.mass.music.database.execute(
             f"""
             INSERT INTO {DB_TABLE_PLAY_HISTORY}
@@ -404,6 +434,8 @@ class HistoryMixin(_StatisticsBase):
         finally:
             await cursor.close()
         await self.mass.music.database.commit()
+        if inserted:
+            await self.mass.statistics.invalidate_seasonal_wrap(user_id)
         return "imported" if inserted else "possible_duplicate"
 
     async def _get_default_history_search_providers(self) -> list[str]:
@@ -586,10 +618,7 @@ def _matches_history_candidate(
         compare_strings(title, track_title, strict=True)
         and compare_version(version, track_version)
         and any(compare_strings(artist, credit.name, strict=True) for credit in track.artists)
-        and (
-            not album
-            or (track.album is not None and compare_strings(album, track.album.name, strict=True))
-        )
+        and (not album or (track.album is not None and compare_album_name(album, track.album.name)))
         and (
             not mbid
             or not any(kind == ExternalID.MB_RECORDING for kind, _ in track.external_ids)

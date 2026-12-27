@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import date, datetime, time, timedelta
+from sqlite3 import OperationalError
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.auth import Scope
@@ -19,7 +20,7 @@ from music_assistant_models.statistics import (
 )
 
 from music_assistant.constants import DB_TABLE_PLAY_HISTORY, DB_TABLE_TRACKS
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
 from music_assistant.controllers.statistics.queries import (
     PLAY_SECONDS,
@@ -39,6 +40,8 @@ from music_assistant.helpers.json import json_loads
 if TYPE_CHECKING:
     from zoneinfo import ZoneInfo
 
+    from music_assistant.mass import MusicAssistant
+
 FIRST_WRAP_SEASON = date(2026, 12, 1)
 SEASON_MONTHS = 3
 MIN_WRAP_PLAYS = 50
@@ -49,6 +52,11 @@ WRAP_DECADES = 10
 
 class WrapMixin(RankingsMixin, TimeSeriesMixin):
     """Seasonal wrap of the current user's listening."""
+
+    def __init__(self, mass: MusicAssistant) -> None:
+        """Initialize state for invalidations that still need to reach the cache."""
+        super().__init__(mass)
+        self._pending_wrap_invalidations: dict[str, object] = {}
 
     @api_command("statistics/seasonal_wrap", required_scope=Scope.LIBRARY_READ)
     async def get_seasonal_wrap(self, timezone: str = "UTC") -> SeasonalWrap | None:
@@ -66,10 +74,28 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         season_start = _last_finished_season(utc().astimezone(get_timezone(timezone)).date())
         if season_start < FIRST_WRAP_SEASON:
             return None
+        await self._flush_wrap_invalidation(user.user_id)
         wrap = await self._get_seasonal_wrap(user.user_id, season_start, timezone)
         if wrap is not None:
             await self._refresh_wrap_references(wrap)
         return wrap
+
+    async def invalidate_seasonal_wrap(self, user_id: str) -> None:
+        """Drop all cached wraps for the user after a change to their play history."""
+        self._pending_wrap_invalidations[user_id] = object()
+        try:
+            await self._flush_wrap_invalidation(user_id)
+        except OperationalError:
+            self.logger.exception("Could not invalidate seasonal wrap; will retry on next request")
+
+    async def _flush_wrap_invalidation(self, user_id: str) -> None:
+        """Retry a pending eviction before reading from the cache."""
+        if (pending := self._pending_wrap_invalidations.get(user_id)) is None:
+            return
+        await forget_cached(self._get_seasonal_wrap, user_id)
+        # An overlapping import may have queued a newer eviction while this one ran.
+        if self._pending_wrap_invalidations.get(user_id) is pending:
+            del self._pending_wrap_invalidations[user_id]
 
     # the cache keys on the call arguments, so the user is one of them
     @use_cache()

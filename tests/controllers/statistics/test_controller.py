@@ -735,7 +735,7 @@ async def test_history_candidates_selects_unique_searchable_music_sources(
 
 
 async def test_history_candidates_match_title_version(mass: MusicAssistant) -> None:
-    """An explicitly named remaster matches without substituting a different version."""
+    """Remasters and retail album suffixes match without substituting a different edition."""
     provider = Mock(spec=MusicProvider)
     provider.instance_id = "test-provider"
     provider.supported_features = {ProviderFeature.SEARCH}
@@ -744,7 +744,7 @@ async def test_history_candidates_match_title_version(mass: MusicAssistant) -> N
         item_id="artist", provider="test-provider", media_type=MediaType.ARTIST, name="Artist"
     )
     album = ItemMapping(
-        item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album"
+        item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album - Single"
     )
     tracks = [
         Track(
@@ -779,16 +779,16 @@ async def test_history_candidates_match_title_version(mass: MusicAssistant) -> N
         ),
     ):
         matches = await mass.statistics.search_history_candidates(
-            ["Track - Remastered 2011", "Track", "Track (feat. Alice)"],
-            ["Artist"] * 3,
-            ["Album"] * 3,
-            [""] * 3,
+            ["Track - Remastered 2011", "Track", "Track (feat. Alice)", "Track"],
+            ["Artist"] * 4,
+            ["Album", "Album", "Album", "Album - EP"],
+            [""] * 4,
             ["test-provider"],
         )
     assert [
         [track.item_id for track in match.tracks] if match is not None else None
         for match in matches
-    ] == [["remaster-2011", "inline-2011"], ["original"], ["feat-alice"]]
+    ] == [["remaster-2011", "inline-2011"], ["original"], ["feat-alice"], []]
 
 
 async def test_history_candidates_reports_unloaded_music_source(mass: MusicAssistant) -> None:
@@ -1090,6 +1090,83 @@ async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicA
     assert events[0].artists[0].item_id == artist.item_id
     assert ranking[0].play_count == 3
     assert not await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id})
+
+
+@pytest.mark.parametrize(
+    ("streaming", "unique", "expected_preview", "expected_import"),
+    [
+        (True, None, "possible_duplicate", "possible_duplicate"),
+        (False, None, "would_import", "imported"),
+        (True, True, "would_import", "imported"),
+    ],
+    ids=["shared-catalogue", "local-catalogue", "account-specific-item"],
+)
+async def test_import_detects_domain_history_only_for_shared_catalogue_tracks(
+    mass: MusicAssistant,
+    streaming: bool,
+    unique: bool | None,
+    expected_preview: str,
+    expected_import: str,
+) -> None:
+    """A nearby play under the domain identifies a track only if its ID is account independent."""
+    user = await mass.webserver.auth.create_user("domain-history")
+    provider = Mock(spec=MusicProvider)
+    provider.instance_id = "test-provider"
+    provider.is_streaming_provider = streaming
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    track = Track(
+        item_id="remote-track",
+        provider="test",
+        name="Track",
+        duration=180,
+        provider_mappings={replace(_provider_mapping("remote-track"), is_unique=unique)},
+        artists=UniqueList(
+            [
+                ItemMapping(
+                    item_id="artist", provider="test", media_type=MediaType.ARTIST, name="Artist"
+                )
+            ]
+        ),
+    )
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": track.item_id,
+            "provider": "test",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": track.name,
+            "timestamp": 1_010,
+        },
+    )
+    with (
+        _as_user(user),
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=[track]),
+        ),
+    ):
+        await mass.statistics.search_history_candidates(
+            ["Track"], ["Artist"], [""], [""], ["test-provider"], search_by_title=True
+        )
+        assert (
+            await mass.statistics.import_track_play(track.item_id, 1_000, provider="test-provider")
+            == expected_preview
+        )
+        assert (
+            await mass.statistics.import_track_play(
+                track.item_id, 1_000, dry_run=False, provider="test-provider"
+            )
+            == expected_import
+        )
 
 
 @pytest.mark.parametrize("duration", [0, 180])
