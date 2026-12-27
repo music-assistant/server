@@ -111,10 +111,13 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
     PROVIDER_LOUDNESS_DOMAIN,
     RelatedLoudness,
     RelatedLoudnessBasis,
+    is_same_loudness,
+    stereo_mix_loudness,
 )
 from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
@@ -231,7 +234,6 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     get_fold_scale,
-    get_stereo_mix_offset,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -4496,11 +4498,11 @@ class StreamsAudio:
                 if streamdetails.target_loudness is not None
                 else 0.0
             )
-            level_offset -= await self._provider_loudness_offset(streamdetails)
-            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness_album) + level_offset
-            elif streamdetails.loudness is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness) + level_offset
+            loudness, loudness_album = await self._get_stereo_mix_loudness(streamdetails)
+            if streamdetails.prefer_album_loudness and loudness_album is not None:
+                gain_correct = target_loudness - float(loudness_album) + level_offset
+            elif loudness is not None:
+                gain_correct = target_loudness - float(loudness) + level_offset
             else:
                 gain_correct = 0.0
             gain_correct = round(gain_correct, 2)
@@ -4725,13 +4727,11 @@ class StreamsAudio:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if (
             streamdetails.prefer_album_loudness
-            and streamdetails.loudness is not None
             and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
+            and (own_loudness := (await self._get_stereo_mix_loudness(streamdetails))[0])
+            is not None
         ):
             # the item's own value tells more about its album than music outside of it
-            own_loudness = streamdetails.loudness + await self._provider_loudness_offset(
-                streamdetails
-            )
             related = RelatedLoudness(own_loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
@@ -4768,32 +4768,31 @@ class StreamsAudio:
             self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
             return None
 
-    async def _provider_loudness_offset(self, streamdetails: StreamDetails) -> float:
-        """
-        Return the offset in dB from the loudness of an item to that of its stereo mix.
-
-        A loudness its provider supplied is that of the audio in its own layout, a measured
-        one is that of the stereo mix already.
-
-        :param streamdetails: The stream details of the item.
-        """
+    async def _get_stereo_mix_loudness(
+        self, streamdetails: StreamDetails
+    ) -> tuple[float | None, float | None]:
+        """Return the loudness of the stereo mix of an item and of its album, in LUFS."""
+        loudness, loudness_album = streamdetails.loudness, streamdetails.loudness_album
         channels = arriving_audio_format(streamdetails).channels
-        if channels <= 2 or streamdetails.loudness is None:
-            return 0.0
-        provided = await self.mass.streams.audio_analysis.get_audio_analysis(
+        if channels <= 2:
+            return loudness, loudness_album
+        get_stored = partial(
+            self.mass.streams.audio_analysis.get_audio_analysis,
             streamdetails.item_id,
             streamdetails.provider,
             media_type=streamdetails.media_type,
-            priority=(PROVIDER_LOUDNESS_DOMAIN,),
         )
-        # the stream details can hold a measurement from before the provider supplied a value
-        if (
-            provided is None
-            or provided.loudness_integrated is None
-            or round(provided.loudness_integrated, 2) != round(streamdetails.loudness, 2)
-        ):
-            return 0.0
-        return get_stereo_mix_offset(channels)
+        if (provided := await get_stored(priority=(PROVIDER_LOUDNESS_DOMAIN,))) is None:
+            return loudness, loudness_album
+        # the stream details can also hold a measurement, or an album value that comes from the
+        # tracks: those are of the stereo mix already
+        if is_same_loudness(loudness, provided.loudness_integrated):
+            stored = await get_stored(priority=(LOUDNESS_ANALYSIS_DOMAIN,))
+            measured = stored.loudness_integrated if stored is not None else None
+            loudness = stereo_mix_loudness(loudness, measured, channels)
+        if is_same_loudness(loudness_album, provided.loudness_album):
+            loudness_album = stereo_mix_loudness(loudness_album, None, channels)
+        return loudness, loudness_album
 
     def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
         """Return the configured fixed gain in dB for the media type of a stream."""

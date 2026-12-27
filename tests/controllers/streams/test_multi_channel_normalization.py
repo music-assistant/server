@@ -13,8 +13,9 @@ from music_assistant_models.enums import (
     MediaType,
     VolumeNormalizationMode,
 )
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, ItemMapping, ProviderMapping, Track
 from music_assistant_models.player import PlayerMedia
+from music_assistant_models.queue_item import QueueItemOrigin
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
@@ -23,6 +24,7 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
     CONF_VOLUME_NORMALIZATION_TRACKS,
 )
+from music_assistant.controllers.streams.audio_analysis import LOUDNESS_ANALYSIS_DOMAIN
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo
 from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
@@ -146,6 +148,38 @@ async def _supply(
     await mass.streams.audio_analysis.set_track_loudness(
         item.streamdetails.item_id, item.streamdetails.provider, loudness, loudness_album
     )
+
+
+async def _measure(mass: MusicAssistant, item: QueueItem, loudness: float) -> None:
+    """Store a loudness of an item as measured of its stereo mix."""
+    assert item.streamdetails is not None
+    await mass.streams.audio_analysis.set_audio_analysis(
+        item.streamdetails.item_id,
+        item.streamdetails.provider,
+        LOUDNESS_ANALYSIS_DOMAIN,
+        AudioAnalysisData(loudness_integrated=loudness),
+    )
+
+
+def _play_from(item: QueueItem, album: ItemMapping) -> None:
+    """Make an item a library track that plays from an album."""
+    details = item.streamdetails
+    assert details is not None
+    item.media_item = Track(
+        item_id=item.name,
+        provider="library",
+        name=item.name,
+        duration=2,
+        provider_mappings={
+            ProviderMapping(
+                item_id=details.item_id,
+                provider_domain=details.provider,
+                provider_instance=details.provider,
+                audio_format=details.audio_format,
+            )
+        },
+    )
+    item.origin = QueueItemOrigin(container=album)
 
 
 async def _pull(mass: MusicAssistant, item: QueueItem) -> tuple[bytes, AudioFormat]:
@@ -417,6 +451,64 @@ async def test_an_album_track_plays_at_the_loudness_of_the_provider(
     audio = await fetch_stream(mass, "single", item, wide_player, 6)
 
     assert _front_gain(*audio) == pytest.approx(TARGET_LOUDNESS + 2.0, abs=0.1)
+
+
+@pytest.mark.parametrize("stream_channels", [6, 2])
+@pytest.mark.parametrize("channels", [6, 8])
+async def test_an_album_of_mixed_values_keeps_its_balance(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    channels: int,
+    stream_channels: int,
+) -> None:
+    """Tracks with a value of the provider and measured ones of an album play at one gain."""
+    _play_in(mass, wide_player, stream_channels)
+    mass.config.set_raw_core_config_value(
+        "streams", CONF_VOLUME_NORMALIZATION_TRACKS, VolumeNormalizationMode.FALLBACK_DYNAMIC
+    )
+    paths = [tmp_path / name for name in ("tagged.flac", "measured.flac")]
+    items = await load_files(
+        mass, wide_player, [(path, write_tones(path, channels, 2), 2) for path in paths]
+    )
+    album = ItemMapping(
+        media_type=MediaType.ALBUM, item_id="album", provider="library", name="Album"
+    )
+    for item in items:
+        _play_from(item, album)
+    await _supply(mass, monkeypatch, items[0], -8.0 - get_stereo_mix_offset(channels))
+    await _measure(mass, items[1], -8.0)
+
+    gains = []
+    for item in items:
+        _normalize(item, None, album=True)
+        gains.append(
+            _front_gain(*await fetch_stream(mass, "single", item, wide_player, stream_channels))
+        )
+
+    folded = get_stereo_mix_offset(channels)
+    assert gains == pytest.approx([TARGET_LOUDNESS + 8.0 + folded] * 2, abs=0.1)
+
+
+@pytest.mark.parametrize("stream_channels", [6, 2])
+async def test_a_value_of_the_provider_equal_to_the_measurement_is_of_the_stereo_mix(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stream_channels: int,
+) -> None:
+    """A tag that holds the measured loudness itself plays as the measurement does."""
+    _play_in(mass, wide_player, stream_channels)
+    item = await _load(mass, wide_player, tmp_path, 6)
+    # the value as it is read back from a tag of "-9.66 dB"
+    await _supply(mass, monkeypatch, item, -18 - -9.66)
+    await _measure(mass, item, -8.34)
+
+    audio = await fetch_stream(mass, "single", item, wide_player, stream_channels)
+
+    assert _front_gain(*audio) == pytest.approx(TARGET_LOUDNESS + 8.34 + OFFSET_5_1, abs=0.1)
 
 
 async def test_a_measurement_stays_one_after_the_provider_supplied_a_value(
