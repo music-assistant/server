@@ -141,6 +141,11 @@ _SEEK_CONFIRM_TIMEOUT_S: Final[float] = 15.0
 _SEEK_RETRY_INTERVAL_S: Final[float] = 0.5
 # how close to its target a position report has to come to confirm a seek
 _SEEK_CONFIRM_GRACE_MS: Final[int] = 3000
+# an engine playing no further than this into its item started at its beginning
+_ITEM_START_GRACE_MS: Final[int] = 1000
+# How long an engine on its item is given to report where it plays. The audio meanwhile
+# has to fit the cushion (_RUN_CUSHION_S).
+_START_POSITION_TIMEOUT_S: Final[float] = 5.0
 # how long the capture is given to run empty before a seek
 _DRAIN_TIMEOUT_S: Final[float] = 5.0
 # a capture FIFO this long without new audio has drained
@@ -782,6 +787,8 @@ class _SingleTrackRun:
         self._seeking = bool(seek_position_ms)
         self._seek_target_ms: int | None = None
         self._seek_landed = asyncio.Event()
+        # where the engine was in the item when it first reported playing it
+        self._start_position_ms: int | None = None
         if streamdetails is not None:
             self._bind(streamdetails)
 
@@ -890,6 +897,8 @@ class _SingleTrackRun:
         await self._await_playback_started(proc)
         if self._seeking:
             await self._seek(client, self._delivery.seek_target_ms)
+        elif self.spotify_uri.startswith("spotify:episode:"):
+            await self._ensure_played_from_start(client)
 
     async def stream(self) -> AsyncGenerator[bytes]:
         """Yield the run's PCM audio, ending where the engine ended the item."""
@@ -1181,6 +1190,47 @@ class _SingleTrackRun:
             self._raise_startup_error("did not start playing in time")
         if self._error or not self._started.is_set():
             await self._raise_failed_start(proc, "stopped before it started playing")
+
+    async def _ensure_played_from_start(self, client: SoloistClient) -> None:
+        """Take the engine back to the start of its item when it began further in."""
+        # Spotify keeps a resume point for episodes (audiobook chapters included), and the
+        # engine starts there by itself. Only a playing report tells: while it still loads,
+        # the engine can report 0 and then play from further in. No stream takes the audio
+        # before the start is over, so it waits in the cushion and is kept if it is right.
+        if await self._played_from_start():
+            return
+        still_loading = self._start_position_ms is None
+        await self._seek_to_start(client)
+        # an engine that still loads can report 0 without having taken the seek
+        if still_loading and await self._played_from_start() is False:
+            await self._seek_to_start(client)
+
+    async def _played_from_start(self) -> bool | None:
+        """Return whether the engine began at the start of its item, None if it does not tell."""
+        with suppress(TimeoutError):
+            async with asyncio.timeout(_START_POSITION_TIMEOUT_S):
+                while self._start_position_ms is None and self._engine_alive():
+                    await asyncio.sleep(_CONNECT_POLL_S)
+        if self._error:
+            self._raise_startup_error("stopped before it started playing")
+        if not self._engine_alive():
+            # there is nothing to move, its stream reports how it ended
+            return True
+        if self._start_position_ms is None:
+            return None
+        return self._start_position_ms <= _ITEM_START_GRACE_MS
+
+    async def _seek_to_start(self, client: SoloistClient) -> None:
+        """Drop what the engine played of its item so far and play it from its start."""
+        self.logger.debug(
+            "Spotify started %s at %s ms, moving it to its start",
+            self.spotify_uri,
+            self._start_position_ms,
+        )
+        self._seeking = True
+        self._delivery = _Delivery(0)
+        self._first_audio_at = None
+        await self._seek(client, 0)
 
     async def _raise_failed_start(self, proc: AsyncProcess, detail: str) -> NoReturn:
         """Raise the most specific failure for a start that ended early, the engine's own included."""
@@ -1737,7 +1787,13 @@ class _SingleTrackRun:
         )
 
     def _observe_position(self, position_ms: int) -> None:
-        """Confirm an armed seek once the engine reports at its target."""
+        """Record where the engine started, and confirm an armed seek once it is at its target."""
+        if (
+            self._start_position_ms is None
+            and self._started.is_set()
+            and self._engine_status == "playing"
+        ):
+            self._start_position_ms = position_ms
         if (
             self._seek_target_ms is not None
             and abs(position_ms - self._seek_target_ms) <= _SEEK_CONFIRM_GRACE_MS
