@@ -600,7 +600,7 @@ provider that is not there when passkeys do not work on the External URL, over a
 than a direct one, for purpose `link` and for `redirect_target: "app"`.
 
 The page gets its options from `auth/passkey/login/options` and posts the answer of the browser with
-the state. The server verifies it as `auth/passkey/login/verify` does, but throttles failed tries per
+the state in the address. The server verifies it as `auth/passkey/login/verify` does, but throttles failed tries per
 pending sign-in instead of per connection, as visitors behind one reverse proxy share an address. It
 answers the post as it answers `/auth/callback` after an identity provider, by the same code. Here a
 one-time code holds the user, as there is no identity to resolve; `auth/exchange` still refuses a

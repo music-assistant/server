@@ -53,6 +53,7 @@ EXPIRED = "This sign-in has expired or was already used"
 REFUSED = "does not belong to an account on this server"
 
 THROTTLED = "Too many failed attempts"
+MAX_FORM_SIZE = 64 * 1024
 
 type Browser = TestClient[web.Request, web.Application]
 
@@ -95,7 +96,7 @@ async def browser(auth_manager: AuthenticationManager) -> AsyncGenerator[Browser
     webserver.mass.translations = AsyncMock()
     command: Any = auth_manager.start_passkey_sign_in
     webserver.mass.register_api_command(command.api_cmd, command, authenticated=False)
-    app = web.Application()
+    app = web.Application(client_max_size=MAX_FORM_SIZE)
     app.router.add_get("/auth/authorize", webserver._handle_auth_authorize)
     app.router.add_get("/auth/callback", webserver._handle_auth_callback)
     app.router.add_get("/auth/passkey", webserver._handle_passkey_page)
@@ -176,7 +177,8 @@ async def _post(browser: Browser, state: str, challenge_id: str, credential: str
     """
     response = await browser.post(
         "/auth/passkey",
-        data={"state": state, "challenge_id": challenge_id, "credential": credential},
+        params={"state": state},
+        data={"challenge_id": challenge_id, "credential": credential},
         allow_redirects=False,
     )
     await response.read()
@@ -306,6 +308,7 @@ async def test_the_page_names_the_address_to_open(
     page = await (await browser.get("/auth/passkey", params={"state": started["state"]})).text()
 
     assert f'window.location.origin !== "{ORIGIN}"' in page
+    assert f'action="passkey?state={started["state"]}"' in page
     link = re.search(r'id="openAddress"[^>]* href="([^"]+)">Open ([^<]+)<', page)
     assert link is not None
     assert html.unescape(link[1]) == started["authorization_url"]
@@ -346,6 +349,55 @@ async def test_an_unreadable_answer_shows_the_page_again(
     assert answer.status == 400
     assert REFUSED in await answer.text()
     assert auth_manager.get_passkey_page_sign_in(started["state"]) is not None
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        (b"credential=\xff", "application/x-www-form-urlencoded"),
+        (b"credential=x", "application/x-www-form-urlencoded; charset=unknown"),
+        (b"x", "multipart/form-data"),
+        (b"x", "multipart/form-data; boundary=y"),
+    ],
+)
+async def test_a_malformed_form_is_an_unreadable_answer(
+    auth_manager: AuthenticationManager,
+    browser: Browser,
+    caplog: pytest.LogCaptureFixture,
+    body: bytes,
+    content_type: str,
+) -> None:
+    """
+    The page is shown again while the sign-in is open, and nothing is logged as an error.
+
+    :param body: The body of the post.
+    :param content_type: Its content type.
+    """
+    started = await _start(auth_manager)
+
+    for state, reason in ((started["state"], REFUSED), ("unknown", EXPIRED)):
+        answer = await browser.post(
+            "/auth/passkey",
+            params={"state": state},
+            data=body,
+            headers={"Content-Type": content_type},
+        )
+        assert answer.status == 400
+        assert reason in await answer.text()
+
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+async def test_a_form_that_is_too_large_is_refused_as_such(
+    auth_manager: AuthenticationManager, browser: Browser, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The HTTP errors of the web server itself keep their status."""
+    started = await _start(auth_manager)
+
+    answer = await _post(browser, started["state"], "x", "x" * (MAX_FORM_SIZE + 1))
+
+    assert answer.status == 413
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 async def test_failed_tries_on_the_page_are_throttled(

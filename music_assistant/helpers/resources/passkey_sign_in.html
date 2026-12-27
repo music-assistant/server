@@ -18,8 +18,7 @@
         <button type="button" class="btn btn-primary" id="signIn">Use a passkey</button>
         <a class="btn btn-secondary" href="{CANCEL_URL}">Cancel</a>
         <p id="error" class="error consent-error{ERROR_CLASS}" role="alert">{ERROR}</p>
-        <form id="answer" method="post" action="passkey">
-            <input type="hidden" name="state" value="{STATE}">
+        <form id="answer" method="post" action="passkey?state={STATE}">
             <input type="hidden" name="challenge_id">
             <input type="hidden" name="credential">
         </form>
