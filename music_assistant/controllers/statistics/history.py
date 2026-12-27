@@ -290,7 +290,7 @@ class HistoryMixin(_StatisticsBase):
         :param played_at: The play timestamp in Unix seconds.
         :param dry_run: Preview without changing history; defaults to True.
         :param allow_duplicate: Import a possible duplicate after explicit user approval.
-        :param provider: Provider instance or domain, or ``library`` for a library track.
+        :param provider: Exact provider instance ID, or ``library`` for a library track.
         """
         user = get_current_user()
         if user is None:

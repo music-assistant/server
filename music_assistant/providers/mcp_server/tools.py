@@ -264,8 +264,10 @@ async def search_history_candidates(
 
     Results follow the input order. Each result contains compact tracks, or is null when no
     candidate was found in incomplete results. Candidate lists may be incomplete, and a single
-    candidate is not proof of identity. For imports, use a provider mapping whose item_id
-    matches the track's item_id. Candidates are temporary; search again if one is unavailable.
+    candidate is not proof of identity. For imports, use the provider_instance from a
+    provider mapping whose item_id matches the track's item_id, not the track's provider
+    field, which may be a service domain. Candidates are temporary; search again if
+    one is unavailable.
     Unmatched tracks may be searched by artist and title when an artist search may be truncated.
     By default, at most one visible account per streaming service is searched.
 
@@ -312,7 +314,8 @@ async def import_track_play(
     :param played_at: The play time in Unix seconds.
     :param dry_run: Preview without changing history; defaults to True.
     :param allow_duplicate: Import a possible duplicate after explicit user approval.
-    :param provider: Provider instance or domain, or ``library`` for a library track.
+    :param provider: Exact provider instance ID from the matching provider mapping, or
+        ``library`` for a library track.
     """
     return {
         "status": await mass.statistics.import_track_play(
