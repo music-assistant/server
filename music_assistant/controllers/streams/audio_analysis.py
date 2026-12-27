@@ -1152,6 +1152,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         Persists the values under the virtual provider_loudness AA domain; during
         playback they take precedence over the builtin loudness measurement.
 
+        The values are the loudness of the audio as the source carries it: that of a 5.1 or
+        7.1 track in its own layout, not of its stereo mix.
+
         :param item_id: Provider-native item ID.
         :param provider_instance_id_or_domain: Music provider instance ID or domain.
         :param loudness: Integrated track loudness in LUFS.

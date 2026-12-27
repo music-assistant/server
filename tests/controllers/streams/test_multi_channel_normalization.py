@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple
+from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import (
@@ -24,6 +25,10 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo
+from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
+from music_assistant.helpers.tags import async_parse_tags
+from music_assistant.models.audio_analysis import AudioAnalysisData
+from music_assistant.providers.loudness_analysis.provider import LoudnessAnalysisProvider
 from tests.controllers.streams.multi_channel_rig import (
     LEVEL,
     RATE,
@@ -31,6 +36,7 @@ from tests.controllers.streams.multi_channel_rig import (
     TONES,
     channel_tones,
     fetch_stream,
+    file_details,
     load_files,
     write_tones,
 )
@@ -122,6 +128,43 @@ def _normalize(item: QueueItem, loudness: float | None, album: bool = False) -> 
         item.streamdetails.loudness_album = loudness
     else:
         item.streamdetails.loudness = loudness
+
+
+async def _supply(
+    mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    item: QueueItem,
+    loudness: float,
+    loudness_album: float | None = None,
+) -> None:
+    """Store a loudness of an item as its music provider supplies it."""
+    # the files of the rig are of no music provider, which alone has a key in the store
+    monkeypatch.setattr(
+        mass.streams.audio_analysis, "_analysis_provider_key", lambda provider: provider
+    )
+    assert item.streamdetails is not None
+    await mass.streams.audio_analysis.set_track_loudness(
+        item.streamdetails.item_id, item.streamdetails.provider, loudness, loudness_album
+    )
+
+
+async def _pull(mass: MusicAssistant, item: QueueItem) -> tuple[bytes, AudioFormat]:
+    """Return the stereo mix a protocol makes of the 5.1 stream it pulls of an item."""
+    wide, stereo = (
+        AudioFormat(
+            content_type=ContentType.PCM_F32LE, sample_rate=RATE, bit_depth=32, channels=channels
+        )
+        for channels in (6, 2)
+    )
+    media = PlayerMedia(
+        uri=item.uri,
+        media_type=MediaType.TRACK,
+        source_id=item.queue_id,
+        queue_item_id=item.queue_item_id,
+        queue_session_id=SESSION_ID,
+    )
+    pulled = b"".join([chunk async for chunk in mass.streams.get_stream(media, wide, PLAYER_ID)])
+    return fold_pcm_to_stereo(pulled, wide), stereo
 
 
 def _front_gain(pcm: bytes, pcm_format: AudioFormat) -> float:
@@ -307,22 +350,110 @@ async def test_a_pulled_stream_folds_to_the_level_of_the_stereo_mix(
         loudness=-8.0,
     )
     monkeypatch.setattr(type(wide_player), "pull_channel_count", lambda _self, _source: 6)
-    wide = AudioFormat(
-        content_type=ContentType.PCM_F32LE, sample_rate=RATE, bit_depth=32, channels=6
-    )
-    stereo = AudioFormat(
-        content_type=ContentType.PCM_F32LE, sample_rate=RATE, bit_depth=32, channels=2
-    )
-    media = PlayerMedia(
-        uri=item.uri,
-        media_type=MediaType.TRACK,
-        source_id=item.queue_id,
-        queue_item_id=item.queue_item_id,
-        queue_session_id=SESSION_ID,
+
+    assert _front_gain(*await _pull(mass, item)) == pytest.approx(-6.0 + OFFSET_5_1, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("source_channels", "stream_channels", "gain"),
+    [
+        pytest.param(6, 6, -6.0, id="5.1"),
+        pytest.param(6, 2, -6.0 - OFFSET_5_1, id="5.1 in stereo"),
+        pytest.param(8, 8, -6.0, id="7.1"),
+        pytest.param(8, 6, -6.0 - OFFSET_7_1 + OFFSET_7_1_IN_5_1, id="7.1 in 5.1"),
+        pytest.param(8, 2, -6.0 - OFFSET_7_1, id="7.1 in stereo"),
+        pytest.param(2, 6, -6.0, id="stereo in 5.1"),
+    ],
+)
+async def test_a_loudness_of_the_provider_is_that_of_the_layout(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_channels: int,
+    stream_channels: int,
+    gain: float,
+) -> None:
+    """A fold on the way does not change the level of an item its provider gives a loudness."""
+    _play_in(mass, wide_player, stream_channels)
+    item = await _load(mass, wide_player, tmp_path, source_channels)
+    await _supply(mass, monkeypatch, item, -8.0)
+
+    audio = await fetch_stream(mass, "single", item, wide_player, stream_channels)
+
+    assert _front_gain(*audio) == pytest.approx(TARGET_LOUDNESS + 8.0, abs=0.1)
+    assert item.streamdetails is not None
+    assert item.streamdetails.volume_normalization_gain_correct == pytest.approx(gain, abs=0.01)
+
+
+async def test_a_pulled_stream_folds_to_the_loudness_of_the_provider(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The stereo mix of a pulled 5.1 stream is at target with a value of the provider too."""
+    _play_in(mass, wide_player, 6)
+    item = await _load(mass, wide_player, tmp_path, 6)
+    await _supply(mass, monkeypatch, item, -8.0)
+    monkeypatch.setattr(type(wide_player), "pull_channel_count", lambda _self, _source: 6)
+
+    assert _front_gain(*await _pull(mass, item)) == pytest.approx(-6.0, abs=0.1)
+
+
+@pytest.mark.parametrize("loudness_album", [-2.0, None], ids=["album value", "own value"])
+async def test_an_album_track_plays_at_the_loudness_of_the_provider(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    loudness_album: float | None,
+) -> None:
+    """The album value of a provider is that of the layout, as is a track value that stands in."""
+    _play_in(mass, wide_player, 6)
+    item = await _load(mass, wide_player, tmp_path, 6, album=True)
+    await _supply(mass, monkeypatch, item, -4.0 if loudness_album else -2.0, loudness_album)
+
+    audio = await fetch_stream(mass, "single", item, wide_player, 6)
+
+    assert _front_gain(*audio) == pytest.approx(TARGET_LOUDNESS + 2.0, abs=0.1)
+
+
+async def test_a_measurement_stays_one_after_the_provider_supplied_a_value(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An item that plays again on its measured loudness keeps its level."""
+    _play_in(mass, wide_player, 6)
+    item = await _load(mass, wide_player, tmp_path, 6, loudness=-8.0)
+    await _supply(mass, monkeypatch, item, -8.0 - OFFSET_5_1)
+
+    audio = await fetch_stream(mass, "single", item, wide_player, 6)
+
+    assert _front_gain(*audio) == pytest.approx(-6.0 + OFFSET_5_1, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("channels", "tagged"), [(2, -20.0), (6, -20.0 - OFFSET_5_1), (8, -20.0 - OFFSET_7_1)]
+)
+async def test_a_written_tag_holds_the_loudness_of_the_layout(
+    tmp_path: Path, channels: int, tagged: float
+) -> None:
+    """The loudness of a written ReplayGain tag reads back as the measurement it came from."""
+    path = tmp_path / "item.flac"
+    details = file_details(path, write_tones(path, channels))
+    config = MagicMock(instance_id="loudness_analysis_test", values={})
+    # the log level is read as a string, the setting that writes tags as a truth value
+    config.get_value.return_value = "GLOBAL"
+    provider = LoudnessAnalysisProvider(
+        MagicMock(), MagicMock(domain="loudness_analysis"), config, set()
     )
 
-    pulled = b"".join([chunk async for chunk in mass.streams.get_stream(media, wide, PLAYER_ID)])
+    await provider.post_analysis(details, AudioAnalysisData(loudness_integrated=-20.0))
 
-    assert _front_gain(fold_pcm_to_stereo(pulled, wide), stereo) == pytest.approx(
-        -6.0 + OFFSET_5_1, abs=0.1
-    )
+    loudness = (await async_parse_tags(str(path))).track_loudness
+    assert loudness is not None
+    assert loudness == pytest.approx(tagged, abs=0.001)
+    assert loudness + get_stereo_mix_offset(channels) == pytest.approx(-20.0, abs=0.001)

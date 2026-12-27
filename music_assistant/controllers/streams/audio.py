@@ -112,6 +112,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
     LOUDNESS_PROVIDER_PRIORITY,
+    PROVIDER_LOUDNESS_DOMAIN,
     RelatedLoudness,
     RelatedLoudnessBasis,
 )
@@ -230,6 +231,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     get_fold_scale,
+    get_stereo_mix_offset,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -4494,6 +4496,7 @@ class StreamsAudio:
                 if streamdetails.target_loudness is not None
                 else 0.0
             )
+            level_offset -= await self._provider_loudness_offset(streamdetails)
             if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
                 gain_correct = target_loudness - float(streamdetails.loudness_album) + level_offset
             elif streamdetails.loudness is not None:
@@ -4726,7 +4729,10 @@ class StreamsAudio:
             and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
         ):
             # the item's own value tells more about its album than music outside of it
-            related = RelatedLoudness(streamdetails.loudness, RelatedLoudnessBasis.ALBUM, 1)
+            own_loudness = streamdetails.loudness + await self._provider_loudness_offset(
+                streamdetails
+            )
+            related = RelatedLoudness(own_loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(
@@ -4761,6 +4767,33 @@ class StreamsAudio:
         except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
             self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
             return None
+
+    async def _provider_loudness_offset(self, streamdetails: StreamDetails) -> float:
+        """
+        Return the offset in dB from the loudness of an item to that of its stereo mix.
+
+        A loudness its provider supplied is that of the audio in its own layout, a measured
+        one is that of the stereo mix already.
+
+        :param streamdetails: The stream details of the item.
+        """
+        channels = arriving_audio_format(streamdetails).channels
+        if channels <= 2 or streamdetails.loudness is None:
+            return 0.0
+        provided = await self.mass.streams.audio_analysis.get_audio_analysis(
+            streamdetails.item_id,
+            streamdetails.provider,
+            media_type=streamdetails.media_type,
+            priority=(PROVIDER_LOUDNESS_DOMAIN,),
+        )
+        # the stream details can hold a measurement from before the provider supplied a value
+        if (
+            provided is None
+            or provided.loudness_integrated is None
+            or round(provided.loudness_integrated, 2) != round(streamdetails.loudness, 2)
+        ):
+            return 0.0
+        return get_stereo_mix_offset(channels)
 
     def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
         """Return the configured fixed gain in dB for the media type of a stream."""
@@ -6373,7 +6406,13 @@ class StreamsAudio:
     def _unfolded_level_offset(
         self, queue_item: QueueItem, audio_buffer: AudioBuffer, stream_channels: int
     ) -> float:
-        """Return the gain in dB that brings an item to the level its stereo mix plays at."""
+        """
+        Return the gain in dB that brings an item to the level its stereo mix plays at.
+
+        :param queue_item: The queue item, with its stream details resolved.
+        :param audio_buffer: The buffer its audio is read from.
+        :param stream_channels: Channel count of the stream.
+        """
         assert queue_item.streamdetails is not None
         source_channels = arriving_audio_format(queue_item.streamdetails).channels
         if source_channels <= 2 or stream_channels <= 2:

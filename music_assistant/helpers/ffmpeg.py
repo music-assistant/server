@@ -888,6 +888,18 @@ def get_fold_scale(input_channels: int, output_channels: int) -> float:
     return 1 / (1 + math.sqrt(0.5) * joined)
 
 
+def get_stereo_mix_offset(channels: int) -> float:
+    """
+    Return the gain in dB that the fold of audio to its stereo mix gives every channel.
+
+    The loudness of the audio in its own layout plus this offset is taken as the loudness of
+    its stereo mix. It is 0 for mono and stereo.
+
+    :param channels: Channel count of the audio.
+    """
+    return round(20 * math.log10(get_fold_scale(channels, 2)), 2)
+
+
 def get_ffmpeg_layout_filter(
     layout: ChannelLayout, input_channels: int, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
 ) -> str | ComplexFilter | None:
