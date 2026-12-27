@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Music Assistant - Sign in</title>
+    <link rel="stylesheet" href="../resources/common.css">
+</head>
+<body class="consent-page">
+    <main class="consent-card">
+        <div class="logo">
+            <img src="../logo.png" alt="Music Assistant">
+        </div>
+        <h1>Sign in with a passkey</h1>
+        <p id="intro">Use the passkey you added to your Music Assistant account.</p>
+        <p id="otherAddress" class="hidden">Your passkey only works at this address:</p>
+        <a id="openAddress" class="btn btn-primary hidden" href="{PAGE_URL}">Open {ORIGIN}</a>
+        <button type="button" class="btn btn-primary" id="signIn">Use a passkey</button>
+        <a class="btn btn-secondary" href="{CANCEL_URL}">Cancel</a>
+        <p id="error" class="error consent-error{ERROR_CLASS}" role="alert">{ERROR}</p>
+        <form id="answer" method="post" action="passkey">
+            <input type="hidden" name="state" value="{STATE}">
+            <input type="hidden" name="challenge_id">
+            <input type="hidden" name="credential">
+        </form>
+    </main>
+    <script nonce="{NONCE}">
+        const button = document.getElementById('signIn');
+        const form = document.getElementById('answer');
+
+        // Show why there is no sign-in, or hide the previous reason
+        function showError(message) {
+            const error = document.getElementById('error');
+            error.textContent = message;
+            error.classList.toggle('show', Boolean(message));
+        }
+
+        // The conversions are done here: older browsers do not have those of WebAuthn, and the
+        // credential of a password manager can fail on them
+        function toBytes(text) {
+            const binary = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
+            return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+        }
+
+        function toText(buffer) {
+            const binary = Array.from(new Uint8Array(buffer), (byte) => String.fromCharCode(byte));
+            return btoa(binary.join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        }
+
+        // Ask the server for a challenge, or show why there is none
+        async function getChallenge() {
+            let reason = '';
+            try {
+                const response = await fetch('../api', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message_id: 'passkey', command: 'auth/passkey/login/options' })
+                });
+                const data = await response.json();
+                if (response.ok) return data;
+                reason = data.details;
+            } catch (error) {
+                console.error('No answer from the server:', error);
+            }
+            showError(reason || 'The server could not be reached. Please try again.');
+            return null;
+        }
+
+        async function signIn() {
+            showError('');
+            button.disabled = true;
+            const started = await getChallenge();
+            if (!started) {
+                button.disabled = false;
+                return;
+            }
+            try {
+                const credential = await navigator.credentials.get({
+                    publicKey: { ...started.options, challenge: toBytes(started.options.challenge) }
+                });
+                const id = toText(credential.rawId);
+                const { clientDataJSON, authenticatorData, signature, userHandle } = credential.response;
+                form.elements.challenge_id.value = started.challenge_id;
+                form.elements.credential.value = JSON.stringify({
+                    id,
+                    rawId: id,
+                    type: 'public-key',
+                    response: {
+                        clientDataJSON: toText(clientDataJSON),
+                        authenticatorData: toText(authenticatorData),
+                        signature: toText(signature),
+                        userHandle: userHandle ? toText(userHandle) : null
+                    },
+                    clientExtensionResults: {}
+                });
+                form.submit();
+            } catch (error) {
+                showError('No passkey was used. Try again, or choose Cancel.');
+                button.disabled = false;
+            }
+        }
+
+        if (window.location.origin !== {SCRIPT_ORIGIN}) {
+            for (const id of ['intro', 'otherAddress', 'openAddress', 'signIn']) {
+                document.getElementById(id).classList.toggle('hidden');
+            }
+        } else if (!window.PublicKeyCredential) {
+            button.disabled = true;
+            showError('This browser can not use passkeys.');
+        } else {
+            button.addEventListener('click', signIn);
+            // a browser can show the page as it was left when the user goes back to it
+            window.addEventListener('pageshow', () => { button.disabled = false; });
+        }
+    </script>
+</body>
+</html>

@@ -134,7 +134,7 @@ def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
     entry = store.redeem(code, pending.state, RFC_7636_VERIFIER)
     assert entry is not None
     assert entry.pending is pending
-    assert entry.identity is identity
+    assert entry.signed_in is identity
     assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is None
 
 

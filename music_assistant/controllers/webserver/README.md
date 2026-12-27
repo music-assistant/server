@@ -310,6 +310,9 @@ app with its query kept: the web app has its own sign-in page and reads a join c
 A client on a direct connection that sends a PKCE challenge gets a one-time code at its return URL
 and trades it for its token. This works for every auth provider.
 
+A [passkey](#passkeys) goes through it too, with a page of the server itself in the place of the
+identity provider.
+
 1. **Start**: The client calls `auth/authorization_url` with a `return_url`, a `code_challenge` and
    `code_challenge_method: "S256"`, and keeps the `state` of the answer with its code verifier. The
    return URL is required, as that is where the code goes
@@ -582,9 +585,29 @@ a sign-in that was started over Remote Access. On a direct connection, and when 
 challenge in the options is used as it is.
 
 **On the login page.** `auth/signin_methods` lists the method `passkey` first when an enabled user
-has a passkey for the RP ID of the connection. A client offers it on a page of the host in
-`passkey_rp_id`. It has `requires_redirect: false`, as it is not started with
-`auth/authorization_url`; it can not open by itself, and `auth/providers` does not list it.
+has a passkey for the RP ID of the connection. A client on a page of the host in `passkey_rp_id` can
+use the two commands above. Any other client on a direct connection starts the method like a
+redirect method, for which it has `requires_redirect: true`. Over Remote Access that is `false`, as
+the address of the remote app has no page of this server. The method can not open by itself, and
+`auth/providers` does not list it.
+
+**The passkey page.** A client that is not on the host of the External URL, such as a browser on the
+local address or an app, signs in with a passkey through the redirect sign-in.
+`auth/authorization_url` (or `/auth/authorize`) with the `provider_id` `passkey` starts a pending
+sign-in and returns the URL of `/auth/passkey` on the External URL, with its state
+([passkey_sign_in.html](../../helpers/resources/passkey_sign_in.html)). It is refused like a
+provider that is not there when passkeys do not work on the External URL, over any other connection
+than a direct one, for purpose `link` and for `redirect_target: "app"`.
+
+The page gets its options from `auth/passkey/login/options` and posts the answer of the browser with
+the state. The server verifies it as `auth/passkey/login/verify` does, throttling included, and
+answers the post as it answers `/auth/callback` after an identity provider, by the same code. Here a
+one-time code holds the user, as there is no identity to resolve; `auth/exchange` still refuses a
+user who was disabled or deleted meanwhile. A refused passkey shows the page again with the reason,
+and the sign-in stays open until it expires. A disabled user ends it (`user_account_disabled`), and
+so does Cancel, which opens `/auth/callback` with the error of a cancelled sign-in. On another
+address than the External URL the page names the right one and links to it. It holds nothing about
+any user and is never shown in a frame.
 
 **Managing them.** `auth/passkey/list` and `auth/passkey/delete` work on the own passkeys, or on
 those of another user with the `users.read` and `users.manage` scope. `auth/passkey/rename` is for

@@ -95,7 +95,9 @@ class AuthorizationCode:
     """A verified sign-in, waiting for its client to exchange the one-time code."""
 
     pending: PendingLogin
-    identity: ExternalIdentity
+    # who signed in: the identity an auth provider returned, or the user_id of the user whose
+    # passkey the server itself verified
+    signed_in: ExternalIdentity | str
     expires_at: float  # monotonic
 
 
@@ -209,6 +211,17 @@ class PendingLoginStore:
         self._pending[pending.state] = pending
         return pending
 
+    def get(self, state: str) -> PendingLogin | None:
+        """
+        Return a pending sign-in and keep it, None when it is unknown or expired.
+
+        :param state: The state of the sign-in.
+        """
+        pending = self._pending.get(state)
+        if pending is None or pending.expires_at <= time.monotonic():
+            return None
+        return pending
+
     def pop(self, state: str) -> PendingLogin | None:
         """
         Remove a pending sign-in and return it, unless it is unknown or expired.
@@ -238,12 +251,13 @@ class AuthorizationCodeStore:
         """Initialize an empty store."""
         self._codes: dict[str, AuthorizationCode] = {}
 
-    def issue(self, pending: PendingLogin, identity: ExternalIdentity) -> str:
+    def issue(self, pending: PendingLogin, signed_in: ExternalIdentity | str) -> str:
         """
         Issue a one-time code for a verified sign-in and return it.
 
         :param pending: The sign-in the code is for, started with a client code challenge.
-        :param identity: The identity that was verified for the sign-in.
+        :param signed_in: The identity that was verified for the sign-in, or the user_id of the
+            user when that is known already.
         :raises RateLimited: If too many codes are open.
         """
         now = time.monotonic()
@@ -253,7 +267,7 @@ class AuthorizationCodeStore:
             raise RateLimited("Too many sign-ins are waiting to be completed")
         code = secrets.token_urlsafe(32)
         self._codes[_hash_code(code)] = AuthorizationCode(
-            pending=pending, identity=identity, expires_at=now + AUTHORIZATION_CODE_TTL
+            pending=pending, signed_in=signed_in, expires_at=now + AUTHORIZATION_CODE_TTL
         )
         return code
 

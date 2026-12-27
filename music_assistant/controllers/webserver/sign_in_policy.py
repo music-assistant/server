@@ -2,30 +2,29 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.auth import AuthPolicy, SignInMethod, SignInOptions, UserRole
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 from music_assistant.controllers.webserver.identities import PASSKEY_SIGN_IN_METHOD_ID
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
-    from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 
 # Keys in the settings table of the auth database, an absent row means the default
 PASSWORD_LOGIN_SETTING_KEY: Final = "policy.password_login_enabled"  # noqa: S105 - setting key
 AUTO_LAUNCH_SETTING_KEY: Final = "policy.auto_launch_provider_id"
 # Translation key of the reason that password sign-in can not be switched off
 NO_ADMIN_IDENTITY: Final = "policy_no_admin_identity"
-# No redirect: a client starts it with auth/passkey/login/options, not auth/authorization_url
 PASSKEY_SIGN_IN_METHOD: Final = SignInMethod(
     provider_id=PASSKEY_SIGN_IN_METHOD_ID,
     provider_type="passkey",
     name="Passkey",
     icon="mdi-fingerprint",
-    requires_redirect=False,
 )
 
 
@@ -142,7 +141,9 @@ class SignInPolicyManager:
             await provider.get_sign_in_method() for provider in self._auth.list_auth_providers()
         ]
         if await self._auth.passkeys.is_sign_in_offered(transport):
-            methods.insert(0, PASSKEY_SIGN_IN_METHOD)
+            # only a direct connection leads to the page of this server that asks for a passkey
+            is_direct = transport is AuthTransport.DIRECT
+            methods.insert(0, replace(PASSKEY_SIGN_IN_METHOD, requires_redirect=is_direct))
         return SignInOptions(
             methods=methods,
             password_enabled=await self.is_password_login_enabled(),
