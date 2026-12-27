@@ -44,6 +44,7 @@ from music_assistant.constants import (
     CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
     CONF_ENTRY_LIBRARY_SYNC_RADIOS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_ENTRY_TAKE_OVER_PLAYBACK,
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     DEFAULT_PROVIDER_CONFIG_ENTRIES,
@@ -1067,8 +1068,15 @@ class ProviderConfigMixin:
         extra_entries = self._build_sync_entries(
             provider.manifest, provider.supported_features, provider
         )
+        # only for an account that plays on one player at a time
+        take_over_entries = (
+            [CONF_ENTRY_TAKE_OVER_PLAYBACK]
+            if isinstance(provider, MusicProvider) and provider.max_concurrent_streams == 1
+            else []
+        )
         all_entries = [
             *DEFAULT_PROVIDER_CONFIG_ENTRIES,
+            *take_over_entries,
             *extra_entries,
             *provider_entries,
         ]

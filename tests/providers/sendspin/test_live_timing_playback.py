@@ -446,8 +446,8 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
     ("max_lead", "later_us"),
     [
         pytest.param(None, 0, id="unknown"),
-        pytest.param(0.0, 850_000, id="handed_over_when_it_is_due"),
-        pytest.param(0.5, 350_000, id="handed_over_too_late"),
+        pytest.param(0.0, 950_000, id="handed_over_when_it_is_due"),
+        pytest.param(0.5, 450_000, id="handed_over_too_late"),
         pytest.param(2.0, 0, id="handed_over_early_enough"),
     ],
 )

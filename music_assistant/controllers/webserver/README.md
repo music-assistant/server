@@ -284,7 +284,7 @@ app with its query kept: the web app has its own sign-in page and reads a join c
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
    question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
-   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   the configured base URL and External URL, `my.home-assistant.io` and the app URLs (see
    `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
@@ -805,7 +805,9 @@ Sendspin server directly is bound to nothing.
   few public commands marked `authenticated=False` (such as `auth/login`)
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
-- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords
+- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords.
+  A password sign-in counts as failed from the moment it starts until it succeeds, so attempts
+  that arrive at the same time share one limit
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them

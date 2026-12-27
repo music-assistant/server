@@ -587,17 +587,25 @@ and is longer than its buffer keeps is therefore not covered. So a queue that mo
 track, skips, seeks or replaces its tracks does not lose its stream to a queue that asks in that
 moment.
 
+A source paced by playback (`AudioBuffer.paced_by_playback`) keeps its slot for about as long as
+its item plays: a realtime source, and a source whose buffer filled up, which from then on only goes
+on as fast as its audio is read (a track longer than the buffer, or the next track prepared ahead of
+time). A start on another queue that such playback stands in the way of is refused at once rather
+than waiting its budget out. A source that still fills its buffer either gives its slot back within
+seconds or fills up, so a start waits in line for one of the two.
+
 A reservation refuses nobody: to every other taker the slot is only busy that much longer. A preview
 waits within its budget. A track that needs the slot as its last resort (a start on another queue, a
 track prepared ahead of time) while it is open who keeps the slot (it is reserved for another queue,
-or another queue's realtime source has it and no audio yet) waits in the provider's line, in the
-order it asked, within its budget. It looks again each time a source takes a slot or a holder gets
-its first audio: once a realtime source of another queue holds the slot with audio the start is
-refused, naming the player to a user who may control it, and the source of a queue that gives its
-slot up (a paused one, or one that borrows the account, see below) hands it over once it got its
-audio, as at any other moment. A source that is being given up holds nothing here. When the slot
-comes free for the start it stays reserved for its queue, so its source takes it next, unless the
-queue no longer wants that track or its consumer is gone: then it goes on to whoever waits next.
+another queue's realtime source has it and no audio yet, or another queue's source still fills its
+buffer) waits in the provider's line, in the order it asked, within its budget. It looks again each
+time a source takes a slot or a holder gets its first audio or fills its buffer up: once a source of
+another queue that is paced by playback holds the slot with audio the start is refused, naming the
+player to a user who may control it, and the source of a queue that gives its slot up (a paused
+one, or one that borrows the account, see below) hands it over once it got its audio, as at any
+other moment. A source that is being given up holds nothing here. When the slot comes free for the
+start it stays reserved for its queue, so its source takes it next, unless the queue no longer wants
+that track or its consumer is gone: then it goes on to whoever waits next.
 
 Nothing is reserved after the last track of a queue, when the tracks the queue goes on with come
 from another provider, for a source that loads ahead of playback, for a queue that is paused or was
@@ -628,12 +636,28 @@ starts the queue again there rather than unpausing the player.
 
 The owner of a streaming account goes first. When playback for the user who owns the account finds
 no free slot of it, and a queue that plays it for someone else (another user, a guest, or anonymous
-playback) holds the slot with a source that delivers at playback pace, that queue gives way, whether
+playback) holds the slot with a source paced by playback, that queue gives way, whether
 or not the owner may control its player. It is stopped, and once the slot is kept for the owner's
 queue it resumes where it was on another source its own playback user may use that has a free
 slot; without one it stays stopped at its position. A play command of the owner is not refused over
 such a queue. Playback for the owner on another player never gives way, and preparing the next
 track ahead of time never makes a queue give way.
+
+An account that allows one stream at a time has a take-over setting (`take_over_playback`, off
+by default, shown only for such an account). With it off, a start is refused while another queue's
+source paced by playback holds the slot, and the apps ask the user whether to stop that player.
+With it on, a start that a command asked for (an app, the API, Home Assistant, a player's own
+buttons) stops that queue instead, when the user who starts may control its player (for a
+player's own buttons, the user the queue plays for); otherwise it is refused as before. Anonymous
+playback, such as a Music Quiz round, never stops another player.
+This is the last resort: another account of the item that has a free slot plays it first, and the
+holder must have audio before it is stopped. The stopped queue keeps its items and position, and is
+not resumed on another source. A play command is not refused early over such a queue. Playback the
+server continues by itself (`continues_playback`: the next track of a queue that played out, a
+restart that applies a changed setting or follows a stall, a next or previous step, the resume after
+an announcement, a voice request, a calibration, a room correction measurement or a regroup) and a
+player that fetches the stream of the next track never stop another queue: a command that regroups
+players asks for no start.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the

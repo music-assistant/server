@@ -67,7 +67,7 @@ from .constants import (
     DEFAULT_SENDSPIN_STATIC_DELAY,
     MULTI_CHANNEL_ID_PREFIX,
 )
-from .player import SendspinPlayer
+from .player import CONF_ENTRY_SMOOTH_TRANSITIONS, SendspinPlayer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -920,6 +920,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             )
         if self._has_subwoofer():
             entries.extend(self._crossover_entries())
+        entries.append(CONF_ENTRY_SMOOTH_TRANSITIONS)
         for speaker in self._speakers:
             number = speaker.number
             entries.extend(

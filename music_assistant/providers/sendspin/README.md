@@ -263,7 +263,7 @@ device plays to. A line-in gives the times its audio is due, for the same delay 
 - **A source that hands its audio over late.** A line-in has its audio at its play time and not
   before (`LiveTiming.max_lead`), while the players need it ahead of that. All its audio then
   plays later by the lead the players need plus a margin (`_LIVE_SOURCE_MARGIN_US`), which
-  covers a short stall of the server.
+  covers a stall of the server of up to about 0.2 seconds.
 - **Following the source.** The first audio is sent for its play time and the rest follows
   without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
   players play a gap up to it, or the audio that repeats is skipped. Silence the server
@@ -360,6 +360,28 @@ clip as a stream.
   source that stalls moves both. A stop, a seek or new media ends the playback and the
   overlay with it; the volume is put back.
 
+## Pausing
+
+A pause fades the music out over one second before the group stream ends, when the
+"Smooth transitions" setting is on (the default). `PauseFade` (`pause_fade.py`) takes the
+place of an announcement overlay: the session cuts the audio sent ahead at the first chunk
+the players can still take anew, as for an announcement, and commits it again faded out to
+silence. The player shows the pause at once and the session publishes no position during the
+fade, so the player keeps showing where it paused. The progress on the Sendspin devices stands
+still there too, from the start of the fade. The pause returns once the fade played out:
+about 3 seconds at most, and 5 when the source stalls. The queue holds the playback lock of the
+player until then, so a play, a stop or another queue command waits for the fade and runs
+after it. Adding the player to the group of another leader does not wait for that lock, and
+neither does the switch button of a Sendspin device: when the player moves to another group
+during the fade, the pause leaves that group playing.
+
+The pause cuts the audio as a stop does when the setting is off on the player whose session
+plays (for a group: its leader), when a player of the group takes no timed clear (a
+squeezelite or Chromecast bridge, a client on a wire from before spec #177), when the fade
+would start more than 2 seconds after the pause, once the last audio of the queue was sent
+(up to about 30 seconds before it plays), while an announcement is mixed in, and for a live
+source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
+
 ## Files
 
 | File | Description |
@@ -369,6 +391,7 @@ clip as a stream.
 | `playback.py` | Playback pipeline with DSP channel processing and timed frame commits |
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
+| `pause_fade.py` | The fade out of a pause, placed in the session audio like an announcement |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |

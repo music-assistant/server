@@ -2638,3 +2638,44 @@ async def test_source_that_is_no_queue_resumes_after_measuring(
 
     resumed = cast("AsyncMock", mass.players.cmd_resume).await_args_list
     assert [call.args for call in resumed] == [(PLAYER_ID, "spotify_connect", media)]
+
+
+@pytest.mark.parametrize("resumed", ["queue", "source"])
+async def test_music_measuring_stopped_resumes_as_playback_the_server_continues(
+    mass: MusicAssistant,
+    controller: RoomCorrectionController,
+    player: PlayerDouble,
+    monkeypatch: pytest.MonkeyPatch,
+    resumed: str,
+) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    continued: list[bool] = []
+
+    async def _resume(*_args: Any) -> None:
+        continued.append(mass.players.continues_playback())
+
+    if resumed == "queue":
+        queue = music_queue(PlaybackState.PLAYING)
+        monkeypatch.setattr(mass.player_queues, "get_active_queue", lambda _player_id: queue)
+        monkeypatch.setattr(mass.player_queues, "play_index", AsyncMock(side_effect=_resume))
+    else:
+        player.state.playback_state = PlaybackState.PLAYING
+        player.state.active_source = "spotify_connect"
+        player.state.current_media = PlayerMedia(uri="spotify://connect")
+        monkeypatch.setattr(mass.players, "cmd_resume", AsyncMock(side_effect=_resume))
+
+    async def _stop(_player_id: str) -> None:
+        player.state.playback_state = PlaybackState.IDLE
+        if resumed == "queue":
+            queue.state = PlaybackState.IDLE
+
+    monkeypatch.setattr(mass.players, "cmd_stop", AsyncMock(side_effect=_stop))
+    session = await start_session(controller)
+    await measure_step(session)
+    await measure_step(session)
+
+    session.finish()
+    assert session._task is not None
+    await asyncio.wait([session._task])
+
+    assert continued == [True]

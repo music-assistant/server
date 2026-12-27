@@ -211,10 +211,10 @@ class ProviderStreamHeldError(ProviderStreamLimitError, ProviderStreamHeldErrorB
     """
     Raised when another player's playback holds the last source-stream slot of a provider.
 
-    A realtime source keeps its slot until its item ends, so waiting for one is pointless:
-    the request is refused right away, naming the player to stop. Callers handle it like any
-    ProviderStreamLimitError; API clients get its own error code and ``data`` naming the
-    holding player.
+    A source paced by playback keeps its slot until its item ends, so waiting for one is
+    pointless: the request is refused right away, naming the player to stop. Callers handle it
+    like any ProviderStreamLimitError; API clients get its own error code and ``data`` naming
+    the holding player.
     """
 
     translation_key = "provider_stream_held"
@@ -564,8 +564,8 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         :param wait_timeout: Maximum seconds to wait.
         :param queue_id: The queue the slot is for.
         :param gives_up: Asked whenever a source takes a slot, or a holder of one gets its
-            first audio, during the wait: True ends the wait without a slot, and it may raise
-            to refuse the wait.
+            first audio or fills its buffer up, during the wait: True ends the wait without a
+            slot, and it may raise to refuse the wait.
         :param wanted: Asked when a slot comes free for the wait: False passes it on at once
             instead of keeping it for the queue.
         :raises ProviderStreamLimitError: If no slot comes free within the timeout.
@@ -1726,7 +1726,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
 
     async def _stream_slot_change(self, taking: asyncio.Future[None]) -> None:
         """
-        Wait until a slot is granted, a source takes a slot, or a holder gets its first audio.
+        Wait until a slot is granted, a source takes one, or a holder gets audio or fills up.
 
         :param taking: The wait in line for a slot.
         """
@@ -1734,17 +1734,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         # loop turn wakes the wait too
         held: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._stream_slot_watches.add(held)
-        ready_watches: list[asyncio.Future[Any]] = [
-            asyncio.ensure_future(holder.ready.wait())
+        holder_watches: list[asyncio.Future[Any]] = [
+            asyncio.ensure_future(event.wait())
             for holder in self._stream_slot_holders
-            if not holder.ready.is_set()
+            for event in (holder.ready, holder.filled_up)
+            if not event.is_set()
         ]
         try:
-            await asyncio.wait([taking, held, *ready_watches], return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait([taking, held, *holder_watches], return_when=asyncio.FIRST_COMPLETED)
         finally:
             self._stream_slot_watches.discard(held)
             held.cancel()
-            for watch in ready_watches:
+            for watch in holder_watches:
                 watch.cancel()
 
     async def _fetch_library_sync_marker(self, media_type: MediaType) -> str | None:

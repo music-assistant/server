@@ -126,6 +126,10 @@
       "description": "Read every file in this folder again in the next sync, instead of only the new and changed ones. Use this when your library does not match your files. On a large library, this can take a long time.",
       "action_label": "Read all files again"
     },
+    "take_over_playback": {
+      "label": "Take over from another player",
+      "description": "When this account already plays on another player, starting playback on a player stops that other player. With this off, the Music Assistant apps ask first, and other ways to start playback (Home Assistant, voice, the buttons of a player) are refused. A player you may not control is never stopped."
+    },
     "library_sync_album_tracks": {
       "label": "Import album tracks",
       "description": "By default, when importing Albums into the library, only the Album itself will be imported into the Music Assistant Library, allowing you to manually browse and select which tracks you want to import. \n\nIf you want to override this default behavior, you can use this configuration option.\n\nPlease note that some (streaming) sources may already define this behavior unsolicited, by automatically adding all tracks from the album to their library/favorites."

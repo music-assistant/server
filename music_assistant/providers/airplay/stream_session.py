@@ -2075,10 +2075,13 @@ class AirPlayStreamSession:
             target.name,
             ", ".join(f"{name} {shift * 1000:.0f} ms" for name, shift in shifts),
         )
-        self.mass.create_task(
-            self.mass.players.cmd_resume(target.player_id),
-            task_id=f"airplay_stall_resync_{id(self)}",
-        )
+        # a task keeps the context it is created in: restarted by the server itself, so it
+        # takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            self.mass.create_task(
+                self.mass.players.cmd_resume(target.player_id),
+                task_id=f"airplay_stall_resync_{id(self)}",
+            )
 
     @property
     def _audible_clients(self) -> list[AirPlayPlayer]:
