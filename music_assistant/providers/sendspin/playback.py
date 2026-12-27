@@ -178,6 +178,9 @@ _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # A live source may only know whether it has play times once its first audio arrives, after
 # the server already sent some silence; until then, keep checking.
 _LIVE_TIMING_RESOLVE_US = 2_000_000
+# How much earlier than the players need it a live source has to hand its audio over: what it
+# takes to get to the push stream, with room for a short stall of the server.
+_LIVE_SOURCE_MARGIN_US = 150_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
@@ -1494,6 +1497,8 @@ class SendspinPlaybackSession:
         live_timing: LiveTiming | None = None
         live_timeline = LiveTimeline(self._pcm_format.sample_rate)
         drift_resampler = DriftResampler(self._pcm_format.sample_rate)
+        # the resampler takes the audio as it was pulled in a layout as a channel of its own
+        pulled_channel = uuid4()
         last_timeline_log_us = 0
         # a flush only needs the clients cleared when audio went out since the last clear
         committed_since_clear = False
@@ -2139,7 +2144,8 @@ class SendspinPlaybackSession:
             if now_us - last_timeline_log_us >= _LIVE_TIMING_LOG_INTERVAL_US:
                 self.player.logger.debug("Live source timeline: %s", live_timeline.summary())
                 last_timeline_log_us = now_us
-            live_timeline.set_players_lead(_players_live_lead_us(self.player.api.group.clients))
+            players_lead_us = _players_live_lead_us(self.player.api.group.clients)
+            live_timeline.set_players_lead(players_lead_us)
             offset = 0
             placement: Placement | None = None
             if self._announcement is not None:
@@ -2150,6 +2156,10 @@ class SendspinPlaybackSession:
                 # the source times its audio on the raw clock of the host, Sendspin on the
                 # server's timeline, which runs at the rate the server corrects it to
                 play_us = self.player.mass.timeline_clock.from_raw_ns(play_ns) / 1000
+                if timing.max_lead is not None:
+                    # a source that hands its audio over later than the players need plays later
+                    lead_us = players_lead_us + _LIVE_SOURCE_MARGIN_US
+                    play_us += max(0, lead_us - timing.max_lead * 1e6)
                 placement = live_timeline.place(play_us, frames - offset, now_us)
             if placement is None or (offset := offset + placement.skip_frames) == frames:
                 # inserted silence, audio the source flushed or repeats, or audio that is late
@@ -2163,7 +2173,11 @@ class SendspinPlaybackSession:
                 channels = pipeline.config.output_channels
                 start = offset * channels * self._pcm_format.bit_depth // 8
                 to_resample.append((pipeline.channel_id, chunk[start:], channels))
-            pcm, *resampled_members = drift_resampler.process(placement.adjust, to_resample)
+            if pending.pulled is not None:
+                start = offset * self._pull_channels * self._pcm_format.bit_depth // 8
+                to_resample.append((pulled_channel, pending.pulled[start:], self._pull_channels))
+            pcm, *resampled = drift_resampler.process(placement.adjust, to_resample)
+            pulled = resampled.pop() if pending.pulled is not None else None
             frames_out = len(pcm) // frame_size
             if not frames_out:
                 # a new anchor's first frames are all still inside the resampler
@@ -2175,14 +2189,13 @@ class SendspinPlaybackSession:
             committed_since_clear = True
             commit_start_us = await _commit(
                 pcm,
-                list(
-                    zip((pipeline for pipeline, _ in member_chunks), resampled_members, strict=True)
-                ),
+                list(zip((pipeline for pipeline, _ in member_chunks), resampled, strict=True)),
                 member_pipelines,
                 frames_out * 1_000_000 // sample_rate,
                 waiting_since_us,
                 pending.duration_us - skipped_us,
                 placement.play_start_us,
+                pulled,
             )
             if commit_start_us is None:
                 return False

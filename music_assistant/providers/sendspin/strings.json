@@ -134,6 +134,20 @@
       "label": "Name of the input",
       "description": "The name of the audio input of this device, such as Record player. Other players and Browse show it with the name of this player."
     },
+    "source_delay": {
+      "label": "Delay of the input",
+      "description": "How long the audio of this device is held back before it plays. Choose a longer delay when that audio drops out.",
+      "options": {
+        "low": "Low",
+        "normal": "Normal",
+        "high": "High"
+      },
+      "option_descriptions": {
+        "low": "For a device on a network cable.",
+        "normal": "For a device with good Wi-Fi.",
+        "high": "For a device with weak Wi-Fi. Its audio plays about a second later."
+      }
+    },
     "allow_audio_analysis": {
       "label": "[%key:common::config_entries::allow_audio_analysis::label%]",
       "description": "[%key:common::config_entries::allow_audio_analysis::description%]"

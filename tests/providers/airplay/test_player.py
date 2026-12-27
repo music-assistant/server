@@ -3357,6 +3357,23 @@ def test_pin_pairing_keeps_its_own_setup_reason(airplay_player: AirPlayPlayer) -
 
 
 @pytest.mark.parametrize(
+    ("buffer_depth", "depth_ms"), [(0, 1000), (1500, 1500)], ids=["automatic", "set"]
+)
+def test_automatic_buffer_depth_is_that_of_the_device_family(
+    airplay_player: AirPlayPlayer, buffer_depth: int, depth_ms: int
+) -> None:
+    """A device whose family needs a deeper buffer gets it, unless a depth is set."""
+    _configure_player(airplay_player, {CONF_BUFFER_DEPTH: buffer_depth})
+    assert airplay_player.buffer_depth_ms == buffer_depth
+
+    with patch(
+        "music_assistant.providers.airplay.helpers.AIRPLAY_BUFFER_DEPTH_DEFAULTS",
+        (("*", "*", "*", 1000),),
+    ):
+        assert airplay_player.buffer_depth_ms == depth_ms
+
+
+@pytest.mark.parametrize(
     ("buffer_depth", "proposed_depth"),
     [
         # Automatic queues the 600 ms of the binary
