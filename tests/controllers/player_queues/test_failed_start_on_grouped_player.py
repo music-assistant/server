@@ -80,6 +80,8 @@ KINDS = ["synced", "dynamic", "static"]
 OWNER = {"synced": "b", "dynamic": "g", "static": "g"}
 # the source of an item with this id prefix is gone
 GONE = "gone"
+# the user a queue plays for
+LISTENER = "listener"
 
 
 class _OneStream(MusicProvider):
@@ -552,6 +554,25 @@ def _take_over_on(setup: _Setup) -> None:
     )
 
 
+def _paused_on_a(setup: _Setup) -> None:
+    """Leave a's queue on an item it plays for the listener, while a's device is idle."""
+    item = QueueItem(
+        queue_id="a",
+        queue_item_id="paused",
+        name="Paused",
+        duration=180,
+        media_item=_track("paused"),
+    )
+    paused = setup.queues._queue_data["a"]
+    paused.items = [item]
+    paused.queue.items = 1
+    paused.queue.current_index = 0
+    paused.queue.current_item = item
+    paused.userid = LISTENER
+    setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+    setup.refresh()
+
+
 @pytest.mark.parametrize("kind", [*KINDS, None])
 @pytest.mark.parametrize(
     ("holder_realtime", "holder_fills_up"),
@@ -606,21 +627,7 @@ async def test_a_resume_of_a_queue_a_user_started_takes_over_without_a_current_u
     """
     async with _setup(None, holder_realtime=True) as setup:
         _take_over_on(setup)
-        item = QueueItem(
-            queue_id="a",
-            queue_item_id="paused",
-            name="Paused",
-            duration=180,
-            media_item=_track("paused"),
-        )
-        paused = setup.queues._queue_data["a"]
-        paused.items = [item]
-        paused.queue.items = 1
-        paused.queue.current_index = 0
-        paused.queue.current_item = item
-        paused.userid = "listener"
-        setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
-        setup.refresh()
+        _paused_on_a(setup)
 
         await setup.queues.resume("a")
 
@@ -630,12 +637,39 @@ async def test_a_resume_of_a_queue_a_user_started_takes_over_without_a_current_u
         assert setup.device_plays == ["a"]
 
 
+@pytest.mark.parametrize(
+    "playback_user",
+    [User(user_id=LISTENER, username=LISTENER, role=UserRole.USER, player_filter=["a"]), None],
+    ids=["a-user-who-may-not-control-b", "a-user-that-is-gone"],
+)
+async def test_a_resume_without_a_current_user_stops_no_player_its_user_may_not_control(
+    playback_user: User | None,
+) -> None:
+    """
+    A player's own play button does not resume a's queue by stopping b.
+
+    No user is current, and the user a's queue plays for may not control b, or is gone.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        _paused_on_a(setup)
+        setup.mass.webserver.auth.get_user = AsyncMock(return_value=playback_user)
+
+        with pytest.raises(ProviderStreamHeldError):
+            await setup.queues.resume("a")
+
+        assert "b" not in setup.device_stops
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"
+
+
 async def test_the_restore_after_an_announcement_takes_no_stream_over() -> None:
     """
     Music an announcement interrupted on a does not resume by stopping b.
 
     b started the account while a played the announcement: with the take-over setting on, a's
-    restore is refused, as playback the server resumes by itself.
+    restore is refused, though a's queue plays for a user, as playback the server resumes by itself.
     """
     async with _setup(None, holder_realtime=True) as setup:
         _take_over_on(setup)
@@ -650,6 +684,7 @@ async def test_the_restore_after_an_announcement_takes_no_stream_over() -> None:
         interrupted.items = [item]
         interrupted.queue.current_index = 0
         interrupted.queue.current_item = item
+        interrupted.userid = LISTENER
         setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
         setup.refresh()
         restore_point = _RestorePoint(
@@ -682,7 +717,8 @@ async def test_the_resume_after_a_leader_leaves_its_group_takes_no_stream_over()
     The music of a group whose leader left does not resume on its new leader by stopping b.
 
     c led a group with a and b started the account meanwhile: with the take-over setting on, the
-    queue that moves to a is refused, as playback the server resumes by itself.
+    queue that moves to a is refused, though it plays for a user, as playback the server resumes by
+    itself.
     """
     async with _setup(None, holder_realtime=True) as setup:
         _take_over_on(setup)
@@ -699,6 +735,7 @@ async def test_the_resume_after_a_leader_leaves_its_group_takes_no_stream_over()
         leaving.queue.state = PlaybackState.PLAYING
         leaving.queue.current_index = 0
         leaving.queue.current_item = item
+        leaving.userid = LISTENER
         setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
         setup.refresh()
 
@@ -709,6 +746,7 @@ async def test_the_resume_after_a_leader_leaves_its_group_takes_no_stream_over()
             target.queue.items, leaving.queue.items = 1, 0
             target.queue.current_index = 0
             target.queue.current_item = item
+            target.userid = leaving.userid
             leaving.queue.state = PlaybackState.IDLE
 
         setup.queues.transfer_queue = AsyncMock(side_effect=_transfer)

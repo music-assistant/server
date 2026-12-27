@@ -189,6 +189,10 @@ class _Rig:
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_owners: dict[str, asyncio.Task[Any] | None] = {}
         mass.players.get_group_and_player_lock = self.playback_lock
+        # the user a queue plays for may control every player
+        mass.webserver.auth.get_user = AsyncMock(
+            side_effect=lambda userid: User(user_id=userid, username=userid, role=UserRole.USER)
+        )
         self.mass = mass
         self.queues = bare_queue_controller()
         self.queues.mass = mass

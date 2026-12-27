@@ -27,6 +27,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 from music_assistant.helpers.provider_access import (
     playback_sources,
     playback_sources_for,
+    resolve_playback_user,
     source_owner,
 )
 from music_assistant.models.music_provider import (
@@ -261,11 +262,22 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot, which is never stopped itself.
         :param stop_playback: Stop instead the queue whose playback holds the only slot, as
-            has_stream_slot_to_take_over describes. It stays stopped, at its position.
+            has_stream_slot_to_take_over describes. It stays stopped, at its position. Without
+            a current user, such as for a player's own buttons, only a player the user the
+            given queue plays for may control is stopped.
         :return: Whether the other queue's session was ended, which frees its slot shortly.
         """
+        controller: User | None = None
         if (
-            holder_id := self._stream_slot_to_take_over(provider_instance, queue_id, stop_playback)
+            stop_playback
+            and get_current_user() is None
+            and (controller := await resolve_playback_user(self.mass, queue_id)) is None
+        ):
+            return False
+        if (
+            holder_id := self._stream_slot_to_take_over(
+                provider_instance, queue_id, stop_playback, controller
+            )
         ) is None:
             return False
         async with self.mass.players.get_group_and_player_lock(self.player_id_for(holder_id)):
@@ -277,7 +289,9 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             # while the lock was held elsewhere the queue can have resumed, or its source
             # can have finished and handed the slot to someone else
             if (
-                self._stream_slot_to_take_over(provider_instance, queue_id, stop_playback)
+                self._stream_slot_to_take_over(
+                    provider_instance, queue_id, stop_playback, controller
+                )
                 != holder_id
             ):
                 return False
@@ -575,7 +589,11 @@ class StreamSlotsMixin(_PlayerQueuesBase):
                 )
 
     def _stream_slot_to_take_over(
-        self, provider_instance: str, queue_id: str, stop_playback: bool = False
+        self,
+        provider_instance: str,
+        queue_id: str,
+        stop_playback: bool = False,
+        controller: User | None = None,
     ) -> str | None:
         """
         Return another queue that holds a slot of a full provider and gives it up to the given one.
@@ -584,6 +602,8 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         :param queue_id: The queue that needs the slot.
         :param stop_playback: Return the queue whose playback the given queue's start
             stops instead (see has_stream_slot_to_take_over).
+        :param controller: The user who must be able to control the player whose playback is
+            stopped, the current user when omitted.
         """
         if (provider := self._full_provider(provider_instance)) is None:
             return None
@@ -603,7 +623,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
                 (
                     holder_id
                     for holder_id in self._playback_holders(provider, queue_id, userid)
-                    if self._may_control(holder_id)
+                    if self._may_control(holder_id, controller)
                 ),
                 None,
             )
@@ -655,11 +675,18 @@ class StreamSlotsMixin(_PlayerQueuesBase):
             and not self.mass.players.continues_playback()
         )
 
-    def _may_control(self, queue_id: str) -> bool:
-        """Return whether the current user may control the player of the given queue."""
+    def _may_control(self, queue_id: str, user: User | None = None) -> bool:
+        """
+        Return whether a user may control the player of the given queue.
+
+        :param queue_id: The queue whose player to check.
+        :param user: The user to check, the current user when omitted.
+        """
         player_id = self.player_id_for(queue_id)
         return has_player_access(
-            get_current_user(), player_id, self.mass.players.get_player(player_id)
+            user if user is not None else get_current_user(),
+            player_id,
+            self.mass.players.get_player(player_id),
         )
 
     def _gives_way(

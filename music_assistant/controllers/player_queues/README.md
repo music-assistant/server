@@ -641,8 +641,9 @@ An account that allows one stream at a time has a take-over setting (`take_over_
 by default, shown only for such an account). With it off, a start is refused while another queue's
 source paced by playback holds the slot, and the apps ask the user whether to stop that player.
 With it on, a start that a command asked for (an app, the API, Home Assistant, a player's own
-buttons) stops that queue instead, when the user who starts may control its player; otherwise it
-is refused as before. Anonymous playback, such as a Music Quiz round, never stops another player.
+buttons) stops that queue instead, when the user who starts may control its player (for a
+player's own buttons, the user the queue plays for); otherwise it is refused as before. Anonymous
+playback, such as a Music Quiz round, never stops another player.
 This is the last resort: another account of the item that has a free slot plays it first, and the
 holder must have audio before it is stopped. The stopped queue keeps its items and position, and is
 not resumed on another source. A play command is not refused early over such a queue. Playback the
