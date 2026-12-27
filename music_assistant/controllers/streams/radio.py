@@ -115,7 +115,8 @@ class RadioStreams:
             return (cache[0], StreamType(cache[1]))
 
         stream_type = StreamType.HTTP
-        timeout = ClientTimeout(total=None, connect=10, sock_read=5)
+        # give a slow station as long to answer here as its stream gets when it plays
+        timeout = ClientTimeout(total=None, connect=10, sock_read=RADIO_STREAM_READ_TIMEOUT)
         playlist_data: bytes | None = None
         playlist_charset: str | None = None
 
