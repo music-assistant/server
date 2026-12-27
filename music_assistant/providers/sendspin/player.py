@@ -1516,8 +1516,6 @@ class SendspinPlayer(SendspinBasePlayer):
     # The queue the metadata last published was held for at the position of an announcement.
     _published_held_queue_id: str | None = None
     playback_session: SendspinPlaybackSession
-    # set once the format a client asks for could not be read from its player role
-    _requested_format_unreadable: ClassVar[bool] = False
     static_delay_default_ms: int = DEFAULT_SENDSPIN_STATIC_DELAY
     # the static delay a native client and its config last agreed on, None until it reported one
     _agreed_static_delay: int | None = None
@@ -3133,17 +3131,7 @@ class SendspinPlayer(SendspinBasePlayer):
         """
         if not isinstance(player_role, PlayerV1Role):
             return None
-        # the player role keeps this format to itself
-        try:
-            return player_role._client_format
-        except AttributeError:
-            if not SendspinPlayer._requested_format_unreadable:
-                SendspinPlayer._requested_format_unreadable = True
-                self.logger.warning(
-                    "Cannot read the format Sendspin clients ask for, the sample rate of "
-                    "a group's next session is predicted from their first choice"
-                )
-            return None
+        return player_role.client_format
 
     def _played_sample_rates(self, player_role: PlayerRoleProtocol | None) -> list[tuple[int, int]]:
         """
