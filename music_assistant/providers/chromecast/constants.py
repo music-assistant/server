@@ -99,6 +99,9 @@ CONF_ENTRY_SAMPLE_RATES_CAST_GROUP = create_sample_rates_config_entry(
     safe_max_bit_depth=16,
 )
 
+# Google models that play FLAC above 16 bit or 48 kHz, as long as it is a plain stream
+STREAMED_HIRES_FLAC_MODELS = frozenset({"Chromecast Audio", "Google Nest Hub"})
+
 # Defaults for known Cast models.
 CAST_MODEL_STATIC_DELAY: dict[tuple[str, str], int] = {
     ("Google Inc.", "Google Home Mini"): 90,

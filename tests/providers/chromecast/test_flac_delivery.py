@@ -36,8 +36,8 @@ MEDIA = PlayerMedia(uri="library://track/1", media_type=MediaType.TRACK, duratio
     ("manufacturer", "deliveries", "flac_pairs"),
     [
         (GOOGLE, HLS_ONLY, [(44100, 16), (48000, 16)]),
-        (SAMSUNG, HLS_ONLY, [(44100, 16), (48000, 16)]),
-        ("Samsung Electronics Co., Ltd.", HLS_ONLY, [(44100, 16), (48000, 16)]),
+        (SAMSUNG, HLS_ONLY, [(44100, 16), (48000, 24)]),
+        ("Samsung Electronics Co., Ltd.", HLS_ONLY, [(44100, 16), (48000, 24)]),
         (LG, PLAIN, [(44100, 16), (48000, 24), (96000, 24)]),
         ("Unknown manufacturer", PLAIN, [(44100, 16), (48000, 24), (96000, 24)]),
     ],
@@ -47,12 +47,58 @@ def test_only_a_receiver_known_to_play_it_gets_flac_as_hls(
 ) -> None:
     """Any other receiver gets a plain stream, in the bit depths and rates of its setting."""
     player = _player("Speaker", CAST_TYPE_AUDIO, manufacturer)
-    values = {CONF_SAMPLE_RATES: ["44100||16", "48000||24", "96000||24"]}
-    player._config = MagicMock()
-    player._config.get_value = values.get
+    _select_rates(player, ["44100||16", "48000||24", "96000||24"])
 
     assert player.deliveries_for(ContentType.FLAC) == deliveries
     assert player.get_supported_sample_rates(ContentType.FLAC) == flac_pairs
+
+
+@pytest.mark.parametrize("model_name", ["Chromecast Audio", "Google Nest Hub"])
+@pytest.mark.parametrize(
+    ("selected", "deliveries", "flac_pairs"),
+    [
+        (["44100||16", "48000||16"], HLS_ONLY, [(44100, 16), (48000, 16)]),
+        (["44100||16"], HLS_ONLY, [(44100, 16)]),
+        (["44100||16", "48000||24"], PLAIN, [(44100, 16), (48000, 24)]),
+        (["44100||16", "96000||16"], PLAIN, [(44100, 16), (96000, 16)]),
+        (["48000||16", "192000||24"], PLAIN, [(48000, 16), (192000, 24)]),
+    ],
+)
+def test_a_model_known_to_play_it_gets_hires_flac_as_a_plain_stream(
+    model_name: str,
+    selected: list[str],
+    deliveries: tuple[Delivery, ...],
+    flac_pairs: list[tuple[int, int]],
+) -> None:
+    """A pair above 16 bit or 48 kHz makes it a plain stream, in the pairs that are selected."""
+    player = _player(model_name, CAST_TYPE_AUDIO, GOOGLE)
+    _select_rates(player, selected)
+
+    assert player.deliveries_for(ContentType.FLAC) == deliveries
+    assert player.get_supported_sample_rates(ContentType.FLAC) == flac_pairs
+
+
+@pytest.mark.parametrize("is_stereo_pair", [False, True])
+def test_a_group_of_a_model_that_streams_hires_flac_keeps_hls(is_stereo_pair: bool) -> None:
+    """Neither the setting of a group nor that of its members makes it a plain stream."""
+    member = _player("Chromecast Audio", CAST_TYPE_AUDIO, GOOGLE)
+    group = _group([member])
+    group.cast_info.model_name = "Chromecast Audio"
+    group.cast_info.is_multichannel_group = is_stereo_pair
+    for player in (member, group):
+        _select_rates(player, ["48000||16", "96000||24"])
+
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+    assert group.get_supported_sample_rates(ContentType.FLAC) == [(48000, 16)]
+
+
+def test_a_group_of_samsung_speakers_gets_flac_in_16_bit() -> None:
+    """Only a single Samsung device gets FLAC over HLS in 24 bit."""
+    group = _group([_player("HW-LS60D", CAST_TYPE_AUDIO, SAMSUNG) for _ in range(2)])
+    _select_rates(group, ["44100||24", "48000||24"])
+
+    assert group.deliveries_for(ContentType.FLAC) == HLS_ONLY
+    assert group.get_supported_sample_rates(ContentType.FLAC) == [(44100, 16), (48000, 16)]
 
 
 @pytest.mark.parametrize(
@@ -178,6 +224,17 @@ def test_a_stereo_pair_gets_flac_as_hls() -> None:
 def test_a_cast_player_needs_short_segments() -> None:
     """A Cast player asks for the segments that a Chromecast Audio has room for."""
     assert _player("Chromecast Audio", CAST_TYPE_AUDIO, GOOGLE).needs_short_hls_segments is True
+
+
+def _select_rates(player: ChromecastPlayer, pairs: list[str]) -> None:
+    """
+    Set the sample rates setting of a player.
+
+    :param player: The player.
+    :param pairs: The selected pairs, each as the setting stores it.
+    """
+    player._config = MagicMock()
+    player._config.get_value = {CONF_SAMPLE_RATES: pairs}.get
 
 
 async def _playing_group(members_listed: bool = True) -> ChromecastPlayer:
