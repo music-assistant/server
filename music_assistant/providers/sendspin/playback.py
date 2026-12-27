@@ -861,9 +861,10 @@ class SendspinPlaybackSession:
         """
         Fade the audio out to silence, from the first audio the players can still take anew.
 
-        Returns once the fade played out, or at once when the player of the session has smooth
-        transitions switched off or the audio cannot be faded, which leaves the audio as it
-        was. After the fade the audio stays silent until the playback is cancelled.
+        The progress the players show stands still from the start of the fade. Returns once the
+        fade played out, or at once when the player of the session has smooth transitions
+        switched off or the audio cannot be faded, which leaves the audio and the progress as
+        they were. After the fade the audio stays silent until the playback is cancelled.
         """
         push_stream = self._push_stream
         wake_commit_loop = self._wake_commit_loop
@@ -880,6 +881,9 @@ class SendspinPlaybackSession:
         ):
             return
         fade = self._announcement = PauseFade(self._pcm_format)
+        if (metadata_role := self.player._metadata_role) is not None:
+            # the players show where the pause was pressed, not the audio that fades out
+            metadata_role.freeze_progress()
         wake_commit_loop()
         try:
             async with asyncio.timeout(_PAUSE_FADE_TIMEOUT_S):

@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from aiosendspin.server.roles import MetadataGroupRole
+from aiosendspin.server.roles.metadata.state import Metadata
 from music_assistant_models.enums import MediaType
 
 from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
@@ -27,6 +29,8 @@ from tests.providers.sendspin.test_explicit_stop_bridge_notify import _player_mo
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from aiosendspin.server import SendspinGroup
 
     from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
 
@@ -173,6 +177,30 @@ async def test_member_dsp_gets_the_same_fade_as_the_main_channel(
         await harness.close()
 
 
+async def test_shown_progress_stays_where_the_pause_was_pressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The progress the players show stands still at the pause, through the fade and the stop."""
+    harness = _MixHarness(monkeypatch)
+    metadata_role = _counting_metadata_role(harness)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        harness.clock.advance_us(500_000)
+        pause_ms = metadata_role.track_progress
+
+        await _start_fade(harness, commits=60)
+        harness.clock.advance_us(3_000_000)
+        assert metadata_role.track_progress == pause_ms
+        # as the stop of the group after the fade does
+        metadata_role.freeze_progress()
+        harness.clock.advance_us(1_000_000)
+
+        assert metadata_role.track_progress == pause_ms == 60_500
+    finally:
+        await harness.close()
+
+
 async def test_audio_that_fades_out_publishes_no_position(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,6 +219,19 @@ async def test_audio_that_fades_out_publishes_no_position(
         player.update_state.assert_not_called()
     finally:
         await harness.close()
+
+
+def _counting_metadata_role(harness: _MixHarness) -> MetadataGroupRole:
+    """Give the player of a harness a metadata role that shows a track counting from 1:00."""
+    group = SimpleNamespace(
+        _server=SimpleNamespace(clock=harness.clock), _signal_event=lambda _event: None
+    )
+    metadata_role = MetadataGroupRole(cast("SendspinGroup", group))
+    metadata_role.set_metadata(
+        Metadata(track_progress=60_000, track_duration=240_000, playback_speed=1000)
+    )
+    cast("MagicMock", harness.session.player)._metadata_role = metadata_role
+    return metadata_role
 
 
 def _bridge_client(*, timed_clears: bool, replace_lead_ms: int = 0) -> SimpleNamespace:
@@ -240,6 +281,7 @@ async def test_pause_that_does_not_fade_leaves_the_audio_as_it_is(
 ) -> None:
     """Without a fade the pause cuts the audio as the stop after it does."""
     harness = _MixHarness(monkeypatch)
+    metadata_role = _counting_metadata_role(harness)
     try:
         await harness.start()
         await harness.commit(50)
@@ -254,6 +296,8 @@ async def test_pause_that_does_not_fade_leaves_the_audio_as_it_is(
         cleared.assert_not_awaited()
         _, audio = harness.timeline()
         np.testing.assert_array_equal(audio, _music(0, len(audio)))
+        assert metadata_role.metadata is not None
+        assert metadata_role.metadata.playback_speed == 1000
     finally:
         await harness.close()
 
