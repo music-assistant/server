@@ -1250,7 +1250,10 @@ example.
    registers no protocol for a speaker while its set names it. A protocol of another provider that
    still finds such a speaker gets a new player, which the user removes.
 8. A protocol whose device plays 5.1 or 7.1 lists 6 or 8 next to 2 in the `channels` of each
-   `PlayableFormat` it takes that layout in. FLAC, WAV and raw PCM carry a layout. The sample
+   `PlayableFormat` it takes that layout in. FLAC, WAV and raw PCM carry a layout, and Dolby
+   Digital Plus (`ContentType.EAC3`) carries 5.1, over HLS (`Delivery.HLS`) at 48 kHz only. A
+   player that lists 5.1 only in Dolby Digital Plus gets that codec for the items with more than
+   two channels, and every other item in stereo in its usual codec. The sample
    rates and bit depths of a `PlayableFormat` hold for every channel count it lists, so a layout
    with other limits gets an entry of its own. The output channels setting of the protocol then
    offers 5.1 or 7.1, and a stream in that layout arrives in the order FL FR FC LFE BL BR, in
