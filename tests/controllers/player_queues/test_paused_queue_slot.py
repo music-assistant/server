@@ -5,8 +5,9 @@ A queue paused on a player that really pauses keeps its session and its source b
 with them a provider's stream slot, until the pause watcher stops it. A provider that allows
 one stream would make a play on any other player fail in that window.
 
-A playing queue keeps its slot. When its source is realtime, that slot stays taken until the
-item ends, so a start on another queue is refused at once instead of waiting its budget out.
+A playing queue keeps its slot. When its source is realtime, or its buffer filled up, that slot
+stays taken until the item ends, so a start on another queue is refused at once instead of waiting
+its budget out.
 A play command is refused that way before its tracks are fetched, unless one of the item's own
 sources has a free slot.
 
@@ -62,6 +63,7 @@ from music_assistant.controllers.player_queues.media_resolver import ResolvedIte
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import BUFFER_SIZE_MAP
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
@@ -79,6 +81,9 @@ BORROWING_QUEUE = "office"
 OWNER = "owner"
 BORROWER = "housemate"
 PCM_FORMAT = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
+# how the playback that holds the slot keeps it until its item ends
+REALTIME = "realtime"
+FULL_BUFFER = "full-buffer"
 
 
 class _SingleStreamProvider(MusicProvider):
@@ -154,6 +159,12 @@ async def _endless_source(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
 async def _finite_source(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
     """Deliver a few seconds of audio and end, like a track whose audio has fully arrived."""
     for _ in range(3):
+        yield b"\x00" * PCM_FORMAT.pcm_sample_size
+
+
+async def _long_source(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+    """Deliver audio as fast as there is room for it, like a track far longer than its buffer."""
+    while True:
         yield b"\x00" * PCM_FORMAT.pcm_sample_size
 
 
@@ -265,6 +276,12 @@ def rig(monkeypatch: pytest.MonkeyPatch) -> _Rig:
     return _Rig()
 
 
+@pytest.fixture(params=[REALTIME, FULL_BUFFER])
+def holder(request: pytest.FixtureRequest) -> str:
+    """Return how the playback that holds the slot keeps it: a realtime source or a full buffer."""
+    return cast("str", request.param)
+
+
 async def test_a_paused_queue_hands_its_slot_to_a_start_on_another_queue(rig: _Rig) -> None:
     """The paused queue is stopped for real, and the other queue takes the only slot."""
     paused_item = rig.add_queue(PAUSED_QUEUE, PlaybackState.PAUSED)
@@ -372,12 +389,11 @@ async def test_a_playing_queue_keeps_its_slot(rig: _Rig) -> None:
     await playing_buffer.clear()
 
 
-async def test_a_playing_realtime_holder_refuses_a_start_on_another_queue_at_once(
-    rig: _Rig,
+async def test_playback_that_keeps_its_slot_refuses_a_start_on_another_queue_at_once(
+    rig: _Rig, holder: str
 ) -> None:
-    """A realtime source keeps its slot until its item ends: the start is refused, naming it."""
-    playing_item = rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING, realtime=True)
-    playing_buffer = await rig.fill(playing_item)
+    """A source paced by playback keeps its slot until its item ends: the start is refused."""
+    playing_buffer = await _hold_the_slot(rig, holder)
     starting_item = rig.add_queue(STARTING_QUEUE, PlaybackState.IDLE)
 
     started = asyncio.get_running_loop().time()
@@ -893,17 +909,32 @@ def _playlist(item_id: str = "big") -> Playlist:
     )
 
 
-async def _hold_the_slot(rig: _Rig) -> AudioBuffer:
-    """Let realtime playback on another queue take the provider's only slot."""
+async def _hold_the_slot(rig: _Rig, holder: str = REALTIME) -> AudioBuffer:
+    """Let playback on another queue take the provider's only slot until its item ends."""
     rig.provider.available = True
-    return await rig.fill(rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING, realtime=True))
+    item = rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING, realtime=holder == REALTIME)
+    return await (rig.fill(item) if holder == REALTIME else _fill_up(rig, item))
+
+
+async def _fill_up(rig: _Rig, item: QueueItem) -> AudioBuffer:
+    """Fill the buffer of an item whose source is far longer than the buffer, until it is full."""
+    rig.audio._get_media_stream = _long_source  # type: ignore[method-assign]
+    try:
+        with patch.dict(BUFFER_SIZE_MAP, dict.fromkeys(BUFFER_SIZE_MAP, 4)):
+            buffer = await rig.fill(item)
+    finally:
+        rig.audio._get_media_stream = _endless_source  # type: ignore[method-assign]
+    async with asyncio.timeout(5):
+        while not buffer.paced_by_playback:
+            await asyncio.sleep(0)
+    return buffer
 
 
 async def test_a_play_on_a_held_source_is_refused_before_its_tracks_are_fetched(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """The refusal comes once the playlist itself is known, and the queue stays as it was."""
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     queued = rig.add_queue(STARTING_QUEUE, PlaybackState.IDLE)
     queue_data = rig.queues._queue_data[STARTING_QUEUE]
     seed = _playlist("earlier")
@@ -963,10 +994,10 @@ async def test_a_free_second_account_streams_an_item_mapped_to_the_busy_one(rig:
 
 
 async def test_a_free_account_the_user_may_not_use_does_not_keep_a_play_going(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """Only the sources the user may play from count as free."""
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     _second_account(rig)
     track = Track(
         item_id="7",
@@ -1027,15 +1058,17 @@ def _owned_by(rig: _Rig, owner: str | None = OWNER) -> None:
     )
 
 
-async def _borrow(rig: _Rig, userid: str | None = BORROWER) -> tuple[QueueItem, AudioBuffer]:
-    """Let realtime playback for the given user take the account's only slot, 42s in its item."""
+async def _borrow(
+    rig: _Rig, userid: str | None = BORROWER, holder: str = REALTIME
+) -> tuple[QueueItem, AudioBuffer]:
+    """Let playback for the given user take the account's only slot, 42s in its item."""
     rig.provider.available = True
-    item = rig.add_queue(BORROWING_QUEUE, PlaybackState.PLAYING, realtime=True)
+    item = rig.add_queue(BORROWING_QUEUE, PlaybackState.PLAYING, realtime=holder == REALTIME)
     queue_data = rig.queues._queue_data[BORROWING_QUEUE]
     queue_data.userid = userid
     queue_data.queue.elapsed_time = 42
     queue_data.queue.elapsed_time_last_updated = time.time()
-    return item, await rig.fill(item)
+    return item, await (rig.fill(item) if holder == REALTIME else _fill_up(rig, item))
 
 
 def _owner_queue(rig: _Rig, userid: str | None = OWNER) -> QueueItem:
@@ -1098,12 +1131,12 @@ def _logged_giving_way(rig: _Rig, outcome: str) -> bool:
 
 
 async def test_a_playing_borrower_gives_way_to_the_owner_and_goes_on_from_another_account(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """The owner's start gets the account, and the borrower resumes where it was on a free one."""
     _owned_by(rig)
     second = _second_account(rig)
-    borrowed_item, borrowed_buffer = await _borrow(rig)
+    borrowed_item, borrowed_buffer = await _borrow(rig, holder=holder)
     owner_item = _owner_queue(rig)
     resumed = _follow_resumes(rig)
 
@@ -1234,10 +1267,11 @@ async def test_only_a_queue_borrowing_the_account_gives_way_to_its_owner(
     holder_user: str | None,
     starting_user: str | None,
     gives_way: bool,
+    holder: str,
 ) -> None:
-    """A realtime holder playing the account for someone else gives it up to its owner alone."""
+    """A holder playing the account for someone else gives it up to its owner alone."""
     _owned_by(rig, owner)
-    _, buffer = await _borrow(rig, holder_user)
+    _, buffer = await _borrow(rig, holder_user, holder)
     _owner_queue(rig, starting_user)
 
     with contextlib.nullcontext() if gives_way else pytest.raises(ProviderStreamHeldError):
@@ -1303,15 +1337,15 @@ def _start_by_command(rig: _Rig) -> QueueItem:
 
 
 async def test_a_start_with_the_take_over_setting_on_stops_the_playback_holding_the_slot(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """The holding queue stops where it was and is not resumed elsewhere; the start plays."""
     _set_take_over(rig)
-    holder_buffer = await _hold_the_slot(rig)
-    holder = rig.queues._queue_data[PAUSED_QUEUE]
-    holder_items = list(holder.items)
-    holder.queue.elapsed_time = 42
-    holder.queue.elapsed_time_last_updated = time.time()
+    holder_buffer = await _hold_the_slot(rig, holder)
+    holder_data = rig.queues._queue_data[PAUSED_QUEUE]
+    holder_items = list(holder_data.items)
+    holder_data.queue.elapsed_time = 42
+    holder_data.queue.elapsed_time_last_updated = time.time()
     resumed = _follow_resumes(rig)
     starting_item = _start_by_command(rig)
 
@@ -1324,9 +1358,9 @@ async def test_a_start_with_the_take_over_setting_on_stops_the_playback_holding_
     assert rig.provider.stream_slot_holders == (buffer,)
     rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
     assert holder_buffer.cancelled
-    assert holder.session_id is None
-    assert holder.queue.resume_pos >= 42
-    assert holder.items == holder_items
+    assert holder_data.session_id is None
+    assert holder_data.queue.resume_pos >= 42
+    assert holder_data.items == holder_items
     assert resumed == []
     rig.queues.logger.info.assert_any_call(  # type: ignore[attr-defined]
         ANY, PAUSED_QUEUE, STARTING_QUEUE, INSTANCE
@@ -1336,11 +1370,11 @@ async def test_a_start_with_the_take_over_setting_on_stops_the_playback_holding_
 
 @pytest.mark.parametrize("stored", [False, "GLOBAL"], ids=["off", "never-set"])
 async def test_a_start_with_the_take_over_setting_off_is_refused_as_before(
-    rig: _Rig, stored: object
+    rig: _Rig, stored: object, holder: str
 ) -> None:
     """The start is refused at once, naming the holder, and nothing is stopped."""
     _set_take_over(rig, stored)
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     starting_item = _start_by_command(rig)
 
     started = asyncio.get_running_loop().time()
@@ -1356,11 +1390,11 @@ async def test_a_start_with_the_take_over_setting_off_is_refused_as_before(
 
 
 async def test_a_start_with_the_take_over_setting_on_leaves_a_player_out_of_reach_alone(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """A user who may not control the holding player is refused as before, learning nothing."""
     _set_take_over(rig)
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     starting_item = _start_by_command(rig)
     set_current_user(
         User(user_id="kid", username="kid", role=UserRole.USER, player_filter=[STARTING_QUEUE])
@@ -1388,11 +1422,11 @@ async def test_a_start_with_the_take_over_setting_on_leaves_a_player_out_of_reac
     ids=["the-stream-of-an-item-it-plays-on-to", "playback-the-server-continues"],
 )
 async def test_a_queue_that_plays_on_by_itself_takes_no_playback_over(
-    rig: _Rig, own_play_action: bool, continues_playback: bool
+    rig: _Rig, own_play_action: bool, continues_playback: bool, holder: str
 ) -> None:
     """Only a start a command asked for stops other playback: a queue moving on is refused."""
     _set_take_over(rig, continues_playback=continues_playback)
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     next_item = rig.add_queue(STARTING_QUEUE, PlaybackState.PLAYING)
     rig.queues._queue_data[STARTING_QUEUE].own_play_action = own_play_action
 
@@ -1410,11 +1444,11 @@ async def test_a_queue_that_plays_on_by_itself_takes_no_playback_over(
     ids=["on", "off", "on-for-playback-the-server-continues"],
 )
 async def test_a_play_is_refused_early_only_when_it_may_not_take_the_playback_over(
-    rig: _Rig, stored: object, continues_playback: bool, refused: bool
+    rig: _Rig, stored: object, continues_playback: bool, refused: bool, holder: str
 ) -> None:
     """A play that takes the held source over goes ahead to its tracks."""
     _set_take_over(rig, stored, continues_playback)
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
 
     with pytest.raises(ProviderStreamHeldError) if refused else contextlib.nullcontext():
         rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, None)
@@ -1423,12 +1457,12 @@ async def test_a_play_is_refused_early_only_when_it_may_not_take_the_playback_ov
 
 
 async def test_a_start_with_the_take_over_setting_on_plays_from_a_free_account_first(
-    rig: _Rig,
+    rig: _Rig, holder: str
 ) -> None:
     """A free second account of the service plays the start, and the holder plays on."""
     _set_take_over(rig)
     second = _second_account(rig)
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     _follow_resumes(rig)
     starting_item = _start_by_command(rig)
 
@@ -1483,7 +1517,7 @@ async def test_a_start_with_the_take_over_setting_on_waits_for_a_holder_without_
 
 
 async def test_playback_a_start_takes_over_stays_stopped_with_a_free_source_of_its_own(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, holder: str
 ) -> None:
     """The stopped queue keeps its position and does not go on from an account it may use."""
     _set_take_over(rig)
@@ -1492,7 +1526,7 @@ async def test_playback_a_start_takes_over_stays_stopped_with_a_free_source_of_i
     monkeypatch.setattr(
         audio_mod, "playback_sources", AsyncMock(return_value=PlaybackSources([INSTANCE], []))
     )
-    holder_buffer = await _hold_the_slot(rig)
+    holder_buffer = await _hold_the_slot(rig, holder)
     resumed = _follow_resumes(rig)
     starting_item = _start_by_command(rig)
 
@@ -1508,3 +1542,82 @@ async def test_playback_a_start_takes_over_stays_stopped_with_a_free_source_of_i
     assert resumed == []
     assert second.stream_slot_holders == ()
     await buffer.clear()
+
+
+async def _prepare_a_long_next_track(rig: _Rig) -> AudioBuffer:
+    """Let a playing queue prepare its next track ahead of time, until that buffer is full."""
+    rig.provider.available = True
+    rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING)
+    next_item = _queue_item(PAUSED_QUEUE)
+    next_item.queue_item_id = "next-item"
+    rig.queues._queue_data[PAUSED_QUEUE].items.append(next_item)
+    return await _fill_up(rig, next_item)
+
+
+async def test_a_queue_whose_next_track_filled_its_buffer_holds_the_slot(rig: _Rig) -> None:
+    """The next track keeps its slot until it played, so a start elsewhere is refused at once."""
+    next_buffer = await _prepare_a_long_next_track(rig)
+    starting_item = _start_by_command(rig)
+
+    with pytest.raises(ProviderStreamHeldError) as exc_info:
+        await rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=15)
+
+    assert exc_info.value.data is not None
+    assert exc_info.value.data["queue_id"] == PAUSED_QUEUE
+    rig.stop_device.assert_not_awaited()
+    assert next_buffer.is_buffering
+    await next_buffer.clear()
+
+
+async def test_a_start_with_the_take_over_setting_on_stops_the_queue_whose_next_track_holds_it(
+    rig: _Rig,
+) -> None:
+    """That queue stops as a whole and keeps both its tracks; the start plays."""
+    _set_take_over(rig)
+    next_buffer = await _prepare_a_long_next_track(rig)
+    starting_item = _start_by_command(rig)
+
+    buffer = await rig.audio.get_audio_buffer(
+        starting_item, reason="prepare", capacity_wait_timeout=5
+    )
+
+    assert buffer is not None
+    assert rig.provider.stream_slot_holders == (buffer,)
+    rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
+    assert next_buffer.cancelled
+    holder = rig.queues._queue_data[PAUSED_QUEUE]
+    assert [item.queue_item_id for item in holder.items] == [f"item-{PAUSED_QUEUE}", "next-item"]
+    await buffer.clear()
+
+
+async def test_a_holder_that_still_fills_its_buffer_is_waited_for_rather_than_stopped(
+    rig: _Rig,
+) -> None:
+    """A source with room left in its buffer gives its slot back soon, so the start waits."""
+    _set_take_over(rig)
+    track_end = asyncio.Event()
+
+    async def _short_track(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(3):
+            yield b"\x00" * PCM_FORMAT.pcm_sample_size
+        await track_end.wait()
+
+    rig.audio._get_media_stream = _short_track  # type: ignore[method-assign]
+    holder_buffer = await rig.fill(rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING))
+    rig.audio._get_media_stream = _endless_source  # type: ignore[method-assign]
+    starting_item = _start_by_command(rig)
+
+    starting = asyncio.create_task(
+        rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=5)
+    )
+    await asyncio.sleep(0.1)
+    assert not starting.done()
+    assert not holder_buffer.paced_by_playback
+    track_end.set()
+    buffer = await asyncio.wait_for(starting, 5)
+
+    assert buffer is not None
+    assert rig.provider.stream_slot_holders == (buffer,)
+    rig.stop_device.assert_not_awaited()
+    await buffer.clear()
+    await holder_buffer.clear()

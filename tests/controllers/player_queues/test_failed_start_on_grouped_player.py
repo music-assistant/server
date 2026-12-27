@@ -47,8 +47,10 @@ from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, CONF_TAKE
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players.announcements import _RestorePoint
+from music_assistant.controllers.streams import audio_buffer as audio_buffer_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import RADIO_BUFFER_SIZE
 from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     MusicProvider,
@@ -203,8 +205,13 @@ class _Setup:
                     protocol._cache.clear()
                 player.update_state(force_update=True, signal_event=False)
 
-    async def start_owner(self) -> None:
-        """Let the owner's queue play an item whose buffer takes the provider's one stream."""
+    async def start_owner(self, fill_up: bool = False) -> None:
+        """
+        Let the owner's queue play an item whose buffer takes the provider's one stream.
+
+        :param fill_up: Whether the item's buffer fills up, so its source goes on at the pace of
+            playback.
+        """
         item = QueueItem(
             queue_id=self.owner,
             queue_item_id="held",
@@ -229,13 +236,19 @@ class _Setup:
         data.queue.state = PlaybackState.PLAYING
         data.queue.current_index = 0
         data.queue.current_item = item
-        self.holder_buffer = await AudioBuffer.get_buffer(
-            self.mass,
-            item.streamdetails,
-            wait_ready=True,
-            source_wait_timeout=0,
-            on_created=functools.partial(self.queues.register_audio_buffer, item),
-        )
+        # a window shorter than the audio the source delivers fills up
+        window = 2 if fill_up else RADIO_BUFFER_SIZE
+        with patch.object(audio_buffer_mod, "RADIO_BUFFER_SIZE", window):
+            self.holder_buffer = await AudioBuffer.get_buffer(
+                self.mass,
+                item.streamdetails,
+                wait_ready=True,
+                source_wait_timeout=0,
+                on_created=functools.partial(self.queues.register_audio_buffer, item),
+            )
+        async with asyncio.timeout(1):
+            while self.holder_buffer.paced_by_playback != (fill_up or self.holder_realtime):
+                await asyncio.sleep(0)
         assert not self.provider.has_available_stream_slot
 
     async def cleanup(self) -> None:
@@ -397,14 +410,16 @@ def _no_playback_sources() -> Any:
 
 
 @contextlib.asynccontextmanager
-async def _setup(kind: str | None, holder_realtime: bool) -> AsyncIterator[_Setup]:
+async def _setup(
+    kind: str | None, holder_realtime: bool, holder_fills_up: bool = False
+) -> AsyncIterator[_Setup]:
     """Yield a setup whose owner is playing, cleaned up afterwards."""
     setup = _Setup(kind, holder_realtime)
     # a start waits this long for the held stream before it gives up
     setup.audio.get_audio_buffer = functools.partial(  # type: ignore[method-assign]
         setup.audio.get_audio_buffer, capacity_wait_timeout=0.2
     )
-    await setup.start_owner()
+    await setup.start_owner(holder_fills_up)
     try:
         yield setup
     finally:
@@ -527,11 +542,16 @@ def _take_over_on(setup: _Setup) -> None:
 
 
 @pytest.mark.parametrize("kind", [*KINDS, None])
+@pytest.mark.parametrize(
+    ("holder_realtime", "holder_fills_up"),
+    [(True, False), (False, True)],
+    ids=["realtime-holder", "full-buffer-holder"],
+)
 async def test_with_the_take_over_setting_on_the_request_stops_the_holder_and_plays(
-    kind: str | None,
+    kind: str | None, holder_realtime: bool, holder_fills_up: bool
 ) -> None:
     """The request stops the playback that holds the stream itself, and plays at once."""
-    async with _setup(kind, holder_realtime=True) as setup:
+    async with _setup(kind, holder_realtime, holder_fills_up) as setup:
         _take_over_on(setup)
 
         await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)

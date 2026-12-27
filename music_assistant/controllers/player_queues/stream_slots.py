@@ -172,16 +172,17 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         """
         Return whether another queue holds a slot of a full provider it gives up to the given one.
 
-        That is a paused queue on a player the caller may control, and a queue whose realtime
-        source plays the account for someone other than its owner, when the given queue plays
-        for that owner.
+        That is a paused queue on a player the caller may control, and a queue whose source is
+        paced by playback (see AudioBuffer.paced_by_playback) and plays the account for someone
+        other than its owner, when the given queue plays for that owner.
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
-        :param stop_playback: Ask instead for a queue whose realtime playback holds the only
-            slot, on a player the caller may control, which the given queue's own play action
-            stops when the provider's take-over setting is on. Playback the server continues
-            by itself, such as to the next item of a queue, stops nothing.
+        :param stop_playback: Ask instead for a queue whose playback holds the only slot
+            (see refuse_held_stream_slot), on a player the caller may control, which the given
+            queue's own play action stops when the provider's take-over setting is on.
+            Playback the server continues by itself, such as to the next item of a queue,
+            stops nothing.
         """
         return (
             self._stream_slot_to_take_over(provider_instance, queue_id, stop_playback) is not None
@@ -189,9 +190,9 @@ class StreamSlotsMixin(_PlayerQueuesBase):
 
     def refuse_held_stream_slot(self, provider_instance: str, queue_id: str) -> None:
         """
-        Raise when another queue's realtime playback holds the only slot of a provider.
+        Raise when another queue's playback holds the only slot of a provider.
 
-        A realtime source hands its audio over at playback pace, so its slot stays taken for
+        A source paced by playback (see AudioBuffer.paced_by_playback) keeps its slot for about
         as long as its item plays: a queue starting on that provider has nothing to wait
         for. A paused holder is left alone, as it hands its slot over instead, and so is one
         that plays the account for someone other than the owner the given queue plays for.
@@ -209,7 +210,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         self, media_item: Playlist | Album | Track, queue_id: str, user: User | None
     ) -> None:
         """
-        Raise when realtime playback on other queues holds the slot of every source of an item.
+        Raise when playback on other queues holds the slot of every source of an item.
 
         A source whose take-over setting is on counts as free when that playback is on a player
         the caller may control: the start stops it.
@@ -258,8 +259,8 @@ class StreamSlotsMixin(_PlayerQueuesBase):
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot, which is never stopped itself.
-        :param stop_playback: Stop instead the queue whose realtime playback holds the only
-            slot, as has_stream_slot_to_take_over describes. It stays stopped, at its position.
+        :param stop_playback: Stop instead the queue whose playback holds the only slot, as
+            has_stream_slot_to_take_over describes. It stays stopped, at its position.
         :return: Whether the other queue's session was ended, which frees its slot shortly.
         """
         if (
@@ -546,7 +547,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         self, provider_instance: str, queue_id: str, userid: str | None, takes_over: bool = False
     ) -> None:
         """
-        Raise when another queue's realtime playback holds the only slot of a provider.
+        Raise when another queue's playback holds the only slot of a provider.
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
@@ -580,7 +581,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
 
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
-        :param stop_playback: Return the queue whose realtime playback the given queue's start
+        :param stop_playback: Return the queue whose playback the given queue's start
             stops instead (see has_stream_slot_to_take_over).
         """
         if (provider := self._full_provider(provider_instance)) is None:
@@ -618,7 +619,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         self, provider: MusicProvider, queue_id: str, userid: str | None
     ) -> Iterator[str]:
         """
-        Yield the other queues whose realtime playback keeps the only slot of a provider.
+        Yield the other queues whose playback keeps the only slot of a provider.
 
         A paused queue hands its slot over instead, and so does one that gives way to the
         owner the given playback is for.
@@ -629,7 +630,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         """
         for holder_id, holder in self._held_stream_slots(provider, queue_id):
             if (
-                holder.is_realtime
+                holder.paced_by_playback
                 and not self._is_paused(holder_id)
                 and not self._gives_way(holder_id, holder, provider.instance_id, userid)
             ):
@@ -662,7 +663,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         Return whether a queue gives its slot of a provider up to playback for the given user.
 
         It does when the user owns the account, the queue plays for someone else and its
-        source delivers at playback pace, so it would keep the slot for as long as its item
+        source is paced by playback, so it would keep the slot for about as long as its item
         plays.
 
         :param holder_id: The queue that holds the slot.
@@ -672,7 +673,7 @@ class StreamSlotsMixin(_PlayerQueuesBase):
         """
         return (
             userid is not None
-            and holder.is_realtime
+            and holder.paced_by_playback
             and self._queue_data[holder_id].userid != userid
             and source_owner(self.mass, provider_instance) == userid
         )
