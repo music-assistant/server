@@ -700,8 +700,10 @@ async def test_a_part_has_the_headers_of_its_stream_but_the_one_that_announces_t
         ),
     ]
 
-    for (stream, _stream_body), (part, _part_body) in answers:
+    for (stream, _stream_body), (part, part_body) in answers:
         assert (stream.status, part.status) == (200, 206)
+        # no titles are framed into a part
+        assert part_body == AUDIO[:128_000]
         stream_headers = {name.lower(): value for name, value in stream.headers.items()}
         part_headers = {name.lower(): value for name, value in part.headers.items()}
         # the titles go into a stream that has no length, a part has a length and no titles
@@ -856,6 +858,21 @@ async def test_a_player_that_also_needs_a_length_gets_a_part_as_it_is(
     # more than a reader of files counts, as for every player that needs a length
     assert (resp.status, resp.content_length) == (200, 44 + 12 * 3600 * 176_400)
     held_open.assert_awaited_once()
+
+
+async def test_a_live_source_for_a_player_that_also_needs_a_length_is_a_part_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A part has its own length; the stream itself declares twelve hours."""
+    ctrl, _provider, player, session, _encoder = _live_source_rig(monkeypatch)
+    player.playback_quirks.add(PlaybackQuirk.REQUIRES_CONTENT_LENGTH)
+
+    resp, _body = await _fetch_source(ctrl, session, FIRST_BYTES)
+
+    assert (resp.status, resp.content_length) == (206, 128_000)
+    assert resp.headers["Content-Range"] == f"bytes 0-127999/{MP3_DECLARED_SIZE}"
+    resp, _body = await _fetch_source(ctrl, session, None, wanted=128_000)
+    assert (resp.status, resp.content_length) == (200, MP3_DECLARED_SIZE)
 
 
 @pytest.mark.parametrize(

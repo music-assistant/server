@@ -478,57 +478,24 @@ class LiveSources:
             **(icy.headers if icy else {}),
             **_audio_source_headers(source_name, output_format.output_format_str),
         }
-        if part is not None:
+        stream_part = None
+        if part is None:
+            resp = web.StreamResponse(status=200, reason="OK", headers=headers)
+            if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
+                resp.content_length = declared_stream_size(output_format)
+        else:
             # a part is cut by its place in the stream, which titles framed in would shift
             headers.pop("icy-metaint", None)
             stream_part = StreamPart(part, output_format, headers)
-            await stream_part.response.prepare(request)
-            audio_bytes = self._encode_audio_source(
-                player,
-                session,
-                streamdetails,
-                stream_session_id,
-                pcm_format,
-                output_format,
-                wav_data_size=declared_wav_data_size(output_format),
-            )
-            return stream_part.response, stream_part.cut(audio_bytes)
-        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
-            resp.content_length = declared_stream_size(output_format)
+            resp = stream_part.response
         await resp.prepare(request)
-        audio_bytes = self._encode_audio_source(
-            player, session, streamdetails, stream_session_id, pcm_format, output_format
-        )
-        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
+        wav_data_size = declared_wav_data_size(output_format) if stream_part else None
 
-    def _encode_audio_source(
-        self,
-        player: PlayerProtocol,
-        session: AudioSourceSession,
-        streamdetails: StreamDetails,
-        stream_session_id: str,
-        pcm_format: AudioFormat,
-        output_format: AudioFormat,
-        wav_data_size: int | None = None,
-    ) -> AsyncGenerator[bytes]:
-        """
-        Return the audio of a live source as a player gets it.
-
-        :param player: The player consuming the stream.
-        :param session: The session whose source is being streamed.
-        :param streamdetails: The stream details resolved for that source.
-        :param stream_session_id: Token of the stream request that claimed the session.
-        :param pcm_format: PCM format the source is read in.
-        :param output_format: Format the stream is sent in.
-        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
-            None for a stream of unknown length.
-        """
         audio_input = self.streams.audio.get_audio_source_stream(
             streamdetails=streamdetails,
             pcm_format=pcm_format,
             raise_on_error=False,
-            display_name=self._audio_source_name(session, player),
+            display_name=source_name,
             source_session=session,
             stream_session_id=stream_session_id,
         )
@@ -581,7 +548,9 @@ class LiveSources:
                 in player.playback_quirks,
                 wav_data_size=wav_data_size,
             )
-        return audio_bytes
+        if stream_part is not None:
+            return resp, stream_part.cut(audio_bytes)
+        return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
     async def _audio_source_formats(
         self, request: web.Request, player: PlayerProtocol, streamdetails: StreamDetails
