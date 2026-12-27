@@ -4446,9 +4446,20 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         }
 
     async def _mark_items(
-        self, media_items: list[MediaItemType | ItemMapping], *, fully_played: bool
+        self,
+        media_items: list[MediaItemType | ItemMapping],
+        *,
+        fully_played: bool,
+        report_in_background: bool = False,
     ) -> None:
-        """Store the items as played to the end or as unplayed, and tell their music sources."""
+        """
+        Store the items as played to the end or as unplayed, and tell their music sources.
+
+        :param media_items: The media items to mark.
+        :param fully_played: Whether they are marked as played or as unplayed.
+        :param report_in_background: Tell the music sources in a background task. Not for
+            unplayed items, which show the state their music sources list.
+        """
         user = get_current_user()
         user_ids = await self._get_playlog_user_ids(user)
         timestamp = utc_timestamp()
@@ -4483,17 +4494,27 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     userid=user.user_id if user else None,
                 )
         await self._forward_marked_items(
-            [media_item for _, media_item in resolved], user, fully_played=fully_played
+            [media_item for _, media_item in resolved],
+            user,
+            fully_played=fully_played,
+            in_background=report_in_background,
         )
 
     async def _forward_marked_items(
-        self, media_items: list[MediaItemType], user: User | None, *, fully_played: bool
+        self,
+        media_items: list[MediaItemType],
+        user: User | None,
+        *,
+        fully_played: bool,
+        in_background: bool,
     ) -> None:
         """Report the marked items to their music sources, in one call per account."""
+        allowed = visible_playback_sources(self.mass, user) if user else None
         reports: dict[MusicProvider, list[PlayReport]] = {}
         podcasts: dict[str | None, Podcast | ItemMapping] = {}
         for media_item in media_items:
-            for music_prov, prov_item_id in self._play_report_targets(media_item, user):
+            await asyncio.sleep(0)
+            for music_prov, prov_item_id in self._play_report_targets(media_item, allowed):
                 reports.setdefault(music_prov, []).append(
                     PlayReport(
                         media_item=media_item,
@@ -4504,23 +4525,42 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 )
             if isinstance(media_item, PodcastEpisode):
                 podcasts[media_item.podcast.uri] = media_item.podcast
-        with request_priority(RequestPriority.LOW):
-            results = await asyncio.gather(
-                *(music_prov.on_played_batch(batch) for music_prov, batch in reports.items()),
-                return_exceptions=True,
-            )
-        for music_prov, result in zip(reports, results, strict=True):
-            if isinstance(result, Exception):
-                self.logger.warning("Unable to report plays to %s: %s", music_prov.name, result)
-        # the cached episodes hold the played state their music sources reported before
-        for podcast in podcasts.values():
-            await invalidate_listings(self.mass, podcast)
+        if not reports:
+            return
+
+        async def _report() -> None:
+            with request_priority(RequestPriority.LOW):
+                results = await asyncio.gather(
+                    *(music_prov.on_played_batch(batch) for music_prov, batch in reports.items()),
+                    return_exceptions=True,
+                )
+            for music_prov, result in zip(reports, results, strict=True):
+                if isinstance(result, Exception):
+                    message = f"Unable to report plays to {music_prov.name}: {result}"
+                    self.logger.warning(message)
+                    report_current_task_failure(message)
+            # the cached episodes hold the played state their music sources reported before
+            for podcast in podcasts.values():
+                await invalidate_listings(self.mass, podcast)
+
+        if not in_background:
+            await _report()
+            return
+        self.mass.tasks.run_background_task(
+            name=f"Report {len(media_items)} played items",
+            handler=_report,
+            translation_key="report_played_items",
+            translation_owner=self.translation_owner,
+            translation_args=[len(media_items)],
+            user_id=user.user_id if user else None,
+            metadata={"task_domain": "report_played_items", "item_count": len(media_items)},
+            priority=True,
+        )
 
     def _play_report_targets(
-        self, media_item: MediaItemType, user: User | None
+        self, media_item: MediaItemType, allowed: list[str] | None
     ) -> Iterator[tuple[MusicProvider, str]]:
-        """Yield the music sources that may serve this user, with the item's id on each."""
-        allowed = visible_playback_sources(self.mass, user) if user else None
+        """Yield the allowed music sources that hold the item, with its id on each."""
         reported_to: set[str] = set()
         for prov_mapping in media_item.provider_mappings:
             # a mapping on another account of a service the user has their own of is
@@ -4567,7 +4607,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         )
         reports: list[Coroutine[Any, Any, None]] = []
         # a report of a provider's own account must not reach any other account
-        targets = () if provider_instance_id else self._play_report_targets(media_item, user)
+        targets: Iterable[tuple[MusicProvider, str]] = ()
+        if not provider_instance_id:
+            allowed = visible_playback_sources(self.mass, user) if user else None
+            targets = self._play_report_targets(media_item, allowed)
         for music_prov, prov_item_id in targets:
             report = music_prov.on_played(
                 media_type=media_item.media_type,

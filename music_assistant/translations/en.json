@@ -1033,6 +1033,7 @@
   "core.music.background_task.import_radios": "Import {0} radio stations",
   "core.music.background_task.reconcile_duplicate_tracks": "Reconcile duplicate tracks",
   "core.music.background_task.remove_playlist_tracks": "Remove items from playlist {0}",
+  "core.music.background_task.report_played_items": "Report {0} played items to their music sources",
   "core.music.background_task.scan_genre_mappings": "Scan genre mappings",
   "core.music.background_task.sync_provider_albums": "Sync Albums for {0}",
   "core.music.background_task.sync_provider_artists": "Sync Artists for {0}",

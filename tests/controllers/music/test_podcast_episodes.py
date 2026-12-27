@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import MediaType, ProviderType, SortField
+from music_assistant_models.enums import MediaType, ProviderType, SortField, TaskStatus
 from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
@@ -51,6 +51,7 @@ class _StubPodcastProvider(MusicProvider):
         # per listing whether it was asked past the provider's own cache
         self.bypassed: list[bool] = []
         self.played: list[tuple[str, bool]] = []
+        self.report_error: Exception | None = None
         self.config = MagicMock()
         self.config.instance_id = INSTANCE
         self.manifest = MagicMock()
@@ -87,6 +88,8 @@ class _StubPodcastProvider(MusicProvider):
     ) -> None:
         """Take a play report in as progress of its own, as Audiobookshelf does."""
         self.played.append((prov_item_id, fully_played))
+        if self.report_error:
+            raise self.report_error
         for episode in self.episodes:
             if episode.item_id == prov_item_id:
                 episode.fully_played = fully_played
@@ -209,6 +212,16 @@ async def _add_progress(
         },
         allow_replace=True,
     )
+
+
+async def _reports_delivered(mass: MusicAssistant) -> None:
+    """Wait until the marked items were reported to their music sources."""
+    async with asyncio.timeout(5):
+        while any(
+            task.status in (TaskStatus.PENDING, TaskStatus.RUNNING)
+            for task in mass.tasks.get_tasks_by_metadata(task_domain="report_played_items")
+        ):
+            await asyncio.sleep(0.01)
 
 
 def _ids(episodes: list[PodcastEpisode]) -> list[str]:
@@ -386,6 +399,10 @@ async def test_marking_older_episodes_played(mass: MusicAssistant) -> None:
         assert await _played() == ["ep2"]
         marked = await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
         assert marked == 2
+        # they show as played before their provider knows
+        assert provider.played == []
+        assert await _played() == ["ep3", "ep2", "ep1"]
+        await _reports_delivered(mass)
         assert await _played() == ["ep3", "ep2", "ep1"]
         assert provider.played == [("ep3", True), ("ep1", True)]
 
@@ -395,12 +412,44 @@ async def test_marking_older_episodes_played(mass: MusicAssistant) -> None:
         await mass.music.mark_items_unplayed([provider.episodes[2], provider.episodes[4]])
         assert await _played() == ["ep2"]
 
-        # local files without a track number: which one is older is unknown
-        for episode in provider.episodes:
+        # local files without a track number: whether they are older is unknown
+        for episode in provider.episodes[1:]:
             episode.position = 0
         await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, force_refresh=True)
-        assert not await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        assert not await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep5")
     assert not await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY)
+
+
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (InvalidDataError("bad episode"), ["ep3", "ep2", "ep1"]),
+        # the account is asked to wait, so the other episodes are not tried
+        (ResourceTemporarilyUnavailable("rate limited"), ["ep3"]),
+    ],
+)
+async def test_failing_reports_of_marked_episodes(
+    mass: MusicAssistant, error: Exception, reported: list[str]
+) -> None:
+    """The episodes stay played, and the task tells that their provider was not reached."""
+    provider = _StubPodcastProvider(_episodes(4))
+    provider.report_error = error
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        await _reports_delivered(mass)
+        listed = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
+    assert _ids(listed) == ["ep3", "ep2", "ep1"]
+    assert [item_id for item_id, _ in provider.played] == reported
+    (task,) = mass.tasks.get_tasks_by_metadata(task_domain="report_played_items")
+    assert task.failure_count == len(reported)
 
 
 async def test_the_progress_of_a_playing_episode_keeps_the_cached_listing(

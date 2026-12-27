@@ -19,6 +19,7 @@ from music_assistant_models.enums import ArtistType, ExternalID, MediaType, Prov
 from music_assistant_models.errors import (
     AudioError,
     InvalidDataError,
+    LoginFailed,
     MediaNotFoundError,
     MusicAssistantError,
     ProviderPermissionDenied,
@@ -1280,6 +1281,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         :param reports: The marked items.
         """
         for report in reports:
+            await asyncio.sleep(0)
             try:
                 await self.on_played(
                     media_type=report.media_item.media_type,
@@ -1288,11 +1290,18 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     position=report.position,
                     media_item=report.media_item,
                 )
+            except (
+                LoginFailed,
+                ProviderUnavailableError,
+                ResourceTemporarilyUnavailable,
+                RetriesExhausted,
+            ):
+                # the other items would fail for the same reason
+                raise
             except Exception as err:  # noqa: BLE001
-                # one failing item must not hold back the others
-                self.logger.warning(
-                    "Unable to report the play of %s: %s", report.media_item.name, err
-                )
+                message = f"Unable to report the play of {report.media_item.name}: {err}"
+                self.logger.warning(message)
+                report_current_task_failure(message)
 
     async def on_playback_progress(
         self,

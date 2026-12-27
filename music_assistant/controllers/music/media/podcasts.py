@@ -323,12 +323,11 @@ class PodcastsController(MediaControllerBase[Podcast]):
         position = next((x.position for x in episodes if x.item_id == episode_id), None)
         if position is None:
             raise MediaNotFoundError(f"Episode {episode_id} not found in podcast {item_id}")
-        # the newest episode has the highest position; episodes without one share position 0,
-        # so none of them counts as older than another
+        # the newest episode has the highest position; 0 means the position is unknown
         older: list[MediaItemType | ItemMapping] = [
-            x for x in episodes if x.position < position and not x.fully_played
+            x for x in episodes if 0 < x.position < position and not x.fully_played
         ]
-        await self.mass.music.mark_items_played(older)
+        await self.mass.music._mark_items(older, fully_played=True, report_in_background=True)
         return len(older)
 
     async def episode(
