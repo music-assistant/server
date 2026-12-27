@@ -1283,12 +1283,14 @@ class AuthenticationManager:
         Get what a login page offers: the sign-in methods and whether passwords work.
 
         The methods are the loaded auth providers, Home Assistant first and then by name. One
-        that can not be used right now is listed with the reason. When a user has a passkey for
-        passkey_rp_id, the method "passkey" comes first: offer it on a page of that host and start
-        it with auth/passkey/login/options. password_enabled tells whether every user can sign in
-        with a password; an administrator always can. The method in auto_launch_provider_id is the
-        one to start right away, None to show the login page. passkey_rp_id is the host name that
-        passkeys work on over this connection, None when they do not.
+        that can not be used right now is listed with the reason. password_enabled tells whether
+        every user can sign in with a password; an administrator always can. The method in
+        auto_launch_provider_id is the one to start right away, None to show the login page.
+
+        passkey_rp_id is the host name that passkeys work on over this connection, None when they
+        do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
+        that host, start it with auth/passkey/login/options. Any other client starts it like a
+        redirect method, with auth/authorization_url, when it has requires_redirect true.
         """
         return await self.policy.get_sign_in_options(self._get_calling_transport())
 
