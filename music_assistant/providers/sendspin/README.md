@@ -362,8 +362,9 @@ during the fade, the pause leaves that group playing.
 The pause cuts the audio as a stop does when the setting is off on the player whose session
 plays (for a group: its leader), when a player of the group takes no timed clear (a
 squeezelite or Chromecast bridge, a client on a wire from before spec #177), when the fade
-would start more than 2 seconds after the pause, while an announcement is mixed in, and for
-a live source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
+would start more than 2 seconds after the pause, once the last audio of the queue was sent
+(up to about 30 seconds before it plays), while an announcement is mixed in, and for a live
+source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
 
 ## Files
 
