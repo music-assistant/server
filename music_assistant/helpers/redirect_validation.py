@@ -23,8 +23,6 @@ ALLOWED_REDIRECT_PATTERNS = [
     NATIVE_APP_SCHEME,  # Music Assistant mobile app
     # Home Assistant domains
     "https://my.home-assistant.io/",
-    "http://homeassistant.local/",
-    "https://homeassistant.local/",
 ]
 
 
