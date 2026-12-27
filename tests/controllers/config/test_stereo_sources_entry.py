@@ -11,7 +11,11 @@ import pytest
 from music_assistant_models.enums import ContentType, PlayerFeature
 
 import music_assistant
-from music_assistant.constants import CONF_OUTPUT_CHANNELS, CONF_STEREO_SOURCES
+from music_assistant.constants import (
+    CONF_BASS_MANAGEMENT,
+    CONF_OUTPUT_CHANNELS,
+    CONF_STEREO_SOURCES,
+)
 from music_assistant.models.player_protocol import PlayableFormat
 from tests.common import MockProtocol
 from tests.controllers.streams.multi_channel_rig import add_demo_players, wait_for_queue
@@ -99,6 +103,21 @@ async def test_a_stereo_player_does_not_get_the_setting(
 
     assert CONF_OUTPUT_CHANNELS in entries
     assert CONF_STEREO_SOURCES not in entries
+
+
+async def test_a_player_that_plays_surround_for_surround_sources_only_has_no_setting(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """A layout that is listed in a codec music does not go out in never holds a stereo source."""
+    formats = [*_formats(2), PlayableFormat(ContentType.EAC3, (48000,), (16,), channels=(2, 6))]
+
+    _, entries = await _entries(mass_minimal, formats)
+
+    options = entries[CONF_OUTPUT_CHANNELS].options
+    assert options is not None
+    assert "5.1" in [option.value for option in options]
+    assert CONF_STEREO_SOURCES not in entries
+    assert CONF_BASS_MANAGEMENT in entries
 
 
 async def test_the_setting_stays_while_a_stored_layout_does(

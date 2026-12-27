@@ -2,7 +2,8 @@
 How a queue item goes out to a player: as a file, an HLS stream or a stream, and in which codec.
 
 What the first request for the audio of an item settles stands for the rest of the playback
-session of its queue, and so does whether the source of an item counts as lossy.
+session of its queue, and so do whether the source of an item counts as lossy and the codec
+an item with more than two channels goes out in.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.constants import MULTI_CHANNEL_LAYOUTS
 from music_assistant.controllers.streams.constants import LOSSY_SOURCE_CODECS
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
@@ -31,7 +33,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
     source_length_is_pending,
 )
-from music_assistant.helpers.audio import pcm_container_bit_depth
+from music_assistant.helpers.audio import arriving_audio_format, pcm_container_bit_depth
 from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
@@ -61,8 +63,10 @@ class ItemDelivery:
         self.streams = streams
         self.mass = streams.mass
         # Per queue, the session and what it decided once for its items: whether the
-        # source of an item counts as lossy, and how an item goes out
+        # source of an item counts as lossy, the codec an item with more than two channels
+        # goes out in (None for the codec it is streamed in otherwise), and how an item goes out
         self._lossy_sources: dict[str, tuple[str | None, dict[str, bool]]] = {}
+        self._multi_channel_codecs: dict[str, tuple[str | None, dict[str, ContentType | None]]] = {}
         self._delivery_choices: dict[str, tuple[str | None, dict[str, Delivery]]] = {}
 
     def item_delivery(
@@ -251,6 +255,69 @@ class ItemDelivery:
         is_lossy = known[queue_item_id] = codec in LOSSY_SOURCE_CODECS
         return is_lossy
 
+    def multi_channel_codec(
+        self,
+        player: PlayerProtocol,
+        codec: ContentType,
+        queue_id: str | None,
+        queue_item_id: str | None,
+        session_id: str | None,
+    ) -> ContentType:
+        """
+        Return the codec the single item stream of a queue item goes out in, by its channels.
+
+        A player can list the 5.1 or 7.1 layout its output channels setting asks for in
+        another codec than the one it is streamed in. An item whose source has more than two
+        channels then goes out in the first codec of its playable formats that gives its
+        stream that layout (see `StreamsAudio.stream_channel_count`), when the item goes out
+        with its length in that codec (see `item_delivery`). Any other item keeps its codec.
+        What the stream details of an item give when it is first asked about in a playback
+        session stands for the rest of that session, so the item keeps the codec, and with
+        it the stream url, a player got. An item without stream details keeps its codec, and
+        nothing stands.
+
+        :param player: The player that fetches the stream.
+        :param codec: The codec the item is streamed in otherwise.
+        :param queue_id: The queue the item is on, if it is on one.
+        :param queue_item_id: The queue item, if the media is one.
+        :param session_id: The playback session the item is streamed in, None for the one
+            its queue plays in now.
+        """
+        if not queue_id or not queue_item_id:
+            return codec
+        if not (layout_codecs := _wider_codecs(player, codec)):
+            return codec
+        queue_data = self.mass.player_queues.queue_data_or_none(queue_id)
+        current_session_id = queue_data.session_id if queue_data is not None else None
+        known = _session_choices(
+            self._multi_channel_codecs,
+            queue_id,
+            session_id or current_session_id,
+            current_session_id,
+        )
+        if queue_item_id in known:
+            return known[queue_item_id] or codec
+        queue_item = self.mass.player_queues.get_item(queue_id, queue_item_id)
+        if queue_item is None or (streamdetails := queue_item.streamdetails) is None:
+            return codec
+        audio = self.streams.audio
+        chosen: ContentType | None = None
+        if (
+            arriving_audio_format(streamdetails).channels > 2
+            and audio.stream_channel_count(player, codec) == 2
+        ):
+            chosen = next(
+                (
+                    layout_codec
+                    for layout_codec in layout_codecs
+                    if audio.stream_channel_count(player, layout_codec) > 2
+                    and self.item_delivery(player, queue_item, layout_codec) != Delivery.STREAM
+                ),
+                None,
+            )
+        known[queue_item_id] = chosen
+        return chosen or codec
+
     def streams_as_hls(self, player: PlayerProtocol | None, codec: ContentType) -> bool:
         """
         Return whether a stream without a length goes out to a player as a live HLS stream.
@@ -305,7 +372,13 @@ class ItemDelivery:
         source_is_lossy = self.source_is_lossy(
             queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
         )
-        return player.output_codec_for(queue_item.media_type, source_is_lossy)
+        return self.multi_channel_codec(
+            player,
+            player.output_codec_for(queue_item.media_type, source_is_lossy),
+            queue_item.queue_id,
+            queue_item.queue_item_id,
+            None,
+        )
 
     def _can_deliver(
         self,
@@ -481,6 +554,29 @@ def item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
     if not player.mixes_item_boundaries:
         return "does not mix tracks with its playback method"
     return None
+
+
+def _wider_codecs(player: PlayerProtocol, codec: ContentType) -> list[ContentType]:
+    """
+    Return the codecs a player lists a 5.1 or 7.1 layout in that it does not list for a codec.
+
+    :param player: The player.
+    :param codec: The codec.
+    """
+    codec_channels = {
+        count
+        for playable in player.playable_formats
+        if playable.codec == codec
+        for count in playable.channels
+    }
+    return [
+        playable.codec
+        for playable in player.playable_formats
+        if any(
+            count in MULTI_CHANNEL_LAYOUTS and count not in codec_channels
+            for count in playable.channels
+        )
+    ]
 
 
 def _session_choices[ChoiceT](

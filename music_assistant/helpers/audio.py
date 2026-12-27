@@ -29,7 +29,7 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
 )
 
-from .ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
+from .ffmpeg import DEFAULT_MP3_BIT_RATE, DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
 from .process import communicate
 
 if TYPE_CHECKING:
@@ -792,6 +792,8 @@ def calculate_content_length(
         return int(pcm_size * 0.747)
     if fmt.content_type == ContentType.MP3:
         return int(((DEFAULT_MP3_BIT_RATE * 1000) / 8) * seconds)
+    if dolby_digital := DOLBY_DIGITAL_CODECS.get(fmt.content_type):
+        return int(((dolby_digital.bit_rate * 1000) / 8) * seconds)
     if fmt.content_type == ContentType.OGG:
         return int((320000 / 8) * seconds)
     if fmt.content_type in (ContentType.AAC, ContentType.M4A):

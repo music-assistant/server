@@ -24,6 +24,7 @@ from music_assistant_models.constants import (
 )
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     EventType,
     PlayerFeature,
     PlayerType,
@@ -1340,13 +1341,15 @@ class PlayerConfigMixin:
                     option.value in MULTI_CHANNEL_LAYOUTS.values()
                     for option in output_channels.options
                 ):
+                    layout_entries = [
+                        CONF_ENTRY_BASS_MANAGEMENT,
+                        CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
+                    ]
+                    if not _layouts_for_multi_channel_items_only(player):
+                        layout_entries.insert(0, CONF_ENTRY_STEREO_SOURCES)
                     default_entries.extend(
                         replace(entry, advanced=output_channels.advanced)
-                        for entry in (
-                            CONF_ENTRY_STEREO_SOURCES,
-                            CONF_ENTRY_BASS_MANAGEMENT,
-                            CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
-                        )
+                        for entry in layout_entries
                     )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
@@ -2149,6 +2152,30 @@ def _create_output_channels_config_entry(
         # the texts of the setting with these choices in it
         translation_key="output_channels_multi_channel",
     )
+
+
+def _layouts_for_multi_channel_items_only(player: PlayerProtocol) -> bool:
+    """
+    Return whether a protocol plays 5.1 or 7.1 only for an item with more than two channels.
+
+    That is when its playable formats list such a layout, but in no codec that a playback
+    quality level picks for its streams (see `ItemDelivery.multi_channel_codec`): a stereo
+    source then never plays in a 5.1 or 7.1 stream.
+
+    :param player: The protocol object.
+    """
+    layout_codecs = {
+        playable.codec
+        for playable in player.playable_formats
+        if not MULTI_CHANNEL_LAYOUTS.keys().isdisjoint(playable.channels)
+    }
+    level_codecs = {
+        *player.playback_quality_codecs.values(),
+        *player.live_source_codecs.values(),
+        # the codec of a player that picks its own
+        ContentType.UNKNOWN,
+    }
+    return bool(layout_codecs) and layout_codecs.isdisjoint(level_codecs)
 
 
 def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
