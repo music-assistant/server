@@ -2,23 +2,21 @@
   "config_entries": {
     "url": {
       "label": "gPodder Service URL",
-      "description": "URL of gPodder instance."
+      "description": "For example `http://192.168.1.20:14000` or `https://sync.example.com`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "Username of gPodder instance."
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "Password for gPodder instance."
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "device_id": {
       "label": "Device ID",
-      "description": "Device ID of user."
+      "description": "Any name of plain letters and numbers. Use the same one in every app you want to keep in sync."
     },
     "url_nc": {
       "label": "Nextcloud URL",
-      "description": "URL of Nextcloud instance."
+      "description": "For example `https://cloud.example.com`."
     },
     "max_num_episodes": {
       "label": "[%key:common::config_entries::max_num_episodes::label%]",
@@ -42,13 +40,16 @@
       "description": "Connect to a gpodder/opodsync server, or to Nextcloud with the gPodder Sync app."
     },
     "gpodder": {
-      "title": "gPodder account"
+      "title": "Connect to your gPodder server",
+      "description": "Enter the address of your own gPodder compatible server, such as opodsync, and the username and password you use there. The service at gpodder.net itself is not supported."
     },
     "nextcloud": {
-      "title": "Nextcloud instance"
+      "title": "Connect to Nextcloud",
+      "description": "Enter the address of your Nextcloud, with the gPodder Sync app installed on it. In the next step you approve Music Assistant there."
     },
     "nc_approve": {
-      "title": "Approve in Nextcloud"
+      "title": "Approve in Nextcloud",
+      "description": "Sign in to Nextcloud in the window that opens and grant access. This screen continues by itself after that."
     },
     "nc_polling": {
       "title": "Waiting for Nextcloud approval",

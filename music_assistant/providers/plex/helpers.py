@@ -24,6 +24,7 @@ from plexapi.myplex import MyPlexAccount
 from plexapi.server import PlexServer
 
 from music_assistant.constants import APPLICATION_NAME
+from music_assistant.helpers.rating import stars_from_scale
 from music_assistant.providers.plex.constants import AUTH_TOKEN_UNAUTH
 
 if TYPE_CHECKING:
@@ -35,6 +36,9 @@ LOGGER = logging.getLogger(__name__)
 
 # Matches the leading timestamp of an LRC lyric line, e.g. "[01:23.45]".
 _LRC_TIMESTAMP_RE = re.compile(r"^\s*\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]", re.MULTILINE)
+
+# Plex rates on a scale of 0 to 10, where 10 is five stars.
+HIGHEST_USER_RATING = 10
 
 # Library type constants
 CONF_LIBRARY_TYPE = "library_type"
@@ -446,6 +450,16 @@ def get_favorite_from_rating(
     if float(rating) <= unlike_rating:
         return False
     return None
+
+
+def get_rating(plex_media: PlexObject) -> float | None:
+    """
+    Return the stars the user gave a Plex object, or None when it is not rated.
+
+    :param plex_media: The Plex object to read the user rating from.
+    """
+    rating = getattr(plex_media, "userRating", None)
+    return stars_from_scale(None if rating is None else float(rating), HIGHEST_USER_RATING)
 
 
 def get_explicit(plex_media: PlexObject) -> bool | None:

@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 140
+API_SCHEMA_VERSION: Final[int] = 146
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -1062,6 +1062,8 @@ ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
 # a queue item the managed pool mixed into a dynamic queue
 ATTR_MIXED_IN: Final[str] = "mixed_in"
+# the title a queue item shows on displays instead of its own details
+ATTR_SHOWN_AS: Final[str] = "shown_as"
 
 # Album type detection patterns
 LIVE_INDICATORS = [

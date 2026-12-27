@@ -37,6 +37,12 @@ from music_assistant.helpers.process import (
     descriptor_path,
     open_in_thread,
 )
+from music_assistant.helpers.rating import (
+    stars_from_fraction,
+    stars_from_number,
+    stars_from_popm,
+    stars_from_wma,
+)
 from music_assistant.helpers.security import has_control_chars
 from music_assistant.helpers.util import infer_album_type, try_parse_int
 
@@ -134,6 +140,9 @@ _MP4_FREEFORM_LIST_TAGS = (
 )
 # _parse_mp4_tags reports cover art under this key, which _parse_tags_output takes out again
 _MP4_COVER_KEY = "covr"
+# the rating in stars. The underscore keeps it apart from the tags ffprobe reports, whose names
+# are normalized: those hold a "rating" that is the explicit flag (rtng) of an MP4 file
+_RATING_KEY = "rating_stars"
 
 
 def clean_tuple(values: Iterable[str]) -> tuple[str, ...]:
@@ -425,6 +434,11 @@ class AudioTags:
             if len(title_parts) >= 2:
                 return title_parts[1].strip()
         return title
+
+    @property
+    def rating(self) -> float | None:
+        """Return the rating in stars (0.5-5.0 in half-star steps), or None when not rated."""
+        return self.tags.get(_RATING_KEY)
 
     @property
     def version(self) -> str:
@@ -1175,6 +1189,19 @@ def _store_series_tags(result: dict[str, Any], values_by_key: dict[str, list[str
             result[key] = values[0]
 
 
+def _store_rating(result: dict[str, Any], *ratings: float | None) -> None:
+    """Store the first rating that is set, of those the tags of a file give."""
+    # callers put FMPS_RATING first: its scale is defined, while the others hold what the
+    # program that wrote them made of it
+    if rating := next((x for x in ratings if x is not None), None):
+        result[_RATING_KEY] = rating
+
+
+def _first_value(values: list[str] | None) -> str | None:
+    """Return the first value of a tag, None when it has none."""
+    return values[0] if values else None
+
+
 def _first_present(
     get_values: Callable[[str], list[str] | None], keys: Iterable[str]
 ) -> list[str] | None:
@@ -1247,6 +1274,12 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
         list(tags["©wrt"]) if "©wrt" in tags else None,
     )
     _store_series_tags(result, freeform)
+    _store_rating(
+        result,
+        stars_from_fraction(_first_value(freeform.get("fmpsrating"))),
+        stars_from_number(_first_value(freeform.get("rating"))),
+        stars_from_number(_first_value(tags.get("rate"))),  # type: ignore[no-untyped-call]
+    )
 
     if tags.get("covr"):  # type: ignore[no-untyped-call]
         result[_MP4_COVER_KEY] = True
@@ -1414,6 +1447,10 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     )
     _store_series_tags(result, user_frames)
 
+    # a file can carry one POPM frame per rater, so take the highest
+    if popm_ratings := [frame.rating for frame in tags.getall("POPM")]:  # type: ignore[no-untyped-call]
+        _store_rating(result, stars_from_popm(max(popm_ratings)))
+
     return result
 
 
@@ -1479,7 +1516,7 @@ def _parse_vorbis_artist_tags(tags: VCommentDict, result: dict[str, Any]) -> Non
         result["albumartists"] = albumartists
 
 
-def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
+def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:  # noqa: PLR0915
     """
     Parse Vorbis comment tags (FLAC, OGG Vorbis, OGG Opus, etc.).
 
@@ -1572,6 +1609,23 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
         audiobook_tags.get("composer"),
     )
     _store_series_tags(result, audiobook_tags)
+    _store_rating(
+        result,
+        stars_from_fraction(_vorbis_get_single(tags, "FMPS_RATING")),
+        stars_from_number(_vorbis_get_single(tags, "RATING")),
+        # Picard and Quod Libet write one field per rater, as RATING:<email>: take the highest
+        max(
+            filter(
+                None,
+                (
+                    stars_from_fraction(values[0])
+                    for key, values in audiobook_tags.items()
+                    if key.startswith("rating:")
+                ),
+            ),
+            default=None,
+        ),
+    )
 
     return result
 
@@ -1754,6 +1808,11 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
         audiobook_tags.get("composer"),
     )
     _store_series_tags(result, audiobook_tags)
+    _store_rating(
+        result,
+        stars_from_fraction(_apev2_get_single(tags, "FMPS_RATING")),
+        stars_from_number(_apev2_get_single(tags, "RATING")),
+    )
 
     return result
 
@@ -1801,6 +1860,10 @@ def _parse_asf_tags(tags: ASFTags) -> dict[str, Any]:
     # album type may be multi-value; join them
     if albumtypes := _asf_get_values(tags, "MusicBrainz/Album Type"):
         result["musicbrainzalbumtype"] = ";".join(albumtypes)
+
+    _store_rating(
+        result, stars_from_wma(_first_value(_asf_get_values(tags, "WM/SharedUserRating")))
+    )
 
     return result
 
@@ -1916,7 +1979,9 @@ def get_apev2_image(input_file: str) -> bytes | None:
 
 
 async def get_embedded_image(
-    input_file: str, opener: Callable[[str, int], int] | None = None
+    input_file: str,
+    opener: Callable[[str, int], int] | None = None,
+    verify_ssl: bool = True,
 ) -> bytes | None:
     """
     Return embedded image data.
@@ -1927,20 +1992,23 @@ async def get_embedded_image(
     :param input_file: The local file or http(s) URL holding the image.
     :param opener: Opens input_file like the opener of open(), with the os.open flags, and
         returns its descriptor; the file is then only read through that descriptor.
+    :param verify_ssl: Whether the certificate of an https source must be verified.
     """
     if has_control_chars(input_file):
         return None
     if opener is None:
-        return await _get_embedded_image(input_file, input_file)
+        return await _get_embedded_image(input_file, input_file, verify_ssl=verify_ssl)
     fd = await open_in_thread(opener, input_file, os.O_RDONLY)
     try:
-        return await _get_embedded_image(input_file, descriptor_path(fd), (fd,))
+        return await _get_embedded_image(
+            input_file, descriptor_path(fd), (fd,), verify_ssl=verify_ssl
+        )
     finally:
         os.close(fd)
 
 
 async def _get_embedded_image(
-    input_file: str, source: str, pass_fds: tuple[int, ...] = ()
+    input_file: str, source: str, pass_fds: tuple[int, ...] = (), verify_ssl: bool = True
 ) -> bytes | None:
     """Return the image embedded in input_file, read from source (opened with pass_fds)."""
     is_url = input_file.startswith(("http://", "https://"))
@@ -1971,6 +2039,7 @@ async def _get_embedded_image(
         # URL may not open local files, whatever either of them references
         "-protocol_whitelist",
         "http,https,tcp,tls" if is_url else "file",
+        *tls_verify_args(source, verify_ssl),
         *user_agent_args(source),
         "-i",
         source,

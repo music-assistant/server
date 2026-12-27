@@ -1321,7 +1321,8 @@ class MusicAssistant:
                 exc_info=_provider_error_traceback(exc),
             )
             return
-        for dep_prov_conf in prov_configs:
+        # an auth provider goes first, so its sign-in is not kept waiting by a slow dependent
+        for dep_prov_conf in sorted(prov_configs, key=lambda conf: conf.type != ProviderType.AUTH):
             if not dep_prov_conf.enabled:
                 continue
             manifest = self.get_provider_manifest(dep_prov_conf.domain)

@@ -19,6 +19,8 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
     DECLARED_STREAM_LENGTH_SECONDS,
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
@@ -45,6 +47,7 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import sanitize_http_header_value
 from music_assistant.models.media_capabilities import AudioSourceMixin, AudioSourceRefusedError
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -79,7 +82,7 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat
+    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -90,10 +93,11 @@ async def _pcm_passthrough_stream(
 
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format)
+            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
         async for chunk in audio_input:
             yield chunk
 
@@ -142,13 +146,16 @@ class AudioSourceStream:
         """
         self._serving = True
 
-    def stream(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    def stream(
+        self, pcm_format: AudioFormat, input_burst: float = LIVE_SOURCE_INPUT_BURST
+    ) -> AsyncGenerator[bytes]:
         """
         Stream the source as raw PCM, releasing it when the stream ends.
 
         :param pcm_format: The PCM format the consumer wants.
+        :param input_burst: Seconds a source that needs pacing may run ahead of playback speed.
         """
-        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format))
+        return self._streams._count_as_output_stream(self._iter_pcm(pcm_format, input_burst))
 
     async def aclose(self) -> None:
         """Release the source, and take it off its player when it never streamed."""
@@ -163,7 +170,7 @@ class AudioSourceStream:
             served=self._serving,
         )
 
-    async def _iter_pcm(self, pcm_format: AudioFormat) -> AsyncGenerator[bytes]:
+    async def _iter_pcm(self, pcm_format: AudioFormat, input_burst: float) -> AsyncGenerator[bytes]:
         session = self._session
         players = self._streams.mass.players
         self._serving = True
@@ -176,6 +183,7 @@ class AudioSourceStream:
                     display_name=players.get_audio_source_name(session.source, session.player_id),
                     source_session=session,
                     stream_session_id=self._stream_session_id,
+                    input_burst=input_burst,
                 )
             ) as source_pcm:
                 async for chunk in source_pcm:
@@ -326,8 +334,11 @@ class LiveSources:
         :param consumer_player_id: The player consuming this stream, which is not
             necessarily the one that owns the source.
         """
+        consumer = self.mass.players.get_output_protocol(consumer_player_id)
+        keeps_reserve = consumer is not None and consumer.keeps_live_source_reserve
+        input_burst = LIVE_SOURCE_NO_INPUT_BURST if keeps_reserve else LIVE_SOURCE_INPUT_BURST
         source_stream = await self._open_audio_source_stream(session, consumer_player_id)
-        async with aclosing(source_stream.stream(pcm_format)) as chunks:
+        async with aclosing(source_stream.stream(pcm_format, input_burst)) as chunks:
             async for chunk in chunks:
                 yield chunk
 
@@ -454,7 +465,7 @@ class LiveSources:
                 **_audio_source_headers(source_name, output_format.output_format_str),
             },
         )
-        if player.requires_content_length:
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = calculate_content_length(
                 output_format, DECLARED_STREAM_LENGTH_SECONDS
             )
@@ -491,7 +502,12 @@ class LiveSources:
         ):
             # the player takes the source's exact PCM, so skip the encode ffmpeg and
             # its buffer latency and send the raw bytes, after a WAV header for a WAV
-            audio_bytes = _pcm_passthrough_stream(audio_input, output_format)
+            audio_bytes = _pcm_passthrough_stream(
+                audio_input,
+                output_format,
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
+            )
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
                 audio_input,
@@ -507,6 +523,8 @@ class LiveSources:
                 # keep the encode stage from reading further ahead than it needs to: a live
                 # source's latency is whatever is buffered between it and the player
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
+                zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
+                in player.playback_quirks,
             )
         return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 

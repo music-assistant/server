@@ -791,6 +791,7 @@ class PodcastsController(MediaControllerBase[Podcast]):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
             genres=set(json_loads(db_row["genres"])) if db_row["genres"] else set(),
             total_episodes=db_row["total_episodes"] or 0,
         )

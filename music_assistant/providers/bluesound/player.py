@@ -24,7 +24,12 @@ from music_assistant.constants import (
 from music_assistant.helpers.player import served_duration
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 from music_assistant.models.player import DeviceInfo, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 from music_assistant.providers.bluesound.const import (
     END_OF_TRACK_POLL_INTERVAL,
     IDLE_POLL_INTERVAL,
@@ -106,25 +111,21 @@ class BluesoundPlayer(PlayerProtocol):
         self._attr_can_group_with = {provider.instance_id}
 
     @property
-    def requires_content_length(self) -> bool:
-        """Return if the player needs a Content-Length on a stream that has no length."""
-        # BluOS keeps looping the audio without one
-        return True
-
-    @property
-    def fetches_files(self) -> bool:
-        """Return True: a track played on its own gets its exact length as a file."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of BluOS in how it wants its audio delivered."""
+        return {
+            # BluOS keeps looping the audio without one
+            PlaybackQuirk.REQUIRES_CONTENT_LENGTH,
+            # a track played on its own gets its exact length as a file
+            PlaybackQuirk.FETCHES_FILES,
+            # BluOS drops the audio it holds when a body ends short of its length
+            PlaybackQuirk.REQUIRES_COMPLETE_FILES,
+        }
 
     @property
     def can_seek_in_file(self) -> bool:
         """Return whether the player reports it can seek in the track it plays now."""
         return self.status.can_seek
-
-    @property
-    def requires_complete_files(self) -> bool:
-        """Return True: BluOS drops the audio it holds when a body ends short of its length."""
-        return True
 
     @property
     def default_playback_method(self) -> PlaybackMethod:

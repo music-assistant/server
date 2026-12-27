@@ -20,6 +20,7 @@ from wiim.exceptions import (
 from music_assistant.constants import PlaybackQuality
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.wiim import player as wiim_player
 from music_assistant.providers.wiim.constants import (
     INPUT_MODE_SOURCES,
@@ -512,7 +513,7 @@ def test_a_wiim_player_fetches_files(mock_provider: MagicMock, mock_wiim_device:
     """A WiiM player is built around files, so it gets a track as a file where that is possible."""
     player = _wiim_player(provider=mock_provider, protocol_id="uuid:test", device=mock_wiim_device)
 
-    assert player.fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 def test_a_wiim_player_seeks_in_a_file_by_itself(

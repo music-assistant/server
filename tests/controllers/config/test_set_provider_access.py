@@ -399,7 +399,11 @@ async def test_a_member_is_served_the_users_it_may_share_with(
     admin = await _create_user(access_mass, "admin", UserRole.ADMIN)
     owner = await _create_user(access_mass, "owner")
     member = await access_mass.webserver.auth.create_user(
-        username="member", role=UserRole.USER, display_name="Member", avatar_url="avatar.png"
+        username="member",
+        role=UserRole.USER,
+        display_name="Member",
+        avatar_url="avatar.png",
+        email="member@example.com",
     )
     disabled = await _create_user(access_mass, "disabled")
     await _create_user(access_mass, "party_guest", UserRole.GUEST)

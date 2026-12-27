@@ -94,6 +94,7 @@ from music_assistant.models.player_protocol import (
     AnnouncementFeature,
     Delivery,
     PlayableFormat,
+    PlaybackQuirk,
     PlayerProtocol,
 )
 from music_assistant.providers.sonos.const import (
@@ -390,9 +391,10 @@ class SonosPlayer(PlayerProtocol):
         return {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.COORDINATES_START}
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: a speaker pauses, resumes and seeks by asking for a part of a track."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of a speaker in how it wants its audio delivered."""
+        # a speaker pauses, resumes and seeks by asking for a part of a track
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def can_seek_in_file(self) -> bool:

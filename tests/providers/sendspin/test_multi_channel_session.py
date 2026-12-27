@@ -11,10 +11,11 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ChannelLayout, ContentType, MediaType, PlayerType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import (
+    MULTI_CHANNEL_LAYOUTS,
     STEREO_SOURCES_ALL_SPEAKERS,
     STEREO_SOURCES_FRONT_SPEAKERS,
     STEREO_SOURCES_UPMIX,
@@ -33,6 +34,15 @@ from music_assistant.providers.sendspin.playback import (
 )
 from tests.controllers.streams.test_audio_buffer import _make_mass_for_get_buffer
 from tests.controllers.streams.test_multi_channel_buffer import _details
+from tests.helpers.test_stereo_source_filter import (
+    ABOVE,
+    BELOW,
+    LEFT_SPEAKERS,
+    _level,
+    _low,
+    _place,
+    _source,
+)
 from tests.providers.sendspin.test_dsp_channel_alignment import _FifoFFMpeg
 from tests.providers.sendspin.test_per_track_playback import (
     _CHUNK_DURATION_US,
@@ -173,6 +183,12 @@ def _source_chunk(item_id: str, index: int, channels: int) -> bytes:
     return samples.astype("<f4").tobytes()
 
 
+def _layout_owner(channels: int | None) -> SimpleNamespace:
+    """Return what a session reads of a player that plays 5.1 or 7.1, or stereo for None."""
+    layout = ChannelLayout(MULTI_CHANNEL_LAYOUTS[channels]) if channels is not None else None
+    return SimpleNamespace(type=PlayerType.PLAYER, speaker_layout=lambda **_: layout)
+
+
 class _LayoutSession:
     """A session that plays items of given channel counts to members with given layouts."""
 
@@ -213,9 +229,12 @@ class _LayoutSession:
         monkeypatch.setattr(playback, "_START_QUEUE_US", start_queue_us)
         monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", AsyncMock())
         monkeypatch.setattr(session, "_member_layout", layouts.get)
+        player.layout_owners = lambda: [_layout_owner(count) for count in layouts.values()]
         # what the player answers the streams controller for these layouts
         player.pull_channel_count = lambda source_channels: playback.pull_channel_count(
-            set(layouts.values()), player.flow_mode, source_channels
+            {owner.speaker_layout() for owner in player.layout_owners()},
+            player.flow_mode,
+            source_channels,
         )
         session._members.update(layouts.keys() - {LEADER_ID})
         audio = player.mass.streams.audio
@@ -225,6 +244,7 @@ class _LayoutSession:
             session,
             "_get_item_streamdetails",
             lambda media: SimpleNamespace(
+                provider="test",
                 sample_rate=_SAMPLE_RATE,
                 seek_position=0,
                 is_realtime=False,
@@ -762,6 +782,33 @@ async def test_a_layout_member_plays_each_source_channel_at_its_own_level(
 
     assert len(played) == _CHUNK_FRAMES
     _assert_in_layout(played, _frames(source, pull_channels))
+
+
+@pytest.mark.parametrize("layout", [6, 8])
+@pytest.mark.parametrize("stereo_sources", [STEREO_SOURCES_ALL_SPEAKERS, STEREO_SOURCES_UPMIX])
+async def test_a_layout_member_places_a_stereo_source_ahead_of_its_own_filters(
+    stereo_sources: str, layout: int
+) -> None:
+    """A stereo source is placed as the setting of the member says, then its filters run."""
+    assert _SAMPLE_RATE == 48000
+    session = _layout_member_session(2, layout, stereo_sources)
+    source = _source(2)
+
+    played = _frames(await _through_pipeline(session, source.astype("<f4").tobytes()), layout)
+
+    # the filter of the member halves the level
+    np.testing.assert_allclose(played, 0.5 * _place(stereo_sources, source, layout), atol=1e-6)
+    # the bass of each side on its front speaker alone
+    front_left, *others_left = LEFT_SPEAKERS[layout]
+    assert _level(played, front_left, BELOW[0]) == pytest.approx(0.5 * 0.25, rel=0.01)
+    for speaker in others_left:
+        assert _level(played, speaker, BELOW[0]) < 0.5 * 0.25 / 100
+        if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS:
+            # the rest on every speaker of the side, as loud together as the front one alone
+            share = len(LEFT_SPEAKERS[layout]) ** -0.5
+            assert _level(played, speaker, ABOVE[0]) == pytest.approx(
+                0.5 * 0.25 * share * (1 - _low(ABOVE[0])), rel=0.01
+            )
 
 
 async def test_a_7_1_source_plays_on_a_5_1_member_as_the_core_mixes_it_down() -> None:

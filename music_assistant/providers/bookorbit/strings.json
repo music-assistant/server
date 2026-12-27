@@ -9,19 +9,17 @@
     },
     "url": {
       "label": "Server",
-      "description": "The URL of the BookOrbit server to connect to. For example https://bookorbit.domain.tld/ or http://192.168.1.4:3000/"
+      "description": "For example `http://192.168.1.4:3000` or `https://bookorbit.example.com`."
     },
     "api_key": {
       "label": "API Key",
-      "description": "BookOrbit API key (Settings > You > API keys). Grant Read and write access so listening progress stays in sync."
+      "description": "Create one in BookOrbit under **Settings** > **You** > **API keys**. Give it read and write access, so your listening progress stays in sync."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "[%key:common::config_entries::username::description%]"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
@@ -31,15 +29,15 @@
   "setup_flow": {
     "auth_method": {
       "title": "Choose sign-in method",
-      "description": "Sign in with a scoped BookOrbit API key (BookOrbit 3.8+, works with OIDC/SSO) or a local username and password."
+      "description": "Choose the API key when you sign in to BookOrbit through another service (OIDC)."
     },
     "api_key": {
       "title": "Connect to BookOrbit with an API key",
-      "description": "Provide the address of your BookOrbit server and your API key."
+      "description": "Enter the address of your BookOrbit server and an API key."
     },
     "user": {
       "title": "Connect to BookOrbit",
-      "description": "Provide the address of your BookOrbit server and your username and password."
+      "description": "Enter the address of your BookOrbit server, and the username and password you sign in with there."
     }
   },
   "media": {

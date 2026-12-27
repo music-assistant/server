@@ -1,16 +1,17 @@
 {
   "config_entries": {
     "username": {
-      "label": "Username",
-      "description": "The username to authenticate to the remote server."
+      "label": "Username"
     },
     "password": {
-      "label": "Password",
-      "description": "The password to authenticate to the remote server."
+      "label": "Password"
+    },
+    "password_saved": {
+      "label": "[%key:common::config_entries::password::label%]",
+      "description": "Leave this empty to keep the password you entered before."
     },
     "email": {
-      "label": "Email",
-      "description": "The email address to authenticate to the remote server."
+      "label": "Email"
     },
     "max_num_episodes": {
       "label": "Maximum number of episodes (0 for unlimited)",
@@ -217,7 +218,7 @@
     },
     "stereo_sources": {
       "label": "Stereo upmix",
-      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over the speakers, which can sound a little quieter or louder than the original. The subwoofer (LFE) channel stays silent with stereo music unless \"Bass management\" is on. Music recorded in 5.1 or 7.1 always plays as it was recorded: this setting does not change it.",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over all speakers. Both sound about as loud as Off, with similar bass: the deep bass stays on the front speakers, or comes from the subwoofer when \"Bass management\" is on. Without \"Bass management\" the subwoofer (LFE) channel stays silent with stereo music. Music that plays in 5.1 or 7.1 is not changed by this setting.",
       "options": {
         "front_speakers": "Off (front speakers only)",
         "all_speakers": "All channel stereo",
@@ -447,6 +448,15 @@
         "sound_effects": "Sound effects"
       }
     },
+    "setup_content_type": {
+      "label": "What do you want to add?",
+      "options": {
+        "audiobooks": "[%key:common::config_entries::content_type::options::audiobooks%]",
+        "music": "[%key:common::config_entries::content_type::options::music%]",
+        "podcasts": "[%key:common::config_entries::content_type::options::podcasts%]",
+        "sound_effects": "[%key:common::config_entries::content_type::options::sound_effects%]"
+      }
+    },
     "mass_player_id": {
       "label": "Connected Music Assistant player"
     },
@@ -479,8 +489,7 @@
       "action_label": "Login with cookies"
     },
     "client_id": {
-      "label": "Client ID",
-      "description": "The OAuth application Client ID used for authentication"
+      "label": "Client ID"
     },
     "remember_session": {
       "label": "Remember session (auto-refresh token)",
@@ -497,7 +506,7 @@
     },
     "verify_ssl": {
       "label": "Verify SSL",
-      "description": "Whether or not to verify the certificate of SSL/TLS connections."
+      "description": "Check the certificate of the server. Only turn this off when the server uses a certificate that is not trusted, such as a self-signed one."
     },
     "child": {
       "label": "Device to set up",
@@ -1429,10 +1438,35 @@
     "system_user_protected": "The Home Assistant system account can not be deleted, disabled, renamed or given another role or password.",
     "last_admin": "This is the last administrator. Make another user an administrator first.",
     "username_taken": "This username is already in use.",
+    "email_invalid": "This is not an email address.",
+    "email_taken": "This email address is already in use by another user.",
+    "email_or_password_required": "Enter an email address or a password. A user without a password needs an email address to sign in for the first time.",
+    "role_requires_password": "A user with this role needs a password or a linked sign-in. Set a password or choose another role.",
+    "current_password_required": "Enter your current password to change your password.",
+    "current_password_incorrect": "Your current password is not correct.",
     "username_too_short": "Username must be at least {0} characters.",
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
+    "idp_unreachable": "The identity provider is not available right now. Please try again later.",
+    "https_external_url_required": "This sign-in only returns to an https address. An administrator has to set an External URL that starts with https in the web server settings.",
+    "idp_misconfigured": "The identity provider can no longer be used the way it is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_iss_mismatch": "The sign-in came back from another identity provider than it was started with. Please sign in again.",
+    "token_exchange_failed": "The identity provider did not accept the sign-in of Music Assistant. An administrator finds the reason in the Music Assistant log.",
+    "id_token_invalid": "The answer of the identity provider could not be verified. An administrator finds the reason in the Music Assistant log.",
+    "userinfo_failed": "The identity provider did not give the profile of the user. An administrator finds the reason in the Music Assistant log.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "password_login_disabled": "Signing in with a password is disabled. Use another way to sign in.",
+    "policy_no_admin_identity": "Link a sign-in to an administrator account first. An administrator has to be able to sign in without a password.",
+    "policy_auto_launch_invalid": "This sign-in can not be opened automatically. Choose one that is set up and signs in through the browser.",
+    "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator. To use another account, sign out at the identity provider first.",
+    "login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password, and link this sign-in in your profile or in the settings of this sign-in method.",
+    "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign out there and sign in with that one, or ask an administrator.",
+    "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
+    "identity_not_found": "This sign-in is not linked to this user.",
+    "last_sign_in_method": "This is your only way to sign in. Set up another way to sign in first, then unlink it.",
+    "own_sign_in_unlink_refused": "You can not remove your own password or sign-in this way. Unlink a sign-in or change your password in your profile.",
+    "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
     "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",
@@ -1491,6 +1525,10 @@
     "host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
     "connection_timeout": "Connection timed out: {0}.",
     "connect_failed": "Failed to connect to {0}.",
+    "server_address_invalid": "Enter the full address, starting with http:// or https://.",
+    "server_not_responding": "Your server did not respond. Check the address and port you entered, and make sure the server is running.",
+    "server_secure_connection_failed": "Could not open a secure connection to your server. If it only serves plain http, use an http:// address.",
+    "server_unexpected_answer": "Your server gave an unexpected answer. Check the address and port you entered.",
     "mount_failed": "Unable to connect to the remote location: {0}",
     "unmount_failed": "The previous connection to the remote location could not be closed: {0}",
     "user_not_found": "The user {0} could not be found."
@@ -1505,6 +1543,11 @@
     },
     "finish_silent": {
       "title": "Done"
+    },
+    "abort": {
+      "timed_out": "This step took too long. Start the setup again to retry.",
+      "replaced": "The setup was started again somewhere else.",
+      "internal_error": "Something went wrong. Start the setup again. If it keeps failing, the log of Music Assistant shows why."
     }
   },
   "page": {

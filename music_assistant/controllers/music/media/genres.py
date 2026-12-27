@@ -1573,6 +1573,11 @@ class GenreController(MediaControllerBase[Genre]):
                 result.append(alias)
         return result
 
+    def _searchable_item_conditions(self, query_params: dict[str, Any]) -> list[str]:
+        """Return the SQL conditions an item must meet to be found by a library search."""
+        # genres have no provider mappings to filter on
+        return self._listing_query_parts(query_params)
+
     def _search_filter_clause(self, search: str, query_params: dict[str, Any]) -> str:
         """Return search filter that also matches genre aliases."""
         name_clause = search_name_match_clause(self.db_table, search, "search", query_params)

@@ -12,9 +12,9 @@ from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Final, NamedTuple, NoReturn
 
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ChannelLayout, ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import set_global_cache_values
 
@@ -23,6 +23,7 @@ from music_assistant.constants import (
     MASS_USER_AGENT,
     MULTI_CHANNEL_LAYOUTS,
     STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
     STEREO_SOURCES_UPMIX,
     VERBOSE_LOG_LEVEL,
 )
@@ -65,15 +66,63 @@ _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
 _SIDE_PAIR_LAYOUT: Final[str] = "5.1(side)"
 _SIDE_PAIR_CHANNELS: Final[int] = 6
 
-# Each side of a stereo source on every speaker of that side, centre and LFE silent.
-_ALL_SPEAKERS_PANS: Final[dict[int, str]] = {
-    6: "pan=5.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR",
-    8: "pan=7.1|FL=FL|FR=FR|FC=0*FL|LFE=0*FL|BL=FL|BR=FR|SL=FL|SR=FR",
-}
+# The speakers of one side of a layout that a side of a stereo source plays on: front, back
+# and side. Centre and LFE get nothing of a stereo source.
+_SIDE_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {6: ("F", "B"), 8: ("F", "B", "S")}
+# Below this frequency a placed stereo source stays on the front pair at its own level, so
+# its bass is the same on the front speakers, and on the LFE channel of a player that sends
+# its bass there, whichever placement plays. It lies above every crossover frequency a
+# player can be set to.
+_PLACEMENT_SPLIT_HZ: Final[int] = 250
+# The level the surround filter loses on the speakers together, which the upmix adds back.
+# It loses a decibel more into a layout without a centre or without surround speakers.
+_UPMIX_MAKE_UP_DB: Final[float] = 2.0
+_SMALL_LAYOUT_UPMIX_MAKE_UP_DB: Final[float] = 3.0
 # The surround filter puts out its audio half a window (4096 samples by default) late, at
 # every sample rate. Padding the end and trimming that much off the start lines the upmix up
 # with its source to the sample and keeps its length.
 _UPMIX_DELAY_SAMPLES: Final[int] = 2048
+# The least a placement starts ahead of a read that goes on inside audio that plays: a
+# window of the surround filter. The split has settled by then at every sample rate.
+_PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
+
+
+class _SpeakerLayout(NamedTuple):
+    """How audio is brought into a layout of a multi-channel player."""
+
+    # channel count of the stream the layout plays in
+    channels: int
+    # FFmpeg's layout of the speakers, with the surround pair named as the side pair of 7.1,
+    # that a wider source is folded into. None where the stream holds every speaker
+    fold: str | None
+    # the speakers of one side that a side of a stereo source plays on (see _SIDE_SPEAKERS)
+    side_speakers: tuple[str, ...]
+    # FFmpeg's layout the surround filter upmixes a stereo source into, in the names of the
+    # stream. The filter makes no LFE here, so a layout with one stands for one without
+    upmix: str
+    upmix_make_up: float
+
+
+# The layouts are named one by one: FFmpeg reads 4.0 and 4.1 as layouts with a back centre.
+_SPEAKER_LAYOUTS: Final[dict[ChannelLayout, _SpeakerLayout]] = {
+    ChannelLayout.LAYOUT_3_0: _SpeakerLayout(
+        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+    ),
+    ChannelLayout.LAYOUT_3_1: _SpeakerLayout(
+        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+    ),
+    ChannelLayout.LAYOUT_4_0: _SpeakerLayout(
+        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+    ),
+    ChannelLayout.LAYOUT_4_1: _SpeakerLayout(
+        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+    ),
+    ChannelLayout.LAYOUT_5_0: _SpeakerLayout(
+        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB
+    ),
+    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB),
+    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB),
+}
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
@@ -139,6 +188,21 @@ class FFMpegStreamInfo:
     bit_depth: int | None = None
     bit_rate: int | None = None
     channels: int | None = None
+
+
+@dataclass(frozen=True)
+class FlowLayout:
+    """
+    The layout of a multi-channel player that a continuous stream is built in.
+
+    Every item of such a stream is brought into the layout where it is read (see
+    `get_ffmpeg_layout_filter`), so whoever plays the stream does not fold it again.
+    """
+
+    # the layout the speakers of the player make together
+    layout: ChannelLayout
+    # how a mono or stereo item plays (the stereo sources setting)
+    stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
 
 
 class FFMpeg(AsyncProcess):
@@ -561,7 +625,7 @@ def mask_ffmpeg_log(text: str) -> str:
     return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
 
 
-async def get_ffmpeg_stream(
+async def get_ffmpeg_stream(  # noqa: PLR0913
     audio_input: AsyncGenerator[bytes] | str,
     input_format: AudioFormat,
     output_format: AudioFormat,
@@ -572,6 +636,8 @@ async def get_ffmpeg_stream(
     pass_fds: tuple[int, ...] = (),
     verify_ssl: bool = True,
     channel_conform: bool = True,
+    *,
+    zero_wav_data_size: bool = False,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -592,6 +658,7 @@ async def get_ffmpeg_stream(
     :param verify_ssl: Whether the certificate of an https source must be verified.
     :param channel_conform: Widen or fold the channel count before the caller's filters.
         False when those filters already place the channels, as a stereo upmix does.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -604,7 +671,9 @@ async def get_ffmpeg_stream(
         # that follow it
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
-        wave_header = create_streaming_wave_header(output_format)
+        wave_header = create_streaming_wave_header(
+            output_format, zero_wav_data_size=zero_wav_data_size
+        )
         output_format = copy(output_format)
         output_format.content_type = ContentType.from_bit_depth(output_format.bit_depth)
     async with FFMpeg(
@@ -735,14 +804,19 @@ def get_ffmpeg_resample_filter(
 
 def get_ffmpeg_stereo_source_filter(
     stereo_sources: str, input_channels: int, output_channels: int
-) -> str | None:
+) -> ComplexFilter | None:
     """
-    Return the filter that places a mono or stereo source in a 5.1 or 7.1 stream.
+    Return the fragment that places a mono or stereo source in a 5.1 or 7.1 stream.
 
-    The filter puts out the full layout, so it takes the place of the widening onto the front
-    pair: pass ``channel_conform=False`` with it. None means the source plays on the front
-    pair as it does without the filter: for front speakers only, for a source of more than
-    two channels and for a stream that is not 5.1 or 7.1.
+    The fragment puts out the full layout, so it takes the place of the widening onto the
+    front pair: pass ``channel_conform=False`` with it. The placed audio is about as loud as
+    the source on the front pair alone and keeps the bass of the source on the front pair. It
+    adds no delay and keeps the number of frames, and it is float, whatever the format of
+    the source. The fragment has a memory: where it starts inside audio that plays on, start
+    it ``get_stereo_source_lead_in()`` frames earlier and cut what it makes of those. None
+    means the source plays on the front pair as it does without the fragment: for front
+    speakers only, for a source of more than two channels and for a stream that is not 5.1
+    or 7.1.
 
     :param stereo_sources: How stereo sources play (the stereo sources setting).
     :param input_channels: Channel count of the source.
@@ -751,19 +825,97 @@ def get_ffmpeg_stereo_source_filter(
     layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
     if layout is None or input_channels > 2:
         return None
-    if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS:
-        placement = _ALL_SPEAKERS_PANS[output_channels]
-    elif stereo_sources == STEREO_SOURCES_UPMIX:
-        placement = (
-            f"apad=pad_len={_UPMIX_DELAY_SAMPLES},"
-            f"surround=chl_out={layout}:lfe=0,"
-            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}"
-        )
-    else:
-        return None
-    if input_channels == 1:
-        return f"pan=stereo|c0=c0|c1=c0,{placement}"
-    return placement
+    return _stereo_source_fragment(
+        stereo_sources, input_channels, _SPEAKER_LAYOUTS[ChannelLayout(layout)]
+    )
+
+
+def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
+    """
+    Return the channel count of the stream a multi-channel player with a layout plays in.
+
+    Six (5.1) or eight (7.1) for a layout with a centre, surround or rear speakers, None for
+    a layout that plays in a stereo stream.
+
+    :param layout: The layout its speakers make together.
+    """
+    speaker_layout = _SPEAKER_LAYOUTS.get(layout)
+    return speaker_layout.channels if speaker_layout else None
+
+
+def get_ffmpeg_layout_filter(
+    layout: ChannelLayout, input_channels: int, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+) -> str | ComplexFilter | None:
+    """
+    Return the filter that brings audio into the layout of a multi-channel player.
+
+    It puts out the stream of that layout (see `get_layout_stream_channels`), with every
+    channel the layout has no speaker for silent. A mono or stereo source is placed as
+    `get_ffmpeg_stereo_source_filter` places it, on the speakers of the layout: a placement
+    that is a fragment (`ComplexFilter`) has the memory described there. A wider
+    source keeps the channels the layout has a speaker for and has its other channels
+    folded into those, at a level that can not clip: FFmpeg turns every channel down when
+    it folds one, and drops the LFE into a layout without a subwoofer. None means the audio
+    is in the layout as it is. The filter takes the place of the widening or the fold of the
+    channel count: pass ``channel_conform=False`` with it.
+
+    :param layout: The layout the speakers of the player make together.
+    :param input_channels: Channel count of the audio: 1, 2, 6 (5.1) or 8 (7.1).
+    :param stereo_sources: How a mono or stereo source plays (the stereo sources setting).
+    :raises ValueError: For a layout that plays in a stereo stream.
+    """
+    if (speaker_layout := _SPEAKER_LAYOUTS.get(layout)) is None:
+        raise ValueError(f"{layout} plays in a stereo stream")
+    channels = speaker_layout.channels
+    if input_channels <= 2:
+        return _stereo_source_fragment(
+            stereo_sources, input_channels, speaker_layout
+        ) or _get_channel_conform_filter(input_channels, channels)
+    if speaker_layout.fold is None:
+        return _get_channel_conform_filter(input_channels, channels)
+    # FFmpeg folds by the names of the channels, which gives the side pair of a 7.1 source
+    # its weight. The second step puts the audio back in the names of the stream
+    return (
+        f"aresample=ochl={speaker_layout.fold}:rematrix_maxval=1,"
+        f"aresample=ochl={MULTI_CHANNEL_LAYOUTS[channels]}:rematrix_maxval=1"
+    )
+
+
+def get_stereo_source_lead_in(frames_ahead: int) -> int:
+    """
+    Return how many frames ahead of a read the placement of a stereo source starts.
+
+    A placement that starts that much earlier places the read as one that never stopped,
+    once what it made of those frames is cut.
+
+    :param frames_ahead: How many frames lie ahead of the read: in its source, or that the
+        placement of the read it follows was given.
+    """
+    # from a frame where a window of the surround filter starts, counted from the first
+    # frame: the filter only repeats its output on the same windows
+    return min(frames_ahead, frames_ahead % _UPMIX_DELAY_SAMPLES + _PLACEMENT_LEAD_IN_FRAMES)
+
+
+def get_lead_in_gain_filters(frames: int, gain: float) -> list[str]:
+    """
+    Return the filters that give the first frames of a stream a gain of their own.
+
+    :param frames: How many frames get the gain.
+    :param gain: The gain in dB.
+    """
+    # a fade of one frame steps between two gains on an exact frame. It takes gains up to
+    # 1, so a raise is given after it
+    boost = max(gain, 0.0)
+    before, after = 10 ** ((gain - boost) / 20), 10 ** (-boost / 20)
+    filters = [
+        # the fade would round integer samples
+        "aformat=sample_fmts=flt",
+        f"afade=type=in:start_sample={frames - 1}:nb_samples=1"
+        f":silence={before:.9f}:unity={after:.9f}",
+    ]
+    if boost:
+        filters.append(f"volume={boost}dB")
+    return filters
 
 
 def get_ffmpeg_args(  # noqa: PLR0915
@@ -1069,6 +1221,56 @@ def _get_channel_layout_name(channels: int) -> str | None:
     # and a named layout wins over -ac, so naming the wrong one would make FFmpeg misread the
     # stream as that layout. Left unnamed, it derives the default for the count itself.
     return None
+
+
+def _stereo_source_fragment(
+    stereo_sources: str, input_channels: int, speaker_layout: _SpeakerLayout
+) -> ComplexFilter | None:
+    """
+    Return the fragment that places a mono or stereo source on the speakers of a layout.
+
+    None for a placement that leaves the source on the front pair.
+
+    :param stereo_sources: How stereo sources play (the stereo sources setting).
+    :param input_channels: Channel count of the source: 1 or 2.
+    :param speaker_layout: The layout and how audio is brought into it.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS[speaker_layout.channels]
+    speakers = speaker_layout.side_speakers
+    if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS and len(speakers) > 1:
+        # the speakers of a side add up to the power of the one front speaker
+        gain = len(speakers) ** -0.5
+        placement = f"pan={layout}|" + "|".join(
+            f"{speaker}{side}={gain}*F{side}" for speaker in speakers for side in "LR"
+        )
+    elif stereo_sources == STEREO_SOURCES_UPMIX:
+        upmix = [
+            f"apad=pad_len={_UPMIX_DELAY_SAMPLES}",
+            f"surround=chl_out={speaker_layout.upmix}:lfe=0",
+            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}",
+        ]
+        if speaker_layout.upmix != layout:
+            upmix.append(f"aresample=ochl={layout}:rematrix_maxval=1")
+        placement = ",".join((*upmix, f"volume={speaker_layout.upmix_make_up}dB"))
+    else:
+        return None
+    # two 12 dB/oct Butterworth sections each way make a Linkwitz-Riley split, whose two
+    # parts add up to the level of the source
+    low_pass = ",".join([f"lowpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    high_pass = ",".join([f"highpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    stereo = "pan=stereo|c0=c0|c1=c0," if input_channels == 1 else ""
+    # in float from the start: the parts are added up again, which integer samples would
+    # round and clip. amix takes its length from the part on the front pair
+    return ComplexFilter(
+        body=";".join(
+            (
+                f"[{{in}}]aformat=sample_fmts=fltp,{stereo}asplit=2[{{out}}low][{{out}}high]",
+                f"[{{out}}low]{low_pass},pan={layout}|FL=FL|FR=FR[{{out}}front]",
+                f"[{{out}}high]{high_pass},{placement}[{{out}}placed]",
+                "[{out}front][{out}placed]amix=inputs=2:normalize=0:duration=first[{out}]",
+            )
+        )
+    )
 
 
 def _get_channel_conform_filter(input_channels: int, output_channels: int) -> str | None:

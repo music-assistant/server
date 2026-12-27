@@ -8,6 +8,7 @@
     "profile_name_missing": "A room correction profile needs a name.",
     "no_volume_control": "Room correction needs a player whose volume can be set.",
     "grouped_player": "Ungroup the player first, room correction works on a player that plays alone.",
+    "multi_channel_output": "Room correction works on stereo output. Set the output channels of this player to stereo first.",
     "room_mode": "This version is only offered for a measurement of one seat.",
     "quick": "This version needs more measured spots.",
     "phase_unusable": "The measured timing is not reliable enough for this version.",

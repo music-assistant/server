@@ -29,11 +29,17 @@ from music_assistant.controllers.players.audio_source_sessions import (
 from music_assistant.controllers.players.audio_sources import PlayerAudioSourcesMixin
 from music_assistant.controllers.players.state_updates import PLAYER_UPDATE_DEBOUNCE
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
+from music_assistant.controllers.streams.constants import (
+    LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
+    PacingProfile,
+    output_pacing_args,
+)
 from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.helpers.audio import calculate_content_length, get_mime_type
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.models.plugin import PluginProvider
 from tests.common import pass_live_dsp_through
 
@@ -114,6 +120,7 @@ def _controller(
     ctrl.mass.players.get_audio_source_name = store.get_audio_source_name
     player = MagicMock()
     player.protocol_id = CONSUMER_ID
+    player.playback_quirks = set()
     # a player that shows the titles in a stream gets them framed into its audio
     player.icy_metadata = IcyMetadata.DISABLED
     ctrl.mass.players.get_output_protocol = MagicMock(return_value=player)
@@ -301,7 +308,6 @@ async def test_http_output_is_registered_to_the_source_session(
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     pass_live_dsp_through(ctrl.audio)
     player.group_members = ["member-1"]
-    player.requires_content_length = False
     response = MagicMock()
     response.prepare = AsyncMock()
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -337,7 +343,7 @@ async def test_the_route_publishes_the_processing_of_the_source_once_it_opened_i
     """What the source does to its audio is published once it is opened, before the response."""
     session = _session()
     session.streamdetails = MagicMock()
-    ctrl, provider, player, _store = _controller(session)
+    ctrl, provider, _player, _store = _controller(session)
     steps: list[str] = []
     provider.on_source_selected = AsyncMock(side_effect=lambda *_args: steps.append("select"))
     ctrl.audio = MagicMock()
@@ -354,7 +360,6 @@ async def test_the_route_publishes_the_processing_of_the_source_once_it_opened_i
     ctrl.audio_processing.update_source_context.side_effect = lambda *_args, **_kwargs: (
         steps.append("source processing")
     )
-    player.requires_content_length = False
     response = SimpleNamespace(
         prepare=AsyncMock(side_effect=lambda _request: steps.append("response")),
         write=AsyncMock(),
@@ -394,7 +399,6 @@ async def test_the_route_names_the_source_in_its_logs_as_the_fetching_player_sho
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     pass_live_dsp_through(ctrl.audio)
-    player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     monkeypatch.setattr(
@@ -424,7 +428,6 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_audio_source_stream.return_value = "audio-input"
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
-    player.requires_content_length = False
     player.live_stream_head_start.return_value = head_start
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
@@ -441,10 +444,10 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
     if head_start:
         with_head_start.assert_called_once_with("audio-input", pcm_format, head_start)
-        passthrough.assert_called_once_with("head-started", output_format)
+        passthrough.assert_called_once_with("head-started", output_format, zero_wav_data_size=False)
     else:
         with_head_start.assert_not_called()
-        passthrough.assert_called_once_with("audio-input", output_format)
+        passthrough.assert_called_once_with("audio-input", output_format, zero_wav_data_size=False)
 
 
 @pytest.mark.parametrize(
@@ -468,6 +471,7 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     ctrl, _provider, player, _store = _controller(session)
     ctrl.audio = MagicMock()
     pass_live_dsp_through(ctrl.audio)
+    player.playback_quirks.add(PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE)
     bit_depth = 24 if pcm_content_type == ContentType.PCM_S24LE else 32
     pcm_format = AudioFormat(content_type=pcm_content_type, sample_rate=48000, bit_depth=bit_depth)
     output_format = AudioFormat(
@@ -482,7 +486,6 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
 
     ctrl.audio.get_audio_source_stream.return_value = _source()
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
-    player.requires_content_length = False
     player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
@@ -502,6 +505,9 @@ async def test_a_player_that_takes_the_pcm_of_a_live_source_gets_it_without_ffmp
     encode.assert_not_called()
     sent = b"".join([chunk async for chunk in audio])
     assert sent.startswith(b"RIFF") is bool(header_size)
+    if header_size:
+        assert sent[4:8] == b"\xff" * 4
+        assert sent[40:44] == bytes(4)
     assert sent[header_size:] == pcm
 
 
@@ -527,7 +533,6 @@ async def test_a_live_source_names_each_parameter_of_its_format_once(
     )
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
-    player.requires_content_length = False
     player.icy_metadata = IcyMetadata.DISABLED
     player.live_stream_head_start.return_value = 0
     monkeypatch.setattr(web, "StreamResponse", _UnsentStreamResponse)
@@ -552,7 +557,9 @@ async def test_a_live_source_declares_a_length_to_a_player_that_needs_one(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     pass_live_dsp_through(ctrl.audio)
-    player.requires_content_length = requires_content_length
+    player.playback_quirks = (
+        {PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if requires_content_length else set()
+    )
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     monkeypatch.setattr(
@@ -580,7 +587,6 @@ async def test_the_encode_of_a_live_source_is_paced_for_low_latency(
     ctrl.audio.get_output_format = AsyncMock(return_value=output_format)
     ctrl.audio.get_player_output_plan.return_value = SimpleNamespace(filter_params=[])
     pass_live_dsp_through(ctrl.audio)
-    player.requires_content_length = False
     response = SimpleNamespace(prepare=AsyncMock(), content_type=None, content_length=None)
     monkeypatch.setattr(web, "StreamResponse", MagicMock(return_value=response))
     encode = MagicMock(return_value="encoded-audio")
@@ -977,6 +983,33 @@ async def test_direct_pcm_setup_stops_when_the_session_is_reselected() -> None:
         await anext(stream)
 
     ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("keeps_reserve", "burst"),
+    [(True, LIVE_SOURCE_NO_INPUT_BURST), (False, LIVE_SOURCE_INPUT_BURST)],
+)
+async def test_direct_pcm_stream_gives_a_player_with_a_reserve_no_head_start(
+    keeps_reserve: bool, burst: float
+) -> None:
+    """The output that plays the stream decides how far its source may run ahead."""
+    session = _session()
+    session.streamdetails = MagicMock()
+    ctrl, _provider, _player, _store = _controller(session)
+    ctrl.audio = MagicMock()
+
+    async def chunks() -> AsyncGenerator[bytes]:
+        yield b"audio"
+
+    ctrl.audio.get_audio_source_stream = MagicMock(return_value=chunks())
+    ctrl.mass.players.get_output_protocol = MagicMock(
+        return_value=MagicMock(keeps_live_source_reserve=keeps_reserve)
+    )
+    stream = ctrl._live_sources.get_audio_source_session_stream(session, AudioFormat(), CONSUMER_ID)
+
+    assert [chunk async for chunk in stream] == [b"audio"]
+    ctrl.mass.players.get_output_protocol.assert_called_once_with(CONSUMER_ID)
+    assert ctrl.audio.get_audio_source_stream.call_args.kwargs["input_burst"] == burst
 
 
 async def test_direct_pcm_stream_stops_when_the_session_is_reselected() -> None:

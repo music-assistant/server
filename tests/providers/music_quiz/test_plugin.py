@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Coroutine, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -49,6 +50,7 @@ from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.music_quiz import (
     ASSUMED_AUDIO_START_LATENCY,
     CONF_AI_ENGINE,
+    MAX_PLAYBACK_ATTEMPTS,
     MIN_REVEAL_SECONDS,
     MUSIC_QUIZ_GUEST_USER,
     PLAYBACK_PREFERENCE_CACHE_EXPIRATION,
@@ -298,6 +300,42 @@ def _make_text_trivia_round(
     return game_round
 
 
+@contextmanager
+def _trivia_music(*names: str) -> Iterator[None]:
+    """
+    Give Trivia games deterministic rounds and these songs as their selected music.
+
+    :param names: Item ids and titles of the songs; "trivia-<n>" is the one round n is about.
+    """
+    tracks = [
+        Track(
+            item_id=name,
+            provider="library",
+            name=name,
+            provider_mappings={
+                ProviderMapping(item_id=name, provider_domain="prov", provider_instance="prov")
+            },
+        )
+        for name in names
+    ]
+
+    async def _initialize(quiz_type: TriviaQuizType) -> None:
+        quiz_type._source_track_pool = {track.uri: track for track in tracks if track.uri}
+
+    async def _prepare_round(
+        quiz_type: TriviaQuizType, round_index: int, previous_rounds: list[MusicQuizRound]
+    ) -> MusicQuizRound:
+        if quiz_type.plays_track_on_reveal:
+            return _make_trivia_round(round_index, previous_rounds)
+        return _make_text_trivia_round(round_index, previous_rounds)
+
+    with (
+        patch.object(TriviaQuizType, "initialize", new=_initialize),
+        patch.object(TriviaQuizType, "prepare_round", new=_prepare_round),
+    ):
+        yield
+
+
 def _make_title_reveal_round(
     round_index: int,
     _previous_rounds: list[MusicQuizRound],
@@ -359,6 +397,7 @@ def _create_plugin(
     plugin._staged_item_id = None
     plugin._venue_snapshot = None
     plugin._quiz_item_id = None
+    plugin._hidden_start_queue_id = None
     plugin._reveal_playback_task = None
     plugin._unregister_handles = []
     plugin._join_url = None
@@ -1929,6 +1968,7 @@ async def test_venue_listener_is_restored_before_each_audio_track(quiz_type: str
             assert first_reveal is not None
             await first_reveal
             await plugin.next_round()
+            await plugin._stop_playback()
             await plugin.reveal()
             second_reveal = plugin._reveal_playback_task
             assert second_reveal is not None
@@ -2460,7 +2500,7 @@ async def test_enabled_trivia_uses_existing_playback_session_rules(mode: str) ->
 
 
 @pytest.mark.asyncio
-async def test_cancelled_remote_reveal_adopts_created_session_before_advancing() -> None:
+async def test_cancelled_remote_reveal_adopts_created_session_before_finishing() -> None:
     """Finish remote session creation safely when reveal startup is cancelled."""
     plugin = _create_plugin(mode="remote")
     session_creation_started = asyncio.Event()
@@ -2503,7 +2543,7 @@ async def test_cancelled_remote_reveal_adopts_created_session_before_advancing()
             new=AsyncMock(side_effect=_create_remote_session),
         ),
     ):
-        await _create_started_trivia_game(plugin, player_names=(), round_count=2)
+        await _create_started_trivia_game(plugin, player_names=(), round_count=1)
         await plugin.reveal()
         playback_task = plugin._reveal_playback_task
         assert playback_task is not None
@@ -2515,7 +2555,7 @@ async def test_cancelled_remote_reveal_adopts_created_session_before_advancing()
         assert playback_task.cancelling()
         await advance_task
         assert playback_task.cancelled()
-        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+        assert _phase(plugin) == MusicQuizPhase.FINISHED
         assert plugin._playback_session is None
         allow_session_creation.set()
         assert await plugin._get_playback_session() is session
@@ -2523,7 +2563,7 @@ async def test_cancelled_remote_reveal_adopts_created_session_before_advancing()
     assert plugin._playback_session is session
     play_media.assert_not_awaited()
     cast("AsyncMock", plugin._stop_playback).assert_awaited_once()
-    assert _phase(plugin) == MusicQuizPhase.ANSWERING
+    assert _phase(plugin) == MusicQuizPhase.FINISHED
 
 
 @pytest.mark.asyncio
@@ -2536,7 +2576,7 @@ async def test_trivia_reveal_paths_schedule_one_fixed_deadline(  # noqa: PLR0915
     prepare_round = AsyncMock(side_effect=_make_trivia_round)
     playback_contexts: list[tuple[User | None, User | None]] = []
 
-    async def _play_reveal(track_uri: str) -> None:
+    async def _play_reveal(track_uri: str, **_kwargs: Any) -> None:
         playback_contexts.append((current_user.get(), impersonated_user.get()))
         event = cast("MagicMock", plugin.signal_provider_event).call_args.args[0]
         assert event["state"]["phase"] == "reveal"
@@ -2599,32 +2639,27 @@ async def test_trivia_reveal_paths_schedule_one_fixed_deadline(  # noqa: PLR0915
     } == {215.0}
     assert public_state["current_round"]["track_uri"] == "library://track/trivia-0"
     assert playback_contexts == [(None, None)]
-    plugin._play_track.assert_awaited_once_with("library://track/trivia-0")
+    plugin._play_track.assert_awaited_once_with("library://track/trivia-0", hidden=False)
     assert prepare_round.await_count == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("advance", ["ready", "next", "automatic"])
-async def test_trivia_early_and_automatic_advance_cancel_pending_audio(
+async def test_trivia_reveal_song_that_starts_late_plays_under_the_next_question(
     advance: str,
 ) -> None:
-    """Cancel reveal startup and stop playback before the next answer window opens."""
+    """Leave a reveal's song that is still starting alone when the next question opens."""
     plugin = _create_plugin()
     prepare_round = AsyncMock(side_effect=_make_trivia_round)
     playback_started = asyncio.Event()
-    keep_playback_pending = asyncio.Event()
+    release_playback = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
-        await keep_playback_pending.wait()
-
-    stop_phases: list[MusicQuizPhase] = []
-
-    async def _stop_reveal() -> None:
-        stop_phases.append(_phase(plugin))
+        await release_playback.wait()
 
     plugin._play_track = AsyncMock(side_effect=_play_reveal)  # type: ignore[method-assign]
-    plugin._stop_playback = AsyncMock(side_effect=_stop_reveal)  # type: ignore[method-assign]
+    stop_playback = cast("AsyncMock", plugin._stop_playback)
     with (
         patch.object(TriviaQuizType, "initialize", new=AsyncMock()),
         patch.object(TriviaQuizType, "prepare_round", new=prepare_round),
@@ -2646,15 +2681,15 @@ async def test_trivia_early_and_automatic_advance_cancel_pending_audio(
 
         game = plugin._game
         assert game is not None
-        assert playback_task.cancelled()
-        assert plugin._reveal_playback_task is None
-        assert stop_phases == [MusicQuizPhase.REVEAL]
         assert game.phase == MusicQuizPhase.ANSWERING
         assert game.current_round_index == 1
         assert game.rounds[0].auto_advance_at is None
         cast("MagicMock", plugin.mass.cancel_timer).assert_any_call(plugin._advance_timer_id)
+        assert not playback_task.done()
+        release_playback.set()
+        await playback_task
         plugin._play_track.assert_awaited_once()
-        plugin._stop_playback.assert_awaited_once()
+        stop_playback.assert_not_awaited()
         assert prepare_round.await_count == 2
 
         await stale_callback(stale_round_index)
@@ -2663,7 +2698,198 @@ async def test_trivia_early_and_automatic_advance_cancel_pending_audio(
     assert game.current_round_index == 1
     assert len(game.rounds) == 2
     plugin._play_track.assert_awaited_once()
-    plugin._stop_playback.assert_awaited_once()
+    stop_playback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_trivia_reveal_song_plays_until_the_next_reveal() -> None:
+    """Play each answer's song on under the next question and stop after the last reveal."""
+    plugin = _create_plugin()
+    play_track = cast("AsyncMock", plugin._play_track)
+    stop_playback = cast("AsyncMock", plugin._stop_playback)
+    with _trivia_music("trivia-0"):
+        await _create_started_trivia_game(plugin, player_names=(), round_count=2)
+        await plugin.reveal()
+        assert plugin._reveal_playback_task is not None
+        await plugin._reveal_playback_task
+        await plugin.next_round()
+
+        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+        stop_playback.assert_not_awaited()
+        assert play_track.await_args_list == [call("library://track/trivia-0", hidden=False)]
+
+        await plugin.reveal()
+        await plugin._reveal_playback_task
+        stop_playback.assert_not_awaited()
+        assert play_track.await_args_list == [
+            call("library://track/trivia-0", hidden=False),
+            call("library://track/trivia-1", hidden=False),
+        ]
+
+        await plugin.next_round()
+
+    assert _phase(plugin) == MusicQuizPhase.FINISHED
+    stop_playback.assert_awaited_once()
+    assert play_track.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("song", ["opening", "reveal"])
+async def test_trivia_reveal_takes_over_from_a_song_that_is_still_starting(song: str) -> None:
+    """Give up on a song that never started once the next reveal starts its own."""
+    plugin = _create_plugin()
+    playback_started = asyncio.Event()
+
+    async def _play(track_uri: str, **_kwargs: Any) -> None:
+        if track_uri == revealed_uri:
+            return
+        playback_started.set()
+        await asyncio.Event().wait()
+
+    revealed_uri = "library://track/trivia-0" if song == "opening" else "library://track/trivia-1"
+    plugin._play_track = AsyncMock(side_effect=_play)  # type: ignore[method-assign]
+    with _trivia_music("trivia-0", *(["Opening"] if song == "opening" else [])):
+        await _create_started_trivia_game(plugin, player_names=(), round_count=2)
+        if song == "reveal":
+            await plugin.reveal()
+            await playback_started.wait()
+            await plugin.next_round()
+        starting = plugin._reveal_playback_task
+        assert starting is not None
+        await playback_started.wait()
+
+        await plugin.reveal()
+        reveal_task = plugin._reveal_playback_task
+        assert reveal_task is not None
+        assert reveal_task is not starting
+        await reveal_task
+
+    assert starting.cancelled()
+    assert plugin._play_track.await_args_list[-1] == call(revealed_uri, hidden=False)
+    cast("AsyncMock", plugin._stop_playback).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_trivia_first_question_starts_another_song() -> None:
+    """Play a hidden selected song under the first question, never the one it is about."""
+    plugin = _create_plugin()
+    play_track = cast("AsyncMock", plugin._play_track)
+    with _trivia_music("trivia-0", "trivia-1"):
+        await _create_started_trivia_game(plugin, player_names=(), round_count=2)
+        assert plugin._reveal_playback_task is not None
+        await plugin._reveal_playback_task
+
+        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+        play_track.assert_awaited_once_with("library://track/trivia-1", hidden=True)
+
+        # only the first question gets a song of its own
+        await plugin.reveal()
+        await plugin._reveal_playback_task
+        await plugin.next_round()
+        await plugin._reveal_playback_task
+
+    assert play_track.await_args_list == [
+        call("library://track/trivia-1", hidden=True),
+        call("library://track/trivia-0", hidden=False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_trivia_plays_nothing_with_the_music_off() -> None:
+    """Keep a whole game silent when its music is switched off."""
+    plugin = _create_plugin()
+    with _trivia_music("trivia-0", "Opening"):
+        await _create_started_trivia_game(
+            plugin, player_names=(), round_count=2, play_reveal_audio=False
+        )
+        for _round in range(2):
+            await plugin.reveal()
+            await plugin.next_round()
+
+    assert _phase(plugin) == MusicQuizPhase.FINISHED
+    assert plugin._reveal_playback_task is None
+    cast("AsyncMock", plugin._play_track).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (MediaNotFoundError("No stream"), MAX_PLAYBACK_ATTEMPTS),
+        (MusicQuizNoPlaybackTargetError("No playback target"), 1),
+    ],
+)
+async def test_trivia_goes_on_when_the_first_song_cannot_play(
+    error: Exception, attempts: int
+) -> None:
+    """Try a few other songs for the first question and carry on in silence after that."""
+    plugin = _create_plugin()
+    plugin._play_track = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+    with _trivia_music("trivia-0", *(f"Opening {index}" for index in range(10))):
+        player_ids = await _create_started_trivia_game(plugin, round_count=1)
+        assert plugin._reveal_playback_task is not None
+        await plugin._reveal_playback_task
+
+        tried = [await_call.args[0] for await_call in plugin._play_track.await_args_list]
+        assert len(tried) == len(set(tried)) == attempts
+        assert "library://track/trivia-0" not in tried
+        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+
+        plugin._play_track.side_effect = None
+        state = await plugin.answer(player_ids["Alice"], "correct_0")
+        await plugin._reveal_playback_task
+
+    assert state["phase"] == "reveal"
+    plugin._play_track.assert_awaited_with("library://track/trivia-0", hidden=False)
+
+
+@pytest.mark.asyncio
+async def test_trivia_first_question_tries_another_song() -> None:
+    """Play the next random song when the first pick can not be played."""
+    plugin = _create_plugin()
+    plugin._play_track = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[AudioError("No stream"), None]
+    )
+    with _trivia_music("trivia-0", "Opening 1", "Opening 2", "Opening 3"):
+        await _create_started_trivia_game(plugin, player_names=(), round_count=1)
+        assert plugin._reveal_playback_task is not None
+        await plugin._reveal_playback_task
+
+    assert plugin._play_track.await_count == 2
+    cast("AsyncMock", plugin._stop_playback).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lifecycle", ["reset", "delete", "unload"])
+async def test_trivia_teardown_stops_the_first_song(lifecycle: str) -> None:
+    """Open the first question while its song still starts, and stop that song on a teardown."""
+    plugin = _create_plugin()
+    playback_started = asyncio.Event()
+
+    async def _play(_track_uri: str, **_kwargs: Any) -> None:
+        playback_started.set()
+        await asyncio.Event().wait()
+
+    plugin._play_track = AsyncMock(side_effect=_play)  # type: ignore[method-assign]
+    with _trivia_music("trivia-0", "Opening"):
+        await _create_started_trivia_game(plugin, player_names=(), round_count=1)
+        assert _phase(plugin) == MusicQuizPhase.ANSWERING
+        playback_task = plugin._reveal_playback_task
+        assert playback_task is not None
+        await playback_started.wait()
+
+        if lifecycle == "reset":
+            await plugin.reset()
+            assert _phase(plugin) == MusicQuizPhase.LOBBY
+        elif lifecycle == "delete":
+            await plugin.delete_game()
+        else:
+            await plugin.unload()
+
+    assert playback_task.cancelled()
+    assert plugin._reveal_playback_task is None
+    plugin._play_track.assert_awaited_once()
+    cast("AsyncMock", plugin._stop_playback).assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2674,7 +2900,7 @@ async def test_final_trivia_reveal_finishes_once(advance: str) -> None:
     playback_started = asyncio.Event()
     keep_playback_pending = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await keep_playback_pending.wait()
 
@@ -2853,7 +3079,7 @@ async def test_trivia_lifecycle_cancels_pending_reveal_playback(lifecycle: str) 
     playback_started = asyncio.Event()
     keep_playback_pending = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await keep_playback_pending.wait()
 
@@ -2899,14 +3125,14 @@ async def test_trivia_lifecycle_cancels_pending_reveal_playback(lifecycle: str) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale_by", ["generation", "round", "phase"])
+@pytest.mark.parametrize("stale_by", ["generation", "game", "finished", "lobby"])
 async def test_stale_trivia_reveal_completion_stops_playback(stale_by: str) -> None:
-    """Stop audio when reveal startup completes outside its owning game state."""
+    """Stop audio when reveal startup completes after its game ended or was replaced."""
     plugin = _create_plugin()
     playback_started = asyncio.Event()
     release_playback = asyncio.Event()
 
-    async def _play_reveal(_track_uri: str) -> None:
+    async def _play_reveal(_track_uri: str, **_kwargs: Any) -> None:
         playback_started.set()
         await release_playback.wait()
 
@@ -2929,10 +3155,10 @@ async def test_stale_trivia_reveal_completion_stops_playback(stale_by: str) -> N
     await playback_started.wait()
     if stale_by == "generation":
         plugin._game_generation += 1
-    elif stale_by == "round":
-        game.current_round_index = 1
+    elif stale_by == "game":
+        plugin._game = replace(game)
     else:
-        game.phase = MusicQuizPhase.ANSWERING
+        game.phase = MusicQuizPhase(stale_by)
     release_playback.set()
     await playback_task
 
@@ -6072,6 +6298,43 @@ async def test_prefetch_enqueues_next_track_for_preloading() -> None:
     await plugin._warm_next_track(task)
 
     assert enqueued == [("library://track/warm", QueueOption.ADD)]
+
+
+@pytest.mark.asyncio
+async def test_songs_are_hidden_when_they_are_queued_until_their_own_reveal() -> None:
+    """The staged and the queued song are hidden, and a reveal shows the song of its round only."""
+    plugin = _create_plugin()
+    staged_item, _ = _install_staging_target(plugin)
+    staged_item.queue_id = "venue_player"
+    queues = cast("MagicMock", plugin.mass.player_queues)
+    queues.play_index = AsyncMock()
+    queues.snapshot = MagicMock(return_value=MagicMock(spec=QueueSnapshot))
+    plugin._playback_session = cast("AsyncMock", plugin._get_playback_session).return_value
+    next_item = MagicMock(
+        queue_id="venue_player", queue_item_id="item-next", uri="library://track/1"
+    )
+
+    async def _play_media(_queue_id: str, _uri: str, *, option: QueueOption) -> None:
+        if option == QueueOption.ADD:
+            queues.items.return_value = [staged_item, next_item]
+
+    queues.play_media = AsyncMock(side_effect=_play_media)
+
+    await plugin.create_game(round_count=2, source_uris=["library://playlist/1"], name="Pub Quiz")
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    queues.set_shown_as.assert_called_once_with("venue_player", "item-staged", "Pub Quiz")
+    await plugin.start_game()
+    assert plugin._upcoming_track_task is not None
+    await plugin._upcoming_track_task
+    assert queues.set_shown_as.call_args_list[1:] == [
+        call("venue_player", "item-next", "Pub Quiz"),
+    ]
+    queues.set_shown_as.reset_mock()
+
+    await plugin.reveal()
+
+    queues.set_shown_as.assert_called_once_with("venue_player", "item-staged", None)
 
 
 async def _immediate(value: MusicQuizRound) -> MusicQuizRound:

@@ -42,7 +42,7 @@ from music_assistant.controllers.players.constants import SwitchedOffAction
 from tests.common import UnlinkedQueueIds, use_queue_id_binding
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from music_assistant_models.media_items import MediaItemType
 
@@ -363,8 +363,10 @@ class _FakeController(UnlinkedQueueIds):
     ) -> None:
         self.calls.append(f"refresh:{player.player_id}")
 
-    def _drop_pending_step(self, queue_id: str) -> None:
+    @contextlib.contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
         self.dropped.append(queue_id)
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 

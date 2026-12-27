@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Final
 
-from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.auth import AuthProviderType, Scope
 
-from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     get_authenticated_user,
+    has_scope,
     resolve_impersonated_user,
     set_current_token,
     set_current_user,
@@ -51,17 +51,16 @@ async def impersonate_home_assistant_user(mass: MusicAssistant, params: dict[str
     """
     Act as the Home Assistant user named in the _meta of a tools/call request, if linked.
 
-    Only applies to a request authenticated as the Home Assistant system user. A Home
-    Assistant user that is not linked to a Music Assistant user leaves the request running
-    as the Home Assistant system user.
+    Only applies to a request of a user that may act for another user (the users.impersonate
+    scope), such as the Home Assistant system user. A Home Assistant user that is not linked
+    to a Music Assistant user leaves the request running as the authenticated user.
 
     :param mass: The Music Assistant instance.
     :param params: The params of the tools/call request.
     :raises ToolError: When the linked Music Assistant account is disabled.
-    :raises InsufficientPermissions: When the current user may not impersonate another user.
     """
     authenticated_user = current_user.get()
-    if authenticated_user is None or authenticated_user.username != HOMEASSISTANT_SYSTEM_USER:
+    if authenticated_user is None or not has_scope(authenticated_user, Scope.USERS_IMPERSONATE):
         return
     meta = params.get("_meta")
     ha_user_id = meta.get(META_HA_USER_ID) if isinstance(meta, dict) else None
