@@ -53,9 +53,10 @@ ROUND_QUERY: Final[str] = "round"
 # is encoded, and a Sonos speaker gives up on a segment after about 10 seconds. A source that
 # hands its audio over at playback pace takes as long as a segment lasts to deliver it, and a
 # new encode of such a source makes two segments before it answers the first (see
-# `HlsStream.segment`), so its stream has short segments.
+# `HlsStream.segment`), so its stream has short segments. So has that of a player that can not
+# hold two long ones (see `PlayerProtocol.needs_short_hls_segments`).
 SEGMENT_SECONDS: Final[int] = 10
-REALTIME_SEGMENT_SECONDS: Final[int] = 2
+SHORT_SEGMENT_SECONDS: Final[int] = 2
 _FLAC_FRAMES_PER_SECOND: Final[int] = 10
 
 # Seconds of audio kept in memory as the last segments made, for a player that asks for the
@@ -268,6 +269,7 @@ class HlsStream:
         source_read_out: Callable[[], bool],
         name: str,
         logger: logging.Logger,
+        short_segments: bool = False,
         realtime: bool = False,
         start_position: int = 0,
     ) -> None:
@@ -282,6 +284,7 @@ class HlsStream:
         :param source_read_out: Reports whether the source of the item was read to its end.
         :param name: Name of the item, for the log.
         :param logger: Logger for a segment that waits long for its audio.
+        :param short_segments: Whether the player needs short segments, whatever the source.
         :param realtime: Whether the source of the item hands its audio over at playback
             pace. The stream then has short segments, a request never waits for an encode to
             make the segments before its own, and a new encode answers its first segment once
@@ -293,7 +296,9 @@ class HlsStream:
         self.start_position = start_position
         self.encode_format = encode_format_of(output_format)
         self.frames = frames
-        self.segment_seconds = REALTIME_SEGMENT_SECONDS if realtime else SEGMENT_SECONDS
+        self.segment_seconds = (
+            SHORT_SEGMENT_SECONDS if realtime or short_segments else SEGMENT_SECONDS
+        )
         self.segment_frames = output_format.sample_rate * self.segment_seconds
         self.segment_count = max(-(-frames // self.segment_frames), 1)
         self._kept_segments = KEPT_SECONDS // self.segment_seconds

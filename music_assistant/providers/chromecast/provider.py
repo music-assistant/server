@@ -132,6 +132,18 @@ class ChromecastProvider(PlayerProvider):
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_pychromecast_log_level()
 
+    def get_cast_info(self, device_id: str) -> CastInfo | ChromecastInfo | None:
+        """
+        Return what is known about a Cast device on the network, None if it was never seen.
+
+        :param device_id: The UUID of the device, which needs no player of its own.
+        """
+        if isinstance(castplayer := self.get_protocol(device_id), ChromecastPlayer):
+            return castplayer.cast_info
+        # a disabled player and the speakers of a stereo pair are only known to the discovery
+        assert self.browser is not None  # for type checking
+        return self.browser.devices.get(UUID(device_id))
+
     async def get_diagnostics(self) -> dict[str, SerializableType]:
         """Return diagnostics info for this provider to include in diagnostics reports."""
         cast_players = [player for player in self.protocols if isinstance(player, ChromecastPlayer)]
