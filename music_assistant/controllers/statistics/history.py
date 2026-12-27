@@ -35,9 +35,10 @@ from music_assistant.controllers.statistics.queries import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.compare import compare_strings
+from music_assistant.helpers.compare import compare_strings, compare_version
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import visible_music_sources
+from music_assistant.helpers.util import extract_title_artist_credits, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
@@ -78,12 +79,13 @@ class HistoryMixin(_StatisticsBase):
         be incomplete and do not prove that no other matches exist. When an artist search
         may have been truncated, unmatched tracks are also searched by artist and title.
         Candidates are temporarily cached for import and may need to be searched again.
+        By default, at most one visible account per streaming service is searched.
 
         :param titles: Track titles.
         :param artists: Corresponding credited artists, at most five distinct artists.
         :param albums: Corresponding album titles, or an empty string when unknown.
         :param recording_mbids: Corresponding MusicBrainz recording IDs, or empty strings.
-        :param providers: Visible provider instance IDs, or None for all searchable music sources.
+        :param providers: Visible provider instance IDs, or None for the default selection.
         :param search_by_title: Search for one selected track by artist and title.
         """
         if not 1 <= len(titles) <= 200:
@@ -107,26 +109,7 @@ class HistoryMixin(_StatisticsBase):
         if len(artist_names) > 5:
             raise InvalidDataError("At most five artists can be searched at once")
         if providers is None:
-            loaded = self.mass.music.providers
-            visible = visible_music_sources(self.mass, get_current_user())
-            loaded_ids = {provider.instance_id for provider in loaded}
-            for config in await self.mass.config.get_provider_configs(
-                provider_type=ProviderType.MUSIC, include_unavailable=True
-            ):
-                if (
-                    config.enabled
-                    and (visible is None or config.instance_id in visible)
-                    and config.instance_id not in loaded_ids
-                ):
-                    raise ResourceTemporarilyUnavailable(
-                        f"Configured music source {config.instance_id} is unavailable"
-                    )
-            providers = [
-                provider.instance_id
-                for provider in loaded
-                if ProviderFeature.SEARCH in provider.supported_features
-                and MediaType.TRACK in provider.supported_media_types
-            ]
+            providers = await self._get_default_history_search_providers()
         if not providers or len(set(providers)) != len(providers):
             raise InvalidDataError("Select at least one distinct searchable provider")
         for instance_id in providers:
@@ -291,10 +274,11 @@ class HistoryMixin(_StatisticsBase):
         """
         Preview or import one completed play of a library or provider track.
 
-        An exact timestamp and library track match, including provider mappings, is reported
-        as a possible duplicate. Plays with the same title, artist and timestamp are also
-        reported. Different timestamps can still represent the same play, and distinct plays
-        can have the same timestamp.
+        A matching track at the same timestamp or less than one track duration apart is
+        reported as a possible duplicate. Without a known duration or matching track IDs
+        (including library mappings), only exact timestamps are checked.
+        Nearby plays can be distinct repeats. Imports count the track's known duration as
+        listening time, not the actual time heard.
         The import does not update playback progress, library play counts, or last-played
         fields, and does not send play reports to providers.
         Provider tracks must come from a candidate search by the current user within the
@@ -332,7 +316,19 @@ class HistoryMixin(_StatisticsBase):
             track = cached[1]
         if track.provider == "library":
             provider = "library"
+            library_id: str | None = track.item_id
+        else:
+            library_track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
+                track.item_id, provider
+            )
+            library_id = library_track.item_id if library_track is not None else None
 
+        duration = track.duration if track.duration > 0 else None
+        timestamp_match = (
+            "history.timestamp > :earliest AND history.timestamp < :latest"
+            if duration
+            else "history.timestamp = :timestamp"
+        )
         mapping_join = PROVIDER_MAPPING_JOIN.format(
             mapping="mapping",
             media_type="history.media_type",
@@ -342,15 +338,17 @@ class HistoryMixin(_StatisticsBase):
         duplicate_query = f"""
             SELECT 1 FROM {DB_TABLE_PLAY_HISTORY} AS history
             WHERE history.userid = :userid AND history.media_type = :media_type
-                AND history.timestamp = :timestamp
+                AND {timestamp_match}
                 AND (
                     (history.provider = :provider AND history.item_id = :item_id)
+                    OR (history.provider = 'library' AND history.item_id = :library_id)
                     OR EXISTS (
                         SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS mapping
                         WHERE mapping.item_id = :library_id AND {mapping_join}
                     )
                     OR (
-                        history.name = :name
+                        history.timestamp = :timestamp
+                        AND history.name = :name
                         AND (
                             history.artists IS NULL OR json_array_length(history.artists) = 0
                             OR EXISTS (
@@ -369,12 +367,14 @@ class HistoryMixin(_StatisticsBase):
             "timestamp": played_at,
             "item_id": track.item_id,
             "provider": provider,
-            "library_id": track.item_id if provider == "library" else None,
+            "library_id": library_id,
             "name": track.name,
             "artists": serialize_to_json(
                 [ItemMapping.from_item(artist).to_dict() for artist in track.artists]
             ),
         }
+        if duration:
+            params.update({"earliest": played_at - duration, "latest": played_at + duration})
         if dry_run:
             matches = await self.mass.music.database.get_rows_from_query(
                 duplicate_query, params, limit=1
@@ -384,14 +384,17 @@ class HistoryMixin(_StatisticsBase):
         params.update(
             {
                 "image": serialize_to_json(track.image.to_dict()) if track.image else None,
+                "duration": duration,
                 "allow_duplicate": allow_duplicate,
             }
         )
         cursor = await self.mass.music.database.execute(
             f"""
             INSERT INTO {DB_TABLE_PLAY_HISTORY}
-                (item_id, provider, media_type, userid, timestamp, user_initiated, name, image, artists)
-            SELECT :item_id, :provider, :media_type, :userid, :timestamp, 0, :name, :image, :artists
+                (item_id, provider, media_type, userid, timestamp, user_initiated, name, image,
+                 artists, duration)
+            SELECT :item_id, :provider, :media_type, :userid, :timestamp, 0, :name, :image,
+                   :artists, :duration
             WHERE :allow_duplicate OR NOT EXISTS ({duplicate_query})
             """,
             params,
@@ -402,6 +405,36 @@ class HistoryMixin(_StatisticsBase):
             await cursor.close()
         await self.mass.music.database.commit()
         return "imported" if inserted else "possible_duplicate"
+
+    async def _get_default_history_search_providers(self) -> list[str]:
+        """Select visible searchable sources, using one account per streaming service."""
+        configs = await self.mass.config.get_provider_configs(
+            provider_type=ProviderType.MUSIC, include_unavailable=True
+        )
+        loaded = {provider.instance_id: provider for provider in self.mass.music.providers}
+        providers = [
+            instance_id
+            for instance_id in self.mass.music.get_unique_providers()
+            if ProviderFeature.SEARCH in loaded[instance_id].supported_features
+            and MediaType.TRACK in loaded[instance_id].supported_media_types
+        ]
+        covered_streaming_domains = {
+            loaded[instance_id].domain
+            for instance_id in providers
+            if loaded[instance_id].is_streaming_provider
+        }
+        visible = visible_music_sources(self.mass, get_current_user())
+        for config in configs:
+            if (
+                config.enabled
+                and (visible is None or config.instance_id in visible)
+                and config.instance_id not in loaded
+                and config.domain not in covered_streaming_domains
+            ):
+                raise ResourceTemporarilyUnavailable(
+                    f"Configured music source {config.instance_id} is unavailable"
+                )
+        return providers
 
     async def _cache_history_candidates(
         self, user_id: str, results: list[SearchResults | None], providers: set[str]
@@ -538,11 +571,20 @@ def _matches_history_candidate(
     search_by_title: bool,
 ) -> bool:
     """Return whether a provider track is a supported history candidate."""
+    if not track.available or not track.is_playable:
+        return False
+    title_credits = extract_title_artist_credits(title)
+    track_credits = extract_title_artist_credits(track.name)
+    if len(title_credits) != len(track_credits) or not all(
+        compare_strings(credit, track_credit)
+        for credit, track_credit in zip(title_credits, track_credits, strict=True)
+    ):
+        return False
+    title, version = parse_title_and_version(title)
+    track_title, track_version = parse_title_and_version(track.name, track.version)
     return (
-        track.available
-        and track.is_playable
-        and not track.version
-        and compare_strings(title, track.name, strict=True)
+        compare_strings(title, track_title, strict=True)
+        and compare_version(version, track_version)
         and any(compare_strings(artist, credit.name, strict=True) for credit in track.artists)
         and (
             not album

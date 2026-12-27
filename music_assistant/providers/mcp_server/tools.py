@@ -267,12 +267,13 @@ async def search_history_candidates(
     candidate is not proof of identity. For imports, use a provider mapping whose item_id
     matches the track's item_id. Candidates are temporary; search again if one is unavailable.
     Unmatched tracks may be searched by artist and title when an artist search may be truncated.
+    By default, at most one visible account per streaming service is searched.
 
     :param titles: Track titles.
     :param artists: Corresponding artists; at most five distinct artists.
     :param albums: Corresponding albums; use an empty string when unknown.
     :param recording_mbids: Corresponding recording MBIDs; use an empty string when unknown.
-    :param providers: Provider instance IDs, or None for all searchable music sources.
+    :param providers: Provider instance IDs, or None for the default selection.
     :param search_by_title: Search for one selected track by artist and title.
     """
     results = await mass.statistics.search_history_candidates(
@@ -300,9 +301,12 @@ async def import_track_play(
     """
     Preview or import one historical play of a library or provider track.
 
-    An exact track and timestamp match is reported as a possible duplicate. Other duplicates
-    cannot be detected automatically. Provider tracks must come from a recent candidate search;
-    search again if the candidate is unavailable.
+    A matching track at the same timestamp or less than one track duration apart is reported
+    as a possible duplicate. Without a known duration or matching track IDs (including library
+    mappings), only exact timestamps are checked.
+    Review possible duplicates before importing; nearby plays can be distinct repeats.
+    Imports count the track's known duration as listening time, not the actual time heard.
+    Provider tracks must come from a recent candidate search; search again if unavailable.
 
     :param track_id: Track ID on the selected provider.
     :param played_at: The play time in Unix seconds.
