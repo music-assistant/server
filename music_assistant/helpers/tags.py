@@ -1979,7 +1979,9 @@ def get_apev2_image(input_file: str) -> bytes | None:
 
 
 async def get_embedded_image(
-    input_file: str, opener: Callable[[str, int], int] | None = None
+    input_file: str,
+    opener: Callable[[str, int], int] | None = None,
+    verify_ssl: bool = True,
 ) -> bytes | None:
     """
     Return embedded image data.
@@ -1990,20 +1992,23 @@ async def get_embedded_image(
     :param input_file: The local file or http(s) URL holding the image.
     :param opener: Opens input_file like the opener of open(), with the os.open flags, and
         returns its descriptor; the file is then only read through that descriptor.
+    :param verify_ssl: Whether the certificate of an https source must be verified.
     """
     if has_control_chars(input_file):
         return None
     if opener is None:
-        return await _get_embedded_image(input_file, input_file)
+        return await _get_embedded_image(input_file, input_file, verify_ssl=verify_ssl)
     fd = await open_in_thread(opener, input_file, os.O_RDONLY)
     try:
-        return await _get_embedded_image(input_file, descriptor_path(fd), (fd,))
+        return await _get_embedded_image(
+            input_file, descriptor_path(fd), (fd,), verify_ssl=verify_ssl
+        )
     finally:
         os.close(fd)
 
 
 async def _get_embedded_image(
-    input_file: str, source: str, pass_fds: tuple[int, ...] = ()
+    input_file: str, source: str, pass_fds: tuple[int, ...] = (), verify_ssl: bool = True
 ) -> bytes | None:
     """Return the image embedded in input_file, read from source (opened with pass_fds)."""
     is_url = input_file.startswith(("http://", "https://"))
@@ -2034,6 +2039,7 @@ async def _get_embedded_image(
         # URL may not open local files, whatever either of them references
         "-protocol_whitelist",
         "http,https,tcp,tls" if is_url else "file",
+        *tls_verify_args(source, verify_ssl),
         *user_agent_args(source),
         "-i",
         source,
