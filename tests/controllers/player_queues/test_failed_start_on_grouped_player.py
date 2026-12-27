@@ -6,7 +6,8 @@ play_media_overrides_group setting is on: a play request on a's own queue loads 
 on that queue and only then takes a out of its group. While the owner of the group plays a source
 that allows one stream, a request for that source on a fails to load while a still plays the
 group's stream. The failed start must not stop a's device, which would silence the group. With
-the source's take-over setting on, the same request stops the owner's playback and plays.
+the source's take-over setting on, the same request stops the owner's playback and plays, while
+the restore after an announcement stops nobody.
 
 The real queue and players controllers, the real audio buffer and the real source-slot code run;
 only the source audio, the stream details lookup and the devices are fakes.
@@ -45,6 +46,7 @@ import music_assistant.controllers.streams.audio as audio_mod
 from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, CONF_TAKE_OVER_PLAYBACK
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.players.announcements import _RestorePoint
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.provider_access import PlaybackSources
@@ -517,15 +519,20 @@ async def test_the_request_plays_once_the_holder_is_stopped(kind: str) -> None:
         assert setup.queues._queue_data["a"].session_id is not None
 
 
+def _take_over_on(setup: _Setup) -> None:
+    """Turn the take-over setting of the provider's account on."""
+    cast("MagicMock", setup.provider.config).get_value.side_effect = lambda key, *_args: (
+        True if key == CONF_TAKE_OVER_PLAYBACK else "GLOBAL"
+    )
+
+
 @pytest.mark.parametrize("kind", [*KINDS, None])
 async def test_with_the_take_over_setting_on_the_request_stops_the_holder_and_plays(
     kind: str | None,
 ) -> None:
     """The request stops the playback that holds the stream itself, and plays at once."""
     async with _setup(kind, holder_realtime=True) as setup:
-        cast("MagicMock", setup.provider.config).get_value.side_effect = lambda key, *_args: (
-            True if key == CONF_TAKE_OVER_PLAYBACK else "GLOBAL"
-        )
+        _take_over_on(setup)
 
         await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
 
@@ -535,3 +542,50 @@ async def test_with_the_take_over_setting_on_the_request_stops_the_holder_and_pl
         assert setup.device_plays == ["a"]
         assert setup.owner_of("a") == "a"
         assert setup.queues._queue_data["a"].session_id is not None
+
+
+async def test_the_restore_after_an_announcement_takes_no_stream_over() -> None:
+    """
+    Music an announcement interrupted on a does not resume by stopping b.
+
+    b started the account while a played the announcement: with the take-over setting on, a's
+    restore is refused, as playback the server resumes by itself.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        item = QueueItem(
+            queue_id="a",
+            queue_item_id="interrupted",
+            name="Interrupted",
+            duration=180,
+            media_item=_track("interrupted"),
+        )
+        interrupted = setup.queues._queue_data["a"]
+        interrupted.items = [item]
+        interrupted.queue.current_index = 0
+        interrupted.queue.current_item = item
+        setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+        setup.refresh()
+        restore_point = _RestorePoint(
+            state=PlaybackState.PLAYING,
+            power=True,
+            synced_to=None,
+            group=None,
+            lending_group=None,
+            members=[],
+            source="a",
+            media=None,
+            media_name=None,
+            restore_playback=True,
+        )
+
+        async with setup.players.get_group_and_player_lock("a"):
+            await setup.players._restore_after_announcement(
+                setup.players._players["a"], restore_point
+            )
+        await asyncio.sleep(0)
+
+        assert setup.device_stops == []
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"

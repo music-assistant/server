@@ -638,8 +638,9 @@ before. This is the last resort: another account of the item that has a free slo
 and the holder must have audio before it is stopped. The stopped queue keeps its items and
 position, and is not resumed on another source. A play command is not refused early over such a
 queue. Playback the server continues by itself (`continues_playback`: the next track of a queue
-that played out, a restart that applies a changed setting, a next or previous step) and a player
-that fetches the stream of the next track never stop another queue.
+that played out, a restart that applies a changed setting, a next or previous step, the restore
+after an announcement or a room correction measurement) and a player that fetches the stream of
+the next track never stop another queue.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the

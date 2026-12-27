@@ -146,7 +146,8 @@ class PowerMixin(_PlayerControllerBase):
         For playback that the server continues or restarts by itself, such as the next items
         of a queue that played out or a restart that applies a changed setting. That is no
         command that starts the group, so its members that are switched off at their power
-        control stay off and nothing waits for them.
+        control stay off and nothing waits for them. Nor does it stop another player to take
+        over the stream of an account that plays on one player at a time.
         """
         token = _CONTINUES_PLAYBACK.set(True)
         try:
@@ -159,7 +160,8 @@ class PowerMixin(_PlayerControllerBase):
         Return whether the running code starts playback the server continues by itself.
 
         That is code inside without_member_power_on, such as the start of the next item of a
-        queue that played out, or a restart that applies a changed setting.
+        queue that played out, a restart that applies a changed setting, or the restore after
+        an announcement.
         """
         return _CONTINUES_PLAYBACK.get()
 
