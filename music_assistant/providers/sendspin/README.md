@@ -352,8 +352,12 @@ A pause fades the music out over one second before the group stream ends, when t
 place of an announcement overlay: the session cuts the audio sent ahead at the first chunk
 the players can still take anew, as for an announcement, and commits it again faded out to
 silence. The player shows the pause at once and the session publishes no position during the
-fade, so the player keeps showing where it paused. The pause returns once the fade played out,
-at most 5 seconds later; a play, a stop or a regroup during the fade takes the playback over.
+fade, so the player keeps showing where it paused. The pause returns once the fade played out:
+about 3 seconds at most, and 5 when the source stalls. The queue holds the playback lock of the
+player until then, so a play, a stop or another queue command waits for the fade and runs
+after it. Adding the player to the group of another leader does not wait for that lock, and
+neither does the switch button of a Sendspin device: when the player moves to another group
+during the fade, the pause leaves that group playing.
 
 The pause cuts the audio as a stop does when the setting is off on the player whose session
 plays (for a group: its leader), when a player of the group takes no timed clear (a

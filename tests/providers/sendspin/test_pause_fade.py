@@ -273,20 +273,23 @@ async def test_hold_ends_the_stream_once_the_audio_faded_out() -> None:
     assert order == ["fade_out", "group_stop", "cancel", "group_stop", "cancel"]
 
 
-async def test_play_during_the_fade_is_not_stopped() -> None:
-    """A play, stop or regroup during the fade takes the playback over from the pause."""
+async def test_player_that_moves_to_another_group_during_the_fade_leaves_it_playing() -> None:
+    """A player that joins another group during the fade does not stop that group after it."""
     mock = _player_mock()
     mock._play_generation = 0
+    mock._pending_cast_app_ready = None
+    new_group = MagicMock(stop=AsyncMock())
 
-    async def play_during_the_fade() -> None:
-        # as play_media does when it starts
-        mock._play_generation += 1
+    async def move_during_the_fade() -> None:
+        # as the player handles the change of its group
+        mock.api.group = new_group
+        SendspinPlayer._abort_pending_cast_start(mock)
 
-    mock.playback_session.fade_out.side_effect = play_during_the_fade
+    mock.playback_session.fade_out.side_effect = move_during_the_fade
 
     await SendspinPlayer.hold(mock)
 
     mock.playback_session.fade_out.assert_awaited_once()
-    mock.api.group.stop.assert_not_awaited()
+    new_group.stop.assert_not_awaited()
     mock.playback_session.cancel.assert_not_awaited()
     mock._notify_bridges_explicit_stop.assert_not_called()

@@ -2755,7 +2755,7 @@ class SendspinPlayer(SendspinBasePlayer):
             generation = self._play_generation
             await self.playback_session.fade_out()
             if generation != self._play_generation:
-                # played, stopped or regrouped during the fade, which took the playback over
+                # the player moved to another group during the fade, which the stop would end
                 return
         # group.stop() snapshots the live position, which it can only do while the push
         # stream is up - cancelling first leaves it re-emitting a stale anchor. Teardown
