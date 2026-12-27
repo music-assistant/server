@@ -141,8 +141,6 @@ def test_is_allowed_redirect_url_blocks_ambiguous_urls(url: str) -> None:
     [
         ("musicassistant://auth/callback", (True, "trusted")),
         ("https://my.home-assistant.io/redirect/oauth?x=1", (True, "trusted")),
-        ("http://homeassistant.local/", (True, "trusted")),
-        ("https://homeassistant.local/lovelace", (True, "trusted")),
         ("http://localhost:8095/#/home", (True, "trusted")),
         ("http://127.0.0.1:8095/?a=1&b=2", (True, "trusted")),
         ("http://[::1]:8095/x?a=1", (True, "trusted")),
@@ -150,6 +148,8 @@ def test_is_allowed_redirect_url_blocks_ambiguous_urls(url: str) -> None:
         ("https://ma.example.com/#/home", (True, "trusted")),
         ("http://192.168.1.10:3000/", (True, "external")),
         ("http://192.168.1.20:8095/path?q=1#/frag", (True, "external")),
+        ("http://homeassistant.local/", (True, "external")),
+        ("https://homeassistant.local/lovelace", (True, "external")),
         ("http://10.0.0.1/", (True, "external")),
         ("http://[fd00::1]:8095/", (True, "external")),
         ("http://127.0.0.2:8095/", (True, "external")),

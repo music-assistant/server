@@ -284,7 +284,7 @@ app with its query kept: the web app has its own sign-in page and reads a join c
    the `return_url` with the token appended as `code` parameter
 7. **Client Handling**: The page asks first when `return_url` is valid but not trusted, with the
    question of the one-time code flow below (its step 2). Trusted are the same origin, localhost,
-   the configured base URL and External URL, and the allowlisted Home Assistant and app URLs (see
+   the configured base URL and External URL, `my.home-assistant.io` and the app URLs (see
    `is_allowed_redirect_url` in [redirect_validation.py](../../helpers/redirect_validation.py)).
    A popup whose `return_url` is an absolute URL on the server's own origin posts the token to
    its opener (an `oauth_success` message) and closes; otherwise the page navigates to
