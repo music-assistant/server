@@ -21,6 +21,7 @@ def _make_provider() -> WebDAVFileSystemProvider:
     provider.base_url = BASE_URL
     provider.username = None
     provider.password = None
+    provider.verify_ssl = True
     provider.logger = MagicMock()
     provider.media_content_type = "music"
     provider.config = MagicMock()
@@ -283,4 +284,6 @@ async def test_resolve_image_drops_the_version_suffix() -> None:
         image = await provider.resolve_image("Book/01 Chapter.mp3?cs=Wed, 21 Oct 2015 07:28:00 GMT")
 
     assert image == b"cover"
-    get_embedded_image.assert_awaited_once_with(f"{BASE_URL}/Book/01%20Chapter.mp3")
+    get_embedded_image.assert_awaited_once_with(
+        f"{BASE_URL}/Book/01%20Chapter.mp3", verify_ssl=True
+    )
