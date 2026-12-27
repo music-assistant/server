@@ -27,6 +27,7 @@ from music_assistant.controllers.streams.hls_stream import (
 from music_assistant.helpers.ffmpeg import DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
 from tests.common import virtual_loop_clock
 from tests.controllers.streams.multi_channel_rig import (
+    OTHER_SURROUND_TONES,
     SURROUND_TONES,
     channel_tones,
     decode,
@@ -728,7 +729,12 @@ async def test_the_segments_of_a_dolby_digital_stream_play_as_the_item() -> None
 
 async def test_a_new_encode_of_a_dolby_digital_stream_starts_on_its_segment() -> None:
     """An encode that starts with a segment makes that segment, of the same length."""
-    pcm = tone_pcm(6, 20.5, SURROUND_TONES)
+    # only the second segment holds the other tones
+    pcm = (
+        tone_pcm(6, 8, SURROUND_TONES)
+        + tone_pcm(6, 8, OTHER_SURROUND_TONES)
+        + tone_pcm(6, 4.5, SURROUND_TONES)
+    )
     hls = _hls(20.5, output_format=EAC3_5_1)
 
     segment = await hls.segment(1, _Encodes(hls, pcm), always_connected)
@@ -737,7 +743,10 @@ async def test_a_new_encode_of_a_dolby_digital_stream_starts_on_its_segment() ->
     assert _place(segment) == (2, EAC3_SEGMENT_FRAMES)
     assert fragment_samples(segment) == EAC3_SEGMENT_FRAMES
     decoded = decode(await hls.init_segment() + segment, 6)
-    assert [list(tones) for tones in channel_tones(*decoded)] == [[t] for t in SURROUND_TONES]
+    for start in (0.1, 7.4):
+        assert [list(tones) for tones in channel_tones(*decoded, start=start)] == [
+            [tone] for tone in OTHER_SURROUND_TONES
+        ]
     await _close(hls)
 
 

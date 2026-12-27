@@ -318,6 +318,26 @@ class ItemDelivery:
         known[queue_item_id] = chosen
         return chosen or codec
 
+    def hls_codec(
+        self, player: PlayerProtocol, queue_item: QueueItem, url_codec: ContentType
+    ) -> ContentType:
+        """
+        Return the codec a queue item goes out in for a request for a part of its HLS stream.
+
+        That is the codec of the item itself (see `multi_channel_codec`), when the player takes
+        that as HLS, and else the one its url names. A url can be made before the stream details
+        of its item are loaded, and one that names a queue position plays the item that is there
+        when it is fetched.
+
+        :param player: The player that fetches the stream.
+        :param queue_item: The queue item the stream carries, with its stream details.
+        :param url_codec: The codec the url of the request names.
+        """
+        codec = self._item_codec(player, queue_item)
+        if codec in HLS_CODECS and Delivery.HLS in player.deliveries_for(codec):
+            return codec
+        return url_codec
+
     def streams_as_hls(self, player: PlayerProtocol | None, codec: ContentType) -> bool:
         """
         Return whether a stream without a length goes out to a player as a live HLS stream.

@@ -1662,7 +1662,11 @@ class StreamsController(CoreController):
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
         # an item served in parts (a file or an HLS stream with its length) keeps its own
         # pace, so it gets no live DSP stage
-        output_codec = ContentType.try_parse(request.match_info["fmt"])
+        output_codec_str = request.match_info["fmt"]
+        output_codec = ContentType.try_parse(output_codec_str)
+        if "hls_part" in request.match_info:
+            output_codec = self._item_delivery.hls_codec(player, queue_item, output_codec)
+            output_codec_str = output_codec.value
         dsp_stage = self.item_delivery(player, queue_item, output_codec) == Delivery.STREAM
 
         # pick output format based on the streamdetails and player capabilities
@@ -1675,7 +1679,7 @@ class StreamsController(CoreController):
             output_codec=output_codec,
         )
         output_format = await self.audio.get_output_format(
-            output_format_str=request.match_info["fmt"],
+            output_format_str=output_codec_str,
             player=player,
             content_sample_rate=pcm_format.sample_rate,
             content_bit_depth=pcm_format.bit_depth,

@@ -143,13 +143,19 @@ async def _load(
     return await load_files(mass, player, loaded)
 
 
-async def _stream_url(mass: MusicAssistant, item: QueueItem, session_id: str = SESSION_ID) -> str:
+async def _stream_url(
+    mass: MusicAssistant,
+    item: QueueItem,
+    session_id: str = SESSION_ID,
+    queue_index: int | None = None,
+) -> str:
     """
     Return the url the player of these tests is given for a queue item.
 
     :param mass: The booted server.
     :param item: The queue item.
     :param session_id: The playback session the item is played in.
+    :param queue_index: The queue position the url names, None for the item itself.
     """
     return await mass.streams.resolve_stream_url(
         PLAYER_ID,
@@ -160,6 +166,7 @@ async def _stream_url(mass: MusicAssistant, item: QueueItem, session_id: str = S
             queue_item_id=item.queue_item_id,
             queue_session_id=session_id,
         ),
+        queue_index=queue_index,
     )
 
 
@@ -301,20 +308,74 @@ async def test_an_item_whose_channels_are_not_known_keeps_the_codec_and_nothing_
     assert _url_codec(after) == "eac3"
 
 
+async def test_an_item_plays_in_5_1_under_a_url_that_was_made_before_it_was_known(
+    mass: MusicAssistant, soundbar: PlayerProtocol, tmp_path: Path
+) -> None:
+    """A player that holds the url of an item further on in the queue gets that item in 5.1."""
+    _first, item = await _load(
+        mass, soundbar, tmp_path, (2, TONES), (6, SURROUND_TONES), seconds=10
+    )
+    details, item.streamdetails = item.streamdetails, None
+    held_url = await _stream_url(mass, item, queue_index=1)
+    item.streamdetails = details
+
+    pcm, pcm_format = await _fetch_hls(mass, held_url, 6)
+
+    assert held_url.endswith(f"/pos/1/{PLAYER_ID}.flac/{PLAYLIST_NAME}")
+    assert [list(tones) for tones in channel_tones(pcm, pcm_format)] == [
+        [tone] for tone in SURROUND_TONES
+    ]
+    # the url it would get now goes to the same stream
+    new_url = await _stream_url(mass, item, queue_index=1)
+    assert _url_codec(new_url) == "eac3"
+    assert (await _fetch_hls(mass, new_url, 6))[0] == pcm
+
+
+async def test_a_stereo_item_that_took_a_position_plays_in_the_codec_of_the_player(
+    mass: MusicAssistant, soundbar: PlayerProtocol, tmp_path: Path
+) -> None:
+    """The url of a position that held a 5.1 item gives the stereo item there now in FLAC."""
+    surround, stereo = await _load(mass, soundbar, tmp_path, (6, SURROUND_TONES), (2, TONES))
+    held_url = await _stream_url(mass, surround, queue_index=0)
+    mass.player_queues.queue_data(surround.queue_id).items = [stereo, surround]
+
+    pcm, pcm_format = await _fetch_hls(mass, held_url, 2)
+
+    assert _url_codec(held_url) == "eac3"
+    assert_tones(pcm, pcm_format, played_in(2, 2))
+
+
+async def test_an_item_keeps_its_hls_stream_when_its_codec_becomes_one_without_hls(
+    mass: MusicAssistant, soundbar: PlayerProtocol, tmp_path: Path
+) -> None:
+    """The url of an HLS stream is answered in the codec it names when no other one is HLS."""
+    (item,) = await _load(mass, soundbar, tmp_path, (2, TONES))
+    url = await _stream_url(mass, item)
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PLAYBACK_QUALITY, PlaybackQuality.COMPRESSED)
+
+    pcm, pcm_format = await _fetch_hls(mass, url, 2)
+
+    assert mass.streams.queue_item_codec(soundbar, item) == ContentType.MP3
+    assert_tones(pcm, pcm_format, played_in(2, 2))
+
+
 async def test_the_codec_of_an_item_stands_for_its_playback_session(
     mass: MusicAssistant, soundbar: PlayerProtocol, tmp_path: Path
 ) -> None:
     """An item keeps the codec its url named, and is asked about again in a new session."""
     surround, stereo = await _load(mass, soundbar, tmp_path, (6, TONES), (2, TONES))
     urls = [await _stream_url(mass, item) for item in (surround, stereo)]
-
-    # the player is set to stereo while the session plays, and the files are read again
-    mass.config.set_protocol_value(PLAYER_ID, CONF_OUTPUT_CHANNELS, "stereo")
-    assert stereo.streamdetails is not None
-    stereo.streamdetails.audio_format.channels = 6
-
-    assert [await _stream_url(mass, item) for item in (surround, stereo)] == urls
     assert [_url_codec(url) for url in urls] == ["eac3", "flac"]
+
+    # the files are read again, while the player still asks for 5.1
+    for item, channels in ((surround, 2), (stereo, 6)):
+        assert item.streamdetails is not None
+        item.streamdetails.audio_format.channels = channels
+    assert [await _stream_url(mass, item) for item in (surround, stereo)] == urls
+
+    # and the player is set to stereo while the session plays
+    mass.config.set_protocol_value(PLAYER_ID, CONF_OUTPUT_CHANNELS, "stereo")
+    assert [await _stream_url(mass, item) for item in (surround, stereo)] == urls
     assert mass.streams.queue_item_codec(soundbar, surround) == ContentType.EAC3
     assert mass.streams.queue_item_codec(soundbar, stereo) == ContentType.FLAC
     mass.player_queues.queue_data(surround.queue_id).session_id = "next session"

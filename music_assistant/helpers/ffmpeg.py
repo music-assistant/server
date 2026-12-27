@@ -97,8 +97,8 @@ class DolbyDigitalCodec(NamedTuple):
     frame_samples: int
 
 
-# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has its
-# highest bit rate for a frame of 1536 samples, which adds no measurable loss to a lossy source.
+# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has the
+# highest bit rate that a frame of 1536 samples holds.
 DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
     ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
 }
