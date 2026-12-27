@@ -137,13 +137,16 @@ def file_details(path: Path, audio_format: AudioFormat, provider: str = "test") 
     )
 
 
-def decode(audio: bytes, channels: int) -> tuple[bytes, AudioFormat]:
+def decode(audio: bytes, channels: int, target_level: int = 0) -> tuple[bytes, AudioFormat]:
     """
     Decode an audio file to float PCM, keeping its channels and sample rate.
 
     :param audio: The file.
     :param channels: The channel count the file must have.
+    :param target_level: The level in dB a decoder of Dolby Digital brings the dialogue to, 0 to
+        leave the volume alone.
     """
+    decoder_args = ["-target_level", str(target_level)] if target_level else []
     probe = subprocess.run(
         [  # noqa: S607
             "ffprobe",
@@ -162,8 +165,8 @@ def decode(audio: bytes, channels: int) -> tuple[bytes, AudioFormat]:
     # a stream with side data, as Dolby Digital Plus in MP4 has, gets a field after these two
     sample_rate, found_channels = (int(value) for value in probe.stdout.decode().split(",")[:2])
     assert found_channels == channels
-    pcm = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", "-", "-f", "f32le", "-"],  # noqa: S607
+    pcm = subprocess.run(  # noqa: S603
+        ["ffmpeg", "-v", "error", *decoder_args, "-i", "-", "-f", "f32le", "-"],  # noqa: S607
         input=audio,
         check=True,
         capture_output=True,

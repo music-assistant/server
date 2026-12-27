@@ -102,6 +102,10 @@ class DolbyDigitalCodec(NamedTuple):
 DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
     ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
 }
+# The dialogue level (dialnorm, in dB below full scale) a Dolby Digital stream is marked with. The
+# decoder of a speaker changes the volume to bring that level to -20 dB, so a stream marked at
+# -20 dB plays as loud as the same audio in another codec.
+_DOLBY_DIGITAL_DIALOGUE_LEVEL: Final[int] = -20
 
 
 class _SpeakerLayout(NamedTuple):
@@ -1113,6 +1117,8 @@ def get_ffmpeg_args(  # noqa: PLR0915
             dolby_digital.encoder,
             "-b:a",
             f"{dolby_digital.bit_rate}k",
+            "-dialnorm",
+            str(_DOLBY_DIGITAL_DIALOGUE_LEVEL),
             "-ar",
             str(output_format.sample_rate),
             "-f",

@@ -27,6 +27,7 @@ from music_assistant.controllers.streams.hls_stream import (
 from music_assistant.helpers.ffmpeg import DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
 from tests.common import virtual_loop_clock
 from tests.controllers.streams.multi_channel_rig import (
+    LEVEL,
     OTHER_SURROUND_TONES,
     SURROUND_TONES,
     channel_tones,
@@ -776,6 +777,19 @@ async def test_the_init_segment_of_a_dolby_digital_stream_is_what_a_soundbar_pla
     assert init[init.index(b"dec3") + 4 :][:5] == bytes.fromhex("2000200f00")
     # one edit, which skips nothing of the encode
     assert struct.unpack_from(">IIIi", init, init.index(b"elst") + 4) == (0, 1, 0, 0)
+
+
+async def test_a_speaker_plays_a_dolby_digital_stream_at_the_level_of_its_audio() -> None:
+    """A decoder that brings the dialogue level to -20 dB leaves the volume as it is."""
+    hls = _hls(8, output_format=EAC3_5_1)
+
+    segment = await hls.segment(0, _Encodes(hls, tone_pcm(6, 8, SURROUND_TONES)), always_connected)
+
+    assert segment is not None
+    decoded = decode(await hls.init_segment() + segment, 6, target_level=-20)
+    for tones, tone in zip(channel_tones(*decoded), SURROUND_TONES, strict=True):
+        assert tones == {tone: pytest.approx(LEVEL, rel=0.05)}
+    await _close(hls)
 
 
 async def test_listed_segments_past_dolby_digital_audio_are_a_frame_of_silence() -> None:
