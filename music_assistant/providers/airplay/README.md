@@ -631,7 +631,7 @@ Handled in `_handle_dacp_request()` in [provider.py](provider.py):
 | `/ctrl-int/1/volumeup` | Increase volume |
 | `/ctrl-int/1/volumedown` | Decrease volume |
 | `/ctrl-int/1/shuffle_songs` | Toggle shuffle |
-| `dmcp.device-volume=X` | Volume changed at the device |
+| `dmcp.device-volume=X` | Volume changed at the device, or muted there (`-144`) |
 | `device-prevent-playback=1` | Device switched to another source or powered off |
 | `device-prevent-playback=0` | Device ready for playback again |
 

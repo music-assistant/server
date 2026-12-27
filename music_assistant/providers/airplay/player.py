@@ -997,9 +997,7 @@ class AirPlayPlayer(PlayerProtocol):
         """Handle VOLUME_MUTE command on the player."""
         self._attr_volume_muted = muted
         volume = 0 if muted else (self.volume_level or 0)
-        for endpoint in self.endpoints:
-            if endpoint.stream and endpoint.stream.running:
-                await endpoint.stream.send_cli_command(f"VOLUME={volume}")
+        await self._send_to_streams(f"VOLUME={volume}")
         self.update_state()
         self._sync_bridge_volume()
 
@@ -1190,24 +1188,41 @@ class AirPlayPlayer(PlayerProtocol):
 
     def update_volume_from_device(self, volume: int, airplay_volume: float | None = None) -> None:
         """
-        Update volume from device feedback.
+        Update volume and mute from device feedback.
 
         :param volume: The level the device reported, on the 0-100 scale.
-        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
+        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one. It also
+            tells whether the device is muted; a mute leaves the level as it is.
         """
         if self.ignore_volume_reports:
             return
+        if airplay_volume is not None and airplay_volume <= AIRPLAY_VOLUME_MUTE:
+            self._mute_from_device()
+            return
+        unmuted = airplay_volume is not None and bool(self._attr_volume_muted)
+        if unmuted:
+            self._attr_volume_muted = False
 
         # A new level goes back to the device whichever control owns the volume: a Sonos holds
         # a change made with its own controls (app, buttons, its API) until the sender sets it.
         # A repeat of the level we hold right after a command is the device confirming it.
-        write_back = volume != self.volume_level or (time.time() - self.last_command_sent) > 3
+        write_back = (
+            unmuted or volume != self.volume_level or (time.time() - self.last_command_sent) > 3
+        )
         self._attr_volume_level = volume
         self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
         self.update_state()
         self._sync_bridge_volume()
-        if write_back:
-            self.mass.create_task(self._adopt_device_volume(volume, airplay_volume))
+        if write_back and not self._attr_volume_muted:
+            # Handed back exactly as reported: rounded to a whole percent it can move the device
+            # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
+            self.mass.create_task(
+                self._adopt_device_volume(
+                    f"VOLUME={volume}"
+                    if airplay_volume is None
+                    else f"VOLUME_DB={airplay_volume:.6f}"
+                )
+            )
 
     def set_discovery_info(self, discovery_info: AsyncServiceInfo, display_name: str) -> None:
         """
@@ -1681,23 +1696,29 @@ class AirPlayPlayer(PlayerProtocol):
         self._attr_current_media = None
         self.update_state()
 
-    async def _adopt_device_volume(self, volume: int, airplay_volume: float | None) -> None:
-        """
-        Hand the device back a level it set itself.
+    def _mute_from_device(self) -> None:
+        """Take over a mute the device reports."""
+        if self._attr_volume_muted:
+            # the device confirming a mute we already hold
+            return
+        self._attr_volume_muted = True
+        self.update_state()
+        self._sync_bridge_volume()
+        self.mass.create_task(self._adopt_device_volume("VOLUME=0"))
 
-        :param volume: The level the device reported, on the 0-100 scale.
-        :param airplay_volume: The AirPlay volume (dB) the device reported, if it gave one.
+    async def _adopt_device_volume(self, command: str) -> None:
+        """
+        Hand the device back a level or mute it set itself.
+
+        :param command: The cliairplay volume command.
         """
         ignored_until = self._volume_reports_ignored_until
-        # Handed back exactly as reported: rounded to a whole percent it can move the device
-        # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
-        await self._send_volume_command(
-            f"VOLUME={volume}" if airplay_volume is None else f"VOLUME_DB={airplay_volume:.6f}"
-        )
+        await self._send_to_streams(command)
         # Writing the level back is a volume command like any other and opens the echo
         # window, but this one only hands the device its own level: leaving the window
-        # open would swallow the rest of a volume the user is still turning up. A longer
-        # window opened while this was in flight (an announcement) still stands.
+        # open would swallow the rest of a volume the user is still turning up, or the
+        # unmute right after a mute. A longer window opened while this was in flight
+        # (an announcement) still stands.
         if self._volume_reports_ignored_until <= time.time() + AIRPLAY_VOLUME_ECHO_GRACE_S:
             self._volume_reports_ignored_until = ignored_until
 
@@ -1709,6 +1730,14 @@ class AirPlayPlayer(PlayerProtocol):
         """
         if self.volume_muted is True:
             return
+        await self._send_to_streams(command)
+
+    async def _send_to_streams(self, command: str) -> None:
+        """
+        Send a command to the streams this player is heard on.
+
+        :param command: The cliairplay command.
+        """
         for endpoint in self.endpoints:
             if endpoint.stream and endpoint.stream.running:
                 await endpoint.stream.send_cli_command(command)
