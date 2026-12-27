@@ -1,9 +1,8 @@
 """
 Tests for handing playback progress reports to the scrobbler plugins.
 
-The playback tracker calls the ``on_media_item_played`` hook of every loaded plugin that
-declares ProviderFeature.SCROBBLE, next to the MEDIA_ITEM_PLAYED event that external
-clients consume.
+The playback tracker sends current-track reports to scrobblers immediately, independently
+from the MEDIA_ITEM_PLAYED event that external clients consume.
 """
 
 from __future__ import annotations
@@ -242,3 +241,24 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
     tracker._report_to_streaming_provider.assert_called_once_with(
         item, report, PlaybackState.PLAYING
     )
+
+    # A new current item is sent to scrobblers immediately without recording a play.
+    tracker.mass.signal_event.reset_mock()
+    tracker.mass.music.mark_item_played.reset_mock()
+    tracker._report_to_scrobblers.reset_mock()
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
+    )
+
+    tracker.mass.signal_event.assert_not_called()
+    tracker.mass.music.mark_item_played.assert_not_called()
+    tracker._report_to_scrobblers.assert_called_once()
+    assert tracker._report_to_scrobblers.call_args.args[0].is_playing
+
+    # A track that failed to stream must not be announced as now playing.
+    tracker._report_to_scrobblers.reset_mock()
+    item.streamdetails = SimpleNamespace(stream_error=True, duration=None)
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
+    )
+    tracker._report_to_scrobblers.assert_not_called()

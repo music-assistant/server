@@ -1179,7 +1179,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         assert media_item.uri is not None  # uri is set in __post_init__
 
-        if item_to_report.streamdetails and item_to_report.streamdetails.stream_error:
+        has_stream_error = bool(
+            item_to_report.streamdetails and item_to_report.streamdetails.stream_error
+        )
+        if has_stream_error:
             # an item that had a stream error is not recorded as played, but the provider that
             # streamed it still learns that its playback ended
             record_play = False
@@ -1265,13 +1268,16 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             player_id=self.player_id_for(queue.queue_id),
         )
         if record_play:
-            # signal 'media item played' event for external clients (e.g. Home Assistant);
-            # scrobbler plugins receive the same report through their own hook
+            # signal 'media item played' event for external clients (e.g. Home Assistant)
             self.mass.signal_event(
                 EventType.MEDIA_ITEM_PLAYED,
                 object_id=media_item.uri,
                 data=report,
             )
+
+        # A newly active item also needs to reach scrobblers immediately so they can send a
+        # now-playing update. This report must not count as a play or emit MEDIA_ITEM_PLAYED.
+        if record_play or (is_current_item and is_playing and not has_stream_error):
             self._report_to_scrobblers(report)
         state = (
             queue.state
