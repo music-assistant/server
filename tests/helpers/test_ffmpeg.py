@@ -1093,6 +1093,41 @@ async def test_ffmpeg_stream_writes_plain_wave_header(
     assert len(data) - len(header) == frames * 2 * bit_depth // 8
 
 
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_ffmpeg_stream_declares_a_known_wave_size(
+    bit_depth: int, zero_wav_data_size: bool
+) -> None:
+    """A WAV stream of a known size declares it, whatever an unknown size is declared as."""
+    output_format = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=bit_depth, channels=2
+    )
+
+    async def audio_input() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02\x03\x04" * 4410
+
+    data = b"".join(
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=audio_input(),
+                input_format=AudioFormat(
+                    content_type=ContentType.PCM_S16LE,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    channels=2,
+                ),
+                output_format=output_format,
+                zero_wav_data_size=zero_wav_data_size,
+                wav_data_size=1_000_000,
+            )
+        )
+    )
+
+    assert int.from_bytes(data[4:8], "little") == 1_000_036
+    assert data[36:40] == b"data"
+    assert int.from_bytes(data[40:44], "little") == 1_000_000
+
+
 def _limit_error() -> ProviderStreamLimitError:
     """Build a provider capacity error for a provider with a single stream slot."""
     provider = Mock(max_concurrent_streams=1, instance_id="spotify--test")
