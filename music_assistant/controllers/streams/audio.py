@@ -183,6 +183,7 @@ from music_assistant.controllers.streams.stream_sources import (
     read_stream_source_policy,
 )
 from music_assistant.helpers.audio import (
+    PCM_FULL_SCALE,
     arriving_audio_format,
     audio_source_silence_keepalive,
     build_concat_filelist,
@@ -194,10 +195,12 @@ from music_assistant.helpers.audio import (
     get_parts_from_position,
     is_grouping_preventing_dsp,
     iter_pcm_slices,
+    pcm_to_float,
     realtime_pcm_pacer,
     resample_pcm_audio,
     resolve_output_player_ids,
     store_measured_duration,
+    take_aligned_pcm,
     two_channel_output_mode,
 )
 from music_assistant.helpers.compare import compare_item_ids
@@ -2275,8 +2278,8 @@ class StreamsAudio:
         whose stream details set ``needs_pacing`` is held to playback speed.
 
         Fast path: when the source PCM format already matches the consumer's
-        ``pcm_format``, the provider's bytes are forwarded directly — no ffmpeg
-        in the data path.
+        ``pcm_format``, or only differs from it in integer samples where the
+        consumer takes floating point, no ffmpeg is in the data path.
 
         Slow path: when formats differ, ffmpeg resamples/recodes the stream
         via ``get_media_stream``.
@@ -6193,7 +6196,7 @@ class StreamsAudio:
         input_burst: float = LIVE_SOURCE_INPUT_BURST,
     ) -> AsyncGenerator[bytes]:
         """
-        Yield PCM for an AudioSource, bypassing ffmpeg when formats match.
+        Yield PCM for an AudioSource, bypassing ffmpeg when only the sample encoding differs.
 
         :param streamdetails: The stream details of the source.
         :param pcm_format: Output PCM format the consumer wants.
@@ -6204,12 +6207,27 @@ class StreamsAudio:
         # deliberately the advertised format: an AudioSource provider states the
         # PCM it delivers here, and providers that advertise a codec instead rely
         # on the ffmpeg path below to notice their source ending
-        if streamdetails.audio_format == pcm_format:
+        source_format = streamdetails.audio_format
+        # ffmpeg holds PCM back until it has a block of it, which is up to 0.1 s
+        to_float = (
+            source_format != pcm_format
+            and pcm_format.content_type == ContentType.PCM_F32LE
+            and source_format.content_type in PCM_FULL_SCALE
+            and source_format.sample_rate == pcm_format.sample_rate
+            and source_format.channels == pcm_format.channels
+        )
+        if to_float or source_format == pcm_format:
             async with aclosing(
                 self._open_audio_source_generator(streamdetails, input_burst=input_burst)
             ) as pcm:
+                pending = bytearray()
                 async for chunk in pcm:
-                    yield chunk
+                    if not to_float:
+                        yield chunk
+                        continue
+                    pending.extend(chunk)
+                    if aligned := take_aligned_pcm(pending, source_format):
+                        yield pcm_to_float(aligned, source_format.content_type).tobytes()
             return
         # format mismatch → fall back to ffmpeg for resampling (still small chunks)
         stereo_source_filter = (
