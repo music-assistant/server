@@ -41,6 +41,8 @@ PRUNE_THRESHOLD: Final = 128
 # Salt for the password hash of a login with an unknown username
 UNKNOWN_USER_ID: Final = "unknown-user"
 USERNAME_MIN_LENGTH: Final = 2
+# Longest username and password a password sign-in accepts
+CREDENTIAL_MAX_LENGTH: Final = 1024
 HA_LINK_REFUSED_MESSAGE: Final = (
     "This Home Assistant account can not be linked to the Music Assistant account with the "
     "same username. Please ask an administrator."
@@ -304,27 +306,22 @@ class LoginRateLimiter:
         :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
         """
         async with self._lock:
-            self._cleanup_old_attempts(key)
+            return self._check_limit(key)
 
-            if key not in self._failed_attempts or not self._failed_attempts[key]:
-                return True, 0
+    async def start_attempt(self, key: str) -> tuple[bool, int]:
+        """
+        Check if an attempt is allowed and, if so, count it as failed from this moment on.
 
-            # Get the most recent failed attempt
-            last_attempt = self._failed_attempts[key][-1]
-            required_delay = self.get_delay(key)
+        Call clear_attempts when the attempt succeeds. A refused attempt is not counted.
 
-            if required_delay == 0:
-                return True, 0
-
-            # Calculate how much time has passed since last attempt
-            time_since_last = (utc() - last_attempt).total_seconds()
-
-            if time_since_last < required_delay:
-                # Still in cooldown period
-                remaining_delay = int(required_delay - time_since_last)
-                return False, remaining_delay
-
-            return True, 0
+        :param key: The key attempting to authenticate.
+        :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
+        """
+        async with self._lock:
+            allowed, remaining_delay = self._check_limit(key)
+            if allowed:
+                self._add_failed_attempt(key)
+            return allowed, remaining_delay
 
     async def record_failed_attempt(self, key: str) -> None:
         """
@@ -333,37 +330,7 @@ class LoginRateLimiter:
         :param key: The key that failed to authenticate.
         """
         async with self._lock:
-            self._cleanup_old_attempts(key)
-
-            if key not in self._failed_attempts:
-                self._failed_attempts[key] = []
-
-            self._failed_attempts[key].append(utc())
-
-            # Log warning for suspicious activity
-            attempt_count = len(self._failed_attempts[key])
-            if attempt_count == self._warn_threshold:
-                LOGGER.warning(
-                    "Suspicious activity: %d failed attempts (%s=%s)",
-                    attempt_count,
-                    self._subject,
-                    key,
-                )
-            elif attempt_count == self._alert_threshold:
-                LOGGER.warning(
-                    "High suspicious activity: %d failed attempts (%s=%s). "
-                    "Manual intervention may be needed.",
-                    attempt_count,
-                    self._subject,
-                    key,
-                )
-
-            # A key is only cleaned up when it is used again, and most keys (a one-off
-            # connection, a made-up username) never come back, so sweep the whole map once
-            # it grows past what any legitimate burst of callers produces.
-            if len(self._failed_attempts) > PRUNE_THRESHOLD:
-                for tracked_key in list(self._failed_attempts):
-                    self._cleanup_old_attempts(tracked_key)
+            self._add_failed_attempt(key)
 
     async def clear_attempts(self, key: str) -> None:
         """
@@ -374,6 +341,73 @@ class LoginRateLimiter:
         async with self._lock:
             if key in self._failed_attempts:
                 del self._failed_attempts[key]
+
+    def _check_limit(self, key: str) -> tuple[bool, int]:
+        """
+        Check if an attempt is allowed, to be called with the lock held.
+
+        :param key: The key attempting to authenticate.
+        :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
+        """
+        self._cleanup_old_attempts(key)
+
+        if key not in self._failed_attempts or not self._failed_attempts[key]:
+            return True, 0
+
+        # Get the most recent failed attempt
+        last_attempt = self._failed_attempts[key][-1]
+        required_delay = self.get_delay(key)
+
+        if required_delay == 0:
+            return True, 0
+
+        # Calculate how much time has passed since last attempt
+        time_since_last = (utc() - last_attempt).total_seconds()
+
+        if time_since_last < required_delay:
+            # Still in cooldown period
+            remaining_delay = int(required_delay - time_since_last)
+            return False, remaining_delay
+
+        return True, 0
+
+    def _add_failed_attempt(self, key: str) -> None:
+        """
+        Add a failed attempt, to be called with the lock held.
+
+        :param key: The key to count the attempt for.
+        """
+        self._cleanup_old_attempts(key)
+
+        if key not in self._failed_attempts:
+            self._failed_attempts[key] = []
+
+        self._failed_attempts[key].append(utc())
+
+        # Log warning for suspicious activity
+        attempt_count = len(self._failed_attempts[key])
+        if attempt_count == self._warn_threshold:
+            LOGGER.warning(
+                "Suspicious activity: %d failed attempts (%s=%s)",
+                attempt_count,
+                self._subject,
+                key,
+            )
+        elif attempt_count == self._alert_threshold:
+            LOGGER.warning(
+                "High suspicious activity: %d failed attempts (%s=%s). "
+                "Manual intervention may be needed.",
+                attempt_count,
+                self._subject,
+                key,
+            )
+
+        # A key is only cleaned up when it is used again, and most keys (a one-off
+        # connection, a made-up username) never come back, so sweep the whole map once
+        # it grows past what any legitimate burst of callers produces.
+        if len(self._failed_attempts) > PRUNE_THRESHOLD:
+            for tracked_key in list(self._failed_attempts):
+                self._cleanup_old_attempts(tracked_key)
 
     def _cleanup_old_attempts(self, key: str) -> None:
         """
@@ -540,10 +574,19 @@ class BuiltinLoginProvider(LoginProvider):
         if not username or not password:
             return AuthResult(success=False, error="Username and password required")
 
+        # Refused before the username is kept by the rate limiter or logged
+        if len(username) > CREDENTIAL_MAX_LENGTH or len(password) > CREDENTIAL_MAX_LENGTH:
+            return AuthResult(
+                success=False,
+                error="Invalid username or password",
+                translation_key="login_failed",
+            )
+
         username = normalize_username(username)
 
-        # Check rate limit before attempting authentication
-        allowed, remaining_delay = await self._rate_limiter.check_rate_limit(username)
+        # The attempt counts as failed until it succeeds, so attempts that arrive at the same
+        # time share one limit
+        allowed, remaining_delay = await self._rate_limiter.start_attempt(username)
         if not allowed:
             self.logger.warning(
                 "Rate limit exceeded for username '%s'. %d seconds remaining.",
@@ -570,8 +613,6 @@ class BuiltinLoginProvider(LoginProvider):
         )
 
         if not user_row or not user:
-            # Record failed attempt
-            await self._rate_limiter.record_failed_attempt(username)
             return AuthResult(
                 success=False,
                 error="Invalid username or password",
@@ -580,8 +621,6 @@ class BuiltinLoginProvider(LoginProvider):
 
         # Check if user is enabled
         if not user.enabled:
-            # Record failed attempt for disabled accounts too
-            await self._rate_limiter.record_failed_attempt(username)
             return AuthResult(
                 success=False,
                 error="User account is disabled",
@@ -593,7 +632,6 @@ class BuiltinLoginProvider(LoginProvider):
             user.role != UserRole.ADMIN
             and not await self.auth_manager.policy.is_password_login_enabled()
         ):
-            await self._rate_limiter.record_failed_attempt(username)
             return AuthResult(
                 success=False,
                 error="Signing in with a password is disabled",
