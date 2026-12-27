@@ -427,18 +427,29 @@ async def test_meta_impersonates_linked_home_assistant_user(mass: MusicAssistant
     ]
 
 
-async def test_meta_ignored_with_token(mass: MusicAssistant) -> None:
-    """With a bearer token the _meta user is ignored and the call runs as the token's user."""
-    admin = await _create_admin(mass)
-    token = await mass.webserver.auth.create_token(admin, "test")
+@pytest.mark.parametrize(
+    ("role", "impersonates"),
+    [(UserRole.ADMIN, True), (UserRole.SERVICE, True), (UserRole.USER, False)],
+)
+async def test_meta_impersonation_follows_the_scope_of_the_token(
+    mass: MusicAssistant, role: UserRole, impersonates: bool
+) -> None:
+    """On the public site the _meta user is only impersonated for a token that may do so."""
+    await _create_admin(mass)
+    caller = await mass.webserver.auth.create_user(username="caller", role=role)
+    token = await mass.webserver.auth.create_token(caller, "test")
     member = await mass.webserver.auth.create_user(username="member")
     await mass.webserver.auth.link_user_to_provider(
         member, AuthProviderType.HOME_ASSISTANT, "ha-member"
     )
     seen = _capture_user(mass)
     with seen.patch:
-        await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: "ha-member"}), token)
-    assert [user.user_id if user else None for user in seen.users] == [admin.user_id]
+        for ha_user_id in ("ha-member", "ha-unknown"):
+            await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: ha_user_id}), token)
+    assert [user.user_id if user else None for user in seen.users] == [
+        member.user_id if impersonates else caller.user_id,
+        caller.user_id,
+    ]
 
 
 async def test_home_assistant_token_refused_on_public_site(mass: MusicAssistant) -> None:
