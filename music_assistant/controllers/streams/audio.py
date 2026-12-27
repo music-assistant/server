@@ -5342,10 +5342,11 @@ class StreamsAudio:
 
     def _stream_slot_undecided(self, provider: MusicProvider, queue_id: str) -> bool:
         """
-        Return whether it is open if another queue's realtime playback keeps the only slot.
+        Return whether it is open if another queue's playback keeps the only slot.
 
-        That is open while the slot is reserved for another queue, and while a realtime
-        source of another queue has the slot and no audio yet.
+        That is open while the slot is reserved for another queue, while a realtime source of
+        another queue has the slot and no audio yet, and while a source of another queue still
+        fills its buffer, which it may fill up.
 
         :param provider: The provider a slot is needed on.
         :param queue_id: The queue that needs the slot.
@@ -5358,9 +5359,14 @@ class StreamsAudio:
             return any(
                 reserved_for != queue_id for reserved_for in provider.stream_slot_reservations
             )
-        # a source that has its slot and no audio yet can still fail and give it back
+        # a source that has its slot and no audio yet can still fail and give it back, and one
+        # that still fills its buffer either gives it back or fills up and keeps it
         return any(
-            holder.is_realtime and holder.queue_id != queue_id and not holder.ready.is_set()
+            holder.queue_id != queue_id
+            and (
+                (holder.is_realtime and not holder.ready.is_set())
+                or (holder.is_buffering and not holder.paced_by_playback)
+            )
             for holder in provider.stream_slot_holders
         )
 

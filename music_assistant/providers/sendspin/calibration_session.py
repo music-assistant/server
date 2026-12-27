@@ -610,7 +610,9 @@ class CalibrationSession:
         leader = self.mass.players.get_player(previous_leader)
         if leader is not None and PlayerFeature.SET_MEMBERS not in leader.state.supported_features:
             if snapshot.active_group == previous_leader and snapshot.was_playing:
-                await self.mass.players.cmd_play(previous_leader)
+                # restarted by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.players.cmd_play(previous_leader)
             return
         await self.mass.players.cmd_set_members(
             previous_leader, player_ids_to_add=[player.player_id]
@@ -625,10 +627,12 @@ class CalibrationSession:
         if not snapshot.was_playing or snapshot.synced_to or snapshot.active_group:
             return
         # the player may have been on a plugin's source rather than its own
-        # queue, so resume through the player controller with what it was playing
-        await self.mass.players.cmd_resume(
-            player.player_id, snapshot.active_source, snapshot.current_media
-        )
+        # queue, so resume through the player controller with what it was playing;
+        # resumed by the server itself, so it takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            await self.mass.players.cmd_resume(
+                player.player_id, snapshot.active_source, snapshot.current_media
+            )
 
     async def _close_shared_session(self) -> None:
         """Remove the hidden anchor player and its queue, once."""

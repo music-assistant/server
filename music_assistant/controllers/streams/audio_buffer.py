@@ -305,8 +305,6 @@ class AudioBuffer:
         self._data_available = asyncio.Condition(self._lock)
         self._space_available = asyncio.Condition(self._lock)
         self._eof_received = False
-        # whether the source had to wait for room once, so it goes on at the pace of its reader
-        self._waited_for_space = False
         self._producer_task: asyncio.Task[None] | None = None
         self._fill_started = time.monotonic()
         self._source_name = "unknown"
@@ -316,6 +314,8 @@ class AudioBuffer:
         self._producer_error: Exception | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.ready = asyncio.Event()
+        # set once the source had to wait for room, so it goes on at the pace of its reader
+        self.filled_up = asyncio.Event()
         self._cancel_callbacks: list[CancelCallback] = []
         self._ready_wait_lock = asyncio.Lock()
         # media second currently heard from this buffer (None if unknown),
@@ -376,7 +376,7 @@ class AudioBuffer:
         That is a realtime source, or one whose buffer filled up. Its provider stream slot stays
         taken for about as long as its item plays.
         """
-        return self.is_realtime or self._waited_for_space
+        return self.is_realtime or self.filled_up.is_set()
 
     @property
     def eof(self) -> bool:
@@ -1189,7 +1189,7 @@ class AudioBuffer:
                 self._chunks.popleft()
                 self._discarded_chunks += 1
                 continue
-            self._waited_for_space = True
+            self.filled_up.set()
             await self._space_available.wait()
 
     def _evict_floor(self) -> int:

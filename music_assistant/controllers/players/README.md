@@ -775,8 +775,8 @@ members as they are:
   another player that does not play;
 - what a command runs under the lock of the group;
 - playback that the server continues by itself (`without_member_power_on`): the next items of a
-  queue that played out, a restart of what plays for a changed setting, and the restore after an
-  announcement or a room correction measurement.
+  queue that played out, a restart of what plays for a changed setting or after a stall, and the
+  resume after an announcement, a voice request, a calibration or a room correction measurement.
 
 Every other command that starts the group waits for its members also while the group plays, and
 what it plays goes on meanwhile.

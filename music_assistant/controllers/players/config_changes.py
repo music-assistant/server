@@ -474,7 +474,9 @@ class ConfigChangesMixin(_PlayerControllerBase):
                         "Not restarting queue %s after DSP change: it no longer plays", queue_id
                     )
                     return
-                await self.mass.player_queues.resume(queue_id, False)
+                # restarted by the server itself, so it takes no other player's stream
+                with self.without_member_power_on():
+                    await self.mass.player_queues.resume(queue_id, False)
         finally:
             restarted.set_result(self.mass.loop.time())
 

@@ -1850,7 +1850,10 @@ class SendspinPlayer(SendspinBasePlayer):
         if queue.current_item is not None and queue.current_item.duration:
             # the position can run past the reported duration, which a seek refuses
             position = min(position, int(queue.current_item.duration))
-        self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
+        # a task keeps the context it is created in: restarted by the server itself, so it
+        # takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            self.mass.create_task(self.mass.player_queues.seek(queue.queue_id, position))
 
     def layout_channel_count(self) -> int | None:
         """

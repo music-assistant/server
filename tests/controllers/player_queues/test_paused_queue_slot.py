@@ -1621,3 +1621,47 @@ async def test_a_holder_that_still_fills_its_buffer_is_waited_for_rather_than_st
     rig.stop_device.assert_not_awaited()
     await buffer.clear()
     await holder_buffer.clear()
+
+
+@pytest.mark.parametrize("take_over", [False, True], ids=["off", "on"])
+async def test_a_start_that_waits_on_a_holder_whose_buffer_fills_up_is_answered_at_once(
+    rig: _Rig, take_over: bool
+) -> None:
+    """Once the holder's buffer is full the start is refused, or takes over, without waiting on."""
+    _set_take_over(rig, take_over)
+    rest_of_track = asyncio.Event()
+
+    async def _long_track(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(3):
+            yield b"\x00" * PCM_FORMAT.pcm_sample_size
+        await rest_of_track.wait()
+        while True:
+            yield b"\x00" * PCM_FORMAT.pcm_sample_size
+
+    rig.audio._get_media_stream = _long_track  # type: ignore[method-assign]
+    with patch.dict(BUFFER_SIZE_MAP, dict.fromkeys(BUFFER_SIZE_MAP, 4)):
+        holder_buffer = await rig.fill(rig.add_queue(PAUSED_QUEUE, PlaybackState.PLAYING))
+    rig.audio._get_media_stream = _endless_source  # type: ignore[method-assign]
+    starting_item = _start_by_command(rig)
+    starting = asyncio.create_task(
+        rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=5)
+    )
+    await asyncio.sleep(0.1)
+    assert not starting.done()
+    assert not holder_buffer.paced_by_playback
+
+    started = asyncio.get_running_loop().time()
+    rest_of_track.set()
+    if take_over:
+        buffer = await asyncio.wait_for(starting, 5)
+        await asyncio.wait_for(asyncio.gather(*rig.tasks), 5)
+        assert buffer is not None
+        rig.stop_device.assert_awaited_once_with(PAUSED_QUEUE)
+        assert holder_buffer.cancelled
+        await buffer.clear()
+    else:
+        with pytest.raises(ProviderStreamHeldError):
+            await asyncio.wait_for(starting, 5)
+        rig.stop_device.assert_not_awaited()
+    assert asyncio.get_running_loop().time() - started < 1
+    await holder_buffer.clear()
