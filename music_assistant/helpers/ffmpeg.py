@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import deque
@@ -865,6 +866,26 @@ def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
     """
     speaker_layout = _SPEAKER_LAYOUTS.get(layout)
     return speaker_layout.channels if speaker_layout else None
+
+
+def get_fold_scale(input_channels: int, output_channels: int) -> float:
+    """
+    Return the factor every channel is turned down by where FFmpeg folds audio.
+
+    That is the level a front channel keeps in the clip-safe fold to stereo or 5.1, and 1
+    where nothing is folded.
+
+    :param input_channels: Channel count of the audio.
+    :param output_channels: Channel count it is brought into: 2, 6 (5.1) or 8 (7.1).
+    """
+    if output_channels > 2:
+        # only the rear pair of 7.1 has no speaker of its own in 5.1
+        joined = 1 if input_channels > _SIDE_PAIR_CHANNELS >= output_channels else 0
+    else:
+        # the centre and one channel of each pair behind the front pair; the LFE is dropped
+        joined = max(input_channels - 1, 0) // 2
+    # each channel that joins another one does so at -3 dB
+    return 1 / (1 + math.sqrt(0.5) * joined)
 
 
 def get_ffmpeg_layout_filter(
