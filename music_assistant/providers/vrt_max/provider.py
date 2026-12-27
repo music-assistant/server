@@ -325,6 +325,9 @@ class VrtMaxProvider(MusicProvider):
             at = total if (fully_played and total) else position
             await self._client.post_resume_point(target, at, access_token, total=total)
         except (VrtAuthError, VrtApiError) as err:
+            if not is_playing:
+                raise
+            # the next report follows while the episode plays
             self.logger.debug("Could not write VRT progress for %s: %s", prov_item_id, err)
 
     async def _set_favourite(self, page_id: str, favourite: bool) -> bool:
