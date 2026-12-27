@@ -331,6 +331,18 @@ def _known_duration(media: PlayerMedia) -> float | None:
     return media.duration if media.duration and media.duration > 0 else None
 
 
+def _skips_to_another_item(current: PlayerMedia | None, media: PlayerMedia) -> bool:
+    """Return whether the media is another item of the queue that the current media is from."""
+    return (
+        current is not None
+        and bool(media.source_id)
+        and media.source_id == current.source_id
+        and bool(media.queue_item_id)
+        and bool(current.queue_item_id)
+        and media.queue_item_id != current.queue_item_id
+    )
+
+
 def _controller_commands(playing: PlayerQueue | PlayerSource | None) -> list[MediaCommand]:
     """Return the controller commands a source can handle, all of them for a queue or no source."""
     if not isinstance(playing, PlayerSource):
@@ -1807,6 +1819,8 @@ class SendspinPlayer(SendspinBasePlayer):
             }
 
         prev_media_identity = self._media_identity()
+        # a seek or a restart of the same item cuts the audio, a skip to another item fades it
+        fade_out = _skips_to_another_item(self._attr_current_media, media)
         self._attr_current_media = media
         self._attr_elapsed_time = None
         self._attr_elapsed_time_last_updated = None
@@ -1832,7 +1846,9 @@ class SendspinPlayer(SendspinBasePlayer):
             return
 
         # The spec reserves stream/end for queue-empty, not track changes.
-        await self.playback_session.cancel("new media requested", keep_stream=True)
+        await self.playback_session.cancel(
+            "new media requested", keep_stream=True, fade_out=fade_out
+        )
         if generation != self._play_generation:
             # stopped, replaced or regrouped during the cancel: don't start it
             return

@@ -69,7 +69,7 @@ from music_assistant.providers.sendspin.bridge_role import (
     BridgePlayerRole,
 )
 from music_assistant.providers.sendspin.constants import CONF_SMOOTH_TRANSITIONS
-from music_assistant.providers.sendspin.pause_fade import PauseFade
+from music_assistant.providers.sendspin.pause_fade import PAUSE_FADE_S, SKIP_FADE_S, PauseFade
 
 if TYPE_CHECKING:
     import logging
@@ -180,6 +180,14 @@ _ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
 _PAUSE_FADE_MAX_DELAY_US = 2_000_000
 # The longest a pause waits for its fade to play out, also when the source stalls meanwhile.
 _PAUSE_FADE_TIMEOUT_S = 5.0
+# A skip to another item whose fade would start later than this after the skip is not faded
+# but cut, as is one whose fade is not sent within the timeout.
+_SKIP_FADE_MAX_DELAY_US = 1_000_000
+_SKIP_FADE_TIMEOUT_S = 1.0
+# A skip cuts the audio it faded out this long after it reached silence, so what a player drops
+# from the start of the encoded frame that holds the cut is silence. The fade ends with twice
+# this much silence, as the cut needs audio sent after it.
+_SKIP_CUT_AFTER_FADE_US = 50_000
 _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # A live source may only know whether it has play times once its first audio arrives, after
 # the server already sent some silence; until then, keep checking.
@@ -656,8 +664,11 @@ class SendspinPlaybackSession:
         self._faded_in_offsets: set[int] = set()
         self._producer_task: asyncio.Task[None] | None = None
         self._replacement: _ItemReplacement | None = None
-        # the announcement mixed into the session audio, or the fade of a pause
+        # the announcement mixed into the session audio, or the fade of a pause or a skip
         self._announcement: AnnouncementOverlay | PauseFade | None = None
+        # where the fade of the playback this one took over from ends: the players play that
+        # fade to its end, so the first audio of this one starts no earlier
+        self._play_not_before_us: int | None = None
         # whether the running stream plays at the play times of its live source
         self._timed_live_audio = False
         # wakes a commit loop that waits for audio, while a playback runs
@@ -871,24 +882,11 @@ class SendspinPlaybackSession:
         they were. After the fade the audio stays silent until the playback is cancelled.
         """
         push_stream = self._push_stream
-        wake_commit_loop = self._wake_commit_loop
-        if (
-            push_stream is None
-            or wake_commit_loop is None
-            or self._announcement is not None
-            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
-            # a source that pauses ends its audio itself, so there is nothing left to fade
-            or any(media.media_type == MediaType.AUDIO_SOURCE for _, media in self._item_starts)
-            or not self._group_takes_timed_clears()
-            or (start_us := self.earliest_announcement_us()) is None
-            or start_us - push_stream.now_us() > _PAUSE_FADE_MAX_DELAY_US
-        ):
+        if push_stream is None or (fade := self._start_fade(_PAUSE_FADE_MAX_DELAY_US)) is None:
             return
-        fade = self._announcement = PauseFade(self._pcm_format)
         if (metadata_role := self.player._metadata_role) is not None:
             # the players show where the pause was pressed, not the audio that fades out
             metadata_role.freeze_progress()
-        wake_commit_loop()
         try:
             async with asyncio.timeout(_PAUSE_FADE_TIMEOUT_S):
                 await fade.wait_ended(push_stream.now_us)
@@ -941,7 +939,9 @@ class SendspinPlaybackSession:
         if pipeline is not None and pipeline.processor is not None:
             await self._close_member_ffmpeg(pipeline.processor)
 
-    async def cancel(self, reason: str, *, keep_stream: bool = False) -> None:
+    async def cancel(
+        self, reason: str, *, keep_stream: bool = False, fade_out: bool = False
+    ) -> None:
         """
         Cancel and await the active playback task, if any.
 
@@ -949,6 +949,9 @@ class SendspinPlaybackSession:
         :param keep_stream: Keep the stream active for a track change and only have clients
             clear their buffers. Unencrypted clients and clients on a wire from before Sendspin
             spec #177 get their stream ended instead.
+        :param fade_out: For a skip to another item: fade the audio out first, where the player
+            of the session has smooth transitions switched on and the audio can be faded. The
+            stream stays active then, and the next playback starts after the fade.
         """
         task = self.playback_task
         if task is None:
@@ -958,11 +961,13 @@ class SendspinPlaybackSession:
                 self.playback_task = None
             return
         self.player.logger.debug("Cancelling playback task (%s)", reason)
-        self._cancel_requested = True
-        task.cancel(msg=reason)
-        if keep_stream:
-            with suppress(Exception):
-                self._stop_push_stream(keep_stream=True)
+        # shielded, so the stream is still cut after the fade when the caller is cancelled
+        if not (fade_out and await asyncio.shield(self._cancel_after_fade(task, reason))):
+            self._cancel_requested = True
+            task.cancel(msg=reason)
+            if keep_stream:
+                with suppress(Exception):
+                    self._stop_push_stream(keep_stream=True)
         with suppress(asyncio.CancelledError, Exception):
             await task
         if self.playback_task is task:
@@ -2388,6 +2393,9 @@ class SendspinPlaybackSession:
                             pending.duration_us,
                             waiting_since_us,
                             pending.duration_us,
+                            play_start_us=self._take_first_play_start_us(push_stream.now_us())
+                            if commit_count == 0
+                            else None,
                             pulled=pending.pulled,
                         )
                         is None
@@ -3939,6 +3947,8 @@ class SendspinPlaybackSession:
         ps = self._push_stream
         if ps is None or ps.is_stopped:
             return
+        # the players drop the audio they were sent, the fade of a playback before included
+        self._play_not_before_us = None
         if snapshot_progress and (metadata_role := self.player._metadata_role) is not None:
             # The group can only resolve the live position while the stream is up; once
             # it is down the freeze can just re-emit the last anchor that was pushed.
@@ -3972,6 +3982,103 @@ class SendspinPlaybackSession:
             if (connection := client.connection) is not None and connection.uses_pre_spec_177_wire
             for role in client.active_roles
         }
+
+    async def _cancel_after_fade(self, task: asyncio.Task[None], reason: str) -> bool:
+        """
+        Fade the audio out, then cancel the playback task and stop the stream where it ends.
+
+        The players keep the audio up to there, and the next playback starts after it.
+
+        :param task: The playback task to cancel.
+        :param reason: Why the task is being cancelled, for the cancel message.
+        :return: Whether the task is cancelled or no longer this session's, False when the
+            audio cannot be faded or cut after the fade, which leaves the task running.
+        """
+        push_stream = self._push_stream
+        # a playback that sent nothing yet stops without a cut, so the players play the fade
+        # of the playback before it to its end
+        if self._timeline_start_us is not None or self._play_not_before_us is None:
+            if (
+                push_stream is None
+                # a bridged player lets go of what a stream sent it once the next one starts
+                or any(
+                    isinstance(role, BridgePlayerRole)
+                    for client in self.player.api.group.clients
+                    for role in client.active_roles
+                )
+                or (
+                    fade := self._start_fade(
+                        _SKIP_FADE_MAX_DELAY_US,
+                        SKIP_FADE_S,
+                        2 * _SKIP_CUT_AFTER_FADE_US / 1_000_000,
+                    )
+                )
+                is None
+            ):
+                return False
+            try:
+                async with asyncio.timeout(_SKIP_FADE_TIMEOUT_S):
+                    end_us = await fade.wait_sent()
+            except TimeoutError:
+                self.player.logger.debug("The fade of the skip was not sent in time")
+                end_us = None
+            if task.done() or self.playback_task is not task:
+                # stopped or replaced meanwhile
+                return True
+            cut_us = None if end_us is None else end_us - _SKIP_CUT_AFTER_FADE_US
+            if cut_us is None or not await push_stream.clear_from(cut_us):
+                return False
+            self._play_not_before_us = cut_us
+        self._cancel_requested = True
+        task.cancel(msg=reason)
+        if push_stream is not None:
+            push_stream.stop(keep_stream=True)
+        return True
+
+    def _start_fade(
+        self, max_delay_us: int, fade_s: float = PAUSE_FADE_S, silence_s: float = 0.0
+    ) -> PauseFade | None:
+        """
+        Fade the audio out to silence, from the first audio the players can still take anew.
+
+        :param max_delay_us: The longest time from now the fade may start in.
+        :param fade_s: How long the audio takes to go down to silence.
+        :param silence_s: How long the silence lasts that the fade ends with.
+        :return: The fade, None when the player of the session has smooth transitions
+            switched off or the audio cannot be faded.
+        """
+        push_stream = self._push_stream
+        wake_commit_loop = self._wake_commit_loop
+        if (
+            push_stream is None
+            or wake_commit_loop is None
+            or self._announcement is not None
+            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
+            # a source that pauses ends its audio itself, so there is nothing left to fade
+            or any(media.media_type == MediaType.AUDIO_SOURCE for _, media in self._item_starts)
+            or not self._group_takes_timed_clears()
+            or (start_us := self.earliest_announcement_us()) is None
+            or start_us - push_stream.now_us() > max_delay_us
+        ):
+            return None
+        fade = self._announcement = PauseFade(self._pcm_format, fade_s, silence_s)
+        wake_commit_loop()
+        return fade
+
+    def _take_first_play_start_us(self, now_us: int) -> int | None:
+        """
+        Return where the first audio of the playback starts, for its first commit.
+
+        That is no earlier than the end of the fade of the playback before it. None leaves the
+        start to the stream.
+
+        :param now_us: The current server-clock time.
+        """
+        not_before_us = self._play_not_before_us
+        self._play_not_before_us = None
+        if not_before_us is None or not_before_us <= now_us + self._scheduled_lead_us():
+            return None
+        return not_before_us
 
     async def _reset_session_state(self) -> None:
         """Drop all per-session playback state so the next session starts clean."""

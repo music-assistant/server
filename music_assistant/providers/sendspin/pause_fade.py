@@ -1,9 +1,9 @@
 """
-The fade to silence of a Sendspin playback session that pauses.
+The fade to silence of a Sendspin playback session that pauses, or skips to another item.
 
 The fade sits at a fixed place in the session audio, as an announcement does (see
 announce_overlay.py): every chunk the session produces passes through it. The audio goes
-down to silence over a second from there, and stays silent until the session stops.
+down to silence from there, and stays silent until the session stops.
 """
 
 from __future__ import annotations
@@ -19,8 +19,9 @@ if TYPE_CHECKING:
 
     from music_assistant_models.media_items.audio_format import AudioFormat
 
-# How long the audio takes to go down to silence.
+# How long the audio takes to go down to silence, on a pause and on a skip to another item.
 PAUSE_FADE_S = 1.0
+SKIP_FADE_S = 0.3
 
 
 class PauseFade:
@@ -31,13 +32,19 @@ class PauseFade:
     the fade knows the server-clock time it ends at.
     """
 
-    def __init__(self, pcm_format: AudioFormat) -> None:
+    def __init__(
+        self, pcm_format: AudioFormat, fade_s: float = PAUSE_FADE_S, silence_s: float = 0.0
+    ) -> None:
         """
         Initialize the fade. The session starts it.
 
         :param pcm_format: The format of the session audio.
+        :param fade_s: How long the audio takes to go down to silence.
+        :param silence_s: How long the silence lasts that the fade ends with.
         """
         self.pcm_format = pcm_format
+        self.fade_s = fade_s
+        self.silence_s = silence_s
         # the fade starts at the first audio the players can take, without a time to wait for
         self.not_before_us: int | None = None
         self.start_offset_us: int | None = None
@@ -59,10 +66,10 @@ class PauseFade:
 
     @property
     def end_offset_us(self) -> int | None:
-        """Return where the fade reaches silence in the session audio, None until it started."""
+        """Return where the fade ends in the session audio, None until it started."""
         if self.start_offset_us is None:
             return None
-        return self.start_offset_us + int(PAUSE_FADE_S * 1_000_000)
+        return self.start_offset_us + int((self.fade_s + self.silence_s) * 1_000_000)
 
     def start(self, offset_us: int) -> None:
         """
@@ -83,7 +90,7 @@ class PauseFade:
         """
         if (start_offset_us := self.start_offset_us) is None:
             return pcm
-        fade_frames = int(pcm_format.sample_rate * PAUSE_FADE_S)
+        fade_frames = int(pcm_format.sample_rate * self.fade_s)
         position = round((offset_us - start_offset_us) * pcm_format.sample_rate / 1_000_000)
         if position >= fade_frames:
             return bytes(len(pcm))
@@ -130,6 +137,15 @@ class PauseFade:
         """Wait until the session placed the fade in its audio, or could not."""
         await self._placed.wait()
 
+    async def wait_sent(self) -> int | None:
+        """
+        Wait until the audio up to the end of the fade was sent to the players.
+
+        :return: The server-clock time the fade ends at, None when the audio it plays over
+            stopped before that.
+        """
+        return await asyncio.shield(self._ended)
+
     async def wait_ended(self, now_us: Callable[[], int]) -> None:
         """
         Wait until the fade played to its end, or the audio it plays over stopped.
@@ -138,7 +154,7 @@ class PauseFade:
 
         :param now_us: Returns the current server-clock time.
         """
-        if (end_us := await asyncio.shield(self._ended)) is None:
+        if (end_us := await self.wait_sent()) is None:
             return
         while not self._cancelled.is_set() and (remaining_us := end_us - now_us()) > 0:
             with suppress(TimeoutError):

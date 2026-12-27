@@ -1020,6 +1020,40 @@ async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario)
     assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
 
 
+async def test_quick_nexts_on_a_speaker_that_fades_out_play_the_track_they_end_on(
+    scenario: Scenario,
+) -> None:
+    """
+    Quick Nexts on a speaker that fades the music out first play the track they end on.
+
+    Den fades out for 0.3 s before it starts another track, and a Next that is broken off
+    meanwhile still has its fade play to the end, as a Sendspin player does. The second of three
+    quick Nexts breaks the first one off in its fade, and Den starts the last track once its own
+    fade played, a second after the last press.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    play_media = FakeProtocol.play_media
+
+    async def _fade_out_then_play(media: PlayerMedia) -> None:
+        await asyncio.shield(asyncio.sleep(0.3))
+        await play_media(den, media)
+
+    den.play_media = _fade_out_then_play  # type: ignore[method-assign]
+
+    for index in (1, 2, 3):
+        press = await scenario.command(scenario.mass.players.cmd_next_track(den_id))
+        assert press.done()
+        assert shown == [1, 2, 3][:index]
+        await scenario.advance(0.2)
+    await scenario.advance(1.0)
+    assert _started(scenario, den, den_id) == []
+    await scenario.advance(0.2)
+
+    assert _started(scenario, den, den_id) == [3]
+    assert shown == [1, 2, 3]
+    assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
+
+
 @pytest.mark.parametrize("halt", ["pause", "stop"])
 @pytest.mark.parametrize("presses", [1, 2])
 async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(

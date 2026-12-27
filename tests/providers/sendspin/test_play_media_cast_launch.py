@@ -38,7 +38,7 @@ def _player(ready: asyncio.Future[None]) -> tuple[SendspinPlayer, Mock, Mock, li
     player._protocol_id = "p1"
     player.logger = Mock()
 
-    async def cancel(_reason: str, *, keep_stream: bool = False) -> None:
+    async def cancel(_reason: str, *, keep_stream: bool = False, **_kwargs: object) -> None:
         calls.append("cancel (keep stream)" if keep_stream else "cancel")
 
     session = Mock(
@@ -324,7 +324,7 @@ async def test_regrouping_while_the_old_playback_is_cancelled_launches_nothing()
     ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     player, session, bridge, _ = _player(ready)
 
-    async def cancel(_reason: str, *, keep_stream: bool = False) -> None:
+    async def cancel(_reason: str, *, keep_stream: bool = False, **_kwargs: object) -> None:
         if not keep_stream:
             # what a regroup does while the cancel is awaited
             SendspinPlayer._abort_pending_cast_start(player)
