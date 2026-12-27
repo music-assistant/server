@@ -246,6 +246,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   clock restarts after any gap instead of making it up, since catching up would mean
   exactly that unpaced burst. What is read and dropped (see below) is paced too, without
   the burst, which is left to the audio after it.
+- **The FIFO's capacity adds to that burst**: PulseAudio fills an empty FIFO as fast as it
+  can, so what it holds is asked of the engine on top of the burst at every start and
+  seek. Linux sizes a pipe in memory pages, which on a host with 16 KB pages (e.g. a
+  Raspberry Pi 5) is four times as much and more than the engine delivers in time: the
+  shortfall ends up as silence in the audio. `PipeSink` therefore sets one capacity for
+  every host, 64 KB or about 0.2s.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture
