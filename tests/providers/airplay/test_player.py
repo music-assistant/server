@@ -2138,6 +2138,56 @@ async def test_adopting_a_device_level_keeps_the_next_report_visible(
 
 
 @pytest.mark.asyncio
+async def test_a_mute_of_the_device_is_undone_by_an_unmute_right_after(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """
+    A mute and an unmute the device reports are both handed back, however soon they follow.
+
+    A Sonos muted with its own control reports -144 dB and, once unmuted, the level it had.
+    It stays silent until that level is set over AirPlay.
+    """
+    airplay_player.config.get_value.return_value = False  # type: ignore[attr-defined]
+    airplay_player._attr_volume_level = 3
+    stream = MagicMock(running=True)
+
+    def _deliver(_command: str) -> None:
+        # what the running stream does for every level it delivers
+        airplay_player.last_command_sent = time.time()
+        airplay_player.suppress_volume_reports()
+
+    stream.send_cli_command = AsyncMock(side_effect=_deliver)
+    airplay_player.stream = stream
+    adoptions: list[Coroutine[Any, Any, None]] = []
+    airplay_player.mass.create_task = MagicMock(side_effect=adoptions.append)  # type: ignore[method-assign]
+    sync_volume = cast("MagicMock", airplay_player.provider).bridge_manager.sync_volume
+
+    airplay_player.update_volume_from_device(0, -144.0)
+    while adoptions:
+        await adoptions.pop()
+
+    stream.send_cli_command.assert_awaited_once_with("VOLUME=0")
+    assert airplay_player.volume_muted is True
+    assert airplay_player._attr_volume_level == 3
+    sync_volume.assert_called_once_with(airplay_player.protocol_id)
+
+    # a device that echoes the zero does not get it again
+    airplay_player.update_volume_from_device(0, -144.0)
+    assert not adoptions
+
+    airplay_player.update_volume_from_device(3, -29.1)
+    while adoptions:
+        await adoptions.pop()
+
+    assert [call.args[0] for call in stream.send_cli_command.await_args_list] == [
+        "VOLUME=0",
+        "VOLUME_DB=-29.100000",
+    ]
+    assert airplay_player._attr_volume_muted is False
+    assert airplay_player._attr_volume_level == 3
+
+
+@pytest.mark.asyncio
 async def test_adopting_a_device_level_keeps_an_announcement_window(
     airplay_player: AirPlayPlayer,
 ) -> None:
