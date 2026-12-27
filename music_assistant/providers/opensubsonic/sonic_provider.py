@@ -289,6 +289,11 @@ class OpenSonicProvider(MusicProvider):
         """
         return False
 
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return True
+
     async def get_recommendations(self) -> list[RecommendationFolder]:
         """
         Get this provider's available recommendation rows, without items.

@@ -5,15 +5,17 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType
+from music_assistant_models.media_items import ProviderMapping, Track
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_FAVORITES
 from music_assistant.helpers.tags import AudioTags
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
 from music_assistant.providers.filesystem_local.constants import (
     CONF_ENTRY_DISLIKE_UP_TO_RATING,
@@ -23,6 +25,7 @@ from music_assistant.providers.filesystem_local.constants import (
 )
 
 INSTANCE_ID = "filesystem_local--music"
+OTHER_INSTANCE_ID = "other--source"
 PARSE_TAGS_TARGET = "music_assistant.providers.filesystem_local.async_parse_tags"
 SONG = "Artist/Album/song.mp3"
 COPY = "Artist/Copy/song.mp3"
@@ -121,6 +124,25 @@ class _Source:
         :param favorite: The state the user picks.
         """
         await self.mass.music.tracks.set_favorite(await self.track_id(), favorite, [USER])
+
+    async def other_source_holds_the_track(self, rating: float | None) -> None:
+        """
+        Let another music source hold the track too.
+
+        :param rating: The rating that source gives its tracks and stores on this one, None for
+            a source that gives no ratings.
+        """
+        self.mass._providers[OTHER_INSTANCE_ID] = MagicMock(
+            spec=MusicProvider, available=True, provides_ratings=rating is not None
+        )
+        mapping = ProviderMapping(
+            item_id="song", provider_domain="other", provider_instance=OTHER_INSTANCE_ID
+        )
+        track = Track(
+            item_id="song", provider=OTHER_INSTANCE_ID, name="Song", provider_mappings={mapping}
+        )
+        track.metadata.rating = rating
+        await self.mass.music.tracks.update_item_in_library(await self.track_id(), track)
 
     async def state(self) -> bool | None:
         """Return whether the user likes (True) or dislikes (False) the track."""
@@ -313,6 +335,31 @@ async def test_a_track_with_two_files_only_fills_in(source: _Source) -> None:
     await source.sync(copy=1.0)
 
     assert await source.state() is True
+
+
+async def test_a_track_that_a_media_server_rates_too_only_fills_in(source: _Source) -> None:
+    """A rating that a media server stored on the track is not taken for that of the file."""
+    await source.load(SWITCH_ON)
+    await source.sync(song=3.0)
+    await source.user_sets(True)
+    await source.other_source_holds_the_track(rating=4.5)
+    assert await source.stored_rating() == 4.5
+
+    await source.sync(song=3.0)
+
+    assert await source.state() is True
+
+
+async def test_a_source_without_ratings_leaves_a_changed_rating_its_say(source: _Source) -> None:
+    """A changed rating also replaces a like on a track that a source without ratings holds."""
+    await source.load(SWITCH_ON)
+    await source.sync(song=3.0)
+    await source.user_sets(True)
+    await source.other_source_holds_the_track(rating=None)
+
+    await source.sync(song=1.0)
+
+    assert await source.state() is False
 
 
 async def test_opening_a_file_gives_no_like(source: _Source) -> None:

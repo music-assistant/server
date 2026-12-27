@@ -264,6 +264,7 @@ class LibraryItemSyncDetails:
     date_added: datetime
     provider_mappings: set[ProviderMapping]
     images: list[MediaItemImage]
+    rating: float | None
 
 
 @dataclass(slots=True)
@@ -1154,7 +1155,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         'is_unique', pm.is_unique
                     )) FROM provider_mappings pm WHERE pm.item_id = {self.db_table}.item_id
                         AND pm.media_type = '{self.media_type.value}') AS provider_mappings,
-                json_extract({self.db_table}.metadata, '$.images') AS images
+                json_extract({self.db_table}.metadata, '$.images') AS images,
+                json_extract({self.db_table}.metadata, '$.rating') AS rating
                 {extra_columns}
             FROM {self.db_table}
             {extra_joins}
@@ -4256,6 +4258,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
         )
 
     @final
