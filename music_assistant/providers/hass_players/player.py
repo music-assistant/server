@@ -430,7 +430,7 @@ class HomeAssistantPlayer(PlayerProtocol):
             elif key == "media_position_updated_at":
                 self._attr_elapsed_time_last_updated = from_iso_string(value).timestamp()
             elif key == "volume_level":
-                self._attr_volume_level = int(value * 100)
+                self._attr_volume_level = round(value * 100)
             elif key == "is_volume_muted":
                 self._attr_volume_muted = value
             elif key == "group_members":

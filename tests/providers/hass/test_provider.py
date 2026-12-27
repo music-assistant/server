@@ -2271,6 +2271,24 @@ async def test_control_role_change_is_applied() -> None:
         assert control.supports_power is False
 
 
+async def test_control_volume_is_rounded_to_percent() -> None:
+    """A volume that Home Assistant reports just below a whole percent keeps that percent."""
+    state = _state("media_player.kitchen", "Kitchen")
+    state["attributes"]["volume_level"] = 0.29
+    async with _start_provider([state], **{CONF_VOLUME_CONTROLS: ["media_player.kitchen"]}) as (
+        provider,
+        hass,
+    ):
+        await provider.loaded_in_mass()
+        control = (provider._player_controls or {})["media_player.kitchen"]
+        assert control.volume_level == 29
+
+        hass.push_states(
+            {"c": {"media_player.kitchen": {"+": {"a": {"volume_level": 0.03999999910593033}}}}}
+        )
+        assert control.volume_level == 4
+
+
 async def test_control_takes_over_the_name_home_assistant_reports() -> None:
     """Name a control after its entity once that has a name, and follow a rename."""
     async with _start_provider(
