@@ -3941,3 +3941,23 @@ speaker gets its own title and artist.
 - End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
   engine for its questions.
 - Proven by: `test_music_quiz_display.py::test_the_song_of_a_trivia_reveal_is_shown`
+
+### QUIZ-3 · The music of a Trivia game plays on under the questions
+
+Kitchen plays its own music when a Trivia game of two questions starts on it. A random song opens
+the game, hidden, as a later question may be about it. The song of the first answer starts when the
+answer is shown and plays on under the second question, until the second answer brings its own song.
+After the last answer the music stops and Kitchen has the queue of before the game back.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_music_of_a_trivia_game_plays_on_under_the_questions`
+
+### QUIZ-4 · A slow speaker holds up no Trivia question
+
+Kitchen takes long to start a song. The questions of a Trivia game open without waiting for it. The
+song of the first answer starts when the second question is open already, and plays under that one;
+the song that opened the game never plays. A reset of the game stops the music.
+
+- End-to-end: **no**: a run can not make a speaker start late at the right moment.
+- Proven by: `test_music_quiz_display.py::test_a_trivia_song_that_starts_late_plays_under_the_next_question`

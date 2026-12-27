@@ -8,12 +8,14 @@ import re
 from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import islice
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.enums import AlbumType
 from music_assistant_models.errors import InvalidDataError, MusicAssistantError
 from music_assistant_models.media_items import Album
 
+from music_assistant.helpers.compare import compare_track_title
 from music_assistant.helpers.json import (
     JSON_DECODE_EXCEPTIONS,
     SerializableType,
@@ -64,6 +66,8 @@ MAX_ANSWER_LENGTH = 200
 MAX_QUESTION_LENGTH = 300
 MAX_TRIVIA_LANGUAGE_TAG_LENGTH = 16
 TRIVIA_REVEAL_AUTO_ADVANCE_SECONDS = 15.0
+# how many random tracks are looked at for each opening track asked for
+OPENING_TRACK_SPARES = 4
 # album types whose release year is untrusted while their name remains a usable Trivia answer
 TRUSTED_ALBUM_NAME_TYPES: Final = frozenset({AlbumType.LIVE, AlbumType.SOUNDTRACK})
 SYSTEM_RANDOM = random.SystemRandom()
@@ -135,7 +139,7 @@ class TriviaQuizType(QuizType):
 
     @property
     def plays_track_on_reveal(self) -> bool:
-        """Return whether Trivia plays its grounded track after revealing the answer."""
+        """Return whether Trivia plays music: each answer's track from its reveal to the next."""
         return self.config.play_reveal_audio
 
     @classmethod
@@ -300,6 +304,33 @@ class TriviaQuizType(QuizType):
             answer_state=MultipleChoiceRoundState(suggestions=suggestions),
             track_uri=track_facts.source_uri if self.plays_track_on_reveal else None,
         )
+
+    def pick_opening_tracks(self, first_round: MusicQuizRound, limit: int) -> list[str]:
+        """
+        Return the URIs of random playable source tracks other than the first question's song.
+
+        Empty when the game plays no music.
+
+        :param first_round: The round the first question belongs to.
+        :param limit: Maximum number of tracks to return.
+        """
+        source_pool = self._source_track_pool or {}
+        question_track = source_pool.get(first_round.track_uri or "")
+        if not self.plays_track_on_reveal or question_track is None:
+            return []
+        # a few spare ones for the tracks left out below, not the whole pool: it can be a library
+        tracks = SYSTEM_RANDOM.sample(
+            list(source_pool.items()), min(len(source_pool), limit * OPENING_TRACK_SPARES)
+        )
+        # compared by title: another version of the question's song gives it away as well
+        opening_uris = (
+            uri
+            for uri, track in tracks
+            if track.available
+            and track.is_playable
+            and not compare_track_title(track.name, question_track.name)
+        )
+        return list(islice(opening_uris, limit))
 
     async def _get_eligible_tracks(self) -> dict[str, TriviaTrackFacts]:
         """Return selected source tracks with at least one supported factual target."""
