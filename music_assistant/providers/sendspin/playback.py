@@ -717,19 +717,29 @@ class SendspinPlaybackSession:
         Return the server-clock time where the given queue item's audio starts playing.
 
         :param queue_item_id: The queue item to look up among this session's items.
-        :param now_us: The current server-clock time, which picks the pass of a repeated item
-            that plays by then.
+        :param now_us: The current server-clock time. Of an item that plays more than once, it
+            picks the pass that plays then, or the next pass while another item plays then.
         """
         if self._timeline_start_us is None:
             return None
-        start_us: int | None = None
+        passes: list[int] = []
+        playing_item_id: str | None = None
         for offset_us, media in self._item_starts:
-            item_start_us = self._timeline_start_us + offset_us
-            if media.queue_item_id == queue_item_id and (
-                start_us is None or item_start_us <= now_us
-            ):
-                start_us = item_start_us
-        return start_us
+            start_us = self._timeline_start_us + offset_us
+            if start_us <= now_us:
+                playing_item_id = media.queue_item_id
+            if media.queue_item_id == queue_item_id:
+                passes.append(start_us)
+        if not passes:
+            return None
+        if (
+            playing_item_id != queue_item_id
+            and (next_us := next((start_us for start_us in passes if start_us > now_us), None))
+            is not None
+        ):
+            return next_us
+        # the pass that plays now, or the last one of an item that ended; else the first one
+        return max((start_us for start_us in passes if start_us <= now_us), default=passes[0])
 
     def upcoming_item(self) -> tuple[PlayerMedia, PlayerMedia, int] | None:
         """Return the item playing now, the item after it, and the server-clock time it starts."""

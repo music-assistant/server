@@ -965,6 +965,33 @@ async def test_quick_next_published_before_its_skip_is_published_again_from_wher
         await harness.close()
 
 
+async def test_skip_back_to_an_item_that_played_is_published_from_where_it_starts_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Previous back to an item that played before counts its position and beats anew."""
+    harness = _SkipHarness(monkeypatch)
+    publisher = _PublishingPlayer(monkeypatch, harness)
+    try:
+        await harness.start()
+        await harness.commit(50)
+        cleared = _record_clears(harness, monkeypatch)
+        await _skip_published_before(harness, publisher, 2)
+        await harness.commit(20)
+        await publisher.settle()
+
+        await _skip_published_before(harness, publisher, 1)
+        await harness.commit(20)
+        await publisher.settle()
+
+        start_us = cleared.await_args_list[1].args[0]
+        assert publisher.progress_anchors[-1] == pytest.approx(start_us, abs=1_000)
+        assert publisher.beat_anchor_us == start_us
+        beats = publisher.visualizer_role.append_beat_schedule.call_args.args[0]
+        assert beats[0].timestamp_us == start_us
+    finally:
+        await harness.close()
+
+
 async def test_skip_during_the_crossfade_is_left_to_a_new_playback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
