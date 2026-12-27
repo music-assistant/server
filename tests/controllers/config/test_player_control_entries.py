@@ -165,6 +165,27 @@ async def test_auto_is_the_default_without_a_native_control(
     assert entry.default_value == PLAYER_CONTROL_PROTOCOL
 
 
+async def test_step_only_external_control_is_selectable_for_volume(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """List an external relative-only control in the player's volume selector."""
+    control = PlayerControl(
+        id="media_player.cxnv2",
+        provider="hass",
+        name="CXNv2",
+        supports_volume_step=True,
+    )
+    player, _ = attach_on_config(mass_minimal, "test", "own_1", features={PlayerFeature.VOLUME_SET})
+    players = cast("MagicMock", mass_minimal.players)
+    players.player_controls.return_value = [control]
+
+    entries = {
+        entry.key: entry
+        for entry in mass_minimal.config._create_player_control_config_entries(player)
+    }
+    assert control.id in [option.value for option in entries[CONF_VOLUME_CONTROL].options]
+
+
 async def test_fake_mute_offered_when_volume_provided_by_protocol_player(
     mass_minimal: MusicAssistant,
 ) -> None:
