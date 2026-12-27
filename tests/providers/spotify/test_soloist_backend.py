@@ -71,13 +71,13 @@ CHAPTER_A = "spotify:episode:ch1"
 CHAPTER_B = "spotify:episode:ch2"
 CHAPTER_C = "spotify:episode:ch3"
 
-# Stands in for an engine that honours SIGINT but takes a moment to exit on it:
-# longer than the (shortened) wait close() grants the run's log reader, yet well
-# within the time close() then waits for the exit before it sends SIGKILL.
+# Stands in for an engine that honours SIGINT but takes a moment to exit on it,
+# so it is still running when close() starts to wait for its exit. Left alone it
+# ends with an error, which tells its own end apart from an exit on the signal.
 _SLOW_EXIT_ENGINE = (
     "import signal, sys, time; "
     "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit(0))); "
-    "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"
+    "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30); sys.exit(1)"
 )
 
 
@@ -703,7 +703,8 @@ async def test_stop_does_not_report_an_engine_that_exits_on_its_own(
     close has to reap the engine without reading that pipe itself; the warning
     is reserved for an engine that survived the SIGKILL escalation.
     """
-    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0.2)
+    # close() leaves the pipe to the log reader at once
+    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0)
     run = _make_run(tmp_path)
     ready = asyncio.Event()
     run.logger = MagicMock()
@@ -711,6 +712,9 @@ async def test_stop_does_not_report_an_engine_that_exits_on_its_own(
     proc = AsyncProcess(
         [sys.executable, "-c", _SLOW_EXIT_ENGINE], stdout=True, stderr=asyncio.subprocess.STDOUT
     )
+    # the loop's clock stands still while the engine lives, so close() never gets
+    # to its SIGKILL of an engine that is exiting, however slow the machine is
+    hold_loop_clock(monkeypatch, until=lambda: proc.returncode is not None)
     await proc.start()
     run._proc = proc
     run._log_task = asyncio.create_task(run._log_output(proc))
