@@ -194,9 +194,10 @@ async def _add(mass: MusicAssistant, playlist: Playlist, *track_ids: str) -> Non
     )
 
 
-async def _remove(mass: MusicAssistant, playlist: Playlist, *positions: int) -> None:
-    """Remove the tracks at the positions as an internal caller, as the queued task does."""
-    await mass.music.playlists._handle_remove_playlist_tracks(playlist.item_id, positions, None)
+async def _remove(mass: MusicAssistant, playlist: Playlist, position: int, track_id: str) -> None:
+    """Remove the track listed at the position as an internal caller, as the queued task does."""
+    items = {(position, uri) for uri in _uris(track_id)}
+    await mass.music.playlists._handle_remove_playlist_tracks(playlist.item_id, items, None)
 
 
 async def _listed(mass: MusicAssistant, playlist: Playlist) -> list[str]:
@@ -251,7 +252,7 @@ async def test_a_removed_track_can_be_added_again(mass: MusicAssistant) -> None:
     with _with_provider(mass, provider):
         playlist = await _library_playlist(mass)
         assert await _listed(mass, playlist) == ["t1", "t2", "t3"]
-        await _remove(mass, playlist, 2)
+        await _remove(mass, playlist, 2, "t2")
         assert await _listed(mass, playlist) == ["t1", "t3"]
         await _add(mass, playlist, "t2")
     assert provider.track_ids == ["t1", "t3", "t2"]
@@ -287,8 +288,10 @@ async def test_a_partly_successful_add_retried_as_a_task_adds_nothing_twice(
     assert provider.track_ids == ["t1", "t2", "t3", "t4"]
 
 
-async def test_a_change_fetches_nothing_from_the_service(mass: MusicAssistant) -> None:
-    """The playlist is fetched anew by the next reader, not when it changes."""
+async def test_a_change_leaves_fetching_the_playlist_to_the_next_reader(
+    mass: MusicAssistant,
+) -> None:
+    """An add fetches nothing, a removal only looks up its items, and neither reads the result."""
     provider = _EditablePlaylistProvider(mass, ["t1", "t2", "t3"])
     with _with_provider(mass, provider):
         playlist = await _library_playlist(mass)
@@ -298,11 +301,12 @@ async def test_a_change_fetches_nothing_from_the_service(mass: MusicAssistant) -
         provider.pages_fetched = 0
         # the add reads the kept playlist to leave out what it holds already
         await _add(mass, playlist, "t4")
-        await _remove(mass, playlist, 1)
         assert provider.pages_fetched == 0
+        # two pages and the empty one that ends the playlist
+        await _remove(mass, playlist, 1, "t1")
+        assert provider.pages_fetched == 3
         assert await _listed(mass, playlist) == ["t2", "t3", "t4"]
-    # two pages and the empty one that ends the playlist
-    assert provider.pages_fetched == 3
+    assert provider.pages_fetched == 6
 
 
 async def test_a_refresh_on_its_way_does_not_bring_back_the_playlist_before_an_add(
@@ -354,8 +358,8 @@ async def test_a_removal_reading_the_whole_playlist_sees_an_earlier_removal(
     provider = _PositionLookupProvider(mass, ["t1", "t2", "t3"])
     with _with_provider(mass, provider):
         playlist = await _library_playlist(mass)
-        await _remove(mass, playlist, 1)
-        await _remove(mass, playlist, 1)
+        await _remove(mass, playlist, 1, "t1")
+        await _remove(mass, playlist, 1, "t2")
     assert provider.track_ids == ["t3"]
 
 
@@ -391,21 +395,35 @@ async def test_an_add_after_a_removal_does_not_join_a_read_from_before_it(
 ) -> None:
     """An add right after a removal reads the playlist itself, not through a read from before."""
     provider = _EditablePlaylistProvider(mass, ["t1", "t2", "t3"])
-    with _with_provider(mass, provider):
-        playlist = await _library_playlist(mass)
+    open_gate, listing_gate = provider.gate, asyncio.Event()
+    remove_tracks = provider.remove_playlist_tracks
+    listings: list[asyncio.Task[Any]] = []
+
+    async def _remove_during_a_listing(prov_playlist_id: str, positions: tuple[int, ...]) -> None:
         # a listing reads the first page as it is before the removal, and gets it later
-        provider.gate.clear()
-        listing = asyncio.create_task(_listed(mass, playlist))
-        await _wait_for(lambda: provider.pages_fetched == 1)
-        await _remove(mass, playlist, 2)
+        provider.gate = listing_gate
+        pages_before = provider.pages_fetched
+        listings.append(
+            asyncio.create_task(
+                mass.music.playlists.tracks(playlist.item_id, "library", force_refresh=True)
+            )
+        )
+        await _wait_for(lambda: provider.pages_fetched > pages_before)
+        provider.gate = open_gate
+        await remove_tracks(prov_playlist_id, positions)
+
+    with (
+        _with_provider(mass, provider),
+        patch.object(provider, "remove_playlist_tracks", _remove_during_a_listing),
+    ):
+        playlist = await _library_playlist(mass)
+        await _remove(mass, playlist, 2, "t2")
         add = asyncio.create_task(_add(mass, playlist, "t2"))
-        # let the scan of the add reach the first page before the listing gets it
-        for _ in range(50):
-            if provider.pages_fetched == 2:
-                break
-            await asyncio.sleep(0.01)
-        provider.gate.set()
-        await asyncio.gather(listing, add)
+        # the add is done before the listing gets its first page
+        await asyncio.wait_for(asyncio.shield(add), timeout=5)
+        assert not listings[0].done()
+        listing_gate.set()
+        await listings[0]
     assert provider.track_ids == ["t1", "t3", "t2"]
 
 

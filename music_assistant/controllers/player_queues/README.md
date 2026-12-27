@@ -84,7 +84,7 @@ and the targets for playback, and coordinates with several sibling controllers:
 | `PlayerQueuesController` | The controller: owns all live `PlayerQueueData` records, exposes the API commands, and bridges player events to queue state. Subclass of `CoreController`. |
 | `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. Everything on it goes to clients, and it has no cache logic of its own: `PlayerQueueData` stores it, without its derived fields. |
 | `PlayerQueueData` (server) | The **complete, server-held state** of a queue (`state.py`). Wraps the wire `PlayerQueue` and adds the state that never leaves the server: the ordered `QueueItem` list, the full media items behind the dynamic `sources`, the enqueued parent items, the owning user, the transient stream-session fields, and runtime-only bookkeeping. Owns the cache (de)serialization for the pair. One per `queue_id`. |
-| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
+| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed, or the title to show instead of what the item is). Serializable to and from the cache. |
 | `Player` / `PlayerMedia` | `Player` is the device whose real-time state the queue is reconciled against (state, active source, corrected elapsed time, type). `PlayerMedia` is the resolved playback payload (uri, images, ...) handed to the player for a queue item. |
 | `MediaItemType` family | The source media abstractions (track, album, artist, playlist, podcast, podcast episode, audiobook, genre, browse folder, item mapping) that the controller expands/resolves into concrete tracks and `QueueItem`s before enqueueing. |
 
@@ -320,9 +320,10 @@ queue do not deadlock. A request waits for the running one to finish, up to 120 
 then fails with a busy error rather than run alongside it; the player controller's own commands wait
 for it the same way. The queue's own pause and clear take no lock: they act at once, also while a
 play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
-for a pause on a player without one and the stop a clear starts for a queue that plays. The lookup
-of what a play request plays (a big artist, playlist or folder fetched through a throttled provider
-can take minutes) runs under that lock, so it has a deadline of its own
+for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
+previous that still starts its item gives the lock up for a stop, a pause or a further step (see
+below). The lookup of what a play request plays (a big artist, playlist or folder fetched through a
+throttled provider can take minutes) runs under that lock, so it has a deadline of its own
 (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
 running command does not count. When it runs out the request fails and releases the lock, and that
 of the group holding the player, before it has changed the queue, so the queue keeps its items,
@@ -341,10 +342,26 @@ player-update callbacks are skipped while a queue is mid-transition. A load that
 its new items from the list it started with, so `update_items` keeps the queue on its current item:
 when the player moved on in the meantime, the index follows that item to where it now sits.
 
-A next or previous moves the queue's current item at once, so clients show the new item, and
-plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+A next or previous (a step) moves the queue's current item at once, so clients show the new item.
+A step on its own also plays that item at once. One that follows another step within
+`STEP_BURST_WINDOW` seconds belongs to a burst: its item plays once no further step came in for
+`STEP_DEBOUNCE` seconds, so the player does not get the items a user steps past. The queue ignores
+its player's updates until the item plays, and the time until then does not count as played.
+
+A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
+before it, rather than wait for a slow player to get through it. A stop and a pause drop the step,
+also while its item starts: the queue halts at the start of that item, and as its player still plays
+the item before it, or nothing, such a pause is always a stop that stands in for one. The queue
+ignores its player's updates until the player has stopped, for at most `PLAYBACK_STOP_TIMEOUT`
+seconds, or it would go back to the item before it. A player that was sent an item (`start_sent_at`)
+but reports to be idle is stopped once it reports to play that item, or after
+`PLAYBACK_START_TIMEOUT` seconds, as a stop would pass it by before that. Media that starts to play,
+a play, a seek and another source take the place of a step (`_in_place_of_step`): they drop it, and
+a play and a seek act on the item it moved to. The queue stays in the transition to that item until
+one of them starts something. When none does, as for a seek that is refused, or when the step itself
+gives up on a busy player, the queue follows its player again. Media that is only enqueued (*add*,
+*next*, *replace next*) leaves a step in place, and a clear stops the queue, also when it is idle
+and only about to play the item of a step.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -367,7 +384,10 @@ stream-time). It diffs the incoming state against the previous-state snapshot to
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
-end of a stream that was streamed to its end stays at the end of its last item.
+end of a stream that was streamed to its end stays at the end of its last item. A device can play
+on while its protocol is detached and come back without a position, such as a Home Assistant media
+player after a restart of Home Assistant: the queue then counts on from the position it had, while
+the player is not paused.
 
 Outside flow mode the player reports the time of its play of the current item, which is added to
 the position that play started at (`current_play_start`). A track that repeats itself shares its
@@ -516,6 +536,12 @@ audio. Everything else goes, including what sessions that ended earlier left beh
 rotate without a stop, so a claim that is no longer current marks audio nobody will come back for.
 A clear or a replace drops the items themselves, so all of their audio goes with them.
 
+When the protocol that plays the queue is detached, its audio is released at once, so a device that
+is gone does not hold a stream slot. It is kept when the provider of the protocol unloads (a restart
+of Home Assistant, a changed setting) while the device still has a request open for the stream of
+the session: only the control of the device is gone, and it plays on. What is left once that request
+ends goes with the next playback session, or after 5 minutes without a reader.
+
 A buffer that still fills holds one of its provider's stream slots. Who uses a buffer, and how a
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
@@ -578,7 +604,8 @@ from another provider, for a source that loads ahead of playback, for a queue th
 told to pause or stop (`halted_by_command`), or without a session. A play action of the queue (a
 skip, a seek, a resume, a replace, a "play now") keeps its stream until it ends, though its player
 still reports the pause until the new track plays: it keeps its reservation, and its slot is not
-handed over. A pause during it does not end it, as the action still plays its track. A reservation
+handed over. A pause during it does not end it, as the action still plays its track; only a next or
+previous is called off by a pause. A reservation
 ends when its queue is paused outside its own play action (at the pause command, and at a pause its
 player reports by itself), when its session ends, when a start goes to tracks of another provider,
 and when a start has loaded its track without using it.
@@ -750,6 +777,15 @@ itself with its resume point, an audiobook collection to its first book that is 
 an author or narrator to their audiobooks. The controller builds the `PlayerMedia` payload handed
 to the player from the queue item (`player_media_from_queue_item`), using the Metadata Controller
 for images.
+
+A queue item can be hidden (`set_shown_as`), as the Music Quiz does with a song people still have to
+guess. Everything that shows the item then shows the given title and the Music Assistant logo: the
+`PlayerMedia` handed to the player, the player's `current_media`, the titles in the stream and the
+metadata a provider builds from the queue item itself. The title sits in the item's
+`extra_attributes`, so code that shows a queue item on a device reads it with
+`helpers.player.get_shown_as`. The queue list and the play history keep the real item. Showing it
+again updates the player state; a player that only takes metadata when it loads an item keeps the
+hidden title until its next item. A restart shows every item again.
 
 Data flow: media item → Music controller lookups → `Track`/`QueueItem` list; queue item → Metadata
 controller → `PlayerMedia`.

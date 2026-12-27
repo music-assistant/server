@@ -1,16 +1,18 @@
 {
   "config_entries": {
     "client_id": {
-      "label": "Yandex OAuth Client ID",
-      "description": "Create your own app at https://oauth.yandex.ru/: select \"Create app\", choose \"For API access or debugging\", and under \"Data access\" add the cloud_api:disk.read permission. Then copy the app's Client ID here."
+      "label": "Yandex OAuth Client ID"
     },
     "client_secret": {
-      "label": "Yandex OAuth Client Secret",
-      "description": "The Client secret shown on the same Yandex OAuth app page as the Client ID. Leave blank when reconfiguring to keep the stored secret."
+      "label": "Yandex OAuth Client Secret"
+    },
+    "client_secret_saved": {
+      "label": "[%key:provider.filesystem_yandex_disk::config_entries::client_secret::label%]",
+      "description": "Leave this empty to keep the secret you entered before."
     },
     "folder_id": {
       "label": "Root folder to scan",
-      "description": "Yandex Disk path to scan, for example disk:/Music. Leave as 'root' to scan the whole disk."
+      "description": "Yandex Disk path to scan, for example `disk:/Music`. Keep `root` to scan the whole disk."
     },
     "content_type": {
       "label": "[%key:common::config_entries::content_type::label%]",
@@ -23,9 +25,9 @@
     }
   },
   "setup_flow": {
-    "user": {
-      "title": "Connect Yandex Disk",
-      "description": "Enter the credentials of your own Yandex OAuth application, choose the content type and optionally limit scanning to a folder."
+    "oauth_client": {
+      "title": "Create your own Yandex app",
+      "description": "Yandex lets other apps connect through an app that you create yourself.\n\n1. Open [Yandex OAuth](https://oauth.yandex.ru/), choose **Create app** and then **For API access or debugging**.\n\n2. Under **Data access**, add the permission `cloud_api:disk.read`.\n\n3. Paste the Client ID and the Client secret of the app below."
     },
     "device_login": {
       "title": "Authorize Yandex Disk",

@@ -6,7 +6,9 @@ from typing import Any, Self, cast
 from unittest.mock import MagicMock
 
 import pytest
-from aiohttp import ClientError
+from aiohttp import ClientError, ContentTypeError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from music_assistant.providers.audiomuse_ai.client import AudioMuseClient, AudioMuseError
 
@@ -116,6 +118,19 @@ class TestErrorHandling:
         with pytest.raises(AudioMuseError, match="failed"):
             await client.similar_tracks("ms-1", 5)
 
+    async def test_error_of_a_non_json_reply_leaves_out_the_token(self) -> None:
+        """A web page instead of JSON gives an error without the configured API token."""
+        url = URL("http://audiomuse:8000/api/health")
+        headers = CIMultiDictProxy(CIMultiDict({"Authorization": "Bearer s3cr3t"}))
+        request_info = RequestInfo(url, "GET", headers, url)
+        client, _ = _client(
+            exc=ContentTypeError(request_info, (), status=200, message="unexpected mimetype"),
+            token="s3cr3t",
+        )
+        with pytest.raises(AudioMuseError, match="unexpected mimetype") as exc_info:
+            await client.check_health()
+        assert "s3cr3t" not in str(exc_info.value)
+
     async def test_timeout_raises_and_health_degrades(self) -> None:
         """A request timeout is wrapped in AudioMuseError, so health() reports False."""
         client, _ = _client(exc=TimeoutError())
@@ -134,6 +149,18 @@ class TestErrorHandling:
         assert await client.health() is False
         client, _ = _client(_FakeResponse(json_data={"status": "ok"}))
         assert await client.health() is True
+
+    async def test_check_health_tells_a_wrong_answer_from_a_failed_request(self) -> None:
+        """check_health() has a cause for a failed request, and none for a wrong answer."""
+        for response in (_FakeResponse(status=404), _FakeResponse(json_data={"status": "x"})):
+            client, _ = _client(response)
+            with pytest.raises(AudioMuseError) as exc_info:
+                await client.check_health()
+            assert exc_info.value.__cause__ is None
+        client, _ = _client(exc=TimeoutError())
+        with pytest.raises(AudioMuseError) as exc_info:
+            await client.check_health()
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
 
     async def test_unexpected_payload_shape_degrades(self) -> None:
         """A non-list similar_tracks payload degrades to an empty list."""

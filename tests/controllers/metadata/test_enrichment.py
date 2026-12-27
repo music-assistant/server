@@ -1973,7 +1973,7 @@ async def test_album_identity_links_the_digital_edition_after_the_release() -> N
 
     await enrichment._update_album_metadata(album, force_refresh=True)
 
-    musicbrainz.digital_edition.assert_awaited_once_with(release, 2)
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 2, explicit=False)
     # both read the one aggregate of the album
     assert scopes == {"resolve_release": [MediaType.ALBUM], "digital_edition": [MediaType.ALBUM]}
     musicbrainz.aggregate_answer.assert_called_once_with(
@@ -1984,6 +1984,26 @@ async def test_album_identity_links_the_digital_edition_after_the_release() -> N
         call(album, [DEEZER_ALBUM_URL]),
     ]
     albums.link_album_tracks.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_album_identity_takes_an_album_with_an_explicit_track_as_explicit() -> None:
+    """An album flagged as not explicit is looked up as explicit when one of its tracks is."""
+    release = _release()
+    musicbrainz = _musicbrainz(release=release)
+    enrichment = _enrichment(musicbrainz)
+    db_tracks = [_track(), _track()]
+    db_tracks[1].metadata.explicit = True
+    _mass(enrichment).music.albums.get_library_album_tracks = AsyncMock(return_value=db_tracks)
+    album = _album()
+    album.metadata.explicit = False
+
+    await enrichment._update_album_metadata(album, force_refresh=True)
+
+    musicbrainz.resolve_release.assert_awaited_once_with(
+        album, library_track_count=2, explicit=True
+    )
+    musicbrainz.digital_edition.assert_awaited_once_with(release, 2, explicit=True)
 
 
 @pytest.mark.asyncio
@@ -2078,13 +2098,15 @@ async def test_album_identity_tells_musicbrainz_the_library_track_count() -> Non
     musicbrainz = _musicbrainz()
     enrichment = _enrichment(musicbrainz)
     _mass(enrichment).music.albums.get_library_album_tracks = AsyncMock(
-        return_value=[MagicMock(), MagicMock(), MagicMock()]
+        return_value=[_track(), _track(), _track()]
     )
     album = _album()
 
     await enrichment._update_album_metadata(album, force_refresh=True)
 
-    musicbrainz.resolve_release.assert_awaited_once_with(album, library_track_count=3)
+    musicbrainz.resolve_release.assert_awaited_once_with(
+        album, library_track_count=3, explicit=False
+    )
 
 
 @pytest.mark.asyncio

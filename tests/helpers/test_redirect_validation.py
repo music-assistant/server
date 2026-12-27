@@ -8,6 +8,7 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant.helpers.redirect_validation import (
     build_code_redirect_url,
     is_allowed_redirect_url,
+    is_own_redirect_url,
 )
 
 
@@ -145,10 +146,13 @@ def test_is_allowed_redirect_url_blocks_ambiguous_urls(url: str) -> None:
         ("http://localhost:8095/#/home", (True, "trusted")),
         ("http://127.0.0.1:8095/?a=1&b=2", (True, "trusted")),
         ("http://[::1]:8095/x?a=1", (True, "trusted")),
-        ("http://[fd00::1]:8095/", (True, "trusted")),
-        ("http://192.168.1.20:8095/path?q=1#/frag", (True, "trusted")),
-        ("http://10.0.0.1/", (True, "trusted")),
+        ("http://192.168.1.10:8095/path?q=1#/frag", (True, "trusted")),
         ("https://ma.example.com/#/home", (True, "trusted")),
+        ("http://192.168.1.10:3000/", (True, "external")),
+        ("http://192.168.1.20:8095/path?q=1#/frag", (True, "external")),
+        ("http://10.0.0.1/", (True, "external")),
+        ("http://[fd00::1]:8095/", (True, "external")),
+        ("http://127.0.0.2:8095/", (True, "external")),
         ("https://other.example.com/cb?a=%40b%5C", (True, "external")),
         ("https://other.example.com/cb?email=a@b.example", (True, "external")),
         ("/relative/path", (False, "blocked")),
@@ -178,3 +182,58 @@ def test_is_allowed_redirect_url_same_origin_request() -> None:
         False,
         "blocked",
     )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://other.example.com:abc/",
+        "https://other.example.com:99999/",
+        "http://192.168.1.10:port/",
+    ],
+)
+def test_is_allowed_redirect_url_blocks_an_invalid_port(url: str) -> None:
+    """A URL whose port is not a port number is refused, whatever its host."""
+    assert is_allowed_redirect_url(url, base_url="http://192.168.1.10:8095") == (False, "blocked")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("musicassistant://auth/callback", True),
+        ("http://192.168.1.10:8095/#/home", True),
+        ("https://ma.example.com/app?a=1", True),
+        ("http://callback.example.com:8095/", True),
+        ("http://ma.example.com/app", False),
+        ("http://192.168.1.10:3000/", False),
+        ("http://192.168.1.66/", False),
+        ("http://localhost:8095/", False),
+        ("https://my.home-assistant.io/redirect", False),
+        ("https://other.example.com/", False),
+    ],
+    ids=[
+        "mobile_app",
+        "base_url",
+        "external_url",
+        "host_of_the_request",
+        "external_url_over_http",
+        "another_port_of_the_base_url",
+        "another_private_address",
+        "localhost",
+        "home_assistant",
+        "another_site",
+    ],
+)
+def test_is_own_redirect_url(url: str, expected: bool) -> None:
+    """
+    Only the mobile app and the addresses of the server itself are its own.
+
+    :param url: The redirect URL.
+    :param expected: Whether the URL leads to the server itself or to the mobile app.
+    """
+    request = make_mocked_request("GET", "/", headers={"Host": "callback.example.com:8095"})
+    assert (
+        is_own_redirect_url(url, request, "http://192.168.1.10:8095", "https://ma.example.com")
+        is expected
+    )
+    assert is_own_redirect_url(url) is (url.startswith("musicassistant://"))

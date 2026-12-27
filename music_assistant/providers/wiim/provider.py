@@ -83,6 +83,11 @@ class WiimProvider(PlayerProvider):
                 stripped_ip_address, self._candidate_locations(stripped_ip_address)
             )
 
+    async def on_protocol_removed(self, protocol_id: str) -> None:
+        """Forget the speaker set of a removed player, so its other speakers are found again."""
+        if await self.native_groups.forget_native_set(protocol_id):
+            self.schedule_discovery()
+
     async def on_mdns_service_state_change(
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
     ) -> None:

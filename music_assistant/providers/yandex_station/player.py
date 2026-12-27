@@ -33,7 +33,7 @@ from music_assistant.constants import (
 )
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
 from . import protobuf
 from .alice import AliceActivity, AliceTracker, AliceUpdate
@@ -300,9 +300,9 @@ class YandexStationPlayer(PlayerProtocol):
             self._attr_device_info.add_identifier(IdentifierType.UUID, device_id)
 
     @property
-    def requires_content_length(self) -> bool:
-        """Return if the Station needs a Content-Length on a stream that has no length."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the Station in how it wants its audio delivered."""
+        return {PlaybackQuirk.REQUIRES_CONTENT_LENGTH}
 
     async def async_setup(self) -> None:
         """Set up the Glagol WebSocket connection."""

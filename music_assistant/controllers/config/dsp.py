@@ -539,11 +539,12 @@ class DSPConfigMixin:
         """
         stored: dict[str, dict[str, Any]] = self.get(CONF_PLAYER_DSP_IRS, {})
         for dsp_filter in config.filters:
-            # an empty id is the "none selected yet" value, which stays allowed
-            if not isinstance(dsp_filter, ConvolutionFilter) or not dsp_filter.ir_id:
+            if not isinstance(dsp_filter, ConvolutionFilter):
                 continue
-            if dsp_filter.ir_id not in stored:
-                raise InvalidDataError(f"Unknown impulse response: {dsp_filter.ir_id!r}")
+            for ir_id in (dsp_filter.ir_id, *dsp_filter.per_channel_irs.values()):
+                # an empty id is the "none selected yet" value, which stays allowed
+                if ir_id and ir_id not in stored:
+                    raise InvalidDataError(f"Unknown impulse response: {ir_id!r}")
 
     def _dsp_irs_dir(self) -> str:
         """Return the directory holding convolution impulse response files."""
@@ -579,9 +580,14 @@ def _blank_convolution_ir(config: DSPConfig, ir_id: str) -> bool:
     """
     cleared = False
     for dsp_filter in config.filters:
-        if isinstance(dsp_filter, ConvolutionFilter) and dsp_filter.ir_id == ir_id:
-            dsp_filter.ir_id = ""
-            cleared = True
+        if isinstance(dsp_filter, ConvolutionFilter):
+            if dsp_filter.ir_id == ir_id:
+                dsp_filter.ir_id = ""
+                cleared = True
+            for channel, assigned in list(dsp_filter.per_channel_irs.items()):
+                if assigned == ir_id:
+                    del dsp_filter.per_channel_irs[channel]
+                    cleared = True
     return cleared
 
 

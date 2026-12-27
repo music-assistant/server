@@ -76,6 +76,12 @@ CONF_ACTION_SOURCE_INPUT_DISABLE = "source_input_disable"
 CONF_SOURCE_AUTOSTART_TARGET = "source_autostart_target"
 SOURCE_AUTOSTART_OFF = "off"
 
+# How long a line-in is held back to ride out the network of its device.
+CONF_SOURCE_DELAY = "source_delay"
+SOURCE_DELAY_LOW = "low"
+SOURCE_DELAY_NORMAL = "normal"
+SOURCE_DELAY_HIGH = "high"
+
 # The name the user gives the line-in of a device that also plays.
 CONF_SOURCE_NAME = "source_name"
 DEFAULT_SOURCE_NAME = "Line-in"

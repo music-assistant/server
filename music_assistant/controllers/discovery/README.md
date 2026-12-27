@@ -16,7 +16,7 @@ This core controller owns network discovery in Music Assistant:
 - Build a single shared Zeroconf browser from all provider manifests.
 - Periodically run SSDP discovery for active providers and fan out results through provider callbacks.
 - Replay cached mDNS results when a provider loads so providers do not need to wait for the next announcement. A service not heard in the last 30 seconds is asked on the network first and only replayed when its device answers, because a device that stops a service without a goodbye stays in the cache until its TTL runs out.
-- Ask a device at its own address whether it still offers an mDNS service (`async_confirm_mdns_service()`), for a provider that wants to know before it drops a device whose record ran out. The answer goes into the cache, so the browser reports a service it had removed as added again. The device answers a question from a port of our own with a TTL of 10 s, but zeroconf keeps the pointer record the browser follows for at least 1125 s.
+- Ask a device at its own address whether it still offers an mDNS service (`async_confirm_mdns_service()`), for a provider that wants to know before it drops a device whose record is gone. A device that restarts its network (some do when they renew their DHCP lease) says goodbye and is back a few seconds later, so it is asked for 5 seconds, and announcing the service again counts as an answer. The answer goes into the cache, so the browser reports a service it had removed as added again. The device answers a question from a port of our own with a TTL of 10 s, but zeroconf keeps the pointer record the browser follows for at least 1125 s.
 - Register and unregister the Music Assistant server's own Zeroconf service.
 
 ## Provider Integration
@@ -30,5 +30,7 @@ Providers then implement the matching callbacks in their provider class:
 
 - `on_mdns_service_state_change(...)`
 - `on_upnp_service_discovered(...)`
+
+The changes of one provider are handed over one at a time. A provider that wants to ask a device before it is told that a service is gone does so in `confirm_mdns_service_removed(...)`: that runs per service and outside this order, so a device that stays silent holds up no other one. Newer changes of the same device can therefore be handed over before its removal; `get_mdns_service_names()` tells the provider whether the device is on the network by then.
 
 Player providers can still keep `discover_players()` for provider-specific discovery paths that are not covered by shared network discovery, such as manual IP configuration or controller-side refresh logic.

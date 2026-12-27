@@ -89,6 +89,7 @@ def _build_mass(prev_library_ids: list[int] | None = None) -> MagicMock:
     mass.cache = MagicMock()
     mass.cache.get = AsyncMock(return_value=prev_library_ids)
     mass.cache.set = AsyncMock()
+    mass.cache.delete = AsyncMock()
 
     albums = mass.music.albums
     albums.get_library_item_sync_details = AsyncMock(return_value=None)

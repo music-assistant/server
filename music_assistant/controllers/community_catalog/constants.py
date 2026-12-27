@@ -16,7 +16,7 @@ PROVIDERS_FOLDER: Final = "providers"
 # the providers that moved from the server to the community catalog: a server installs one
 # from the catalog by itself, once, where it has a settings entry of it
 MOVED_PROVIDER_DOMAINS: Final[frozenset[str]] = frozenset(
-    {"fastmcp_server", "kion_music", "msx_bridge", "yandex_smarthome"}
+    {"fastmcp_server", "kion_music", "msx_bridge", "yandex_smarthome", "zvuk_music"}
 )
 # the versions of the index format and of the state file this server reads
 INDEX_SCHEMA: Final = 1

@@ -209,6 +209,10 @@ ERROR_MESSAGES: Final[dict[ErrorCode, str]] = {
     ErrorCode.GROUPED_PLAYER: (
         "Ungroup the player first, room correction works on a player that plays alone."
     ),
+    ErrorCode.MULTI_CHANNEL_OUTPUT: (
+        "Room correction works on stereo output. Set the output channels of this player to "
+        "stereo first."
+    ),
     ErrorCode.ROOM_MODE: "This version is only offered for a measurement of one seat.",
     ErrorCode.QUICK: "This version needs more measured spots.",
     ErrorCode.PHASE_UNUSABLE: "The measured timing is not reliable enough for this version.",

@@ -100,7 +100,8 @@ class Provider:
 
         Override to run the side effect for each ``ConfigEntryType.ACTION`` entry this
         provider declares. Return a ``ConfigActionResult`` to report the outcome (a message
-        to show and/or a url to open), or None when there is nothing to report. Raise to
+        to show, and/or a url or a path of this provider's page to open, as described for
+        ``handle_menu_action``), or None when there is nothing to report. Raise to
         report failure to the caller. Returning config entries re-renders the options page
         with those entries instead.
 
@@ -128,8 +129,14 @@ class Provider:
         user who may use this provider instance and holds the scope of the action, with the uri
         of an item of one of the media types the action declares, and for an action that
         requires a player with a player that user may use. Return a ``ConfigActionResult`` to
-        report the outcome (a message to show and/or a url to open), or None when there is
-        nothing to report. Raise a ``MusicAssistantError`` to report that the action failed.
+        report the outcome (a message to show, and/or a url or a path of this provider's page to
+        open), or None when there is nothing to report. Raise a ``MusicAssistantError`` to report
+        that the action failed.
+
+        ``open_page`` is a path relative to the page this provider declares, with an optional
+        query (``f"item?uri={quote(uri)}"``). It is only opened for a user who holds the scope of
+        the page; the server leaves out a path that can leave the page, such as one that starts
+        with ``/``, or holds a ``..`` segment or an encoded slash (``%2F``) before its query.
 
         :param action_id: The id of the menu action in the manifest.
         :param uri: The uri of the media item the action was chosen for.
@@ -240,6 +247,18 @@ class Provider:
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
     ) -> None:
         """Handle MDNS service state callback."""
+
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """
+        Return whether a service that is gone from mDNS is really gone.
+
+        The provider only gets the removal when it is. It may take its time to ask the device:
+        other changes do not wait for the answer, so newer ones of this device can reach the
+        provider before the removal does.
+
+        :param name: The service instance name.
+        """
+        return True
 
     async def on_upnp_service_discovered(
         self, search_target: str, discovery_info: CaseInsensitiveDict

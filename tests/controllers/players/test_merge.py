@@ -533,6 +533,125 @@ async def test_two_players_with_a_protocol_of_one_domain_are_not_merged(
     assert scenario.player_of(hall) == hall_id
 
 
+class _SplitSpeaker(NamedTuple):
+    """The two players of one speaker: its receiver with the bridge on it, and its own client."""
+
+    airplay: FakeProtocol
+    bridge: FakeProtocol
+    client: FakeProtocol
+    bridged_id: str
+    client_id: str
+
+
+async def _speaker_with_a_bridge_and_its_own_client(
+    scenario: Scenario, *, bridge_enabled: bool = True
+) -> _SplitSpeaker:
+    """
+    Let the own Sendspin client of a bridged speaker end up as a younger player of its own.
+
+    The client reports no address until it is found again (see _client_seen_with_its_address).
+
+    :param scenario: The scenario.
+    :param bridge_enabled: Whether the output of the bridge is switched on.
+    """
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    receiver = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    bridge = sendspin.protocol(
+        "sendspin_bridge_kitchen", "Kitchen", role="audio", underlying_protocol_id="ap_kitchen"
+    )
+    client = sendspin.protocol("sendspin_kitchen", "Kitchen", role="audio")
+    await scenario.register(receiver)
+    await scenario.register(bridge)
+    if not bridge_enabled:
+        await scenario.mass.config.save_protocol_config(
+            "sendspin_bridge_kitchen", {"enabled": False}
+        )
+    await scenario.advance(1)
+    await scenario.register(client)
+    await scenario.advance(15)
+    await scenario.idle()
+    return _SplitSpeaker(
+        receiver,
+        bridge,
+        client,
+        scenario.single_player(receiver).player_id,
+        scenario.single_player(client).player_id,
+    )
+
+
+async def _client_seen_with_its_address(scenario: Scenario, client: FakeProtocol) -> None:
+    """Let the own client report the address of the speaker and be found again."""
+    await scenario.report(client, identifiers=KITCHEN)
+    await scenario.unregister(client)
+    await scenario.register(client)
+    await scenario.idle()
+
+
+@pytest.mark.parametrize("bridge_enabled", [True, False], ids=["bridge_on", "bridge_off"])
+@pytest.mark.parametrize("kept", ["bridged", "client"])
+async def test_player_with_a_bridge_merges_with_the_player_of_the_own_client(
+    scenario: Scenario, kept: str, bridge_enabled: bool
+) -> None:
+    """The own client has the place on the merged player; the bridge waits, its record stays."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(
+        scenario, bridge_enabled=bridge_enabled
+    )
+    assert speaker.bridged_id != speaker.client_id
+    keep_id, absorb_id = speaker.bridged_id, speaker.client_id
+    if kept == "client":
+        keep_id, absorb_id = absorb_id, keep_id
+
+    await _merge(scenario, keep_id, absorb_id)
+
+    assert [player.player_id for player in scenario.visible_players()] == [keep_id]
+    assert scenario.player_of(speaker.airplay) == keep_id
+    assert scenario.player_of(speaker.client) == keep_id
+    assert scenario.player_of(speaker.bridge) is None
+    record = scenario.mass.config.get_protocol_record("sendspin_bridge_kitchen") or {}
+    assert record["player_id"] == keep_id
+    assert record["enabled"] is bridge_enabled
+
+
+async def test_bridge_makes_room_for_an_own_client_that_is_merged_while_it_is_away(
+    scenario: Scenario,
+) -> None:
+    """An own client that moves to the player while away holds its place for when it returns."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+    await scenario.unregister(speaker.client)
+    await scenario.idle()
+
+    await _merge(scenario, speaker.bridged_id, speaker.client_id)
+
+    assert scenario.player_of(speaker.bridge) is None
+
+    await scenario.register(speaker.client)
+    await scenario.idle()
+
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
+
+
+async def test_two_players_with_a_bridge_each_are_not_merged(scenario: Scenario) -> None:
+    """Two players that both have a Sendspin bridge stay as they are."""
+    sendspin = await scenario.add_provider("sendspin")
+    player_ids: list[str] = []
+    for domain, identifiers in (("airplay", KITCHEN), ("squeezelite", HALL)):
+        provider = await scenario.add_provider(domain)
+        carrier = provider.protocol(domain, domain, role="audio", identifiers=identifiers)
+        bridge = sendspin.protocol(
+            f"sendspin_bridge_{domain}", domain, role="audio", underlying_protocol_id=domain
+        )
+        await scenario.register(carrier)
+        await scenario.register(bridge)
+        player_ids.append(scenario.single_player(carrier, bridge).player_id)
+
+    with pytest.raises(InvalidCommand) as refused:
+        await scenario.mass.players.merge_players(*player_ids)
+
+    assert refused.value.translation_key == "merge_shared_domain"
+
+
 async def test_two_players_whose_identifiers_differ_are_not_merged(scenario: Scenario) -> None:
     """Two players whose devices report different AirPlay ids stay as they are."""
     airplay = await scenario.add_provider("airplay")
@@ -884,6 +1003,37 @@ async def test_duplicates_with_a_protocol_of_one_domain_stay_apart(scenario: Sce
     assert first_id is not None
     assert second_id is not None
     assert first_id != second_id
+
+
+async def test_unused_player_of_an_own_client_merges_into_the_bridged_player_by_itself(
+    scenario: Scenario,
+) -> None:
+    """The bridge on the older player does not keep the player of the own client apart."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+
+    await _client_seen_with_its_address(scenario, speaker.client)
+
+    assert [player.player_id for player in scenario.visible_players()] == [speaker.bridged_id]
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
+
+
+async def test_used_player_of_an_own_client_stays_next_to_the_bridged_player(
+    scenario: Scenario,
+) -> None:
+    """A player of the own client the user named stays until the user merges it."""
+    speaker = await _speaker_with_a_bridge_and_its_own_client(scenario)
+    await scenario.configure_player(speaker.client_id, name="Kitchen ESP32")
+
+    await _client_seen_with_its_address(scenario, speaker.client)
+
+    assert scenario.player_of(speaker.client) == speaker.client_id
+    assert scenario.player_of(speaker.bridge) == speaker.bridged_id
+
+    await _merge(scenario, speaker.bridged_id, speaker.client_id)
+
+    assert scenario.player_of(speaker.client) == speaker.bridged_id
+    assert scenario.player_of(speaker.bridge) is None
 
 
 async def test_disabled_duplicate_is_not_merged_by_itself(scenario: Scenario) -> None:

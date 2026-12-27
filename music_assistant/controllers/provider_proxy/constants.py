@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Final
 
 from aiohttp import ClientTimeout
@@ -22,6 +23,12 @@ REGISTRATION_TASK_ID: Final = "provider_proxy_register"
 # set on every answer that comes from the provider; of the proxy's own answers only its 502
 # and 503 carry it
 X_CACHE: Final = "X-Cache"
+# the X-Cache answer the proxy never charges points for; any other may follow a fetch it led,
+# also a stale one, served when that fetch failed
+X_CACHE_HIT: Final = "HIT"
+# the reasons of a ProxyUnavailableError that are a failure rather than a refusal: the proxy
+# may have led the request's fetch, and charged for it, before it failed
+FAILURE_REASONS: Final = frozenset({"proxy_error", "unreachable"})
 # in the body of the proxy's own 503, which did not ask the provider and asks to try again
 NOT_SERVED_MARKER: Final = b"Not served; retry"
 
@@ -38,6 +45,27 @@ ASSERTION_LIFETIME: Final = 60
 TOKEN_REFUSED_WAIT: Final = 900
 # the wait when the proxy asks to wait without saying how long
 DEFAULT_RETRY_AFTER: Final = 60
+
+# the points per minute the proxy budget of an install refills with, and the reserve it holds on
+# top of them
+PROXY_POINTS_PER_MINUTE: Final = 60
+PROXY_RESERVE_POINTS: Final = 300
+# the points per minute background work may spend, and the most it may save up for a burst:
+# half of each, so user requests always find points left
+BACKGROUND_POINTS_PER_MINUTE: Final = PROXY_POINTS_PER_MINUTE // 2
+BACKGROUND_MAX_SAVED_POINTS: Final = PROXY_RESERVE_POINTS // 2
+# the points a background aggregate leaves for the other background lookups: one minute's refill
+# short of all that may be saved up, as a refused aggregate costs nothing and a refused lookup fails
+BACKGROUND_POINTS_KEPT_FROM_AGGREGATES: Final = (
+    BACKGROUND_MAX_SAVED_POINTS - BACKGROUND_POINTS_PER_MINUTE
+)
+# the most points one aggregate costs, one per mirror request it fetched
+AGGREGATE_MAX_COST: Final = 12
+# the proxy's price for a new key, as the proxy charges it: a miss costs 4x until 24 hours after
+# the key's registration, 2x until 72 hours, then 1x; a key registered before the end of the
+# proxy's rollout pays 1x from the start
+NEW_KEY_PRICE_STEPS: Final = ((24 * 3600, 4), (72 * 3600, 2))
+NEW_KEY_PRICE_EXEMPT_BEFORE: Final = datetime(2027, 2, 1, tzinfo=UTC).timestamp()
 
 # one refused aggregate query is an item with a value the proxy does not take; this many in a
 # row are a bug on one side

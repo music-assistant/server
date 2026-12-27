@@ -54,7 +54,10 @@ def artwork_role() -> Iterator[Mock]:
 
 def _track_item() -> QueueItem:
     artist = SimpleNamespace(item_id="artist", provider="test", image=object())
-    return cast("QueueItem", SimpleNamespace(media_item=SimpleNamespace(artists=[artist])))
+    return cast(
+        "QueueItem",
+        SimpleNamespace(media_item=SimpleNamespace(artists=[artist]), extra_attributes={}),
+    )
 
 
 @pytest.mark.parametrize("artist", [False, True])
