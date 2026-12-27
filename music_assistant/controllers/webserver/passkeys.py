@@ -9,7 +9,6 @@ from datetime import datetime
 from ipaddress import ip_address
 from sqlite3 import IntegrityError
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import urlsplit
 
 from fido2.server import Fido2Server, reject_cross_origin
 from fido2.utils import websafe_decode, websafe_encode
@@ -25,6 +24,7 @@ from fido2.webauthn import (
 )
 from music_assistant_models.auth import PasskeyInfo
 from music_assistant_models.errors import InsufficientPermissions, InvalidDataError, RateLimited
+from yarl import URL
 
 from music_assistant.constants import APP_MA_HOST
 from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
@@ -238,12 +238,13 @@ class PasskeyManager:
 
     def _get_external_relying_party(self) -> _RelyingParty | None:
         """Return the address of the External URL, None when passkeys can not work on it."""
-        parts = urlsplit(self._auth.webserver.external_url or "")
-        if parts.scheme != "https" or not parts.hostname or _is_ip_address(parts.hostname):
+        url = URL(self._auth.webserver.external_url or "")
+        # the host as a browser writes it: an international name in its ASCII form
+        host = url.raw_host
+        if url.scheme != "https" or not host or _is_ip_address(host):
             return None
-        # a browser leaves the default port out of the origin
-        port = f":{parts.port}" if parts.port not in (None, 443) else ""
-        return _RelyingParty(parts.hostname, f"https://{parts.hostname}{port}")
+        # the origin leaves the default port out, as a browser does
+        return _RelyingParty(host, str(url.origin()))
 
     def _get_usable_rp_ids(self) -> set[str]:
         """Return the host names that a user can sign in on with a passkey right now."""

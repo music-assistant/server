@@ -223,6 +223,12 @@ async def test_a_user_adds_a_passkey(auth_manager: AuthenticationManager) -> Non
         (AuthTransport.DIRECT, "https://MA.example.com/music/", RP_ID, "https://ma.example.com"),
         (AuthTransport.DIRECT, "https://ma.example.com:443", RP_ID, "https://ma.example.com"),
         (AuthTransport.DIRECT, "https://ma.example.com:8443", RP_ID, ORIGIN),
+        (
+            AuthTransport.DIRECT,
+            "https://bücher.example:8443",
+            "xn--bcher-kva.example",
+            "https://xn--bcher-kva.example:8443",
+        ),
         (AuthTransport.DIRECT, "http://ma.example.com", None, None),
         (AuthTransport.DIRECT, "https://8.8.8.8", None, None),
         (AuthTransport.DIRECT, "https://[2001:4860:4860::8888]:8443", None, None),
@@ -551,12 +557,18 @@ async def test_a_user_manages_its_own_passkeys(auth_manager: AuthenticationManag
     user = await auth_manager.create_user(username="anna")
     first = await _add_passkey(auth_manager, user, "Phone")
     second = await _add_passkey(auth_manager, user, "Tablet")
+    # the one stored first is the newest, so only the date can put it last
+    await auth_manager.database.update(
+        "webauthn_credentials",
+        {"credential_id": first.credential_id},
+        {"created_at": "2999-01-01T00:00:00+00:00"},
+    )
 
     async def _names() -> list[str]:
         answer = await _send(auth_manager, user, "auth/passkey/list")
         return [one["name"] for one in answer["result"]]
 
-    assert await _names() == ["Phone", "Tablet"]
+    assert await _names() == ["Tablet", "Phone"]
 
     answer = await _send(
         auth_manager,
@@ -566,7 +578,7 @@ async def test_a_user_manages_its_own_passkeys(auth_manager: AuthenticationManag
         name="Old phone",
     )
     assert "error_code" not in answer
-    assert await _names() == ["Old phone", "Tablet"]
+    assert await _names() == ["Tablet", "Old phone"]
 
     answer = await _send(
         auth_manager, user, "auth/passkey/delete", credential_id=second.credential_id

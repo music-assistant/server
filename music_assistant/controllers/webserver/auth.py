@@ -153,6 +153,15 @@ SIGN_IN_EXPIRED_MESSAGE = "This sign-in has expired or was already used. Please 
 
 # The rows a User is built from: a user has a password when it has a builtin auth provider row.
 # The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
+# The tables that hold rows of a user, by its user_id
+USER_LINKED_TABLES = (
+    "auth_tokens",
+    "join_codes",
+    "user_auth_providers",
+    "user_identities",
+    "webauthn_credentials",
+)
+
 USER_ROWS_QUERY = f"""
     SELECT users.*, EXISTS(
         SELECT 1 FROM user_auth_providers AS link
@@ -1818,13 +1827,7 @@ class AuthenticationManager:
 
             # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
             # key enforcement is off on our connections, so remove those rows here.
-            for table in (
-                "auth_tokens",
-                "join_codes",
-                "user_auth_providers",
-                "user_identities",
-                "webauthn_credentials",
-            ):
+            for table in USER_LINKED_TABLES:
                 await self.database.delete(table, {"user_id": user_id})
             await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
             await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
@@ -2369,7 +2372,8 @@ class AuthenticationManager:
         """
         Add the passkey that the browser made to the current user.
 
-        A challenge_id can be used once; after a refused passkey a new one is needed.
+        A challenge_id can be used once: after a refused passkey a new one is needed. Only a
+        refused name leaves it usable.
 
         :param challenge_id: The challenge_id of auth/passkey/register/options, asked for by the
             same user.
@@ -3304,13 +3308,7 @@ class AuthenticationManager:
         # this is optional hygiene, so a failure must never take the server down with it
         try:
             total = 0
-            for table in (
-                "auth_tokens",
-                "join_codes",
-                "user_auth_providers",
-                "user_identities",
-                "webauthn_credentials",
-            ):
+            for table in USER_LINKED_TABLES:
                 cursor = await self.database.execute(
                     f"DELETE FROM {table} WHERE user_id NOT IN (SELECT user_id FROM users)"
                 )

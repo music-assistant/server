@@ -528,9 +528,9 @@ it on a page of that host. How the client reaches the server decides which one i
 
 Without an RP ID a passkey can not be added (`passkey_requires_public_url`). `auth/signin_methods`
 gives the RP ID of the connection as `passkey_rp_id`, so a client can tell whether passkeys work on
-the page it shows. The host a client says it used plays no part: the browser signs the origin of the
-page, and only the one origin in the table is accepted. All servers share the RP ID of the remote
-app, so the account name in a passkey holds the name of the server.
+the page it shows. The host a client says it used plays no part: the browser states the origin of
+the page in its answer, and only the one origin in the table is accepted. All servers share the RP
+ID of the remote app, so the account name in a passkey holds the name of the server.
 
 **Adding one.** `auth/passkey/register/options` returns the options for the browser with a
 `challenge_id`, and `auth/passkey/register/verify` takes the answer. A challenge lasts 5 minutes and
