@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from music_assistant_models.auth import AuthPolicy, SignInOptions, UserRole
+from music_assistant_models.auth import AuthPolicy, SignInMethod, SignInOptions, UserRole
 from music_assistant_models.enums import EventType
 from music_assistant_models.errors import InvalidDataError
+
+from music_assistant.controllers.webserver.identities import PASSKEY_SIGN_IN_METHOD_ID
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
@@ -17,6 +19,14 @@ PASSWORD_LOGIN_SETTING_KEY: Final = "policy.password_login_enabled"  # noqa: S10
 AUTO_LAUNCH_SETTING_KEY: Final = "policy.auto_launch_provider_id"
 # Translation key of the reason that password sign-in can not be switched off
 NO_ADMIN_IDENTITY: Final = "policy_no_admin_identity"
+# No redirect: a client starts it with auth/passkey/login/options, not auth/authorization_url
+PASSKEY_SIGN_IN_METHOD: Final = SignInMethod(
+    provider_id=PASSKEY_SIGN_IN_METHOD_ID,
+    provider_type="passkey",
+    name="Passkey",
+    icon="mdi-fingerprint",
+    requires_redirect=False,
+)
 
 
 class SignInPolicyManager:
@@ -117,7 +127,7 @@ class SignInPolicyManager:
             self._fail_open_logged = True
             self._auth.logger.warning(
                 "Password sign-in is disabled, but works for all users for as long as no "
-                "administrator can sign in at an identity provider"
+                "administrator can sign in without a password"
             )
         return True
 
@@ -128,10 +138,13 @@ class SignInPolicyManager:
         :param transport: How the client that shows the login page reaches the server.
         """
         provider_id = self._auto_launch_provider_id
+        methods = [
+            await provider.get_sign_in_method() for provider in self._auth.list_auth_providers()
+        ]
+        if await self._auth.passkeys.is_sign_in_offered(transport):
+            methods.insert(0, PASSKEY_SIGN_IN_METHOD)
         return SignInOptions(
-            methods=[
-                await provider.get_sign_in_method() for provider in self._auth.list_auth_providers()
-            ],
+            methods=methods,
             password_enabled=await self.is_password_login_enabled(),
             auto_launch_provider_id=provider_id
             if provider_id and self._can_sign_in_at(provider_id)
@@ -140,10 +153,11 @@ class SignInPolicyManager:
         )
 
     async def _can_disable_password_login(self) -> bool:
-        """Return whether an enabled administrator can sign in at an identity provider."""
-        # the login methods tell which provider signs in each linked identity of a user
+        """Return whether an enabled administrator can sign in in the browser without a password."""
+        # the login methods tell which provider signs in each linked identity of a user, and
+        # only have a passkey that is usable
         return any(
-            self._can_sign_in_at(method_id)
+            method_id == PASSKEY_SIGN_IN_METHOD_ID or self._can_sign_in_at(method_id)
             for user in await self._auth.list_users()
             if user.enabled and user.role == UserRole.ADMIN
             for method_id in user.login_methods

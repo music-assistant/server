@@ -83,6 +83,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
 )
 from music_assistant.controllers.webserver.identities import (
     IDENTITY_FREE_ROLES,
+    RESERVED_SIGN_IN_METHOD_IDS,
     IdentityManager,
     can_have_identities,
 )
@@ -210,6 +211,7 @@ class AuthenticationManager:
             str, tuple[SignInAuthorizer, asyncio.Future[ExternalIdentity]]
         ] = {}
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
+        self._passkey_rate_limiter = LoginRateLimiter(subject="client")
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
         # Holds the last-admin check and the write that takes admin access away together, so
@@ -385,8 +387,9 @@ class AuthenticationManager:
         """
         Get user by ID (requires the users.read scope).
 
-        The login_methods are the ways the user can sign in: "password", and for each linked
-        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
+        The login_methods are the ways the user can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
 
         :param user_id: The user ID.
         :return: User object or None if not found.
@@ -991,8 +994,9 @@ class AuthenticationManager:
         Get all users (requires the users.read scope).
 
         The Home Assistant system user is listed as well, with the service role. The
-        login_methods of a user are the ways it can sign in: "password", and for each linked
-        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
+        login_methods of a user are the ways it can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
 
         :return: List of user objects.
         """
@@ -1248,31 +1252,13 @@ class AuthenticationManager:
         if not auth_result.user:
             return AuthFailure("Authentication failed: no user returned")
 
-        # Create short-lived access token with device name if provided
-        token_name = device_name or f"WebSocket Session - {auth_result.user.username}"
-        token = await self.create_token(
-            auth_result.user,
-            is_long_lived=False,
-            name=token_name,
-        )
-
+        session = await self._create_session(auth_result.user, device_name)
         self.logger.info(
             "User '%s' logged in via provider '%s'",
             auth_result.user.username,
             provider_id,
         )
-
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": auth_result.user.user_id,
-                "username": auth_result.user.username,
-                "display_name": auth_result.user.display_name,
-                "role": auth_result.user.role,
-                "has_password": auth_result.user.has_password,
-            },
-        }
+        return session
 
     @api_command("auth/providers", authenticated=False)
     async def get_providers(self) -> list[dict[str, Any]]:
@@ -1292,11 +1278,12 @@ class AuthenticationManager:
         Get what a login page offers: the sign-in methods and whether passwords work.
 
         The methods are the loaded auth providers, Home Assistant first and then by name. One
-        that can not be used right now is listed with the reason. password_enabled tells whether
-        every user can sign in with a password; an administrator always can. The method in
-        auto_launch_provider_id is the one to start right away, None to show the login page.
-        passkey_rp_id is the host name that passkeys work on over this connection, None when they
-        do not.
+        that can not be used right now is listed with the reason. When a user has a passkey for
+        passkey_rp_id, the method "passkey" comes first: offer it on a page of that host and start
+        it with auth/passkey/login/options. password_enabled tells whether every user can sign in
+        with a password; an administrator always can. The method in auto_launch_provider_id is the
+        one to start right away, None to show the login page. passkey_rp_id is the host name that
+        passkeys work on over this connection, None when they do not.
         """
         return await self.policy.get_sign_in_options(self._get_calling_transport())
 
@@ -1634,19 +1621,10 @@ class AuthenticationManager:
             and its translation_key.
         """
         rate_limit_key, key_is_exclusive = _client_rate_limit_key()
-        allowed, remaining_delay = await self._auth_exchange_rate_limiter.check_rate_limit(
-            rate_limit_key
-        )
-        if not allowed:
-            self.logger.warning(
-                "Sign-in exchange throttled (client=%s). %d seconds remaining.",
-                rate_limit_key,
-                remaining_delay,
-            )
-            return AuthFailure(
-                f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
-                RateLimited.translation_key,
-            )
+        if throttled := await self._get_throttled_failure(
+            self._auth_exchange_rate_limiter, rate_limit_key, "Sign-in exchange"
+        ):
+            return throttled
 
         try:
             user, purpose = await self._complete_exchange(state, code, code_verifier)
@@ -1659,21 +1637,59 @@ class AuthenticationManager:
         if purpose == "link":
             return {"success": True}
 
-        token = await self.create_token(
-            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
-        )
+        session = await self._create_session(user, device_name)
         self.logger.info("User '%s' completed a redirect sign-in", user.username)
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": user.user_id,
-                "username": user.username,
-                "display_name": user.display_name,
-                "role": user.role,
-                "has_password": user.has_password,
-            },
-        }
+        return session
+
+    @api_command("auth/passkey/login/options", authenticated=False)
+    async def start_passkey_sign_in(self) -> dict[str, Any]:
+        """
+        Start a sign-in with a passkey.
+
+        On a direct connection the browser gets the options as they are. Over Remote Access the
+        client first replaces the challenge in the options, so the answer counts for this server
+        only: the new challenge is the SHA-256 digest of the bytes of the challenge (decoded from
+        base64url) followed by the Remote ID the client connected to (26 ASCII characters).
+
+        :return: The challenge_id for auth/passkey/login/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialRequestOptionsJSON).
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        return self.passkeys.start_sign_in(self._get_calling_transport())
+
+    @api_command("auth/passkey/login/verify", authenticated=False)
+    async def finish_passkey_sign_in(
+        self, challenge_id: str, credential: dict[str, Any], device_name: str | None = None
+    ) -> dict[str, Any] | AuthFailure:
+        """
+        Sign in with the answer of the browser to auth/passkey/login/options.
+
+        A challenge_id can be used once: after a failed attempt a new one is needed.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param device_name: Optional device name for the token (e.g., "iPhone 15").
+        :return: The same result as auth/login on success, else success False with an error
+            and its translation_key.
+        """
+        rate_limit_key, key_is_exclusive = _client_rate_limit_key()
+        if throttled := await self._get_throttled_failure(
+            self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
+        ):
+            return throttled
+
+        try:
+            user = await self.passkeys.finish_sign_in(challenge_id, credential)
+        except AuthenticationFailed as err:
+            await self._passkey_rate_limiter.record_failed_attempt(rate_limit_key)
+            return AuthFailure(str(err), err.translation_key)
+        if key_is_exclusive:
+            await self._passkey_rate_limiter.clear_attempts(rate_limit_key)
+
+        session = await self._create_session(user, device_name)
+        self.logger.info("User '%s' signed in with a passkey", user.username)
+        return session
 
     @api_command("auth/token/create")
     async def create_long_lived_token(self, name: str, user_id: str | None = None) -> str:
@@ -2323,8 +2339,8 @@ class AuthenticationManager:
         refused. An administrator is never linked again by email address.
 
         Users can not unlink their own last way to sign in: they keep a password they can
-        sign in with, or another identity whose auth provider is loaded. That does not hold
-        for unlinking an identity of another user.
+        sign in with, another identity whose auth provider is loaded, or a usable passkey. That
+        does not hold for unlinking an identity of another user.
 
         :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
         :param user_id: The user the identity is linked to, defaults to the current user.
@@ -2436,16 +2452,22 @@ class AuthenticationManager:
         Sessions that are signed in stay signed in: use auth/token/revoke or
         auth/user/disable to end them.
 
+        Users can not remove their own last way to sign in, by the rule of
+        auth/user/identity/unlink. That does not hold for a passkey of another user.
+
         :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
         :param user_id: The user that has the passkey, defaults to the current user.
             Another user requires the users.manage scope.
         :raises InsufficientPermissions: If the caller may not manage other users.
-        :raises InvalidDataError: If the user does not exist or has no such passkey.
+        :raises InvalidDataError: If the user does not exist, has no such passkey, or would lose
+            its own last way to sign in.
         """
         user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
         current_user = get_current_user()
         assert current_user is not None  # the lookup above raises without a user
-        await self.passkeys.delete_passkey(user.user_id, credential_id)
+        await self.passkeys.delete_passkey(
+            user.user_id, credential_id, keep_last=user.user_id == current_user.user_id
+        )
         self.logger.info(
             "Passkey removed from user '%s' by user '%s'", user.username, current_user.username
         )
@@ -2958,7 +2980,10 @@ class AuthenticationManager:
         return [
             provider
             for provider in self.mass.providers
-            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
+            if isinstance(provider, AuthProvider)
+            and provider.available
+            and not provider.unloading
+            and provider.sign_in_method_id not in RESERVED_SIGN_IN_METHOD_IDS
         ]
 
     def _get_auth_provider_by_instance_id(self, instance_id: str) -> AuthProvider | None:
@@ -3668,6 +3693,49 @@ class AuthenticationManager:
         """Return how the client of the current command reaches the server."""
         client = self._get_calling_client()
         return client.auth_transport if client else AuthTransport.DIRECT
+
+    async def _create_session(self, user: User, device_name: str | None) -> dict[str, Any]:
+        """
+        Create the access token of a user who signed in and return the answer for the client.
+
+        :param user: The user.
+        :param device_name: The name for the token, None for a default one.
+        """
+        token = await self.create_token(
+            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
+        )
+        return {
+            "success": True,
+            "access_token": token,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "display_name": user.display_name,
+                "role": user.role,
+                "has_password": user.has_password,
+            },
+        }
+
+    async def _get_throttled_failure(
+        self, limiter: LoginRateLimiter, key: str, action: str
+    ) -> AuthFailure | None:
+        """
+        Return the failure for a client that has to wait after failed attempts, else None.
+
+        :param limiter: The rate limiter that counts the failed attempts.
+        :param key: The rate limit key of the client.
+        :param action: What the client does, for the log.
+        """
+        allowed, remaining_delay = await limiter.check_rate_limit(key)
+        if allowed:
+            return None
+        self.logger.warning(
+            "%s throttled (client=%s). %d seconds remaining.", action, key, remaining_delay
+        )
+        return AuthFailure(
+            f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+            RateLimited.translation_key,
+        )
 
     async def _complete_exchange(
         self, state: str, code: str, code_verifier: str

@@ -1,7 +1,8 @@
-"""The passkeys of users: where they work, how they are added and how they are managed."""
+"""The passkeys of users: where they work, how they are added and used, and their management."""
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import time
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from fido2.server import Fido2Server, reject_cross_origin
 from fido2.utils import websafe_decode, websafe_encode
 from fido2.webauthn import (
     AttestationConveyancePreference,
+    AttestedCredentialData,
+    AuthenticationResponse,
     AuthenticatorTransport,
     PublicKeyCredentialDescriptor,
     PublicKeyCredentialRpEntity,
@@ -23,12 +26,20 @@ from fido2.webauthn import (
     UserVerificationRequirement,
 )
 from music_assistant_models.auth import PasskeyInfo
-from music_assistant_models.errors import InsufficientPermissions, InvalidDataError, RateLimited
+from music_assistant_models.errors import (
+    AuthenticationFailed,
+    InsufficientPermissions,
+    InvalidDataError,
+    RateLimited,
+)
 from yarl import URL
 
 from music_assistant.constants import APP_MA_HOST
 from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
-from music_assistant.controllers.webserver.identities import can_have_identities
+from music_assistant.controllers.webserver.identities import (
+    can_have_identities,
+    user_disabled_error,
+)
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 
@@ -39,7 +50,8 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.webserver.auth import AuthenticationManager
 
-# Seconds a browser prompt may take, and how many may be open at once
+# Seconds a browser prompt may take, and how many may be open at once: anyone can start a
+# sign-in, so those have a limit of their own next to that of the prompts that add a passkey
 CHALLENGE_TTL: Final = 300
 MAX_CHALLENGES: Final = 100
 PASSKEY_NAME_MAX_LENGTH: Final = 64
@@ -68,7 +80,7 @@ _REMOTE_APP: Final = _RelyingParty(APP_MA_HOST.removeprefix("https://"), APP_MA_
 
 
 class PasskeyManager:
-    """Stores the passkeys of users and runs the browser prompts that add them."""
+    """Stores the passkeys of users and runs the browser prompts that add and use them."""
 
     def __init__(self, auth: AuthenticationManager) -> None:
         """
@@ -92,6 +104,34 @@ class PasskeyManager:
         """Return the addresses that passkeys of this server work on right now, as origins."""
         return [relying_party.origin for relying_party in self._get_usable_relying_parties()]
 
+    async def is_sign_in_offered(self, transport: AuthTransport) -> bool:
+        """
+        Return whether any enabled user has a passkey that works over a connection.
+
+        :param transport: How the client reaches the server.
+        """
+        rp_id = self.get_rp_id(transport)
+        return rp_id is not None and bool(
+            await self._auth.database.get_count_from_query(
+                "SELECT 1 FROM webauthn_credentials AS passkey "
+                "JOIN users ON users.user_id = passkey.user_id "
+                "WHERE passkey.rp_id = :rp_id AND users.enabled = 1",
+                {"rp_id": rp_id},
+            )
+        )
+
+    async def get_usable_user_ids(self, user_id: str | None = None) -> set[str]:
+        """
+        Return the IDs of the users who can sign in with a passkey right now.
+
+        :param user_id: Only look at the user with this ID, None for all users.
+        """
+        rows = await self._auth.database.get_rows(
+            "webauthn_credentials", {"user_id": user_id} if user_id else None, limit=0
+        )
+        usable_rp_ids = self._get_usable_rp_ids()
+        return {row["user_id"] for row in rows if row["rp_id"] in usable_rp_ids}
+
     async def start_registration(self, user: User, transport: AuthTransport) -> dict[str, Any]:
         """
         Start adding a passkey to a user.
@@ -105,12 +145,7 @@ class PasskeyManager:
         """
         if not can_have_identities(user):
             raise InsufficientPermissions("This user can not have passkeys")
-        relying_party = self._get_relying_party(transport)
-        if not relying_party:
-            raise InvalidDataError(
-                "Passkeys need an External URL with https and a domain name, or the remote app",
-                translation_key="passkey_requires_public_url",
-            )
+        relying_party = self._require_relying_party(transport)
         rows = await self._auth.database.get_rows(
             "webauthn_credentials", {"user_id": user.user_id, "rp_id": relying_party.rp_id}
         )
@@ -191,6 +226,79 @@ class PasskeyManager:
         self._auth.logger.info("Passkey added to user '%s'", user.username)
         return self._passkey_from_row(row)
 
+    def start_sign_in(self, transport: AuthTransport) -> dict[str, Any]:
+        """
+        Start a sign-in with a passkey of any user.
+
+        Over Remote Access the browser has to sign the challenge that get_remote_challenge
+        returns, not the one in the options.
+
+        :param transport: How the client reaches the server.
+        :return: The challenge_id to finish with, and the options for the browser.
+        :raises InvalidDataError: If passkeys do not work over the connection.
+        :raises RateLimited: If too many browser prompts are open.
+        """
+        relying_party = self._require_relying_party(transport)
+        options, state = _get_fido2_server(relying_party).authenticate_begin(
+            user_verification=UserVerificationRequirement.REQUIRED
+        )
+        if transport is AuthTransport.REMOTE:
+            signed_challenge = get_remote_challenge(
+                websafe_decode(state["challenge"]), self._auth.webserver.remote_access.remote_id
+            )
+            state = {**state, "challenge": websafe_encode(signed_challenge)}
+        challenge_id = self._add_challenge(relying_party, state, None)
+        return {"challenge_id": challenge_id, "options": dict(options)["publicKey"]}
+
+    async def finish_sign_in(self, challenge_id: str, credential: dict[str, Any]) -> User:
+        """
+        Verify what the browser returned and return the user whose passkey signed it.
+
+        Any attempt uses the challenge up.
+
+        :param challenge_id: The challenge_id that start_sign_in returned.
+        :param credential: The answer of the browser, in its JSON form.
+        :raises AuthenticationFailed: If the passkey does not sign a user in.
+        """
+        challenge = self._pop_challenge(challenge_id)
+        if not challenge or challenge.user_id is not None:
+            raise self._refuse_sign_in("its challenge is unknown, used or expired")
+        try:
+            answer = AuthenticationResponse.from_dict(credential)
+        except Exception as err:
+            # malformed input can raise about anything, as at a registration
+            raise self._refuse_sign_in(err) from err
+        row = await self._auth.database.get_row(
+            "webauthn_credentials",
+            {"credential_id": answer.id, "rp_id": challenge.relying_party.rp_id},
+        )
+        if not row:
+            raise self._refuse_sign_in("it is not known for this address")
+        try:
+            # takes well under a millisecond, so it does not need a thread
+            _get_fido2_server(challenge.relying_party).authenticate_complete(
+                challenge.state, [AttestedCredentialData(row["public_key"])], answer
+            )
+        except Exception as err:
+            raise self._refuse_sign_in(err) from err
+        if answer.response.user_handle != row["user_id"].encode():
+            raise self._refuse_sign_in("it does not name the user it belongs to")
+        # an authenticator without a counter, as for passkeys that sync, always returns 0
+        sign_count = answer.response.authenticator_data.counter
+        if (sign_count or row["sign_count"]) and sign_count <= row["sign_count"]:
+            raise self._refuse_sign_in("its signature counter did not go up")
+        user = await self._auth.get_user(row["user_id"], include_disabled=True)
+        if not user:
+            raise self._refuse_sign_in("its user does not exist")
+        if not user.enabled:
+            raise user_disabled_error()
+        await self._auth.database.update(
+            "webauthn_credentials",
+            {"credential_id": row["credential_id"]},
+            {"sign_count": sign_count, "last_used_at": utc().isoformat()},
+        )
+        return user
+
     async def list_passkeys(self, user_id: str) -> list[PasskeyInfo]:
         """
         Return the passkeys of a user, oldest first.
@@ -217,16 +325,22 @@ class PasskeyManager:
             "webauthn_credentials", {"credential_id": credential_id}, {"name": name}
         )
 
-    async def delete_passkey(self, user_id: str, credential_id: str) -> None:
+    async def delete_passkey(self, user_id: str, credential_id: str, *, keep_last: bool) -> None:
         """
         Remove a passkey from a user, so it no longer signs that user in.
 
         :param user_id: The ID of the user that has the passkey.
         :param credential_id: The ID of the passkey.
-        :raises InvalidDataError: If the user has no such passkey.
+        :param keep_last: Refuse to remove the last way the user has to sign in.
+        :raises InvalidDataError: If the user has no such passkey, or it is the last way in.
         """
-        await self._ensure_has_passkey(user_id, credential_id)
-        await self._auth.database.delete("webauthn_credentials", {"credential_id": credential_id})
+        async with self._auth.identities.lock:
+            await self._ensure_has_passkey(user_id, credential_id)
+            if keep_last:
+                await self._auth.identities.ensure_other_way_in(user_id, credential_id)
+            await self._auth.database.delete(
+                "webauthn_credentials", {"credential_id": credential_id}
+            )
 
     def _get_relying_party(self, transport: AuthTransport) -> _RelyingParty | None:
         """
@@ -239,6 +353,21 @@ class PasskeyManager:
         if transport is AuthTransport.DIRECT:
             return self._get_external_relying_party()
         return None
+
+    def _require_relying_party(self, transport: AuthTransport) -> _RelyingParty:
+        """
+        Return the address that passkeys work on over a connection.
+
+        :param transport: How the client reaches the server.
+        :raises InvalidDataError: If passkeys do not work over the connection.
+        """
+        relying_party = self._get_relying_party(transport)
+        if not relying_party:
+            raise InvalidDataError(
+                "Passkeys need an External URL with https and a domain name, or the remote app",
+                translation_key="passkey_requires_public_url",
+            )
+        return relying_party
 
     def _get_external_relying_party(self) -> _RelyingParty | None:
         """Return the address of the External URL, None when passkeys can not work on it."""
@@ -272,12 +401,14 @@ class PasskeyManager:
         :param relying_party: The address the browser is on.
         :param state: What the library needs to verify the answer.
         :param user_id: The ID of the user who adds a passkey, None for a sign-in.
-        :raises RateLimited: If too many challenges are open.
+        :raises RateLimited: If too many challenges of the same kind are open.
         """
         now = time.monotonic()
         for expired in [key for key, one in self._challenges.items() if one.expires_at <= now]:
             del self._challenges[expired]
-        if len(self._challenges) >= MAX_CHALLENGES:
+        is_sign_in = user_id is None
+        same_kind = sum((one.user_id is None) == is_sign_in for one in self._challenges.values())
+        if same_kind >= MAX_CHALLENGES:
             raise RateLimited("Too many passkey prompts are open")
         challenge_id = secrets.token_urlsafe(32)
         self._challenges[challenge_id] = _Challenge(
@@ -295,6 +426,19 @@ class PasskeyManager:
         if challenge is None or challenge.expires_at <= time.monotonic():
             return None
         return challenge
+
+    def _refuse_sign_in(self, reason: object) -> AuthenticationFailed:
+        """
+        Log why a sign-in is refused and return the error, which is the same for every reason.
+
+        :param reason: The reason, for the log.
+        """
+        self._auth.logger.warning("Sign-in with a passkey refused: %s", reason)
+        return AuthenticationFailed(
+            "This passkey does not belong to an account on this server, or it could not be "
+            "verified. Choose another one, or sign in another way.",
+            translation_key="passkey_sign_in_failed",
+        )
 
     async def _ensure_has_passkey(self, user_id: str, credential_id: str) -> None:
         """
@@ -327,6 +471,16 @@ class PasskeyManager:
             created_at=datetime.fromisoformat(row["created_at"]),
             last_used_at=datetime.fromisoformat(last_used_at) if last_used_at else None,
         )
+
+
+def get_remote_challenge(challenge: bytes, remote_id: str) -> bytes:
+    """
+    Return the challenge that a browser signs to sign in over Remote Access.
+
+    :param challenge: The challenge in the options, decoded from base64url.
+    :param remote_id: The Remote ID of the server that the client connected to.
+    """
+    return hashlib.sha256(challenge + remote_id.encode("ascii")).digest()
 
 
 def _get_fido2_server(relying_party: _RelyingParty) -> Fido2Server:
