@@ -181,6 +181,8 @@ def _controller(events: list[EventType]) -> MusicController:
     ctrl._sync_completion_pending = False
     ctrl._track_reconciliation_cursor = (0, 0)
     ctrl._track_reconciliation_rescan_due = False
+    ctrl.audiobooks = Mock()
+    ctrl.playlists = Mock()
     return ctrl
 
 

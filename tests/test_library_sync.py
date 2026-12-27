@@ -1500,6 +1500,8 @@ async def test_provider_sync_suppresses_per_item_events() -> None:
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
     music_ctrl._sync_lock = asyncio.Lock()
+    music_ctrl.audiobooks = Mock()
+    music_ctrl.playlists = Mock()
 
     provider = Mock()
 
