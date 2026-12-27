@@ -4362,7 +4362,6 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             name=db_row["name"],
             sort_name=db_row["sort_name"],
             favorite=parse_optional_bool(db_row["favorite"]),
-            play_count=db_row["play_count"] or 0,
             provider_mappings=provider_mappings,
             available=self._summary_available(provider_mappings),
             metadata=self._parse_summary_metadata(db_row, hidden_sources),
