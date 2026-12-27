@@ -531,6 +531,9 @@ gives the RP ID of the connection as `passkey_rp_id`, so a client can tell wheth
 the page it shows. The host a client says it used plays no part: the browser states the origin of
 the page in its answer, and only the one origin in the table is accepted. All servers share the RP
 ID of the remote app, so the account name in a passkey holds the name of the server.
+`auth/passkey/addresses` lists the origins that passkeys of this server work on right now, whatever
+the connection that asks: that of the External URL when it qualifies, and that of the remote app
+while Remote Access is enabled.
 
 **Adding one.** `auth/passkey/register/options` returns the options for the browser with a
 `challenge_id`, and `auth/passkey/register/verify` takes the answer. A challenge lasts 5 minutes and

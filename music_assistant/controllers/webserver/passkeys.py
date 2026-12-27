@@ -88,6 +88,10 @@ class PasskeyManager:
         relying_party = self._get_relying_party(transport)
         return relying_party.rp_id if relying_party else None
 
+    def get_addresses(self) -> list[str]:
+        """Return the addresses that passkeys of this server work on right now, as origins."""
+        return [relying_party.origin for relying_party in self._get_usable_relying_parties()]
+
     async def start_registration(self, user: User, transport: AuthTransport) -> dict[str, Any]:
         """
         Start adding a passkey to a user.
@@ -246,14 +250,18 @@ class PasskeyManager:
         # the origin leaves the default port out, as a browser does
         return _RelyingParty(host, str(url.origin()))
 
+    def _get_usable_relying_parties(self) -> list[_RelyingParty]:
+        """Return the addresses that a user can sign in on with a passkey right now."""
+        usable = []
+        if external := self._get_external_relying_party():
+            usable.append(external)
+        if self._auth.webserver.remote_access.is_enabled:
+            usable.append(_REMOTE_APP)
+        return usable
+
     def _get_usable_rp_ids(self) -> set[str]:
         """Return the host names that a user can sign in on with a passkey right now."""
-        usable = set()
-        if external := self._get_external_relying_party():
-            usable.add(external.rp_id)
-        if self._auth.webserver.remote_access.is_enabled:
-            usable.add(_REMOTE_APP.rp_id)
-        return usable
+        return {relying_party.rp_id for relying_party in self._get_usable_relying_parties()}
 
     def _add_challenge(
         self, relying_party: _RelyingParty, state: dict[str, Any], user_id: str | None

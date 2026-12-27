@@ -552,6 +552,38 @@ async def test_a_passkey_is_usable_while_the_server_has_its_address(
     remote_access._enabled = False
 
 
+@pytest.mark.parametrize(
+    ("external_url", "remote_access_enabled", "addresses"),
+    [
+        (ORIGIN, True, [ORIGIN, APP_ORIGIN]),
+        ("https://ma.example.com:8443/music", False, ["https://ma.example.com:8443"]),
+        ("http://ma.example.com", True, [APP_ORIGIN]),
+        ("https://192.168.1.10", False, []),
+        (None, False, []),
+    ],
+)
+async def test_the_addresses_that_passkeys_work_on(
+    auth_manager: AuthenticationManager,
+    external_url: str | None,
+    remote_access_enabled: bool,
+    addresses: list[str],
+) -> None:
+    """
+    The External URL and the Remote Access setting decide where passkeys work.
+
+    :param auth_manager: The authentication manager under test.
+    :param external_url: The External URL.
+    :param remote_access_enabled: Whether Remote Access is enabled.
+    :param addresses: The origins that are listed.
+    """
+    _set_external_url(auth_manager, external_url)
+    remote_access = auth_manager.webserver.remote_access
+    remote_access._enabled = remote_access_enabled
+
+    assert await auth_manager.get_passkey_addresses() == addresses
+    remote_access._enabled = False
+
+
 async def test_a_user_manages_its_own_passkeys(auth_manager: AuthenticationManager) -> None:
     """The own passkeys are listed oldest first, renamed and removed."""
     user = await auth_manager.create_user(username="anna")

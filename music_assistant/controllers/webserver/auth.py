@@ -2387,6 +2387,16 @@ class AuthenticationManager:
             raise AuthenticationRequired("Not authenticated")
         return await self.passkeys.finish_registration(user, challenge_id, credential, name)
 
+    @api_command("auth/passkey/addresses")
+    async def get_passkey_addresses(self) -> list[str]:
+        """
+        Get the addresses that passkeys of this server work on right now.
+
+        :return: The origin of the External URL when passkeys work there, and that of the remote
+            app while Remote Access is enabled.
+        """
+        return self.passkeys.get_addresses()
+
     @api_command("auth/passkey/list")
     async def get_passkeys(self, user_id: str | None = None) -> list[PasskeyInfo]:
         """
