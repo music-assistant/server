@@ -1358,9 +1358,9 @@ class ChromecastPlayer(PlayerProtocol):
         # a stereo pair is made of Google's own speakers
         if not self.cast_info.is_audio_group or self.cast_info.is_multichannel_group:
             return plays_flac_as_hls(self.cast_info)
-        # the group asks for every next segment of the stream it plays, also once a speaker of
-        # another brand joined it
-        if self._handed_hls and self._attr_playback_state != PlaybackState.IDLE:
+        # the group asks for every next segment of the stream it was handed, also when a speaker
+        # of another brand is listed since, which can be before it reports that it plays
+        if self._handed_hls:
             return True
         # a group can hold speakers of any brand, and any of them may be the one that fetches
         provider = cast("ChromecastProvider", self.provider)
