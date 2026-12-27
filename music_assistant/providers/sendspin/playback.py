@@ -185,8 +185,9 @@ _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # the server already sent some silence; until then, keep checking.
 _LIVE_TIMING_RESOLVE_US = 2_000_000
 # How much earlier than the players need it a live source has to hand its audio over: what it
-# takes to get to the push stream, with room for a short stall of the server.
-_LIVE_SOURCE_MARGIN_US = 150_000
+# takes to get to the push stream, with room for a stall of the server of about 0.2 seconds:
+# a longer one is heard as a gap, on all players.
+_LIVE_SOURCE_MARGIN_US = 250_000
 # Retain committed history this far behind real-time for late-join backfill.
 # This pre-history also warms up ffmpeg's internal filter buffers so the DSP
 # output has settled by the time the member's channel goes live.
