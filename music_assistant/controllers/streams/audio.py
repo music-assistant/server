@@ -4774,7 +4774,7 @@ class StreamsAudio:
         """Return the loudness of the stereo mix of an item and of its album, in LUFS."""
         loudness, loudness_album = streamdetails.loudness, streamdetails.loudness_album
         channels = arriving_audio_format(streamdetails).channels
-        if channels <= 2:
+        if channels <= 2 or (loudness is None and loudness_album is None):
             return loudness, loudness_album
         get_stored = partial(
             self.mass.streams.audio_analysis.get_audio_analysis,

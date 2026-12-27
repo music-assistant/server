@@ -1086,6 +1086,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             metadata: AudioMetadata | None = None
             for _, by_domain in copies:
                 analysis = AudioAnalysisData()
+                # lowest priority first, so the first-listed domain wins each field,
+                # as in _merged_from_rows
                 for domain in reversed(TRACK_EXPORT_AA_PRIORITY):
                     if (domain_analysis := by_domain.get(domain)) is not None:
                         analysis.update(domain_analysis)
@@ -1112,12 +1114,14 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         ):
             loudness = None
             for mapping, by_domain in copies:
-                provided, measured = (
-                    analysis.loudness_integrated if (analysis := by_domain.get(domain)) else None
-                    for domain in LOUDNESS_PROVIDER_PRIORITY
+                provided = by_domain.get(PROVIDER_LOUDNESS_DOMAIN)
+                measured = by_domain.get(LOUDNESS_ANALYSIS_DOMAIN)
+                loudness = stereo_mix_loudness(
+                    provided.loudness_integrated if provided else None,
+                    measured.loudness_integrated if measured else None,
+                    mapping.audio_format.channels,
                 )
-                channels = mapping.audio_format.channels
-                if (loudness := stereo_mix_loudness(provided, measured, channels)) is not None:
+                if loudness is not None:
                     break
             track_loudness.append((loudness, track.duration))
         return album_loudness_from_tracks(track_loudness)
