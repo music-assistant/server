@@ -620,13 +620,18 @@ class WebserverController(CoreController):
         """
         Disconnect all WebSocket clients that authenticated with the given token.
 
+        The Sendspin connections forwarded for that token are closed as well.
+
         :param token_id: Id of the token that is no longer valid.
         """
         self._disconnect_websockets(lambda client: client.token_id == token_id, "token revocation")
+        self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.token_id == token_id)
 
     def disconnect_websockets_for_user(self, user_id: str) -> None:
         """
         Disconnect all WebSocket clients of the given user, and drop its provider page addresses.
+
+        The Sendspin connections forwarded for that user are closed as well.
 
         Call this whenever the access of the user changes, so that nothing it opened before goes
         on with the access it had.
@@ -640,6 +645,7 @@ class WebserverController(CoreController):
             ),
             "user action",
         )
+        self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.user_id == user_id)
         self.provider_pages.drop_user(user_id)
 
     def update_active_user(self, user: User) -> None:
@@ -670,22 +676,30 @@ class WebserverController(CoreController):
     def forwarded_sendspin_connection(
         self,
         forwarded_ws: ClientWebSocketResponse,
-        is_own_api_connection: Callable[[WebsocketClientHandler], bool],
+        is_own_api_connection: Callable[[WebsocketClientHandler], bool] | None = None,
+        *,
+        user_id: str | None = None,
+        token_id: str | None = None,
     ) -> Iterator[None]:
         """
         Hold this while a browser or app player is forwarded to the internal Sendspin server.
 
         The player that connects over the forwarded connection is bound to the API connections
         of the same browser or app, which gives their user access to that player without
-        modifying the user's player filter.
+        modifying the user's player filter. The connection is closed together with the API
+        connections of the user or token it is forwarded for.
 
         :param forwarded_ws: The webserver's own connection to the internal Sendspin server.
-        :param is_own_api_connection: Returns True for an API connection of that browser or app.
+        :param is_own_api_connection: Returns True for an API connection of that browser or app,
+            or None to bind the player to no API connection.
+        :param user_id: Id of the user the connection is forwarded for, None when its session
+            closes the connection itself.
+        :param token_id: Id of the token the connection was authenticated with, if any.
         """
         # the Sendspin server sees the connection come in from the address it was dialed from
         dialed_from = _socket_address(forwarded_ws.get_extra_info("sockname"))
         self._forwarded_sendspin_connections[dialed_from] = _ForwardedSendspinConnection(
-            is_own_api_connection
+            forwarded_ws, is_own_api_connection, user_id, token_id
         )
         try:
             yield
@@ -710,6 +724,8 @@ class WebserverController(CoreController):
         if forwarded is None:
             return
         forwarded.player_id = player_id
+        if forwarded.is_own_api_connection is None:
+            return
         for client in list(self.clients):
             if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(player_id)
@@ -723,7 +739,9 @@ class WebserverController(CoreController):
         :param client: The API connection that signed in.
         """
         for forwarded in self._forwarded_sendspin_connections.values():
-            if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
+            if forwarded.player_id is None or forwarded.is_own_api_connection is None:
+                continue
+            if forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
@@ -1707,6 +1725,23 @@ class WebserverController(CoreController):
             )
             client.cancel()
 
+    def _close_forwarded_sendspin_connections(
+        self, predicate: Callable[[_ForwardedSendspinConnection], bool]
+    ) -> None:
+        """
+        Close every forwarded Sendspin connection the given predicate selects.
+
+        :param predicate: Returns True for each connection that must be closed.
+        """
+        for forwarded in self._forwarded_sendspin_connections.values():
+            if not predicate(forwarded):
+                continue
+            self.logger.debug(
+                "Closing the forwarded Sendspin connection of player %s", forwarded.player_id
+            )
+            # whoever forwards the connection closes the client's side once this side ends
+            self.mass.create_task(forwarded.forwarded_ws.close())
+
 
 def _error_status(error: MusicAssistantError) -> int:
     """
@@ -1769,8 +1804,13 @@ def _url_origin(url: str) -> str:
 class _ForwardedSendspinConnection:
     """A Sendspin connection this webserver forwards for a browser or app player."""
 
-    # tells whether an API connection belongs to that browser or app
-    is_own_api_connection: Callable[[WebsocketClientHandler], bool]
+    # the webserver's own connection to the Sendspin server
+    forwarded_ws: ClientWebSocketResponse
+    # tells whether an API connection belongs to that browser or app, None to bind to none
+    is_own_api_connection: Callable[[WebsocketClientHandler], bool] | None
+    # the user and token the connection was authenticated with
+    user_id: str | None
+    token_id: str | None
     # the player that connected over it
     player_id: str | None = None
 

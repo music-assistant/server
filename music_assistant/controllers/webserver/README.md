@@ -97,9 +97,10 @@ is a household member: it always holds the read scopes of a guest plus player an
 control, and the scopes its granted scopes are of no use without. The scopes that reach
 into accounts, the private things of other members or the server itself (`users.manage`,
 `users.impersonate`, `library.manage`, `config.providers.write`, `config.core.write` and
-`system.manage`) stay with the builtin admin role. The live sessions of a user are closed
-when its role, or the scopes of its custom role, change, so its clients reconnect with the
-new scopes. The last enabled admin can not lose the admin role, be disabled or be deleted.
+`system.manage`) stay with the builtin admin role. The live sessions of a user, and the
+Sendspin connections forwarded for it, are closed when its role, or the scopes of its custom
+role, change, so its clients reconnect with the new scopes. The last enabled admin can not
+lose the admin role, be disabled or be deleted.
 
 ### 3. RemoteAccessManager ([remote_access/](remote_access/))
 
@@ -509,6 +510,12 @@ webserver binds the player to the API connections of the same browser or app:
 
 The binding follows the connection a player came in over, so a client that connects to the
 Sendspin server directly is bound to nothing.
+
+A connection forwarded over `/sendspin` is also on record with the user it signed in as, and
+with its access token when it has one. It is closed together with the API connections of that
+user or token, after which the player reconnects and is forwarded with the access its user has
+then. Over remote access the record holds neither: a session ends together with its API
+connection, and its Sendspin connection with it.
 
 ## Security Considerations
 
