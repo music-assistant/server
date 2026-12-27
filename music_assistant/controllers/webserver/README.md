@@ -117,11 +117,11 @@ Manages WebRTC-based remote access for external connectivity:
 **Architecture:**
 - **Signaling Server**: Cloud-based WebSocket server for WebRTC signaling (hosted at `wss://signaling.music-assistant.io/ws`)
 - **WebRTC Gateway**: Local component that bridges WebRTC data channels to the WebSocket API
-- **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
+- **Remote ID**: Unique identifier (26 letters and digits) for connecting to specific instances
 
 **How it works:**
 1. Remote access can be enabled regardless of Home Assistant Link subscription
-2. A unique Remote ID is generated and stored in config
+2. A unique Remote ID is derived from the WebRTC certificate of the instance
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
 5. Data channel messages are bridged to/from the local WebSocket API
@@ -508,7 +508,8 @@ not hold, because the provider is gone, the administrator was disabled or unlink
 External URL that its passkey works on changed, passwords work for every user, and the log says so
 once. As soon as the rule holds again, they no longer do.
 The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
-also work during a start until the auth providers have loaded.
+also work during a start until the auth providers have loaded, unless a passkey of an
+administrator makes the rule hold.
 
 The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
 and Ingress work as always, and a password can still be set and changed.
@@ -521,7 +522,7 @@ are two rows in the `settings` table; without them the defaults hold.
 ### Passkeys
 
 Users add passkeys (WebAuthn credentials) to their own account. Guests and service accounts can
-not have one, by the same rule as for identities. The `fido2` library makes the options for the
+not add one, by the same rule as for identities. The `fido2` library makes the options for the
 browser and verifies what it returns; the server keeps the state in between.
 
 **Where a passkey works.** A passkey belongs to one host name, its RP ID, and a browser only offers
@@ -566,7 +567,8 @@ the RP ID, and the answer tells which one was used and whose it is. It signs the
 
 Any other refusal gets the same error (`passkey_sign_in_failed`); the log has the reason. A
 successful sign-in stores the counter and the time, and answers like `auth/login`. Failed ones are
-throttled per connection. The sign-in policy does not limit passkeys, as it is about passwords.
+throttled per connection: a client that has to wait gets `rate_limited`, and its challenge stays
+usable. The sign-in policy does not limit passkeys, as it is about passwords.
 
 **The challenge over Remote Access.** All servers share the origin of the remote app, so there an
 answer is tied to one server by its challenge. For a sign-in the client does not pass the challenge
@@ -592,7 +594,9 @@ change of the External URL keeps the passkeys of the former host, which work aga
 back. Users can not remove their own last way in, by the rule for
 [unlinking an identity](#the-user-of-a-sign-in-at-an-identity-provider). Disabling a user keeps its
 passkeys, deleting the user removes them. A user who becomes a guest or service account keeps them
-as well, like its linked identities.
+as well, like its linked identities. An added or removed passkey sends
+`AUTH_SIGNIN_METHODS_UPDATED`, as it can change the methods on the login page and what the
+sign-in policy allows.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -654,16 +658,16 @@ Remote access enables users to connect to their Music Assistant instance from an
 - Handles multiple concurrent sessions
 
 **Remote ID**:
-- Format: `MA-XXXX-XXXX` (e.g., `MA-K7G3-P2M4`)
+- Format: 26 uppercase letters and digits (e.g., `KDMFRYEYL3GH6YCBRKXQZRNLLA`)
 - Uniquely identifies a Music Assistant instance
-- Generated once and stored in controller config
+- Derived from the WebRTC certificate, which is made once and kept in the storage folder
 - Used by remote clients to connect to specific instance
 
 ### Connection Flow
 
 1. **Initialization**:
    - Remote access is enabled by user in settings
-   - Remote ID generated/retrieved from config
+   - Remote ID derived from the WebRTC certificate
    - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
@@ -798,7 +802,7 @@ Returns remote access status:
   "enabled": true,
   "running": true,
   "connected": true,
-  "remote_id": "MA-K7G3-P2M4",
+  "remote_id": "KDMFRYEYL3GH6YCBRKXQZRNLLA",
   "using_ha_cloud": false,
   "signaling_url": "wss://signaling.music-assistant.io/ws"
 }

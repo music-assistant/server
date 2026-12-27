@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fido2.utils import websafe_decode, websafe_encode
 from music_assistant_models.auth import AuthProviderType, SignInMethod, User, UserRole
+from music_assistant_models.enums import EventType
 from music_assistant_models.errors import AuthenticationFailed, InvalidDataError, RateLimited
 
 from music_assistant.controllers.webserver import passkeys
@@ -667,21 +668,67 @@ async def test_a_lasting_password_is_another_way_in(auth_manager: Authentication
     admin = await auth_manager.create_user_with_api("admin", PASSWORD, role=UserRole.ADMIN)
     user = await auth_manager.create_user_with_api("anna", PASSWORD)
     await _add_passkey(auth_manager, admin)
-    first, second = [
-        websafe_encode((await _add_passkey(auth_manager, user)).credential_id) for _ in range(2)
-    ]
     set_current_user(user)
-    await auth_manager.delete_passkey(first)
-    await auth_manager.update_policy(False, None)
+    only = websafe_encode((await _add_passkey(auth_manager, user)).credential_id)
+    await auth_manager.delete_passkey(only)
+    assert await auth_manager.get_passkeys() == []
 
+    only = websafe_encode((await _add_passkey(auth_manager, user)).credential_id)
+    await auth_manager.update_policy(False, None)
     with pytest.raises(InvalidDataError) as excinfo:
-        await auth_manager.delete_passkey(second)
+        await auth_manager.delete_passkey(only)
     assert excinfo.value.translation_key == "last_sign_in_method"
 
     # an administrator may remove the last one of another user
     set_current_user(admin)
-    await auth_manager.delete_passkey(second, user.user_id)
+    await auth_manager.delete_passkey(only, user.user_id)
     assert await auth_manager.get_passkeys(user.user_id) == []
+
+
+@pytest.mark.parametrize("role", [UserRole.GUEST, UserRole.SERVICE])
+async def test_a_role_change_keeps_the_passkey(
+    auth_manager: AuthenticationManager, role: UserRole
+) -> None:
+    """
+    A user who gets a role that can not add a passkey still signs in with the one it has.
+
+    :param role: The new role of the user.
+    """
+    admin = await auth_manager.create_user(username="admin", role=UserRole.ADMIN)
+    user = await auth_manager.create_user(username="anna")
+    authenticator = await _add_passkey(auth_manager, user)
+
+    assert await auth_manager.update_user_role(user.user_id, role, admin)
+
+    started = auth_manager.passkeys.start_sign_in(AuthTransport.DIRECT)
+    credential = authenticator.get(started["options"], ORIGIN)
+    signed_in = await auth_manager.passkeys.finish_sign_in(started["challenge_id"], credential)
+    assert (signed_in.user_id, signed_in.role) == (user.user_id, role)
+
+
+async def test_an_added_or_removed_passkey_tells_the_clients(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The event of the sign-in methods fires for both, not for a rename or a refusal."""
+    events: list[Any] = []
+    auth_manager.mass.subscribe(events.append, EventType.AUTH_SIGNIN_METHODS_UPDATED)
+    user = await auth_manager.create_user_with_api("anna", PASSWORD)
+    set_current_user(user)
+
+    passkey_id = websafe_encode((await _add_passkey(auth_manager, user)).credential_id)
+    # an event reaches its listeners in the next round of the loop
+    await asyncio.sleep(0)
+    assert len(events) == 1
+
+    await auth_manager.rename_passkey(passkey_id, "Phone")
+    with pytest.raises(InvalidDataError):
+        await auth_manager.delete_passkey("unknown")
+    await asyncio.sleep(0)
+    assert len(events) == 1
+
+    await auth_manager.delete_passkey(passkey_id)
+    await asyncio.sleep(0)
+    assert len(events) == 2
 
 
 async def test_removing_a_passkey_and_an_identity_at_once_leaves_a_way_in(

@@ -1665,7 +1665,8 @@ class AuthenticationManager:
         """
         Sign in with the answer of the browser to auth/passkey/login/options.
 
-        A challenge_id can be used once: after a failed attempt a new one is needed.
+        A challenge_id can be used once: after a refused passkey a new one is needed. An answer
+        that says to wait (rate_limited) leaves it usable.
 
         :param challenge_id: The challenge_id of auth/passkey/login/options.
         :param credential: The credential the browser returned (AuthenticationResponseJSON).
@@ -2372,7 +2373,7 @@ class AuthenticationManager:
 
         :return: The challenge_id for auth/passkey/register/verify, which takes the answer within
             5 minutes, and the options for the browser (PublicKeyCredentialCreationOptionsJSON).
-        :raises InsufficientPermissions: If the user can not have passkeys, such as a guest.
+        :raises InsufficientPermissions: If the user can not add a passkey, such as a guest.
         :raises InvalidDataError: If passkeys do not work over this connection.
         :raises RateLimited: If too many passkey prompts are open.
         """

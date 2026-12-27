@@ -26,6 +26,7 @@ from fido2.webauthn import (
     UserVerificationRequirement,
 )
 from music_assistant_models.auth import PasskeyInfo
+from music_assistant_models.enums import EventType
 from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
@@ -139,12 +140,12 @@ class PasskeyManager:
         :param user: The user.
         :param transport: How the client of the user reaches the server.
         :return: The challenge_id to finish with, and the options for the browser.
-        :raises InsufficientPermissions: If the user can not have passkeys.
+        :raises InsufficientPermissions: If the user can not add a passkey.
         :raises InvalidDataError: If passkeys do not work over the connection.
         :raises RateLimited: If too many browser prompts are open.
         """
         if not can_have_identities(user):
-            raise InsufficientPermissions("This user can not have passkeys")
+            raise InsufficientPermissions("This user can not add a passkey")
         relying_party = self._require_relying_party(transport)
         rows = await self._auth.database.get_rows(
             "webauthn_credentials", {"user_id": user.user_id, "rp_id": relying_party.rp_id}
@@ -224,6 +225,7 @@ class PasskeyManager:
             )
             raise _registration_failed_error() from err
         self._auth.logger.info("Passkey added to user '%s'", user.username)
+        self._signal_sign_in_methods_updated()
         return self._passkey_from_row(row)
 
     def start_sign_in(self, transport: AuthTransport) -> dict[str, Any]:
@@ -341,6 +343,11 @@ class PasskeyManager:
             await self._auth.database.delete(
                 "webauthn_credentials", {"credential_id": credential_id}
             )
+        self._signal_sign_in_methods_updated()
+
+    def _signal_sign_in_methods_updated(self) -> None:
+        """Tell the clients that a passkey may have changed the ways to sign in."""
+        self._auth.mass.signal_event(EventType.AUTH_SIGNIN_METHODS_UPDATED)
 
     def _get_relying_party(self, transport: AuthTransport) -> _RelyingParty | None:
         """
