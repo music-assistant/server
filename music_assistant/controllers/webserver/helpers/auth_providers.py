@@ -588,6 +588,18 @@ class BuiltinLoginProvider(LoginProvider):
                 translation_key="user_account_disabled",
             )
 
+        # Check if the sign-in policy lets this user in with a password
+        if (
+            user.role != UserRole.ADMIN
+            and not await self.auth_manager.policy.is_password_login_enabled()
+        ):
+            await self._rate_limiter.record_failed_attempt(username)
+            return AuthResult(
+                success=False,
+                error="Signing in with a password is disabled",
+                translation_key="password_login_disabled",
+            )
+
         # Successful login - clear any failed attempts
         await self._rate_limiter.clear_attempts(username)
         return AuthResult(success=True, user=user)
