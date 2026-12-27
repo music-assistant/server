@@ -91,6 +91,14 @@ async def test_refuses_wrong_media_types(
     assert response.status == status
 
 
+async def test_client_disconnects_before_its_request_is_complete(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """A client that goes away while its request is read does not raise an error."""
+    response = await _post(mass, _rpc("ping"), admin_token, connection_lost=True)
+    assert response.status == 400
+
+
 async def test_notification_and_batch(mass: MusicAssistant, admin_token: str) -> None:
     """A notification is accepted without a body, a batch is refused."""
     notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -654,6 +662,7 @@ async def _post(
     headers: dict[str, str] | None = None,
     peer: str = LAN_IP,
     ingress: bool = False,
+    connection_lost: bool = False,
 ) -> web.Response:
     """
     Send a message to the MCP endpoint and return the response.
@@ -664,6 +673,7 @@ async def _post(
     :param headers: Extra headers, which replace the default ones.
     :param peer: The address the request comes from.
     :param ingress: Whether the request arrives on the internal (ingress) site.
+    :param connection_lost: Whether the client disconnects before its message is complete.
     """
     all_headers = dict(JSON_HEADERS)
     if token:
@@ -679,7 +689,10 @@ async def _post(
     transport.get_extra_info.side_effect = extra_info.get
     payload = StreamReader(MagicMock(), 2**16, loop=asyncio.get_running_loop())
     payload.feed_data(json_dumps(message).encode())
-    payload.feed_eof()
+    if connection_lost:
+        payload.set_exception(ConnectionResetError("Connection lost"))
+    else:
+        payload.feed_eof()
     request = make_mocked_request(
         "POST", "/mcp", headers=all_headers, app=app, transport=transport, payload=payload
     )
