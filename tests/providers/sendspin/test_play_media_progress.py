@@ -54,7 +54,10 @@ def _player(
     player.update_state = Mock(side_effect=_update_state)  # type: ignore[method-assign,misc]
     player.send_current_media_metadata = AsyncMock()  # type: ignore[method-assign]
     create_task = Mock(side_effect=lambda coro, **_kwargs: coro.close())
-    player.mass = Mock(create_task=create_task)
+    # a queue controller without a record of the queue, which then plays no flow stream
+    player.mass = Mock(
+        create_task=create_task, player_queues=Mock(queue_data_or_none=Mock(return_value=None))
+    )
     return player, create_task, player.send_current_media_metadata, session
 
 

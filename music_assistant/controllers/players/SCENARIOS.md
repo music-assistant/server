@@ -1638,6 +1638,22 @@ whose music service is still looking it up at the clear does not go to Den at al
   - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
   - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
 
+### BUSY-21 · A Next or a seek on a flow stream knows which track of the stream played
+
+Den plays the first of four tracks of its queue as one flow stream, which has moved on to the
+second track. The user presses Next, or seeks in the second track. The queue starts its stream
+anew, with the third track or with the second one from the position of the seek, and while it has
+Den play that stream it still knows that the stream before played the second track. A Sendspin
+speaker that fades the music out on a skip tells the two apart by that: it fades out for the Next
+and for a skip back to the track the stream started with, and cuts the music for the seek.
+
+- End-to-end: **possible with** a Sendspin player that plays its queue as one stream, and a
+  recording of its audio to tell a fade from a cut.
+- Proven by:
+  - `test_commands.py::test_a_next_or_a_seek_on_a_flow_stream_knows_the_track_of_it_that_played`
+  - `tests/providers/sendspin/test_skip_fade.py::test_a_flow_stream_skips_from_the_item_it_plays_now`
+  - `tests/providers/sendspin/test_skip_fade.py::test_a_new_flow_stream_plays_the_item_it_started_with_until_the_queue_places_it`
+
 ## What a stopped player keeps for a moment
 
 A player that stops still names what it played for a moment, so a playback that is replaced, and

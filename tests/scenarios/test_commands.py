@@ -26,6 +26,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.media_items import Playlist
 from music_assistant_models.player import PlayerMedia, PlayerSource
+from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import ATTR_PLAY_ACTION_IN_PROGRESS, DEFAULT_POWER_ON_STARTUP_TIME
 from music_assistant.controllers.players.power import EXTERNAL_POWER_OFF_STOP_DELAY
@@ -1638,3 +1639,50 @@ async def test_a_clear_while_a_track_still_loads_starts_nothing(
     assert (queue.items, queue.current_index, queue.current_item) == (0, None, None)
     assert _plays(scenario, den_id) == (PlaybackState.IDLE, [])
     assert "play_media" not in _names(den)
+
+
+@pytest.mark.parametrize(("command", "index"), [("next", 2), ("seek", 1)])
+async def test_a_next_or_a_seek_on_a_flow_stream_knows_the_track_of_it_that_played(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, command: str, index: int
+) -> None:
+    """
+    When the queue has its speaker play another track, it still knows the track of the stream.
+
+    Den plays the first of four tracks as one flow stream, which has moved on to the second track.
+    The Next shows the third track at once, and the queue starts its stream anew for the Next and
+    the seek, which takes 3 s for the music service; while it has Den play the new stream, it
+    still has the old one in the second track.
+
+    :param command: What the user does.
+    :param index: The index of the track Den plays then.
+    """
+    den, den_id, _shown = await _four_tracks(scenario)
+    queues = scenario.mass.player_queues
+    queue_data = queues.queue_data(queues.queue_id_for(den_id))
+    first, second = (item.queue_item_id for item in queues.items(den_id)[:2])
+    queue_data.queue.flow_mode = True
+    queue_data.flow_mode_stream_log = [
+        PlayLogEntry(first, seconds_streamed=20),
+        PlayLogEntry(second),
+    ]
+    await scenario.report(den, elapsed_time=25, elapsed_time_last_updated=scenario.wall_time())
+    await scenario.advance(1)
+    assert queue_data.queue.current_index == 1
+    played: list[str | None] = []
+    play_media = FakeProtocol.play_media
+
+    async def _play_media(media: PlayerMedia) -> None:
+        entry = queue_data.flow_log_entry_playing
+        played.append(entry.queue_item_id if entry is not None else None)
+        await play_media(den, media)
+
+    den.play_media = _play_media  # type: ignore[method-assign]
+    _slow_lookups(scenario, monkeypatch, 3)
+    players = scenario.mass.players
+    await scenario.command(
+        players.cmd_next_track(den_id) if command == "next" else players.cmd_seek(den_id, 10)
+    )
+    await scenario.advance(4)
+
+    assert _started(scenario, den, den_id) == [index]
+    assert played == [second]

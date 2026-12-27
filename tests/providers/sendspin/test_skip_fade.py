@@ -21,6 +21,7 @@ from aiosendspin.server.roles import MetadataGroupRole
 from aiosendspin.server.roles.metadata.state import Metadata
 from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
+from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.providers.sendspin.pause_fade import SKIP_FADE_S, PauseFade
 from music_assistant.providers.sendspin.playback import SendspinPlaybackSession
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from aiosendspin.server import SendspinGroup
+
+    from music_assistant.providers.sendspin.player import SendspinPlayer
 
 FADE_FRAMES = int(SAMPLE_RATE * SKIP_FADE_S)
 FADE_US = int(SKIP_FADE_S * 1_000_000)
@@ -107,6 +110,17 @@ def _next_push_stream(harness: _MixHarness, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(push_stream, "stop", MagicMock(wraps=push_stream.stop))
     monkeypatch.setattr(harness.session, "_create_push_stream", MagicMock(return_value=push_stream))
     return push_stream
+
+
+def _flow_queue(player: SendspinPlayer, entry: PlayLogEntry | None) -> SimpleNamespace:
+    """
+    Let the queue of the player play as one flow stream, and return its record.
+
+    :param entry: The entry of the log of the stream the queue last found its position in.
+    """
+    queue_data = SimpleNamespace(flow_log_entry_playing=entry)
+    cast("MagicMock", player.mass.player_queues.queue_data_or_none).return_value = queue_data
+    return queue_data
 
 
 async def test_skip_fades_out_and_cuts_the_stream_in_the_silence_after_the_fade(
@@ -474,3 +488,73 @@ async def test_only_a_skip_to_another_item_of_the_queue_fades(
 
     session.cancel.assert_awaited_once_with("new media requested", keep_stream=True, fade_out=fades)
     session.start.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("item", "fades"),
+    [
+        # a seek, or a previous that starts the item over
+        (2, False),
+        # back to the item the stream started with
+        (1, True),
+        (3, True),
+    ],
+)
+async def test_a_flow_stream_skips_from_the_item_it_plays_now(item: int, *, fades: bool) -> None:
+    """
+    On a flow stream, the player fades out for another item than the one the stream plays now.
+
+    The stream started with the first item of the queue, and the queue found its position in the
+    second item since.
+
+    :param item: The item of the queue that is to play.
+    :param fades: Whether the player fades out.
+    """
+    player, _create_task, _send_metadata, session = _player(
+        media_before=_media(1), media_after=_media(item)
+    )
+    queue_data = _flow_queue(player, PlayLogEntry("item-0"))
+    await _play_media(player, _media(1), synced_to=None)
+    queue_data.flow_log_entry_playing = PlayLogEntry("item-2")
+    session.cancel.reset_mock()
+
+    await _play_media(player, _media(item), synced_to=None)
+
+    session.cancel.assert_awaited_once_with("new media requested", keep_stream=True, fade_out=fades)
+
+
+@pytest.mark.parametrize("entry_found", ["none yet", "no entry"])
+@pytest.mark.parametrize(
+    ("item", "fades"),
+    [
+        # a seek, or a previous that starts the item over
+        (2, False),
+        (1, True),
+    ],
+)
+async def test_a_new_flow_stream_plays_the_item_it_started_with_until_the_queue_places_it(
+    item: int, entry_found: str, *, fades: bool
+) -> None:
+    """
+    Until the queue finds the position of a new flow stream in its log, it plays its first item.
+
+    The stream started with the second item of the queue, while the queue still had the position
+    of the stream before in the first item.
+
+    :param item: The item of the queue that is to play.
+    :param entry_found: What the queue found the position of the new stream in: no new entry
+        yet, or no entry, as before the stream logged its first item.
+    :param fades: Whether the player fades out.
+    """
+    player, _create_task, _send_metadata, session = _player(
+        media_before=_media(2), media_after=_media(item)
+    )
+    queue_data = _flow_queue(player, PlayLogEntry("item-1"))
+    await _play_media(player, _media(2), synced_to=None)
+    if entry_found == "no entry":
+        queue_data.flow_log_entry_playing = None
+    session.cancel.reset_mock()
+
+    await _play_media(player, _media(item), synced_to=None)
+
+    session.cancel.assert_awaited_once_with("new media requested", keep_stream=True, fade_out=fades)
