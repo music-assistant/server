@@ -508,7 +508,8 @@ class PlayerControl(SessionBase):
             # what the session resumes itself is no playback of someone else
             self._expected = Expected.STOPPING
             try:
-                with lost_command_as_error():
+                # resumed by the server itself, so it takes no other player's stream
+                with lost_command_as_error(), self.mass.players.without_member_power_on():
                     if self._resume is not None:
                         await self.mass.player_queues.play_index(*self._resume)
                         self._resumed = True

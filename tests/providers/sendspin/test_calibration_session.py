@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.player import OutputProtocol
 
+from music_assistant.controllers.players.power import PowerMixin
 from music_assistant.providers.sendspin.calibration_session import (
     CalibrationSession,
     CalibrationSessionState,
@@ -428,6 +430,31 @@ async def test_stop_restarts_a_group_that_cannot_take_members_back() -> None:
 
     mass.players.cmd_set_members.assert_not_awaited()
     mass.players.cmd_play.assert_awaited_once_with("group")
+
+
+@pytest.mark.parametrize("resumed", ["group", "player"])
+async def test_the_restore_resumes_as_playback_the_server_continues(resumed: str) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    if resumed == "group":
+        mass = _make_mass(
+            _make_player("a", active_group="group", playback_state=PlaybackState.PLAYING),
+            _make_player("group", supported_features=set(), type=PlayerType.GROUP),
+        )
+        resume = mass.players.cmd_play
+    else:
+        mass = _make_mass(
+            _make_player("a", playback_state=PlaybackState.PLAYING, active_source="a_queue")
+        )
+        resume = mass.players.cmd_resume
+    mass.players.without_member_power_on = partial(PowerMixin.without_member_power_on, mass.players)
+    mass.players.continues_playback = partial(PowerMixin.continues_playback, mass.players)
+    continued: list[bool] = []
+    resume.side_effect = lambda *_args: continued.append(mass.players.continues_playback())
+    session = await _start(mass, ["a"], force=True)
+
+    await session.stop()
+
+    assert continued == [True]
 
 
 async def test_stop_powers_a_player_back_off() -> None:

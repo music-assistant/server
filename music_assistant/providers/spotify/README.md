@@ -200,7 +200,9 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. A start on *another player* while a run plays is refused at once with
   `ProviderStreamHeldError`, naming the player that holds Spotify: the run delivers at
-  playback pace, so nothing would free the slot within the wait budget anyway. The slot
+  playback pace, so nothing would free the slot within the wait budget anyway. With the
+  account's take-over setting on, a start for a user stops that player instead (see the
+  stream slots in `controllers/player_queues/README.md`). The slot
   frees the moment an item's audio has *fully arrived* — the buffer's fill closes the
   provider stream at EOF, which tears the run down, and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus

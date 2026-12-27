@@ -1253,7 +1253,9 @@ class AnnouncementsMixin(_PlayerControllerBase):
                         player.name,
                         restore_point.group.name,
                     )
-                    await self.cmd_play(restore_point.group.player_id)
+                    # restarted by the server itself, so it takes no other player's stream
+                    with self.without_member_power_on():
+                        await self.cmd_play(restore_point.group.player_id)
             else:
                 if restore_point.members:
                     # grouped back before the resume below, so the group plays on as a whole
@@ -1267,9 +1269,11 @@ class AnnouncementsMixin(_PlayerControllerBase):
                     if restore_point.source_session_id:
                         await self._restore_live_source(player, restore_point.source_session_id)
                         return
-                    await self._handle_cmd_resume(
-                        player.player_id, restore_point.source, restore_point.media
-                    )
+                    # resumed by the server itself, so it takes no other player's stream
+                    with self.without_member_power_on():
+                        await self._handle_cmd_resume(
+                            player.player_id, restore_point.source, restore_point.media
+                        )
         except Exception as err:  # noqa: BLE001 - see the comment below
             # deliberately broad: set_members is a raw provider call that is not wrapped
             # into a MusicAssistantError, so it can surface anything its client library

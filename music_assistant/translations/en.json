@@ -301,6 +301,8 @@
   "common.config_entries.suffix_version.label": "Suffix version to track names",
   "common.config_entries.sync_adjust.description": "If this player is playing audio synced with other players and you always hear the audio too early or late on this player, you can shift the audio a bit. \nPositive values make this player play earlier; negative values make it play later. \nExample: enter the extra delay of an amplifier or TV connected to this player, in milliseconds, so it plays that much earlier.",
   "common.config_entries.sync_adjust.label": "Audio synchronization delay correction",
+  "common.config_entries.take_over_playback.description": "When this account already plays on another player, starting playback on a player stops that other player. With this off, the Music Assistant apps ask first, and other ways to start playback (Home Assistant, voice, the buttons of a player) are refused. A player you may not control is never stopped.",
+  "common.config_entries.take_over_playback.label": "Take over from another player",
   "common.config_entries.troubleshoot_problem.label": "What do you notice?",
   "common.config_entries.troubleshoot_problem.option_descriptions.describe": "Describe the problem in your own words, and your AI engine looks into it.",
   "common.config_entries.troubleshoot_problem.option_descriptions.dropouts": "The music skips, has gaps or stops by itself while a track plays.",

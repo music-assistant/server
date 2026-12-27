@@ -2296,7 +2296,9 @@ class SonosPlayer(PlayerProtocol):
             return
         # a radio stream cannot be started part way in
         position = 0 if item.media_type == MediaType.RADIO else int(queue.resume_pos)
-        await self.mass.player_queues.play_index(target_queue_id, item.queue_item_id, position)
+        # resumed by the server itself, so it takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            await self.mass.player_queues.play_index(target_queue_id, item.queue_item_id, position)
 
     async def _wait_for_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, own_queue: bool
