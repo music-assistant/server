@@ -11,7 +11,11 @@ from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType, ProviderType
 from music_assistant_models.media_items import Audiobook, ProviderMapping
 
-from music_assistant.constants import CONF_LOG_LEVEL, DB_TABLE_MEDIA_PROGRESS
+from music_assistant.constants import (
+    CONF_LOG_LEVEL,
+    DB_TABLE_MEDIA_PROGRESS,
+    DB_TABLE_PLAY_HISTORY,
+)
 from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
 from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
@@ -276,6 +280,50 @@ async def test_library_sync_stamps_the_providers_time(
         assert abs(row["timestamp"] - utc_timestamp()) < 60
     else:
         assert row["timestamp"] == expected_timestamp
+
+
+@pytest.mark.parametrize(
+    ("started", "finished_at", "expected_plays"),
+    [(True, NEW, [NEW.timestamp()]), (True, None, []), (False, NEW, [])],
+)
+async def test_library_sync_counts_a_started_book_finished_elsewhere(
+    music_mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+    finished_at: datetime | None,
+    expected_plays: list[float],
+) -> None:
+    """A started book the sync finds finished is one play, if the provider says when."""
+    owner = User(user_id="reader", username="reader", role=UserRole.USER)
+    monkeypatch.setattr(music_mass.music, "_get_user_for_provider", AsyncMock(return_value=owner))
+    provider = _provider(music_mass)
+    provider.books = [_book()]
+    (db_id,) = await provider._sync_library_audiobooks()
+    if started:
+        await _add_progress(music_mass, str(db_id), "reader", 30, OLD)
+    provider.books = [
+        _book(fully_played=True, resume_position_ms=60_000, resume_position_timestamp=finished_at)
+    ]
+
+    await provider._sync_library_audiobooks()
+    await provider._sync_library_audiobooks()
+    book = await music_mass.music.audiobooks.get_library_item(db_id)
+    # the provider's own report of the same progress comes after the sync
+    await music_mass.music.mark_item_played(
+        book,
+        seconds_played=60,
+        user_initiated=False,
+        provider_instance_id="test_prov",
+        progress_timestamp=int(NEW.timestamp()),
+    )
+
+    plays = await music_mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY)
+    assert [(x["item_id"], x["userid"], x["timestamp"]) for x in plays] == [
+        (str(db_id), "reader", timestamp) for timestamp in expected_plays
+    ]
+    row = await music_mass.music.database.get_row("audiobooks", {"item_id": db_id})
+    assert row is not None
+    assert row["play_count"] == len(expected_plays)
 
 
 class _Provider(MusicProvider):
