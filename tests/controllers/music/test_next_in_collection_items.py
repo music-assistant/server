@@ -35,11 +35,12 @@ def mass_fixture(music_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) ->
         pytest.param([(1, "finished"), (2, "unplayed"), (3, "unplayed")], ["2"], id="next"),
         pytest.param(
             [(1, "finished"), (2, "unplayed"), (3, "finished"), (4, "unplayed")],
-            ["2"],
-            id="first_unfinished_not_after_last_finished",
+            ["4"],
+            id="skipped_book",
         ),
         pytest.param([(1, "unplayed"), (2, "unplayed")], [], id="not_started"),
         pytest.param([(1, "finished"), (2, "finished")], [], id="all_finished"),
+        pytest.param([(1, "unplayed"), (2, "finished")], [], id="last_book_finished"),
         pytest.param(
             [(1, "finished"), (2, "in_progress"), (3, "unplayed")], [], id="book_in_progress"
         ),
@@ -68,7 +69,7 @@ async def test_next_in_collection(
     books: list[tuple[float | str | None, CollectionBookState]],
     expected: list[str],
 ) -> None:
-    """The next audiobook is the first unfinished one of a started collection."""
+    """The next audiobook is the first unfinished one after the one finished last."""
     for item_id, (sequence, state) in enumerate(books, start=1):
         await add_collection_audiobook(mass, item_id, sequence, state)
 
@@ -81,26 +82,58 @@ async def test_next_in_collection(
 
 
 @pytest.mark.parametrize(
-    ("first_state", "expected"),
+    ("trilogy_goes_on", "expected"),
     [
-        pytest.param("finished", ["3"], id="last_of_one_continues_the_other"),
-        pytest.param("unplayed", ["1", "3"], id="both_continue"),
+        pytest.param(False, ["3"], id="last_of_one_continues_the_other"),
+        pytest.param(True, ["3", "4"], id="both_continue"),
     ],
 )
 async def test_next_in_collection_book_in_two_collections(
-    mass: MusicAssistant, first_state: CollectionBookState, expected: list[str]
+    mass: MusicAssistant, trilogy_goes_on: bool, expected: list[str]
 ) -> None:
     """A finished book continues each of its collections on its own."""
-    await add_collection_audiobook(mass, 1, 1, first_state, collection="Trilogy")
+    await add_collection_audiobook(mass, 1, 1, "finished", collection="Trilogy")
     await add_collection_audiobook(
         mass, 2, 2, "finished", collection="Trilogy", other_collections={"Universe": 1}
     )
     await add_collection_audiobook(mass, 3, 2, collection="Universe")
+    if trilogy_goes_on:
+        await add_collection_audiobook(mass, 4, 3, collection="Trilogy")
 
     with patch(GET_CURRENT_USER, return_value=USER_A):
         result = await mass.music.in_progress_items(include_next_in_collection=True)
 
     assert sorted(item.item_id for item in result) == expected
+
+
+async def test_next_in_collection_follows_the_book_finished_last(mass: MusicAssistant) -> None:
+    """Listening to an earlier book again continues after that one."""
+    await add_collection_audiobook(mass, 1, 1, "finished", played_at=300)
+    await add_collection_audiobook(mass, 2, 2)
+    await add_collection_audiobook(mass, 3, 3, "finished", played_at=200)
+    await add_collection_audiobook(mass, 4, 4)
+
+    with patch(GET_CURRENT_USER, return_value=USER_A):
+        result = await mass.music.in_progress_items(include_next_in_collection=True)
+
+    assert [item.item_id for item in result] == ["2"]
+
+
+async def test_damaged_audiobook_is_left_out(mass: MusicAssistant) -> None:
+    """An audiobook with unreadable metadata fails neither the startup nor the row."""
+    await add_collection_audiobook(mass, 1, 1, "finished")
+    await add_collection_audiobook(mass, 2, 2)
+    await add_collection_audiobook(mass, 3, 3)
+    database = mass.music.database
+    await database.execute("DROP INDEX audiobooks_collections_idx")
+    await database.update("audiobooks", {"item_id": 2}, {"metadata": '{"broken'})
+
+    # what every start does
+    await mass.music._MusicDatabaseSetupMixin__create_database_indexes()  # type: ignore[attr-defined]
+    with patch(GET_CURRENT_USER, return_value=USER_A):
+        result = await mass.music.in_progress_items(include_next_in_collection=True)
+
+    assert [item.item_id for item in result] == ["3"]
 
 
 async def test_next_in_collection_joins_in_progress_by_time(mass: MusicAssistant) -> None:

@@ -85,6 +85,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.music.bookmarks import BookmarksController
 from music_assistant.controllers.music.constants import (
+    AUDIOBOOK_COLLECTIONS_SQL,
     BROWSE_CACHE_EXPIRATION,
     CACHE_CATEGORY_SEARCH_RESULTS,
     COLLECTION_SEQUENCE_IS_NUMERIC_SQL,
@@ -357,13 +358,12 @@ _PLAYLOG_ENTRY_JOIN = (
     "AND l.provider_item_id = p.item_id"
 )
 
-_AUDIOBOOK_COLLECTIONS = "json_extract(a.metadata, '$.collections')"
 _USER_AUDIOBOOK_PROGRESS = (
     "p.provider = 'library' AND p.media_type = 'audiobook' AND p.userid = :userid"
 )
 # Selects the next audiobook of each collection a user can continue, with the columns of the
 # in progress query. That is a collection with a finished audiobook and none in progress; its
-# next audiobook is the first unfinished one.
+# next audiobook is the first unfinished one after the one finished last.
 _NEXT_IN_COLLECTION_QUERY = f"""
 SELECT CAST(a.item_id AS TEXT) AS item_id, 'audiobook' AS media_type, a.name, NULL AS image,
     'library' AS provider, MAX(next_book.timestamp) AS timestamp,
@@ -375,7 +375,7 @@ FROM (
                 MAX(p.timestamp) FILTER (WHERE p.fully_played = 1) AS timestamp
             FROM {DB_TABLE_MEDIA_PROGRESS} p
             JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = CAST(p.item_id AS INTEGER),
-                json_each({_AUDIOBOOK_COLLECTIONS}) AS iter_coll
+                json_each({AUDIOBOOK_COLLECTIONS_SQL}) AS iter_coll
             WHERE {_USER_AUDIOBOOK_PROGRESS}
             GROUP BY collection_title
             HAVING MAX(p.fully_played = 1)
@@ -388,33 +388,42 @@ FROM (
                 json_extract(iter_coll.value, '$.sequence') AS collection_sequence,
                 {COLLECTION_SEQUENCE_IS_NUMERIC_SQL} AS collection_sequence_is_numeric
             FROM {DB_TABLE_AUDIOBOOKS} a
-            CROSS JOIN json_each({_AUDIOBOOK_COLLECTIONS}) AS iter_coll
+            CROSS JOIN json_each({AUDIOBOOK_COLLECTIONS_SQL}) AS iter_coll
             CROSS JOIN started
                 ON started.collection_title = json_extract(iter_coll.value, '$.title')
-            WHERE {_AUDIOBOOK_COLLECTIONS} IS NOT NULL
+            WHERE {AUDIOBOOK_COLLECTIONS_SQL} IS NOT NULL
+        ),
+        ordered AS (
+            SELECT item_id, collection_title, timestamp, finished_at,
+                ROW_NUMBER() OVER (
+                    PARTITION BY collection_title
+                    ORDER BY {COLLECTION_SEQUENCE_ORDER_SQL}, item_id
+                ) AS position
+            FROM (
+                SELECT book.*, a.name AS media_name, (
+                    SELECT p.timestamp FROM {DB_TABLE_MEDIA_PROGRESS} p
+                    WHERE p.item_id = CAST(book.item_id AS TEXT) AND {_USER_AUDIOBOOK_PROGRESS}
+                    AND p.fully_played = 1
+                ) AS finished_at
+                FROM book CROSS JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = book.item_id
+            )
         )
-    SELECT item_id, timestamp, ROW_NUMBER() OVER (
-        PARTITION BY collection_title
-        ORDER BY {COLLECTION_SEQUENCE_ORDER_SQL}, item_id
-    ) AS position
+    SELECT item_id, timestamp, MIN(position)
     FROM (
-        SELECT book.*, a.name AS media_name
-        FROM book CROSS JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = book.item_id
-        WHERE NOT EXISTS (
-            SELECT 1 FROM {DB_TABLE_MEDIA_PROGRESS} p
-            WHERE p.item_id = CAST(book.item_id AS TEXT) AND {_USER_AUDIOBOOK_PROGRESS}
-            AND p.fully_played = 1
-        ) AND EXISTS (
-            SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} m
-            WHERE m.item_id = book.item_id AND m.media_type = 'audiobook'
-            AND m.available = 1 AND m.in_library = 1
-            -- unary + keeps the planner on the item_id index
-            AND +m.provider_instance IN :collection_instances
-        )
+        SELECT *, MAX(position) FILTER (WHERE finished_at = timestamp)
+            OVER (PARTITION BY collection_title) AS last_finished_position
+        FROM ordered
+    ) candidate
+    WHERE finished_at IS NULL AND position > last_finished_position AND EXISTS (
+        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} m
+        WHERE m.item_id = candidate.item_id AND m.media_type = 'audiobook'
+        AND m.available = 1 AND m.in_library = 1
+        -- unary + keeps the planner on the item_id index
+        AND +m.provider_instance IN :collection_instances
     )
+    GROUP BY collection_title
 ) next_book
 CROSS JOIN {DB_TABLE_AUDIOBOOKS} a ON a.item_id = next_book.item_id
-WHERE next_book.position = 1
 GROUP BY a.item_id
 """
 

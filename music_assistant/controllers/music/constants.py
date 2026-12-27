@@ -203,6 +203,11 @@ AUDIO_ANALYSIS_PACK_BATCH_SIZE: Final[int] = 100
 AUDIO_ANALYSIS_PACK_PROGRESS_ROWS: Final[int] = 2000
 # a collapsed collection shows the covers of its first items with a thumb as a stack
 COLLECTION_COVER_COUNT: Final[int] = 3
+# the collections of an audiobook; without the check, one damaged row would fail the
+# creation of the index on this expression, and with it the startup
+AUDIOBOOK_COLLECTIONS_SQL: Final[str] = (
+    "CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.collections') END"
+)
 # whether the sequence of a collection entry (iter_coll) is a number
 COLLECTION_SEQUENCE_IS_NUMERIC_SQL: Final[str] = """CASE
                             WHEN json_type(iter_coll.value, '$.sequence') IN ('integer', 'real')
