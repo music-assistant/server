@@ -33,6 +33,18 @@ SECTION_START_TOLERANCE = 3.0
 # keepalive media the cast receiver plays while showing a dashboard
 DASHBOARD_KEEPALIVE_SUFFIXES = ("/dashboard-keepalive.mp4", "/keepalive.png")
 
+# Seconds to wait for the MA Cast receiver app to expose its dashboard namespace
+# before giving up on sending the lyrics of the current track.
+CAST_LYRICS_NAMESPACE_TIMEOUT = 15.0
+CAST_LYRICS_NAMESPACE_POLL_INTERVAL = 0.2
+
+# Seconds to wait for a lyrics lookup before giving up on showing them on Cast.
+CAST_LYRICS_FETCH_TIMEOUT = 20.0
+
+# Maximum size (in UTF-8 bytes) of the text part of a lyrics message to the Cast
+# receiver, keeping the custom message well below the Cast channel message limit.
+MAX_CAST_LYRICS_BYTES = 60_000
+
 # Interval (seconds) before an unavailable player is re-evaluated as a possible
 # passive multichannel endpoint that should be removed from the setup.
 MULTICHANNEL_RECHECK_INTERVAL = 600

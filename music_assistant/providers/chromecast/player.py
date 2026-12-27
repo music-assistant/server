@@ -27,6 +27,7 @@ from music_assistant_models.enums import (
     ProtocolRole,
 )
 from music_assistant_models.errors import PlayerUnavailableError
+from music_assistant_models.media_items import Track
 from music_assistant_models.player import PlayerSource
 from pychromecast import IDLE_APP_ID
 from pychromecast.const import CAST_TYPE_CHROMECAST
@@ -64,6 +65,9 @@ from .constants import (
     APP_MEDIA_RECEIVER,
     APP_QUIT_DELAY,
     APP_TRACK_CHANGE_TIME,
+    CAST_LYRICS_FETCH_TIMEOUT,
+    CAST_LYRICS_NAMESPACE_POLL_INTERVAL,
+    CAST_LYRICS_NAMESPACE_TIMEOUT,
     CAST_PLAYER_CONFIG_ENTRIES,
     CONF_DEFER_IDLE_VOLUME,
     CONF_ENTRY_DEFER_IDLE_VOLUME,
@@ -72,6 +76,7 @@ from .constants import (
     CONF_USE_MASS_APP,
     DASHBOARD_KEEPALIVE_SUFFIXES,
     MASS_APP_ID,
+    MAX_CAST_LYRICS_BYTES,
     SECTION_START_TOLERANCE,
     SENDSPIN_CAST_APP_ID,
 )
@@ -113,6 +118,9 @@ class ChromecastPlayer(PlayerProtocol):
     # Cast reports the running app accurately, and only a foreign app is listed as source
     _attr_trusts_reported_source = True
     _unsub_queue_time: Callable[[], None] | None = None
+    # the track whose lyrics were last requested for the receiver, and the task sending them
+    _lyrics_key: str | None = None
+    _lyrics_task_id: str | None = None
     # the client of the device, connected at every attach
     cc: Chromecast
 
@@ -144,6 +152,8 @@ class ChromecastPlayer(PlayerProtocol):
         self.last_poll = 0.0
         self.last_multichannel_check = 0.0
         self.flow_meta_checksum: str | None = None
+        self._lyrics_key = None
+        self._lyrics_task_id = f"cast_lyrics_{protocol_id}"
         self._app_quit_task_id: str = f"cast_quit_app_{protocol_id}"
         self._app_track_change_task_id: str = f"cast_app_track_change_{protocol_id}"
         self._media_error_reported = False
@@ -354,6 +364,9 @@ class ChromecastPlayer(PlayerProtocol):
         # send queue info to the CC
         media_controller = self.cc.media_controller
         await asyncio.to_thread(media_controller.send_message, data=queuedata, inc_session_id=True)
+        # the receiver cleared the lyrics of the previous media on LOAD
+        self._lyrics_key = None
+        self._request_cast_lyrics(media)
         # a queue that plays as one stream carries a queue item, and is no stream of a group
         if (
             media.media_type == MediaType.FLOW_STREAM
@@ -635,6 +648,7 @@ class ChromecastPlayer(PlayerProtocol):
                 await asyncio.to_thread(
                     media_controller.send_message, data=queuedata, inc_session_id=True
                 )
+            self._request_cast_lyrics(current_media)
 
         self.mass.create_task(
             update_flow_metadata(), task_name=f"cast_flow_metadata_{self.protocol_id}"
@@ -777,6 +791,87 @@ class ChromecastPlayer(PlayerProtocol):
             await asyncio.to_thread(self.cc.set_volume, round(volume_level / 100, 2))
         except PyChromecastError as err:
             self.logger.warning("Could not apply the volume on %s: %s", self.display_name, err)
+
+    def _request_cast_lyrics(self, media: PlayerMedia) -> None:
+        """
+        Send the lyrics of the media to the MA Cast receiver app, if it may show them.
+
+        The lookup runs in the background, as lyrics come from metadata providers.
+
+        :param media: The media currently playing.
+        """
+        if self.cc.app_id != MASS_APP_ID:
+            return
+        if media.media_type == MediaType.FLOW_STREAM or not media.uri:
+            return
+        key = (
+            f"{media.source_id}:{media.queue_item_id}"
+            if media.source_id and media.queue_item_id
+            else media.uri
+        )
+        if key == self._lyrics_key:
+            return
+        self._lyrics_key = key
+        self.mass.create_task(
+            self._send_cast_lyrics(media, key),
+            task_id=self._lyrics_task_id or f"cast_lyrics_{self.protocol_id}",
+            abort_existing=True,
+            task_name=f"cast_lyrics_{self.protocol_id}",
+        )
+
+    async def _send_cast_lyrics(self, media: PlayerMedia, key: str) -> None:
+        """
+        Fetch the lyrics of the media and send them to the MA Cast receiver app.
+
+        :param media: The media currently playing.
+        :param key: Identity of the track the lyrics belong to.
+        """
+        deadline = time.monotonic() + CAST_LYRICS_NAMESPACE_TIMEOUT
+        while DASHBOARD_NAMESPACE not in self.cc.socket_client.app_namespaces:
+            if self.cc.app_id != MASS_APP_ID or time.monotonic() >= deadline:
+                return
+            await asyncio.sleep(CAST_LYRICS_NAMESPACE_POLL_INTERVAL)
+
+        lrc_lyrics: str | None = None
+        plain_lyrics: str | None = None
+        track = await self._get_track_for_media(media)
+        if track is not None:
+            try:
+                async with asyncio.timeout(CAST_LYRICS_FETCH_TIMEOUT):
+                    plain_lyrics, lrc_lyrics = await self.mass.metadata.get_track_lyrics(track)
+            except Exception as err:  # noqa: BLE001 - lyrics are optional
+                self.logger.debug("Unable to fetch lyrics for %s: %s", media.uri, err)
+
+        payload = _cast_lyrics_payload(media, key, lrc_lyrics, plain_lyrics)
+        if self.cc.app_id != MASS_APP_ID:
+            return
+        if DASHBOARD_NAMESPACE not in self.cc.socket_client.app_namespaces:
+            return
+        try:
+            await asyncio.to_thread(
+                self.cc.socket_client.send_app_message, DASHBOARD_NAMESPACE, payload
+            )
+        except Exception as err:  # noqa: BLE001 - a lost connection is reported elsewhere
+            self.logger.debug("Unable to send lyrics to %s: %s", self.display_name, err)
+
+    async def _get_track_for_media(self, media: PlayerMedia) -> Track | None:
+        """
+        Return the track the media plays, when it is one known to Music Assistant.
+
+        :param media: The media currently playing.
+        """
+        if media.source_id and media.queue_item_id:
+            queue_item = self.mass.player_queues.get_item(media.source_id, media.queue_item_id)
+            if queue_item is not None and isinstance(queue_item.media_item, Track):
+                return queue_item.media_item
+        if "://" not in media.uri:
+            return None
+        try:
+            item = await self.mass.music.get_item_by_uri(media.uri)
+        except Exception as err:  # noqa: BLE001 - lyrics are optional
+            self.logger.debug("Unable to resolve %s for lyrics: %s", media.uri, err)
+            return None
+        return item if isinstance(item, Track) else None
 
     def _handle_cast_status(self, status: CastStatus) -> None:
         """Process CastStatus on the event loop thread."""
@@ -1345,6 +1440,39 @@ class ChromecastPlayer(PlayerProtocol):
         # other apps cast through the Default Media Receiver too, so only our own stream
         # (or nothing loaded yet, right after we launched it) makes the session ours
         return not status.content_id or status.content_id.startswith(self.mass.streams.base_url)
+
+
+def _cast_lyrics_payload(
+    media: PlayerMedia,
+    key: str,
+    lrc_lyrics: str | None,
+    plain_lyrics: str | None,
+) -> dict[str, Any]:
+    """
+    Return the lyrics message for the MA Cast receiver app.
+
+    Synchronized lyrics are preferred; plain lyrics are only sent when there are no
+    synchronized ones. The text is capped to fit a single Cast custom message.
+
+    :param media: The media currently playing.
+    :param key: Identity of the track the lyrics belong to.
+    :param lrc_lyrics: Normalized LRC lyrics, if any.
+    :param plain_lyrics: Unsynced lyrics, if any.
+    """
+    lrc = (lrc_lyrics or "").strip()
+    if lrc:
+        lrc = _truncate_utf8(lrc, MAX_CAST_LYRICS_BYTES)
+        plain = ""
+    else:
+        plain = _truncate_utf8((plain_lyrics or "").strip(), MAX_CAST_LYRICS_BYTES)
+    return {"type": "lyrics", "key": key, "uri": media.uri, "lrc": lrc, "plain": plain}
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text to at most max_bytes when UTF-8 encoded, without breaking a character."""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _is_hls(stream_url: str) -> bool:
