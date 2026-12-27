@@ -2148,6 +2148,17 @@ class PlayerQueuesController(
             if idx >= _NEXT_ITEM_LOOKAHEAD:
                 # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
+            # carry playback_speed forward across consecutive audiobook/podcast items,
+            # before the resume position, whose rewind depends on it
+            current_item = self.get_item(queue_id, current_item_id)
+            if (
+                current_item
+                and current_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+                and queue_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+            ):
+                queue_item.extra_attributes["playback_speed"] = current_item.extra_attributes.get(
+                    "playback_speed", 1.0
+                )
             try:
                 # a repeat plays the item over from the start, not from where it was left off
                 seek_position = (
@@ -2180,17 +2191,6 @@ class PlayerQueuesController(
             self.update_items(queue_id, self._queue_data[queue_id].items)
         if next_item is None:
             raise QueueEmpty("No more (playable) tracks left in the queue.")
-
-        # carry playback_speed forward across consecutive audiobook/podcast items
-        current_item = self.get_item(queue_id, current_item_id)
-        if (
-            current_item
-            and current_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
-            and next_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
-        ):
-            next_item.extra_attributes["playback_speed"] = current_item.extra_attributes.get(
-                "playback_speed", 1.0
-            )
 
         return next_item
 

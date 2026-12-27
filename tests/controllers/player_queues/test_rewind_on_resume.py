@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
@@ -157,6 +157,19 @@ async def test_resume_of_the_queue_rewinds_unless_it_plays(
     )
 
     controller.play_index.assert_awaited_once_with(QUEUE_ID, "item_1", expected, False)
+
+
+async def test_next_book_rewinds_at_the_speed_it_takes_over() -> None:
+    """The next book plays at the speed of the current one, which its rewind is scaled by."""
+    current, following = _book_item(speed=2.0), _book_item()
+    current.queue_item_id = "item_0"
+    controller = _controller(current, {"rewind_on_resume": 30})
+    controller._queue_data[QUEUE_ID].items.append(following)
+
+    with patch.object(controller, "_load_item") as load_item:
+        await controller.load_next_queue_item(QUEUE_ID, "item_0")
+
+    load_item.assert_awaited_once_with(following, seek_position=940)
 
 
 @pytest.mark.parametrize("state", [PlaybackState.PLAYING, PlaybackState.PAUSED])
