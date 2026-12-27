@@ -237,7 +237,7 @@ class DLNAPlayer(PlayerProtocol):
         # a device reports an unknown volume as None (RenderingControl Volume/Mute unset
         # or not reported yet), which must stay unknown instead of collapsing to 0/unmuted
         volume_level = self.device.volume_level
-        self._attr_volume_level = int(volume_level * 100) if volume_level is not None else None
+        self._attr_volume_level = round(volume_level * 100) if volume_level is not None else None
         self._attr_volume_muted = self.device.is_volume_muted
         _playback_state = self._get_playback_state()
         assert _playback_state is not None  # for type checking
