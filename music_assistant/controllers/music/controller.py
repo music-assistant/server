@@ -216,6 +216,7 @@ from music_assistant.models.music_provider import (
     MusicProvider,
     NothingToSync,
     PlayReport,
+    describe_sync_error,
     provider_fetch_log_level,
 )
 
@@ -4542,7 +4543,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     )
             for music_prov, result in zip(reports, results, strict=True):
                 if isinstance(result, Exception):
-                    message = f"Unable to report plays to {music_prov.name}: {result}"
+                    message = (
+                        f"Unable to report plays to {music_prov.name}: "
+                        f"{describe_sync_error(result)}"
+                    )
                     self.logger.warning(message)
                     report_current_task_failure(message)
             # the cached episodes hold the played state their music sources reported before

@@ -481,6 +481,34 @@ async def test_failing_reports_of_marked_episodes(
     assert task.failure_count == len(reported)
 
 
+@pytest.mark.parametrize(
+    ("limit", "reported", "issues"),
+    [(2, ["ep3", "ep2"], 1), (3, ["ep3", "ep2", "ep1"], 0)],
+)
+async def test_marked_episodes_are_reported_up_to_a_limit(
+    mass: MusicAssistant, limit: int, reported: list[str], issues: int
+) -> None:
+    """The newest episodes are reported, and the task tells how many were left out."""
+    provider = _StubPodcastProvider(_episodes(4))
+    provider.play_report_limit = limit
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        await _reports_delivered(mass)
+        listed = await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
+    assert _ids(listed) == ["ep3", "ep2", "ep1"]
+    assert [item_id for item_id, _ in provider.played] == reported
+    (task,) = mass.tasks.get_tasks_by_metadata(task_domain="report_played_items")
+    assert task.failure_count == issues
+
+
 async def test_the_progress_of_a_playing_episode_keeps_the_cached_listing(
     mass: MusicAssistant,
 ) -> None:

@@ -471,7 +471,7 @@ class PocketCastsProvider(MusicProvider):
         # MA reports fully_played=True when an episode is skipped/stopped, not only when it
         # truly ends, so confirm completion against the real position before marking it played.
         duration = media_item.duration or 0
-        completed = fully_played and duration > 0 and position >= duration * FULLY_PLAYED_THRESHOLD
+        completed = fully_played and position >= duration * FULLY_PLAYED_THRESHOLD
         if completed:
             self._announced_episodes.discard(episode_uuid)
             await self._client.mark_episode_played(podcast_uuid, episode_uuid)

@@ -170,6 +170,39 @@ async def test_listening_status_is_fetched_once_per_pass(
         assert client.get_history.await_count == 2
 
 
+@pytest.mark.parametrize(
+    ("duration", "fully_played", "position", "played", "unplayed"),
+    [
+        (0, True, 0, 1, 0),
+        (0, False, 0, 0, 1),
+        # skipped near the start
+        (1000, True, 100, 0, 0),
+    ],
+)
+async def test_marking_an_episode(
+    provider: PocketCastsProvider,
+    client: AsyncMock,
+    duration: int,
+    fully_played: bool,
+    position: int,
+    played: int,
+    unplayed: int,
+) -> None:
+    """An episode of unknown length is marked as the report says."""
+    client.get_podcast_episodes.return_value = ("Podcast One", [_feed_episode(duration=duration)])
+    client.get_in_progress_episodes.return_value = []
+    client.get_history.return_value = []
+    provider._announced_episodes = set()
+    (episode,) = [x async for x in provider.get_podcast_episodes("podcast-1")]
+
+    await provider.on_played(
+        MediaType.PODCAST_EPISODE, "podcast-1:episode-1", fully_played, position, episode
+    )
+
+    assert client.mark_episode_played.await_count == played
+    assert client.mark_episode_unplayed.await_count == unplayed
+
+
 async def test_get_podcast_episode_handles_null_fields(
     provider: PocketCastsProvider, client: AsyncMock
 ) -> None:

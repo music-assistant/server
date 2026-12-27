@@ -429,6 +429,9 @@ class _WaveState:
 class YandexMusicProvider(MusicProvider):
     """Implementation of a Yandex Music MusicProvider."""
 
+    # marking an episode sends no request
+    play_report_limit = None
+
     _browse_router: _BrowseRouter
     _client: YandexMusicClient | None = None
     _streaming: YandexMusicStreamingManager | None = None

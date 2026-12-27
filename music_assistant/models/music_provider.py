@@ -435,6 +435,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     # whether a playlist on this provider accepts the same track more than once;
     # providers that dedupe entries server-side must override this to False
     playlist_duplicates_supported = True
+    # how many items marked at once are reported one by one, so one user action never costs a
+    # number of requests that grows with the podcast (usage policy); None for no limit
+    play_report_limit: int | None = 50
 
     def __init__(
         self,
@@ -1276,11 +1279,13 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         Handle callback when a user marked several items as played or unplayed at once.
 
         Override it if the service takes several items in one request. By default each item
-        is handed to `on_played`.
+        is handed to `on_played`, up to `play_report_limit` of them.
 
-        :param reports: The marked items.
+        :param reports: The marked items, the ones to report first at the start.
         """
-        for report in reports:
+        if type(self).on_played is MusicProvider.on_played:
+            return
+        for report in reports[: self.play_report_limit]:
             await asyncio.sleep(0)
             try:
                 await self.on_played(
@@ -1299,9 +1304,19 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                 # the other items would fail for the same reason
                 raise
             except Exception as err:  # noqa: BLE001
-                message = f"Unable to report the play of {report.media_item.name}: {err}"
+                message = (
+                    f"Unable to report the play of {report.media_item.name}: "
+                    f"{describe_sync_error(err)}"
+                )
                 self.logger.warning(message)
                 report_current_task_failure(message)
+        if self.play_report_limit and len(reports) > self.play_report_limit:
+            message = (
+                f"Only the first {self.play_report_limit} of {len(reports)} items were "
+                f"reported to {self.name}"
+            )
+            self.logger.warning(message)
+            report_current_task_failure(message)
 
     async def on_playback_progress(
         self,

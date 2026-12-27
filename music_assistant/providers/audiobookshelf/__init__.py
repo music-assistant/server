@@ -206,6 +206,8 @@ class Audiobookshelf(RecommendationPayloadMixin, MusicProvider):
     """Audiobookshelf MusicProvider."""
 
     recommendation_payload_version = "3"  # no token in image urls
+    # the server is the user's own
+    play_report_limit = None
     _on_unload_callbacks: list[Callable[[], None]]
 
     def __init__(

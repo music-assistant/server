@@ -12,6 +12,7 @@ from music_assistant_models.errors import MediaNotFoundError
 
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.json import json_dumps, json_loads
+from music_assistant.models.music_provider import PlayReport
 from music_assistant.providers.gpodder import FEED_REFRESH_CONCURRENCY, GPodder
 from music_assistant.providers.gpodder.client import (
     EpisodeActionDelete,
@@ -19,7 +20,7 @@ from music_assistant.providers.gpodder.client import (
     EpisodeActionPlay,
     SubscriptionsGet,
 )
-from music_assistant.providers.gpodder.helpers import index_actions
+from music_assistant.providers.gpodder.helpers import apply_action, index_actions
 
 from .conftest import FEED, episode
 
@@ -377,4 +378,28 @@ async def test_on_played_uploads_without_reading_the_feed(provider: GPodder, dur
 
     await provider.on_played(played.media_type, played.item_id, False, 30, played)
 
-    assert client.update_progress.call_args.kwargs["episode_id"] == ("https://example.com/ep1.mp3")
+    (action,) = client.update_progress.call_args.args[0]
+    assert action.episode == "https://example.com/ep1.mp3"
+
+
+async def test_marked_episodes_go_out_in_one_request(provider: GPodder) -> None:
+    """An episode of unknown length still counts as played, and a failure is not hidden."""
+    _serve(provider)
+    client = cast("Mock", provider._client)
+    client.update_progress = AsyncMock()
+    episodes = [x async for x in provider.get_podcast_episodes(FEED)]
+    episodes[1].duration = 0
+    reports = [
+        PlayReport(media_item=x, prov_item_id=x.item_id, fully_played=played, position=position)
+        for x, played, position in zip(episodes, [True, True, False], [1200, 0, 0], strict=True)
+    ]
+
+    await provider.on_played_batch(reports)
+
+    (actions,) = client.update_progress.call_args.args
+    for item, action in zip(episodes, actions, strict=True):
+        apply_action(item, action)
+    assert [x.fully_played for x in episodes] == [True, True, False]
+    client.update_progress.side_effect = RuntimeError("unreachable")
+    with pytest.raises(RuntimeError):
+        await provider.on_played_batch(reports)
