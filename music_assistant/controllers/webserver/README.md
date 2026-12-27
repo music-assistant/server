@@ -56,6 +56,8 @@ Handles all authentication and user management:
   (many-to-many)
 - `user_identities` - The identities at identity providers that sign a user in, each unique by
   issuer and subject, with the profile the identity provider last gave for it
+- `webauthn_credentials` - The passkeys of users, each with the host name it works on, its public key
+  and its name
 - `auth_tokens` - Access tokens with expiration tracking
 - `join_codes` - Short codes (QR code or link sign-in) that are exchanged for an access token
 - `settings` - Schema version and configuration
@@ -181,6 +183,11 @@ Manages individual WebSocket connections:
 - `SignInPolicyManager`, which the authentication manager holds as `policy`: the two settings of
   the sign-in policy, the rule for switching passwords off and what is in force right now (see
   [The Sign-in Policy](#the-sign-in-policy))
+
+**Passkeys ([passkeys.py](passkeys.py)):**
+- `PasskeyManager`, which the authentication manager holds as `passkeys`: where passkeys work, the
+  browser prompts that are open, and adding, listing, renaming and removing the passkeys of a user
+  (see [Passkeys](#passkeys))
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
@@ -504,6 +511,44 @@ scope), `auth/policy/update` sets both values (`users.manage` scope), and a logi
 sign-in methods with what is in force from `auth/signin_methods`, without a sign-in. The settings
 are two rows in the `settings` table; without them the defaults hold.
 
+### Passkeys
+
+Users add passkeys (WebAuthn credentials) to their own account. Guests and service accounts can
+not have one, by the same rule as for identities. The `fido2` library makes the options for the
+browser and verifies what it returns; the server keeps the state in between.
+
+**Where a passkey works.** A passkey belongs to one host name, its RP ID, and a browser only offers
+it on a page of that host. How the client reaches the server decides which one it is:
+
+| Connection | RP ID | Accepted origin |
+|---|---|---|
+| Direct | The host of the External URL, when that is `https` with a domain name | The scheme, host and any port of the External URL |
+| Remote Access | `app.music-assistant.io` | `https://app.music-assistant.io` |
+| Ingress | None | - |
+
+Without an RP ID a passkey can not be added (`passkey_requires_public_url`). `auth/signin_methods`
+gives the RP ID of the connection as `passkey_rp_id`, so a client can tell whether passkeys work on
+the page it shows. The host a client says it used plays no part: the browser signs the origin of the
+page, and only the one origin in the table is accepted. All servers share the RP ID of the remote
+app, so the account name in a passkey holds the name of the server.
+
+**Adding one.** `auth/passkey/register/options` returns the options for the browser with a
+`challenge_id`, and `auth/passkey/register/verify` takes the answer. A challenge lasts 5 minutes and
+only counts for the user who asked for it. The first answer uses it up, whether that is accepted or
+not; only an answer with an invalid name (`passkey_name_invalid`) can be given again. A challenge is
+not bound to the connection, as a client may reconnect while the browser prompt is open. At most 100
+are open at once, in memory. The passkey has to verify the user (by fingerprint, face or PIN) and be
+stored on the authenticator, so it can be used without a username. Where the authenticator comes
+from (attestation) is not asked for. Every refused answer gets the same error
+(`passkey_registration_failed`); the log has the reason.
+
+**Managing them.** `auth/passkey/list` and `auth/passkey/delete` work on the own passkeys, or on
+those of another user with the `users.read` and `users.manage` scope. `auth/passkey/rename` is for
+the own passkeys only. A passkey is listed as `usable` while its RP ID is one of this server: the
+host of the External URL when that qualifies, or the remote app while Remote Access is enabled. A
+change of the External URL keeps the passkeys of the former host, which work again when it is set
+back. Disabling a user keeps its passkeys, deleting the user removes them.
+
 ### Ingress Authentication (Home Assistant Add-on)
 
 When running as a Home Assistant add-on:
@@ -824,6 +869,9 @@ connection, and its Sendspin connection with it.
   which also proves with its code verifier that it started this sign-in. In the setup flow of a
   provider, the administrator sees which account signed in before linking it. An identity that a
   user holds already is never moved to another user
+- **Passkeys**: The server stores the public key only. A new passkey is accepted from the one origin
+  that belongs to the connection, for the user who asked for it, and not from a page in a frame of
+  another origin
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
@@ -989,7 +1037,11 @@ saved settings already run as the server.
 
 ### Database Migrations
 
-When modifying the auth database schema:
+A new table that needs no data conversion only goes in `_create_database_tables()` and its indexes in
+`_create_database_indexes()` ([auth.py](auth.py)). Both run at every start and create what is
+missing, so every database gets the table without a version step.
+
+For any other change of the auth database schema:
 1. Increment `DB_SCHEMA_VERSION` in [auth.py](auth.py)
 2. Add migration logic to `_migrate_database()` method
 3. Test migration from previous version
@@ -1012,6 +1064,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── passkeys.py                         # Passkeys of users and the browser prompts that add them
 ├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server

@@ -10,6 +10,7 @@ from music_assistant_models.errors import InvalidDataError
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport
 
 # Keys in the settings table of the auth database, an absent row means the default
 PASSWORD_LOGIN_SETTING_KEY: Final = "policy.password_login_enabled"  # noqa: S105 - setting key
@@ -120,8 +121,12 @@ class SignInPolicyManager:
             )
         return True
 
-    async def get_sign_in_options(self) -> SignInOptions:
-        """Return the sign-in methods and what the login page does with them right now."""
+    async def get_sign_in_options(self, transport: AuthTransport) -> SignInOptions:
+        """
+        Return the sign-in methods and what the login page does with them right now.
+
+        :param transport: How the client that shows the login page reaches the server.
+        """
         provider_id = self._auto_launch_provider_id
         return SignInOptions(
             methods=[
@@ -131,6 +136,7 @@ class SignInPolicyManager:
             auto_launch_provider_id=provider_id
             if provider_id and self._can_sign_in_at(provider_id)
             else None,
+            passkey_rp_id=self._auth.passkeys.get_rp_id(transport),
         )
 
     async def _can_disable_password_login(self) -> bool:

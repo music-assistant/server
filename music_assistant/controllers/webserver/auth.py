@@ -20,6 +20,7 @@ from music_assistant_models.auth import (
     AuthPolicy,
     AuthProviderType,
     AuthToken,
+    PasskeyInfo,
     Role,
     Scope,
     SignInOptions,
@@ -85,6 +86,7 @@ from music_assistant.controllers.webserver.identities import (
     IdentityManager,
     can_have_identities,
 )
+from music_assistant.controllers.webserver.passkeys import PasskeyManager
 from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
@@ -192,6 +194,7 @@ class AuthenticationManager:
         self.pending_logins = PendingLoginStore()
         self.authorization_codes = AuthorizationCodeStore()
         self.identities = IdentityManager(self)
+        self.passkeys = PasskeyManager(self)
         self.policy = SignInPolicyManager(self)
         # The sign-ins that setup flows wait for, by state
         self._sign_in_tests: dict[
@@ -1283,8 +1286,10 @@ class AuthenticationManager:
         that can not be used right now is listed with the reason. password_enabled tells whether
         every user can sign in with a password; an administrator always can. The method in
         auto_launch_provider_id is the one to start right away, None to show the login page.
+        passkey_rp_id is the host name that passkeys work on over this connection, None when they
+        do not.
         """
-        return await self.policy.get_sign_in_options()
+        return await self.policy.get_sign_in_options(self._get_calling_transport())
 
     @api_command("auth/policy", required_scope=Scope.USERS_READ)
     async def get_policy(self) -> AuthPolicy:
@@ -1818,6 +1823,7 @@ class AuthenticationManager:
                 "join_codes",
                 "user_auth_providers",
                 "user_identities",
+                "webauthn_credentials",
             ):
                 await self.database.delete(table, {"user_id": user_id})
             await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
@@ -2337,6 +2343,99 @@ class AuthenticationManager:
             current_user.username,
         )
 
+    @api_command("auth/passkey/register/options")
+    async def start_passkey_registration(self) -> dict[str, Any]:
+        """
+        Start adding a passkey to the current user.
+
+        The passkey works on the address of this connection: the domain of the External URL, or
+        the remote app for a connection over Remote Access.
+
+        :return: The challenge_id for auth/passkey/register/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialCreationOptionsJSON).
+        :raises InsufficientPermissions: If the user can not have passkeys, such as a guest.
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.start_registration(user, self._get_calling_transport())
+
+    @api_command("auth/passkey/register/verify")
+    async def finish_passkey_registration(
+        self, challenge_id: str, credential: dict[str, Any], name: str | None = None
+    ) -> PasskeyInfo:
+        """
+        Add the passkey that the browser made to the current user.
+
+        A challenge_id can be used once; after a refused passkey a new one is needed.
+
+        :param challenge_id: The challenge_id of auth/passkey/register/options, asked for by the
+            same user.
+        :param credential: The credential the browser made (RegistrationResponseJSON).
+        :param name: The name of the passkey, 1 to 64 characters. Defaults to "Passkey".
+        :return: The new passkey.
+        :raises InvalidDataError: If the name is not valid or the passkey can not be added.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.finish_registration(user, challenge_id, credential, name)
+
+    @api_command("auth/passkey/list")
+    async def get_passkeys(self, user_id: str | None = None) -> list[PasskeyInfo]:
+        """
+        Get the passkeys of a user.
+
+        A passkey only works on the host name in its rp_id. One that is not usable was made for
+        an address that this server does not have right now.
+
+        :param user_id: The user to get the passkeys of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The passkeys of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.passkeys.list_passkeys(user.user_id)
+
+    @api_command("auth/passkey/rename")
+    async def rename_passkey(self, credential_id: str, name: str) -> None:
+        """
+        Give a passkey of the current user another name.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param name: The new name, 1 to 64 characters.
+        :raises InvalidDataError: If the name is not valid or the user has no such passkey.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.passkeys.rename_passkey(user.user_id, credential_id, name)
+
+    @api_command("auth/passkey/delete")
+    async def delete_passkey(self, credential_id: str, user_id: str | None = None) -> None:
+        """
+        Remove a passkey from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param user_id: The user that has the passkey, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist or has no such passkey.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        await self.passkeys.delete_passkey(user.user_id, credential_id)
+        self.logger.info(
+            "Passkey removed from user '%s' by user '%s'", user.username, current_user.username
+        )
+
     # ==================== Join Code Methods ====================
 
     async def generate_join_code(
@@ -2678,6 +2777,23 @@ class AuthenticationManager:
             )
             """
         )
+        # Passkeys of users
+        await self.database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                credential_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                rp_id TEXT NOT NULL,
+                -- AttestedCredentialData of the fido2 library, which holds the public key
+                public_key BLOB NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports json NOT NULL DEFAULT '[]',
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            )
+            """
+        )
         await self.database.commit()
 
     async def _create_database_indexes(self) -> None:
@@ -2705,6 +2821,10 @@ class AuthenticationManager:
         )
         await self.database.execute(
             "CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id)"
+        )
+        await self.database.execute(
+            "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user "
+            "ON webauthn_credentials(user_id)"
         )
 
     async def _migrate_database(self, from_version: int) -> None:
@@ -3140,7 +3260,7 @@ class AuthenticationManager:
 
     async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
         """
-        Return the user whose identities the current user asks for.
+        Return the user whose identities or passkeys the current user asks for.
 
         :param user_id: The ID of the user, None for the current user.
         :param scope: The scope the current user needs when it asks for another user.
@@ -3155,7 +3275,7 @@ class AuthenticationManager:
             return current_user
         if not has_scope(current_user, scope):
             raise InsufficientPermissions(
-                f"The {scope} scope is required for the identities of other users"
+                f"The {scope} scope is required for the sign-ins of other users"
             )
         user = await self.get_user(user_id, include_disabled=True)
         if not user:
@@ -3184,7 +3304,13 @@ class AuthenticationManager:
         # this is optional hygiene, so a failure must never take the server down with it
         try:
             total = 0
-            for table in ("auth_tokens", "join_codes", "user_auth_providers", "user_identities"):
+            for table in (
+                "auth_tokens",
+                "join_codes",
+                "user_auth_providers",
+                "user_identities",
+                "webauthn_credentials",
+            ):
                 cursor = await self.database.execute(
                     f"DELETE FROM {table} WHERE user_id NOT IN (SELECT user_id FROM users)"
                 )
@@ -3529,6 +3655,11 @@ class AuthenticationManager:
         """Return the websocket connection the current command came in on, if any."""
         client_id = get_current_client_id()
         return next((c for c in self.webserver.clients if c.client_id == client_id), None)
+
+    def _get_calling_transport(self) -> AuthTransport:
+        """Return how the client of the current command reaches the server."""
+        client = self._get_calling_client()
+        return client.auth_transport if client else AuthTransport.DIRECT
 
     async def _complete_exchange(
         self, state: str, code: str, code_verifier: str
