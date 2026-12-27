@@ -68,6 +68,8 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
+    CREDENTIAL_MAX_LENGTH,
+    DEFAULT_DELAY_TIERS,
     PRUNE_THRESHOLD,
     AuthFailure,
     AuthResult,
@@ -388,6 +390,102 @@ async def test_authenticate_with_unknown_username_still_hashes_the_password(
         translation_key="login_failed",
     )
     hash_password.assert_awaited_once()
+
+
+async def test_password_sign_in_attempts_started_together_share_one_limit(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that every password sign-in counts from the moment it starts.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    hash_password = AsyncMock(wraps=builtin_provider._hash_password)
+    monkeypatch.setattr(builtin_provider, "_hash_password", hash_password)
+
+    results = await asyncio.gather(
+        *(
+            builtin_provider.authenticate({"username": "alice", "password": f"wrong_{index}"})
+            for index in range(20)
+        ),
+        builtin_provider.authenticate({"username": "alice", "password": "secure_password_123"}),
+    )
+
+    allowed_attempts = DEFAULT_DELAY_TIERS[0][0]
+    evaluated = hash_password.await_count
+    assert evaluated == allowed_attempts, (
+        f"{evaluated} attempts evaluated, {allowed_attempts} allowed"
+    )
+    assert [result.translation_key for result in results] == (
+        ["login_failed"] * allowed_attempts + ["rate_limited"] * (21 - allowed_attempts)
+    )
+
+
+async def test_password_sign_in_after_the_delay_clears_the_count(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the right password signs in once the delay is over and clears the count.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    right = {"username": "alice", "password": "secure_password_123"}
+    allowed_attempts, delay = DEFAULT_DELAY_TIERS[0]
+
+    for _ in range(allowed_attempts):
+        result = await builtin_provider.authenticate({"username": "alice", "password": "wrong"})
+        assert result.translation_key == "login_failed"
+    assert (await builtin_provider.authenticate(right)).translation_key == "rate_limited"
+    assert builtin_provider._rate_limiter.get_attempt_count("alice") == allowed_attempts
+
+    later = utc() + timedelta(seconds=delay)
+    with patch(
+        "music_assistant.controllers.webserver.helpers.auth_providers.utc", return_value=later
+    ):
+        assert (await builtin_provider.authenticate(right)).success is True
+        assert builtin_provider._rate_limiter.get_attempt_count("alice") == 0
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("u" * (CREDENTIAL_MAX_LENGTH + 1), "some_password"),
+        ("alice", "p" * (CREDENTIAL_MAX_LENGTH + 1)),
+    ],
+    ids=["username", "password"],
+)
+async def test_password_sign_in_refuses_a_too_long_value(
+    auth_manager: AuthenticationManager,
+    caplog: pytest.LogCaptureFixture,
+    username: str,
+    password: str,
+) -> None:
+    """
+    Test that a too long username or password is answered as a wrong one, and not kept or logged.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param caplog: Pytest log capture fixture.
+    :param username: The username to sign in with.
+    :param password: The password to sign in with.
+    """
+    builtin_provider = _builtin(auth_manager)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    for _ in range(DEFAULT_DELAY_TIERS[0][0] + 1):
+        result = await builtin_provider.authenticate({"username": username, "password": password})
+        assert result == AuthResult(
+            success=False, error="Invalid username or password", translation_key="login_failed"
+        )
+
+    assert builtin_provider._rate_limiter._failed_attempts == {}
+    assert username not in caplog.text
+    assert password not in caplog.text
 
 
 async def test_password_hashing_runs_at_most_two_at_a_time(

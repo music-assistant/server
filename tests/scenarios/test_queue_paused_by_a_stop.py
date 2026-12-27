@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
@@ -36,6 +37,9 @@ from .test_paused_queue import (
     _speaker,
 )
 from .test_stopped_queue import _play_track_by_track
+
+# seconds a speaker takes to fade the music out for a pause before it stops
+FADE_SECONDS = 3
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -250,6 +254,40 @@ async def test_a_pause_during_a_resume_stops_the_start_and_stays_paused(
     monkeypatch.undo()
     await scenario.mass.players.cmd_play(player_id)
     await scenario.settle()
+    playing = _position(scenario, player_id)
+    assert (playing.state, playing.current_index) == (PlaybackState.PLAYING, 0)
+    assert playing.elapsed_time == pytest.approx(PLAYED_SECONDS, abs=1)
+
+
+async def test_a_resume_during_the_fade_of_a_pause_waits_for_it_and_plays_on(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume while the speaker fades the music out for a pause plays on once it stopped."""
+    speaker, player_id = await _speaker(scenario, can_pause=False)
+    await _play_in_flow_mode(scenario, speaker, player_id)
+    await scenario.advance(PLAYED_SECONDS)
+    speaker.commands.clear()
+
+    async def _fades_out_and_stops() -> None:
+        # as a Sendspin player: it shows idle at once and ends its stream after the fade
+        speaker._apply("fade_out", playback_state=PlaybackState.IDLE)
+        await asyncio.sleep(FADE_SECONDS)
+        await speaker.stop()
+
+    monkeypatch.setattr(speaker, "hold", _fades_out_and_stops)
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
+    pause = await scenario.command(scenario.mass.player_queues.pause(queue_id))
+    assert _state(scenario, player_id).playback_state == PlaybackState.PAUSED
+    resume = await scenario.command(scenario.mass.player_queues.resume(queue_id))
+    await scenario.advance(FADE_SECONDS - 0.5)
+    assert not resume.done()
+    assert [command[0] for command in speaker.commands] == ["fade_out"]
+    await scenario.advance(1)
+    for command in (pause, resume):
+        assert command.done()
+        await command
+
+    assert [command[0] for command in speaker.commands] == ["fade_out", "stop", "play_media"]
     playing = _position(scenario, player_id)
     assert (playing.state, playing.current_index) == (PlaybackState.PLAYING, 0)
     assert playing.elapsed_time == pytest.approx(PLAYED_SECONDS, abs=1)

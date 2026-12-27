@@ -18,12 +18,17 @@ from music_assistant_models.errors import AudioError, MediaNotFoundError
 
 from music_assistant.constants import DEFAULT_STREAM_HEADERS, DLNA_CONTENT_FEATURES_REALTIME
 from music_assistant.controllers.streams.constants import (
-    DECLARED_STREAM_LENGTH_SECONDS,
     LIVE_SOURCE_INPUT_BURST,
     LIVE_SOURCE_NO_INPUT_BURST,
     STREAM_HEAD_START,
     PacingProfile,
     output_pacing_args,
+)
+from music_assistant.controllers.streams.declared_length import (
+    StreamPart,
+    asked_stream_part,
+    declared_stream_size,
+    declared_wav_data_size,
 )
 from music_assistant.controllers.streams.errors import AudioSourceSupersededError, root_cause
 from music_assistant.controllers.streams.file_stream import is_connected
@@ -35,7 +40,6 @@ from music_assistant.controllers.streams.live_hls_stream import (
 )
 from music_assistant.helpers.audio import (
     audio_source_head_start,
-    calculate_content_length,
     create_streaming_wave_header,
     get_mime_type,
 )
@@ -82,7 +86,11 @@ def _audio_source_headers(source_name: str, output_format_str: str) -> dict[str,
 
 
 async def _pcm_passthrough_stream(
-    audio_input: AsyncGenerator[bytes], output_format: AudioFormat, *, zero_wav_data_size: bool
+    audio_input: AsyncGenerator[bytes],
+    output_format: AudioFormat,
+    *,
+    zero_wav_data_size: bool,
+    wav_data_size: int | None,
 ) -> AsyncGenerator[bytes]:
     """
     Yield the raw PCM bytes from ``audio_input``, after a WAV header for a WAV stream.
@@ -94,10 +102,14 @@ async def _pcm_passthrough_stream(
     :param audio_input: The PCM stream to pass through.
     :param output_format: Format the stream is sent in: WAV or raw PCM.
     :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
+    :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares, None
+        for a stream of unknown length.
     """
     async with aclosing(audio_input):
         if output_format.content_type == ContentType.WAV:
-            yield create_streaming_wave_header(output_format, zero_wav_data_size=zero_wav_data_size)
+            yield create_streaming_wave_header(
+                output_format, wav_data_size, zero_wav_data_size=zero_wav_data_size
+            )
         async for chunk in audio_input:
             yield chunk
 
@@ -223,6 +235,7 @@ class LiveSources:
         if request.method != "GET":
             return await self._serve_audio_source_head(request, session, player)
 
+        part = asked_stream_part(request, player)
         source_stream = await self._open_audio_source_for_request(session, player)
         try:
             resp, audio_bytes = await self._prepare_audio_source_stream(
@@ -231,6 +244,7 @@ class LiveSources:
                 session=session,
                 streamdetails=source_stream.streamdetails,
                 stream_session_id=source_stream.stream_session_id,
+                part=part,
             )
             source_stream.mark_served()
             self.streams._active_output_streams += 1
@@ -441,6 +455,7 @@ class LiveSources:
         session: AudioSourceSession,
         streamdetails: StreamDetails,
         stream_session_id: str,
+        part: range | None = None,
     ) -> tuple[web.StreamResponse, AsyncGenerator[bytes]]:
         """
         Open the response for a live audio source and build the audio behind it.
@@ -450,6 +465,8 @@ class LiveSources:
         :param session: The session whose source is being streamed.
         :param streamdetails: The stream details resolved for that source.
         :param stream_session_id: Token of the stream request that claimed the session.
+        :param part: The bytes of the stream to answer with, as a part of a file, None for
+            the stream itself.
         :return: The prepared response and the encoded audio to write to it.
         """
         pcm_format, output_format = await self._audio_source_formats(request, player, streamdetails)
@@ -457,19 +474,22 @@ class LiveSources:
         icy = self.streams._icy_framing(
             request, player, lambda: _audio_source_track_info(session, source_name)
         )
-        resp = web.StreamResponse(
-            status=200,
-            reason="OK",
-            headers={
-                **(icy.headers if icy else {}),
-                **_audio_source_headers(source_name, output_format.output_format_str),
-            },
-        )
-        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
-            resp.content_length = calculate_content_length(
-                output_format, DECLARED_STREAM_LENGTH_SECONDS
-            )
+        headers = {
+            **(icy.headers if icy else {}),
+            **_audio_source_headers(source_name, output_format.output_format_str),
+        }
+        stream_part = None
+        if part is None:
+            resp = web.StreamResponse(status=200, reason="OK", headers=headers)
+            if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
+                resp.content_length = declared_stream_size(output_format)
+        else:
+            # a part is cut by its place in the stream, which titles framed in would shift
+            headers.pop("icy-metaint", None)
+            stream_part = StreamPart(part, output_format, headers)
+            resp = stream_part.response
         await resp.prepare(request)
+        wav_data_size = declared_wav_data_size(output_format) if stream_part else None
 
         audio_input = self.streams.audio.get_audio_source_stream(
             streamdetails=streamdetails,
@@ -507,6 +527,7 @@ class LiveSources:
                 output_format,
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
         else:
             audio_input, filter_params = self.streams.audio.get_live_dsp_stream(
@@ -525,7 +546,10 @@ class LiveSources:
                 extra_input_args=output_pacing_args(PacingProfile.LOW_LATENCY),
                 zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE
                 in player.playback_quirks,
+                wav_data_size=wav_data_size,
             )
+        if stream_part is not None:
+            return resp, stream_part.cut(audio_bytes)
         return resp, _with_stream_titles(audio_bytes, icy) if icy else audio_bytes
 
     async def _audio_source_formats(

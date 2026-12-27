@@ -253,6 +253,7 @@ from music_assistant.models.media_capabilities import AudioSourceMixin, AudioStr
 from music_assistant.models.music_provider import (
     MusicProvider,
     ProviderPlayingElsewhereError,
+    ProviderStreamHeldError,
     ProviderStreamLimitError,
 )
 
@@ -1437,7 +1438,10 @@ class StreamsAudio:
         Compatible provider mappings are reselected while the owning provider has no free
         source-stream slot. A source that holds such a slot and that nothing needs is stopped
         first, and another queue holding that slot is made to give it up when it is paused, or
-        when it plays the account for someone other than the owner this playback is for.
+        when it plays the account for someone other than the owner this playback is for. As a
+        last resort, another queue whose playback holds the only slot is stopped when the
+        provider's take-over setting lets this start do so (see
+        PlayerQueuesController.has_stream_slot_to_take_over).
         Other AudioErrors propagate as on a direct buffer request.
 
         :param queue_item: Queue item whose source should be buffered.
@@ -1447,7 +1451,8 @@ class StreamsAudio:
         :param allow_provider_match: Whether an on-demand cross-provider match may widen
             the candidates when all are saturated.
         :param take_over_slots: Whether another queue may be made to give up the slot it
-            holds, as a paused queue or one playing the account for someone else does.
+            holds, as a paused queue, one playing the account for someone else or one whose
+            playback this start takes over does.
         :param consumer_connected: Reports whether the consumer this audio is for is still
             connected; once it reports False, no source is opened for it.
         :param user: The party the buffer is for, which uses it from here until it calls
@@ -1455,8 +1460,8 @@ class StreamsAudio:
         :return: The buffer, or None when the consumer reported it left or the queue no
             longer wants audio for the item.
         :raises ProviderStreamLimitError: If no source slot becomes available within the budget.
-        :raises ProviderStreamHeldError: If another player's realtime playback holds the only
-            slot of the source and the item needs a new one, refused without waiting.
+        :raises ProviderStreamHeldError: If another player's playback holds the only slot of the
+            source and the item needs a new one, refused without waiting.
         """
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (buffer_lock := self._audio_buffer_locks.get(lock_key)) is None:
@@ -5151,11 +5156,30 @@ class StreamsAudio:
                 alternatives_left or busy_instances or match_pending or slot_to_take_over
             )
             if last_resort and not resumes:
-                # a realtime source keeps its slot until its item ends, so the budget would
-                # run out with nothing to show for it: refused as soon as one holds it instead
-                self.mass.player_queues.refuse_held_stream_slot(
-                    streamdetails.provider, queue_item.queue_id
-                )
+                # a source paced by playback keeps its slot until its item ends, so the budget
+                # would run out with nothing to show for it: refused as soon as one holds it instead
+                try:
+                    self.mass.player_queues.refuse_held_stream_slot(
+                        streamdetails.provider, queue_item.queue_id
+                    )
+                except ProviderStreamHeldError:
+                    # unless the provider's take-over setting lets this start stop it
+                    if not (
+                        take_over_slots
+                        and self.mass.player_queues.has_stream_slot_to_take_over(
+                            streamdetails.provider, queue_item.queue_id, stop_playback=True
+                        )
+                        and await self._take_over_stream_slot(
+                            streamdetails.provider,
+                            queue_item.queue_id,
+                            deadline,
+                            stop_playback=True,
+                        )
+                    ):
+                        raise
+                    # that playback stopped and its slot comes free: wait for it here
+                    final_pass = True
+                    continue
                 provider = self.mass.get_provider(streamdetails.provider, return_unavailable=True)
                 if isinstance(provider, MusicProvider) and self._stream_slot_undecided(
                     provider, queue_item.queue_id
@@ -5290,9 +5314,17 @@ class StreamsAudio:
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
         :param take_over_slots: Whether another queue may be made to give its slot up.
-        :raises ProviderStreamLimitError: When another queue's realtime playback holds the slot.
+        :raises ProviderStreamLimitError: When another queue's playback holds the slot.
         """
-        self.mass.player_queues.refuse_held_stream_slot(provider_instance, queue_id)
+        try:
+            self.mass.player_queues.refuse_held_stream_slot(provider_instance, queue_id)
+        except ProviderStreamHeldError:
+            # unless the provider's take-over setting lets this start stop that playback
+            if take_over_slots and self.mass.player_queues.has_stream_slot_to_take_over(
+                provider_instance, queue_id, stop_playback=True
+            ):
+                return True
+            raise
         return take_over_slots and self.mass.player_queues.has_stream_slot_to_take_over(
             provider_instance, queue_id
         )
@@ -5313,10 +5345,11 @@ class StreamsAudio:
 
     def _stream_slot_undecided(self, provider: MusicProvider, queue_id: str) -> bool:
         """
-        Return whether it is open if another queue's realtime playback keeps the only slot.
+        Return whether it is open if another queue's playback keeps the only slot.
 
-        That is open while the slot is reserved for another queue, and while a realtime
-        source of another queue has the slot and no audio yet.
+        That is open while the slot is reserved for another queue, while a realtime source of
+        another queue has the slot and no audio yet, and while a source of another queue still
+        fills its buffer, which it may fill up.
 
         :param provider: The provider a slot is needed on.
         :param queue_id: The queue that needs the slot.
@@ -5329,9 +5362,14 @@ class StreamsAudio:
             return any(
                 reserved_for != queue_id for reserved_for in provider.stream_slot_reservations
             )
-        # a source that has its slot and no audio yet can still fail and give it back
+        # a source that has its slot and no audio yet can still fail and give it back, and one
+        # that still fills its buffer either gives it back or fills up and keeps it
         return any(
-            holder.is_realtime and holder.queue_id != queue_id and not holder.ready.is_set()
+            holder.queue_id != queue_id
+            and (
+                (holder.is_realtime and not holder.ready.is_set())
+                or (holder.is_buffering and not holder.paced_by_playback)
+            )
             for holder in provider.stream_slot_holders
         )
 
@@ -5404,7 +5442,7 @@ class StreamsAudio:
             raise ProviderPlayingElsewhereError(provider, device_name)
 
     async def _take_over_stream_slot(
-        self, provider_instance: str, queue_id: str, deadline: float
+        self, provider_instance: str, queue_id: str, deadline: float, stop_playback: bool = False
     ) -> bool:
         """
         Make another queue give up a slot of the given provider, within the capacity budget.
@@ -5412,6 +5450,8 @@ class StreamsAudio:
         :param provider_instance: The provider instance a slot is needed on.
         :param queue_id: The queue that needs the slot.
         :param deadline: Event loop time by which the handover has to be done.
+        :param stop_playback: Stop the queue whose playback holds the only slot instead (see
+            PlayerQueuesController.has_stream_slot_to_take_over).
         :return: Whether the other queue's session was ended, which frees its slot shortly.
         """
         remaining = deadline - asyncio.get_running_loop().time()
@@ -5422,7 +5462,7 @@ class StreamsAudio:
             # take longer than the budget of the playback waiting for them
             async with asyncio.timeout(remaining):
                 return await self.mass.player_queues.take_over_stream_slot(
-                    provider_instance, queue_id
+                    provider_instance, queue_id, stop_playback
                 )
         except TimeoutError:
             return False

@@ -3501,6 +3501,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
 | comes on a speaker that is slow to start, and the pause timeout falls meanwhile | Clients see the player go from paused to playing, never idle in between, and the pause timeout no longer counts. |
 | is taken by the speaker, which never plays | The player is idle a pause timeout after the play. |
 | is followed by a pause before the speaker plays | The pause stops the speaker again: the player stays paused, and a play after that plays the track on from 5 s. |
+| comes while the speaker still fades the music out for the pause, as a Sendspin player does | The play waits until the fade has played out and the speaker stopped, then plays the track on from 5 s. |
 
 - End-to-end: **yes** for a play 5 s after the pause: the `elapsed_tracks_pause` check of the lab
   on its Sendspin player, which resumes 5 s after the pause; **possible with** a check of the lab
@@ -3511,6 +3512,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
   - `test_queue_paused_by_a_stop.py::test_a_resume_shortly_before_the_pause_timeout_plays_on`
   - `test_queue_paused_by_a_stop.py::test_a_resume_that_never_plays_leaves_its_player_idle`
   - `test_queue_paused_by_a_stop.py::test_a_pause_during_a_resume_stops_the_start_and_stays_paused`
+  - `test_queue_paused_by_a_stop.py::test_a_resume_during_the_fade_of_a_pause_waits_for_it_and_plays_on`
 
 ### PAUSE-18 · A queue paused on a player that can not pause keeps its position
 

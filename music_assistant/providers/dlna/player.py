@@ -140,6 +140,10 @@ class DLNAPlayer(PlayerProtocol):
         manufacturer = (self.device.manufacturer or "").lower()
         if "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]"):
             quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
+        # a Cambridge Audio NP30 asks for a radio station or a live source as a part of a
+        # file, and only plays an answer that is one
+        if "np30" in f"{self.device.model_name} {self.device.name}".lower():
+            quirks.add(PlaybackQuirk.REQUIRES_CONTENT_RANGE)
         return quirks
 
     @property
