@@ -51,8 +51,8 @@ def _short_session(monkeypatch: pytest.MonkeyPatch) -> SendspinPlaybackSession:
     session._next_media = None
     session._next_media_ready = asyncio.Event()
     session._replacement = None
+    session._skip = None
     session._announcement = None
-    session._play_not_before_us = None
     session._dsp_feed_lock = asyncio.Lock()
     session._dsp_generation = 0
     session._dsp_refeed_task = None

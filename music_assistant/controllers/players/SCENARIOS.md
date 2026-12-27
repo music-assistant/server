@@ -1565,16 +1565,16 @@ Next or a Previous 6 s later. A Next within 5 s of another one shows its track a
 when no further one came in for a second. Den may still be starting the track of the first Next by
 then, which can take seconds: it gives that start up, so no press waits for it. Nexts that go on
 after the queue shows its last track change nothing: the last track plays. A Previous while Den
-still starts a track goes to the one before it, however long that start takes. When Den fades the
-music out before it starts another track, a Next that a quick Next breaks off still fades out, and
-Den starts the track the presses end on after its own fade.
+still starts a track goes to the one before it, however long that start takes. When Den crossfades
+into another track out of the one it plays, a Next that a quick Next breaks off still crossfades
+into its track, and the queue keeps showing the track the presses end on, which Den plays next.
 
 - End-to-end: **yes**.
 - Proven by:
   - `test_commands.py::test_a_next_or_a_previous_plays_its_track_at_once`
   - `test_commands.py::test_a_next_soon_after_another_one_waits_a_second_for_a_further_one`
   - `test_commands.py::test_quick_nexts_break_off_a_start_that_takes_long`
-  - `test_commands.py::test_quick_nexts_on_a_speaker_that_fades_out_play_the_track_they_end_on`
+  - `test_commands.py::test_quick_nexts_on_a_speaker_that_crossfades_play_the_track_they_end_on`
   - `test_commands.py::test_a_previous_goes_further_back_while_a_track_starts_slowly`
   - `test_commands.py::test_nexts_past_the_last_track_play_the_last_track`
 
@@ -1637,22 +1637,6 @@ whose music service is still looking it up at the clear does not go to Den at al
 - Proven by:
   - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
   - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
-
-### BUSY-21 · A Next or a seek on a flow stream knows which track of the stream played
-
-Den plays the first of four tracks of its queue as one flow stream, which has moved on to the
-second track. The user presses Next, or seeks in the second track. The queue starts its stream
-anew, with the third track or with the second one from the position of the seek, and while it has
-Den play that stream it still knows that the stream before played the second track. A Sendspin
-speaker that fades the music out on a skip tells the two apart by that: it fades out for the Next
-and for a skip back to the track the stream started with, and cuts the music for the seek.
-
-- End-to-end: **possible with** a Sendspin player that plays its queue as one stream, and a
-  recording of its audio to tell a fade from a cut.
-- Proven by:
-  - `test_commands.py::test_a_next_or_a_seek_on_a_flow_stream_knows_the_track_of_it_that_played`
-  - `tests/providers/sendspin/test_skip_fade.py::test_a_flow_stream_skips_from_the_item_it_plays_now`
-  - `tests/providers/sendspin/test_skip_fade.py::test_a_new_flow_stream_plays_the_item_it_started_with_until_the_queue_places_it`
 
 ## What a stopped player keeps for a moment
 

@@ -331,6 +331,18 @@ def _known_duration(media: PlayerMedia) -> float | None:
     return media.duration if media.duration and media.duration > 0 else None
 
 
+def _skips_to_another_item(current: PlayerMedia | None, media: PlayerMedia) -> bool:
+    """Return whether the media is another item of the queue that the current media is from."""
+    return (
+        current is not None
+        and bool(media.source_id)
+        and media.source_id == current.source_id
+        and bool(media.queue_item_id)
+        and bool(current.queue_item_id)
+        and media.queue_item_id != current.queue_item_id
+    )
+
+
 def _controller_commands(playing: PlayerQueue | PlayerSource | None) -> list[MediaCommand]:
     """Return the controller commands a source can handle, all of them for a queue or no source."""
     if not isinstance(playing, PlayerSource):
@@ -366,7 +378,7 @@ if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
     from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import MediaItemPalette
-    from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
+    from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
     from music_assistant_models.streamdetails import StreamDetails
 
@@ -1501,9 +1513,6 @@ class SendspinPlayer(SendspinBasePlayer):
     _play_generation: int = 0
     _pending_cast_app_ready: asyncio.Future[Any] | None = None
     _content_takeover_pending: bool = False
-    # The entry of the flow stream log of its queue that the position of the player was last
-    # found in when the playback started: a later one is of the stream that plays now.
-    _flow_entry_at_play: PlayLogEntry | None = None
     # Item (uri and queue item id) of the metadata last published to the group.
     _published_item: tuple[str, str | None] | None = None
     # The metadata last published, also while it is still scheduled to take effect.
@@ -1810,10 +1819,8 @@ class SendspinPlayer(SendspinBasePlayer):
             }
 
         prev_media_identity = self._media_identity()
-        # a seek or a restart of the item that plays cuts the audio, a skip to another item fades it
-        fade_out = self._skips_to_another_item(media)
+        skips_to_another_item = _skips_to_another_item(self._attr_current_media, media)
         self._attr_current_media = media
-        self._flow_entry_at_play = self._flow_entry_playing(media.source_id)
         self._attr_elapsed_time = None
         self._attr_elapsed_time_last_updated = None
 
@@ -1837,10 +1844,17 @@ class SendspinPlayer(SendspinBasePlayer):
         if members_ready and not await self._wait_for_member_cast_apps(members_ready, generation):
             return
 
+        if skips_to_another_item:
+            if await self.playback_session.skip_to(media):
+                # the running playback crossfades into the item
+                if generation == self._play_generation:
+                    self.update_state()
+                return
+            if generation != self._play_generation:
+                # stopped or replaced while the skip was tried
+                return
         # The spec reserves stream/end for queue-empty, not track changes.
-        await self.playback_session.cancel(
-            "new media requested", keep_stream=True, fade_out=fade_out
-        )
+        await self.playback_session.cancel("new media requested", keep_stream=True)
         if generation != self._play_generation:
             # stopped, replaced or regrouped during the cancel: don't start it
             return
@@ -3763,32 +3777,6 @@ class SendspinPlayer(SendspinBasePlayer):
         if file_seek_s is None:
             file_seek_s = float(queue_item.streamdetails.seek_position or 0)
         return track_flow_start_s, file_seek_s
-
-    def _skips_to_another_item(self, media: PlayerMedia) -> bool:
-        """Return whether the media is another item of the queue than the item that plays now."""
-        current = self._attr_current_media
-        if current is None or not media.source_id or media.source_id != current.source_id:
-            return False
-        playing_item_id = current.queue_item_id
-        # a flow stream plays the items after its first one too: the queue finds the one that
-        # plays in the log of the stream, once it placed the position of the stream in it
-        entry = self._flow_entry_playing(current.source_id)
-        if entry is not None and entry is not self._flow_entry_at_play:
-            playing_item_id = entry.queue_item_id
-        return (
-            bool(media.queue_item_id)
-            and bool(playing_item_id)
-            and media.queue_item_id != playing_item_id
-        )
-
-    def _flow_entry_playing(self, queue_id: str | None) -> PlayLogEntry | None:
-        """
-        Return the entry of the flow stream log of a queue that its position was last found in.
-
-        :param queue_id: The queue, None for media that is not of a queue.
-        """
-        queue_data = self.mass.player_queues.queue_data_or_none(queue_id) if queue_id else None
-        return None if queue_data is None else queue_data.flow_log_entry_playing
 
     def _timeline_anchored(
         self,

@@ -7,7 +7,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from itertools import groupby
+from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
@@ -69,7 +69,8 @@ from music_assistant.providers.sendspin.bridge_role import (
     BridgePlayerRole,
 )
 from music_assistant.providers.sendspin.constants import CONF_SMOOTH_TRANSITIONS
-from music_assistant.providers.sendspin.pause_fade import PAUSE_FADE_S, SKIP_FADE_S, PauseFade
+from music_assistant.providers.sendspin.pause_fade import PauseFade
+from music_assistant.providers.sendspin.skip_crossfade import SKIP_CROSSFADE_S, SkipCrossfade
 
 if TYPE_CHECKING:
     import logging
@@ -180,14 +181,11 @@ _ANNOUNCEMENT_MAX_WAIT_US = 3_000_000
 _PAUSE_FADE_MAX_DELAY_US = 2_000_000
 # The longest a pause waits for its fade to play out, also when the source stalls meanwhile.
 _PAUSE_FADE_TIMEOUT_S = 5.0
-# A skip to another item whose fade would start later than this after the skip is not faded
-# but cut, as is one whose fade is not sent within the timeout.
-_SKIP_FADE_MAX_DELAY_US = 1_000_000
-_SKIP_FADE_TIMEOUT_S = 1.0
-# A skip cuts the audio it faded out this long after it reached silence, so what a player drops
-# from the start of the encoded frame that holds the cut is silence. The fade ends with twice
-# this much silence, as the cut needs audio sent after it.
-_SKIP_CUT_AFTER_FADE_US = 50_000
+# A skip whose crossfade would start later than this after the skip is not crossfaded but cut.
+_SKIP_CROSSFADE_MAX_DELAY_US = 2_000_000
+# What the commit of the first audio of an item skipped to takes at most, so it still plays at
+# the start of the crossfade.
+_SKIP_COMMIT_SLACK_US = 50_000
 _LIVE_TIMING_LOG_INTERVAL_US = 60_000_000
 # A live source may only know whether it has play times once its first audio arrives, after
 # the server already sent some silence; until then, keep checking.
@@ -453,6 +451,13 @@ class _ItemReplacement:
 
 
 @dataclass(slots=True)
+class _Skip:
+    media: PlayerMedia
+    # False when the session cannot crossfade into the item
+    done: asyncio.Future[bool]
+
+
+@dataclass(slots=True)
 class _JoinCatchupState:
     """
     Per-member state for a join-catchup processor replaying history through DSP.
@@ -664,11 +669,10 @@ class SendspinPlaybackSession:
         self._faded_in_offsets: set[int] = set()
         self._producer_task: asyncio.Task[None] | None = None
         self._replacement: _ItemReplacement | None = None
-        # the announcement mixed into the session audio, or the fade of a pause or a skip
-        self._announcement: AnnouncementOverlay | PauseFade | None = None
-        # where the fade of the playback this one took over from ends: the players play that
-        # fade to its end, so the first audio of this one starts no earlier
-        self._play_not_before_us: int | None = None
+        self._skip: _Skip | None = None
+        # the announcement mixed into the session audio, the fade of a pause, or the crossfade
+        # of a skip
+        self._announcement: AnnouncementOverlay | PauseFade | SkipCrossfade | None = None
         # whether the running stream plays at the play times of its live source
         self._timed_live_audio = False
         # wakes a commit loop that waits for audio, while a playback runs
@@ -806,6 +810,53 @@ class SendspinPlaybackSession:
         task.cancel()
         return await asyncio.shield(replacement.done)
 
+    async def skip_to(self, media: PlayerMedia) -> bool:
+        """
+        Skip to another item of the queue the session plays, with a short crossfade into it.
+
+        The item that plays fades out over the start of the given item, from the first audio
+        the players can still take anew. The players keep their stream.
+
+        :param media: The item of the queue to play now.
+        :return: False when the session cannot crossfade into the item, so only a new playback
+            plays it.
+        """
+        task = self._producer_task
+        push_stream = self._push_stream
+        if (
+            task is None
+            or task.done()
+            or push_stream is None
+            or self._announcement is not None
+            or self._replacement is not None
+            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
+            # the queue starts a continuous stream anew for any item
+            or self.player.playback_method is not PlaybackMethod.PLAYER_QUEUE
+            or not media.source_id
+            or media.source_id != self._queue_id
+            or not media.queue_item_id
+            or self._plays_live_audio(media)
+            or any(self._plays_live_audio(item) for _, item in self._item_starts)
+            or self.player.mass.streams.audio.fade_pending(media.source_id)
+            or not self._group_takes_timed_clears()
+            # not offered on the outputs of bridged players, which it was not tried on
+            or any(
+                isinstance(role, BridgePlayerRole)
+                for client in self.player.api.group.clients
+                for role in client.active_roles
+            )
+            or self._pull_channels != 2
+            or self._item_pull(media) != (2, None)
+            or (start_us := self.earliest_announcement_us()) is None
+            or start_us - push_stream.now_us() > _SKIP_CROSSFADE_MAX_DELAY_US
+        ):
+            return False
+        # set now, so no pause fade or announcement starts while the session cuts for the skip
+        self._announcement = SkipCrossfade(self._pcm_format)
+        skip = self._skip = _Skip(media, asyncio.get_running_loop().create_future())
+        task.cancel()
+        return await asyncio.shield(skip.done)
+
     @property
     def plays_audio(self) -> bool:
         """Return whether the session is sending audio that has not come to its end."""
@@ -882,11 +933,24 @@ class SendspinPlaybackSession:
         they were. After the fade the audio stays silent until the playback is cancelled.
         """
         push_stream = self._push_stream
-        if push_stream is None or (fade := self._start_fade(_PAUSE_FADE_MAX_DELAY_US)) is None:
+        wake_commit_loop = self._wake_commit_loop
+        if (
+            push_stream is None
+            or wake_commit_loop is None
+            or self._announcement is not None
+            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
+            # a source that pauses ends its audio itself, so there is nothing left to fade
+            or any(media.media_type == MediaType.AUDIO_SOURCE for _, media in self._item_starts)
+            or not self._group_takes_timed_clears()
+            or (start_us := self.earliest_announcement_us()) is None
+            or start_us - push_stream.now_us() > _PAUSE_FADE_MAX_DELAY_US
+        ):
             return
+        fade = self._announcement = PauseFade(self._pcm_format)
         if (metadata_role := self.player._metadata_role) is not None:
             # the players show where the pause was pressed, not the audio that fades out
             metadata_role.freeze_progress()
+        wake_commit_loop()
         try:
             async with asyncio.timeout(_PAUSE_FADE_TIMEOUT_S):
                 await fade.wait_ended(push_stream.now_us)
@@ -939,9 +1003,7 @@ class SendspinPlaybackSession:
         if pipeline is not None and pipeline.processor is not None:
             await self._close_member_ffmpeg(pipeline.processor)
 
-    async def cancel(
-        self, reason: str, *, keep_stream: bool = False, fade_out: bool = False
-    ) -> None:
+    async def cancel(self, reason: str, *, keep_stream: bool = False) -> None:
         """
         Cancel and await the active playback task, if any.
 
@@ -949,9 +1011,6 @@ class SendspinPlaybackSession:
         :param keep_stream: Keep the stream active for a track change and only have clients
             clear their buffers. Unencrypted clients and clients on a wire from before Sendspin
             spec #177 get their stream ended instead.
-        :param fade_out: For a skip to another item: fade the audio out first, where the player
-            of the session has smooth transitions switched on and the audio can be faded. The
-            stream stays active then, and the next playback starts after the fade.
         """
         task = self.playback_task
         if task is None:
@@ -961,13 +1020,11 @@ class SendspinPlaybackSession:
                 self.playback_task = None
             return
         self.player.logger.debug("Cancelling playback task (%s)", reason)
-        # shielded, so the stream is still cut after the fade when the caller is cancelled
-        if not (fade_out and await asyncio.shield(self._cancel_after_fade(task, reason))):
-            self._cancel_requested = True
-            task.cancel(msg=reason)
-            if keep_stream:
-                with suppress(Exception):
-                    self._stop_push_stream(keep_stream=True)
+        self._cancel_requested = True
+        task.cancel(msg=reason)
+        if keep_stream:
+            with suppress(Exception):
+                self._stop_push_stream(keep_stream=True)
         with suppress(asyncio.CancelledError, Exception):
             await task
         if self.playback_task is task:
@@ -1554,7 +1611,9 @@ class SendspinPlaybackSession:
         # a flush only needs the clients cleared when audio went out since the last clear
         committed_since_clear = False
 
-        async def _produce_pending_chunks(item_media: PlayerMedia | None) -> None:
+        async def _produce_pending_chunks(
+            item_media: PlayerMedia | None, late_after_us: int | None = None
+        ) -> None:
             while item_media is not None:
                 if (
                     self._item_starts
@@ -1565,17 +1624,18 @@ class SendspinPlaybackSession:
                     )
                 ):
                     self._faded_in_offsets.add(produced_us)
-                item_start_us = produced_us
                 self._opening_item = item_media
                 try:
-                    await _produce_item_chunks(item_media)
+                    await _produce_item_chunks(item_media, late_after_us)
                     # A source shorter than the start queue plays what it has.
                     start_queued.set()
                 finally:
+                    sent_no_audio = self._opening_item is item_media
                     # an item that ends without audio still takes its turn, so the queue moves on
                     self._opening_item = None
+                late_after_us = None
                 if (
-                    produced_us == item_start_us
+                    sent_no_audio
                     and len(self._item_starts) > 1
                     and item_media.source_id
                     and item_media.queue_item_id
@@ -1599,6 +1659,11 @@ class SendspinPlaybackSession:
             finally:
                 placed.cancel()
                 await asyncio.gather(placed, return_exceptions=True)
+            await _queue_silence_under(overlay)
+
+        async def _queue_silence_under(
+            overlay: AnnouncementOverlay | PauseFade | SkipCrossfade,
+        ) -> None:
             while (
                 self._announcement is overlay
                 and not overlay.cancelled
@@ -1628,6 +1693,12 @@ class SendspinPlaybackSession:
                 pending.pcm = overlay.mix(pending.pcm, produced_us, self._pcm_format)
                 if pending.pulled is not None:
                     pending.pulled = self._mix_into_pulled(overlay, pending.pulled, produced_us)
+                if (
+                    isinstance(overlay, SkipCrossfade)
+                    and (end_offset_us := overlay.end_offset_us) is not None
+                    and produced_us + pending.duration_us >= end_offset_us
+                ):
+                    self._announcement = None
             pending_backlog.append(pending)
             pending_duration_us += pending.duration_us
             # A full queue blocks the producer, so it cannot grow any further.
@@ -1699,7 +1770,9 @@ class SendspinPlaybackSession:
                     return
                 await asyncio.sleep((remaining_us - lead_us) / 1_000_000)
 
-        async def _produce_item_chunks(item_media: PlayerMedia) -> None:
+        async def _produce_item_chunks(
+            item_media: PlayerMedia, late_after_us: int | None = None
+        ) -> None:
             starts_item = item_media if self._item_starts else None
             item_offset_us = produced_us
             self._item_pulls.pop(item_offset_us, None)
@@ -1728,6 +1801,8 @@ class SendspinPlaybackSession:
                         self._open_in_layout(item_offset_us),
                     )
                 )
+                if late_after_us is not None:
+                    audio_source = _audio_skipped_to(audio_source, late_after_us)
                 async for chunk in audio_source:
                     if not chunk:
                         continue
@@ -1775,6 +1850,53 @@ class SendspinPlaybackSession:
                     except asyncio.CancelledError:
                         await close_task
                         raise
+
+        async def _audio_skipped_to(
+            source: AsyncGenerator[bytes], late_after_us: int
+        ) -> AsyncGenerator[bytes]:
+            # The item skipped to plays at the cut when its first audio comes in time. Else the
+            # item before it fades out to silence and it starts at the end of the crossfade, also
+            # when it ends or fails without audio.
+            first_audio: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+            late_fade = asyncio.create_task(_fade_out_when_late(late_after_us, first_audio))
+            try:
+                try:
+                    async for chunk in source:
+                        if chunk and not first_audio.done():
+                            first_audio.set_result(True)
+                            # a fade that started meanwhile goes before the audio
+                            await late_fade
+                        yield chunk
+                except MusicAssistantError:
+                    if not first_audio.done():
+                        first_audio.set_result(False)
+                    await late_fade
+                    raise
+                if not first_audio.done():
+                    first_audio.set_result(False)
+                await late_fade
+            finally:
+                late_fade.cancel()
+                await asyncio.gather(late_fade, return_exceptions=True)
+                await source.aclose()
+
+        async def _fade_out_when_late(
+            late_after_us: int, first_audio: asyncio.Future[bool]
+        ) -> None:
+            with suppress(TimeoutError):
+                async with asyncio.timeout(
+                    max(0, late_after_us - push_stream.now_us()) / 1_000_000
+                ):
+                    if await asyncio.shield(first_audio):
+                        return
+            if not isinstance(crossfade := self._announcement, SkipCrossfade):
+                return
+            await _queue_silence_under(crossfade)
+            # the item starts where its audio does
+            offset_us, media = self._item_starts[-1]
+            self._item_starts[-1] = (produced_us, media)
+            if (pull_channels := self._item_pulls.pop(offset_us, None)) is not None:
+                self._item_pulls[produced_us] = pull_channels
 
         async def _switch_to_item_format(item_media: PlayerMedia) -> None:
             if (streamdetails := self._get_item_streamdetails(item_media)) is None:
@@ -1883,6 +2005,66 @@ class SendspinPlaybackSession:
                 await _report_timeline(anchor_us, push_stream.now_us())
             return True
 
+        async def _cut_for_skip(media: PlayerMedia) -> int | None:
+            """
+            Cut the audio for a skip at the first audio the players can take anew.
+
+            The crossfade of the skip starts there, with the audio of the item that played.
+
+            :param media: The item the session skips to.
+            :return: The server-clock time of the cut, None when the players take no cut in time.
+            """
+            nonlocal produced_us
+            if not isinstance(crossfade := self._announcement, SkipCrossfade):
+                return None
+            queued = [pending_chunks.get_nowait() for _ in range(pending_chunks.qsize())]
+            for _ in queued:
+                pending_chunks.task_done()
+            dropped = list(pending_backlog)
+            pending_backlog.clear()
+            await self._drop_from_dsp_refeed(dropped)
+            # the member DSP processes hold back their last chunk until their input ends
+            self._producer_eof_sent = True
+            await self._write_eof_to_member_pipelines()
+            await _commit_queued_chunks()
+            async with self._state_lock:
+                _, sent_until_us, resend = self._replaceable_audio(push_stream)
+            latest_us = push_stream.now_us() + _SKIP_CROSSFADE_MAX_DELAY_US
+            cut_us: int | None = None
+            cut_offset_us = self._produced_audio_us
+            if resend:
+                if resend := await self._cut_sent_audio(push_stream, resend, latest_us):
+                    cut_us = resend[0].start_time_us
+                    cut_offset_us = cut_us - resend[0].timeline_start_us
+            elif sent_until_us <= latest_us:
+                # nothing that was sent can be sent again, so the skip starts after it
+                cut_us = sent_until_us
+            if cut_us is None:
+                self._announcement = None
+                crossfade.cancel()
+                return None
+            tail = self._skip_tail(
+                cut_offset_us,
+                chain((chunk.pcm for chunk in resend), (chunk.pcm for chunk in dropped)),
+            )
+            async with self._state_lock:
+                self._history = deque(
+                    chunk for chunk in self._history if chunk.start_time_us < cut_us
+                )
+                self._produced_audio_us = cut_offset_us
+                self._item_starts = [item for item in self._item_starts if item[0] < cut_offset_us]
+                self._faded_in_offsets = {o for o in self._faded_in_offsets if o < cut_offset_us}
+                # the queue plays the item in a session of its own
+                self._queue_session_id = get_media_session_id(media)
+                self._producer_eof_sent = False
+            produced_us = cut_offset_us
+            self._next_media = None
+            self._next_media_ready.clear()
+            # the member DSP processes take the audio before the cut first, as for an announcement
+            await self._feed_member_pipelines_again(pending_backlog)
+            crossfade.start(cut_offset_us, tail)
+            return cut_us
+
         anchor_move_task_id = f"sendspin_anchor_move_{uuid4().hex}"
         first_heard_task_id = f"sendspin_first_heard_{uuid4().hex}"
         first_heard_scheduled = False
@@ -1893,8 +2075,8 @@ class SendspinPlaybackSession:
         async def _report_timeline(anchor_us: int, now_us: int) -> None:
             nonlocal last_elapsed_update_s, reported_anchor_us, reported_upcoming
             nonlocal first_heard_scheduled, first_heard_reported, report_when_heard
-            if isinstance(self._announcement, PauseFade):
-                # the player shows the pause, not the audio that fades out
+            if isinstance(self._announcement, (PauseFade, SkipCrossfade)):
+                # the player shows the pause or the item it skips to, not the audio that fades out
                 return
             # The first commit reports too, since beats published before it were timed
             # from an estimated start. Later moves are compared against the last reported
@@ -2011,6 +2193,9 @@ class SendspinPlaybackSession:
             await _report_timeline(anchor_us, now_us)
 
         async def _apply_item_start() -> None:
+            nonlocal last_elapsed_update_s
+            # an item that starts publishes its position from there
+            last_elapsed_update_s = None
             if (anchor_us := self._timeline_start_us) is not None:
                 await _report_timeline(anchor_us, push_stream.now_us())
 
@@ -2393,9 +2578,6 @@ class SendspinPlaybackSession:
                             pending.duration_us,
                             waiting_since_us,
                             pending.duration_us,
-                            play_start_us=self._take_first_play_start_us(push_stream.now_us())
-                            if commit_count == 0
-                            else None,
                             pulled=pending.pulled,
                         )
                         is None
@@ -2417,17 +2599,32 @@ class SendspinPlaybackSession:
         )
         try:
             item_media: PlayerMedia | None = media
+            # the latest the first audio of an item skipped to is queued to play at the cut
+            late_after_us: int | None = None
             while item_media is not None:
                 producer_task = self._producer_task = asyncio.create_task(
-                    _produce_pending_chunks(item_media)
+                    _produce_pending_chunks(item_media, late_after_us)
                 )
-                item_media = None
+                item_media = late_after_us = None
                 try:
                     await producer_task
                 except asyncio.CancelledError:
-                    replacement = self._replacement
                     current_task = asyncio.current_task()
-                    if replacement is None or (current_task and current_task.cancelling()):
+                    if current_task and current_task.cancelling():
+                        raise
+                    if (skip := self._skip) is not None:
+                        cut_us = await _cut_for_skip(skip.media)
+                        self._skip = None
+                        if not skip.done.done():
+                            skip.done.set_result(cut_us is not None)
+                        if cut_us is not None:
+                            self.player.logger.debug("Skipped to %s", skip.media.uri)
+                            item_media = skip.media
+                            late_after_us = (
+                                cut_us - self._scheduled_lead_us() - _SKIP_COMMIT_SLACK_US
+                            )
+                        continue
+                    if (replacement := self._replacement) is None:
                         raise
                     kept = await _cut_items_from(replacement)
                     self._replacement = None
@@ -2444,11 +2641,15 @@ class SendspinPlaybackSession:
             self._audio_ended = True
             producer_stopped_cleanly = True
         finally:
-            # an ending session leaves nothing to replace
+            # an ending session leaves nothing to replace, and plays no item it skips to
             if (replacement := self._replacement) is not None:
                 self._replacement = None
                 if not replacement.done.done():
                     replacement.done.set_result(True)
+            if (skip := self._skip) is not None:
+                self._skip = None
+                if not skip.done.done():
+                    skip.done.set_result(False)
             remove_dsp_handler()
             if producer_stopped_cleanly and not self._cancel_requested and not commit_task.done():
                 try:
@@ -3572,7 +3773,8 @@ class SendspinPlaybackSession:
             behind the audio that is sent again, or it only woke the loop.
         """
         overlay = self._announcement
-        if overlay is not None and overlay.pending:
+        # the crossfade of a skip is placed by the cut for the skip
+        if overlay is not None and not isinstance(overlay, SkipCrossfade) and overlay.pending:
             pending_chunks.requeue([pending])
             pending_chunks.task_done()
             await self._place_announcement(overlay, push_stream, pending_chunks, pending_backlog)
@@ -3658,7 +3860,10 @@ class SendspinPlaybackSession:
         await self._feed_member_pipelines_again(pending_backlog)
 
     def _mix_into_pulled(
-        self, overlay: AnnouncementOverlay | PauseFade, pulled: bytes, offset_us: int
+        self,
+        overlay: AnnouncementOverlay | PauseFade | SkipCrossfade,
+        pulled: bytes,
+        offset_us: int,
     ) -> bytes:
         """
         Return the audio of a chunk as it was pulled in a layout, with an announcement mixed in.
@@ -3735,6 +3940,29 @@ class SendspinPlaybackSession:
             if (index == 0 or starts_item) and await push_stream.clear_from(chunk.start_time_us):
                 return resend[index:]
         return []
+
+    def _skip_tail(self, cut_offset_us: int, audio: Iterable[bytes]) -> bytes:
+        """
+        Return the audio of the item that played from the cut of a skip on, as far as it fades out.
+
+        That is up to the crossfade length, or up to the start of an item after it.
+
+        :param cut_offset_us: Where the cut is in the session audio.
+        :param audio: The chunks of session audio from the cut on, in order.
+        """
+        tail_us = int(SKIP_CROSSFADE_S * 1_000_000)
+        if (
+            end_us := next((o for o, _ in self._item_starts if o >= cut_offset_us), None)
+        ) is not None:
+            tail_us = min(tail_us, end_us - cut_offset_us)
+        frame_size = self._pcm_format.channels * self._pcm_format.bit_depth // 8
+        tail_size = tail_us * self._pcm_format.sample_rate // 1_000_000 * frame_size
+        tail = bytearray()
+        for pcm in audio:
+            if len(tail) >= tail_size:
+                break
+            tail += pcm
+        return bytes(tail[:tail_size])
 
     async def _feed_member_pipelines_again(self, pending_backlog: deque[_PendingChunk]) -> None:
         """
@@ -3952,8 +4180,6 @@ class SendspinPlaybackSession:
         ps = self._push_stream
         if ps is None or ps.is_stopped:
             return
-        # the players drop the audio they were sent, the fade of a playback before included
-        self._play_not_before_us = None
         if snapshot_progress and (metadata_role := self.player._metadata_role) is not None:
             # The group can only resolve the live position while the stream is up; once
             # it is down the freeze can just re-emit the last anchor that was pushed.
@@ -3987,103 +4213,6 @@ class SendspinPlaybackSession:
             if (connection := client.connection) is not None and connection.uses_pre_spec_177_wire
             for role in client.active_roles
         }
-
-    async def _cancel_after_fade(self, task: asyncio.Task[None], reason: str) -> bool:
-        """
-        Fade the audio out, then cancel the playback task and stop the stream where it ends.
-
-        The players keep the audio up to there, and the next playback starts after it.
-
-        :param task: The playback task to cancel.
-        :param reason: Why the task is being cancelled, for the cancel message.
-        :return: Whether the task is cancelled or no longer this session's, False when the
-            audio cannot be faded or cut after the fade, which leaves the task running.
-        """
-        push_stream = self._push_stream
-        # a playback that sent nothing yet stops without a cut, so the players play the fade
-        # of the playback before it to its end
-        if self._timeline_start_us is not None or self._play_not_before_us is None:
-            if (
-                push_stream is None
-                # a bridged player lets go of what a stream sent it once the next one starts
-                or any(
-                    isinstance(role, BridgePlayerRole)
-                    for client in self.player.api.group.clients
-                    for role in client.active_roles
-                )
-                or (
-                    fade := self._start_fade(
-                        _SKIP_FADE_MAX_DELAY_US,
-                        SKIP_FADE_S,
-                        2 * _SKIP_CUT_AFTER_FADE_US / 1_000_000,
-                    )
-                )
-                is None
-            ):
-                return False
-            try:
-                async with asyncio.timeout(_SKIP_FADE_TIMEOUT_S):
-                    end_us = await fade.wait_sent()
-            except TimeoutError:
-                self.player.logger.debug("The fade of the skip was not sent in time")
-                end_us = None
-            if task.done() or self.playback_task is not task:
-                # stopped or replaced meanwhile
-                return True
-            cut_us = None if end_us is None else end_us - _SKIP_CUT_AFTER_FADE_US
-            if cut_us is None or not await push_stream.clear_from(cut_us):
-                return False
-            self._play_not_before_us = cut_us
-        self._cancel_requested = True
-        task.cancel(msg=reason)
-        if push_stream is not None:
-            push_stream.stop(keep_stream=True)
-        return True
-
-    def _start_fade(
-        self, max_delay_us: int, fade_s: float = PAUSE_FADE_S, silence_s: float = 0.0
-    ) -> PauseFade | None:
-        """
-        Fade the audio out to silence, from the first audio the players can still take anew.
-
-        :param max_delay_us: The longest time from now the fade may start in.
-        :param fade_s: How long the audio takes to go down to silence.
-        :param silence_s: How long the silence lasts that the fade ends with.
-        :return: The fade, None when the player of the session has smooth transitions
-            switched off or the audio cannot be faded.
-        """
-        push_stream = self._push_stream
-        wake_commit_loop = self._wake_commit_loop
-        if (
-            push_stream is None
-            or wake_commit_loop is None
-            or self._announcement is not None
-            or not self.player.config.get_value(CONF_SMOOTH_TRANSITIONS, True)
-            # a source that pauses ends its audio itself, so there is nothing left to fade
-            or any(media.media_type == MediaType.AUDIO_SOURCE for _, media in self._item_starts)
-            or not self._group_takes_timed_clears()
-            or (start_us := self.earliest_announcement_us()) is None
-            or start_us - push_stream.now_us() > max_delay_us
-        ):
-            return None
-        fade = self._announcement = PauseFade(self._pcm_format, fade_s, silence_s)
-        wake_commit_loop()
-        return fade
-
-    def _take_first_play_start_us(self, now_us: int) -> int | None:
-        """
-        Return where the first audio of the playback starts, for its first commit.
-
-        That is no earlier than the end of the fade of the playback before it. None leaves the
-        start to the stream.
-
-        :param now_us: The current server-clock time.
-        """
-        not_before_us = self._play_not_before_us
-        self._play_not_before_us = None
-        if not_before_us is None or not_before_us <= now_us + self._scheduled_lead_us():
-            return None
-        return not_before_us
 
     async def _reset_session_state(self) -> None:
         """Drop all per-session playback state so the next session starts clean."""
