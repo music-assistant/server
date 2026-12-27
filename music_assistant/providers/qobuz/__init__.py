@@ -118,6 +118,8 @@ PARSED_ITEM_CACHE_CHECKSUM = "instance_id_provider_v2"
 
 CONF_QUALITY = "quality"
 
+FAVORITE_TYPES = {MediaType.ARTIST: "artists", MediaType.ALBUM: "albums", MediaType.TRACK: "tracks"}
+
 
 class QobuzRecommendationRow(NamedTuple):
     """A Discover row backed by a Qobuz album list."""
@@ -295,6 +297,27 @@ class QobuzProvider(MusicProvider):
         for item in await self._get_all_items(endpoint, key="playlists"):
             if item and item["id"]:
                 yield self._parse_playlist(item)
+
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """
+        Return a marker that changes when the favourite artists, albums or tracks change.
+
+        :param media_type: The media type of the library listing.
+        :return: The marker, or None for playlists and when Qobuz leaves out the total or the
+            newest favourite with its date.
+        """
+        # playlists get no marker: their tracks change while the listing stays the same
+        if (favorite_type := FAVORITE_TYPES.get(media_type)) is None:
+            return None
+        result = await self._get_data(
+            "favorite/getUserFavorites", type=favorite_type, limit=1, offset=0
+        )
+        listing = (result or {}).get(favorite_type) or {}
+        # Qobuz lists the newest favourite first
+        newest = (listing.get("items") or [{}])[0]
+        if listing.get("total") is None or not newest.get("id") or not newest.get("favorited_at"):
+            return None
+        return f"{listing['total']}|{newest['id']}|{newest['favorited_at']}"
 
     @use_cache(3600 * 24 * 30, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)  # Cache for 30 days
     async def get_artist(self, prov_artist_id: str) -> Artist:

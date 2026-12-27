@@ -6,7 +6,9 @@ which the flow engine saves when the flow finishes. When the player reaches Musi
 another address than the one players fetch the audio from, it offers that address first. A
 problem its protocol declares can also hand over to something else that helps. For a problem
 that no setting fixes, such as a weak Wi-Fi signal or a firewall, it explains what the user can
-do. When nothing of that helps, the flow ends in a report of the problem instead.
+do. When nothing of that helps, the flow ends in a report of the problem instead. A player that
+fetches its audio over HTTP can first try other playback quirks, on the advice of a maintainer:
+those count until the server restarts and are never saved.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
 the player holds them. Besides its own problems it offers the ones that protocol declares.
@@ -15,11 +17,11 @@ the player holds them. Besides its own problems it offers the ones that protocol
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
-from music_assistant_models.enums import ConfigEntryType, ProviderType
+from music_assistant_models.enums import ConfigEntryType, ProtocolRole, ProviderType
 
 from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
@@ -71,6 +73,7 @@ from music_assistant.controllers.config.troubleshoot.helpers import (
     set_target,
 )
 from music_assistant.helpers.util import get_publish_ip_candidates, is_on_local_subnet
+from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
@@ -102,6 +105,22 @@ CONF_PUBLISH_IP_HINT: Final[str] = "troubleshoot_publish_ip_hint"
 
 # the step that offers the address the player reaches Music Assistant on as the published one
 PUBLISH_IP_STEP_ID: Final[str] = "publish_ip"
+
+CONF_DELIVERY_ACTION: Final[str] = "troubleshoot_delivery_action"
+CONF_DELIVERY_LEADER_NOTE: Final[str] = "troubleshoot_delivery_leader_note"
+CONF_DELIVERY_HINT: Final[str] = "troubleshoot_delivery_hint"
+CONF_DELIVERY_OPTIONS: Final[str] = "troubleshoot_delivery_options"
+DELIVERY_REPORT: Final[str] = "report"
+DELIVERY_TRY: Final[str] = "try"
+DELIVERY_RESET: Final[str] = "reset"
+# the step that offers to try other playback quirks, called delivery options there, or report
+DELIVERY_ACTION_STEP_ID: Final[str] = "report_or_try"
+# the step with the playback quirks to try
+DELIVERY_OPTIONS_STEP_ID: Final[str] = "delivery_options"
+# FINISH steps once the audio is delivered by the quirks to try, or by the declared ones again,
+# with nothing saved; the result holds the player_id
+DELIVERY_TRIED_STEP_ID: Final[str] = "delivery_options_tried"
+DELIVERY_RESET_STEP_ID: Final[str] = "delivery_options_reset"
 
 # the steps that explain what the user can do about a problem no setting fixes, by the problem
 GUIDANCE_STEP_IDS: Final = {
@@ -144,8 +163,9 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     Run the part of the troubleshooter for a player.
 
     Finishes with the values to save, by the key of their entry in the config of the player, on
-    the step a declared problem hands over on, on the step for guidance that helps, or on the
-    report step with the problem and the details of the player to report.
+    the step a declared problem hands over on, on the step for guidance that helps, on a step
+    for the playback quirks the user tries, or on the report step with the problem and the
+    details of the player to report.
 
     :param session: The session of the flow.
     :param player: The player to troubleshoot.
@@ -230,6 +250,10 @@ async def run_player_troubleshooter(session: SetupSession, player: Player) -> No
     else:
         if (guidance_step_id := GUIDANCE_STEP_IDS.get(problem)) and await offer_guidance(
             session, guidance_step_id
+        ):
+            return
+        if problem == PROBLEM_NOT_LISTED and await _offer_delivery_options(
+            session, player, protocol
         ):
             return
         reported_problem = "" if problem == PROBLEM_NOT_LISTED else problem
@@ -384,6 +408,88 @@ async def _offer_player_changes(
         finish_step_id=PLAYER_SAVED_STEP_ID,
         notes=notes,
     )
+
+
+async def _offer_delivery_options(
+    session: SetupSession, player: Player, protocol: PlayerProtocol | None
+) -> bool:
+    """
+    Offer to try other playback quirks on a player, before its problem is reported.
+
+    A player that does not fetch its audio over HTTP has none to try, and is asked nothing. One
+    that is synced to a leader is pointed to that leader, which fetches the audio of the group.
+
+    :param session: The session of the flow.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    :return: Whether the flow finished; False when the user goes on to report the problem.
+    """
+    # the streams of a group that Music Assistant forms go by the quirks of its members
+    if (
+        protocol is None
+        or not protocol.uses_http_streaming
+        or protocol.role == ProtocolRole.VIRTUAL
+    ):
+        return False
+    players = session.mass.players
+    entries: list[ConfigEntry] = []
+    actions = [DELIVERY_REPORT]
+    if (leader := _get_group_leader(session.mass, player)) is None:
+        actions.append(DELIVERY_TRY)
+    else:
+        entries.append(
+            ConfigEntry(
+                key=CONF_DELIVERY_LEADER_NOTE,
+                type=ConfigEntryType.LABEL,
+                translation_params=[leader.name],
+            )
+        )
+    if players.get_playback_quirks_override(protocol.protocol_id) is not None:
+        actions.append(DELIVERY_RESET)
+    entries.append(
+        ConfigEntry(
+            key=CONF_DELIVERY_ACTION,
+            type=ConfigEntryType.STRING,
+            required=True,
+            options=[ConfigValueOption(action) for action in actions],
+            expanded_options=True,
+        )
+    )
+    values = await session.form(entries, step_id=DELIVERY_ACTION_STEP_ID)
+    if (action := values[CONF_DELIVERY_ACTION]) == DELIVERY_REPORT:
+        return False
+    declared = protocol.declared_playback_quirks
+    quirks = declared
+    if action == DELIVERY_TRY:
+        values = await session.form(
+            [
+                ConfigEntry(key=CONF_DELIVERY_HINT, type=ConfigEntryType.LABEL),
+                ConfigEntry(
+                    key=CONF_DELIVERY_OPTIONS,
+                    type=ConfigEntryType.STRING,
+                    multi_value=True,
+                    # a client puts the default back when the last option is taken out, so an
+                    # empty one is what lets the user take out the only quirk of a player
+                    default_value=[],
+                    value=[
+                        quirk.value for quirk in PlaybackQuirk if quirk in protocol.playback_quirks
+                    ],
+                    required=False,
+                    options=[ConfigValueOption(quirk.value) for quirk in PlaybackQuirk],
+                ),
+            ],
+            step_id=DELIVERY_OPTIONS_STEP_ID,
+            last_step=True,
+        )
+        quirks = {
+            PlaybackQuirk(value) for value in cast("list[str]", values[CONF_DELIVERY_OPTIONS])
+        }
+    await players.override_playback_quirks(protocol, quirks)
+    session.finish_step_id = (
+        DELIVERY_RESET_STEP_ID if quirks == declared else DELIVERY_TRIED_STEP_ID
+    )
+    await session.finish({"player_id": player.player_id})
+    return True
 
 
 async def _get_publish_ip_change(mass: MusicAssistant, player: Player) -> ConfigEntry | None:
@@ -630,6 +736,7 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
     :param settings: The playback settings of the player.
     """
     lines = _get_device_lines(player, settings.protocol)
+    lines.extend(_get_playback_quirks_lines(mass, player, settings.protocol))
     lines.extend(describe_settings(mass, list(settings.entries.values())))
     return "\n".join(lines)
 
@@ -696,6 +803,58 @@ def _get_device_lines(player: Player, protocol: PlayerProtocol | None) -> list[s
     if protocol is not None:
         lines.append(f"Plays through: {protocol.provider.manifest.name}")
     return lines
+
+
+def _get_playback_quirks_lines(
+    mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
+) -> list[str]:
+    """
+    Return the playback quirks the user tries against the declared ones, in plain English.
+
+    Includes those of the group leader the player is synced to, unless they say the same. Empty
+    while the declared ones count.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    :param protocol: The protocol the player plays through.
+    """
+    changes = _get_tried_quirks(protocol)
+    lines = [f"Delivery options switched {state} to try: {quirks}" for state, quirks in changes]
+    if (leader := _get_group_leader(mass, player)) is not None:
+        leader_changes = _get_tried_quirks(mass.players.get_playback_protocol(leader))
+        if leader_changes != changes:
+            lines.extend(
+                f"Delivery options switched {state} to try on the group leader: {quirks}"
+                for state, quirks in leader_changes
+            )
+    return lines
+
+
+def _get_tried_quirks(protocol: PlayerProtocol | None) -> list[tuple[str, str]]:
+    """
+    Return the playback quirks the user switched on and off to try on a protocol.
+
+    :param protocol: The protocol a player plays through.
+    :return: "on" or "off" with the quirks, for each that has any.
+    """
+    if protocol is None:
+        return []
+    declared, tried = protocol.declared_playback_quirks, protocol.playback_quirks
+    return [
+        (state, ", ".join(sorted(quirk.value for quirk in quirks)))
+        for state, quirks in (("on", tried - declared), ("off", declared - tried))
+        if quirks
+    ]
+
+
+def _get_group_leader(mass: MusicAssistant, player: Player) -> Player | None:
+    """
+    Return the leader a player is synced to, None when it is not synced.
+
+    :param mass: The MusicAssistant instance.
+    :param player: The player.
+    """
+    return mass.players.get_player(player.synced_to) if player.synced_to else None
 
 
 async def _get_failing_player_providers(mass: MusicAssistant) -> list[ProviderConfig]:

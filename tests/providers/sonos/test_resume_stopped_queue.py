@@ -5,6 +5,7 @@ A stop has the speaker leave its playback session, so its play button finds noth
 and the speaker reports that it has no content. The queue that played on it is resumed then.
 """
 
+import contextlib
 import logging
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
@@ -14,11 +15,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiosonos.const import EventType as SonosEventType
 from aiosonos.const import PlaybackErrorEvent
-from music_assistant_models.enums import PlaybackState
+from aiosonos.exceptions import CommandTimeout
+from music_assistant_models.enums import MediaType, PlaybackState
 from music_assistant_models.player_queue import PlayerQueue
 
+from music_assistant.models.player import PlayerMedia
 from music_assistant.providers.sonos.player import SonosPlayer
-from tests.providers.sonos.test_player import _connected_player, _scheduled_tasks
+from tests.providers.sonos.test_player import (
+    _connected_player,
+    _report_playing_our_queue,
+    _scheduled_tasks,
+)
 
 if TYPE_CHECKING:
     from aiosonos.api.models import PlaybackError
@@ -177,3 +184,50 @@ async def test_the_resume_leaves_a_queue_that_changed_before_it_got_the_lock(cha
     await scheduled[0]
 
     mass.player_queues.resume.assert_not_awaited()
+
+
+@pytest.mark.parametrize("answer", ["accepted", "unanswered"])
+async def test_a_load_the_speaker_could_not_fetch_is_not_repeated(
+    caplog: pytest.LogCaptureFixture, answer: str
+) -> None:
+    """
+    A speaker that can not reach the stream server reports no content for each load.
+
+    It accepts the load when the server refuses the connection, and leaves the load unanswered
+    when nothing answers at all. Once it played again, its play button resumes the queue.
+    """
+    player, mass, _, scheduled = _stopped_speaker()
+    client = cast("MagicMock", player.client)
+    client.player.is_passive = False
+    client.player.group_members = ["sonos_player"]
+    client.player.group.active_session_id = "session"
+    client.player.group.play_cloud_queue = AsyncMock(
+        side_effect=CommandTimeout("loadCloudQueue", 10) if answer == "unanswered" else None
+    )
+    mass.streams.resolve_stream_url = AsyncMock(return_value="http://ma/single/track1.flac")
+    media = PlayerMedia(
+        uri="library://track/1",
+        media_type=MediaType.TRACK,
+        source_id=QUEUE_ID,
+        queue_item_id="track1",
+        queue_session_id="session-1",
+    )
+
+    with contextlib.suppress(CommandTimeout):
+        await player.play_media(media)
+    client.player.group.play_cloud_queue.assert_awaited_once()
+    # the report on the load can still follow after a stop
+    player._forget_queue()
+    player._on_playback_error(_no_content())
+
+    assert not scheduled
+    assert len(_warnings(caplog)) == 1
+
+    _report_playing_our_queue(client.player.group, cast("str", player.wire_item_id("track1")))
+    player.update_attributes()
+    player._forget_queue()
+    player._on_playback_error(_no_content())
+
+    assert len(scheduled) == 1
+    await scheduled[0]
+    mass.player_queues.resume.assert_awaited_once_with(QUEUE_ID)

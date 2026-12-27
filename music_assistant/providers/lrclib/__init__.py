@@ -17,6 +17,7 @@ from music_assistant_models.media_items import MediaItemMetadata, Track
 
 from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.provider_proxy import wait_for_background_share
 from music_assistant.helpers.throttle_retry import (
     ThrottlerManager,
     parse_retry_after,
@@ -157,6 +158,7 @@ class LrclibProvider(MetadataProvider):
 
     @use_cache(3600 * 24 * 14)  # Cache for 14 days
     @throttle_with_retries
+    @wait_for_background_share
     async def _get_data(self, /, **params: Any) -> dict[str, Any] | None:
         """Get data from LRCLib API with throttling and retries."""
         headers = {"User-Agent": MASS_USER_AGENT}

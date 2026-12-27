@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from typing import Any
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import ytmusicapi
@@ -100,7 +100,7 @@ async def test_search_is_anonymous() -> None:
     mock_ytm.search.return_value = []
     with patch.object(ytmusicapi, "YTMusic", return_value=mock_ytm) as mock_ytmusic:
         await helpers.search(query="test")
-    mock_ytmusic.assert_called_once_with(language="en")
+    mock_ytmusic.assert_called_once_with(auth=None, language="en", user=None, requests_session=ANY)
 
 
 async def test_get_album_passes_auth_headers_and_user() -> None:
@@ -110,7 +110,9 @@ async def test_get_album_passes_auth_headers_and_user() -> None:
     headers = {"cookie": "abc"}
     with patch.object(ytmusicapi, "YTMusic", return_value=mock_ytm) as mock_ytmusic:
         await helpers.get_album(headers=headers, prov_album_id="album", user="123")
-    mock_ytmusic.assert_called_once_with(auth=headers, language="en", user="123")
+    mock_ytmusic.assert_called_once_with(
+        auth=headers, language="en", user="123", requests_session=ANY
+    )
 
 
 async def test_get_album_survives_missing_audio_playlist_id() -> None:
@@ -167,7 +169,9 @@ async def test_rate_track_passes_auth_headers_and_user() -> None:
         await helpers.rate_track(
             headers=headers, prov_track_id="video", rating=LikeStatus.DISLIKE, user="123"
         )
-    mock_ytmusic.assert_called_once_with(auth=headers, user="123")
+    mock_ytmusic.assert_called_once_with(
+        auth=headers, language="en", user="123", requests_session=ANY
+    )
     mock_ytm.rate_song.assert_called_once_with(videoId="video", rating=LikeStatus.DISLIKE)
 
 

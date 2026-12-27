@@ -23,6 +23,7 @@ from music_assistant.helpers.process import (
     open_in_thread,
     parse_child_process_name,
 )
+from tests.common import hold_loop_clock
 
 # Comfortably beyond the OS pipe capacity plus asyncio's default high-water mark,
 # so the bytes are guaranteed to still be queued in our own write buffer.
@@ -41,12 +42,11 @@ _NOISY_CHILD = (
     "import sys, time; sys.stdout.write('x' * 300000); sys.stdout.flush(); time.sleep(30)"
 )
 
-# Exits on SIGINT, but only after a pause, so a reader is still blocked on stdout
-# once close() stops waiting for it (the tests shorten that wait to well below the
-# pause), and then writes more than a pipe holds: unless something keeps reading,
-# it blocks on the full pipe instead of exiting. The handler only flags the signal:
-# SIGINT can land while "ready" is still being flushed, and a write from the handler
-# would then fail as reentrant.
+# Exits on SIGINT, but only after a pause, so it is still running when close() starts
+# to wait for its exit, and then writes more than a pipe holds: unless something keeps
+# reading, it blocks on the full pipe instead of exiting. The handler only flags the
+# signal: SIGINT can land while "ready" is still being flushed, and a write from the
+# handler would then fail as reentrant.
 _SLOW_EXIT_LINE = "bye" * 21
 _SLOW_EXIT_LINES = 5000
 _SLOW_EXIT_CHILD = f"""
@@ -624,7 +624,8 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     SIGINT by itself is then reaped as such rather than SIGKILLed, and the
     reader sees everything it wrote on the way out.
     """
-    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0.2)
+    # close() leaves the pipe to the reader at once
+    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0)
     proc = AsyncProcess(
         [sys.executable, "-c", _SLOW_EXIT_CHILD], stdout=True, stderr=asyncio.subprocess.STDOUT
     )
@@ -632,6 +633,9 @@ async def test_close_leaves_a_live_reader_in_charge_of_stdout(
     lines: list[str] = []
     ready = asyncio.Event()
     reader = asyncio.create_task(_collect_lines(proc.iter_stdout(), lines, ready))
+    # the loop's clock stands still until the reader has read the child out, so close()
+    # never gets to its SIGKILL of a child that is exiting, however slow the machine is
+    hold_loop_clock(monkeypatch, until=reader.done)
     await asyncio.wait_for(ready.wait(), 5)
 
     async with asyncio.timeout(5):

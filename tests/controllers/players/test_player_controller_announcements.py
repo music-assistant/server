@@ -2852,6 +2852,7 @@ class TestAnnouncementInPlace:
         # each lock request with whether the player's own lock was held at that moment
         assert requests == [
             ("playback_m1", False),
+            ("announcement_m1", False),
             ("playback_g1", False),
             ("playback_m1", False),
         ]

@@ -47,6 +47,7 @@ from music_assistant.providers.music_quiz.suggestions import (
     SuggestionCandidate,
     answer_labels_are_too_close,
 )
+from tests.common import use_ai_controller
 
 # album types whose year describes a reissue rather than an original release
 UNTRUSTED_ALBUM_TYPES = frozenset({AlbumType.COMPILATION, AlbumType.LIVE, AlbumType.SOUNDTRACK})
@@ -204,6 +205,7 @@ def _mass() -> MagicMock:
     mass.music.search = AsyncMock(return_value=SimpleNamespace(tracks=[]))
     mass.music.recency.snapshot = AsyncMock(return_value=RecencySnapshot(now=0))
     mass.get_providers_supporting_feature = MagicMock(return_value=[])
+    use_ai_controller(mass)
     return mass
 
 
@@ -2103,7 +2105,7 @@ async def test_ai_bonus_timeout_falls_back_to_real_catalog() -> None:
     ]
     provider = _ai_provider()
 
-    async def _stall(_prompt: str) -> str:
+    async def _stall(_prompt: str, **_kwargs: object) -> str:
         await asyncio.sleep(1)
         return ""
 

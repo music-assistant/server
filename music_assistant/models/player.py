@@ -270,6 +270,7 @@ class Player:
         self._external_pause_since: float | None = None
         self._ended_external_source: str | None = None
         self._foreign_protocol_id: str | None = None
+        self._protocol_can_group_with: set[str] = set()
         # the protocols the state lists, with what they were built from
         self._protocol_infos_cache: tuple[Any, list[PlayerProtocolInfo]] | None = None
         # the level and mute the player had, by feature, when its own protocol became
@@ -578,6 +579,16 @@ class Player:
         device that the announcement needs.
         """
         return self._device_playback_state
+
+    @property
+    def protocol_can_group_with(self) -> set[str]:
+        """
+        Return the ids of the players the audio protocols of the player can group with.
+
+        These are also given while the player plays a source of its own, such as a TV input,
+        which keeps them out of can_group_with.
+        """
+        return self._protocol_can_group_with
 
     @property
     def config(self) -> PlayerConfig:
@@ -2100,6 +2111,7 @@ class Player:
     ) -> None:
         """Apply the effects of the newly derived state and signal what changed."""
         self._foreign_protocol_id = effects.foreign_protocol_id
+        self._protocol_can_group_with = effects.protocol_can_group_with
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
             self._active_output_protocol = None

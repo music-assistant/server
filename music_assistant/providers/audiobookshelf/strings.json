@@ -1,26 +1,31 @@
 {
   "config_entries": {
-    "label": {
-      "label": "Please provide the address of your Audiobookshelf instance. To authenticate you have two options: a) Provide username AND password. Leave the API key empty. b) Provide ONLY an API key."
+    "auth_method": {
+      "label": "How do you want to sign in?",
+      "options": {
+        "password": "Username and password",
+        "api_key": "API key"
+      },
+      "option_descriptions": {
+        "api_key": "Choose this when you sign in to Audiobookshelf through another service (OIDC)."
+      }
     },
     "url": {
       "label": "Server",
-      "description": "The URL of the Audiobookshelf server to connect to. For example https://abs.domain.tld/ or http://192.168.1.4:13378/"
+      "description": "For example `http://192.168.1.4:13378` or `https://abs.example.com`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "[%key:common::config_entries::username::description%]"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "[%key:common::config_entries::password::description%]"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "api_token": {
-      "label": "API key _instead_ of user/ password. (ABS version >= 2.26)",
-      "description": "Instead of using a username and password, you may provide an API key (ABS version >= 2.26). Please consult the docs."
+      "label": "API key"
     },
-    "token": {
-      "label": "old token"
+    "api_token_saved": {
+      "label": "[%key:provider.audiobookshelf::config_entries::api_token::label%]",
+      "description": "Leave this empty to keep the API key you entered before."
     },
     "verify_ssl": {
       "label": "[%key:common::config_entries::verify_ssl::label%]",
@@ -29,6 +34,20 @@
     "hide_empty_podcasts": {
       "label": "Hide empty podcasts.",
       "description": "This will skip podcasts with no episodes associated."
+    }
+  },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Connect to Audiobookshelf",
+      "description": "Audiobookshelf keeps the listening progress of each user. Sign in as the user whose progress you want to see in Music Assistant."
+    },
+    "user": {
+      "title": "Connect to Audiobookshelf",
+      "description": "Enter the address of your Audiobookshelf server, and the username and password you sign in with there."
+    },
+    "api_key": {
+      "title": "Connect to Audiobookshelf",
+      "description": "Enter the address of your Audiobookshelf server and the API key of your user. The [Audiobookshelf guide](https://www.audiobookshelf.org/guides/api-keys/) shows how to create one.\n\nOn a version before 2.26, enter the token of your user instead. An admin finds it in the Audiobookshelf settings, under Users."
     }
   },
   "media": {

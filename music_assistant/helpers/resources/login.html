@@ -46,6 +46,7 @@
     </style>
 </head>
 <body>
+{CONSENT_CARD}
     <div class="login-container">
         <div class="logo">
             <img src="logo.png" alt="Music Assistant">
@@ -86,6 +87,27 @@
         const returnUrl = urlParams.get('return_url');
         const deviceName = urlParams.get('device_name');
         const joinCode = urlParams.get('join');
+
+        // The question about the return address, only on the page when the server has to ask it
+        const loginContainer = document.querySelector('.login-container');
+        const consentCard = document.getElementById('consentCard');
+
+        // Show the question about the return address in place of the form, or the form again
+        function showConsentCard(show) {
+            consentCard.classList.toggle('hidden', !show);
+            loginContainer.classList.toggle('hidden', show);
+            // the card, not a button: a second Enter after the password must not answer the question
+            if (show) consentCard.focus();
+        }
+
+        if (consentCard) {
+            showConsentCard(false);
+            document.getElementById('consentContinue').addEventListener('click', (e) => {
+                e.preventDefault();
+                showConsentCard(false);
+                signIn(true);
+            });
+        }
 
         // Show error message
         function showError(message) {
@@ -133,14 +155,9 @@
                         btn.className = 'btn btn-secondary';
                         btn.type = 'button';
 
-                        let providerName = provider.provider_type;
-                        if (provider.provider_type === 'homeassistant') {
-                            providerName = 'Home Assistant';
-                        } else if (provider.provider_type === 'google') {
-                            providerName = 'Google';
-                        }
-
-                        btn.innerHTML = `<span>Sign in with ${providerName}</span>`;
+                        const label = document.createElement('span');
+                        label.textContent = `Sign in with ${provider.name}`;
+                        btn.appendChild(label);
                         btn.onclick = () => initiateOAuth(provider.provider_id);
 
                         container.appendChild(btn);
@@ -152,8 +169,13 @@
         }
 
         // Handle form submission
-        document.getElementById('loginForm').addEventListener('submit', async (e) => {
+        document.getElementById('loginForm').addEventListener('submit', (e) => {
             e.preventDefault();
+            signIn(false);
+        });
+
+        // Sign in with the credentials of the form
+        async function signIn(returnUrlConfirmed) {
             hideError();
             setLoading(true);
 
@@ -176,6 +198,11 @@
                     requestBody.return_url = returnUrl;
                 }
 
+                // Tell that the user agreed to the return address
+                if (returnUrlConfirmed) {
+                    requestBody.return_url_confirmed = true;
+                }
+
                 const response = await fetch(`${API_BASE}/auth/login`, {
                     method: 'POST',
                     headers: {
@@ -187,7 +214,9 @@
                 const data = await response.json();
 
                 if (data.success) {
-                    if (data.redirect_to) {
+                    if (data.confirm_return_url) {
+                        showConsentCard(true);
+                    } else if (data.redirect_to) {
                         window.location.href = data.redirect_to;
                     } else {
                         window.location.href = `/?code=${encodeURIComponent(data.token)}`;
@@ -200,12 +229,12 @@
             } finally {
                 setLoading(false);
             }
-        });
+        }
 
         // Initiate OAuth flow
         async function initiateOAuth(providerId) {
             try {
-                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${providerId}`;
+                let authorizeUrl = `${API_BASE}/auth/authorize?provider_id=${encodeURIComponent(providerId)}`;
 
                 // Pass return_url to authorize endpoint if present
                 if (returnUrl) {
@@ -213,13 +242,18 @@
                 }
 
                 const response = await fetch(authorizeUrl);
+                if (!response.ok && !response.headers.get('Content-Type')?.includes('json')) {
+                    // a refused sign-in answers with its reason as plain text
+                    showError(await response.text());
+                    return;
+                }
                 const data = await response.json();
 
                 if (data.authorization_url) {
                     // Redirect directly to OAuth provider
                     window.location.href = data.authorization_url;
                 } else {
-                    showError('Failed to initiate OAuth flow');
+                    showError(data.error || 'Failed to initiate OAuth flow');
                 }
             } catch (error) {
                 showError('Network error. Please try again.');

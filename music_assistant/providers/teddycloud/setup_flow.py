@@ -17,10 +17,6 @@ if TYPE_CHECKING:
 
 _ENTRIES = (
     ConfigEntry(
-        key="label",
-        type=ConfigEntryType.LABEL,
-    ),
-    ConfigEntry(
         key=CONF_URL,
         type=ConfigEntryType.STRING,
         required=True,

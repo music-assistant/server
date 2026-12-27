@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.constants import PlaylistPlayableItem
+    from music_assistant.helpers.live_timing import LiveTiming
 
 
 # payload accepted by ``on_source_control``: seek position (seconds) or volume level
@@ -403,6 +404,50 @@ class AudioSourceMixin(AudioStreamMixin):
         """
         return False
 
+    @property
+    def gives_play_times(self) -> bool:
+        """
+        Return whether the AudioSources of this provider have to be heard at set times.
+
+        Such as in step with the other speakers of the device that sends them. Players ask this
+        before they open a stream; the times of an open stream come from
+        ``get_audio_source_timing``. A source that can be heard at any time leaves this False,
+        also when it gives times to have its audio played at an even pace.
+        """
+        return False
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """
+        Return the play times of a live AudioSource stream, if its source provides them.
+
+        Players that schedule audio themselves (AirPlay, Sendspin) use these instead of their
+        own timeline, so the audio plays when the source intends. Return None (the default)
+        to have the stream scheduled as it arrives.
+
+        :param streamdetails: Stream details of the active AudioSource stream.
+        """
+        return None
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """
+        Handle silence the server inserts into a ``StreamType.CUSTOM`` AudioSource stream.
+
+        The server keeps the stream flowing with silence while the plugin yields nothing,
+        see ``get_audio_sources``. Plugins that time their stream account for it here.
+
+        :param streamdetails: Stream details of the AudioSource stream.
+        :param stream: The stream ``get_audio_stream`` returned, which the silence went into.
+            Stream details can be shared by successive streams of the same source.
+        :param position: Frames the plugin yielded before the silence.
+        :param frames: Frames of silence inserted.
+        """
+
     async def on_source_control(
         self,
         source_id: str,
@@ -523,8 +568,9 @@ class AudioSourceMixin(AudioStreamMixin):
         device's volume slider with MA (e.g. Spotify Connect updating the
         Spotify app's volume display, Yandex Ynison forwarding the new
         level back to the Yandex device). Fired only on the direct queue
-        owner — group volume changes fire once at the group level, not
-        per child.
+        owner — on a group with the volume of the group, also when a single
+        child changed it, never with the volume of a child. The same volume
+        can be passed more than once.
 
         :param source_id: The AudioSource.item_id currently streaming.
         :param volume: The new volume level (0-100).

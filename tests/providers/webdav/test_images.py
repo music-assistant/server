@@ -66,7 +66,23 @@ async def test_embedded_art_in_the_share_is_read_with_credentials(
     assert await provider.resolve_image("Artist/Album/01 Song.flac") == b"embedded"
 
     get_embedded_image.assert_awaited_once_with(
-        "https://user:secret@host.example/dav/Artist/Album/01%20Song.flac"
+        "https://user:secret@host.example/dav/Artist/Album/01%20Song.flac", verify_ssl=True
+    )
+
+
+async def test_embedded_art_follows_the_verify_ssl_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With certificate verification off, ffmpeg reads the embedded art without it as well."""
+    provider, _session = _make_provider()
+    provider.verify_ssl = False
+    get_embedded_image = AsyncMock(return_value=b"embedded")
+    monkeypatch.setattr(provider_module, "get_embedded_image", get_embedded_image)
+
+    assert await provider.resolve_image("Artist/Album/01 Song.flac") == b"embedded"
+
+    get_embedded_image.assert_awaited_once_with(
+        "https://user:secret@host.example/dav/Artist/Album/01%20Song.flac", verify_ssl=False
     )
 
 

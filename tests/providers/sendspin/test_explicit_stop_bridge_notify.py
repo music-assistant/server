@@ -26,6 +26,7 @@ def _player_mock() -> MagicMock:
     mock = MagicMock()
     mock._clear_current_media_metadata = AsyncMock()
     mock.playback_session.cancel = AsyncMock()
+    mock.playback_session.fade_out = AsyncMock()
     mock.api.group.stop = AsyncMock()
     mock.api.group.remove_client = AsyncMock()
     mock.provider.get_protocol = lambda pid, **_: mock.mass.players.get_player(pid)

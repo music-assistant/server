@@ -223,25 +223,46 @@ def test_formats_of_a_sendspin_player_without_audio(protocol_class: type[PlayerP
     ("hires", "pairs"),
     [(False, [(44100, 16)]), (True, [(44100, 24), (48000, 24)])],
 )
+@pytest.mark.parametrize("takes_aac", [False, True])
 @pytest.mark.parametrize(
     "protocol_class",
     [AirPlayPlayer, AirPlayControlPlayer, GenericAirPlayPlayer, AirPlaySpeaker],
 )
 def test_formats_of_an_airplay_player(
-    protocol_class: type[AirPlayPlayer], hires: bool, pairs: list[tuple[int, int]]
+    protocol_class: type[AirPlayPlayer],
+    takes_aac: bool,
+    hires: bool,
+    pairs: list[tuple[int, int]],
 ) -> None:
-    """An AirPlay player plays ALAC, in 44.1 kHz/16 bit or in its 24 bit rates with hi-res on."""
-    protocol = protocol_with_config(protocol_class, {}, [(96000, 24)])
+    """
+    An AirPlay player plays ALAC, in 44.1 kHz/16 bit or in its 24 bit rates with hi-res on.
 
-    with patch.object(
-        protocol_class, "hires_playback_enabled", new_callable=PropertyMock, return_value=hires
-    ):
-        assert offered_formats(protocol) == {
-            "levels": [(LOSSLESS, ContentType.ALAC)],
-            "default": LOSSLESS,
-            "declares_rates": True,
-            "pairs": pairs_of_every_codec(pairs),
+    One that can be sent AAC also has the compressed level, in 44.1 kHz/16 bit.
+    """
+    protocol = protocol_with_config(protocol_class, {"airplay_discovery_info": None}, [(96000, 24)])
+    expected = {
+        "levels": [(LOSSLESS, ContentType.ALAC)],
+        "default": LOSSLESS,
+        "declares_rates": True,
+        "pairs": pairs_of_every_codec(pairs),
+    }
+    if takes_aac:
+        expected["levels"] = [(LOSSLESS, ContentType.ALAC), (COMPRESSED, ContentType.AAC)]
+        expected["pairs"] = {
+            **pairs_of_every_codec(sorted({(44100, 16), *pairs})),
+            ContentType.ALAC: pairs,
+            ContentType.AAC: [(44100, 16)],
         }
+
+    with (
+        patch.object(
+            protocol_class, "hires_playback_enabled", new_callable=PropertyMock, return_value=hires
+        ),
+        patch.object(
+            protocol_class, "_takes_aac", new_callable=PropertyMock, return_value=takes_aac
+        ),
+    ):
+        assert offered_formats(protocol) == expected
 
 
 @pytest.mark.parametrize(

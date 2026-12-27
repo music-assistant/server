@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import time
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import EventType, PlayerType
 
+from music_assistant.constants import ATTR_SHOWN_AS
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
 
 if TYPE_CHECKING:
     from music_assistant_models.event import MassEvent
     from music_assistant_models.player import PlayerMedia, PlayerSource
     from music_assistant_models.player_queue import PlayerQueue
+    from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
@@ -155,6 +157,17 @@ def can_start_playback(mass: MusicAssistant, player_id: str) -> bool:
         and member.type in PLAYBACK_TARGET_TYPES
         for member_id in {*player.group_members, *player.static_group_members}
         if member_id != player.player_id
+    )
+
+
+def get_shown_as(queue_item: QueueItem | None) -> str | None:
+    """
+    Return the title a display shows instead of what the queue item is, if the item is hidden.
+
+    :param queue_item: The queue item to show, if any.
+    """
+    return (
+        cast("str | None", queue_item.extra_attributes.get(ATTR_SHOWN_AS)) if queue_item else None
     )
 
 
