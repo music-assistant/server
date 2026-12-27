@@ -52,6 +52,8 @@ from .constants import (
 from .helpers import ESPHomeSupportedAudioFormat, native_player_macs, normalized_mac
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from hass_client import HomeAssistantClient
     from hass_client.models import CompressedState
     from hass_client.models import Entity as HassEntity
@@ -380,16 +382,29 @@ class HomeAssistantPlayer(PlayerProtocol):
         """Take the entity out of the entities this provider is set up with."""
         cast("HomeAssistantPlayerProvider", self.provider).forget_entity(self.protocol_id)
 
-    def update_from_compressed_state(self, state: CompressedState) -> None:
-        """Handle updating the player with updated info in a HA CompressedState."""
+    def update_from_compressed_state(
+        self, state: CompressedState, removed_attributes: Collection[str] = ()
+    ) -> None:
+        """
+        Handle updating the player with updated info in a HA CompressedState.
+
+        :param state: The new or changed parts of the entity's state.
+        :param removed_attributes: The names of the attributes the entity no longer has.
+        """
         if "s" in state:
             self._attr_playback_state = StateMap.get(state["s"], PlaybackState.IDLE)
             self._attr_available = state["s"] not in UNAVAILABLE_STATES
             if PlayerFeature.POWER in self.supported_features:
                 self._attr_powered = state["s"] not in OFF_STATES
             self._track_ma_playback(state["s"])
-        if "a" in state:
-            self._update_attributes(state["a"])
+        for key in removed_attributes:
+            # external playback is only recognized with both of these known, and an
+            # entity may stop reporting one of them while it plays on
+            if key not in ("media_content_id", "media_title"):
+                self._hass_attributes.pop(key, None)
+        # a removal alone must not judge our own session by values from before it
+        if "a" in state or (removed_attributes and self._attr_active_source):
+            self._update_attributes(state.get("a", {}))
         self.update_state()
 
     def _update_hass_features(self, hass_supported_features: MediaPlayerEntityFeature) -> None:

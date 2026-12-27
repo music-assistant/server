@@ -11,6 +11,7 @@ from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.providers.hass_players.player import HomeAssistantPlayer
+from music_assistant.providers.hass_players.provider import HomeAssistantPlayerProvider
 
 BASE_URL = "http://10.0.0.5:8097"
 PLAYER_ID = "media_player.bedroom"
@@ -23,6 +24,24 @@ def _external_attributes(content_id: str = "spotify:track:42") -> dict[str, Any]
         "media_title": "Some Song",
         "media_artist": "Some Artist",
     }
+
+
+def _push_change(
+    player: HomeAssistantPlayer, added: dict[str, Any], removed: list[str] | None = None
+) -> None:
+    """
+    Deliver a changed state of the entity the way Home Assistant sends it.
+
+    :param player: The player of the entity.
+    :param added: The changed part of the compressed state.
+    :param removed: The names of the attributes the entity no longer has.
+    """
+    provider = HomeAssistantPlayerProvider.__new__(HomeAssistantPlayerProvider)
+    provider._entity_players = {PLAYER_ID: player}
+    diff: dict[str, Any] = {"+": added}
+    if removed:
+        diff["-"] = {"a": removed}
+    provider._on_entity_state_update({"c": {PLAYER_ID: diff}})
 
 
 async def test_ma_playback_detected_when_entity_hides_the_stream_url(
@@ -174,3 +193,89 @@ async def test_non_text_media_content_id_is_ignored(
     assert player._reports_stream_url is False
     assert player._attr_active_source is None
     assert player._attr_current_media is None
+
+
+async def test_next_external_track_drops_the_details_it_does_not_have(
+    player: HomeAssistantPlayer,
+) -> None:
+    """A track without an artist and album does not show those of the track before it."""
+    _push_change(
+        player, {"s": "playing", "a": {**_external_attributes(), "media_album_name": "Some Album"}}
+    )
+
+    _push_change(
+        player,
+        {"a": {"media_content_id": "spotify:episode:1", "media_title": "Some Podcast"}},
+        removed=["media_artist", "media_album_name"],
+    )
+
+    media = player._attr_current_media
+    assert media is not None
+    assert (media.title, media.artist, media.album) == ("Some Podcast", None, None)
+
+
+async def test_removed_detail_is_dropped_without_other_changes(player: HomeAssistantPlayer) -> None:
+    """An attribute that only disappears is dropped, the ones left alone are kept."""
+    _push_change(player, {"s": "playing", "a": _external_attributes()})
+
+    _push_change(player, {}, removed=["media_artist"])
+
+    media = player._attr_current_media
+    assert media is not None
+    assert (media.title, media.artist) == ("Some Song", None)
+
+
+async def test_external_track_without_a_content_id_is_shown(player: HomeAssistantPlayer) -> None:
+    """An entity that stops reporting a content id still shows what it plays next."""
+    _push_change(player, {"s": "playing", "a": _external_attributes()})
+    _push_change(player, {"s": "idle"}, removed=list(_external_attributes()))
+
+    _push_change(player, {"s": "playing", "a": {"media_title": "Next Song"}})
+
+    assert player._attr_active_source == "External"
+    assert player._attr_current_media is not None
+    assert player._attr_current_media.title == "Next Song"
+
+
+async def test_untitled_external_media_takes_over_from_ma(player: HomeAssistantPlayer) -> None:
+    """Another app that plays something without a title still takes the speaker over."""
+    await player.play_media(PlayerMedia(uri="library://track/1", title="MA Track"))
+    stream_url = f"{BASE_URL}/flow/s1/q1/i1/x.mp3"
+    _push_change(
+        player,
+        {"s": "playing", "a": {"media_content_id": stream_url, "media_title": "MA Track"}},
+    )
+
+    other_url = "http://10.0.0.9/file.mp3"
+    _push_change(player, {"a": {"media_content_id": other_url}}, removed=["media_title"])
+
+    assert player._attr_active_source == "External"
+    assert player._attr_current_media is not None
+    assert player._attr_current_media.uri == other_url
+
+
+async def test_external_media_is_cleared_when_the_entity_goes_idle(
+    player: HomeAssistantPlayer,
+) -> None:
+    """An entity that goes idle and drops its media attributes has no external media left."""
+    _push_change(player, {"s": "playing", "a": _external_attributes()})
+
+    _push_change(player, {"s": "idle"}, removed=list(_external_attributes()))
+
+    assert player._attr_active_source is None
+    assert player._attr_current_media is None
+
+
+async def test_removed_detail_does_not_bring_back_the_source_before_ours(
+    player: HomeAssistantPlayer,
+) -> None:
+    """An entity that drops old details before it reports our stream URL keeps our session ours."""
+    player._reports_stream_url = True
+    _push_change(player, {"s": "playing", "a": _external_attributes()})
+    media = PlayerMedia(uri="library://track/1", title="MA Track")
+    await player.play_media(media)
+
+    _push_change(player, {}, removed=["media_artist"])
+
+    assert player._attr_active_source is None
+    assert player._attr_current_media is media
