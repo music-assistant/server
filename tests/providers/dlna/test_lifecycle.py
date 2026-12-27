@@ -355,3 +355,35 @@ async def test_an_extra_sonos_zone_back_first_does_not_take_the_speaker(
     assert scenario.player_of(scenario.protocol(speaker.protocol_id)) == speaker_player
     assert extra.player is not None
     assert extra.player.player_id != speaker_player
+
+
+async def test_an_extra_sonos_zone_keeps_its_own_renderer_when_that_is_back_first(
+    scenario: Scenario,
+) -> None:
+    """After an upgrade, the renderer of an extra zone that reconnects first stays with it."""
+    sonos = await scenario.add_provider("sonos")
+    zone_id = f"{SONOS_UUID}01500"
+    # as an earlier version stored it: neither side reported a zone
+    zone = sonos.protocol(
+        zone_id,
+        "Patio",
+        identifiers={IdentifierType.MAC_ADDRESS: MAC_ADDRESS, IdentifierType.UUID: zone_id},
+    )
+    await scenario.register(zone)
+    zone_player = scenario.player_of(zone)
+    with patch(
+        "tests.providers.dlna.test_lifecycle.udn_identifiers",
+        lambda udn: [(IdentifierType.UUID, udn.removeprefix("uuid:").removesuffix("_MR"))],
+    ):
+        renderer = await _attach_renderer(scenario, f"uuid:{zone_id}_MR")
+    assert renderer.player is not None
+    assert renderer.player.player_id == zone_player
+
+    # the upgrade: the zone reports itself, and is back after its renderer
+    zone._device.identifiers[IdentifierType.ZONE] = zone_id
+    scenario.set_present(zone.protocol_id, False)
+    await scenario.restart()
+    renderer = await _attach_renderer(scenario, f"uuid:{zone_id}_MR")
+
+    assert renderer.player is not None
+    assert renderer.player.player_id == zone_player
