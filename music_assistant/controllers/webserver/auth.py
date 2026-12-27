@@ -151,8 +151,6 @@ JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 # Shown to the user when the browser returns for a sign-in that is not pending (any more)
 SIGN_IN_EXPIRED_MESSAGE = "This sign-in has expired or was already used. Please sign in again."
 
-# The rows a User is built from: a user has a password when it has a builtin auth provider row.
-# The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
 # The tables that hold rows of a user, by its user_id
 USER_LINKED_TABLES = (
     "auth_tokens",
@@ -162,6 +160,8 @@ USER_LINKED_TABLES = (
     "webauthn_credentials",
 )
 
+# The rows a User is built from: a user has a password when it has a builtin auth provider row.
+# The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
 USER_ROWS_QUERY = f"""
     SELECT users.*, EXISTS(
         SELECT 1 FROM user_auth_providers AS link
