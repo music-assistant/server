@@ -479,6 +479,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        self._marked_items_report_lock = asyncio.Lock()
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -4529,11 +4530,16 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             return
 
         async def _report() -> None:
-            with request_priority(RequestPriority.LOW):
-                results = await asyncio.gather(
-                    *(music_prov.on_played_batch(batch) for music_prov, batch in reports.items()),
-                    return_exceptions=True,
-                )
+            # in order, so undoing a long report is not overtaken by the rest of it
+            async with self._marked_items_report_lock:
+                with request_priority(RequestPriority.LOW):
+                    results = await asyncio.gather(
+                        *(
+                            music_prov.on_played_batch(batch)
+                            for music_prov, batch in reports.items()
+                        ),
+                        return_exceptions=True,
+                    )
             for music_prov, result in zip(reports, results, strict=True):
                 if isinstance(result, Exception):
                     message = f"Unable to report plays to {music_prov.name}: {result}"

@@ -52,6 +52,7 @@ class _StubPodcastProvider(MusicProvider):
         self.bypassed: list[bool] = []
         self.played: list[tuple[str, bool]] = []
         self.report_error: Exception | None = None
+        self.played_reports_held: asyncio.Event | None = None
         self.config = MagicMock()
         self.config.instance_id = INSTANCE
         self.manifest = MagicMock()
@@ -88,6 +89,8 @@ class _StubPodcastProvider(MusicProvider):
     ) -> None:
         """Take a play report in as progress of its own, as Audiobookshelf does."""
         self.played.append((prov_item_id, fully_played))
+        if fully_played and self.played_reports_held:
+            await self.played_reports_held.wait()
         if self.report_error:
             raise self.report_error
         for episode in self.episodes:
@@ -418,6 +421,32 @@ async def test_marking_older_episodes_played(mass: MusicAssistant) -> None:
         await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, force_refresh=True)
         assert not await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep5")
     assert not await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY)
+
+
+async def test_undoing_marked_episodes_while_they_are_reported(mass: MusicAssistant) -> None:
+    """Episodes marked as unplayed stay so, also while their played report still runs."""
+    provider = _StubPodcastProvider(_episodes(4))
+    provider.played_reports_held = asyncio.Event()
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        await mass.music.podcasts.mark_older_episodes_played(PODCAST_ID, INSTANCE, "ep4")
+        async with asyncio.timeout(5):
+            while not provider.played:
+                await asyncio.sleep(0.01)
+        undo = asyncio.create_task(mass.music.mark_items_unplayed([*provider.episodes[1:]]))
+        # let it come as far as it can while the first report is held
+        await asyncio.sleep(0.1)
+        provider.played_reports_held.set()
+        await undo
+        await _reports_delivered(mass)
+        assert not await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True)
 
 
 @pytest.mark.parametrize(
