@@ -2627,6 +2627,7 @@ async def _cancel(*tasks: asyncio.Task[Any] | None) -> None:
                 await task
 
 
+@pytest.mark.usefixtures("virtual_clock")
 class TestAnnouncementInPlace:
     """
     An announcement that plays in place holds the player's lock alone.
@@ -2755,7 +2756,7 @@ class TestAnnouncementInPlace:
             # the second one waits for the player, which the first one holds while it speaks
             async with asyncio.timeout(1):
                 while not (waits or second.done()):
-                    await asyncio.sleep(0)
+                    await asyncio.sleep(0.01)
             spoken.set()
             async with asyncio.timeout(1):
                 await asyncio.gather(first, second)
