@@ -399,14 +399,17 @@ class IdentityManager:
 
     async def _can_use_password(self, user_id: str) -> bool:
         """
-        Return whether a user can sign in with a password.
+        Return whether a password is a lasting way for a user to sign in.
 
         :param user_id: The user ID.
         """
         user = await self._auth.get_user(user_id, include_disabled=True)
         if not user or not user.has_password:
             return False
-        return user.role == UserRole.ADMIN or await self._auth.policy.is_password_login_enabled()
+        if user.role == UserRole.ADMIN:
+            return True
+        # the stored setting decides: what is in force can let a password in for a while only
+        return (await self._auth.policy.get_policy()).password_login_enabled
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """

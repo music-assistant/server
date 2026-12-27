@@ -546,6 +546,24 @@ async def test_a_refused_password_is_no_way_in_when_unlinking(
     assert await auth_manager.get_identities() == []
 
 
+async def test_a_password_that_works_for_a_while_is_no_way_in_when_unlinking(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Users keep their last identity while passwords only work because the rule does not hold."""
+    provider = _load_provider(auth_manager)
+    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    person = await _create_user(auth_manager, "person", provider_id=OIDC)
+    await auth_manager.update_policy(False, None)
+    provider.usable = False
+    assert await _login(auth_manager, "person") == "ok"
+
+    set_current_user(person)
+    (identity,) = await auth_manager.get_identities()
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_identity(identity.identity_id)
+    assert excinfo.value.translation_key == "last_sign_in_method"
+
+
 async def test_the_login_route_follows_the_policy(auth_manager: AuthenticationManager) -> None:
     """The HTTP route of the login page of the server refuses the same user."""
     _load_provider(auth_manager)

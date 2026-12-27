@@ -431,11 +431,12 @@ them. Users do both for themselves; for another user listing needs the `users.re
 unlinking the `users.manage` scope.
 
 - Users can not unlink their own last way in: with no other identity left and no password, or
-  one that [the sign-in policy](#the-sign-in-policy) refuses, the unlink is refused
-  (`last_sign_in_method`). An identity or a Home Assistant account whose auth provider is not
-  loaded does not count as another one; in the Home Assistant add-on a Home Assistant account
-  always counts. An administrator can unlink the last one of another user. The password itself
-  is never unlinked this way
+  one that [the sign-in policy](#the-sign-in-policy) switches off, the unlink is refused
+  (`last_sign_in_method`). The stored setting counts, also while it is not in force and
+  passwords work for every user. An identity or a Home Assistant account whose auth provider is
+  not loaded does not count as another one; in the Home Assistant add-on a Home Assistant
+  account always counts. An administrator can unlink the last one of another user. The password
+  itself is never unlinked this way
 - `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
   of another user, the password (`builtin`) included. It refuses the own account
   (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
