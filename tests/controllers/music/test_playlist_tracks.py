@@ -603,7 +603,6 @@ async def test_track_playlists_matches_library_resolved_tracks(
     mass: MusicAssistant,
 ) -> None:
     """A Music Assistant playlist yields library tracks; match on the library id too."""
-    provider = _StubPlaylistProvider(_playlist_tracks(3))
     db_playlist = await mass.music.playlists.add_item_to_library(
         _in_library(_playlist(INSTANCE, PLAYLIST_ID))
     )
