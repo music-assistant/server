@@ -488,6 +488,16 @@ class PlayerProtocol(ABC):
         """
         return False
 
+    @property
+    def needs_short_hls_segments(self) -> bool:
+        """
+        Return whether the player needs short segments in an HLS stream with a length.
+
+        Set this for a player that can not hold two segments of 10 seconds of FLAC: it gets
+        segments of 2 seconds. A live HLS stream has short segments for every player.
+        """
+        return False
+
     @final
     def deliveries_for(self, codec: ContentType) -> tuple[Delivery, ...]:
         """
