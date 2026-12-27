@@ -115,6 +115,10 @@ class LibraryRecommendationsProvider(PluginProvider):
         self._unsubscribe_podcast_updated = self.mass.subscribe(
             self._on_media_item_updated, EventType.MEDIA_ITEM_UPDATED
         )
+        # a library sync does not signal the podcasts it updates
+        self._unsubscribe_sync_completed = self.mass.subscribe(
+            self._on_music_sync_completed, EventType.MUSIC_SYNC_COMPLETED
+        )
         self.mass.tasks.register_scheduled_task(
             task_id=LATEST_EPISODES_TASK_ID,
             name="Refresh latest podcast episodes",
@@ -130,6 +134,7 @@ class LibraryRecommendationsProvider(PluginProvider):
     async def unload(self, is_removed: bool = False) -> None:
         """Unload the provider."""
         self._unsubscribe_podcast_updated()
+        self._unsubscribe_sync_completed()
         self.mass.tasks.unregister_scheduled_task(
             LATEST_EPISODES_TASK_ID, clear_persisted_state=is_removed
         )
@@ -426,6 +431,10 @@ class LibraryRecommendationsProvider(PluginProvider):
                 latest_episodes.extend(await self._get_latest_episodes_of_podcast(podcast))
             await self._store_latest_episodes(latest_episodes)
 
+    def _on_music_sync_completed(self, _event: MassEvent) -> None:
+        """Look for the new episodes a library sync may have found."""
+        self.mass.tasks.run_task(LATEST_EPISODES_TASK_ID)
+
     def _on_media_item_updated(self, event: MassEvent) -> None:
         """Look for a new episode of a library podcast its provider reported a change of."""
         podcast = event.data
@@ -487,7 +496,9 @@ class LibraryRecommendationsProvider(PluginProvider):
         self._latest_episodes = latest_episodes
         # before the cache write, during which a newer update of the podcast can cancel this
         if current != previous:
-            self.mass.signal_event(EventType.LATEST_EPISODES_UPDATED)
+            self.signal_provider_event(
+                {"event": "recommendations_updated", "row": LibraryRowID.LATEST_EPISODES.value}
+            )
         await self.mass.cache.set(
             LATEST_EPISODES_CACHE_KEY,
             [{"podcast_id": x[0], "episode": x[1].to_dict()} for x in latest_episodes],

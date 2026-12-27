@@ -202,9 +202,15 @@ async def test_event_only_when_a_latest_episode_changed(
 ) -> None:
     """A new latest episode is signalled once, an unchanged row and a failing provider are not."""
     signal_event = _mass(provider).signal_event
+    # clients, like Home Assistant, pick the row by these literal names
+    event = (EventType.PROVIDER_EVENT,)
+    event_details = {
+        "object_id": "recommendations",
+        "data": {"event": "recommendations_updated", "row": "latest_episodes"},
+    }
     _set_library(provider, {"pod": [_episode("e1", "prov", 1)]})
     await provider._refresh_latest_episodes()
-    signal_event.assert_called_once_with(EventType.LATEST_EPISODES_UPDATED)
+    signal_event.assert_called_once_with(*event, **event_details)
 
     signal_event.reset_mock()
     await provider._refresh_latest_episodes()
@@ -214,7 +220,21 @@ async def test_event_only_when_a_latest_episode_changed(
 
     _set_library(provider, {"pod": [_episode("e1", "prov", 1), _episode("e2", "prov", 2)]})
     await provider._refresh_latest_episodes()
-    signal_event.assert_called_once_with(EventType.LATEST_EPISODES_UPDATED)
+    signal_event.assert_called_once_with(*event, **event_details)
+
+
+async def test_library_sync_refreshes_the_row(provider: LibraryRecommendationsProvider) -> None:
+    """A finished library sync runs the refresh, as it does not signal single podcasts."""
+    await provider.handle_async_init()
+    (on_sync_completed,) = (
+        x.args[0]
+        for x in _mass(provider).subscribe.call_args_list
+        if x.args[1] == EventType.MUSIC_SYNC_COMPLETED
+    )
+
+    on_sync_completed(MassEvent(EventType.MUSIC_SYNC_COMPLETED))
+
+    _mass(provider).tasks.run_task.assert_called_once_with(LATEST_EPISODES_TASK_ID)
 
 
 @pytest.mark.parametrize(("in_library", "latest"), [(True, "e2"), (False, "e1")])
