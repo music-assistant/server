@@ -9,7 +9,7 @@ import struct
 import urllib.parse
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
 from contextlib import aclosing, suppress
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from music_assistant_models.enums import (
     ContentType,
@@ -35,6 +35,7 @@ from .process import communicate
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import numpy.typing as npt
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.mass import MusicAssistant
@@ -68,6 +69,11 @@ _PCM_SAMPLE_TYPES: Final[dict[ContentType, str]] = {
     ContentType.PCM_S16LE: "<i2",
     ContentType.PCM_S32LE: "<i4",
     ContentType.PCM_F32LE: "<f4",
+}
+INTEGER_PCM_BITS: Final[dict[ContentType, int]] = {
+    ContentType.PCM_S16LE: 16,
+    ContentType.PCM_S24LE: 24,
+    ContentType.PCM_S32LE: 32,
 }
 # KSDATAFORMAT_SUBTYPE_PCM
 _WAVE_SUBTYPE_PCM: Final[bytes] = bytes.fromhex("0100000000001000800000aa00389b71")
@@ -342,19 +348,7 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     content_type = pcm_format.content_type
     if channels not in MULTI_CHANNEL_LAYOUTS:
         raise ValueError(f"No stereo mix for {channels} channels")
-    if content_type == ContentType.PCM_S24LE:
-        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
-        # the top byte carries the sign
-        samples = (
-            packed[:, 0].astype(np.int32)
-            | (packed[:, 1].astype(np.int32) << 8)
-            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
-        )
-    elif content_type in _PCM_SAMPLE_TYPES:
-        samples = np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
-    else:
-        raise ValueError(f"No stereo mix for {content_type.value} audio")
-    frames = samples.reshape(-1, channels).astype(np.float64)
+    frames = _read_pcm_samples(pcm, content_type).reshape(-1, channels).astype(np.float64)
     # both layouts start with FL FR FC LFE, followed by the left and right of the back pair
     # and, in 7.1, of the side pair. The front channel plays at unity, the centre, back and
     # side at -3 dB and the LFE not at all, scaled as a whole so that it never clips
@@ -377,6 +371,21 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     packed[:, 1] = (flat >> 8) & 0xFF
     packed[:, 2] = (flat >> 16) & 0xFF
     return packed.tobytes()
+
+
+def pcm_to_float(pcm: bytes, content_type: ContentType) -> bytes:
+    """
+    Return integer PCM audio as f32le.
+
+    :param pcm: Interleaved PCM in whole samples.
+    :param content_type: Encoding of that audio: s16le, s24le or s32le.
+    :raises ValueError: For audio in another encoding.
+    """
+    if content_type not in INTEGER_PCM_BITS:
+        raise ValueError(f"No integer PCM: {content_type.value}")
+    samples = _read_pcm_samples(pcm, content_type)
+    full_scale = 1 << (INTEGER_PCM_BITS[content_type] - 1)
+    return (samples.astype("<f4") / full_scale).tobytes()
 
 
 def parse_extinf_metadata(extinf_line: str) -> dict[str, str]:
@@ -1142,6 +1151,30 @@ async def _relay_to_queue(
         await queue.put(None if isinstance(err, asyncio.CancelledError) else err)
     else:
         await queue.put(None)
+
+
+def _read_pcm_samples(pcm: bytes, content_type: ContentType) -> npt.NDArray[Any]:
+    """
+    Return the samples of PCM audio, in the value range of its encoding.
+
+    :param pcm: PCM in whole samples.
+    :param content_type: Encoding of that audio: s16le, s24le, s32le or f32le.
+    :raises ValueError: For audio in another encoding.
+    """
+    # numpy is imported here to keep it off the server startup path
+    import numpy as np  # noqa: PLC0415
+
+    if content_type == ContentType.PCM_S24LE:
+        packed = np.frombuffer(pcm, dtype=np.uint8).reshape(-1, 3)
+        # the top byte carries the sign
+        return (
+            packed[:, 0].astype(np.int32)
+            | (packed[:, 1].astype(np.int32) << 8)
+            | (packed[:, 2].astype(np.int8).astype(np.int32) << 16)
+        )
+    if content_type in _PCM_SAMPLE_TYPES:
+        return np.frombuffer(pcm, dtype=_PCM_SAMPLE_TYPES[content_type])
+    raise ValueError(f"No PCM samples in {content_type.value} audio")
 
 
 async def _whole_pcm_frames(
