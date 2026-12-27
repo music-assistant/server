@@ -1658,8 +1658,6 @@ class WebserverController(CoreController):
 
     async def _handle_passkey_answer(self, request: web.Request) -> web.Response:
         """Handle the answer of the page that signs in with a passkey."""
-        # the peer address is all that tells one client apart from another
-        set_current_peer_address(request.remote)
         try:
             form = await request.post()
             state = str(form.get("state", ""))
@@ -1673,7 +1671,10 @@ class WebserverController(CoreController):
                 credential if isinstance(credential, dict) else {},
             )
             if not result.success and self.auth.get_passkey_page_sign_in(state):
-                return await self._render_passkey_page(state, result.error)
+                throttled = result.translation_key == RateLimited.translation_key
+                return await self._render_passkey_page(
+                    state, result.error, status=429 if throttled else 400
+                )
             return await self._answer_sign_in(request, state, result)
         except Exception:
             self.logger.exception("Error during a sign-in with a passkey")
@@ -1681,12 +1682,15 @@ class WebserverController(CoreController):
                 "Something went wrong while signing in. Please try again.", status=500
             )
 
-    async def _render_passkey_page(self, state: str, error: str | None = None) -> web.Response:
+    async def _render_passkey_page(
+        self, state: str, error: str | None = None, status: int = 200
+    ) -> web.Response:
         """
         Render the page that signs in with a passkey.
 
         :param state: The state of the sign-in the page is for.
         :param error: Why the previous try failed, if any.
+        :param status: HTTP status code for the response.
         """
         pending = self.auth.get_passkey_page_sign_in(state)
         if not pending:
@@ -1718,7 +1722,7 @@ class WebserverController(CoreController):
         return web.Response(
             text=page,
             content_type="text/html",
-            status=400 if error else 200,
+            status=status,
             headers={**SIGN_IN_CONSENT_HEADERS, "Content-Security-Policy": content_security_policy},
         )
 

@@ -52,6 +52,8 @@ LOCAL_RETURN_URL = "http://192.168.1.20:8123/auth/external/callback?flow=abc"
 EXPIRED = "This sign-in has expired or was already used"
 REFUSED = "does not belong to an account on this server"
 
+THROTTLED = "Too many failed attempts"
+
 type Browser = TestClient[web.Request, web.Application]
 
 
@@ -347,20 +349,41 @@ async def test_an_unreadable_answer_shows_the_page_again(
 
 
 async def test_failed_tries_on_the_page_are_throttled(
-    auth_manager: AuthenticationManager, browser: Browser, passkey: SoftAuthenticator
+    auth_manager: AuthenticationManager,
+    browser: Browser,
+    passkey: SoftAuthenticator,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The limit is that of auth/passkey/login/verify, and leaves the sign-in open."""
     started = await _start(auth_manager)
-    pages = [await (await _post(browser, started["state"], "x", "{}")).text() for _ in range(4)]
+    tries = [await _post(browser, started["state"], "x", "{}") for _ in range(4)]
+    tries.append(await _answer(browser, started["state"], passkey))
 
+    assert [answer.status for answer in tries] == [400, 400, 400, 429, 429]
+    pages = [await answer.text() for answer in tries]
     assert all(REFUSED in page for page in pages[:3])
-    assert "Too many failed attempts" in pages[3]
-    assert (
-        "Too many failed attempts"
-        in await (await _answer(browser, started["state"], passkey)).text()
-    )
-    assert auth_manager._passkey_rate_limiter.get_attempt_count("peer:127.0.0.1") == 3
+    assert all(THROTTLED in page for page in pages[3:])
     assert auth_manager.get_passkey_page_sign_in(started["state"]) is not None
+    messages = [record.getMessage() for record in caplog.records if "aiohttp" not in record.name]
+    assert any("Sign-in with a passkey throttled" in message for message in messages)
+    assert not any(started["state"] in message for message in messages)
+
+
+async def test_failed_tries_count_for_their_own_sign_in(
+    auth_manager: AuthenticationManager, browser: Browser, passkey: SoftAuthenticator
+) -> None:
+    """Visitors that share a network address do not make each other wait."""
+    first, second = await _start(auth_manager), await _start(auth_manager)
+    tries = [await _post(browser, first["state"], "x", "{}") for _ in range(4)]
+    assert tries[-1].status == 429
+
+    assert (await _post(browser, second["state"], "x", "{}")).status == 400
+    assert (await _answer(browser, second["state"], passkey)).status == 302
+
+    # those of the finished sign-in are cleared, those of the other one still count
+    limiter = auth_manager._passkey_rate_limiter
+    assert [limiter.get_attempt_count(key) for key in limiter._failed_attempts] == [3]
+    assert (await _post(browser, first["state"], "x", "{}")).status == 429
 
 
 async def test_another_local_address_is_asked_about_first(

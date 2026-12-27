@@ -1643,7 +1643,7 @@ class AuthenticationManager:
         """
         if not self.get_passkey_page_sign_in(state):
             return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
-        verified = await self._verify_passkey(challenge_id, credential)
+        verified = await self._verify_passkey(challenge_id, credential, state)
         if (
             isinstance(verified, AuthFailure)
             and verified.translation_key != user_disabled_error().translation_key
@@ -3863,15 +3863,22 @@ class AuthenticationManager:
         return user
 
     async def _verify_passkey(
-        self, challenge_id: str, credential: dict[str, Any]
+        self, challenge_id: str, credential: dict[str, Any], state: str | None = None
     ) -> User | AuthFailure:
         """
-        Return the user whose passkey answered a challenge, or why the calling client is refused.
+        Return the user whose passkey answered a challenge, or why it is refused.
 
         :param challenge_id: The challenge_id of auth/passkey/login/options.
         :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param state: The state of the pending sign-in to count failed tries for, None to count
+            them for the calling client.
         """
-        rate_limit_key, key_is_exclusive = _client_rate_limit_key()
+        if state:
+            # hashed, as the log names the key of a throttled try
+            rate_limit_key = f"page:{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+            key_is_exclusive = True
+        else:
+            rate_limit_key, key_is_exclusive = _client_rate_limit_key()
         if throttled := await self._get_throttled_failure(
             self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
         ):
