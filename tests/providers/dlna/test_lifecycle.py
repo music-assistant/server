@@ -11,7 +11,11 @@ from async_upnp_client.exceptions import UpnpResponseError
 from music_assistant_models.enums import IdentifierType, PlayerType, ProtocolRole
 from music_assistant_models.player import DeviceInfo
 
-from music_assistant.constants import MAIN_ZONE
+from music_assistant.constants import (
+    CONF_PLAYER_PROTOCOLS,
+    CONF_PROTOCOL_IDENTIFIERS,
+    MAIN_ZONE,
+)
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
 from music_assistant.providers.dlna.player import DLNAPlayer, udn_identifiers
 from tests.providers.dlna.test_player_identifiers import DESCRIPTION_XML, _dmr, _Requester
@@ -314,14 +318,16 @@ async def test_a_stored_link_to_an_extra_sonos_zone_is_dropped(scenario: Scenari
     assert extra.player.player_id != scenario.player_of(speaker)
 
 
+@pytest.mark.parametrize("identifiers_stored", [True, False])
 async def test_an_extra_sonos_zone_back_first_does_not_take_the_speaker(
-    scenario: Scenario,
+    scenario: Scenario, identifiers_stored: bool
 ) -> None:
     """
     After an upgrade, the renderer of an extra zone that reconnects first leaves the speaker.
 
     An earlier version linked it to the speaker's player. The speaker keeps its player, with
-    its settings, whichever of the two is back first.
+    its settings, whichever of the two is back first. A version from before the player split
+    stored no identifiers for the speaker.
     """
     sonos = await scenario.add_provider("sonos")
     speaker = sonos.protocol(
@@ -347,7 +353,8 @@ async def test_an_extra_sonos_zone_back_first_does_not_take_the_speaker(
     # the upgrade: the speaker reports its zone, and is back after the renderer
     speaker._device.identifiers[IdentifierType.ZONE] = MAIN_ZONE
     scenario.set_present(speaker.protocol_id, False)
-    await scenario.restart()
+    values = {} if identifiers_stored else {CONF_PROTOCOL_IDENTIFIERS: None}
+    await scenario.seed_config({CONF_PLAYER_PROTOCOLS: {speaker.protocol_id: {"values": values}}})
     extra = await _attach_renderer(scenario, extra_udn)
     scenario.set_present(speaker.protocol_id, True)
     await scenario.register(scenario.protocol(speaker.protocol_id))
@@ -387,3 +394,39 @@ async def test_an_extra_sonos_zone_keeps_its_own_renderer_when_that_is_back_firs
 
     assert renderer.player is not None
     assert renderer.player.player_id == zone_player
+
+
+async def test_the_speaker_renderer_back_first_does_not_take_an_extra_sonos_zone(
+    scenario: Scenario,
+) -> None:
+    """After an upgrade, the renderer of the speaker that reconnects first leaves an extra zone."""
+    sonos = await scenario.add_provider("sonos")
+    zone_id = f"{SONOS_UUID}01500"
+    zone = sonos.protocol(
+        zone_id,
+        "Patio",
+        identifiers={IdentifierType.MAC_ADDRESS: MAC_ADDRESS, IdentifierType.UUID: zone_id},
+    )
+    await scenario.register(zone)
+    zone_player = scenario.player_of(zone)
+    speaker_udn = f"uuid:{SONOS_UUID}01400_MR"
+    # as an earlier version linked it: neither side reported a zone
+    with patch(
+        "tests.providers.dlna.test_lifecycle.udn_identifiers",
+        lambda udn: [(IdentifierType.UUID, udn.removeprefix("uuid:").removesuffix("_MR"))],
+    ):
+        renderer = await _attach_renderer(scenario, speaker_udn)
+    assert renderer.player is not None
+    assert renderer.player.player_id == zone_player
+
+    # the upgrade: the zone reports itself, and is back after the renderer
+    zone._device.identifiers[IdentifierType.ZONE] = zone_id
+    scenario.set_present(zone.protocol_id, False)
+    await scenario.restart()
+    renderer = await _attach_renderer(scenario, speaker_udn)
+    scenario.set_present(zone.protocol_id, True)
+    await scenario.register(scenario.protocol(zone.protocol_id))
+
+    assert scenario.player_of(scenario.protocol(zone.protocol_id)) == zone_player
+    assert renderer.player is not None
+    assert renderer.player.player_id != zone_player

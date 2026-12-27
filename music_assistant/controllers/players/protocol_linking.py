@@ -46,7 +46,6 @@ from music_assistant.controllers.players.matching import (
     matches_device,
     vetoes_device,
 )
-from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.models.player import OWN_PROTOCOL_ROLES, Player, get_device_name
 
@@ -442,20 +441,11 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
             }
             if attached_only:
                 # the zone of the player's own protocol still rules out the output of another
-                # zone of its chassis while it is away; a Sonos speaker that was stored
-                # without a zone has it in its UUID
-                zones = {value for kind, value in identifiers if kind == IdentifierType.ZONE} or {
-                    zone
-                    for kind, value in identifiers
-                    if kind == IdentifierType.UUID and (zone := get_sonos_zone(value))
-                }
+                # zone of its chassis while it is away
+                zones = frozenset(item for item in identifiers if item[0] == IdentifierType.ZONE)
                 if native and zones:
                     parts.append(
-                        DeviceIdentity(
-                            identifiers=frozenset((IdentifierType.ZONE, zone) for zone in zones),
-                            domains=frozenset({domain}),
-                            native=True,
-                        )
+                        DeviceIdentity(identifiers=zones, domains=frozenset({domain}), native=True)
                     )
                 continue
             for mac_address in (values.get(CONF_CACHED_ARP_MAC), values.get(CONF_REPORTED_MAC)):

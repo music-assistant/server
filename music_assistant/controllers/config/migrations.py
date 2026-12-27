@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeIs
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE, PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     CrossfadeMode,
+    IdentifierType,
     ProviderType,
     TaskScheduleType,
     VolumeNormalizationMode,
@@ -84,6 +85,7 @@ from music_assistant.controllers.config.player_split import (
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
+from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.providers.filesystem_local.constants import (
     CONF_FILE_NAMES_REREAD_DUE,
@@ -934,6 +936,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Give stored DSP configs and presets the Safety Limiter a new config starts with, once.
     # TODO: remove after 2.13 release
     if _migrate_dsp_default_limiter(data):
+        changed = True
+
+    # Give every stored Sonos speaker the zone of its chassis, which rules out the output of
+    # another zone while the speaker is away. It reads the split tree, so it runs after the split.
+    # TODO: remove after 2.13 release
+    if _migrate_sonos_zones(data):
         changed = True
 
     return changed
@@ -2909,6 +2917,35 @@ def _migrate_dsp_default_limiter(data: dict[str, Any]) -> bool:
     if added:
         LOGGER.info("Added a Safety Limiter to %d DSP config(s)", added)
     return True
+
+
+def _migrate_sonos_zones(data: dict[str, Any]) -> bool:
+    """
+    Store the zone of every stored Sonos speaker that has none.
+
+    Returns True when the settings were modified.
+    """
+    protocols = data.get(CONF_PLAYER_PROTOCOLS)
+    if not isinstance(protocols, dict):
+        return False
+    changed = False
+    for protocol_id, record in protocols.items():
+        if _provider_domain(data, record) not in ("sonos", "sonos_s1"):
+            continue
+        # the id of a Sonos protocol is its UUID, also when the split stored no identifiers
+        if not (zone := get_sonos_zone(protocol_id)):
+            continue
+        if not isinstance(values := record.get("values"), dict):
+            values = record["values"] = {}
+        if not isinstance(identifiers := values.get(CONF_PROTOCOL_IDENTIFIERS), list):
+            identifiers = values[CONF_PROTOCOL_IDENTIFIERS] = []
+        if any(
+            isinstance(item, list) and item[:1] == [IdentifierType.ZONE] for item in identifiers
+        ):
+            continue
+        identifiers.append([IdentifierType.ZONE.value, zone])
+        changed = True
+    return changed
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:
