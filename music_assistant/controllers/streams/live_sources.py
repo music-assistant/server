@@ -235,6 +235,7 @@ class LiveSources:
         if request.method != "GET":
             return await self._serve_audio_source_head(request, session, player)
 
+        part = asked_stream_part(request, player)
         source_stream = await self._open_audio_source_for_request(session, player)
         try:
             resp, audio_bytes = await self._prepare_audio_source_stream(
@@ -243,6 +244,7 @@ class LiveSources:
                 session=session,
                 streamdetails=source_stream.streamdetails,
                 stream_session_id=source_stream.stream_session_id,
+                part=part,
             )
             source_stream.mark_served()
             self.streams._active_output_streams += 1
@@ -453,6 +455,7 @@ class LiveSources:
         session: AudioSourceSession,
         streamdetails: StreamDetails,
         stream_session_id: str,
+        part: range | None = None,
     ) -> tuple[web.StreamResponse, AsyncGenerator[bytes]]:
         """
         Open the response for a live audio source and build the audio behind it.
@@ -462,13 +465,22 @@ class LiveSources:
         :param session: The session whose source is being streamed.
         :param streamdetails: The stream details resolved for that source.
         :param stream_session_id: Token of the stream request that claimed the session.
+        :param part: The bytes of the stream to answer with, as a part of a file, None for
+            the stream itself.
         :return: The prepared response and the encoded audio to write to it.
         """
         pcm_format, output_format = await self._audio_source_formats(request, player, streamdetails)
         source_name = self._audio_source_name(session, player)
-        headers = _audio_source_headers(source_name, output_format.output_format_str)
-        if (part := asked_stream_part(request, player)) is not None:
+        icy = self.streams._icy_framing(
+            request, player, lambda: _audio_source_track_info(session, source_name)
+        )
+        headers = {
+            **(icy.headers if icy else {}),
+            **_audio_source_headers(source_name, output_format.output_format_str),
+        }
+        if part is not None:
             # a part is cut by its place in the stream, which titles framed in would shift
+            headers.pop("icy-metaint", None)
             stream_part = StreamPart(part, output_format, headers)
             await stream_part.response.prepare(request)
             audio_bytes = self._encode_audio_source(
@@ -481,12 +493,7 @@ class LiveSources:
                 wav_data_size=declared_wav_data_size(output_format),
             )
             return stream_part.response, stream_part.cut(audio_bytes)
-        icy = self.streams._icy_framing(
-            request, player, lambda: _audio_source_track_info(session, source_name)
-        )
-        resp = web.StreamResponse(
-            status=200, reason="OK", headers={**(icy.headers if icy else {}), **headers}
-        )
+        resp = web.StreamResponse(status=200, reason="OK", headers=headers)
         if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
             resp.content_length = declared_stream_size(output_format)
         await resp.prepare(request)

@@ -36,7 +36,8 @@ if TYPE_CHECKING:
 # file. Such a player counts the bytes as a file's, an old one in 32 bits with a sign.
 MAX_FILE_SIZE_BYTES: Final[int] = 2**31 - 1
 
-_BOUNDED_RANGE: Final = re.compile(r"bytes=(\d+)-(\d+)", re.IGNORECASE)
+# no more digits than a place in a file has: a longer number is no range to answer
+_BOUNDED_RANGE: Final = re.compile(r"bytes=(\d{1,20})-(\d{1,20})", re.IGNORECASE)
 
 
 def declared_stream_size(output_format: AudioFormat, max_bytes: int | None = None) -> int:

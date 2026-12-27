@@ -1767,9 +1767,10 @@ class StreamsController(CoreController):
             # the response ended at its part, the station plays on
             stream_completed = False
             if stream_part.read_out:
-                # the station goes on where the file of it ends: its queue starts it again
+                # the station goes on where the file of it ends: its queue starts it again,
+                # while its player still plays it
                 self.mass.player_queues.restart_lost_flow_stream(
-                    queue_id, session_id, queue_item_id=queue_item_id
+                    queue_id, session_id, only_while_playing=True, queue_item_id=queue_item_id
                 )
         hold_until_played_out = False
         if (

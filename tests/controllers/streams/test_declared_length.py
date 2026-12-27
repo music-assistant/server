@@ -25,7 +25,7 @@ from music_assistant.controllers.streams.declared_length import (
     declared_stream_size,
     declared_wav_data_size,
 )
-from music_assistant.helpers.audio import create_streaming_wave_header
+from music_assistant.helpers.audio import create_streaming_wave_header, get_bit_rate
 from music_assistant.models.player_protocol import PlaybackQuirk
 
 if TYPE_CHECKING:
@@ -143,6 +143,19 @@ def test_a_part_of_a_file_declares_no_more_bytes_than_a_file_reader_counts(
     assert size <= declared_stream_size(output_format)
 
 
+def test_a_part_of_a_flac_file_declares_the_size_its_resolved_bit_rate_gives() -> None:
+    """The format of a stream carries a bit rate, which the size of a file in FLAC follows."""
+    output_format = AudioFormat(
+        content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
+    )
+    # as the format a player gets a stream in is resolved
+    output_format.bit_rate = get_bit_rate(output_format)
+
+    assert output_format.bit_rate == 1054
+    # 16299 seconds: the size a Cambridge Audio NP30 was seen to ask the whole file with
+    assert declared_stream_size(output_format, MAX_FILE_SIZE_BYTES) == 2_147_393_250
+
+
 @pytest.mark.parametrize(
     ("content_type", "bit_depth", "channels", "data_size"),
     [
@@ -176,7 +189,10 @@ def test_the_header_of_a_wav_stream_declares_the_audio_of_the_file(
     ("byte_range", "fmt", "part"),
     [
         ("bytes=0-127999", "mp3", range(128_000)),
-        ("bytes=0-2147468726", "flac", range(2_147_468_727)),
+        # the whole file of a stream in FLAC, as an NP30 was seen to ask for it
+        ("bytes=0-2147393249", "flac", range(2_147_393_250)),
+        # the longest number a place in a file has
+        ("bytes=0-18446744073709551615", "mp3", range(2**64)),
         ("bytes=0-0", "mp3", range(1)),
         # the unit of a range is read in any case
         ("Bytes=0-1", "mp3", range(2)),
@@ -206,6 +222,11 @@ def test_a_range_with_both_ends_from_the_start_of_a_stream_is_a_part(
         ("GET", "bytes=0-99,200-299", "mp3", True),
         ("GET", "bytes=100-99", "wav", True),
         ("GET", "bytes=12-5", "wav", True),
+        # a number that names no place in a file, also one too long to read as a number
+        ("GET", f"bytes=0-{'9' * 21}", "mp3", True),
+        ("GET", f"bytes={'0' * 21}-5", "mp3", True),
+        ("GET", f"bytes=0-{'9' * 5000}", "mp3", True),
+        ("GET", f"bytes={'0' * 5000}-5", "mp3", True),
         ("GET", "items=0-99", "mp3", True),
         # further on a new stream is not the file the player read before
         ("GET", "bytes=128000-255999", "mp3", True),
@@ -226,6 +247,10 @@ def test_a_range_with_both_ends_from_the_start_of_a_stream_is_a_part(
         "several_parts",
         "ends_before_it_starts",
         "ends_before_it_starts_inside_the_wav_header",
+        "an_end_of_21_digits",
+        "a_start_of_21_digits",
+        "an_end_of_5000_digits",
+        "a_start_of_5000_digits",
         "another_unit",
         "further_on",
         "further_on_in_wav",

@@ -20,12 +20,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.controllers.streams.declared_length import asked_stream_part
 from music_assistant.controllers.streams.kept_streams import KeptStreams
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
 from music_assistant.models.player_protocol import PlaybackQuirk
@@ -65,10 +66,12 @@ WAV_FORMAT = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_de
 WAV_DECLARED_SIZE = 2_146_788_044
 # the size of that file for a stream of WAV at 44.1 kHz, by its bit depth
 WAV_DECLARED_SIZES = {16: WAV_DECLARED_SIZE, 24: 2_146_964_444}
+# FLAC at 44.1 kHz and 16 bits, with the bit rate the format of a stream is resolved with
 FLAC_FORMAT = AudioFormat(
-    content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
+    content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2, bit_rate=1054
 )
-FLAC_DECLARED_SIZE = 2_147_468_727
+# 16299 seconds at that bit rate: the size an NP30 was seen to ask the whole file with
+FLAC_DECLARED_SIZE = 2_147_393_250
 # what the NP30 asks of a stream first, in any format
 FIRST_BYTES = "bytes=0-127999"
 # a size that a test can read up to
@@ -248,6 +251,7 @@ async def _fetch_source(
     wanted: int | None = None,
     fmt: str = "mp3",
     method: str = "GET",
+    titles: bool = False,
 ) -> tuple[web.StreamResponse, bytes]:
     """
     Let the player fetch the stream of a live source, and return the response and its body.
@@ -258,12 +262,14 @@ async def _fetch_source(
     :param wanted: The bytes after which the player hangs up, None for all it gets.
     :param fmt: The format the url of the stream names.
     :param method: The method of the request.
+    :param titles: Whether the player asks for the titles of the source in its stream.
     """
     download = Download(wanted)
     request = make_mocked_request(
         method,
         f"/source/{session.playback_session_id}/{OWNER_ID}/{CONSUMER_ID}.{fmt}",
-        headers={"Range": byte_range} if byte_range else None,
+        headers=({"Icy-MetaData": "1"} if titles else {})
+        | ({"Range": byte_range} if byte_range else {}),
         match_info={
             "session_id": session.playback_session_id,
             "source_player_id": OWNER_ID,
@@ -388,6 +394,8 @@ def _queue_that_decides_for_real(ctrl: Any) -> MagicMock:
     """
     Let the queue of a radio rig decide for real whether it restarts a stream.
 
+    Its player is available and plays the queue.
+
     :param ctrl: The streams controller of the rig.
     :return: The restart of the queue, which is called once the queue decided to restart.
     """
@@ -397,8 +405,17 @@ def _queue_that_decides_for_real(ctrl: Any) -> MagicMock:
     queues._queue_data = {QUEUE_ID: queue_data}
     queues.mass = ctrl.mass
     ctrl.mass.streams = ctrl
-    ctrl.mass.players.get_player.return_value.offline_by_power_control = False
-    for name in ("restart_lost_flow_stream", "_lost_flow_stream_restartable"):
+    owner = ctrl.mass.players.get_player.return_value
+    owner.offline_by_power_control = False
+    owner.available = True
+    owner.playback_state = PlaybackState.PLAYING
+    owner.active_source = QUEUE_ID
+    owner.extra_data = {}
+    for name in (
+        "restart_lost_flow_stream",
+        "_lost_flow_stream_restartable",
+        "_player_plays_queue",
+    ):
         setattr(queues, name, partial(getattr(PlayerQueuesController, name), queues))
     restart: MagicMock = queues._restart_lost_flow_stream
     return restart
@@ -601,6 +618,102 @@ async def test_a_live_source_asked_again_ends_the_part_that_was_being_read(
     assert (encoder.starts, encoder.closed) == (2, 2)
     assert provider.on_source_selected.await_count == 2
     assert provider.on_source_unselected.await_count == 2
+
+
+async def test_a_part_of_one_byte_is_answered_as_a_part(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shortest part a player can ask for is the first byte of the stream."""
+    ctrl, _player, encoder = _radio_rig(monkeypatch)
+    source_ctrl, provider, _source_player, session, source_encoder = _live_source_rig(monkeypatch)
+
+    station = await _fetch_station(ctrl, "bytes=0-0")
+    source = await _fetch_source(source_ctrl, session, "bytes=0-0")
+
+    for resp, body in (station, source):
+        assert (resp.status, resp.content_length) == (206, 1)
+        assert resp.headers["Content-Range"] == f"bytes 0-0/{MP3_DECLARED_SIZE}"
+        assert body == AUDIO[:1]
+        assert resp.keep_alive
+    assert (encoder.starts, encoder.closed) == (1, 1)
+    assert (source_encoder.starts, source_encoder.closed) == (1, 1)
+    assert provider.on_source_selected.await_count == 1
+    assert provider.on_source_unselected.await_count == 1
+
+
+async def test_a_range_with_a_number_too_long_to_read_is_answered_as_a_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A number of 5000 digits names no place in a file: the request is one for the stream."""
+    ctrl, _player, _encoder = _radio_rig(monkeypatch)
+    source_ctrl, provider, _source_player, session, _source_encoder = _live_source_rig(monkeypatch)
+    byte_range = f"bytes=0-{'9' * 5000}"
+
+    station, _body = await _fetch_station(ctrl, byte_range, wanted=128_000)
+    source, _body = await _fetch_source(source_ctrl, session, byte_range, wanted=128_000)
+
+    assert (station.status, station.content_length) == (200, None)
+    assert (source.status, source.content_length) == (200, None)
+    # the source played, so it stays on its player
+    assert provider.on_source_selected.await_count == 1
+    assert provider.on_source_unselected.await_count == 1
+    source_ctrl.mass.players.deselect_source.assert_not_awaited()
+
+
+async def test_what_a_request_asks_for_is_decided_before_its_live_source_is_selected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request selects its source only once it is known how it is answered."""
+    ctrl, provider, _player, session, _encoder = _live_source_rig(monkeypatch)
+    selected_before: list[int] = []
+
+    def _decide(request: web.Request, player: MagicMock) -> range | None:
+        selected_before.append(provider.on_source_selected.await_count)
+        return asked_stream_part(request, player)
+
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_sources.asked_stream_part", _decide
+    )
+
+    resp, _body = await _fetch_source(ctrl, session, FIRST_BYTES)
+
+    assert resp.status == 206
+    assert selected_before == [0]
+    assert provider.on_source_selected.await_count == 1
+
+
+async def test_a_part_has_the_headers_of_its_stream_but_the_one_that_announces_titles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that asks for titles is told of a part what it is told of the stream."""
+    ctrl, player, _encoder = _radio_rig(monkeypatch)
+    _show_titles(ctrl, player)
+    source_ctrl, _provider, source_player, session, _source_encoder = _live_source_rig(monkeypatch)
+    source_player.icy_metadata = IcyMetadata.BASIC
+
+    answers = [
+        (
+            await _fetch_station(ctrl, None, wanted=128_000),
+            await _fetch_station(ctrl, FIRST_BYTES),
+        ),
+        (
+            await _fetch_source(source_ctrl, session, None, wanted=128_000, titles=True),
+            await _fetch_source(source_ctrl, session, FIRST_BYTES, titles=True),
+        ),
+    ]
+
+    for (stream, _stream_body), (part, _part_body) in answers:
+        assert (stream.status, part.status) == (200, 206)
+        stream_headers = {name.lower(): value for name, value in stream.headers.items()}
+        part_headers = {name.lower(): value for name, value in part.headers.items()}
+        # the titles go into a stream that has no length, a part has a length and no titles
+        assert set(stream_headers) - set(part_headers) == {"icy-metaint", "transfer-encoding"}
+        assert set(part_headers) - set(stream_headers) == {
+            "accept-ranges",
+            "content-range",
+            "content-length",
+        }
+        assert {"icy-name", "icy-description", "icy-version", "icy-logo"} <= set(part_headers)
+        for name in set(stream_headers) & set(part_headers) - {"date"}:
+            assert part_headers[name] == stream_headers[name]
 
 
 @pytest.mark.parametrize("fmt", ["mp3", "wav"])
@@ -828,23 +941,44 @@ async def test_the_wav_header_of_a_station_as_a_stream_declares_no_size(
     assert _wav_header_sizes(body) == (0xFFFFFFFF, 0 if asks_zero_size else 0xFFFFFFFF)
 
 
-async def test_a_station_read_up_to_the_size_of_the_file_starts_again(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("on_the_device", "restarts"),
+    [
+        ({}, 1),
+        ({"playback_state": PlaybackState.PAUSED}, 0),
+        ({"active_source": "another_source"}, 0),
+    ],
+    ids=["plays", "paused", "another_source"],
+)
+async def test_a_station_read_up_to_the_size_of_the_file_starts_again_while_it_plays(
+    monkeypatch: pytest.MonkeyPatch, on_the_device: dict[str, Any], restarts: int
 ) -> None:
-    """A player that read the whole file asks for no more: its queue restarts, once."""
+    """
+    A player that read the whole file asks for no more: its queue restarts, once.
+
+    Not after a pause or another source chosen on the device, which a restart would undo.
+    """
     ctrl, _player, encoder = _radio_rig(monkeypatch)
     _declare_a_small_size(monkeypatch)
     restart = _queue_that_decides_for_real(ctrl)
     await _fetch_station(ctrl, FIRST_BYTES)
     restart.assert_not_called()
+    reads_the_file = asyncio.create_task(_fetch_station(ctrl, _whole(SMALL_DECLARED_SIZE)))
+    await asyncio.sleep(5)
+    assert not reads_the_file.done()
+    # what happens on the device while it reads the last bytes of the file
+    for name, state in on_the_device.items():
+        setattr(ctrl.mass.players.get_player.return_value, name, state)
 
-    resp, body = await _fetch_station(ctrl, _whole(SMALL_DECLARED_SIZE))
+    resp, body = await reads_the_file
 
     assert (resp.status, resp.content_length) == (206, SMALL_DECLARED_SIZE)
     assert body == AUDIO[:SMALL_DECLARED_SIZE]
-    restart.assert_called_once_with(
-        QUEUE_ID, SESSION_ID, only_while_playing=False, queue_item_id=ITEM_ID
-    )
+    assert restart.call_count == restarts
+    if restarts:
+        restart.assert_called_once_with(
+            QUEUE_ID, SESSION_ID, only_while_playing=True, queue_item_id=ITEM_ID
+        )
     # the response is whole, and the station did not end
     assert resp.keep_alive
     assert not ctrl.served_to_end(QUEUE_ID, SESSION_ID, ITEM_ID)
