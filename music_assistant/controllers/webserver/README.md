@@ -591,7 +591,8 @@ host of the External URL when that qualifies, or the remote app while Remote Acc
 change of the External URL keeps the passkeys of the former host, which work again when it is set
 back. Users can not remove their own last way in, by the rule for
 [unlinking an identity](#the-user-of-a-sign-in-at-an-identity-provider). Disabling a user keeps its
-passkeys, deleting the user removes them.
+passkeys, deleting the user removes them. A user who becomes a guest or service account keeps them
+as well, like its linked identities.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
