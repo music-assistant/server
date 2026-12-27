@@ -18,7 +18,7 @@ import sys
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
@@ -1877,6 +1877,33 @@ async def test_an_episode_the_engine_resumes_is_taken_back_to_its_start(
         assert await _start_with_audio(run, engine, _audio(0.1)) == b""
         engine.client.seek.assert_awaited_once_with(0)
         assert not run._seeking
+        engine.capture.feed_data(_audio(0.1, 2))
+        await asyncio.sleep(0.05)
+        assert _cushioned(run) == _audio(0.1, 2)
+    finally:
+        await run.stop()
+
+
+async def test_an_episode_that_ignored_the_seek_while_loading_is_taken_back_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report of 0 while the engine still loads does not prove that it took the seek."""
+    monkeypatch.setattr(soloist_backend, "_START_POSITION_TIMEOUT_S", 0.3)
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, EPISODE, 0, _streamdetails_for(uri=EPISODE))
+    engine = _FakeEngine(monkeypatch, _playback_event("buffering", uri=EPISODE, position_ms=0))
+
+    async def _resume_after_loading(**_kwargs: Any) -> None:
+        if engine.client.seek.await_count == 1:
+            engine.capture.feed_data(_audio(0.1))
+            await asyncio.sleep(0.05)
+            await engine.handlers[0](_playback_event("playing", uri=EPISODE, position_ms=226_000))
+
+    engine.sink.resume.side_effect = _resume_after_loading
+    try:
+        async with asyncio.timeout(5):
+            await run.start()
+        assert engine.client.seek.await_args_list == [call(0), call(0)]
         engine.capture.feed_data(_audio(0.1, 2))
         await asyncio.sleep(0.05)
         assert _cushioned(run) == _audio(0.1, 2)

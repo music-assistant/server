@@ -200,8 +200,9 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   the cushion. At the start of the item that audio is kept, so nothing is lost and no seek
   is needed; further in, or with no report within 5 s (`_START_POSITION_TIMEOUT_S`), it is
   dropped and the engine is sought to 0. A `buffering` report does not count: the engine can
-  report 0 while it loads and then play from further in. Tracks have no resume point and
-  skip all this.
+  report 0 while it loads and then play from further in. That also makes it look as if it took
+  a seek it dropped, so a run that had no report yet checks once more after the seek. Tracks
+  have no resume point and skip all this.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
