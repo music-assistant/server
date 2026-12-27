@@ -3668,19 +3668,6 @@ class TestOfflinePowerControl:
         resume.assert_awaited_once_with("player_1")
         assert online_at_resume == [True]
 
-    async def test_auto_play_resumes_as_playback_the_server_continues(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """The resume stops no other player to take over the stream of a one-stream account."""
-        controller, _player, _protocol, _control = self._setup(mock_mass, auto_play=True)
-        continued: list[bool] = []
-        resume = cast("AsyncMock", mock_mass.player_queues.resume)
-        resume.side_effect = lambda _queue_id: continued.append(controller.continues_playback())
-
-        await controller.cmd_power("player_1", True)
-
-        assert continued == [True]
-
     async def test_power_on_follows_a_new_object_of_the_returning_device(
         self, mock_mass: MagicMock
     ) -> None:

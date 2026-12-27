@@ -648,8 +648,8 @@ items and position, and is not resumed on another source. A play command is not 
 over such a queue. Playback the server continues by itself (`continues_playback`: the next track
 of a queue that played out, a restart that applies a changed setting or follows a stall, a next or
 previous step, the resume after an announcement, a voice request, a calibration, a room correction
-measurement, a regroup or a power on) and a player that fetches the stream of the next track never
-stop another queue: a command that regroups or powers on a player asks for no start.
+measurement or a regroup) and a player that fetches the stream of the next track never stop another
+queue: a command that regroups players asks for no start.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the

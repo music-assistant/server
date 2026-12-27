@@ -564,12 +564,7 @@ class PowerMixin(_PlayerControllerBase):
             in (None, player_id, self.mass.player_queues.queue_id_for(player_id))
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
-            # the power on asked for no start: resumed by the server itself, so it takes no
-            # other player's stream
-            with self.without_member_power_on():
-                await self.mass.player_queues.resume(
-                    self.mass.player_queues.queue_id_for(player_id)
-                )
+            await self.mass.player_queues.resume(self.mass.player_queues.queue_id_for(player_id))
 
     async def _power_off_at_control(self, player: Player, player_control: PlayerControl) -> None:
         """
