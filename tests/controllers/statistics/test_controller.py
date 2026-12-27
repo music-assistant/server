@@ -563,7 +563,7 @@ async def test_history_fallback_reuses_standard_search_cache(
             == "imported"
         )
     assert provider.search.await_count == 2
-    assert [call.args[0] for call in provider.search.await_args_list] == ["Artist", "Artist Hidden"]
+    assert [call.args[0] for call in provider.search.await_args_list] == ["artist", "artist hidden"]
 
 
 async def test_history_candidates_do_not_fall_back_below_threshold(mass: MusicAssistant) -> None:
