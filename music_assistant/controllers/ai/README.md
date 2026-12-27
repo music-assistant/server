@@ -53,8 +53,10 @@ The text to search for is "artist - title" for a track or an album, the form in 
 | Limit | Protects |
 | --- | --- |
 | Text of 3 to 200 characters, with a letter and without a link | The engine, from texts that describe no music |
-| One request at a time and 6 calls in any minute, per user | The other users, whose calls share the ceiling of the door |
+| 6 calls in any minute, per user | The other users, whose calls share the ceiling of the door |
 | Deadline of 30 seconds | The user, who waits in front of a search window |
 | Reply of at most 4,000 characters, names of at most 200 | The server and the app, from an engine that goes on and on |
+
+A user who no longer waits for an answer can ask something else at once: the calls of one user can run at the same time.
 
 An answer is kept in memory for up to an hour, an empty one too, so asking the same again costs no call and counts for no limit. A full cache drops its oldest answer sooner, and a failure is not kept. The key holds the prompt version, the engine, the text and the media types. The kept answers hold no user, are shared between users and are gone after a restart.
