@@ -1661,13 +1661,13 @@ class WebserverController(CoreController):
         state = request.query.get("state", "")
         form: Mapping[str, Any] = {}
         try:
-            try:
-                form = await request.post()
-            except web.HTTPException:
-                raise
-            except Exception as err:  # noqa: BLE001 - a malformed form can raise about anything
-                # handled as an answer without a passkey
-                self.logger.debug("Unreadable answer of the passkey page: %s", type(err).__name__)
+            form = await request.post()
+        except web.HTTPException:
+            raise
+        except Exception as err:  # noqa: BLE001 - a malformed form can raise about anything
+            # handled as an answer without a passkey
+            self.logger.debug("Unreadable answer of the passkey page: %s", type(err).__name__)
+        try:
             try:
                 credential = json_loads(str(form.get("credential", "")))
             except ValueError:
@@ -1683,8 +1683,6 @@ class WebserverController(CoreController):
                     state, result.error, status=429 if throttled else 400
                 )
             return await self._answer_sign_in(request, state, result)
-        except web.HTTPException:
-            raise
         except Exception:
             self.logger.exception("Error during a sign-in with a passkey")
             return await self._render_sign_in_error_page(
