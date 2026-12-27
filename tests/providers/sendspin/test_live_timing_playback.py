@@ -13,7 +13,7 @@ import pytest
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.dsp import DSPConfig
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.announcements import ANNOUNCEMENT_DUCK_LEAD_S
@@ -42,7 +42,9 @@ _SAMPLE_RATE = 48_000
 _FRAME_SIZE = 4 * 2
 _CHUNK_FRAMES = 4800  # one 100 ms producer slice
 _CHUNK = b"\x00" * (_CHUNK_FRAMES * _FRAME_SIZE)
-_PCM_FORMAT = AudioFormat(sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2)
+_PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2
+)
 _SENDSPIN_PCM_FORMAT = SendspinAudioFormat(
     sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2, sample_type="float"
 )
@@ -163,6 +165,7 @@ async def _play(
     media_type: MediaType = MediaType.AUDIO_SOURCE,
     push_stream: _FakePushStream | None = None,
     clients: list[MagicMock] | None = None,
+    pull_channels: int = 2,
 ) -> tuple[_FakePushStream, MagicMock]:
     """
     Run one playback session of a live source that provides the given timing.
@@ -171,6 +174,7 @@ async def _play(
     :param media_type: Media type the session plays.
     :param push_stream: Push stream to use, for tests that set it up beforehand.
     :param clients: The clients of the group, a list the test can change during playback.
+    :param pull_channels: Channels of the audio the source provides.
     """
     player = MagicMock()
     player.player_id = "leader"
@@ -198,6 +202,7 @@ async def _play(
         session, "_select_session_pcm_formats", lambda: (_PCM_FORMAT, _SENDSPIN_PCM_FORMAT)
     )
     push_stream.session = session
+    monkeypatch.setattr(session, "_pull_channels_for", MagicMock(return_value=pull_channels))
     monkeypatch.setattr(session, "_create_push_stream", lambda: push_stream)
     monkeypatch.setattr(session, "_wait_for_buffer_drain", AsyncMock())
     monkeypatch.setattr(
@@ -359,6 +364,36 @@ async def test_player_with_a_layout_gets_the_same_part_of_the_audio(
         assert audio_format.channels == 6
         middle = np.frombuffer(pcm, np.float32).reshape(-1, 6)[len(pcm) // 48]
         assert middle == pytest.approx(levels, abs=0.01)
+
+
+async def test_history_keeps_all_channels_of_a_multichannel_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that joins or starts over gets all channels, cut and resampled like the stereo."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    levels = np.arange(1, 7, dtype=np.float32) / 10
+    chunk = np.tile(levels, _CHUNK_FRAMES).tobytes()
+    history = []
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield chunk
+        # repeats 30 ms of the audio before it, which is cut off
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 70_000_000)
+        yield chunk
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 170_000_000)
+        yield chunk
+        await push_stream.wait_for_commits(3)
+        history.extend(list(push_stream.session._history)[:2])
+
+    push_stream, _ = await _play(monkeypatch, timing, _source, pull_channels=6)
+
+    assert len(history) == 2
+    for sent, (_, _, frames) in zip(history, push_stream.commits, strict=False):
+        assert sent.pulled is not None
+        pulled = np.frombuffer(sent.pulled, np.float32).reshape(-1, 6)
+        assert len(pulled) == frames
+        assert pulled[frames // 2] == pytest.approx(levels, abs=0.01)
 
 
 async def test_late_audio_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:

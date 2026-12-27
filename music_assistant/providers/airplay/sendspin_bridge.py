@@ -1527,8 +1527,13 @@ class _BridgeTransport:
     @property
     def min_buffer_ms(self) -> int:
         """Return how far ahead of the timeline of the group (ms) the device is fed at least."""
-        # a deeper receiver queue that is set for the device has to be filled
-        depth_ms = self._airplay_stream.queue_depth_ms if self._airplay_stream else 0
+        # A deeper receiver queue that is set for the device has to be filled. It is reported
+        # before the stream starts: more buffer from then on moves the audio of the group.
+        depth_ms = (
+            self.endpoint.buffer_depth_ms
+            if self.endpoint.protocol == StreamingProtocol.AIRPLAY2
+            else 0
+        )
         # a negative sync offset has the device play earlier than the group
         return max(BRIDGE_MIN_BUFFER_MS, depth_ms) - min(0, self.endpoint.sync_offset_ms)
 

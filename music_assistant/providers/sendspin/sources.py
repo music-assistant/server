@@ -93,8 +93,8 @@ OUTPUT_FORMAT = AudioFormat(
 # Left unnamed, FFmpeg reads 3 and 4 channels in another order.
 FLAC_ORDER_CHANNEL_LAYOUTS = {3: "3.0", 4: "quad", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
 
-# Source audio the clock bridge holds, to absorb the jitter of the network to the client. A
-# client sends up to 150 ms at a time, so less than 100 ms would run dry between its chunks.
+# Source audio the clock bridge holds, to absorb the jitter of the network to the client. It
+# has to be longer than what the client sends at a time, which is 20 ms by default.
 BRIDGE_LATENCY_MS: Final[dict[str, int]] = {
     SOURCE_DELAY_LOW: 100,
     SOURCE_DELAY_NORMAL: 200,

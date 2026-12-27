@@ -339,6 +339,31 @@ def test_new_anchor_takes_only_the_latency_its_lead_needs(lead_us: int, latency_
     assert anchor.play_start_us == pytest.approx(play_us + latency_us, abs=1_000)
 
 
+def test_new_anchor_does_not_win_back_at_once() -> None:
+    """The time the lead was long enough before a flush does not count after it."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(8)]
+    _run(
+        timeline,
+        play,
+        now_us=[p - (300_000 if i < 5 else 700_000) for i, p in enumerate(play)],
+        floor_us=600_000,
+    )
+    assert timeline.latency_us == pytest.approx(300_000, abs=1_000)
+
+    timeline.reset()
+    again = [_START_US + 10_000_000 + i * 100_000 for i in range(3)]
+    placements = _run(
+        timeline,
+        again,
+        now_us=[again[0] - 550_000, *(p - 660_000 for p in again[1:])],
+        floor_us=600_000,
+    )
+
+    assert timeline.latency_us == pytest.approx(70_000, abs=1_000)
+    assert [placement.skip_frames for placement in placements] == [0, 0, 0]
+
+
 @pytest.mark.parametrize(
     ("play_us", "end_us"),
     [

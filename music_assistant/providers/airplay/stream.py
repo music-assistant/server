@@ -45,7 +45,6 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     CONF_RAOP_CREDENTIALS,
     IOS_APP_BUNDLE_ID,
@@ -60,10 +59,8 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.helpers import (
     cli_clock_args,
     cli_clock_time,
-    default_buffer_depth,
     generate_active_remote_id,
     get_cli_binary,
-    get_decoded_property,
     serialize_txt_records,
 )
 
@@ -1495,18 +1492,8 @@ class AirPlayStream:
         # the daemon publishing its clock there is nothing to attach to, and a
         # stream that asks anyway silently takes its own timing instead.
         if target_protocol == StreamingProtocol.AIRPLAY2:
-            # Deeper receiver queue for devices whose pipeline starves at the
-            # stock depth. The stored value wins; Automatic (0) resolves
-            # through the same device-family table that seeds the config
-            # entry default, so selecting it never downgrades a device.
-            depth_ms = cast("int", self.player.settings.get_value(CONF_BUFFER_DEPTH) or 0)
-            if not depth_ms:
-                depth_ms = default_buffer_depth(
-                    self.player.device_info.manufacturer or "",
-                    self.player.device_info.model or "",
-                    get_decoded_property(airplay_info, "fv") if airplay_info else None,
-                )
-            self._queue_depth_ms = depth_ms
+            # Deeper receiver queue for devices whose pipeline starves at the stock depth.
+            depth_ms = self._queue_depth_ms = self.player.buffer_depth_ms
             if depth_ms:
                 args += ["--latency", str(depth_ms)]
             shared_ptp = prov.ptp_daemon_ready if use_shared_ptp is None else use_shared_ptp

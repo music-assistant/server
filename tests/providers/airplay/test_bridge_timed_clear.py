@@ -77,7 +77,6 @@ class _Cli:
         stream.delivery_lead_ms = 2250
         stream.cumulative_shift_seconds = 0.0
         stream.warm_lead_ms = 0
-        stream.queue_depth_ms = 0
         stream.flushed_head_unix_ms = 0
         stream.audio_pending_ms = 0
         stream.running = True

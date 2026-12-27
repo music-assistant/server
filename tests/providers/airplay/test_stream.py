@@ -32,7 +32,6 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AP2_NTP,
@@ -74,7 +73,7 @@ def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> 
     return MagicMock(closed=False, stdin_quiesced=_stdin_quiesced)
 
 
-def _make_player() -> MagicMock:
+def _make_player() -> MagicMock:  # noqa: PLR0915
     """Build a mock AirPlay player with both discovery records present."""
     player = MagicMock()
     player.protocol_id = "apaabbccddeeff"
@@ -83,6 +82,7 @@ def _make_player() -> MagicMock:
     player.address = "192.168.1.50"
     player.protocol = StreamingProtocol.AIRPLAY2
     player.protocol_override = None
+    player.buffer_depth_ms = 0
     player.volume_level = 40
     player.native_start_volume = None
     player.refresh_native_start_volume = AsyncMock()
@@ -373,39 +373,10 @@ async def test_cli_args_no_ptp_shared_when_daemon_alive_but_not_ready() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_args_no_family_buffer_defaults() -> None:
-    """
-    Every device family stays on Automatic depth: no --latency by default.
-
-    The LinkPlay generations that used to get a deepened realtime queue from
-    the family table manage their own buffer on the buffered stream, so the
-    table ships empty and only the per-player setting adds the argument.
-    """
+async def test_cli_args_buffer_depth() -> None:
+    """The binary is started with the buffer depth that is set for the player."""
     player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    args = await _build_args(player)
-    assert "--latency" not in args
-    assert "--ptp-shared" in args
-
-    player = _make_player()
-    player.device_info.manufacturer = "Edifier Inc"
-    player.airplay_discovery_info.decoded_properties["fv"] = "p20.Linkplay.4.6.430230"
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-    player = _make_player()
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-
-@pytest.mark.asyncio
-async def test_cli_args_buffer_depth_config_overrides_auto() -> None:
-    """A configured buffer depth wins over the device-family default."""
-    player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 1500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 1500
     args = await _build_args(player)
     assert _arg_value(args, "--latency") == "1500"
 
@@ -880,9 +851,7 @@ def test_delivery_lead_follows_the_route(
 async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with() -> None:
     """A buffered stream reports no depth, so the one handed to the binary is what counts."""
     player = _make_player()
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 2500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 2500
     stream = AirPlayStream(player)
     with patch(
         "music_assistant.providers.airplay.stream.get_cli_binary",

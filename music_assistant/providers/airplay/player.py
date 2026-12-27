@@ -316,6 +316,16 @@ class AirPlayPlayer(PlayerProtocol):
         return None
 
     @property
+    def buffer_depth_ms(self) -> int:
+        """Return how deep the receiver queue (ms) is set on the AirPlay 2 route, 0 for automatic."""
+        # Automatic resolves through the same device-family table that seeds the default of
+        # the setting, so selecting it never downgrades a device
+        return (
+            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
+            or self._family_buffer_depth
+        )
+
+    @property
     def hires_playback_enabled(self) -> bool:
         """Return if 24-bit hi-res playback is possible and enabled for this player."""
         if self.carries_set:
@@ -2413,11 +2423,7 @@ class AirPlayPlayer(PlayerProtocol):
     @property
     def _deeper_buffer_depth(self) -> int | None:
         """Return the next buffer depth in ms past the one in effect, None at the deepest."""
-        depth = (
-            cast("int", self.settings.get_value(CONF_BUFFER_DEPTH) or 0)
-            or self._family_buffer_depth
-            or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
-        )
+        depth = self.buffer_depth_ms or AIRPLAY_AUTOMATIC_BUFFER_DEPTH_MS
         return next((option for option in AIRPLAY_BUFFER_DEPTHS_MS if option > depth), None)
 
 

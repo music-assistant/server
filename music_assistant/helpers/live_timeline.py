@@ -123,6 +123,7 @@ class LiveTimeline:
             if self._end_us is None:
                 # nothing committed holds a new anchor back: take only the latency it needs
                 self.latency_us = round(short_us) + _FLOOR_MARGIN_US if short_us > 0 else 0
+                self._spare_since_us = None
             elif not self.latency_us or -short_us < _WIN_BACK_MARGIN_US:
                 self._spare_since_us = None
             elif self._spare_since_us is None:
