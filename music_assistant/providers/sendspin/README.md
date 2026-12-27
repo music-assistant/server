@@ -263,7 +263,7 @@ device plays to. A line-in gives the times its audio is due, for the same delay 
 - **A source that hands its audio over late.** A line-in has its audio at its play time and not
   before (`LiveTiming.max_lead`), while the players need it ahead of that. All its audio then
   plays later by the lead the players need plus a margin (`_LIVE_SOURCE_MARGIN_US`), which
-  covers a short stall of the server.
+  covers a stall of the server of up to about 0.2 seconds.
 - **Following the source.** The first audio is sent for its play time and the rest follows
   without a gap. A play time more than 20 ms off (a seek, a pause, a dropout) is a break: the
   players play a gap up to it, or the audio that repeats is skipped. Silence the server
