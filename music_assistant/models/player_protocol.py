@@ -173,6 +173,17 @@ class PlaybackQuirk(Enum):
     REQUIRES_ZERO_WAV_DATA_SIZE = "requires_zero_wav_data_size"
     """The player needs zero instead of 0xFFFFFFFF for unknown WAV data sizes."""
 
+    REQUIRES_CONTENT_RANGE = "requires_content_range"
+    """
+    The player needs a stream it asks for as a part of a file to be answered as one.
+
+    Set this for a player that asks for a live source or a radio station with a Range
+    request that names both ends, and that only plays when the answer is that part of a
+    file with a length. Such a request for the first bytes of the stream is answered with
+    those bytes of a stream of its own, which declares a size and ends there. Every other
+    request is answered as for any player.
+    """
+
 
 # the deprecated properties of a protocol that a quirk stands for
 _DEPRECATED_QUIRK_PROPERTIES = {

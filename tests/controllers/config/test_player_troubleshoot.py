@@ -194,6 +194,15 @@ class _FileProtocol(MockProtocol):
         return {PlaybackQuirk.FETCHES_FILES}
 
 
+class _FilePartProtocol(MockProtocol):
+    """A protocol of a player that also asks for a stream as a part of a file."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the two quirks."""
+        return {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.REQUIRES_CONTENT_RANGE}
+
+
 class _PushedProtocol(MockProtocol):
     """A protocol that is fed its audio instead of fetching it over HTTP."""
 
@@ -1070,6 +1079,17 @@ async def test_a_player_without_delivery_options_goes_right_to_the_report(
     assert step.step_id == REPORT_STEP_ID
 
 
+def test_every_delivery_option_has_a_label_and_a_description() -> None:
+    """Each quirk a user can try is offered with a label and with what it does."""
+    strings = build_translations_source()
+    entry = f"core.config.config_entries.{CONF_DELIVERY_OPTIONS}"
+
+    for quirk in PlaybackQuirk:
+        assert strings[f"{entry}.options.{quirk.value}"]
+        description = strings[f"{entry}.option_descriptions.{quirk.value}"]
+        assert description.startswith(f"{quirk.value}: ")
+
+
 async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) -> None:
     """The form shows the quirks in effect; what is submitted counts at once, for this run only."""
     _, protocol = _attach_player(mass, _FileProtocol)
@@ -1097,6 +1117,26 @@ async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) ->
         PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE,
     }
     assert (await mass.config.get_player_config(PLAYER_ID)).to_dict() == config.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "tried", "gets_parts"),
+    [
+        (_FileProtocol, ["fetches_files", "requires_content_range"], True),
+        (_FilePartProtocol, ["fetches_files"], False),
+    ],
+    ids=["switched_on", "switched_off"],
+)
+async def test_a_stream_as_a_part_of_a_file_is_switched_on_and_off(
+    mass: MusicAssistant, protocol_class: type[MockProtocol], tried: list[str], gets_parts: bool
+) -> None:
+    """A player without the option can try it, and a player that has it can try without."""
+    _, protocol = _attach_player(mass, protocol_class)
+
+    finish = await _try_quirks(mass, tried)
+
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert (PlaybackQuirk.REQUIRES_CONTENT_RANGE in protocol.playback_quirks) is gets_parts
 
 
 @pytest.mark.parametrize("emptied", [[], None])

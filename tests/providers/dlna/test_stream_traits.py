@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
+import pytest
+
 from music_assistant.constants import PlaybackQuality
 from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.dlna.player import DLNAPlayer
@@ -21,6 +25,41 @@ def test_a_renderer_needs_no_content_length() -> None:
     player.device = None
 
     assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks
+
+
+@pytest.mark.parametrize(
+    ("model_name", "name", "gets_parts"),
+    [
+        ("NP30", "Living room", True),
+        ("Cambridge Audio NP30", "Living room", True),
+        # a renderer that names its model only in its own name
+        (None, "Cambridge Audio NP30", True),
+        ("Network Player", "np30 upstairs", True),
+        ("CXN", "Cambridge Audio CXN", False),
+        ("MediaRenderer", "Kitchen", False),
+        (None, None, False),
+    ],
+)
+def test_only_a_cambridge_audio_np30_gets_a_stream_as_a_part_of_a_file(
+    model_name: str | None, name: str | None, gets_parts: bool
+) -> None:
+    """An NP30 asks for a station or a live source as a part of a file, by default."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+    player.device = MagicMock(manufacturer="Cambridge Audio", model_name=model_name)
+    player.device.name = name
+
+    quirks = player.declared_playback_quirks
+
+    assert (PlaybackQuirk.REQUIRES_CONTENT_RANGE in quirks) is gets_parts
+    assert PlaybackQuirk.FETCHES_FILES in quirks
+
+
+def test_a_renderer_that_is_not_known_yet_gets_a_stream_as_a_stream() -> None:
+    """A renderer without a device behind it has no model to go by."""
+    player = DLNAPlayer.__new__(DLNAPlayer)
+    player.device = None
+
+    assert PlaybackQuirk.REQUIRES_CONTENT_RANGE not in player.declared_playback_quirks
 
 
 def test_a_renderer_defaults_to_lossless_uncompressed() -> None:

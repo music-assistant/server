@@ -21,6 +21,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
   - [A Track as a File](#a-track-as-a-file)
   - [A Track as HLS](#a-track-as-hls)
   - [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)
+  - [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)
   - [Pacing](#pacing)
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
@@ -83,6 +84,7 @@ controllers/streams/
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC segments in fragmented MP4
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
+  declared_length.py   - the size a stream without a length declares to a player that needs one, and StreamPart: such a stream as the answer to a request for a part of a file
   live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM, each stream of it opened as an AudioSourceStream that selects it on its plugin
   mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
   kept_streams.py      - KeptStreams: the files, HLS and live HLS streams players fetch in parts, a few per player between their requests
@@ -223,7 +225,7 @@ minute, and one read without a buffer is handed over at once.
 
 ## Live Sources
 
-A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happens, such as Spotify Connect or a line-in, and plays on a player outside its queue (see the [players README](../players/README.md#sleep-timer-announcements-and-audio-sources)). A player gets it from the source route (`serve_audio_source_stream`), also as a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)), and a raw PCM consumer through `open_audio_source_stream()` or `get_stream()`.
+A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happens, such as Spotify Connect or a line-in, and plays on a player outside its queue (see the [players README](../players/README.md#sleep-timer-announcements-and-audio-sources)). A player gets it from the source route (`serve_audio_source_stream`), also as a live HLS stream (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)) or as a part of a file (see [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)), and a raw PCM consumer through `open_audio_source_stream()` or `get_stream()`.
 
 - **Selection**: each stream of the source selects it on its plugin, with a token of its own (`on_source_selected`), and unselects it when it ends (`on_source_unselected`). Every stream opens the source in one place (`_open_audio_source_stream`, which returns an `AudioSourceStream`): it selects the source, claims its session, resolves its stream details and publishes what the source does to its audio. On the source route and as live HLS the plugin is told the owner of the source as the player, as the url's player can be a protocol bridge that is gone by the time the plugin uses its id; for a raw PCM consumer it is told that consumer. A refusal is logged with the protocol that asked for the stream. A probe (`HEAD`) is answered without the plugin. A request the plugin refuses, for a source it reports gone, or of a session that no longer plays gets a `404`, so the renderer gives up instead of retrying as it would on a `500`; any other failure to open the source gets a `404` as well, with one error line. A source whose stream fails before it started is taken off its player (`_release_unstarted_audio_source`), which would otherwise go on showing a source that never played. On the source route a stream has started once its response is prepared.
 - **The end of a stream**: a newer request takes the source over, and the stream before it ends. A stream also ends when the source stops, and on the source route when its encode fails or the player closes the connection. While the source is silent, the route checks every second whether the source stopped or the player left.
@@ -353,6 +355,7 @@ A player can close a stream that does not end by itself: the flow stream before 
 - A flow stream that already went out to its end gets a `404`, as a player that opens it again (Sonos reconnects to a stream url that ended) would replay the current track. A range request gets a `416` instead, which lets a Cast receiver play out what it holds and finish.
 - So does a GET for a radio item whose audio already went out to a player in full in the session (`served_to_end()`), such as a station whose source ended, other than for a part of an HLS stream. The queue then moves past the item (`move_past_ended_item()`): a player that opens its stream again would replay it over and over.
 - A Cast receiver that reports a playback error has its queue restart the flow stream through `restart_lost_stream()`.
+- A player that read a radio station as a part of a file up to the size it declares has its queue restart as well, while it still plays the queue (see [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)).
 
 ### Titles in the Stream
 
@@ -368,16 +371,17 @@ Any other stream carries none, and neither does a live HLS stream (see [A Stream
 
 ### The Length of a Stream
 
-An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a setting: a user can only try others for a while, see [Players by Trait](#players-by-trait):
+An HTTP stream declares no `Content-Length`: it ends when its audio does. Three traits of a player's protocol change that, and none is a setting: a user can only try others for a while, see [Players by Trait](#players-by-trait):
 
 - A player that is built around files (`PlaybackQuirk.FETCHES_FILES`, see [Players by Trait](#players-by-trait)) gets a track, a podcast episode or an audiobook as a file with its real length, see below.
   - A player whose playable formats name HLS for a codec (for FLAC) gets them in that codec as an HLS stream, which declares its length in its playlist.
   - When it takes the codec only as HLS, everything without a length in that codec goes out as a live HLS stream: the flow stream, a radio station, a live source, and an item that can not declare its length, see below.
   - A Bluesound player takes FLAC as a stream too and gets those as a plain stream: BluOS hands a live HLS playlist to an ffmpeg that can not play it.
 - A player that stops or loops the audio without a length (`PlaybackQuirk.REQUIRES_CONTENT_LENGTH`, see [Players by Trait](#players-by-trait)) gets one on every stream that has none of its own.
-  - The flow stream, a live source and a single item declare 12 hours of audio (`DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
+  - The flow stream, a live source and a single item declare 12 hours of audio (`declared_stream_size()`, `DECLARED_STREAM_LENGTH_SECONDS`), and the stream of a universal group 4 GiB: a length they never reach.
   - Such a player drops the audio it still holds when its stream closes, so a stream stays open until the player has played out what it received (at most `STREAM_MAX_LEAD_OUT_SECONDS`) and is then closed: a single item once its audio is sent, after the route released the item, and the flow stream at the end of the queue. A single item is played out once the player's position reaches what the stream sent, or the queue no longer plays it: it moved on to another item or another session, or it paused or stopped.
   - An announcement is rendered in full and sent with its real length, as is every part of an HLS stream.
+- A player that asks for a live source or a radio station as a part of a file (`PlaybackQuirk.REQUIRES_CONTENT_RANGE`) gets that part of a file that declares those 12 hours, or less audio where they pass 2 GiB, see [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file).
 
 #### Players by Trait
 
@@ -395,6 +399,7 @@ None of the quirks is a setting, as a user can not tell which ones a player need
 | `follows_source_play_times` | The play times of a live source that gives them, and its audio as early as the source can send it (see [Live Sources](#live-sources)) | AirPlay and Sendspin |
 | `keeps_live_source_reserve` | A live source at playback speed from its first audio on, without the half second that other players get at once (see [Pacing](#pacing)) | AirPlay |
 | `PlaybackQuirk.REQUIRES_CONTENT_LENGTH` | A length it never reaches on every stream that has none of its own | Bluesound, Samsung WAM and Yandex Station |
+| `PlaybackQuirk.REQUIRES_CONTENT_RANGE` | The first bytes of a live source or a radio station as a part of a file with a declared size, when it asks for them with a `Range` that names both ends | The Cambridge Audio NP30 as a DLNA renderer |
 | `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
 | `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
@@ -540,6 +545,19 @@ One encode runs for the stream, in fragmented MP4 as for VOD, and its fragments 
 - The stream holds what the request for a stream without HLS holds, for as long as it runs: the claim on its queue item, and the selection of a live source (`on_source_selected` once for the stream, not for every request of a part). It reports the item loaded and played to its end as a stream does.
 - A request for the playlist of an item or a live source after a player got its end is another play of it (a queue that repeats the item, a speaker that skips back to it, or a speaker that loads the source again), which gets a new stream. So is a request for the playlist of a live source whose stream ended for want of requests: a speaker that resumes a pause from its own app selects the source again, after a pause of any length. The flow stream is kept under the item it starts with, and a player that asks for it again after it ended gets the segments it still holds. The stream of an item is kept under the item in its playback session, not under the position its stream details start at: that position moves while the item plays, with a fade into it and with the next play of an item that repeats itself.
 - A live source that plays on the player gets the silence of the head start of its protocol first (`PlayerProtocol.live_stream_head_start`), as its stream without HLS does.
+
+### A Stream Asked for as a Part of a File
+
+Some renderers ask for every url as they ask for a file: with a `Range` request that names both ends (`bytes=0-127999`). A Cambridge Audio NP30 does, and takes a `200` without a length for a file of just those bytes: it plays a few seconds of a radio station or a live source and stops. For a player with `PlaybackQuirk.REQUIRES_CONTENT_RANGE` (see [Players by Trait](#players-by-trait)) such a request for a radio station or a live source is answered as that part of a file (`declared_length.py`). Among the DLNA renderers only the NP30 has the quirk, by its model name or its name (`DLNAPlayer.default_playback_quirks`).
+
+- Only a request for the start of the stream is answered that way (`asked_stream_part()`): a `Range` that names both ends and starts at byte 0, or inside the header of a WAV stream, which is the same in every stream of one format. Every other request gets the answer any player gets: one without a `Range`, an open range, a suffix range, a range with a number of more than 20 digits, which names no place in a file, and a range that starts further on, which a new stream can not continue (see [A Request for a Queue Stream](#a-request-for-a-queue-stream)). The request alone decides it, before a live source is selected.
+- The answer is a `206` with `Content-Range: bytes a-b/<size>` and `Content-Length: b-a+1` (`StreamPart`). The size is the one a stream without a length declares (`declared_stream_size()`, see [The Length of a Stream](#the-length-of-a-stream)), or fewer whole seconds of audio in a format in which those 12 hours pass 2 GiB (`MAX_FILE_SIZE_BYTES`): such a player counts the bytes of a file, an old one in 32 bits with a sign. A range that ends past that size ends at it.
+- The header of a WAV stream declares that same size, as the header of a WAV file does: its audio is the size minus the header (`declared_wav_data_size()`) and its RIFF size follows from that. A WAV stream that is no part of a file declares no size there (0xFFFFFFFF, or zero for a player with `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE`, see [Players by Trait](#players-by-trait)).
+- Every such request gets a stream of its own: the stream of its route, which starts at what the station or the source plays now, cut to the bytes asked for. It lives and ends with its request and nothing of it is kept. It claims its queue item, selects a live source and is paced as that stream is (see [Pacing](#pacing)). There are no titles in it (no ICY framing): a part is cut by its place in the stream. Its response has the headers of that stream, without the `icy-metaint` that announces titles.
+- An NP30 asks for the first 128,000 bytes, then for the whole file, and for a WAV file once more from inside its header. It plays from the last of those responses, for as long as it plays.
+- A response that sent all the bytes of its part leaves its station as it is: the station is not marked as streamed to its end.
+- A player that reads up to the declared size has read a whole file and asks for no more, while the station or the source goes on. The queue of a station then restarts where it plays now, only while the player still plays the queue (`restart_lost_flow_stream()`, within its limits): not after a pause or another source chosen on the device. A live source ends there, and is not selected again by itself.
+- A part that ends before its last byte (the station or the source ended, a newer request took the source over, or the stream failed) closes the connection of its response: the player would wait for the bytes it was told of.
 
 ### Pacing
 
@@ -1405,8 +1423,8 @@ How it follows the volume:
 | A single item as an HLS stream | `/single/.../index.m3u8` and its segments | The item's | [A Track as HLS](#a-track-as-hls) |
 | A single item as a live HLS stream | `/single/.../index.m3u8` and its segments | The item's | [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls) |
 | The flow stream | `/flow/...` (also as live HLS), `get_stream()` | One per item it plays | [Stream Entry Points](#stream-entry-points) |
-| A radio station | `/single/...` (also as live HLS), `get_stream()` | ROLLING | [Radio Stations](#radio-stations), [Buffer Modes](#buffer-modes) |
-| A live source that plays on the player | `/source/...` (also as live HLS), `open_audio_source_stream()` and `get_stream()` | No | [Live Sources](#live-sources), [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
+| A radio station | `/single/...` (also as live HLS, or as a part of a file), `get_stream()` | ROLLING | [Radio Stations](#radio-stations), [Buffer Modes](#buffer-modes), [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file) |
+| A live source that plays on the player | `/source/...` (also as live HLS, or as a part of a file), `open_audio_source_stream()` and `get_stream()` | No | [Live Sources](#live-sources), [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls), [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file), [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
 | An announcement | `/announcement/...`, `get_stream()` | No: rendered once in memory for all its readers | [players README](../players/README.md#sleep-timer-announcements-and-audio-sources) |
 | A live announcement | `/live_announcement/{session_id}.wav`, then played as an announcement | No: the speech is kept in memory | [Inbound Audio](#inbound-audio) |
 
