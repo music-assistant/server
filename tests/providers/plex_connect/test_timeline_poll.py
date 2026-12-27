@@ -143,3 +143,20 @@ async def test_queue_rebuild_answers_held_polls_with_the_new_queue() -> None:
     await asyncio.wait_for(poll, 1)
     assert answered_queue_ids == ["88"]
     assert server.play_queue_item_ids == {0: 500, 1: 501}
+
+
+async def test_long_poll_of_a_synced_player_wakes_on_the_leader_queue() -> None:
+    """A synced player shows the leader's queue, so a change of that queue answers its poll."""
+    server, _queue_id = _server()
+    players: Any = server.provider.mass.players
+    players.get_player = Mock(return_value=SimpleNamespace(player_id=PLAYER_ID))
+    players.get_active_queue = Mock(return_value=SimpleNamespace(queue_id="leader_queue"))
+
+    poll = asyncio.ensure_future(server.handle_poll(_poll({"wait": "1"})))
+    await asyncio.sleep(0.05)
+    assert not poll.done()
+
+    await server._handle_state_event(MassEvent(EventType.QUEUE_UPDATED, "leader_queue"))
+    response = await asyncio.wait_for(poll, 1)
+
+    assert response.status == 200

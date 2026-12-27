@@ -463,10 +463,16 @@ class QueueSyncMixin:
 
     async def _handle_state_event(self, event: MassEvent) -> None:
         """Forward an MA player/queue state change to the subscribed Plex controllers."""
-        if not self._ma_player_id or event.object_id not in (
-            self._ma_player_id,
-            self.provider.mass.player_queues.queue_id_for(self._ma_player_id),
+        if not self._ma_player_id:
+            return
+        mass = self.provider.mass
+        watched_ids = {self._ma_player_id, mass.player_queues.queue_id_for(self._ma_player_id)}
+        # a synced or grouped player shows the leader's queue in its timeline
+        if (player := mass.players.get_player(self._ma_player_id)) and (
+            active_queue := mass.players.get_active_queue(player)
         ):
+            watched_ids.add(active_queue.queue_id)
+        if event.object_id not in watched_ids:
             return
 
         self._wake_pollers()
