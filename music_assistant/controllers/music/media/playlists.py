@@ -424,9 +424,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :raises MediaNotFoundError: The track is not in the library.
         """
         track = await self.mass.music.tracks.get_library_item(int(track_item_id))
-        if not track.provider_mappings:
-            return []
-        track_ids = {mapping.item_id for mapping in track.provider_mappings}
+        # a playlist walk yields provider tracks for a provider playlist but library
+        # tracks for a Music Assistant one, so match on the library id and on every
+        # provider item id of the track
+        track_ids = {track.item_id, *(mapping.item_id for mapping in track.provider_mappings)}
         found: list[Playlist] = []
         playlists: list[Playlist] = []
         offset = 0
@@ -443,7 +444,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 async for item in self.iter_tracks(
                     str(playlist.item_id), "library", allow_dynamic_tracks=False
                 ):
-                    if item.item_id in track_ids:
+                    if item.item_id in track_ids or (
+                        item.provider_mappings
+                        and {m.item_id for m in item.provider_mappings} & track_ids
+                    ):
                         found.append(playlist)
                         break
             except Exception as err:  # noqa: BLE001 - one bad playlist must not fail the lookup

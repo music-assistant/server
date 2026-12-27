@@ -545,7 +545,6 @@ async def test_track_playlists_returns_library_playlists_containing_the_track(
     mass: MusicAssistant,
 ) -> None:
     """A library track resolves to the visible library playlists that list it."""
-    provider = _StubPlaylistProvider(_playlist_tracks(3))
     db_playlist = await mass.music.playlists.add_item_to_library(
         _in_library(_playlist(INSTANCE, PLAYLIST_ID))
     )
@@ -598,3 +597,24 @@ async def test_track_playlists_skips_playlists_the_caller_cannot_see(
             assert await mass.music.playlists.track_playlists(library_track.item_id) == []
     finally:
         current_user.reset(token)
+
+
+async def test_track_playlists_matches_library_resolved_tracks(
+    mass: MusicAssistant,
+) -> None:
+    """A Music Assistant playlist yields library tracks; match on the library id too."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t3"))
+
+    class _LibraryYieldingProvider(_StubPlaylistProvider):
+        """Serve the playlist's tracks as their library items, like the builtin provider."""
+
+        async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
+            return [library_track] if page == 0 else []
+
+    with _with_provider(mass, _LibraryYieldingProvider([])):
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+    assert [item.item_id for item in found] == [db_playlist.item_id]
