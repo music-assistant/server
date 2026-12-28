@@ -4022,7 +4022,7 @@ async def test_library_track_reports_its_stored_play_count(mass: MusicAssistant)
     # listings are slim summaries: the counter is a full-item field only
     listed = await mass.music.tracks.library_items(search="Play Count Probe", summary=True)
     mine = next(item for item in listed if item.item_id == created.item_id)
-    assert mine.play_count == 0
+    assert mine.play_count is None
     assert "play_count" not in mine.to_dict()
 
 
