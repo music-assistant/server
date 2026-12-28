@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ArtistType, MediaType, ProviderSharing, ProviderType
 from music_assistant_models.errors import InsufficientPermissions, MusicAssistantError
@@ -34,6 +34,7 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.favorites import FavoritesStore
+from music_assistant.helpers.api import run_api_command
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 
@@ -618,6 +619,70 @@ async def test_a_removal_that_takes_an_item_only_others_hold_is_refused(
     assert err.value.translation_key == "library_removal_affects_other_user"
     assert await _library_rows(shared_library) == before
     library_remove.assert_not_called()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("dependent", ["none", "track-of-album", "book-of-author"])
+async def test_the_remove_command_of_a_media_type_goes_by_the_same_rule(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, dependent: str
+) -> None:
+    """An administrator does not get around it with the command only administrators have."""
+    mass = shared_library
+    item: MediaItemType
+    if dependent == "none":
+        item = await _add_track(mass, await _add_artist(mass, MINE), None, THEIRS)
+        error = "library_item_of_other_user"
+    else:
+        item = await _add_with_dependent(mass, dependent, THEIRS)
+        error = "library_removal_affects_other_user"
+    before = await _library_rows(mass)
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+    command = mass.command_handlers[f"music/{item.media_type.value}s/remove"]
+    assert command.required_scope == Scope.LIBRARY_MANAGE
+
+    with pytest.raises(InsufficientPermissions) as err:
+        await run_api_command(mass, command, {"item_id": item.item_id})
+
+    assert err.value.translation_key == error
+    assert await _library_rows(mass) == before
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("dependent", ["none", "track-of-album", "book-of-author"])
+async def test_the_remove_command_of_a_media_type_removes_what_is_nobodys(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, dependent: str
+) -> None:
+    """An item of a source without an owner is removed, with all that depends on it."""
+    mass = shared_library
+    before = await _library_rows(mass)
+    item: MediaItemType
+    if dependent == "none":
+        item = await _add_track(mass, await _add_artist(mass, WHOLE_HOME), None, WHOLE_HOME)
+    else:
+        item = await _add_with_dependent(mass, dependent, WHOLE_HOME)
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+
+    command = mass.command_handlers[f"music/{item.media_type.value}s/remove"]
+    await run_api_command(mass, command, {"item_id": item.item_id})
+
+    left = {row[:2] for row in await _library_rows(mass) - before}
+    assert {media_type for media_type, _ in left} <= {MediaType.ARTIST.value}
+    assert (item.media_type.value, int(item.item_id)) not in left
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_the_server_itself_removes_an_item_within_the_request_of_a_user(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup that follows a change at a source is not stopped by who asked for that change."""
+    mass = shared_library
+    album = await _add_with_dependent(mass, "track-of-album", THEIRS)
+    _as_user(monkeypatch, _user())
+
+    await mass.music.albums.remove_item_from_library(album.item_id)
+
+    rows = {row[:2] for row in await _library_rows(mass)}
+    assert (MediaType.ALBUM.value, int(album.item_id)) not in rows
 
 
 @pytest.mark.asyncio(loop_scope="module")

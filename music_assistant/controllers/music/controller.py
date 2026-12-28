@@ -1902,9 +1902,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         """
         ctrl = self.get_controller(media_type)
         full_item = await ctrl.get_library_item(library_item_id)
-        # ctrl is chosen by media_type, so it matches full_item's runtime type
-        cast("MediaControllerBase[MediaItemType]", ctrl).check_removal_allowed(full_item)
-        await self._check_library_removal_allowed(full_item, recursive)
+        await self.check_library_removal_allowed(full_item, recursive)
         # remove from the music sources this user may write to, never from somebody else's
         for prov_mapping in self._write_target_mappings(full_item.provider_mappings):
             if not prov_mapping.in_library:
@@ -1920,6 +1918,44 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             self.mass.create_task(provider.library_remove(prov_mapping.item_id, media_type))
         # remove from library
         await ctrl.remove_item_from_library(library_item_id, recursive)
+
+    async def check_library_removal_allowed(self, item: MediaItemType, recursive: bool) -> None:
+        """
+        Raise when the current user may not remove an item from the library.
+
+        A caller that acts for the server itself, without a current user, may remove everything.
+
+        :param item: The library item to remove.
+        :param recursive: Whether the items that depend on it are removed as well.
+        :raises InsufficientPermissions: Every music source that has the item, or an item removed
+            along with it, in its library is one the user may not write to, or the item is a
+            playlist the user may not manage.
+        """
+        # the controller is chosen by the media type of the item, so it takes this item
+        ctrl = cast("MediaControllerBase[MediaItemType]", self.get_controller(item.media_type))
+        ctrl.check_removal_allowed(item)
+        if (user := get_current_user()) is None:
+            return
+        # a mapping on a plugin or on a source that no longer exists has nobody to ask
+        music_sources = set(music_sources_access(self.mass))
+        writable = {x for x in music_sources if may_write_to_source(self.mass, x, user)}
+
+        def _only_others_hold(sources: set[str]) -> bool:
+            holding = sources & music_sources
+            return bool(holding) and not holding & writable
+
+        if _only_others_hold({x.provider_instance for x in item.provider_mappings if x.in_library}):
+            raise InsufficientPermissions(
+                "This item is in the library of another user's music source",
+                translation_key="library_item_of_other_user",
+            )
+        if not recursive:
+            return
+        if any(map(_only_others_hold, await ctrl.get_sources_of_items_removed_with(item))):
+            raise InsufficientPermissions(
+                "Removing this item would remove items in the library of another user's music source",
+                translation_key="library_removal_affects_other_user",
+            )
 
     @api_command("music/library/add_item", required_scope=Scope.LIBRARY_WRITE)
     async def add_item_to_library(
@@ -3499,40 +3535,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             for mapping in provider_mappings
             if may_write_to_source(self.mass, mapping.provider_instance, user)
         ]
-
-    async def _check_library_removal_allowed(self, item: MediaItemType, recursive: bool) -> None:
-        """
-        Raise when a removal takes an item only music sources of other users have in their library.
-
-        :param item: The library item to remove.
-        :param recursive: Whether the items that depend on it are removed as well.
-        :raises InsufficientPermissions: Every music source that has the item, or an item removed
-            along with it, in its library is one the user may not write to.
-        """
-        if (user := get_current_user()) is None:
-            return
-        # a mapping on a plugin or on a source that no longer exists has nobody to ask
-        music_sources = set(music_sources_access(self.mass))
-        writable = {x for x in music_sources if may_write_to_source(self.mass, x, user)}
-
-        def _only_others_hold(sources: set[str]) -> bool:
-            holding = sources & music_sources
-            return bool(holding) and not holding & writable
-
-        if _only_others_hold({x.provider_instance for x in item.provider_mappings if x.in_library}):
-            raise InsufficientPermissions(
-                "This item is in the library of another user's music source",
-                translation_key="library_item_of_other_user",
-            )
-        if not recursive:
-            return
-        # the controller is chosen by the media type of the item, so it takes this item
-        ctrl = cast("MediaControllerBase[MediaItemType]", self.get_controller(item.media_type))
-        if any(map(_only_others_hold, await ctrl.get_sources_of_items_removed_with(item))):
-            raise InsufficientPermissions(
-                "Removing this item would remove items in the library of another user's music source",
-                translation_key="library_removal_affects_other_user",
-            )
 
     def _apply_user_provider_filter(
         self,

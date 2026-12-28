@@ -417,11 +417,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             alias=True,
         )
         self._register_update_command()
-        self.mass.register_api_command(
-            f"music/{api_base}/remove",
-            self.remove_item_from_library,
-            required_scope=Scope.LIBRARY_MANAGE,
-        )
+        self._register_remove_command()
         self._db_add_lock = asyncio.Lock()
         # the column list of a collection query, per summary flag; it follows the database
         # schema, so it is kept for the life of the process rather than in the cache
@@ -565,6 +561,20 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param item: The library item that would be removed, together with all that depends on it.
         """
         return []
+
+    @final
+    async def remove_library_item(self, item_id: str | int, recursive: bool = True) -> None:
+        """
+        Remove an item from the library on behalf of the current user.
+
+        :param item_id: The library item id of the item.
+        :param recursive: Also remove the items that depend on it, such as the tracks of an album.
+        :raises InsufficientPermissions: The item, or an item removed along with it, is only
+            in the library of music sources of other users.
+        """
+        library_item = await self.get_library_item(item_id)
+        await self.mass.music.check_library_removal_allowed(library_item, recursive)
+        await self.remove_item_from_library(item_id, recursive)
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete library record from the database."""
@@ -2577,6 +2587,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         self.mass.register_api_command(
             f"music/{self.api_base}/update",
             self.update_item_in_library,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+
+    def _register_remove_command(self) -> None:
+        """
+        Register the API command that removes a library item.
+
+        A controller of items that no music source holds may override this to register its own
+        handler.
+        """
+        self.mass.register_api_command(
+            f"music/{self.api_base}/remove",
+            self.remove_library_item,
             required_scope=Scope.LIBRARY_MANAGE,
         )
 

@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, Sequence
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -1061,7 +1061,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         self._check_may_edit_items(item)
         if get_current_user() is not None and not self._is_music_assistant_playlist(item):
             # it has no access record of its own: the source the edit goes to decides
-            self._check_may_write_to_source(self._select_provider_id(item)[0])
+            self._select_edit_target(item)
 
     def new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
         """
@@ -1336,7 +1336,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 provider_instance_or_domain=provider.instance_id,
                 strict_provider_instance=True,
             )
-            playlist_provider, playlist_item_id = self._select_provider_id(destination_playlist)
+            playlist_provider, playlist_item_id = self._select_edit_target(destination_playlist)
             if playlist_provider != provider.instance_id:
                 raise ProviderUnavailableError(
                     f"Created playlist is not available on provider {provider.name}"
@@ -2086,8 +2086,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 raise InvalidProviderURI(msg)
             await parse_uri(uri)
         # grab all existing track ids in the playlist so we can check for duplicates
-        # use _select_provider_id to respect user's provider filter
-        playlist_prov_instance, playlist_prov_item_id = self._select_provider_id(playlist)
+        # use _select_edit_target to respect user's provider filter
+        playlist_prov_instance, playlist_prov_item_id = self._select_edit_target(playlist)
         playlist_prov = cast(
             "MusicProvider",
             self.mass.music.resolve_visible_provider(playlist_prov_instance, strict=True),
@@ -2479,8 +2479,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if not playlist.is_editable:
             msg = f"Playlist {playlist.name} is not editable"
             raise InvalidDataError(msg)
-        # use _select_provider_id to respect user's provider filter
-        playlist_prov_instance, playlist_prov_item_id = self._select_provider_id(playlist)
+        # use _select_edit_target to respect user's provider filter
+        playlist_prov_instance, playlist_prov_item_id = self._select_edit_target(playlist)
         provider = self.mass.music.resolve_visible_provider(playlist_prov_instance, strict=True)
         if not isinstance(provider, MusicProvider):
             raise ProviderUnavailableError(f"Provider {playlist_prov_instance} is not available")
@@ -2567,8 +2567,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if not playlist.is_editable:
             msg = f"Playlist {playlist.name} is not editable"
             raise InvalidDataError(msg)
-        # use _select_provider_id to respect user's provider filter
-        playlist_prov_instance, playlist_prov_item_id = self._select_provider_id(playlist)
+        # use _select_edit_target to respect user's provider filter
+        playlist_prov_instance, playlist_prov_item_id = self._select_edit_target(playlist)
         provider = self.mass.get_provider(playlist_prov_instance)
         if not provider or not isinstance(provider, MusicProvider):
             raise ProviderUnavailableError(f"Provider {playlist_prov_instance} is not available")
@@ -2786,6 +2786,29 @@ class PlaylistController(MediaControllerBase[Playlist]):
         ):
             return
         raise self._not_owned_error(playlist)
+
+    def _select_edit_target(self, playlist: Playlist) -> tuple[str, str]:
+        """
+        Return the provider instance and playlist id there that a change of the items goes to.
+
+        :param playlist: The library playlist about to be changed.
+        :raises MediaNotFoundError: The playlist is on no available music source of the caller.
+        :raises InsufficientPermissions: The caller may write to none of its music sources.
+        """
+        user = get_current_user()
+        if user is None or self._is_music_assistant_playlist(playlist):
+            return self._select_provider_id(playlist)
+        # several accounts of a media server can list the same playlist
+        writable = {
+            mapping
+            for mapping in playlist.provider_mappings
+            if may_write_to_source(self.mass, mapping.provider_instance, user)
+        }
+        if writable:
+            return self._select_provider_id(replace(playlist, provider_mappings=writable))
+        target = self._select_provider_id(playlist)
+        self._check_may_write_to_source(target[0])
+        return target
 
     def _check_may_write_to_source(self, instance_id: str) -> None:
         """Raise when the calling user may not change the playlists of the given music source."""
