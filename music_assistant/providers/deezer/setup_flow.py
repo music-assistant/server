@@ -27,8 +27,8 @@ LOGGER = logging.getLogger(__name__)
 
 # what the ARL page linked in the setup flow shows without a Deezer login in that browser
 NOT_SIGNED_IN = "NEED_USER_AUTH_REQUIRED"
-# the ARL in the text of that page (browsers may show the JSON as a table) or in a cookie header
-ARL_IN_TEXT = re.compile(r'\bresults"?\s*:?\s*"([^"]+)"|\barl=([^;\s"]+)')
+# the ARL in the text of that page, browsers may show the JSON as a table
+ARL_IN_TEXT = re.compile(r'\bresults"?\s*:?\s*"([^"]+)"')
 
 
 async def run_setup(session: SetupSession) -> None:
@@ -86,7 +86,7 @@ def _extract_arl(text: str) -> str:
     :param text: The pasted text.
     """
     if match := ARL_IN_TEXT.search(text):
-        return match[1] or match[2]
+        return match[1]
     return text.strip().strip('"').strip()
 
 

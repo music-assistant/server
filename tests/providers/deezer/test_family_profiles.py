@@ -223,11 +223,10 @@ async def test_empty_arl_is_required(arl: str) -> None:
         '{"error":[],"results":"the-arl","payload":null}',
         '{ "error": [], "results": "the-arl" }',
         'error\t[]\nresults\t"the-arl"\npayload\tnull',
-        "sid=abc; arl=the-arl; dzr_uniq_id=x",
     ],
 )
 async def test_arl_is_found_in_the_pasted_text(pasted: str) -> None:
-    """The text of the ARL page and a cookie header work as well as the ARL itself."""
+    """The text of the ARL page works as well as the ARL itself."""
     session, finished = _session()
     with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
         client.return_value.get_family = AsyncMock(return_value=_family())
