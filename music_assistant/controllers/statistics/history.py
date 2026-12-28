@@ -694,7 +694,7 @@ def _validate_history_search_request(
 def _history_search_title(title: str) -> str:
     """Keep title and version information when removing a guest credit for search."""
     if extract_title_artist_credits(title):
-        search_title, version = parse_title_and_version(title)
+        search_title, version = parse_title_and_version(title, strip_bare_artist_credits=True)
         if search_title:
             return f"{search_title} {version}".rstrip()
     return title.strip()
@@ -713,8 +713,10 @@ def _matches_history_candidate(
         return False
     title_credits = extract_title_artist_credits(title)
     track_credits = extract_title_artist_credits(track.name)
-    title, version = parse_title_and_version(title)
-    track_title, track_version = parse_title_and_version(track.name, track.version)
+    title, version = parse_title_and_version(title, strip_bare_artist_credits=True)
+    track_title, track_version = parse_title_and_version(
+        track.name, track.version, strip_bare_artist_credits=True
+    )
     if not compare_strings(title, track_title, strict=True) or not compare_version(
         version, track_version
     ):

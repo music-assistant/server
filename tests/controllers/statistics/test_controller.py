@@ -902,9 +902,19 @@ async def test_history_candidates_match_title_version(mass: MusicAssistant) -> N
 
 
 @pytest.mark.parametrize("search_mode", ["artist", "title", "fallback"])
-@pytest.mark.parametrize("base_title", ["Track", "Track - 2020"])
+@pytest.mark.parametrize(
+    ("history_title", "base_title", "version"),
+    [
+        ("Track (feat. Alice)", "Track", ""),
+        ("Track - 2020 (feat. Alice)", "Track - 2020", ""),
+        ("Track feat. Alice", "Track", ""),
+        ("Track - 2020 feat. Alice (Live)", "Track - 2020", "Live"),
+        ("Track - 2020 feat. Alice - Live", "Track - 2020", "Live"),
+        ("Track - feat. Alice - Live", "Track", "Live"),
+    ],
+)
 async def test_history_candidates_match_featured_artist_in_track_credits(
-    mass: MusicAssistant, search_mode: str, base_title: str
+    mass: MusicAssistant, search_mode: str, history_title: str, base_title: str, version: str
 ) -> None:
     """A featured artist named in the history title must be credited on the provider track."""
     provider = Mock(spec=MusicProvider)
@@ -918,7 +928,7 @@ async def test_history_candidates_match_featured_artist_in_track_credits(
             item_id=item_id,
             provider="test-provider",
             name=title,
-            version=version,
+            version=track_version,
             artists=UniqueList(
                 [
                     ItemMapping(
@@ -933,14 +943,15 @@ async def test_history_candidates_match_featured_artist_in_track_credits(
             album=album,
             provider_mappings={_provider_mapping(item_id)},
         )
-        for item_id, title, version, artist_names in (
-            ("featured", base_title, "", ("Artist", "Alice")),
-            ("different-guest", base_title, "", ("Artist", "Bob")),
-            ("no-guest", base_title, "", ("Artist",)),
-            ("different-version", base_title, "Live", ("Artist", "Alice")),
-            ("conflicting-title", f"{base_title} (feat. Bob)", "", ("Artist", "Alice", "Bob")),
+        for item_id, title, track_version, artist_names in (
+            ("featured", base_title, version, ("Artist", "Alice")),
+            ("different-guest", base_title, version, ("Artist", "Bob")),
+            ("no-guest", base_title, version, ("Artist",)),
+            ("different-version", base_title, "Acoustic", ("Artist", "Alice")),
+            ("conflicting-title", f"{base_title} (feat. Bob)", version, ("Artist", "Alice", "Bob")),
         )
     ]
+    title_query = f"Artist {base_title} {version}".rstrip()
 
     async def search_provider(
         query: str, _provider_id: str, _media_types: list[MediaType], **_kwargs: object
@@ -957,7 +968,7 @@ async def test_history_candidates_match_featured_artist_in_track_credits(
                     for index in range(20)
                 ]
             )
-        if query in ("Artist", f"Artist {base_title}"):
+        if query in ("Artist", title_query):
             return SearchResults(tracks=tracks)
         return SearchResults()
 
@@ -970,7 +981,7 @@ async def test_history_candidates_match_featured_artist_in_track_credits(
         patch.object(mass.music, "search_provider", side_effect=search_provider) as search,
     ):
         (match,) = await mass.statistics.search_history_candidates(
-            [f"{base_title} (feat. Alice)"],
+            [history_title],
             ["Artist"],
             ["" if search_mode == "title" else "Album"],
             [""],
@@ -982,8 +993,8 @@ async def test_history_candidates_match_featured_artist_in_track_credits(
     assert [track.item_id for track in match.tracks] == ["featured"]
     assert [call.args[0] for call in search.await_args_list] == {
         "artist": ["Artist"],
-        "title": [f"Artist {base_title}"],
-        "fallback": ["Artist", f"Artist {base_title}"],
+        "title": [title_query],
+        "fallback": ["Artist", title_query],
     }[search_mode]
 
 
