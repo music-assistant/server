@@ -105,6 +105,18 @@ class PasskeyManager:
         """Return the addresses that passkeys of this server work on right now, as origins."""
         return [relying_party.origin for relying_party in self._get_usable_relying_parties()]
 
+    def get_sign_in_page_url(self, transport: AuthTransport) -> str | None:
+        """
+        Return the URL of the page of this server that signs in with a passkey.
+
+        :param transport: How the client that opens it reaches the server.
+        :return: The URL on the External URL, None when passkeys do not work there or the client
+            has no direct connection.
+        """
+        if transport is not AuthTransport.DIRECT or not self._get_external_relying_party():
+            return None
+        return f"{self._auth.webserver.external_url}/auth/passkey"
+
     async def is_sign_in_offered(self, transport: AuthTransport) -> bool:
         """
         Return whether any enabled user has a passkey that works over a connection.

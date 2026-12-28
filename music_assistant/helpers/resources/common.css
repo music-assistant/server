@@ -404,6 +404,16 @@ input[type="text"]:disabled {
     margin-top: 28px;
 }
 
+.consent-card .consent-error {
+    margin: 24px 0 0;
+    color: var(--error-text);
+    font-size: 13px;
+}
+
+.consent-card .btn.hidden {
+    display: none;
+}
+
 .consent-card .consent-hint {
     margin-top: 24px;
     font-size: 13px;

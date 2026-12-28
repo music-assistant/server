@@ -83,9 +83,11 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
 )
 from music_assistant.controllers.webserver.identities import (
     IDENTITY_FREE_ROLES,
+    PASSKEY_SIGN_IN_METHOD_ID,
     RESERVED_SIGN_IN_METHOD_IDS,
     IdentityManager,
     can_have_identities,
+    user_disabled_error,
 )
 from music_assistant.controllers.webserver.passkeys import PasskeyManager
 from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
@@ -95,7 +97,10 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
-from music_assistant.helpers.redirect_validation import is_allowed_redirect_url
+from music_assistant.helpers.redirect_validation import (
+    build_query_redirect_url,
+    is_allowed_redirect_url,
+)
 from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
@@ -1278,12 +1283,14 @@ class AuthenticationManager:
         Get what a login page offers: the sign-in methods and whether passwords work.
 
         The methods are the loaded auth providers, Home Assistant first and then by name. One
-        that can not be used right now is listed with the reason. When a user has a passkey for
-        passkey_rp_id, the method "passkey" comes first: offer it on a page of that host and start
-        it with auth/passkey/login/options. password_enabled tells whether every user can sign in
-        with a password; an administrator always can. The method in auto_launch_provider_id is the
-        one to start right away, None to show the login page. passkey_rp_id is the host name that
-        passkeys work on over this connection, None when they do not.
+        that can not be used right now is listed with the reason. password_enabled tells whether
+        every user can sign in with a password; an administrator always can. The method in
+        auto_launch_provider_id is the one to start right away, None to show the login page.
+
+        passkey_rp_id is the host name that passkeys work on over this connection, None when they
+        do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
+        that host, start it with auth/passkey/login/options. Any other client starts it like a
+        redirect method, with auth/authorization_url, when it has requires_redirect true.
         """
         return await self.policy.get_sign_in_options(self._get_calling_transport())
 
@@ -1332,7 +1339,9 @@ class AuthenticationManager:
         For OAuth providers (like Home Assistant), this returns the URL that
         the user should visit in their browser to authorize the application.
 
-        :param provider_id: The provider ID (e.g., "hass").
+        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for the page of this
+            server that signs in with a passkey: on a direct connection only, with purpose
+            "login" and redirect_target "server".
         :param return_url: URL to redirect to after OAuth completes, with the result in its
             query. With a code_challenge that is a one-time code (code) and the state of the
             sign-in (state), to complete it with auth/exchange within 5 minutes, or the
@@ -1457,6 +1466,21 @@ class AuthenticationManager:
         :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
+        if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+            page_url = self.passkeys.get_sign_in_page_url(transport)
+            if not page_url or link_user_id or redirect_target != "server":
+                return None
+            pending = self.pending_logins.start(
+                provider_id,
+                transport,
+                page_url,
+                return_url=return_url,
+                client_code_challenge=code_challenge,
+                from_sign_in_page=from_sign_in_page,
+                idp_code_verifier="",
+            )
+            return build_query_redirect_url(page_url, {"state": pending.state}), pending
+
         provider = self.get_auth_provider(provider_id)
         if not provider or not provider.requires_redirect:
             return None
@@ -1594,12 +1618,52 @@ class AuthenticationManager:
             user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
             return _get_failed_sign_in(pending, str(err))
-        return AuthResult(
-            success=True,
-            user=user,
-            return_url=pending.return_url,
-            provider_id=provider.sign_in_method_id,
-        )
+        return _get_completed_sign_in(pending, provider.sign_in_method_id, user)
+
+    def get_passkey_page_sign_in(self, state: str) -> PendingLogin | None:
+        """
+        Return the sign-in that the passkey page of the server is opened for.
+
+        :param state: The state of the sign-in.
+        :return: The sign-in, None when it is unknown, expired or not one with a passkey.
+        """
+        pending = self.pending_logins.get(state)
+        return pending if pending and pending.provider_id == PASSKEY_SIGN_IN_METHOD_ID else None
+
+    async def finish_passkey_page_sign_in(
+        self, state: str, challenge_id: str, credential: dict[str, Any]
+    ) -> AuthResult:
+        """
+        Finish a sign-in with what the passkey page of the server returned.
+
+        The result is that of handle_oauth_callback. After a refused passkey the sign-in stays
+        open, so the user can try again.
+
+        :param state: The state of the sign-in.
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        """
+        if not self.get_passkey_page_sign_in(state):
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        verified = await self._verify_passkey(challenge_id, credential, state)
+        if (
+            isinstance(verified, AuthFailure)
+            and verified.translation_key != user_disabled_error().translation_key
+        ):
+            return AuthResult(
+                success=False, error=verified.error, translation_key=verified.translation_key
+            )
+        # another answer may have used the sign-in up while this one was verified
+        pending = self.pending_logins.pop(state)
+        if not pending:
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        if isinstance(verified, AuthFailure):
+            return _get_failed_sign_in(pending, verified.error, verified.translation_key)
+        if pending.uses_one_time_code:
+            return self._get_one_time_code_result(
+                pending, PASSKEY_SIGN_IN_METHOD_ID, verified.user_id
+            )
+        return _get_completed_sign_in(pending, PASSKEY_SIGN_IN_METHOD_ID, verified)
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
@@ -1674,20 +1738,9 @@ class AuthenticationManager:
         :return: The same result as auth/login on success, else success False with an error
             and its translation_key.
         """
-        rate_limit_key, key_is_exclusive = _client_rate_limit_key()
-        if throttled := await self._get_throttled_failure(
-            self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
-        ):
-            return throttled
-
-        try:
-            user = await self.passkeys.finish_sign_in(challenge_id, credential)
-        except AuthenticationFailed as err:
-            await self._passkey_rate_limiter.record_failed_attempt(rate_limit_key)
-            return AuthFailure(str(err), err.translation_key)
-        if key_is_exclusive:
-            await self._passkey_rate_limiter.clear_attempts(rate_limit_key)
-
+        user = await self._verify_passkey(challenge_id, credential)
+        if isinstance(user, AuthFailure):
+            return user
         session = await self._create_session(user, device_name)
         self.logger.info("User '%s' signed in with a passkey", user.username)
         return session
@@ -3038,14 +3091,29 @@ class AuthenticationManager:
         """
         try:
             identity = await provider.complete_authorization(pending, params)
-            authorization_code = self.authorization_codes.issue(pending, identity)
-        except (LoginFlowError, RateLimited) as err:
+        except LoginFlowError as err:
+            return _get_failed_sign_in(pending, str(err), err.translation_key)
+        return self._get_one_time_code_result(pending, provider.sign_in_method_id, identity)
+
+    def _get_one_time_code_result(
+        self, pending: PendingLogin, provider_id: str, signed_in: ExternalIdentity | str
+    ) -> AuthResult:
+        """
+        Return the result of a verified redirect sign-in with a one-time code for its client.
+
+        :param pending: The sign-in.
+        :param provider_id: The id clients start the sign-in with.
+        :param signed_in: The verified identity, or the user_id of the user who signed in.
+        """
+        try:
+            authorization_code = self.authorization_codes.issue(pending, signed_in)
+        except RateLimited as err:
             return _get_failed_sign_in(pending, str(err), err.translation_key)
         return AuthResult(
             success=True,
             authorization_code=authorization_code,
             return_url=pending.return_url,
-            provider_id=provider.sign_in_method_id,
+            provider_id=provider_id,
             purpose=pending.purpose,
         )
 
@@ -3760,7 +3828,10 @@ class AuthenticationManager:
             if not verify_pkce(code_verifier, pending.client_code_challenge):
                 raise AuthenticationFailed("The code_verifier does not match the code_challenge")
         elif verified := self.authorization_codes.redeem(code, state, code_verifier):
-            pending, identity = verified.pending, verified.identity
+            pending = verified.pending
+            if isinstance(verified.signed_in, str):
+                return await self._get_verified_user(verified.signed_in), pending.purpose
+            identity = verified.signed_in
         else:
             raise AuthenticationFailed(
                 "This sign-in is invalid or has expired", translation_key="sign_in_expired"
@@ -3778,6 +3849,63 @@ class AuthenticationManager:
         else:
             user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
         return user, pending.purpose
+
+    async def _get_verified_user(self, user_id: str) -> User:
+        """
+        Return the user of a sign-in that was verified before, if it may still sign in.
+
+        :param user_id: The ID of the user.
+        :raises AuthenticationFailed: If the user is gone or disabled by now.
+        """
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise AuthenticationFailed("The user of this sign-in does not exist")
+        if not user.enabled:
+            raise user_disabled_error()
+        return user
+
+    async def _verify_passkey(
+        self, challenge_id: str, credential: dict[str, Any], state: str | None = None
+    ) -> User | AuthFailure:
+        """
+        Return the user whose passkey answered a challenge, or why it is refused.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param state: The state of the pending sign-in to count failed tries for, None to count
+            them for the calling client.
+        """
+        if state:
+            # hashed, as the log names the key of a throttled try
+            rate_limit_key = f"page:{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+            key_is_exclusive = True
+        else:
+            rate_limit_key, key_is_exclusive = _client_rate_limit_key()
+        if throttled := await self._get_throttled_failure(
+            self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
+        ):
+            return throttled
+        try:
+            user = await self.passkeys.finish_sign_in(challenge_id, credential)
+        except AuthenticationFailed as err:
+            await self._passkey_rate_limiter.record_failed_attempt(rate_limit_key)
+            return AuthFailure(str(err), err.translation_key)
+        if key_is_exclusive:
+            await self._passkey_rate_limiter.clear_attempts(rate_limit_key)
+        return user
+
+
+def _get_completed_sign_in(pending: PendingLogin, provider_id: str, user: User) -> AuthResult:
+    """
+    Return the result of a redirect sign-in that signs a user in without a one-time code.
+
+    :param pending: The sign-in.
+    :param provider_id: The id clients start the sign-in with.
+    :param user: The user who signed in.
+    """
+    return AuthResult(
+        success=True, user=user, return_url=pending.return_url, provider_id=provider_id
+    )
 
 
 def _get_failed_sign_in(

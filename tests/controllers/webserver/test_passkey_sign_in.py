@@ -51,7 +51,7 @@ PASSKEY_METHOD = SignInMethod(
     provider_type="passkey",
     name="Passkey",
     icon="mdi-fingerprint",
-    requires_redirect=False,
+    requires_redirect=True,
 )
 
 
@@ -562,6 +562,11 @@ async def test_the_login_page_offers_a_passkey_that_works_there(
     assert await _offered() == ["passkey", OIDC]
     assert (await commands.get_sign_in_options()).methods[0] == PASSKEY_METHOD
     assert await _offered(AuthTransport.REMOTE) == [OIDC]
+    # over Remote Access no page of this server can sign in with it
+    await _add_passkey(commands, user, AuthTransport.REMOTE)
+    answer = await _send(commands, None, "auth/signin_methods", AuthTransport.REMOTE)
+    assert answer["result"]["methods"][0]["provider_id"] == "passkey"
+    assert answer["result"]["methods"][0]["requires_redirect"] is False
     assert await _offered(AuthTransport.INGRESS) == [OIDC]
     listed = (await _send(commands, None, "auth/providers"))["result"]
     assert [entry["provider_id"] for entry in listed] == ["builtin", OIDC]
@@ -578,13 +583,12 @@ async def test_the_login_page_offers_a_passkey_that_works_there(
 async def test_the_passkey_method_is_not_an_auth_provider(
     auth_manager: AuthenticationManager,
 ) -> None:
-    """Its id starts no redirect sign-in, opens nothing by itself and takes no credentials."""
+    """Its id opens nothing by itself and takes no credentials."""
     await _add_passkey(auth_manager, await auth_manager.create_user(username="anna"))
 
     with pytest.raises(InvalidDataError) as excinfo:
         await auth_manager.update_policy(True, "passkey")
     assert excinfo.value.translation_key == "policy_auto_launch_invalid"
-    assert (await auth_manager.get_auth_url("passkey"))["authorization_url"] is None
     assert isinstance(await auth_manager.login(provider_id="passkey"), AuthFailure)
 
 
