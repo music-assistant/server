@@ -9,6 +9,7 @@ import logging
 import os
 import re
 from collections import defaultdict
+from fnmatch import fnmatchcase
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any, Final
 
@@ -359,13 +360,9 @@ class DiscoveryController(CoreController):
         :param identifying: Leave out the types that devices of any kind announce, so that a
             match means a device of this provider is there.
         """
-        mdns_types = set(manifest.mdns_discovery or ())
-        if identifying:
-            mdns_types -= GENERIC_MDNS_TYPES
         return any(
-            mdns_type in mdns_name
-            for mdns_name in set(self.aiozc.zeroconf.cache.cache)
-            for mdns_type in mdns_types
+            not (identifying and mdns_type in GENERIC_MDNS_TYPES)
+            for mdns_type, _ in self._get_mdns_services(manifest)
         )
 
     def _configure_library_loggers(self) -> None:
@@ -395,8 +392,7 @@ class DiscoveryController(CoreController):
 
         all_types: set[str] = set()
         for manifest in self.mass.get_provider_manifests():
-            if manifest.mdns_discovery:
-                all_types.update(manifest.mdns_discovery)
+            all_types.update(mdns_type for mdns_type, _ in _get_mdns_subscriptions(manifest))
 
         if not all_types:
             return
@@ -520,22 +516,30 @@ class DiscoveryController(CoreController):
         for waiter in self._mdns_waiters:
             waiter.set()
         for provider in list(self.mass.providers):
-            if not provider.available or not provider.manifest.mdns_discovery:
+            if not provider.available:
                 continue
-            if service_type in provider.manifest.mdns_discovery:
+            if any(
+                mdns_type == service_type and fnmatchcase(name.lower(), name_pattern)
+                for mdns_type, name_pattern in _get_mdns_subscriptions(provider.manifest)
+            ):
                 self.mass.create_task(
                     process_mdns_state_change(provider),
                     task_name=f"mdns_state_change_{provider.instance_id}",
                 )
 
+    def _get_mdns_services(self, manifest: ProviderManifest) -> list[tuple[str, str]]:
+        """Return the type and lowercase name of each service on the network for a provider."""
+        return [
+            (mdns_type, mdns_name)
+            for mdns_type, name_pattern in _get_mdns_subscriptions(manifest)
+            for mdns_name in self.get_mdns_service_names(mdns_type)
+            if fnmatchcase(mdns_name, name_pattern)
+        ]
+
     async def _replay_mdns_discovery(self, provider: ProviderInstanceType) -> None:
         """Replay the cached mDNS services of a provider that are still on the network."""
         zeroconf = self.aiozc.zeroconf
-        services = [
-            (mdns_type, mdns_name)
-            for mdns_type in provider.manifest.mdns_discovery or []
-            for mdns_name in self.get_mdns_service_names(mdns_type)
-        ]
+        services = self._get_mdns_services(provider.manifest)
         trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
             mdns_name
@@ -818,6 +822,16 @@ class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
             # pointer record for at least 1125 s, and the browser follows the service by it
             self._zeroconf.record_manager.async_updates_from_response(msg)
             self.answered.set()
+
+
+def _get_mdns_subscriptions(manifest: ProviderManifest) -> list[tuple[str, str]]:
+    """Return the service type and lowercase name pattern of each mdns_discovery entry."""
+    subscriptions: list[tuple[str, str]] = []
+    for entry in manifest.mdns_discovery or ():
+        # an entry is a type ("_sonos._tcp.local."), with or without a name pattern before it
+        mdns_type = ".".join(entry.rsplit(".", 4)[-4:])
+        subscriptions.append((mdns_type, "*" if entry == mdns_type else entry.lower()))
+    return subscriptions
 
 
 def _mdns_srv_queries(names: set[str]) -> list[DNSOutgoing]:

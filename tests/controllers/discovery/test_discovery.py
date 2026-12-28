@@ -337,6 +337,25 @@ async def test_refresh_mdns_browser_follows_registered_manifests(
     assert mass_minimal.discovery._mdns_browser is mock_browser.return_value
 
 
+async def test_mdns_browser_listens_to_the_type_of_a_name_pattern(
+    mass_minimal: MusicAssistant,
+) -> None:
+    """Two name patterns on one mDNS type make the browser listen to that type once."""
+    mass_minimal.discovery._aiozc = MagicMock()
+    for domain, pattern in (("first", "One-*"), ("second", "*@*")):
+        mass_minimal._provider_manifests[domain] = MagicMock(
+            mdns_discovery=[f"{pattern}._shared._tcp.local."]
+        )
+
+    with patch(
+        "music_assistant.controllers.discovery.controller.AsyncServiceBrowser"
+    ) as mock_browser:
+        mock_browser.return_value = MagicMock(async_cancel=AsyncMock())
+        await mass_minimal.discovery.refresh_mdns_browser()
+
+    assert mock_browser.call_args.args[1] == ["_shared._tcp.local."]
+
+
 async def test_mass_service_refreshes_on_core_state_update(
     mass_minimal: MusicAssistant,
 ) -> None:
@@ -617,6 +636,10 @@ AIRPLAY_TYPE = "_airplay._tcp.local."
 AIRPLAY_NAME = f"kitchen.{AIRPLAY_TYPE}"
 AIRPLAY_HOST = "kitchen.local."
 
+SONOS_TYPE = "_sonos._tcp.local."
+SONOS_S1_NAME = "Sonos-5CAAFDE47AC8._sonos._tcp.local."
+SONOS_S2_NAME = "RINCON_5CAAFDE47AC801400@Kitchen._sonos._tcp.local."
+
 
 def _airplay_records(age: float) -> list[DNSAddress | DNSPointer | DNSService | DNSText]:
     """
@@ -670,6 +693,11 @@ class StubZeroconf:
         for listener in self._listeners:
             listener.async_update_records(self, current_time_millis(), updates)  # type: ignore[arg-type]
         self.cache.async_add_records(records)
+
+
+def _sonos_pointer(name: str) -> DNSPointer:
+    """Return the record that announces a Sonos speaker under the given service name."""
+    return DNSPointer(SONOS_TYPE, _TYPE_PTR, _CLASS_IN, 4500, name)
 
 
 def _mdns_provider() -> MagicMock:
@@ -741,6 +769,54 @@ async def test_replay_finds_a_service_known_only_by_its_pointer(mass: MusicAssis
     provider.on_mdns_service_state_change.assert_awaited_once()
     name, state_change, _ = provider.on_mdns_service_state_change.await_args.args
     assert (name, state_change) == (AIRPLAY_NAME, ServiceStateChange.Added)
+
+
+@pytest.mark.parametrize(
+    ("name", "domains"),
+    [
+        (SONOS_S1_NAME, {"sonos_s1"}),
+        (SONOS_S2_NAME, {"sonos"}),
+        # a room name can hold anything
+        ("RINCON_5CAAFDE47AC801400@Sonos-5CAAFDE47AC8._sonos._tcp.local.", {"sonos"}),
+    ],
+)
+async def test_a_sonos_speaker_is_seen_by_the_provider_of_its_firmware(
+    mass: MusicAssistant, name: str, domains: set[str]
+) -> None:
+    """Speakers on S1 and S2 firmware share an mDNS type, and only count for their own provider."""
+    zeroconf = StubZeroconf(live_names=set())
+    zeroconf.cache.async_add_records([_sonos_pointer(name)])
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+
+    seen = {
+        manifest.domain
+        for manifest in mass.get_provider_manifests()
+        if mass.discovery.is_seen_on_mdns(manifest)
+    }
+
+    assert seen == domains
+
+
+async def test_a_name_pattern_limits_what_a_provider_is_told(mass: MusicAssistant) -> None:
+    """A provider is only told about the services that match the name pattern it listens to."""
+    zeroconf = StubZeroconf(live_names=set())
+    zeroconf.cache.async_add_records([_sonos_pointer(SONOS_S1_NAME), _sonos_pointer(SONOS_S2_NAME)])
+    mass.discovery._aiozc = MagicMock(zeroconf=zeroconf)
+    provider = _mdns_provider()
+    provider.manifest.mdns_discovery = ["*@*._sonos._tcp.local."]
+    mass._providers[provider.instance_id] = provider
+
+    for name in (SONOS_S1_NAME, SONOS_S2_NAME):
+        mass.discovery._on_mdns_service_state_change(
+            MagicMock(), SONOS_TYPE, name, ServiceStateChange.Removed
+        )
+    await asyncio.sleep(0)
+    told = [call.args[0] for call in provider.on_mdns_service_state_change.await_args_list]
+
+    assert told == [SONOS_S2_NAME]
+    assert mass.discovery._get_mdns_services(provider.manifest) == [
+        (SONOS_TYPE, SONOS_S2_NAME.lower())
+    ]
 
 
 async def test_replay_trusts_a_service_heard_recently(mass: MusicAssistant) -> None:
