@@ -465,6 +465,41 @@ async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_librespot(
     assert entries[0].advanced is advanced
 
 
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_LIBRESPOT, False),
+    ],
+)
+async def test_the_backend_choice_after_declining_the_soloist_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    stored: str | None,
+    advanced: bool,
+) -> None:
+    """Only a setup on librespot keeps the choice in sight after the download is declined."""
+    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    session = _make_session(
+        tmp_path,
+        [
+            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
+            {CONF_SOLOIST_CONSENT: False},
+            {CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT},
+        ],
+    )
+    session.context.kind = kind
+    setup_data = {CONF_PLAYBACK_BACKEND: stored} if stored else {}
+    await setup_flow._setup_playback(session, setup_data, "spotify-user")
+    retry_call = session.form.await_args_list[2]
+    assert retry_call.kwargs["errors"] == {"base": "soloist_consent_required"}
+    retry_entry = retry_call.args[0][0]
+    assert retry_entry.value == BACKEND_SOLOIST
+    assert retry_entry.advanced is advanced
+
+
 async def test_backend_choice_uses_expanded_options_for_card_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -75,7 +75,7 @@
   },
   "errors": {
     "not_active_device": "'{0}' is not the active Spotify playback device. Open the Spotify app, select it as the playback device, and try again.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Press Next to go back to that step.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Continue with Spotify Soloist to go back to that step.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
     "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose go-librespot (deprecated) instead.",
     "soloist_download_failed": "The Spotify Soloist app could not be downloaded from Spotify. Check the server's internet connection and try again.",

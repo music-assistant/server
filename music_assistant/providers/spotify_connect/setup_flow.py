@@ -55,11 +55,15 @@ async def run_setup(session: SetupSession) -> None:
     stored_backend = str(
         setup_data.get(CONF_BACKEND) or session.context.values.get(CONF_BACKEND) or ""
     )
-    selected = stored_backend or BACKEND_SOLOIST
+    # a setup that predates the choice runs on go-librespot
+    current = stored_backend or (
+        BACKEND_SOLOIST if session.context.kind == "setup" else BACKEND_GO_LIBRESPOT
+    )
+    selected = current
     connected_players: list[str] = []
     choice_errors: dict[str, str | SetupFlowError] | None = None
     while True:
-        selected = await _choose_backend(session, selected, choice_errors)
+        selected = await _choose_backend(session, current, selected, choice_errors)
         choice_errors = None
         # rebuild from the stored setup data each round so a refused soloist
         # attempt does not leak partial values into a later selection
@@ -88,14 +92,19 @@ async def run_setup(session: SetupSession) -> None:
 
 
 async def _choose_backend(
-    session: SetupSession, preselect: str, errors: dict[str, str | SetupFlowError] | None
+    session: SetupSession,
+    current: str,
+    preselect: str,
+    errors: dict[str, str | SetupFlowError] | None,
 ) -> str:
     """
     Show the backend step until a usable backend is selected.
 
-    The choice is an advanced setting while Soloist is preselected.
+    The choice is an advanced setting while the setup is on Soloist and Soloist
+    is preselected.
 
     :param session: The setup session driving the flow.
+    :param current: Backend the setup runs on, Soloist for a new setup.
     :param preselect: Backend to preselect (the stored or previously chosen one).
     :param errors: Optional errors to display on the first render.
     """
@@ -115,7 +124,7 @@ async def _choose_backend(
                     expanded_options=True,
                     # go-librespot is on its way out at Spotify: only a setup that is on
                     # it, or that cannot run Soloist, gets the choice without asking
-                    advanced=preselect == BACKEND_SOLOIST,
+                    advanced=current == preselect == BACKEND_SOLOIST,
                 ),
             ],
             step_id="backend",

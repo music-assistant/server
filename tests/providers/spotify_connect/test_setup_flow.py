@@ -249,6 +249,8 @@ async def test_api_key_never_echoed_on_published_step() -> None:
         ("setup", None, True),
         ("reconfigure", BACKEND_SOLOIST, True),
         ("reconfigure", BACKEND_GO_LIBRESPOT, False),
+        # a setup predating the choice runs on go-librespot
+        ("reconfigure", None, False),
     ],
 )
 async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_go_librespot(
@@ -261,6 +263,42 @@ async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_go_librespo
     task, step = await _start_flow(session)
 
     assert _entry(step, CONF_BACKEND).advanced is advanced
+
+    await _cancel(task)
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_GO_LIBRESPOT, False),
+    ],
+)
+async def test_the_backend_choice_after_declining_the_soloist_download(
+    kind: str, stored: str | None, advanced: bool
+) -> None:
+    """Only a setup on go-librespot keeps the choice in sight after the download is declined."""
+    session, _collected = _make_session(
+        kind=kind, setup_data={CONF_BACKEND: stored} if stored else None
+    )
+    with mock.patch.object(spotify_flow, "verify_platform_supported"):
+        task, _step = await _start_flow(session)
+        await _submit(session, {CONF_BACKEND: BACKEND_SOLOIST})
+        step = await _submit(session, {CONF_SOLOIST_CONSENT: False})
+
+    assert step.errors == {"base": "soloist_consent_required"}
+    assert _entry(step, CONF_BACKEND).value == BACKEND_SOLOIST
+    assert _entry(step, CONF_BACKEND).advanced is advanced
+
+    await _cancel(task)
+
+
+async def test_reconfigure_without_a_stored_backend_preselects_go_librespot() -> None:
+    """A setup predating the backend choice runs go-librespot, so a reconfigure keeps it there."""
+    session, _collected = _make_session(kind="reconfigure")
+    task, step = await _start_flow(session)
+
+    assert _entry(step, CONF_BACKEND).value == BACKEND_GO_LIBRESPOT
 
     await _cancel(task)
 
@@ -364,6 +402,8 @@ async def test_finish_failure_returns_to_backend_choice() -> None:
     step = await _submit(session, {CONF_BACKEND: BACKEND_GO_LIBRESPOT})
     assert step.step_id == "backend"
     assert step.errors == {"base": "boom"}
+    # the picked go-librespot stays on the form without asking for the advanced settings
+    assert _entry(step, CONF_BACKEND).advanced is False
 
     session.handle_submit({CONF_BACKEND: BACKEND_GO_LIBRESPOT})
     await _wait_finished(session)
