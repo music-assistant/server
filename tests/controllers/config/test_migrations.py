@@ -64,6 +64,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_remove_retired_builtin_providers,
     _migrate_sendspin_format_to_playback_quality,
     _migrate_smart_fades_below_recommended,
+    _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -2774,6 +2775,70 @@ def test_migrate_stereo_pair_player_type_survives_malformed_players() -> None:
         before = deepcopy(data)
         assert _migrate_stereo_pair_player_type(data) is False
         assert data == before
+
+
+def test_migrate_sonos_zones_stores_the_zone_of_the_uuid() -> None:
+    """A stored Sonos speaker without a zone gets that of its UUID; other protocols stay."""
+    speaker_id = "RINCON_00112233445501400"
+    zone_id = "RINCON_00112233445501500"
+    s1_id = "RINCON_66778899AABB01400"
+    data: dict[str, Any] = {
+        "providers": {"sonos--1": {"domain": "sonos"}},
+        "player_protocols": {
+            speaker_id: {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["uuid", speaker_id]]},
+            },
+            zone_id: {"provider": "sonos--1", "values": {}},
+            s1_id: {"provider": "sonos_s1--1"},
+            "RINCON_00112233445501600": {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["zone", "RINCON_00112233445501600"]]},
+            },
+            f"uuid:{speaker_id}_MR": {"provider": "dlna--1", "values": {}},
+        },
+    }
+
+    assert _migrate_sonos_zones(data) is True
+    assert {
+        protocol_id: (record.get("values") or {}).get("identifiers")
+        for protocol_id, record in data["player_protocols"].items()
+    } == {
+        speaker_id: [["uuid", speaker_id], ["zone", "main"]],
+        zone_id: [["zone", zone_id]],
+        s1_id: [["zone", "main"]],
+        "RINCON_00112233445501600": [["zone", "RINCON_00112233445501600"]],
+        f"uuid:{speaker_id}_MR": None,
+    }
+
+    assert _migrate_sonos_zones(data) is False
+
+
+def test_migrate_sonos_zones_survives_malformed_protocols() -> None:
+    """Malformed protocol records are skipped or filled in without raising."""
+    speaker_id = "RINCON_00112233445501400"
+    cases: list[dict[str, Any]] = [
+        {},
+        {"player_protocols": "broken"},
+        {"player_protocols": {speaker_id: "broken", "other": {"provider": "sonos"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_sonos_zones(data) is False
+        assert data == before
+
+    for values in (None, "broken", {"identifiers": "broken"}):
+        data = {"player_protocols": {speaker_id: {"provider": "sonos", "values": values}}}
+        assert _migrate_sonos_zones(data) is True
+        assert data["player_protocols"][speaker_id]["values"] == {"identifiers": [["zone", "main"]]}
+    half_written: list[Any] = ["uuid", [], None]
+    data = {
+        "player_protocols": {
+            speaker_id: {"provider": "sonos", "values": {"identifiers": half_written}}
+        }
+    }
+    assert _migrate_sonos_zones(data) is True
+    assert half_written == ["uuid", [], None, ["zone", "main"]]
 
 
 def _ai_engines_data() -> dict[str, Any]:
