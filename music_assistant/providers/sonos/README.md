@@ -29,6 +29,8 @@ So `SonosPlayer.playable_formats` lists six channels for that codec and for noth
 
 The user turns it on with the output channels setting of the soundbar. Core then sends an item with more than two channels in Dolby Digital Plus, while the soundbar plays alone, and everything else as before: stereo music goes out in FLAC, which the soundbar spreads over its surround speakers itself, and a group stays stereo (see "A layout in another codec" in the README of the streams controller). The format is listed behind MP3, so it is not the codec of a playback quality level. Its cloud queue item is that of a track in FLAC over HLS, apart from the codec in the URL. The URL of an item further ahead in the window can still name FLAC, as its channel count is not known yet: the stream server goes by the item once the soundbar fetches it, so the window the soundbar holds plays right.
 
+All of these soundbars decode Dolby Atmos, which Dolby Digital Plus carries as an extra layer, so the codec is declared for audio passthrough (`PlayableFormat.passthrough`). With Dolby Atmos picked in the Audio passthrough setting of the soundbar, a local Atmos file goes out as copied frames instead of a new encode, over the same HLS stream (see "Audio Passthrough" in the README of the streams controller).
+
 ## Addressing
 
 ### The cloud queue path
