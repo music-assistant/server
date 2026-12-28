@@ -20,6 +20,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
   - [The Length of a Stream](#the-length-of-a-stream)
   - [A Track as a File](#a-track-as-a-file)
   - [A Track as HLS](#a-track-as-hls)
+  - [A File Played Untouched](#a-file-played-untouched)
   - [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)
   - [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)
   - [Pacing](#pacing)
@@ -83,6 +84,7 @@ controllers/streams/
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
   file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
   hls_stream.py        - HlsStream: a track as an HLS stream with its length, FLAC or Dolby Digital Plus segments in fragmented MP4
+  original_file.py     - OriginalFiles: the local files whose audio a player can get untouched (Dolby Atmos), and the copy of their compressed frames
   live_hls_stream.py   - LiveHlsStream: a stream without a length as a live HLS stream
   declared_length.py   - the size a stream without a length declares to a player that needs one, and StreamPart: such a stream as the answer to a request for a part of a file
   live_sources.py      - LiveSources: a live source that plays on a player, as the stream (or live HLS stream) a player fetches and as raw PCM, each stream of it opened as an AudioSourceStream that selects it on its plugin
@@ -405,6 +407,7 @@ None of the quirks is a setting, as a user can not tell which ones a player need
 | `PlaybackQuirk.REQUIRES_COMPLETE_FILES` | A file that keeps its declared size when its audio ends short | Cast devices and Bluesound players, which drop the audio they hold when a body ends short, Sonos S1 speakers and every Sonos speaker as a DLNA renderer, as an S1 speaker beeps at a WAV file that ends short, and the DLNA renderer of AirScreen, which plays the track again |
 | `PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE` | A data size of zero in the header of a WAV stream whose length is unknown, where every other player gets 0xFFFFFFFF | HEOS devices, which stop near 2 GiB of audio at 0xFFFFFFFF |
 | `can_seek_in_file` | A seek by Music Assistant in a file or an HLS stream goes to the player's own seek | WiiM devices; Sonos S2 speakers, DLNA renderers, Bluesound players and Google Cast devices that are not a group, while the device reports it can seek |
+| `PlayableFormat.plays_original` | A local file in a format it decodes itself, untouched, when its setting asks for that (see [A File Played Untouched](#a-file-played-untouched)) | None |
 | `needs_short_hls_segments` | Segments of two seconds instead of ten in an HLS stream with its length (see [A Track as HLS](#a-track-as-hls)) | Cast devices, as a Chromecast Audio stays silent when it can not hold two segments of loud music |
 | `on_file_requested_again` | Its state read back from the device after it resumed or seeked by itself in a file | DLNA renderers, WiiM devices, Sonos S1 speakers, Raumfeld rooms and Bluesound players |
 | `default_icy_metadata` | The titles inside its streams without an end unless the user turns that off, or no setting for it when it is None (see [Titles in the Stream](#titles-in-the-stream)) | On: Sonos S1 and S2 speakers and Raumfeld rooms. None: Cast devices, squeezelite players, MusicCast devices, Samsung WAM speakers, Fully Kiosk and ESPHome media players |
@@ -538,6 +541,16 @@ The item meets what a file asks, apart from the codec: a known duration, normal 
   - A listed segment past the end of the audio carries none and is answered without a hold: a Sonos speaker asks for the next item only once it has every listed segment of this one, and a track mixed with the next ends short of its declared length by the length of the mix.
   - Once the source was read out, a request for the next segment of the run makes it before its hold, which tells whether the audio ended before it.
 - An HLS stream is kept under the id its url names, three per player at most, though one that is being read is never dropped, and they go when the queue stops, as files do.
+
+### A File Played Untouched
+
+Some formats carry more than the channels a decoder on the server gets out of them: Dolby Digital Plus drops its Atmos layer. A player that decodes such a format itself declares it (`PlayableFormat.plays_original`), and then has the `play_original_formats` setting, which lists the formats it can get untouched. The formats are in one table (`ORIGINAL_FORMATS` in `original_file.py`: codec, ffprobe profile, sample rate and channels); the id of each is what the setting stores, so it never changes. The setting shows with the 5.1 output channels only.
+
+- **Which items.** A track in one file of a provider that is no streaming service and opens the file itself (`open_local_file`): the audio of a streaming service is never handed on as it came (see the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md)), and a network drive that is read by url keeps the normal stream. ffprobe tells the format of the audio stream when the stream details of the item are resolved, and only for a player with a format picked and a file whose extension can hold one of the formats. The codec in the library is not used, as it can be that of a cover inside the file. The stream details get the format that was found.
+- **When.** `ItemDelivery.plays_original()` decides per item. The player plays alone and gets the channels of the file, and the item goes out as an HLS stream with its length: no flow stream, no other playback speed, no audio overlay, and no fade from the item before that is mixed or being mixed. The first answer stands for the playback session, apart from a player that gets company. Anything else gets the normal stream.
+- **How.** The compressed frames are copied (`-c:a copy`) into the segments of [A Track as HLS](#a-track-as-hls), with the same pacing. Every run of the copy gives the same bytes, so a new run has none of the seams of a new encode. The init segment comes from a copy of the first frame, as it describes the source, and the playlist has the length of the file. A start position is brought back to the frame that plays there. A run opens the file ten seconds early and drops the frames up to its first one, as a container can only be entered at certain points.
+- **What it plays without.** Crossfade on both sides (`crossfade_allowed`), DSP, room correction, volume normalization and the live DSP stage: the setting wins over all of them. The processing details report the codec of the file in and out, with nothing applied (`untouched_output_plan`).
+- **No decoded audio.** Such an item has no `AudioBuffer`: `get_audio_buffer()` prepares none when the item starts or is next, and there is no live audio analysis. Only a stream that carries the item some other way reads it decoded. The queue learns that the item is loaded from the first bytes of a run and that it was served from its last segment. The buffer of the item after it is made ready once, by the first request for a segment of its last minute.
 
 ### A Stream without a Length as HLS
 

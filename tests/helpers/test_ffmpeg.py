@@ -2420,8 +2420,27 @@ def _probe_output(**stream: object) -> bytes:
             {"codec_name": "aac", "sample_fmt": "fltp", "sample_rate": "48000", "channels": 1},
             FFMpegStreamInfo(codec=ContentType.AAC, sample_rate=48000, channels=1),
         ),
+        (
+            {
+                "codec_name": "eac3",
+                "profile": "Dolby Digital Plus + Dolby Atmos",
+                "sample_fmt": "fltp",
+                "sample_rate": "48000",
+                "channels": 6,
+                "bit_rate": "768000",
+                "duration": "254.240000",
+            },
+            FFMpegStreamInfo(
+                codec=ContentType.EAC3,
+                sample_rate=48000,
+                bit_rate=768,
+                channels=6,
+                profile="Dolby Digital Plus + Dolby Atmos",
+                duration=254.24,
+            ),
+        ),
     ],
-    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy"],
+    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy", "eac3-atmos"],
 )
 def test_parse_ffprobe_stream_info(stream: dict[str, object], expected: FFMpegStreamInfo) -> None:
     """The raw sample depth wins; the sample format only counts for lossless codecs."""
@@ -2605,3 +2624,37 @@ async def test_log_reader_notes_a_duration_that_ffmpeg_only_estimated(estimated:
 
     assert ffmpeg.parsed_duration == 3540
     assert ffmpeg.duration_estimated is estimated
+
+
+async def test_probe_audio_stream_asks_for_the_variant_and_the_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dolby Atmos is told apart by its profile, and a raw stream has the length of its file."""
+    output = {
+        "streams": [{"codec_name": "eac3", "profile": "Dolby Digital Plus + Dolby Atmos"}],
+        "format": {"duration": "254.24"},
+    }
+    proc = _FakeProbeProcess(json.dumps(output).encode())
+    monkeypatch.setattr("music_assistant.helpers.ffmpeg.AsyncProcess", proc)
+
+    info = await probe_audio_stream("/music/atmos.ec3")
+
+    entries = proc.args[proc.args.index("-show_entries") + 1]
+    assert "profile" in entries
+    assert entries.endswith(":format=duration")
+    assert info is not None
+    assert (info.profile, info.duration) == ("Dolby Digital Plus + Dolby Atmos", 254.24)
+
+
+def test_mp4_without_a_codec_is_a_copy_of_the_source() -> None:
+    """The compressed frames are copied: no encoder, and no filter that needs decoded audio."""
+    copied = AudioFormat(content_type=ContentType.MP4, sample_rate=48000, channels=6)
+
+    args = get_ffmpeg_args(copied, copied, [])
+
+    assert args[args.index("-c:a") + 1] == "copy"
+    assert args[args.index("-map") + 1] == "0:a:0"
+    assert "-af" not in args
+    assert "-filter_complex" not in args
+    assert "-ac" not in args
+    assert "-ar" not in args

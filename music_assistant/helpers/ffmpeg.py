@@ -217,6 +217,9 @@ class FFMpegStreamInfo:
     bit_depth: int | None = None
     bit_rate: int | None = None
     channels: int | None = None
+    # only ffprobe tells these: the variant of the codec, by its ffmpeg name, and the length
+    profile: str | None = None
+    duration: float | None = None
 
 
 @dataclass(frozen=True)
@@ -600,7 +603,8 @@ async def probe_audio_stream(
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name,sample_rate,channels,sample_fmt,bits_per_raw_sample",
+        "stream=codec_name,profile,sample_rate,channels,sample_fmt,bits_per_raw_sample,"
+        "bit_rate,duration:format=duration",
         "-of",
         "json",
         "-i",
@@ -1102,6 +1106,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "-f",
             "nut",
         ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.UNKNOWN
+    ):
+        # the first audio stream of the source untouched in fragmented MP4, which the segments of
+        # an HLS stream are cut from. The caller gives the length of a fragment. Its tags stay
+        # out, so every copy of a source starts with the same boxes. The timestamps are kept as
+        # for the Dolby Digital encode below
+        output_args = [
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
     elif output_format.content_type == ContentType.AAC:
         output_args += ["-f", "adts", "-c:a", "aac", "-b:a", "256k"]
     elif output_format.content_type == ContentType.MP3:
@@ -1592,12 +1620,18 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
     :param output: The json ffprobe wrote to stdout.
     """
     try:
-        stream = json_loads(output)["streams"][0]
+        probed = json_loads(output)
+        stream = probed["streams"][0]
         codec = ContentType.try_parse(stream["codec_name"])
         info = FFMpegStreamInfo(
             codec=codec,
             sample_rate=int(stream.get("sample_rate") or 0) or None,
             channels=int(stream.get("channels") or 0) or None,
+            bit_rate=int(stream.get("bit_rate") or 0) // 1000 or None,
+            profile=stream.get("profile"),
+            # not every container keeps the length of its streams
+            duration=float(stream.get("duration") or probed.get("format", {}).get("duration") or 0)
+            or None,
         )
         raw_bit_depth = int(stream.get("bits_per_raw_sample") or 0)
     except KeyError, IndexError, TypeError, ValueError:
