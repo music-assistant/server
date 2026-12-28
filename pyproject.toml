@@ -23,6 +23,7 @@ dependencies = [
   "modern_colorthief==0.3.0",
   "cryptography==50.0.0",
   "chardet==7.7.0",
+  "fido2==2.3.0",
   "ifaddr==0.2.0",
   "getmac==0.9.6",
   "hass-client==1.4.1",
