@@ -1824,7 +1824,7 @@
   "provider.deezer.setup_flow.loading_profiles.title": "Checking your account",
   "provider.deezer.setup_flow.profile.description": "This ARL belongs to a Deezer Family. Pick the profile this source should use. To use several profiles, add Deezer once for each of them.",
   "provider.deezer.setup_flow.profile.title": "Choose a profile",
-  "provider.deezer.setup_flow.user.description": "Sign in at [deezer.com](https://www.deezer.com/login), then open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null) in the same browser. Copy its text and paste it below.",
+  "provider.deezer.setup_flow.user.description": "Deezer has no sign-in for other apps, so you copy a token from your browser. You need a paid Deezer plan.\n\nSign in at [deezer.com](https://www.deezer.com/login), then open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null) in the same browser. Copy its text and paste it below. The value of the cookie `arl` of `www.deezer.com` works too.",
   "provider.deezer.setup_flow.user.title": "Connect your Deezer account",
   "provider.digitally_incorporated.config_entries.enabled_networks.description": "Select which networks to enable",
   "provider.digitally_incorporated.config_entries.enabled_networks.label": "Enabled Networks",

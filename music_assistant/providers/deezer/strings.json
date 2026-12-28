@@ -36,7 +36,7 @@
     },
     "user": {
       "title": "Connect your Deezer account",
-      "description": "Sign in at [deezer.com](https://www.deezer.com/login), then open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null) in the same browser. Copy its text and paste it below."
+      "description": "Deezer has no sign-in for other apps, so you copy a token from your browser. You need a paid Deezer plan.\n\nSign in at [deezer.com](https://www.deezer.com/login), then open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null) in the same browser. Copy its text and paste it below. The value of the cookie `arl` of `www.deezer.com` works too."
     }
   },
   "media": {
