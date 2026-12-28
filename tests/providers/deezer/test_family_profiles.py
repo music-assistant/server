@@ -202,7 +202,7 @@ async def test_rejected_replacement_arl_falls_back_to_the_stored_one() -> None:
     assert finished == [{CONF_ARL_TOKEN: "stored-arl", CONF_FAMILY_PROFILE: ""}]
 
 
-@pytest.mark.parametrize("arl", ["", "   "])
+@pytest.mark.parametrize("arl", ["", "   ", '""'])
 async def test_empty_arl_is_required(arl: str) -> None:
     """An empty ARL on a new setup is a field error, not a crash."""
     session, finished = _session()
@@ -210,6 +210,43 @@ async def test_empty_arl_is_required(arl: str) -> None:
         step = await _submit_and_get_errors(session, {CONF_ARL_TOKEN: arl})
 
     assert step.errors == {CONF_ARL_TOKEN: "required"}
+    client.assert_not_called()
+    assert finished == []
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "the-arl",
+        " the-arl\n",
+        '"the-arl"',
+        '{"error":[],"results":"the-arl","payload":null}',
+        '{ "error": [], "results": "the-arl" }',
+        'error\t[]\nresults\t"the-arl"\npayload\tnull',
+        "sid=abc; arl=the-arl; dzr_uniq_id=x",
+    ],
+)
+async def test_arl_is_found_in_the_pasted_text(pasted: str) -> None:
+    """The text of the ARL page and a cookie header work as well as the ARL itself."""
+    session, finished = _session()
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        client.return_value.get_family = AsyncMock(return_value=_family())
+        task = asyncio.create_task(run_setup(session))
+        await _wait_for_form(session, "user")
+        session.handle_submit({CONF_ARL_TOKEN: pasted})
+        await task
+
+    assert finished == [{CONF_ARL_TOKEN: "the-arl", CONF_FAMILY_PROFILE: ""}]
+
+
+async def test_pasted_text_of_a_signed_out_browser_is_explained() -> None:
+    """The ARL page answers with an error when the browser is not signed in to Deezer."""
+    session, finished = _session()
+    pasted = '{"error":{"NEED_USER_AUTH_REQUIRED":"Require user auth"},"results":{}}'
+    with patch("music_assistant.providers.deezer.setup_flow.DeezerGQLClient") as client:
+        step = await _submit_and_get_errors(session, {CONF_ARL_TOKEN: pasted})
+
+    assert step.errors == {"base": "not_signed_in"}
     client.assert_not_called()
     assert finished == []
 

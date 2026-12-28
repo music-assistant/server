@@ -35,8 +35,8 @@
       "description": "This ARL belongs to a Deezer Family. Pick the profile this source should use. To use several profiles, add Deezer once for each of them."
     },
     "user": {
-      "title": "Enter your Deezer ARL token",
-      "description": "Deezer has no sign-in for other apps, so you copy a token from your browser. You need a paid Deezer plan.\n\n1. Sign in at [deezer.com](https://www.deezer.com).\n\n2. Open the developer tools of your browser and find the cookies of `www.deezer.com`. In Chrome they are under **Application** > **Storage** > **Cookies**, in Firefox under **Storage** > **Cookies**.\n\n3. Copy the value of the cookie `arl` and paste it below."
+      "title": "Connect your Deezer account",
+      "description": "You need a paid Deezer plan.\n\n1. Sign in at [deezer.com](https://www.deezer.com/login).\n\n2. In the same browser, open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null). It shows a short text with your ARL token, the key to your account. Do not share it.\n\n3. Copy all of the text and paste it below.\n\nIf the page does not work, copy the value of the cookie `arl` of `www.deezer.com` from the developer tools of your browser instead."
     }
   },
   "media": {
@@ -139,6 +139,7 @@
   },
   "errors": {
     "no_subscription": "This Deezer account has no subscription that Music Assistant can stream from. Deezer Free accounts are not supported; check that the subscription on this specific account is still active.",
+    "not_signed_in": "You are not signed in to Deezer in that browser. Sign in at deezer.com, then open the page again and copy the new text.",
     "arl_rejected": "Could not authenticate with Deezer using this ARL token. Try again and check that the token is current. See the Music Assistant log for details.",
     "gw_no_session": "Deezer authenticated this account but could not establish a playback session. Try again. If the problem persists, see the Music Assistant log for details.",
     "auth_failed": "Could not sign in to Deezer. See the Music Assistant log for the reason reported by Deezer."
