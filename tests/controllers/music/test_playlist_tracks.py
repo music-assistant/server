@@ -749,3 +749,17 @@ async def test_track_playlists_matches_library_resolved_tracks(
     with _with_provider(mass, _LibraryYieldingProvider([])):
         found = await mass.music.playlists.track_playlists(library_track.item_id)
     assert [item.item_id for item in found] == [db_playlist.item_id]
+
+
+async def test_track_playlists_skips_playlists_unavailable_on_any_provider(
+    mass: MusicAssistant,
+) -> None:
+    """A playlist with no usable mapping is skipped, never fatal to the lookup."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t2"))
+    with _with_provider(mass, provider):
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+    assert [item.item_id for item in found] == [db_playlist.item_id]

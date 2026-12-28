@@ -545,7 +545,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
 
         :param playlist: The library playlist under consideration.
         """
-        provider_id, _ = self._select_provider_id(playlist)
+        try:
+            provider_id, _ = self._select_provider_id(playlist)
+        except MediaNotFoundError:
+            # no mapping on a source the caller may use right now (e.g. the provider is
+            # rate-limited): not walkable live, and never a reason to fail the lookup
+            return None
         provider = self.mass.get_provider(provider_id, return_unavailable=True)
         if provider is None or provider.type == ProviderType.PLUGIN or provider.domain == "builtin":
             return None  # composed locally: always walkable without a provider call
