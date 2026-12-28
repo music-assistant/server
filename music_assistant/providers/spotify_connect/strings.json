@@ -16,7 +16,7 @@
       },
       "option_descriptions": {
         "soloist": "Spotify's official playback engine. Setup takes a few extra steps and requires a Premium account to create a personal API key.",
-        "go_librespot": "Needs no API key or download, but Spotify is phasing this engine out: it only works for accounts that already used it in the past year, and Spotify can refuse it at any time."
+        "go_librespot": "Spotify is phasing this engine out, so it can stop working at any moment. It only still works for some older accounts that already played through librespot or an older Spotify Connect device before. Only choose it when you know it works for your account."
       }
     },
     "soloist_download_consent": {
@@ -57,8 +57,8 @@
   },
   "setup_flow": {
     "backend": {
-      "title": "Choose a playback engine",
-      "description": "Spotify Connect can run on two different playback engines:"
+      "title": "Playback engine",
+      "description": "Spotify Connect runs on Spotify Soloist by default, Spotify's official playback engine."
     },
     "soloist_terms": {
       "title": "About Spotify Soloist",
@@ -75,7 +75,7 @@
   },
   "errors": {
     "not_active_device": "'{0}' is not the active Spotify playback device. Open the Spotify app, select it as the playback device, and try again.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose go-librespot (deprecated) instead.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Press Next to go back to that step.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
     "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose go-librespot (deprecated) instead.",
     "soloist_download_failed": "The Spotify Soloist app could not be downloaded from Spotify. Check the server's internet connection and try again.",

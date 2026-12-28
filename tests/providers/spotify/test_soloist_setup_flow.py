@@ -117,6 +117,10 @@ async def test_unsupported_platform_falls_back_to_librespot(
     retry_call = session.form.await_args_list[1]
     assert retry_call.kwargs["step_id"] == "playback_backend"
     assert retry_call.kwargs["errors"] == {"base": "soloist_unsupported_platform"}
+    # the way out is on the form without asking for the advanced settings
+    retry_entry = retry_call.args[0][0]
+    assert retry_entry.value == BACKEND_LIBRESPOT
+    assert retry_entry.advanced is False
     assert setup_data[CONF_PLAYBACK_BACKEND] == BACKEND_LIBRESPOT
 
 
@@ -431,6 +435,34 @@ async def test_a_reconfigure_without_a_stored_choice_preselects_librespot(
     await setup_flow._setup_playback(session, {}, "spotify-user")
     entries = session.form.await_args_list[0].args[0]
     assert entries[0].value == BACKEND_LIBRESPOT
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_SOLOIST, True),
+        ("reconfigure", BACKEND_LIBRESPOT, False),
+        # an instance predating the choice runs librespot
+        ("reconfigure", None, False),
+    ],
+)
+async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_librespot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    stored: str | None,
+    advanced: bool,
+) -> None:
+    """Librespot is only offered without asking to a setup that already runs on it."""
+    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
+    session.context.kind = kind
+    setup_data = {CONF_PLAYBACK_BACKEND: stored} if stored else {}
+    await setup_flow._setup_playback(session, setup_data, "spotify-user")
+    entries = session.form.await_args_list[0].args[0]
+    assert entries[0].advanced is advanced
 
 
 async def test_backend_choice_uses_expanded_options_for_card_rendering(

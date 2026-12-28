@@ -385,7 +385,9 @@ async def _choose_playback_backend(
     session: SetupSession, preselect: str, errors: dict[str, str | SetupFlowError] | None
 ) -> str:
     """
-    Show the playback backend choice step until a usable backend is selected.
+    Show the playback backend step until a usable backend is selected.
+
+    The choice is an advanced setting while Soloist is preselected.
 
     :param session: The setup session driving the flow.
     :param preselect: Backend to preselect (the stored or previously chosen one).
@@ -405,6 +407,9 @@ async def _choose_playback_backend(
                         ConfigValueOption(BACKEND_LIBRESPOT),
                     ],
                     expanded_options=True,
+                    # librespot is on its way out at Spotify: only a setup that is on
+                    # it, or that cannot run Soloist, gets the choice without asking
+                    advanced=preselect == BACKEND_SOLOIST,
                 ),
             ],
             step_id="playback_backend",

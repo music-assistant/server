@@ -243,6 +243,28 @@ async def test_api_key_never_echoed_on_published_step() -> None:
         await _cancel(task)
 
 
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_SOLOIST, True),
+        ("reconfigure", BACKEND_GO_LIBRESPOT, False),
+    ],
+)
+async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_go_librespot(
+    kind: str, stored: str | None, advanced: bool
+) -> None:
+    """go-librespot is only offered without asking to a setup that already runs on it."""
+    session, _collected = _make_session(
+        kind=kind, setup_data={CONF_BACKEND: stored} if stored else None
+    )
+    task, step = await _start_flow(session)
+
+    assert _entry(step, CONF_BACKEND).advanced is advanced
+
+    await _cancel(task)
+
+
 async def test_reconfigure_preselects_current_backend() -> None:
     """Reconfiguring an existing soloist config preselects soloist on the choice step."""
     session, _collected = _make_session(kind="reconfigure", setup_data=dict(_SOLOIST_SETUP_DATA))
@@ -366,6 +388,8 @@ async def test_unsupported_platform_bounces_back_to_choice() -> None:
     assert step.step_id == "backend"
     assert step.errors == {"base": "soloist_unsupported_platform"}
     assert _entry(step, CONF_BACKEND).value == BACKEND_GO_LIBRESPOT
+    # the way out is on the form without asking for the advanced settings
+    assert _entry(step, CONF_BACKEND).advanced is False
 
     await _cancel(task)
 

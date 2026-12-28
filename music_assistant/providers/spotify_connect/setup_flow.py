@@ -1,11 +1,12 @@
 """
 Setup flow for the Spotify Connect plugin.
 
-The flow starts with an explicit backend choice: Spotify Soloist (Spotify's
-official headless client, guarded by a download consent step and a personal
-API key) or the community go-librespot daemon. When the plugin is added, a
-last step asks which players get a Spotify Connect device; the pick is stored
-as the regular provider option, which reconfigure leaves alone.
+The flow starts with the backend step: Spotify Soloist (Spotify's official
+headless client, guarded by a download consent step and a personal API key)
+or the community go-librespot daemon. Spotify is phasing go-librespot out, so
+the choice is an advanced setting unless the setup runs on it. When the plugin
+is added, a last step asks which players get a Spotify Connect device; the pick
+is stored as the regular provider option, which reconfigure leaves alone.
 Reconfigure preselects the stored backend and re-runs the branch steps;
 switching away from soloist clears the soloist secrets, but only once the new
 setup finishes successfully.
@@ -90,7 +91,9 @@ async def _choose_backend(
     session: SetupSession, preselect: str, errors: dict[str, str | SetupFlowError] | None
 ) -> str:
     """
-    Show the backend choice step until a usable backend is selected.
+    Show the backend step until a usable backend is selected.
+
+    The choice is an advanced setting while Soloist is preselected.
 
     :param session: The setup session driving the flow.
     :param preselect: Backend to preselect (the stored or previously chosen one).
@@ -110,6 +113,9 @@ async def _choose_backend(
                         ConfigValueOption(BACKEND_GO_LIBRESPOT),
                     ],
                     expanded_options=True,
+                    # go-librespot is on its way out at Spotify: only a setup that is on
+                    # it, or that cannot run Soloist, gets the choice without asking
+                    advanced=preselect == BACKEND_SOLOIST,
                 ),
             ],
             step_id="backend",
