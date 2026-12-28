@@ -75,6 +75,20 @@ def test_handover_follows_the_ending(levels: Levels, expected: float) -> None:
     assert 0 < handover.fade_duration <= 2.5
 
 
+@pytest.mark.parametrize(
+    ("echo_seconds", "delay"), [(0.4, 0.4), (0.9, 0.0)], ids=["short echo", "ringing on"]
+)
+def test_next_track_waits_for_a_short_echo(echo_seconds: float, delay: float) -> None:
+    """The echo of a short last hit is over before the next track, a longer one plays under it."""
+    # 8 dB down at once, then 20 dB down when the echo is over
+    echo: Levels = [(177.02, -18), (177.02 + echo_seconds, -30), (178.5, -60), (180, -90)]
+    tail, usual = _track([(0, -10), (177, -10), *echo])
+
+    start = TRACK_SECONDS - TAIL_SECONDS + _plan(tail, usual).start
+
+    assert start == pytest.approx(177.05 + delay, abs=0.12)
+
+
 def test_last_hit_is_raised_and_rings_out() -> None:
     """The next track waits for a last hit, which is raised without clipping."""
     tail, usual = _track(LAST_HIT)

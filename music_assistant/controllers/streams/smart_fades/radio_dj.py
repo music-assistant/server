@@ -61,11 +61,14 @@ RING_MAX_SECONDS = 5.0
 RING_LEAD_SECONDS = 1.0
 NEW_NOTE_RISE_DB = 3.0
 
+# a short last hit still echoes at the drop: the next track waits when that is over this soon
+ECHO_DROP_DB = 20.0
+MAX_ECHO_SECONDS = 0.5
+
 # the next track waits this long at most for a last word to end, when the analysis hears one
 # and the music stops within that time
 SINGING_PROBABILITY = 0.5
 MAX_WORD_SECONDS = 1.0
-WORD_DROP_DB = 20.0  # no longer worth waiting for
 
 # a last hit that stands alone in a quiet ending is raised, and rings before the handover
 HIT_RISE_DB = 15.0
@@ -349,7 +352,9 @@ def plan_handover(
     if start > drop + FADE_OUT_KEEP_SECONDS and _is_fade_out(curve, usual, drop, start):
         start = drop + FADE_OUT_KEEP_SECONDS
     stops = start <= drop + 1.0
-    faded = curve.last_time_above(usual - WORD_DROP_DB)
+    faded = curve.last_time_above(usual - ECHO_DROP_DB)
+    if stops and faded - start <= MAX_ECHO_SECONDS:
+        start = max(start, faded)
     # a singer in a recorded fade-out goes on past any handover, so only a quick end is waited for
     ends_quickly = faded - curve.last_time_above(usual - ENDING_DROP_DB) <= MAX_WORD_SECONDS
     if stops and ends_quickly and analysis:
