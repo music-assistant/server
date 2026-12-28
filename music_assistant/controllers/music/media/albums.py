@@ -689,12 +689,16 @@ class AlbumsController(MediaControllerBase[Album]):
         library_album = await self.get_visible_library_item_by_prov_id(
             item_id, provider_instance_id_or_domain
         )
+
+        async def _assemble(provider_id: str) -> Listing[Album]:
+            if provider_id == "library" and library_album is not None:
+                return await self._assemble_versions(item_id, provider_id, library_album)
+            return await self._assemble_versions(item_id, provider_id)
+
         return await self._versions_listing(
             item_id,
             provider_instance_id_or_domain,
-            lambda provider_id: self._assemble_versions(
-                item_id, provider_id, library_album if provider_id == "library" else None
-            ),
+            _assemble,
             merge=lambda versions: self._merge_linked_copies(
                 versions, library_album, item_id, provider_instance_id_or_domain
             ),

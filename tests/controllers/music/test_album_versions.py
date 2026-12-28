@@ -236,6 +236,25 @@ async def test_versions_leave_out_a_failing_provider(caplog: pytest.LogCaptureFi
     cast("AsyncMock", ctrl.mass.cache.set).assert_not_awaited()
 
 
+async def test_versions_reuse_the_library_album_only_for_library_requests() -> None:
+    """A provider lookup still uses its own edition even when a library album exists."""
+    ctrl = _make_controller([])
+    album = create_album("library", "42")
+    copy = create_album("music_1", "a1")
+    album.provider_mappings = copy.provider_mappings
+    with (
+        patch.object(ctrl, "get_visible_library_item_by_prov_id", AsyncMock(return_value=album)),
+        patch.object(
+            ctrl.mass.music, "resolve_visible_provider", return_value=_make_provider("music_1")
+        ),
+        patch.object(ctrl, "get_provider_item", AsyncMock(return_value=copy)) as fetch,
+    ):
+        await ctrl.versions("42", "library")
+        fetch.assert_not_awaited()
+        await ctrl.versions("a1", "music_1")
+        fetch.assert_awaited_once_with("a1", "music_1")
+
+
 async def test_linked_copies_precede_other_editions_and_are_paged_once() -> None:
     """A cached search and a specialized lookup can both include a linked copy."""
     first = _make_provider("music_1")
