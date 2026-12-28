@@ -11,6 +11,9 @@
         "LOSSLESS": "16-bit / 44.1 kHz — CD quality, plays on any device.",
         "HI_RES_LOSSLESS": "Up to 24-bit / 192 kHz — hi-res; needs a player/DAC that supports it."
       }
+    },
+    "library_sync_back": {
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in your Tidal library. On Tidal the tracks in your library are your favorite tracks: a like on a track in Music Assistant also adds it to your favorite tracks on Tidal, and removing the like or disliking the track removes it there. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     }
   },
   "setup_flow": {

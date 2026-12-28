@@ -66,6 +66,13 @@ A sync in which items failed stores its marker only when the same items failed i
 before it: an item that failed once is tried again by the next sync, while one that keeps
 failing does not make every sync run in full.
 
+The saved tracks are the account's likes (`library_tracks_are_likes`). The library sync reports
+every saved track as liked, and a track that was not in the previous listing was liked in Spotify
+since the last sync, so that like replaces a like removed in Music Assistant or a dislike. With
+sync back on, a like on a track in Music Assistant saves it, and a removed like or a dislike
+removes it from the saved tracks. The marker of the saved tracks carries a suffix for the likes,
+as they are part of what a track sync imports.
+
 ## Podcast episode lists
 
 Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a

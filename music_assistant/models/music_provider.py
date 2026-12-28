@@ -633,6 +633,17 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         return False
 
     @property
+    def library_tracks_are_likes(self) -> bool:
+        """
+        Return True when a like on this service is the track being in the account's library.
+
+        Such as Spotify's Liked Songs. The library sync then reports every library track as
+        liked; with sync back on, a like in Music Assistant adds the track to that library and a
+        removed like or a dislike removes it.
+        """
+        return False
+
+    @property
     def stream_format_supersedes_catalog(self) -> bool:
         """
         Return whether the format a stream declares replaces the one stored on a library mapping.
@@ -1762,6 +1773,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         if marker is not None and media_type == MediaType.ALBUM:
             # the album tracks setting changes what an album sync imports
             marker = f"{marker}|{self.library_sync_album_tracks_enabled()}"
+        elif marker is not None and media_type == MediaType.TRACK and self.library_tracks_are_likes:
+            # the likes a track sync records are part of what it imports
+            marker = f"{marker}|likes"
         return marker
 
     async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
@@ -2388,6 +2402,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         self.logger.debug("Start sync of Tracks to Music Assistant library.")
         cur_db_ids: set[int] = set()
         item_count = 0
+        # the tracks of the previous listing of a source whose library tracks are its likes;
+        # None before its first listing, so a first import never overrides a user's choice
+        prev_listed_ids: set[int] | None = None
+        if self.library_tracks_are_likes:
+            prev_listing = await self.mass.cache.get(
+                key=MediaType.TRACK.value,
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+            )
+            prev_listed_ids = set(prev_listing) if prev_listing is not None else None
         async for prov_item in self.get_library_tracks():
             item_count += 1
             self._update_sync_task_item_status(MediaType.TRACK, item_count, prov_item.name)
@@ -2442,9 +2466,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     await self._sync_provider_images(
                         self.mass.music.tracks, db_id, stored_images, prov_item
                     )
-                    if prov_item.favorite is not None:
+                    favorite = True if self.library_tracks_are_likes else prov_item.favorite
+                    if favorite and prev_listed_ids is not None and db_id not in prev_listed_ids:
+                        # a track new in the listing was liked at the source since the last
+                        # sync, which replaces a like the user removed or a dislike
+                        await self.mass.music.favorites.replace_from_provider(
+                            self.instance_id, MediaType.TRACK, db_id, favorite
+                        )
+                    elif favorite is not None:
                         await self.mass.music.favorites.record_from_provider(
-                            self.instance_id, MediaType.TRACK, db_id, prov_item.favorite
+                            self.instance_id, MediaType.TRACK, db_id, favorite
                         )
                     fallback_genres = (
                         set(prov_item.metadata.genres)

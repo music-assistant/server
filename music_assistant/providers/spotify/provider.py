@@ -409,6 +409,11 @@ class SpotifyProvider(MusicProvider):
         return features
 
     @property
+    def library_tracks_are_likes(self) -> bool:
+        """Return True: the saved tracks of a Spotify account are its Liked Songs."""
+        return True
+
+    @property
     def account_id(self) -> str | None:
         """Return the Spotify user id of the logged-in account, if known."""
         return str(self._sp_user["id"]) if self._sp_user else None

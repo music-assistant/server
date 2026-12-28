@@ -68,6 +68,9 @@
         "take_over": "Take over playback",
         "leave_playing": "Leave it playing"
       }
+    },
+    "library_sync_back": {
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in your Spotify library. On Spotify your liked tracks are your Liked Songs: a like on a track in Music Assistant also adds it to your Liked Songs, and removing the like or disliking the track removes it there. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     }
   },
   "setup_flow": {

@@ -6,7 +6,8 @@ user in the favorites table. A row with favorite 1 is a like, 0 a dislike and NU
 that was explicitly cleared; no row at all means the user never expressed anything. The
 NULL row is what keeps a provider sync, which only ever fills in what it has not seen
 before, from re-liking something the user removed or from overriding a dislike. Only a state
-that changed at its source, such as the rating in a file, replaces what the user has.
+that changed at its source, such as the rating in a file or a like on a track new in the library
+of a service whose library tracks are its likes, replaces what the user has.
 
 This store owns every statement on that table; reading a user's own state into the media
 items themselves happens in the listing queries of the media controllers.
