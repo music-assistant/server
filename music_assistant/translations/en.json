@@ -1290,6 +1290,8 @@
   "core.storage.errors.supervisor_mounts_unavailable": "Home Assistant does not mount network shares for Music Assistant right now. Try again later, and update the Music Assistant app when this keeps happening.",
   "core.storage.manifest.description": "Keeps track of the storage the server can use.",
   "core.storage.manifest.name": "Storage",
+  "core.streams.config_entries.album_source_order.description": "Select sources in order of preference. The first source with every playable track wins. Leave empty to use the usual source selection. This preference has no effect when choosing the best quality for every track. Opening a specific linked album copy always takes precedence.",
+  "core.streams.config_entries.album_source_order.label": "Preferred album sources",
   "core.streams.config_entries.allow_crossfade_same_album.description": "When off, the tracks of one album follow each other without a crossfade.",
   "core.streams.config_entries.allow_crossfade_same_album.label": "Allow crossfade between tracks from the same album",
   "core.streams.config_entries.background_scan_concurrency.description": "Maximum number of tracks analyzed concurrently during the nightly background scan (1-16). Defaults to 1, or 2 on machines with 4 or more cores. Raise it for faster overnight scans at the cost of more CPU; analysis still never uses more than half the cores.",

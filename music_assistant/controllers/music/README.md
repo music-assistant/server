@@ -18,6 +18,13 @@ Music Assistant's core controller for the music library. It aggregates and norma
 
 ## Architecture & Design Notes
 
+- **Linked album copies.** A saved or liked album can have several copies. The versions
+  listing merges the current listener's playable mappings with cached editions before
+  search, sorting and paging. Each copy uses its provider instance and album ID. An exact
+  instance link opens that copy and loads its own track list. Library-only and favorite
+  filters match the tracks by their IDs on that instance. Rows kept solely to remember
+  automatic matches still follow normal library resolution.
+
 - **Layering / dependency direction.** `MusicController` is the orchestrator; the `media/` sub-controllers hold the type-specific logic. The sub-controllers never import `MusicController` back, keeping the dependency direction one-way and avoiding import cycles.
 - **Database split via mixin.** The schema and migration code lives in `MusicDatabaseSetupMixin` (`database.py`) so `controller.py` stays focused on orchestration. The mixin carries no state of its own — it operates on its host (`mass`, `logger`, the `database` connection, the media sub-controllers and a couple of controller methods), declared under `TYPE_CHECKING`.
 - **Startup order.** As a singleton core controller it is set up once: the database is initialized first (via the mixin), then maintenance tasks are registered and provider syncs are scheduled.

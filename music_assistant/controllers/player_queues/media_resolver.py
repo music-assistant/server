@@ -58,9 +58,11 @@ from music_assistant.controllers.player_queues.helpers import (
     order_albums,
     origin_for,
 )
+from music_assistant.controllers.streams.constants import CONF_ALBUM_SOURCE_ORDER
 from music_assistant.controllers.streams.stream_sources import (
     ContainerListing,
     SourceCandidate,
+    StreamSourceMode,
     StreamSourcePolicy,
     listed_as_unplayable,
     rank_stream_sources,
@@ -106,6 +108,7 @@ class ResolvedItem:
     origin: QueueItemOrigin | None = None
     # a track its own service can not play, which is looked up when it is about to play
     look_up_when_played: bool = False
+    strict_album_source: bool = False
 
 
 class ArtistTracks(NamedTuple):
@@ -1215,6 +1218,7 @@ class MediaResolver:
         tracks = [track for track in listing.tracks if track.available]
         if (
             find_copy
+            and listing.selected_instance is None
             and not tracks
             # only the full listing assembles the sources a linked copy is played from
             and not library_tracks_only
@@ -1255,6 +1259,7 @@ class MediaResolver:
                             provider_instance=source,
                             item_id=copy.item_id if source is not None else None,
                         ),
+                        strict_album_source=listing.selected_instance is not None,
                     )
                 )
                 continue
@@ -1296,6 +1301,12 @@ class MediaResolver:
         # not the queue's user: the queue takes on the playback user once the play is resolved
         user = await self.mass.webserver.auth.get_user(userid) if userid else None
         allowed, preferred, _ = playback_sources_for(self.mass, user)
+        selected = listing.selected_instance
+        if selected and allowed is not None and selected not in allowed:
+            raise MediaNotFoundError(
+                "Album source not available to this user",
+                translation_key="media_not_available_for_user",
+            )
         providers: dict[str, MusicProvider] = {}
         served_by: dict[str, dict[str, tuple[Track, ProviderMapping]]] = {}
         # an account's own listing counts first, then the listings it plays in place of
@@ -1328,6 +1339,11 @@ class MediaResolver:
                     ):
                         served[uri] = (item, copy)
                         break
+        if selected:
+            served = served_by.get(selected, {})
+            if not tracks or any(track.uri not in served for track in listing.tracks):
+                raise MediaNotFoundError("The selected album copy is unavailable")
+            return selected, served
         listed = [
             ContainerListing(
                 instance_id=instance_id,
@@ -1340,6 +1356,15 @@ class MediaResolver:
             for instance_id, served in served_by.items()
         ]
         policy = read_stream_source_policy(self.mass, queue_id)
+        if tracks and len(listed) > 1 and policy.mode != StreamSourceMode.BEST_QUALITY_PER_TRACK:
+            order = self.mass.streams.get_config_value(
+                CONF_ALBUM_SOURCE_ORDER, return_type=list[str]
+            )
+            for instance in order or ():
+                if (copies := served_by.get(instance)) and all(
+                    track.uri in copies for track in tracks
+                ):
+                    return instance, copies
         source = select_container_source(listed, preferred, policy)
         if source is None:
             return None, self._best_entries(tracks, served_by, providers, preferred, policy)

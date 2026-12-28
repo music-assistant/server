@@ -90,6 +90,7 @@ from music_assistant.controllers.streams.audio_processing import (
     AudioProcessingManager,
 )
 from music_assistant.controllers.streams.constants import (
+    CONF_ALBUM_SOURCE_ORDER,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
     CONF_BUFFER_SIZE_DEFAULT,
@@ -598,6 +599,14 @@ class StreamsController(CoreController):
                 type=ConfigEntryType.STRING,
                 default_value=UpgradeQuality.OFF,
                 options=[ConfigValueOption(quality) for quality in UpgradeQuality],
+                category="source_selection",
+            ),
+            ConfigEntry(
+                key=CONF_ALBUM_SOURCE_ORDER,
+                type=ConfigEntryType.STRING,
+                default_value=[],
+                multi_value=True,
+                required=False,
                 category="source_selection",
             ),
             ConfigEntry(

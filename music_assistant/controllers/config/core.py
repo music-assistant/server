@@ -9,9 +9,11 @@ from music_assistant_models.auth import Scope
 from music_assistant_models.config_entries import (
     ConfigActionResult,
     ConfigEntry,
+    ConfigValueOption,
     ConfigValueType,
     CoreConfig,
 )
+from music_assistant_models.enums import MediaType, ProviderType
 
 from music_assistant.constants import (
     CONF_CORE,
@@ -27,7 +29,9 @@ from music_assistant.controllers.config.helpers import (
     _with_translation_owner,
 )
 from music_assistant.controllers.player_queues.constants import CONF_AUTOPLAY_PLAYLIST
+from music_assistant.controllers.streams.constants import CONF_ALBUM_SOURCE_ORDER
 from music_assistant.helpers.api import api_command
+from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -311,6 +315,11 @@ class CoreConfigMixin:
         :param domain: The core controller domain.
         :param entries: The config entries of that core controller.
         """
+        if domain == "streams":
+            for entry in entries:
+                if entry.key == CONF_ALBUM_SOURCE_ORDER:
+                    entry.options = await self._album_source_options()
+            return
         if domain != CONF_PLAYER_QUEUES:
             return
         # populate the global autoplay playlist dropdown for the UI here (not in get_core_config),
@@ -319,3 +328,16 @@ class CoreConfigMixin:
         for entry in entries:
             if entry.key == CONF_AUTOPLAY_PLAYLIST:
                 entry.options = playlist_options
+
+    async def _album_source_options(self) -> list[ConfigValueOption]:
+        """List configured music accounts by name, retaining temporarily offline accounts."""
+        options = []
+        for config in await self.mass.config.get_provider_configs(provider_type=ProviderType.MUSIC):
+            provider = self.mass.get_provider(
+                config.instance_id, return_unavailable=True, provider_type=MusicProvider
+            )
+            if provider and MediaType.ALBUM not in provider.supported_media_types:
+                continue
+            name = config.name or config.default_name or config.instance_id
+            options.append(ConfigValueOption(config.instance_id, title=name))
+        return sorted(options, key=lambda option: (option.title or "").casefold())

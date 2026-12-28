@@ -1390,6 +1390,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 cast("PlayableMediaItemType", resolved.item),
                 userid=playback_userid,
                 origin=resolved.origin,
+                strict_album_source=resolved.strict_album_source,
             )
             for resolved in media_items
             if resolved.look_up_when_played or can_be_enqueued(resolved.item)
@@ -1941,6 +1942,7 @@ def _mixed_in_items(
             cast("PlayableMediaItemType", resolved.item),
             userid=userid,
             origin=resolved.origin,
+            strict_album_source=resolved.strict_album_source,
         )
         queue_item.extra_attributes[ATTR_MIXED_IN] = True
         queue_items.append(queue_item)

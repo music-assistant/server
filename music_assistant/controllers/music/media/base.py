@@ -3964,6 +3964,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         provider_instance_id_or_domain: str,
         assemble: Callable[[str], Awaitable[Listing[ItemCls] | Sequence[ItemCls]]],
         *,
+        merge: Callable[[list[ItemCls]], list[ItemCls]] | None = None,
         search: str | None,
         sort_field: SortField | None,
         sort_direction: SortDirection | None,
@@ -3981,6 +3982,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
         :param assemble: Searches the providers for the versions of the item, looked up on the
             given provider instance (or "library").
+        :param merge: Combine the cached results with current library copies before paging.
         :param search: Only list the versions whose name, album name or artist name contains
             this text.
         :param sort_field: Sort field, the order the providers list them in (ORIGINAL) when
@@ -4003,7 +4005,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             item_type=self.item_cls,
         )
         return apply_listing(
-            versions,
+            merge(versions) if merge else versions,
             ListingType.VERSIONS,
             search=search,
             sort_field=sort_field,

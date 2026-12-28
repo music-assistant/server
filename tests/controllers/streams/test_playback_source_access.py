@@ -24,9 +24,10 @@ from music_assistant_models.enums import (
 )
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat, ProviderMapping, Track
-from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.player_queues.helpers import build_queue_item
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
@@ -308,3 +309,48 @@ async def test_a_track_only_on_a_blocked_source_reports_it_as_unavailable() -> N
 
     assert err.value.translation_key == "media_not_available_for_user"
     theirs.get_stream_details.assert_not_awaited()
+
+
+async def test_linked_album_choice_survives_queue_cache_and_prevents_account_fallback() -> None:
+    """A selected account stays selected even when another account serves the same track."""
+    own, shared = _provider(OWN_TIDAL), _provider(OTHER_TIDAL)
+    access: dict[str, ProviderAccess | None] = {OWN_TIDAL: None, OTHER_TIDAL: None}
+    audio = _audio({OWN_TIDAL: own, OTHER_TIDAL: shared}, access, _user())
+    track = Track(
+        provider=OTHER_TIDAL,
+        item_id=ITEM_ID,
+        name="Song",
+        provider_mappings={_mapping(OTHER_TIDAL), _mapping(OWN_TIDAL, ContentType.FLAC)},
+    )
+    item = build_queue_item(
+        "q1",
+        track,
+        userid=USER_ID,
+        origin=QueueItemOrigin(provider_instance=OTHER_TIDAL, item_id=ITEM_ID),
+        strict_album_source=True,
+    )
+    restored = QueueItem.from_cache(item.to_cache())
+    restored.streamdetails = _cached_details(OWN_TIDAL)
+    assert (await audio.get_stream_details(queue_item=restored)).provider == OTHER_TIDAL
+    with pytest.raises(MediaNotFoundError):
+        await audio.get_stream_details(queue_item=item, excluded_provider_instances={OTHER_TIDAL})
+    own.get_stream_details.assert_not_awaited()
+    shared.get_stream_details.assert_awaited_once()
+
+
+async def test_linked_album_rechecks_access_before_using_cached_audio() -> None:
+    """Revoking a source does not redirect the chosen album to the listener's account."""
+    own, other = _provider(OWN_TIDAL), _provider(OTHER_TIDAL)
+    audio = _audio(
+        {OWN_TIDAL: own, OTHER_TIDAL: other},
+        {OWN_TIDAL: _private(USER_ID), OTHER_TIDAL: _private(OTHER_USER_ID)},
+        _user(),
+    )
+    item = _queue_item(_mapping(OTHER_TIDAL))
+    item.origin = QueueItemOrigin(provider_instance=OTHER_TIDAL, item_id=ITEM_ID)
+    item.extra_attributes["strict_album_source"] = True
+    item.streamdetails = _cached_details(OTHER_TIDAL)
+    with pytest.raises(MediaNotFoundError):
+        await audio.get_stream_details(queue_item=item)
+    own.get_stream_details.assert_not_awaited()
+    other.get_stream_details.assert_not_awaited()

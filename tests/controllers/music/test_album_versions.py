@@ -52,6 +52,7 @@ def _make_controller(providers: list[MusicProvider]) -> AlbumsController:
     # the versions listing reads the (empty) cache first
     mass.cache.get = AsyncMock(return_value=None)
     mass.cache.set = AsyncMock()
+    mass.config.get.return_value = {}
     mass.music.get_unique_providers = Mock(return_value=[p.instance_id for p in providers])
     mass.get_provider = Mock(
         side_effect=lambda prov_id, **_kwargs: next(
@@ -61,6 +62,7 @@ def _make_controller(providers: list[MusicProvider]) -> AlbumsController:
     mass.music.get_visible_provider = mass.get_provider
     ctrl = AlbumsController.__new__(AlbumsController)
     ctrl.mass = mass
+    ctrl.get_visible_library_item_by_prov_id = AsyncMock(return_value=None)  # type: ignore[method-assign,misc]
     ctrl.logger = logging.getLogger(__name__)
     return ctrl
 
@@ -232,3 +234,50 @@ async def test_versions_leave_out_a_failing_provider(caplog: pytest.LogCaptureFi
     assert [version.item_id for version in versions] == ["album_2"]
     assert "Unable to find album versions on QQ Music" in caplog.text
     cast("AsyncMock", ctrl.mass.cache.set).assert_not_awaited()
+
+
+async def test_linked_copies_precede_other_editions_and_are_paged_once() -> None:
+    """A cached search and a specialized lookup can both include a linked copy."""
+    first = _make_provider("music_1")
+    second = _make_provider("music_2")
+    ctrl = _make_controller([first, second])
+    album = create_album("library", "42")
+    one = create_album("music_1", "same")
+    two = create_album("music_2", "same")
+    album.provider_mappings = one.provider_mappings | two.provider_mappings
+    next(iter(one.provider_mappings)).in_library = True
+    deluxe = create_album("music_2", "new", name="Test Album Deluxe")
+    cached = [one, deluxe]
+    with (
+        patch.object(ctrl, "get_visible_library_item_by_prov_id", AsyncMock(return_value=album)),
+        patch.object(ctrl, "_cached_item_listing", AsyncMock(return_value=cached)),
+    ):
+        page = await ctrl.versions("42", "library", limit=2)
+        assert [item.uri for item in page] == [one.uri, two.uri]
+        assert all(len(item.provider_mappings) == 1 for item in page)
+        assert await ctrl.versions("42", "library", offset=2) == [deluxe]
+        assert await ctrl.versions("42", "library", search="Deluxe") == [deluxe]
+        assert await ctrl.versions("same", "music_1") == [two, deluxe]
+        opened = await ctrl.get("same", "music_2", allow_update_metadata=False)
+        assert opened.uri == two.uri
+        assert opened.provider_mappings == two.provider_mappings
+    assert album.provider == "library"
+    assert len(album.provider_mappings) == 2
+    assert cached == [one, deluxe]
+
+
+async def test_empty_search_shows_only_currently_visible_linked_accounts() -> None:
+    """Changing account visibility between cache hits must not reveal a hidden account."""
+    ctrl = _make_controller([_make_provider("a"), _make_provider("b")])
+    album = create_album("library", "10")
+    album.favorite = True
+    album.provider_mappings = {
+        mapping for name in ("a", "b", "c") for mapping in create_album(name, "1").provider_mappings
+    }
+    with (
+        patch.object(ctrl, "get_visible_library_item_by_prov_id", AsyncMock(return_value=album)),
+        patch.object(ctrl, "_cached_item_listing", AsyncMock(return_value=[])),
+    ):
+        assert [v.provider for v in await ctrl.versions("10", "library")] == ["a", "b"]
+        with patch(f"{AlbumsController.__module__}.visible_playback_sources", return_value=["a"]):
+            assert await ctrl.versions("10", "library") == []

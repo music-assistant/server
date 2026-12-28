@@ -236,6 +236,15 @@ A live source (`MediaType.AUDIO_SOURCE`) is audio a plugin delivers as it happen
 
 ## Stream Source Selection
 
+The optional `album_source_order` list stores provider instance IDs in selection order.
+It applies to automatic album selection in the queue resolver. The options are built for
+the settings page from configured accounts, so a rename keeps its place and an offline
+account can return. Single tracks and playlists keep their normal ranking.
+
+For a linked album copy selected by the listener, `strict_album_source` restricts playback
+to the account and track ID in the origin. Access is checked again before reusing cached
+details. An unavailable copy cannot trigger an upgrade, matching search or substitute account.
+
 A library track often has several copies: a local file, the same track on one or more streaming services, another account of the same service. `_get_stream_details` builds the candidates in `SourceSelection.get_streamdetail_candidates` (`source_selection.py`): each available mapping is expanded to the instances that can serve it (the mapped instance, then the other accounts of the same streaming catalog) and narrowed to the music sources the playback user may use. Of a streaming service those are the accounts closest to the user (`helpers/provider_access.py`): their own, else the ones shared with them by name, else the ones shared with all. `rank_stream_sources` (`stream_sources.py`, pure, no provider calls) then orders them, and `request_streamdetails` tries them in that order:
 
 1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.

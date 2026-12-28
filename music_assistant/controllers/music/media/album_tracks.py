@@ -27,6 +27,8 @@ class AlbumListing:
     # by instance: its own entry of a track that is listed as another source's entry, by the
     # track's uri
     own_entries: dict[str, dict[str, Track]] = field(default_factory=dict)
+    # An explicitly opened linked copy must play on this exact account.
+    selected_instance: str | None = None
 
 
 def select_album_tracks(library: list[Track], listings: Sequence[Sequence[Track]]) -> list[Track]:

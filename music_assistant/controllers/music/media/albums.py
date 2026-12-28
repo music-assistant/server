@@ -60,6 +60,7 @@ from music_assistant.controllers.music.helpers import (
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import Listing, cached_listing
 from music_assistant.controllers.provider_proxy.aggregate import AggregateEvidence
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
     ALBUM_RETAIL_SUFFIX_KEYS,
     AlbumMatchEvidence,
@@ -80,6 +81,7 @@ from music_assistant.helpers.external_ids import (
 )
 from music_assistant.helpers.json import serialize_to_json
 from music_assistant.helpers.logging import log_once
+from music_assistant.helpers.provider_access import visible_playback_sources
 from music_assistant.helpers.uri import parse_uri, share_url_provider
 from music_assistant.models.music_provider import (
     PROVIDER_FETCH_ERRORS,
@@ -222,6 +224,10 @@ class AlbumsController(MediaControllerBase[Album]):
             provider_instance_id_or_domain,
             allow_update_metadata=allow_update_metadata,
         )
+        if album.provider == "library" and (
+            selected := self._selected_copy(album, item_id, provider_instance_id_or_domain)
+        ):
+            album = self._copy_album(album, selected)
         if not recursive:
             return album
 
@@ -536,6 +542,10 @@ class AlbumsController(MediaControllerBase[Album]):
             if provider_instance_id_or_domain == "library":
                 raise MediaNotFoundError(f"Album {item_id} not found in library")
             tracks = await self._cached_provider_album(item_id, provider_instance_id_or_domain)
+        elif selected := self._selected_copy(
+            library_album, item_id, provider_instance_id_or_domain
+        ):
+            tracks = await self._copy_tracks(library_album, selected, in_library_only, favorite)
         else:
             # respect the current user's provider filter (if any) for both the
             # in-library tracks and the live provider fetches
@@ -592,11 +602,28 @@ class AlbumsController(MediaControllerBase[Album]):
         sort_field, sort_direction = resolve_listing_sort(
             ListingType.ALBUM_TRACKS, sort_field, sort_direction
         )
-        if not in_library_only and (
-            library_album := await self.get_library_item_by_prov_id(
-                item_id, provider_instance_id_or_domain
-            )
+        library_album = await self.get_visible_library_item_by_prov_id(
+            item_id, provider_instance_id_or_domain
+        )
+        if library_album and (
+            selected := self._selected_copy(library_album, item_id, provider_instance_id_or_domain)
         ):
+            tracks = await self._copy_tracks(library_album, selected, in_library_only)
+            return AlbumListing(
+                tracks=apply_listing(
+                    tracks,
+                    ListingType.ALBUM_TRACKS,
+                    sort_field=sort_field,
+                    sort_direction=sort_direction,
+                ),
+                listed_ids={
+                    selected.provider_instance: {
+                        cast("str", track.uri): track.item_id for track in tracks
+                    }
+                },
+                selected_instance=selected.provider_instance,
+            )
+        if library_album and not in_library_only:
             assembled, _ = await self._assemble(library_album, self._ensure_provider_filter(None))
             return replace(
                 assembled,
@@ -659,10 +686,18 @@ class AlbumsController(MediaControllerBase[Album]):
         :param random_seed: Keep random ordering stable across pages with the same seed.
         :raises InvalidDataError: When the sort field is not offered for versions.
         """
+        library_album = await self.get_visible_library_item_by_prov_id(
+            item_id, provider_instance_id_or_domain
+        )
         return await self._versions_listing(
             item_id,
             provider_instance_id_or_domain,
-            lambda provider_id: self._assemble_versions(item_id, provider_id),
+            lambda provider_id: self._assemble_versions(
+                item_id, provider_id, library_album if provider_id == "library" else None
+            ),
+            merge=lambda versions: self._merge_linked_copies(
+                versions, library_album, item_id, provider_instance_id_or_domain
+            ),
             search=search,
             sort_field=sort_field,
             sort_direction=sort_direction,
@@ -1081,18 +1116,24 @@ class AlbumsController(MediaControllerBase[Album]):
         return []
 
     async def _cached_provider_album(
-        self, item_id: str, provider_instance_id_or_domain: str, album: Album | None = None
+        self,
+        item_id: str,
+        provider_instance_id_or_domain: str,
+        album: Album | None = None,
+        *,
+        strict: bool = False,
     ) -> list[Track]:
         """
-        Return the tracks of an album that is not in the library, served from the cache.
+        Return the tracks of a provider album, served from the cache.
 
         :param item_id: The album id on the provider.
         :param provider_instance_id_or_domain: The provider the id belongs to.
         :param album: The album, when the caller holds it already.
+        :param strict: Only accept the specified account.
         """
         # resolved once and then pinned, so the tracks and the album they are backfilled
         # from come from the same (visible) account even if it drops mid-request
-        provider = self.mass.music.resolve_visible_provider(provider_instance_id_or_domain)
+        provider = self.mass.music.resolve_visible_provider(provider_instance_id_or_domain, strict)
         return await cached_listing(
             self.mass,
             ListingType.ALBUM_TRACKS,
@@ -1232,11 +1273,92 @@ class AlbumsController(MediaControllerBase[Album]):
             raise lookup_error
         return assembled, lookup_error is None and not unanswered
 
+    @staticmethod
+    def _has_linked_copies(album: Album) -> bool:
+        """Offer copy selection for saved albums, leaving automatic matches alone."""
+        return len(album.provider_mappings) > 1 and (
+            album.favorite is True or any(m.in_library for m in album.provider_mappings)
+        )
+
+    def _selected_copy(self, album: Album, item_id: str, provider: str) -> ProviderMapping | None:
+        """Recognize an exact account link to a library album with multiple copies."""
+        if provider == "library" or not self._has_linked_copies(album):
+            return None
+        for mapping in album.provider_mappings:
+            if mapping.provider_instance == provider and mapping.item_id == item_id:
+                self.mass.music.resolve_visible_provider(provider, strict=True)
+                if not mapping.available:
+                    raise MediaNotFoundError(f"Album {item_id} is unavailable on {provider}")
+                return mapping
+        return None
+
+    @staticmethod
+    def _copy_album(album: Album, mapping: ProviderMapping) -> Album:
+        """Give a linked album its provider identity without changing the library item."""
+        return replace(
+            album,
+            provider=mapping.provider_instance,
+            item_id=mapping.item_id,
+            uri=None,
+            provider_mappings={mapping},
+        )
+
+    def _merge_linked_copies(
+        self, versions: list[Album], album: Album | None, item_id: str, provider: str
+    ) -> list[Album]:
+        """Include each visible linked copy once, except the one already open."""
+        if album is None or not self._has_linked_copies(album):
+            return versions
+        allowed = visible_playback_sources(self.mass, get_current_user())
+        copies = {
+            (mapping.provider_instance, mapping.item_id): mapping
+            for mapping in album.provider_mappings
+            if mapping.available
+            and (allowed is None or mapping.provider_instance in allowed)
+            and self.mass.music.get_visible_provider(mapping.provider_instance, strict=True)
+        }
+        linked = [
+            self._copy_album(album, copies[key])
+            for key in sorted(copies)
+            if len(copies) > 1 and key != (provider, item_id)
+        ]
+        return linked + [
+            version
+            for version in versions
+            if (version.provider, version.item_id) not in copies
+            and not album.provider_mappings.intersection(version.provider_mappings)
+        ]
+
+    async def _copy_tracks(
+        self,
+        album: Album,
+        mapping: ProviderMapping,
+        in_library_only: bool,
+        favorite: bool | None = None,
+    ) -> list[Track]:
+        """List a linked copy in its own order, applying library filters by exact track id."""
+        instance = mapping.provider_instance
+        tracks = await self._cached_provider_album(mapping.item_id, instance, strict=True)
+        if not in_library_only and favorite is None:
+            return tracks
+        rows = await self.get_library_album_tracks(album.item_id, provider_filter=[instance])
+        favorites = {
+            copy.item_id: row.favorite
+            for row in rows
+            for copy in row.provider_mappings
+            if copy.provider_instance == instance
+        }
+        return [
+            replace(track, favorite=favorites.get(track.item_id))
+            for track in tracks
+            if not in_library_only or track.item_id in favorites
+        ]
+
     async def _assemble_versions(
-        self, item_id: str, provider_instance_id_or_domain: str
+        self, item_id: str, provider_instance_id_or_domain: str, album: Album | None = None
     ) -> Listing[Album]:
         """Return all versions of an album we can find on all providers."""
-        album = await self.get_provider_item(item_id, provider_instance_id_or_domain)
+        album = album or await self.get_provider_item(item_id, provider_instance_id_or_domain)
         streaming_search_query = (
             f"{album.artists[0].name} - {album.name}" if album.artists else album.name
         )

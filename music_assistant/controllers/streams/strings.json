@@ -27,6 +27,10 @@
         "best_quality_per_track": "Pick the highest quality copy for every track on its own, even inside an album, playlist or folder."
       }
     },
+    "album_source_order": {
+      "label": "Preferred album sources",
+      "description": "Select sources in order of preference. The first source with every playable track wins. Leave empty to use the usual source selection. This preference has no effect when choosing the best quality for every track. Opening a specific linked album copy always takes precedence."
+    },
     "upgrade_below_quality": {
       "label": "Upgrade copies below",
       "description": "When the copy chosen by the setting above is below this quality, play a better copy if the track has one, and search your other streaming services once for a match.",

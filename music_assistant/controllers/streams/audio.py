@@ -4831,6 +4831,21 @@ class StreamsAudio:
         sources = await playback_sources(mass, queue_item)
         allowed, preferred_providers = sources.allowed, sources.preferred
 
+        origin = queue_item.origin
+        pinned = (
+            (origin.provider_instance, origin.item_id)
+            if origin and origin.provider_instance and origin.item_id
+            else None
+        )
+        strict_album = queue_item.extra_attributes.get("strict_album_source") is True
+        if strict_album:
+            if pinned is None or (allowed is not None and pinned[0] not in allowed):
+                raise MediaNotFoundError(
+                    "Album source not available to this user",
+                    translation_key="media_not_available_for_user",
+                )
+            allowed = [pinned[0]]
+
         # reuse if the buffer can serve this seek position (fast seek path)
         buffered = bool(
             queue_item.streamdetails
@@ -4841,6 +4856,10 @@ class StreamsAudio:
             queue_item.streamdetails
             # cached details of an excluded instance are exactly what we select away from
             and queue_item.streamdetails.provider not in excluded_provider_instances
+            and (
+                not strict_album
+                or (queue_item.streamdetails.provider, queue_item.streamdetails.item_id) == pinned
+            )
             # nor of a source that is no longer one of the playback user's; an account that
             # stepped in only keeps the item for as long as its audio is there
             and self._source_selection.may_serve_playback(
@@ -4868,13 +4887,6 @@ class StreamsAudio:
 
             media_item = queue_item.media_item
             assert media_item is not None  # for type checking
-            origin = queue_item.origin
-            # the copy the item's listing had for it is tried first
-            pinned = (
-                (origin.provider_instance, origin.item_id)
-                if origin and origin.provider_instance and origin.item_id
-                else None
-            )
             policy = read_stream_source_policy(mass, queue_item.queue_id)
             if media_item.media_type in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE):
                 # ranking every track on its own and upgrading a copy are about music: the pin
@@ -4887,18 +4899,25 @@ class StreamsAudio:
             def streamdetail_candidates(
                 allowed_sources: list[str] | None, stand_ins: Sequence[str] = ()
             ) -> list[tuple[ProviderMapping, Provider]]:
-                return self._source_selection.get_streamdetail_candidates(
+                ranked = self._source_selection.get_streamdetail_candidates(
                     media_item.provider_mappings,
                     preferred_providers,
                     excluded_provider_instances,
                     allowed_sources,
                     policy,
                     pinned=pinned,
-                    stand_ins=stand_ins,
+                    stand_ins=() if strict_album else stand_ins,
                 )
+                if strict_album:
+                    return [
+                        (mapping, provider)
+                        for mapping, provider in ranked
+                        if (provider.instance_id, mapping.item_id) == pinned
+                    ]
+                return ranked
 
             candidates = streamdetail_candidates(allowed, sources.stand_ins)
-            if not candidates and allowed is not None:
+            if not candidates and allowed is not None and not strict_album:
                 # tell an item blocked by the user's music sources apart from one whose
                 # sources are merely unreachable, by rebuilding without the restriction
                 blocked = streamdetail_candidates(None)
@@ -4907,6 +4926,7 @@ class StreamsAudio:
                     raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
             if (
                 not candidates
+                and not strict_album
                 # a reselection around a source at its stream limit follows a selection that
                 # searched already
                 and not excluded_provider_instances
@@ -4925,7 +4945,8 @@ class StreamsAudio:
             ):
                 candidates = streamdetail_candidates(allowed, sources.stand_ins)
             if (
-                policy.upgrade_below is not None
+                not strict_album
+                and policy.upgrade_below is not None
                 # a reselection around a source at its stream limit wants any copy that plays
                 and not excluded_provider_instances
                 and candidates
@@ -5060,10 +5081,14 @@ class StreamsAudio:
         }
         if initial_streamdetails is not None:
             all_candidate_instances.add(initial_streamdetails.provider)
+        strict_album = queue_item.extra_attributes.get("strict_album_source") is True
+        if strict_album and queue_item.origin and queue_item.origin.provider_instance:
+            all_candidate_instances = {queue_item.origin.provider_instance}
         # a track may also exist on streaming providers it has no mapping for yet; such a
         # match is only searched once, and only when every known candidate is saturated
         match_pending = (
             allow_provider_match
+            and not strict_album
             and isinstance(queue_item.media_item, Track)
             and self._source_selection.has_alternative_match_providers(
                 queue_item.media_item, allowed

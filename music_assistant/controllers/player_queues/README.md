@@ -881,7 +881,14 @@ pool mixes in from an album is marked `mixed_in` in its `extra_attributes` and p
 also once the queue is no longer a mix: it gets neither the album loudness nor the album play
 (`helpers.played_as_part_of_album`).
 
-**Album source.** An album plays all of its tracks from one source. `_resolve_album` asks the Music
+**Album source.** A listener who opens a linked copy of a saved album chooses that account.
+The resolver checks the playback user's access and pins each track to the entry on that
+account. The queue keeps this choice in `extra_attributes["strict_album_source"]` across
+reloads. For automatic selection, `album_source_order` gives priority to the first permitted
+account that serves every playable track, unless each track is ranked separately. An empty
+order or no complete match leaves the usual selection rules in place.
+
+An album normally plays all of its tracks from one source. `_resolve_album` asks the Music
 Controller for the album's `playback_listing` (which entry each source lists for each track),
 keeps the sources the playback user may play from, and lets `select_container_source` (in the
 streams controller's `stream_sources.py`) choose one: local sources first in the prefer-local

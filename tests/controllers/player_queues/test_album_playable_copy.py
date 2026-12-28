@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID, MediaType, ProviderFeature
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
+    Artist,
     ItemMapping,
     ProviderMapping,
     Track,
@@ -20,9 +22,11 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.controllers.music.controller import MusicController
+from music_assistant.controllers.music.media.album_tracks import album_listing
 from music_assistant.controllers.music.media.albums import AlbumsController
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.streams.constants import (
+    CONF_ALBUM_SOURCE_ORDER,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
 )
@@ -89,6 +93,7 @@ async def resolver_fixture(music_mass: MusicAssistant) -> AsyncGenerator[MediaRe
     music_mass.streams = Mock()
     music_mass.streams.get_config_value = Mock(
         side_effect=lambda key, **_kwargs: {
+            CONF_ALBUM_SOURCE_ORDER: [],
             CONF_STREAM_SOURCE_MODE: StreamSourceMode.BEST_QUALITY,
             CONF_UPGRADE_BELOW_QUALITY: UpgradeQuality.OFF,
         }[key]
@@ -159,7 +164,9 @@ def _services(
         patch.object(
             AlbumsController,
             "_cached_provider_album",
-            AsyncMock(side_effect=lambda _item_id, instance_id, *_args: listings[instance_id]),
+            AsyncMock(
+                side_effect=lambda _item_id, instance_id, *_args, **_kwargs: listings[instance_id]
+            ),
         ),
         patch.object(
             AlbumsController,
@@ -224,3 +231,107 @@ async def test_an_album_no_other_service_has_still_has_nothing_to_play(
 
     assert match.await_count == 1
     assert await resolver.mass.music.albums.get_library_item_by_prov_id("al1", IHEART) is None
+
+
+async def test_open_linked_copy_lists_and_queues_only_its_own_tracks(
+    resolver: MediaResolver,
+) -> None:
+    """Opening a linked album by URI keeps its own track ids, disc order and starting item."""
+    albums = resolver.mass.music.albums
+    album = _album()
+    next(iter(album.provider_mappings)).in_library = True
+    album.provider_mappings.add(_mapping(SPOTIFY, "other"))
+    tracks = _listing(IHEART, "t", available=True)
+    tracks[0].disc_number = 2
+    tracks[0].favorite = True
+    with (
+        _services(resolver.mass, tracks, "other"),
+        patch.object(albums, "get_visible_library_item_by_prov_id", AsyncMock(return_value=album)),
+        patch.object(albums, "get_library_album_tracks", AsyncMock(return_value=tracks[:1])),
+    ):
+        album.provider = "library"
+        album.item_id = "12"
+        opened = await albums.get("al1", IHEART, allow_update_metadata=False, recursive=False)
+        assert opened.provider == IHEART
+        assert [track.item_id for track in await albums.tracks("al1", IHEART)] == ["t2", "t1"]
+        assert await albums.tracks("al1", IHEART, in_library_only=True) == tracks[:1]
+        assert await albums.tracks("al1", IHEART, favorite=True) == tracks[:1]
+        resolved = await resolver._resolve_media_items(opened)
+        assert _pins(resolved) == [(IHEART, "t2"), (IHEART, "t1")]
+        assert all(entry.strict_album_source for entry in resolved)
+        assert _pins(await resolver._resolve_media_items(opened, start_item="t1")) == [
+            (IHEART, "t1")
+        ]
+        with (
+            patch(
+                f"{MediaResolver.__module__}.playback_sources_for",
+                return_value=PlaybackSources([SPOTIFY], []),
+            ),
+            pytest.raises(MediaNotFoundError),
+        ):
+            await resolver._resolve_media_items(opened)
+        next(iter(tracks[0].provider_mappings)).available = False
+        with pytest.raises(MediaNotFoundError):
+            await resolver._resolve_media_items(opened)
+        tracks.clear()
+        with pytest.raises(MediaNotFoundError):
+            await resolver._resolve_media_items(opened)
+
+
+@pytest.mark.parametrize(("length", "expected"), [(2, SPOTIFY), (1, IHEART)])
+async def test_album_preference_requires_a_complete_listing(
+    resolver: MediaResolver, length: int, expected: str
+) -> None:
+    """Try sources in saved order, skipping stale accounts and listings missing a track."""
+    tracks = _listing(IHEART, "i", available=True)
+    other = _listing(SPOTIFY, "s", available=True)[:length]
+    listing = album_listing([], [(IHEART, tracks), (SPOTIFY, other)])
+    values = {
+        CONF_ALBUM_SOURCE_ORDER: ["gone", SPOTIFY, IHEART],
+        CONF_STREAM_SOURCE_MODE: StreamSourceMode.BEST_QUALITY,
+        CONF_UPGRADE_BELOW_QUALITY: UpgradeQuality.OFF,
+    }
+    with (
+        _services(resolver.mass, tracks, "other"),
+        patch.object(
+            resolver.mass.streams, "get_config_value", side_effect=lambda key, **_kw: values[key]
+        ),
+    ):
+        source, served = await resolver._album_source(listing, listing.tracks, None, None)
+        assert source == expected
+        assert len(served) == 2
+        values[CONF_STREAM_SOURCE_MODE] = StreamSourceMode.BEST_QUALITY_PER_TRACK
+        source, _ = await resolver._album_source(listing, listing.tracks, None, None)
+        assert source is None
+
+
+async def test_saved_album_version_uri_round_trips_through_the_library(
+    resolver: MediaResolver,
+) -> None:
+    """An album card from the database reaches the queue on the selected account."""
+    music = resolver.mass.music
+    album = _album()
+    artist = Artist(
+        item_id="ar1",
+        provider=IHEART,
+        name="Miles Davis",
+        provider_mappings={_mapping(IHEART, "ar1")},
+    )
+    album.artists = UniqueList([await music.artists.add_item_to_library(artist)])
+    next(iter(album.provider_mappings)).in_library = True
+    album.provider_mappings.add(_mapping(SPOTIFY, "sp-al"))
+    row = await music.albums.add_item_to_library(album)
+    with (
+        _services(resolver.mass, _listing(IHEART, "i", available=True), "sp-al"),
+        patch.object(music, "get_unique_providers", return_value=[]),
+    ):
+        cards = await music.albums.versions(row.item_id, "library")
+        assert {card.provider for card in cards} == {IHEART, SPOTIFY}
+        card = next(card for card in cards if card.provider == SPOTIFY)
+        assert card.uri
+        opened = await music.get_item_by_uri(card.uri)
+        assert isinstance(opened, Album)
+        assert opened.uri == card.uri
+        resolved = await resolver._resolve_media_items(opened)
+        assert _pins(resolved) == [(SPOTIFY, "s1"), (SPOTIFY, "s2")]
+        assert (await music.albums.get(row.item_id, "library")).provider == "library"

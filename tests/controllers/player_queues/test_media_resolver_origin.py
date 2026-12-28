@@ -46,6 +46,7 @@ from music_assistant.controllers.music.media.album_tracks import (
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.streams.constants import (
+    CONF_ALBUM_SOURCE_ORDER,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
 )
@@ -245,6 +246,7 @@ def _album_resolver(
     resolver.mass.webserver.auth.get_user = AsyncMock(return_value=None)  # type: ignore[method-assign]
     resolver.mass.streams.get_config_value = Mock(  # type: ignore[method-assign]
         side_effect=lambda key, *_args, **_kwargs: {
+            CONF_ALBUM_SOURCE_ORDER: [],
             CONF_STREAM_SOURCE_MODE: mode,
             CONF_UPGRADE_BELOW_QUALITY: upgrade,
         }[key]
