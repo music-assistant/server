@@ -2100,6 +2100,29 @@ class StreamsAudio:
             protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
         )
 
+    def pulled_level_offset(self, streamdetails: StreamDetails, channels: int) -> float | None:
+        """
+        Return the gain in dB that brings a pulled item to the level its stereo mix plays at.
+
+        For a protocol that pulls a queue item by itself (`StreamsController.get_stream()`) in
+        more than two channels: it plays at the gain of its stereo mix, so a player that plays
+        it unfolded is this much too loud. Ask it once the item gave its first audio.
+
+        :param streamdetails: The stream details of the item.
+        :param channels: The channel count the item is pulled in.
+        :return: None for an item whose gain does not follow from a loudness, which has no
+            level to be brought to.
+        """
+        if streamdetails.volume_normalization_mode not in (
+            VolumeNormalizationMode.DYNAMIC,
+            VolumeNormalizationMode.MEASUREMENT_ONLY,
+        ):
+            return None
+        buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        return self._unfolded_level_offset(
+            streamdetails, buffer.pcm_format.channels if buffer else channels, channels
+        )
+
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
     ) -> AudioFormat:
@@ -2376,6 +2399,7 @@ class StreamsAudio:
         continues_play_from_start: bool = False,
         lead_in: FilterLeadIn | None = None,
         flow_layout: FlowLayout | None = None,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Get the (PCM) audio stream for a single queue item.
@@ -2408,6 +2432,9 @@ class StreamsAudio:
         :param flow_layout: For an item of a continuous stream that is built in the layout of
             a multi-channel player: the layout the item is brought into, in the channel
             count ``pcm_format`` has.
+        :param pulled: Whether a protocol pulls the item by itself as raw PCM. It then plays at
+            the gain of its stereo mix in every channel count, and the protocol brings the
+            players that play it unfolded to the level of that mix (`pulled_level_offset`).
         """
         streamdetails = queue_item.streamdetails
         assert streamdetails
@@ -2524,7 +2551,15 @@ class StreamsAudio:
                 seek_position_ms,
                 loudness_estimate,
                 album_loudness,
-                self._unfolded_level_offset(queue_item, audio_buffer, pcm_format.channels),
+                # a pulled item keeps the gain of its stereo mix, see `pulled_level_offset`
+                0.0
+                if pulled
+                else self._unfolded_level_offset(
+                    streamdetails,
+                    audio_buffer.pcm_format.channels,
+                    pcm_format.channels,
+                    flow_layout,
+                ),
             )
 
             # handle playback speed
@@ -2908,6 +2943,7 @@ class StreamsAudio:
             exact_seek=exact_buffer_seek,
             consumer_connected=consumer_connected,
             seek_position_ms=start_ms,
+            pulled=pulled,
         )
         try:
             async for chunk in item_stream:
@@ -3121,6 +3157,7 @@ class StreamsAudio:
                             playback_speed=fade_in_playback_speed,
                             session_id=session_id,
                             prepared_buffer=fade_in_audio_buffer,
+                            pulled=pulled,
                         )
                         async with aclosing(fade_in_stream):
                             async for chunk in fade_in_stream:
@@ -6403,34 +6440,28 @@ class StreamsAudio:
         return dsp
 
     def _unfolded_level_offset(
-        self, queue_item: QueueItem, audio_buffer: AudioBuffer, stream_channels: int
+        self,
+        streamdetails: StreamDetails,
+        buffer_channels: int,
+        stream_channels: int,
+        flow_layout: FlowLayout | None = None,
     ) -> float:
         """
         Return the gain in dB that brings an item to the level its stereo mix plays at.
 
-        :param queue_item: The queue item, with its stream details resolved.
-        :param audio_buffer: The buffer its audio is read from.
+        :param streamdetails: The stream details of the item.
+        :param buffer_channels: Channel count of the buffer its audio is read from.
         :param stream_channels: Channel count of the stream.
+        :param flow_layout: The layout of a multi-channel player the stream is built in,
+            None for a stream that is in the layout its channel count names.
         """
-        assert queue_item.streamdetails is not None
-        source_channels = arriving_audio_format(queue_item.streamdetails).channels
+        source_channels = arriving_audio_format(streamdetails).channels
         if source_channels <= 2 or stream_channels <= 2:
-            return 0.0
-        protocol = self._get_next_play_protocol(
-            self.mass.player_queues.player_id_for(queue_item.queue_id)
-        )
-        if (
-            protocol is None
-            or protocol.resolve_output_protocol().pull_channel_count(None) is not None
-        ):
-            # a protocol that pulls its audio makes the stereo mix of its stereo players from
-            # the same stream, so that stream keeps the gain of the stereo mix
             return 0.0
         # the loudness of an item is that of its stereo mix, whose fold turns every channel
         # down. The folds on the way to this stream have done a part of that already
-        buffer_channels = audio_buffer.pcm_format.channels
         folded = get_fold_scale(source_channels, buffer_channels) * get_fold_scale(
-            buffer_channels, stream_channels
+            buffer_channels, stream_channels, flow_layout.layout if flow_layout else None
         )
         return round(20 * math.log10(get_fold_scale(source_channels, 2) / folded), 2)
 

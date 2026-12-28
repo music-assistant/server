@@ -3428,6 +3428,7 @@ class StreamsController(CoreController):
                 ),
                 session_id=session_id,
                 consumer_connected=consumer_connected,
+                pulled=pulled,
             )
         if mix_overlay:
             audio_input = self.audio.get_overlay_mixed_stream(queue, audio_input, pcm_format)

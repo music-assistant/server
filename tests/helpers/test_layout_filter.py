@@ -358,3 +358,19 @@ def test_the_scale_of_a_fold_is_that_of_ffmpeg(item_layout: str, stream_channels
 
     scale = get_fold_scale(channels, stream_channels)
     assert folded[len(folded) // 2, :2] == pytest.approx([LEVEL * scale] * 2, rel=1e-4)
+
+
+@pytest.mark.parametrize(("layout", "item_channels"), list(FOLDS))
+def test_the_scale_of_a_fold_into_a_layout_is_that_of_ffmpeg(
+    layout: ChannelLayout, item_channels: int
+) -> None:
+    """The front channels of an item keep the level that is named for a multi-channel player."""
+    frames = np.zeros((RATE // 10, item_channels), dtype="<f4")
+    frames[:, :2] = LEVEL
+    stream_channels = get_layout_stream_channels(layout)
+    assert stream_channels is not None
+
+    folded = _into_layout(layout, frames)
+
+    scale = get_fold_scale(item_channels, stream_channels, layout)
+    assert folded[len(folded) // 2, :2] == pytest.approx([LEVEL * scale] * 2, rel=1e-4)

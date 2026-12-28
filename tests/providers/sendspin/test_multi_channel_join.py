@@ -15,11 +15,13 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import STEREO_SOURCES_FRONT_SPEAKERS
+from music_assistant.helpers.ffmpeg import get_fold_scale
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
     _PipelineConfig,
+    _PulledAudio,
 )
 from tests.providers.sendspin.test_dsp_channel_alignment import (
     DSP_ID,
@@ -206,7 +208,13 @@ async def test_a_layout_member_that_joins_a_5_1_item_gets_the_audio_as_it_was_pu
         await harness.close()
 
 
-def _sent(index: int, pcm: bytes, pulled: bytes | None = None, channels: int = 2) -> _HistoryChunk:
+def _sent(
+    index: int,
+    pcm: bytes,
+    pulled: bytes | None = None,
+    channels: int = 2,
+    at_mix_level: bool = False,
+) -> _HistoryChunk:
     """Return a chunk that was sent, at 48 kHz."""
     return _HistoryChunk(
         _T0 + index * _CHUNK_DURATION_US,
@@ -214,7 +222,7 @@ def _sent(index: int, pcm: bytes, pulled: bytes | None = None, channels: int = 2
         pcm,
         0,
         _pcm(2),
-        pulled=pulled,
+        pulled=_PulledAudio(pulled, at_mix_level) if pulled is not None else None,
         pull_channels=channels,
     )
 
@@ -288,6 +296,55 @@ async def test_a_layout_member_joining_after_a_change_of_layout_replays_older_au
 
     assert conversions == converted
     assert fed == replayed
+
+
+@pytest.mark.parametrize("sent_channels", [(8, 8), (6, 6), (8, 6)])
+async def test_a_layout_member_that_joins_is_given_sent_audio_at_the_level_of_its_mix(
+    sent_channels: tuple[int, int],
+) -> None:
+    """Audio that was turned down ends at that level on a 5.1 member, whatever folds it."""
+    session = SendspinPlaybackSession(_player())
+    session_state = cast("Any", session)
+    session_state._playback_running = True
+    session_state._push_stream = _FakePushStream()
+    session._pcm_format = _pcm(2)
+    pull_channels = session._pull_channels = sent_channels[-1]
+    level = 0.25
+    for index, channels in enumerate(sent_channels):
+        frames = np.zeros((SAMPLE_RATE * _CHUNK_DURATION_US // 1_000_000, channels), "<f4")
+        frames[:, 0] = level
+        session._history.append(_sent(index, b"fold", frames.tobytes(), channels, True))
+    fold_scale = get_fold_scale(pull_channels, 6)
+    config = _PipelineConfig(
+        True,
+        (),
+        input_channels=pull_channels,
+        output_channels=6,
+        on_layout=True,
+        fold_scale=fold_scale,
+    )
+    session_state._sync_member_pipeline = AsyncMock(return_value=SimpleNamespace(config=config))
+    session_state._create_member_ffmpeg = lambda _config: _ChannelFifo(None, pull_channels, 6)
+    fed: list[bytes] = []
+
+    async def _enqueue(_state: object, pcm: bytes) -> None:
+        fed.append(pcm)
+
+    session_state._enqueue_join_pcm = _enqueue
+    session.pending_join_members.add(LAYOUT_ID)
+
+    await session._start_join_catchup(LAYOUT_ID)
+    await session_state._join_catchup[LAYOUT_ID].snapshot_task
+    # audio that is sent while the member catches up
+    await session._fanout_history_chunk_to_join_processors(
+        replace(session._history[-1], start_time_us=_T0 + len(sent_channels) * _CHUNK_DURATION_US)
+    )
+    await session._clear_join_catchup()
+
+    assert len(fed) == 3
+    for pcm in fed:
+        frames = np.frombuffer(pcm, "<f4").reshape(-1, pull_channels)
+        assert frames[len(frames) // 2, 0] * fold_scale == pytest.approx(level, rel=1e-4)
 
 
 async def test_a_catch_up_that_started_across_a_change_of_layout_starts_over() -> None:

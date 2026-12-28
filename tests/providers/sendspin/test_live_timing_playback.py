@@ -391,7 +391,7 @@ async def test_history_keeps_all_channels_of_a_multichannel_source(
     assert len(history) == 2
     for sent, (_, _, frames) in zip(history, push_stream.commits, strict=False):
         assert sent.pulled is not None
-        pulled = np.frombuffer(sent.pulled, np.float32).reshape(-1, 6)
+        pulled = np.frombuffer(sent.pulled.pcm, np.float32).reshape(-1, 6)
         assert len(pulled) == frames
         assert pulled[frames // 2] == pytest.approx(levels, abs=0.01)
 

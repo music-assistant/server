@@ -123,27 +123,34 @@ class _SpeakerLayout(NamedTuple):
     # stream. The filter makes no LFE here, so a layout with one stands for one without
     upmix: str
     upmix_make_up: float
+    # the most channels that join another one in a speaker where 5.1 and where 7.1 audio is
+    # brought into the layout
+    joined: tuple[int, int]
 
 
 # The layouts are named one by one: FFmpeg reads 4.0 and 4.1 as layouts with a back centre.
 _SPEAKER_LAYOUTS: Final[dict[ChannelLayout, _SpeakerLayout]] = {
     ChannelLayout.LAYOUT_3_0: _SpeakerLayout(
-        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
     ),
     ChannelLayout.LAYOUT_3_1: _SpeakerLayout(
-        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
     ),
     ChannelLayout.LAYOUT_4_0: _SpeakerLayout(
-        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
     ),
     ChannelLayout.LAYOUT_4_1: _SpeakerLayout(
-        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB
+        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
     ),
     ChannelLayout.LAYOUT_5_0: _SpeakerLayout(
-        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB
+        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
     ),
-    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB),
-    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB),
+    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(
+        6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
+    ),
+    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(
+        8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB, (0, 0)
+    ),
 }
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
@@ -868,19 +875,28 @@ def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
     return speaker_layout.channels if speaker_layout else None
 
 
-def get_fold_scale(input_channels: int, output_channels: int) -> float:
+def get_fold_scale(
+    input_channels: int, output_channels: int, layout: ChannelLayout | None = None
+) -> float:
     """
     Return the factor every channel is turned down by where FFmpeg folds audio.
 
-    That is the level a front channel keeps in the clip-safe fold to stereo or 5.1, and 1
-    where nothing is folded.
+    That is the level a front channel keeps in the clip-safe fold to stereo, 5.1 or a smaller
+    layout, and 1 where nothing is folded.
 
     :param input_channels: Channel count of the audio.
     :param output_channels: Channel count it is brought into: 2, 6 (5.1) or 8 (7.1).
+    :param layout: The layout of a multi-channel player it is brought into (see
+        `get_ffmpeg_layout_filter`), None for the one `output_channels` names.
     """
     if output_channels > 2:
-        # only the rear pair of 7.1 has no speaker of its own in 5.1
-        joined = 1 if input_channels > _SIDE_PAIR_CHANNELS >= output_channels else 0
+        speaker_layout = _SPEAKER_LAYOUTS[
+            layout or ChannelLayout(MULTI_CHANNEL_LAYOUTS[output_channels])
+        ]
+        # a mono or stereo source is placed, not folded
+        joined = (
+            speaker_layout.joined[input_channels > _SIDE_PAIR_CHANNELS] if input_channels > 2 else 0
+        )
     else:
         # the centre and one channel of each pair behind the front pair; the LFE is dropped
         joined = max(input_channels - 1, 0) // 2

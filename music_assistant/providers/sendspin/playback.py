@@ -8,9 +8,10 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from uuid import UUID, uuid4
 
+import numpy as np
 from aiosendspin.models.types import AudioCodec as SendspinAudioCodec
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import (
@@ -53,6 +54,7 @@ from music_assistant.helpers.ffmpeg import (
     FlowLayout,
     get_ffmpeg_layout_filter,
     get_ffmpeg_stereo_source_filter,
+    get_fold_scale,
     get_layout_stream_channels,
 )
 from music_assistant.helpers.filter_handover import _HANDOVER_LAND_TIMEOUT_SECONDS, FilterHandover
@@ -386,6 +388,14 @@ class _BufferedFfmpegProcessor:
         return samples * self._frame_size
 
 
+class _PulledAudio(NamedTuple):
+    """The audio of a chunk as it was pulled in more than two channels, for layout members."""
+
+    pcm: bytes
+    # whether every channel was turned down to the level it has in the stereo mix
+    at_mix_level: bool
+
+
 @dataclass(slots=True)
 class _HistoryChunk:
     start_time_us: int
@@ -394,7 +404,7 @@ class _HistoryChunk:
     timeline_start_us: int
     pcm_format: AudioFormat
     # the audio as it was pulled, of an item pulled in more than two channels
-    pulled: bytes | None = None
+    pulled: _PulledAudio | None = None
     pull_channels: int = 2
     # the layout of a multi-channel player that audio was built in, None for none
     pull_layout: ChannelLayout | None = None
@@ -407,7 +417,7 @@ class _PendingChunk:
     # the later item whose first chunk this is
     starts_item: PlayerMedia | None = None
     # the audio as it was pulled, of an item pulled in more than two channels
-    pulled: bytes | None = None
+    pulled: _PulledAudio | None = None
     # frames of the item's stream before this chunk
     position: int = 0
 
@@ -475,8 +485,9 @@ class _JoinCatchupState:
     snapshot_task: asyncio.Task[None] | None = None
     # The filter chain the processor was started with.
     filter_params: tuple[str | ComplexFilter, ...] = ()
-    # The channel count of the audio the processor takes.
+    # The channel count of the audio the processor takes, and the scale it folds that by.
     input_channels: int = 2
+    fold_scale: float = 1.0
     # Timeline position of the first history chunk fed into the processor.
     first_history_start_us: int | None = None
     # Timeline position up to which PCM has been enqueued into the processor.
@@ -510,6 +521,8 @@ class _PipelineConfig:
     # The layout of a multi-channel player the audio the chain takes was built in, None for
     # none. A chain that differs by it has other filters.
     input_layout: ChannelLayout | None = None
+    # the factor the chain turns every channel down by where it folds the audio it takes
+    fold_scale: float = 1.0
 
     @property
     def signature(self) -> tuple[bool, tuple[str | ComplexFilter, ...], int, int, bool]:
@@ -1302,6 +1315,7 @@ class SendspinPlaybackSession:
                         drainer_task=drainer_task,
                         filter_params=filter_params,
                         input_channels=config.input_channels,
+                        fold_scale=config.fold_scale,
                         history_end_us=history_end_us,
                     )
                     self._join_catchup[player_id] = state
@@ -1367,7 +1381,7 @@ class SendspinPlaybackSession:
                         await self._enqueue_join_pcm(state, silence)
                 await self._enqueue_join_pcm(
                     state,
-                    hist_chunk.pcm if state.input_channels == 2 else _pulled_audio(hist_chunk),
+                    _member_audio(hist_chunk, state.input_channels, state.fold_scale),
                 )
                 previous_end_us = hist_chunk.start_time_us + hist_chunk.duration_us
                 async with self._state_lock:
@@ -1387,8 +1401,12 @@ class SendspinPlaybackSession:
         """
         session_format = _with_channels(self._pcm_format, input_channels)
         converted: list[_HistoryChunk] = []
-        for pcm_format, group in groupby(
-            history, key=lambda chunk: _member_input_format(chunk, input_channels)
+        for (pcm_format, at_mix_level), group in groupby(
+            history,
+            key=lambda chunk: (
+                _member_input_format(chunk, input_channels),
+                input_channels > 2 and chunk.pulled is not None and chunk.pulled.at_mix_level,
+            ),
         ):
             chunks = list(group)
             if pcm_format == session_format:
@@ -1396,6 +1414,7 @@ class SendspinPlaybackSession:
                 continue
             start_us = chunks[0].start_time_us
             frame_size = pcm_format.bit_depth // 8 * pcm_format.channels
+            fold_scale = get_fold_scale(pcm_format.channels, input_channels)
             pcm = bytearray()
             previous_end_us = start_us
             for chunk in chunks:
@@ -1403,7 +1422,7 @@ class SendspinPlaybackSession:
                     (chunk.start_time_us - previous_end_us) * pcm_format.sample_rate / 1_000_000
                 )
                 pcm += bytes(max(0, gap_frames) * frame_size)
-                pcm += chunk.pcm if input_channels == 2 else _pulled_audio(chunk)
+                pcm += _member_audio(chunk, input_channels, fold_scale)
                 previous_end_us = chunk.start_time_us + chunk.duration_us
             resampled = b"".join(
                 [
@@ -1420,7 +1439,7 @@ class SendspinPlaybackSession:
                     pcm=resampled,
                     timeline_start_us=chunks[0].timeline_start_us,
                     pcm_format=self._pcm_format,
-                    pulled=resampled if input_channels > 2 else None,
+                    pulled=_PulledAudio(resampled, at_mix_level) if input_channels > 2 else None,
                     pull_channels=input_channels,
                 )
             )
@@ -1609,6 +1628,8 @@ class SendspinPlaybackSession:
             start_queued.set()
         # where the next produced chunk starts in the session audio
         produced_us = 0
+        # what brings the pulled audio of the item that plays to the level of its stereo mix
+        level_offset: float | None = None
         last_elapsed_update_s: float | None = None
         reported_anchor_us: int | None = None
         reported_upcoming: tuple[PlayerMedia | None, float | None] = (None, None)
@@ -1689,7 +1710,11 @@ class SendspinPlaybackSession:
                     _PendingChunk(
                         silence,
                         self._duration_us(silence, self._pcm_format),
-                        pulled=self._silence_for_duration_us(slice_us, self._pull_channels)
+                        pulled=_PulledAudio(
+                            self._silence_for_duration_us(slice_us, self._pull_channels),
+                            # the announcement keeps the level it had over the last item
+                            at_mix_level=level_offset is not None,
+                        )
                         if self._pull_channels > 2
                         else None,
                     )
@@ -1786,9 +1811,10 @@ class SendspinPlaybackSession:
                     return
                 await asyncio.sleep((remaining_us - lead_us) / 1_000_000)
 
-        async def _produce_item_chunks(
+        async def _produce_item_chunks(  # noqa: PLR0915
             item_media: PlayerMedia, late_after_us: int | None = None
         ) -> None:
+            nonlocal level_offset
             starts_item = item_media if self._item_starts else None
             item_offset_us = produced_us
             self._item_pulls.pop(item_offset_us, None)
@@ -1839,7 +1865,12 @@ class SendspinPlaybackSession:
                         if pull_format.channels > 2:
                             # Here and not in a thread: the fold of a chunk takes about
                             # 0.1 ms in 7.1 at 48 kHz and 0.4 ms at 192 kHz.
-                            pending.pulled = slice_chunk
+                            if position == 0:
+                                level_offset = self._pulled_level_offset(item_media)
+                            pending.pulled = _PulledAudio(
+                                _scaled(slice_chunk, 10 ** ((level_offset or 0.0) / 20)),
+                                at_mix_level=level_offset is not None,
+                            )
                             pending.pcm = fold_pcm_to_stereo(slice_chunk, pull_format)
                         position += len(pending.pcm) // frame_size
                         starts_item = self._opening_item = None
@@ -2246,7 +2277,9 @@ class SendspinPlaybackSession:
                 pcm, self._duration_us(pcm, self._pcm_format), position=first.position
             )
             if first.pulled is not None:
-                joined.pulled = b"".join(chunk.pulled or b"" for chunk in chunks)
+                joined.pulled = first.pulled._replace(
+                    pcm=b"".join(chunk.pulled.pcm for chunk in chunks if chunk.pulled)
+                )
             return joined, source_ended
 
         commit_count = 0
@@ -2267,7 +2300,7 @@ class SendspinPlaybackSession:
             waiting_since_us: int,
             session_us: int,
             play_start_us: int | None = None,
-            pulled: bytes | None = None,
+            pulled: _PulledAudio | None = None,
         ) -> int | None:
             """
             Commit a chunk and return where it starts, or None once the stream stopped.
@@ -2433,9 +2466,13 @@ class SendspinPlaybackSession:
                 to_resample.append((pipeline.channel_id, chunk[start:], channels))
             if pending.pulled is not None:
                 start = offset * self._pull_channels * self._pcm_format.bit_depth // 8
-                to_resample.append((pulled_channel, pending.pulled[start:], self._pull_channels))
+                to_resample.append(
+                    (pulled_channel, pending.pulled.pcm[start:], self._pull_channels)
+                )
             pcm, *resampled = drift_resampler.process(placement.adjust, to_resample)
-            pulled = resampled.pop() if pending.pulled is not None else None
+            pulled = (
+                pending.pulled._replace(pcm=resampled.pop()) if pending.pulled is not None else None
+            )
             frames_out = len(pcm) // frame_size
             if not frames_out:
                 # a new anchor's first frames are all still inside the resampler
@@ -2866,7 +2903,7 @@ class SendspinPlaybackSession:
         """
         for item in (pending, *pending_backlog):
             await self._enqueue_join_pcm(
-                state, item.pcm if state.input_channels == 2 else _pulled_audio(item)
+                state, _member_audio(item, state.input_channels, state.fold_scale)
             )
 
     async def _fanout_history_chunk_to_join_processors(self, hist_chunk: _HistoryChunk) -> None:
@@ -2894,7 +2931,7 @@ class SendspinPlaybackSession:
                         await self._enqueue_join_pcm(state, silence)
                 await self._enqueue_join_pcm(
                     state,
-                    hist_chunk.pcm if state.input_channels == 2 else _pulled_audio(hist_chunk),
+                    _member_audio(hist_chunk, state.input_channels, state.fold_scale),
                 )
                 # Write updated state back under lock.
                 new_end_us = hist_chunk.start_time_us + hist_chunk.duration_us
@@ -3197,6 +3234,9 @@ class SendspinPlaybackSession:
                 channel_conform=False,
                 on_layout=True,
                 input_layout=self._pull_layout,
+                fold_scale=get_fold_scale(self._pull_channels, layout, output.layout)
+                if in_layout
+                else 1.0,
             )
         if layout is not None:
             placement = self._stereo_source_placement(player_id, layout)
@@ -3209,6 +3249,7 @@ class SendspinPlaybackSession:
                 channel_conform=placement is None,
                 on_layout=True,
                 input_layout=self._pull_layout,
+                fold_scale=get_fold_scale(self._pull_channels, layout),
             )
         requires_transform = dsp_enabled or custom_filter_graph or self._has_dsp_stage(player_id)
         return _PipelineConfig(
@@ -3350,6 +3391,24 @@ class SendspinPlaybackSession:
         self._item_layouts[item_offset_us] = layout
         # placed as the player that leads the pull plays a stereo source
         return FlowLayout(layout, self.player.mass.streams.audio.get_stereo_sources(self.player))
+
+    def _pulled_level_offset(self, media: PlayerMedia) -> float | None:
+        """
+        Return the gain in dB that brings the pulled audio of an item to the level of its mix.
+
+        :param media: The item, which gave its first audio in more than two channels.
+        :return: None for audio that stays at the level it was pulled at.
+        """
+        if (
+            # only members that play it unfolded share a continuous stream of more than two
+            # channels, so the streams controller sets the level of its items itself
+            plays_as_flow(self.player, media.media_type)
+            or (streamdetails := self._get_item_streamdetails(media)) is None
+        ):
+            return None
+        return self.player.mass.streams.audio.pulled_level_offset(
+            streamdetails, self._pull_channels
+        )
 
     def _pull_channels_for(self, streamdetails: StreamDetails, flow_mode: bool) -> int:
         """
@@ -3881,9 +3940,9 @@ class SendspinPlaybackSession:
     def _mix_into_pulled(
         self,
         overlay: AnnouncementOverlay | PauseFade | SkipCrossfade,
-        pulled: bytes,
+        pulled: _PulledAudio,
         offset_us: int,
-    ) -> bytes:
+    ) -> _PulledAudio:
         """
         Return the audio of a chunk as it was pulled in a layout, with an announcement mixed in.
 
@@ -3893,7 +3952,11 @@ class SendspinPlaybackSession:
         :param pulled: The audio of the chunk in the 5.1 or 7.1 layout it was pulled in.
         :param offset_us: Where the chunk starts in the session audio.
         """
-        return overlay.mix(pulled, offset_us, _with_channels(self._pcm_format, self._pull_channels))
+        return pulled._replace(
+            pcm=overlay.mix(
+                pulled.pcm, offset_us, _with_channels(self._pcm_format, self._pull_channels)
+            )
+        )
 
     def _replaceable_audio(self, push_stream: PushStream) -> tuple[int, int, list[_HistoryChunk]]:
         """
@@ -4113,7 +4176,9 @@ class SendspinPlaybackSession:
             *(
                 self._transform_member_chunk(
                     pipeline,
-                    chunk.pcm if pipeline.config.input_channels == 2 else _pulled_audio(chunk),
+                    _member_audio(
+                        chunk, pipeline.config.input_channels, pipeline.config.fold_scale
+                    ),
                 )
                 for pipeline in pipelines
             ),
@@ -4653,15 +4718,38 @@ def _session_pcm_formats(sample_rate: int) -> tuple[AudioFormat, SendspinAudioFo
     return pcm_format, sendspin_pcm_format
 
 
-def _pulled_audio(chunk: _PendingChunk | _HistoryChunk) -> bytes:
+def _member_audio(
+    chunk: _PendingChunk | _HistoryChunk, input_channels: int, fold_scale: float
+) -> bytes:
     """
-    Return the audio of a chunk for a pipeline that takes a 5.1 or 7.1 layout.
+    Return the audio of a chunk that a pipeline takes.
 
-    That is the audio as it was pulled, or the stereo of a chunk that was pulled in stereo.
+    That is the stereo audio for a pipeline that takes two channels and for a chunk that was
+    pulled in stereo, else the audio as it was pulled.
 
     :param chunk: The chunk.
+    :param input_channels: The channel count the pipeline takes.
+    :param fold_scale: The factor the pipeline turns every channel down by where it folds the
+        audio. Audio at the level of its stereo mix is given that much louder, so it still is
+        at that level after the fold.
     """
-    return chunk.pcm if chunk.pulled is None else chunk.pulled
+    if input_channels == 2 or chunk.pulled is None:
+        return chunk.pcm
+    if not chunk.pulled.at_mix_level:
+        return chunk.pulled.pcm
+    return _scaled(chunk.pulled.pcm, 1 / fold_scale)
+
+
+def _scaled(pcm: bytes, factor: float) -> bytes:
+    """
+    Return 32-bit float PCM with every sample multiplied by a factor.
+
+    :param pcm: The audio.
+    :param factor: The factor.
+    """
+    if factor == 1:
+        return pcm
+    return (np.frombuffer(pcm, dtype="<f4") * np.float32(factor)).tobytes()
 
 
 def _member_input_format(chunk: _HistoryChunk, input_channels: int) -> AudioFormat:
