@@ -1907,3 +1907,20 @@ async def test_lossless_spotify_migration_survives_an_unreadable_config(
     mass.config.get_provider_setup_value.side_effect = MusicAssistantError("decryption failed")
 
     await migrate_database(mass, database, MagicMock(), prev_version=75, create_tables=AsyncMock())
+
+
+async def test_rating_column_migration(music_mass) -> None:
+    """Schema 78 adds the per-user rating column to the favorites table."""
+    assert DB_SCHEMA_VERSION == 78
+    database = music_mass.music.database
+    columns = {
+        x["name"]
+        for x in await database.get_rows_from_query(
+            f"PRAGMA table_info({DB_TABLE_FAVORITES})", limit=0
+        )
+    }
+    assert "rating" in columns
+    # idempotent: migrating again at the current version keeps the column
+    await migrate_database(
+        music_mass, database, MagicMock(), prev_version=77, create_tables=AsyncMock()
+    )

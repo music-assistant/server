@@ -360,6 +360,7 @@ class MusicDatabaseSetupMixin:
                 [media_type] TEXT NOT NULL,
                 [item_id] INTEGER NOT NULL,
                 [favorite] BOOLEAN,
+                [rating] REAL,
                 [timestamp] INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, media_type, item_id));"""
         )

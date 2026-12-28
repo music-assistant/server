@@ -196,6 +196,7 @@ from music_assistant.helpers.provider_access import (
     visible_playback_sources,
     visible_provider,
 )
+from music_assistant.helpers.rating import normalize_rating
 from music_assistant.helpers.tags import split_artists
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
@@ -1871,6 +1872,64 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 self.mass.create_task(
                     provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
                 )
+
+    @api_command(
+        "music/ratings/set_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True
+    )
+    async def set_item_rating(
+        self,
+        item: str | MediaItemType | ItemMapping,
+        rating: float | None,
+    ) -> None:
+        """
+        Set the calling user's star rating on a media item.
+
+        :param item: The item (uri or media item) to rate.
+        :param rating: The rating in stars (0.5-5.0 in half-star steps), or None
+            to clear the user's rating and fall back to the source rating.
+        """
+        # a rating only ever lands on the library item, like a favorite does
+        if isinstance(item, str):
+            try:
+                uri_media_type, _, _ = await parse_uri(item)
+            except InvalidProviderURI, InvalidProviderID:
+                uri_media_type = None
+            if uri_media_type in NON_LIBRARY_MEDIA_TYPES:
+                raise UnsupportedFeaturedException(
+                    f"{uri_media_type.value} items can not be rated",
+                    translation_key="item_type_not_favorite",
+                    translation_owner=self.translation_owner,
+                )
+            item = cast("MediaItemType", await self.get_item_by_uri(item))
+        if item.media_type in NON_LIBRARY_MEDIA_TYPES:
+            raise UnsupportedFeaturedException(
+                f"{item.media_type.value} items can not be rated",
+                translation_key="item_type_not_favorite",
+                translation_owner=self.translation_owner,
+            )
+        full_item = cast(
+            "MediaItemType",
+            await self.get_item(
+                item.media_type, item.item_id, item.provider, allow_update_metadata=False
+            ),
+        )
+        ctrl = self.get_controller(item.media_type)
+        if full_item.provider != "library" and (
+            library_item := await ctrl.get_visible_library_item_by_prov_id(
+                full_item.item_id, full_item.provider
+            )
+        ):
+            full_item = library_item
+        if full_item.provider != "library":
+            if rating is None:
+                # nothing to clear on an item that is not in the library
+                return
+            full_item = await self.add_item_to_library(full_item)
+        await ctrl.set_rating(
+            full_item.item_id,
+            normalize_rating(rating),
+            await self.acting_user_ids(),
+        )
 
     @api_command(
         "music/favorites/add_item", required_scope=Scope.LIBRARY_WRITE, allow_impersonation=True

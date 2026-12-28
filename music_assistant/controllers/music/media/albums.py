@@ -182,6 +182,7 @@ class AlbumsController(MediaControllerBase[Album]):
             albums.*,
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
             {self._provider_mappings_query()} AS provider_mappings,
             (SELECT JSON_GROUP_ARRAY(
                 json_object(

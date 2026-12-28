@@ -50,6 +50,7 @@ async def favorites_mass(
     # remove_item_from_library routes audio analysis cleanup through the AA controller
     streams = MagicMock()
     streams.audio_analysis.delete_audio_analysis = AsyncMock()
+    streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
     monkeypatch.setattr(music_mass_module, "streams", streams, raising=False)
     # the store remembers the users of a sync burst; every test names its own
     music_mass_module.music.favorites._users = None
@@ -526,3 +527,73 @@ async def test_currently_playing_track_carries_the_favorite_of_the_user_who_asks
 async def test_the_commands_accept_a_user(method: str) -> None:
     """Home Assistant can set favorites as one of its users."""
     assert getattr(getattr(MusicController, method), "api_allow_impersonation", False)
+
+
+async def test_user_rating_is_personal_and_read_back(favorites_mass) -> None:
+    """One user's stars are theirs alone; the other user sees the source rating."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rated Personally")
+    await mass.music.database.execute_write(
+        "UPDATE tracks SET metadata = :metadata WHERE item_id = :item_id",
+        {"metadata": '{"rating": 2.0}', "item_id": int(track.item_id)},
+    )
+
+    await mass.music.tracks.set_rating(track.item_id, 4.5, [USER_A])
+
+    with patch(GET_CURRENT_USER, return_value=_user(USER_A)):
+        assert (await mass.music.tracks.get_library_item(track.item_id)).metadata.rating == 4.5
+        summary = await mass.music.tracks.library_items(search="Rated Personally", summary=True)
+        assert [x.metadata.rating for x in summary] == [4.5]
+    with patch(GET_CURRENT_USER, return_value=_user(USER_B)):
+        assert (await mass.music.tracks.get_library_item(track.item_id)).metadata.rating == 2.0
+
+
+async def test_clearing_a_user_rating_falls_back_to_the_source_rating(favorites_mass) -> None:
+    """Clearing keeps an explicit row; the effective rating is the source one again."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Cleared Rating")
+    await mass.music.database.execute_write(
+        "UPDATE tracks SET metadata = :metadata WHERE item_id = :item_id",
+        {"metadata": '{"rating": 3.0}', "item_id": int(track.item_id)},
+    )
+    await mass.music.tracks.set_rating(track.item_id, 5.0, [USER_A])
+    await mass.music.tracks.set_rating(track.item_id, None, [USER_A])
+
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_FAVORITES,
+        {"media_type": MediaType.TRACK.value, "item_id": int(track.item_id), "user_id": USER_A},
+    )
+    assert len(rows) == 1
+    assert rows[0]["rating"] is None
+    with patch(GET_CURRENT_USER, return_value=_user(USER_A)):
+        assert (await mass.music.tracks.get_library_item(track.item_id)).metadata.rating == 3.0
+
+
+async def test_rating_rounds_to_half_stars(favorites_mass) -> None:
+    """A rating the caller sends is stored in half-star steps, clamped at five."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Rounded Rating")
+
+    await mass.music.tracks.set_rating(track.item_id, 3.7, [USER_A])
+
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_FAVORITES,
+        {"media_type": MediaType.TRACK.value, "item_id": int(track.item_id), "user_id": USER_A},
+    )
+    assert rows[0]["rating"] == 3.5
+
+
+async def test_set_item_rating_command(favorites_mass) -> None:
+    """The set_item command stores the calling user's stars on the library item."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Command Rated")
+
+    token = current_user.set(_user(USER_A))
+    try:
+        await mass.music.set_item_rating(track.uri, 4.0)
+        assert (await mass.music.tracks.get_library_item(track.item_id)).metadata.rating == 4.0
+    finally:
+        current_user.reset(token)
+
+    with patch(GET_CURRENT_USER, return_value=_user(USER_B)):
+        assert (await mass.music.tracks.get_library_item(track.item_id)).metadata.rating is None

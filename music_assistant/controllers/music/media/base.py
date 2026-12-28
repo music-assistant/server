@@ -441,6 +441,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.*,
             {self._external_ids_query()} AS external_ids,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
             {self._provider_mappings_query()} AS provider_mappings
             FROM {self.db_table} """
         return query, {}
@@ -1571,8 +1572,42 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 ),
             )
 
-    @guard_single_request
+    async def set_rating(
+        self, item_id: str | int, rating: float | None, user_ids: list[str]
+    ) -> None:
+        """
+        Store the star rating of the given users on a library item.
+
+        :param item_id: The library (database) id of the item.
+        :param rating: The rating in stars (0.5-5.0 in half-star steps), already
+            normalized, or None to clear the user's own rating.
+        :param user_ids: The users whose rating is stored.
+        """
+        db_id = int(item_id)  # ensure integer
+        library_item = await self.get_library_item(db_id)
+        # uri is always populated post-init, so it is never None here
+        uri = cast("str", library_item.uri)
+        await self.mass.music.favorites.set_rating(self.media_type, db_id, rating, user_ids)
+        # cached search results carry the rating of the user that filled them
+        await self.mass.cache.delete(
+            None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=self.mass.music.domain
+        )
+        for user_id in user_ids:
+            self.mass.signal_event(
+                EventType.FAVORITE_UPDATED,
+                uri,
+                FavoriteUpdate(
+                    uri=uri,
+                    media_type=self.media_type,
+                    item_id=str(db_id),
+                    favorite=library_item.favorite,
+                    rating=rating,
+                    user_id=user_id,
+                ),
+            )
+
     @final
+    @guard_single_request
     async def get_provider_item(
         self,
         item_id: str,
@@ -3108,6 +3143,16 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
 
     @final
+    def _rating_query(self) -> str:
+        """Return a subquery that selects the calling user's own star rating of an item."""
+        return (
+            f"(SELECT {DB_TABLE_FAVORITES}.rating FROM {DB_TABLE_FAVORITES} "
+            f"WHERE {DB_TABLE_FAVORITES}.user_id = :favorite_user_id "
+            f"AND {DB_TABLE_FAVORITES}.media_type = '{self.media_type.value}' "
+            f"AND {DB_TABLE_FAVORITES}.item_id = {self.db_table}.item_id)"
+        )
+
+    @final
     def _favorite_query(self) -> str:
         """Return a subquery that selects the calling user's favorite state of a media item."""
         return (
@@ -3205,6 +3250,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             {self.db_table}.name,
             {self.db_table}.sort_name,
             {self._favorite_query()} AS favorite,
+            {self._rating_query()} AS user_rating,
             {self.db_table}.search_name AS search_name,
             {self.db_table}.search_sort_name AS search_sort_name,
             {self.db_table}.play_count AS play_count,
@@ -3772,6 +3818,13 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             if not (raw_value := db_row_dict[key]):
                 continue
             db_row_dict[key] = json_loads(raw_value)
+
+        # the calling user's own rating replaces the source rating in the
+        # metadata blob; without one of their own the source rating stands
+        if (user_rating := db_row_dict.get("user_rating")) is not None and isinstance(
+            db_row_dict.get("metadata"), dict
+        ):
+            db_row_dict["metadata"]["rating"] = user_rating
 
         # parse "fully_played" as bool if present in the row
         if "fully_played" in db_row_dict:
@@ -4351,6 +4404,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         :param hidden_sources: Music sources hidden from the viewer.
         """
         provider_mappings = self._parse_summary_provider_mappings(db_row)
+        metadata = self._with_user_rating(
+            self._parse_summary_metadata(db_row, hidden_sources), db_row
+        )
         return self.summary_item_cls(
             item_id=str(db_row["item_id"]),
             provider="library",
@@ -4359,7 +4415,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             favorite=parse_optional_bool(db_row["favorite"]),
             provider_mappings=provider_mappings,
             available=self._summary_available(provider_mappings),
-            metadata=self._parse_summary_metadata(db_row, hidden_sources),
+            metadata=metadata,
         )
 
     @final
@@ -4382,6 +4438,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         return any(
             x.available and x.provider_instance in available_providers for x in provider_mappings
         )
+
+    @final
+    @staticmethod
+    def _with_user_rating(metadata: MediaItemMetadataSummary, db_row: Mapping[str, Any]) -> Any:
+        """
+        Return the metadata carrying the calling user's own rating when they hold one.
+
+        The rating the source holds (in the stored metadata) stays visible when
+        the user has none of their own.
+        """
+        # .keys() is required here: membership on a sqlite3.Row tests values, not columns
+        rating = db_row["user_rating"] if "user_rating" in db_row.keys() else None  # noqa: SIM118
+        if rating is not None:
+            metadata.rating = float(rating)
+        return metadata
 
     @final
     def _parse_summary_metadata(
