@@ -506,21 +506,27 @@ Password sign-in can be switched off while at least one enabled administrator ha
 loaded, available and signs in through the browser. Otherwise that is refused
 (`policy_no_admin_identity`).
 
-The same rule decides what is in force. While password sign-in is switched off and the rule does
-not hold, because the provider is gone, the administrator was disabled or unlinked, or the
-External URL that its passkey works on changed, passwords work for every user, and the log says so
-once. As soon as the rule holds again, they no longer do.
-The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
-also work during a start until the auth providers have loaded, unless a passkey of an
-administrator makes the rule hold.
+Once it is switched off, it stays off for as long as an enabled administrator has a usable passkey,
+or a linked identity or Home Assistant account at an auth provider that is still set up: its config
+exists and is enabled, and so is the config of the provider it depends on (`hass` for the Home
+Assistant sign-in). Whether that provider is loaded or reachable makes no difference, so passwords
+also stay off during a start and while an identity provider is down; administrators sign in with
+their password meanwhile. A provider from the community catalog counts once the catalog has
+registered it, which is after the start and not in safe mode.
+
+When that no longer holds, because the provider was removed or disabled, the administrator was
+disabled or unlinked, or the External URL that its passkey works on changed, passwords work for
+every user, and the log says so once. As soon as it holds again, they no longer do. This is
+evaluated when a sign-in or a client asks.
 
 The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
 and Ingress work as always, and a password can still be set and changed.
 
-`auth/policy` returns the stored policy and whether passwords can be switched off (`users.read`
-scope), `auth/policy/update` sets both values (`users.manage` scope), and a login page gets the
-sign-in methods with what is in force from `auth/signin_methods`, without a sign-in. The settings
-are two rows in the `settings` table; without them the defaults hold.
+`auth/policy` returns the stored policy and whether passwords can be switched off, or, while they
+are, whether that is in force (`can_disable_password_login`, `users.read` scope).
+`auth/policy/update` sets both values (`users.manage` scope), and a login page gets the sign-in
+methods with what is in force from `auth/signin_methods`, without a sign-in. The settings are two
+rows in the `settings` table; without them the defaults hold.
 
 ### Passkeys
 

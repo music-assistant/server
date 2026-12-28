@@ -1301,6 +1301,8 @@ class AuthenticationManager:
 
         The auto_launch_provider_id is also returned while its auth provider is not loaded;
         auth/signin_methods tells what the login page opens right now.
+        can_disable_password_login tells whether password sign-in can be switched off right now or,
+        while it is switched off, whether that is in force.
         """
         return await self.policy.get_policy()
 
