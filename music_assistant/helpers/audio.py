@@ -29,7 +29,12 @@ from music_assistant.constants import (
     VERBOSE_LOG_LEVEL,
 )
 
-from .ffmpeg import DEFAULT_MP3_BIT_RATE, DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
+from .ffmpeg import (
+    DEFAULT_MP3_BIT_RATE,
+    DOLBY_DIGITAL_CODECS,
+    get_ffmpeg_stream,
+    get_fold_scale,
+)
 from .process import communicate
 
 if TYPE_CHECKING:
@@ -357,12 +362,11 @@ def fold_pcm_to_stereo(pcm: bytes, pcm_format: AudioFormat) -> bytes:
     # side at -3 dB and the LFE not at all, scaled as a whole so that it never clips
     # (rematrix_maxval=1, see _get_channel_conform_filter)
     minus_3db = 0.5**0.5
-    scale = 1 / (1 + minus_3db * (channels - 2) / 2)
     centre = frames[:, 2]
     mix = np.empty((len(frames), 2))
     mix[:, 0] = frames[:, 0] + minus_3db * (centre + frames[:, 4::2].sum(axis=1))
     mix[:, 1] = frames[:, 1] + minus_3db * (centre + frames[:, 5::2].sum(axis=1))
-    mix *= scale
+    mix *= get_fold_scale(channels, 2)
     if content_type == ContentType.PCM_F32LE:
         return mix.astype("<f4").tobytes()
     mixed = np.rint(mix).astype(np.int32)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 import weakref
@@ -110,9 +111,13 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.player_queues.helpers import played_as_part_of_album
 from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
+    PROVIDER_LOUDNESS_DOMAIN,
     RelatedLoudness,
     RelatedLoudnessBasis,
+    is_same_loudness,
+    stereo_mix_loudness,
 )
 from music_assistant.controllers.streams.audio_buffer import (
     AudioBuffer,
@@ -228,6 +233,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_overlay_stream,
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
+    get_fold_scale,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -2518,6 +2524,7 @@ class StreamsAudio:
                 seek_position_ms,
                 loudness_estimate,
                 album_loudness,
+                self._unfolded_level_offset(queue_item, audio_buffer, pcm_format.channels),
             )
 
             # handle playback speed
@@ -4407,6 +4414,7 @@ class StreamsAudio:
         seek_position_ms: int,
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
         album_loudness: asyncio.Task[float | None] | None,
+        level_offset: float,
     ) -> tuple[list[str], GainStage | None, float | None]:
         """
         Prepare the volume normalization of a queue item stream whose buffer is ready.
@@ -4422,6 +4430,8 @@ class StreamsAudio:
             started, with the stream details it was started for.
         :param album_loudness: The lookup of the loudness of the album the item plays as part
             of, if one was started.
+        :param level_offset: The gain in dB the stream plays at on top of a gain that follows
+            from a loudness (see `_unfolded_level_offset`).
         :return: The filter params that apply the gain and its limiter, the gain stage that
             applies the gain instead of a filter, and the gain correction in dB.
         """
@@ -4474,8 +4484,9 @@ class StreamsAudio:
                     item_gain,
                     audio_buffer.pcm_format,
                     partial(self._correct_item_gain, streamdetails, item_gain),
+                    level_offset,
                 )
-            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000), 2)
+            gain_correct = round(item_gain.gain_at(seek_position_ms / 1000) + level_offset, 2)
             if gain_stage is None:
                 filter_params.append(f"volume={gain_correct}dB")
         elif streamdetails.volume_normalization_mode == VolumeNormalizationMode.FIXED_GAIN:
@@ -4487,10 +4498,11 @@ class StreamsAudio:
                 if streamdetails.target_loudness is not None
                 else 0.0
             )
-            if streamdetails.prefer_album_loudness and streamdetails.loudness_album is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness_album)
-            elif streamdetails.loudness is not None:
-                gain_correct = target_loudness - float(streamdetails.loudness)
+            loudness, loudness_album = await self._get_stereo_mix_loudness(streamdetails)
+            if streamdetails.prefer_album_loudness and loudness_album is not None:
+                gain_correct = target_loudness - float(loudness_album) + level_offset
+            elif loudness is not None:
+                gain_correct = target_loudness - float(loudness) + level_offset
             else:
                 gain_correct = 0.0
             gain_correct = round(gain_correct, 2)
@@ -4715,11 +4727,12 @@ class StreamsAudio:
             self.logger.debug("Loudness estimate for %s is late", streamdetails.uri)
         if (
             streamdetails.prefer_album_loudness
-            and streamdetails.loudness is not None
             and (related is None or related.basis != RelatedLoudnessBasis.ALBUM)
+            and (own_loudness := (await self._get_stereo_mix_loudness(streamdetails))[0])
+            is not None
         ):
             # the item's own value tells more about its album than music outside of it
-            related = RelatedLoudness(streamdetails.loudness, RelatedLoudnessBasis.ALBUM, 1)
+            related = RelatedLoudness(own_loudness, RelatedLoudnessBasis.ALBUM, 1)
         if related is None or streamdetails.target_loudness is None:
             gain = self._fixed_normalization_gain(streamdetails)
             self.logger.debug(
@@ -4754,6 +4767,32 @@ class StreamsAudio:
         except Exception as err:  # noqa: BLE001 - an estimate must never fail a stream start
             self.logger.debug("Loudness estimate for %s failed: %s", streamdetails.uri, err)
             return None
+
+    async def _get_stereo_mix_loudness(
+        self, streamdetails: StreamDetails
+    ) -> tuple[float | None, float | None]:
+        """Return the loudness of the stereo mix of an item and of its album, in LUFS."""
+        loudness, loudness_album = streamdetails.loudness, streamdetails.loudness_album
+        channels = arriving_audio_format(streamdetails).channels
+        if channels <= 2 or (loudness is None and loudness_album is None):
+            return loudness, loudness_album
+        get_stored = partial(
+            self.mass.streams.audio_analysis.get_audio_analysis,
+            streamdetails.item_id,
+            streamdetails.provider,
+            media_type=streamdetails.media_type,
+        )
+        if (provided := await get_stored(priority=(PROVIDER_LOUDNESS_DOMAIN,))) is None:
+            return loudness, loudness_album
+        # the stream details can also hold a measurement, or an album value that comes from the
+        # tracks: those are of the stereo mix already
+        if is_same_loudness(loudness, provided.loudness_integrated):
+            stored = await get_stored(priority=(LOUDNESS_ANALYSIS_DOMAIN,))
+            measured = stored.loudness_integrated if stored is not None else None
+            loudness = stereo_mix_loudness(loudness, measured, channels)
+        if is_same_loudness(loudness_album, provided.loudness_album):
+            loudness_album = stereo_mix_loudness(loudness_album, None, channels)
+        return loudness, loudness_album
 
     def _fixed_normalization_gain(self, streamdetails: StreamDetails) -> float:
         """Return the configured fixed gain in dB for the media type of a stream."""
@@ -6362,6 +6401,38 @@ class StreamsAudio:
         if is_grouping_preventing_dsp(player):
             dsp.enabled = False
         return dsp
+
+    def _unfolded_level_offset(
+        self, queue_item: QueueItem, audio_buffer: AudioBuffer, stream_channels: int
+    ) -> float:
+        """
+        Return the gain in dB that brings an item to the level its stereo mix plays at.
+
+        :param queue_item: The queue item, with its stream details resolved.
+        :param audio_buffer: The buffer its audio is read from.
+        :param stream_channels: Channel count of the stream.
+        """
+        assert queue_item.streamdetails is not None
+        source_channels = arriving_audio_format(queue_item.streamdetails).channels
+        if source_channels <= 2 or stream_channels <= 2:
+            return 0.0
+        protocol = self._get_next_play_protocol(
+            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        )
+        if (
+            protocol is None
+            or protocol.resolve_output_protocol().pull_channel_count(None) is not None
+        ):
+            # a protocol that pulls its audio makes the stereo mix of its stereo players from
+            # the same stream, so that stream keeps the gain of the stereo mix
+            return 0.0
+        # the loudness of an item is that of its stereo mix, whose fold turns every channel
+        # down. The folds on the way to this stream have done a part of that already
+        buffer_channels = audio_buffer.pcm_format.channels
+        folded = get_fold_scale(source_channels, buffer_channels) * get_fold_scale(
+            buffer_channels, stream_channels
+        )
+        return round(20 * math.log10(get_fold_scale(source_channels, 2) / folded), 2)
 
     def _layout_filter(
         self,
