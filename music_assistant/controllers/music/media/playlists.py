@@ -261,10 +261,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
             self.set_access,
             required_scope=Scope.LIBRARY_WRITE,
         )
+        self.mass.register_api_command(
+            "music/playlists/track_playlists",
+            self.track_playlists,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
         # held per library playlist while its items are being moved or removed
         self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # the latest removal of each user, by library playlist id and user id
         self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
+        # library ids of the playlists a move is under way for
+        self._moving_playlists: set[str] = set()
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -410,6 +418,58 @@ class PlaylistController(MediaControllerBase[Playlist]):
             strict_provider_instance,
         ):
             yield track
+
+    async def track_playlists(self, track_item_id: str | int) -> list[Playlist]:
+        """
+        Return the visible library playlists that contain the given library track.
+
+        Membership is matched on the track's provider item ids against each visible
+        library playlist's items, walked once via :meth:`iter_tracks`. Playlists the
+        caller may not see are skipped, as are playlists whose items cannot be listed
+        (logged, never raised): an answer is always returned. Provider playlists that
+        are not in the library are out of scope: their items are fetched on demand
+        and never stored, so scanning every provider playlist on every call would be
+        unbounded work for an answer that changes only on sync.
+
+        :param track_item_id: Library (database) id of the track.
+        :raises MediaNotFoundError: The track is not in the library.
+        """
+        track = await self.mass.music.tracks.get_library_item(int(track_item_id))
+        # a playlist walk yields provider tracks for a provider playlist but library
+        # tracks for a Music Assistant one, so match on the library id and on every
+        # provider item id of the track
+        track_ids = {track.item_id, *(mapping.item_id for mapping in track.provider_mappings)}
+        found: list[Playlist] = []
+        playlists: list[Playlist] = []
+        offset = 0
+        while True:
+            page = await self.library_items(limit=500, offset=offset, summary=False)
+            playlists.extend(page)
+            if len(page) < 500:
+                break
+            offset += len(page)
+        for playlist in playlists:
+            if not self.visible_to_caller(playlist):
+                continue
+            try:
+                async for item in self.iter_tracks(
+                    str(playlist.item_id), "library", allow_dynamic_tracks=False
+                ):
+                    if item.item_id in track_ids or (
+                        item.provider_mappings
+                        and {m.item_id for m in item.provider_mappings} & track_ids
+                    ):
+                        found.append(playlist)
+                        break
+            except Exception as err:  # noqa: BLE001 - one bad playlist must not fail the lookup
+                self.logger.warning(
+                    "Unable to list items of playlist %s while resolving track %s: %s",
+                    playlist.item_id,
+                    track_item_id,
+                    err,
+                )
+                continue
+        return found
 
     async def get(
         self,
