@@ -1649,6 +1649,7 @@ class SendspinPlaybackSession:
                     and len(self._item_starts) > 1
                     and item_media.source_id
                     and item_media.queue_item_id
+                    and self._takes_handovers(item_media)
                 ):
                     # The queue hands over the item after this one once this one loads, which
                     # its stream only reports with its first audio.
@@ -1728,6 +1729,11 @@ class SendspinPlaybackSession:
             while True:
                 if not self._next_media_ready.is_set():
                     if not self._takes_handovers(item_media):
+                        if self._queue_opened_another_session(item_media):
+                            # the queue opens the session of an item it skips to before it hands
+                            # that item over, which ended the stream read here, so the session
+                            # waits for the skip to crossfade into it
+                            await _wait_for_handover(_play_out(_LAST_AUDIO_LEAD_US))
                         return None
                     if self._following_item_id(item_media) is None:
                         # nothing follows, so the end of the audio goes out with its full lead
@@ -4335,6 +4341,20 @@ class SendspinPlaybackSession:
             return False
         # a flow stream carries the rest of the queue itself
         return not queue_data.queue.flow_mode
+
+    def _queue_opened_another_session(self, media: PlayerMedia) -> bool:
+        """
+        Return whether the queue of the given item plays on in another session than this one.
+
+        :param media: An item of this session.
+        """
+        if not media.source_id:
+            return False
+        queue_data = self.player.mass.player_queues.queue_data_or_none(media.source_id)
+        return queue_data is not None and queue_data.session_id not in (
+            None,
+            self._queue_session_id,
+        )
 
     def _following_item_id(self, media: PlayerMedia) -> str | None:
         """

@@ -395,7 +395,9 @@ The item that played fades out with the audio the session had produced of it bey
 its source is not opened again; when less of it is left there, before the end of the item, the
 crossfade is shorter. The player shows the new item at once, and its position from where that
 item starts. The session takes over the queue session the queue started for the item, so the
-items after it are handed over as before.
+items after it are handed over as before. The queue opens that session before it loads the item,
+which ends the stream the session reads; the session keeps the audio it has until the skip
+arrives.
 
 The new item plays at the cut when its first audio is there in time for the commit that places
 it there. When it comes later, the item that played fades out to silence, and the new item

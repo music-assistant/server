@@ -639,15 +639,14 @@ async def test_item_without_audio_lets_the_item_before_it_fade_out(
         harness.target_slices = 0
         harness.target_fails = fails
         target = _media(2)
-        if follows:
-            target.queue_session_id = "session-2"
-            player.playback_methods = {PlaybackMethod.PLAYER_QUEUE}
-            player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
-                session_id="session-2", queue=SimpleNamespace(flow_mode=False)
-            )
-            player.mass.player_queues.get_next_item.return_value = SimpleNamespace(
-                queue_item_id="item-3"
-            )
+        target.queue_session_id = "session-2"
+        player.playback_methods = {PlaybackMethod.PLAYER_QUEUE}
+        player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
+            session_id="session-2", queue=SimpleNamespace(flow_mode=False)
+        )
+        player.mass.player_queues.get_next_item.return_value = (
+            SimpleNamespace(queue_item_id="item-3") if follows else None
+        )
 
         assert await harness.skip(target)
         if follows:
@@ -709,6 +708,96 @@ async def test_skip_takes_over_the_queue_session_of_its_item(
         assert session._takes_handovers(target)
         assert session._next_media is None
         assert not session._next_media_ready.is_set()
+    finally:
+        await harness.close()
+
+
+async def _skip_after_the_queue_moved_on(
+    monkeypatch: pytest.MonkeyPatch, new_session_id: str | None
+) -> tuple[SendspinPlaybackSession, bool, bool]:
+    """
+    Play item 1, have the queue move on from its session and end the stream of item 1, then skip.
+
+    The streams controller ends the stream of an item at its next chunk once the queue opened
+    another session, which the queue does before it loads the item it skips to.
+
+    :return: The session, whether its producer was still running before the skip, and whether
+        the skip crossfaded.
+    """
+    harness = _SkipHarness(monkeypatch)
+    session = harness.session
+    player = cast("MagicMock", session.player)
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE}
+    queue_data = SimpleNamespace(session_id="session-1", queue=SimpleNamespace(flow_mode=False))
+    player.mass.player_queues.queue_data_or_none.return_value = queue_data
+    try:
+        first = _media(1)
+        first.queue_session_id = "session-1"
+        harness.allow_source(80)
+        await session.start(first)
+        await harness.commit(50)
+        queue_data.session_id = new_session_id
+        harness.end_source()
+        await harness.settle()
+        producer = session._producer_task
+        producing = producer is not None and not producer.done()
+        target = _media(2)
+        target.queue_session_id = new_session_id
+        return session, producing, await harness.skip(target)
+    finally:
+        await harness.close()
+
+
+async def test_skip_the_queue_opened_a_session_for_still_crossfades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stream the session read ends as the queue opens a new session, the skip still fades."""
+    _session, producing, crossfaded = await _skip_after_the_queue_moved_on(monkeypatch, "session-2")
+
+    assert producing
+    assert crossfaded
+
+
+async def test_session_of_a_queue_that_stopped_ends_with_its_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queue that stopped plays nothing more, so the session ends with the stream it read."""
+    session, producing, crossfaded = await _skip_after_the_queue_moved_on(monkeypatch, None)
+
+    assert not producing
+    assert session._audio_ended
+    assert not crossfaded
+
+
+async def test_item_cut_off_before_its_audio_by_another_queue_session_is_not_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item sent ahead whose stream ends without audio as the queue moves on is not loaded."""
+    harness = _SkipHarness(monkeypatch)
+    session = harness.session
+    player = cast("MagicMock", session.player)
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE}
+    queue_data = SimpleNamespace(session_id="session-1", queue=SimpleNamespace(flow_mode=False))
+    player.mass.player_queues.queue_data_or_none.return_value = queue_data
+    player.mass.player_queues.get_next_item.return_value = SimpleNamespace(queue_item_id="item-2")
+    try:
+        first = _media(1)
+        first.queue_session_id = "session-1"
+        harness.allow_source(80)
+        await session.start(first)
+        await harness.commit(20)
+        sent_ahead = _media(2)
+        sent_ahead.queue_session_id = "session-1"
+        harness.target_ready.clear()
+        harness.target_slices = 0
+        _hand_over(session, sent_ahead)
+        harness.end_source()
+        await harness.until(lambda: len(session._item_starts) == 2)
+        queue_data.session_id = "session-2"
+        harness.target_ready.set()
+        await harness.settle()
+
+        player.mass.player_queues.track_loaded_in_buffer.assert_not_called()
     finally:
         await harness.close()
 
