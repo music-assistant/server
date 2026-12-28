@@ -262,6 +262,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
             required_scope=Scope.LIBRARY_WRITE,
         )
         self.mass.register_api_command(
+            "music/playlists/folder_names",
+            self.folder_names,
+            required_scope=Scope.LIBRARY_READ,
+            allow_impersonation=True,
+        )
+        self.mass.register_api_command(
             "music/playlists/set_folder",
             self.set_folder,
             required_scope=Scope.LIBRARY_WRITE,
@@ -318,7 +324,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Return the library playlists, optionally only those filed under a folder.
 
-        :param folder: Only include playlists filed under this folder name.
+        :param folder: Only include playlists filed under this folder name;
+            an empty string includes only playlists filed nowhere.
         :param kwargs: Passed through to the base listing.
         """
         previous = self._listing_folder
@@ -1204,8 +1211,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """Return the visibility clauses, plus the folder filter of the listing being built."""
         clauses = super().listing_filter(query_params)
         if self._listing_folder is not None:
-            query_params["listing_folder"] = self._listing_folder
-            clauses.append(f"{self.db_table}.folder = :listing_folder")
+            if self._listing_folder:
+                query_params["listing_folder"] = self._listing_folder
+                clauses.append(f"{self.db_table}.folder = :listing_folder")
+            else:
+                # an empty folder name is the listing's "unfiled" filter
+                clauses.append(f"({self.db_table}.folder IS NULL OR {self.db_table}.folder = '')")
         return clauses
 
     def _register_update_command(self) -> None:

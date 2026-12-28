@@ -157,3 +157,20 @@ async def test_folder_names_lists_distinct_folders(playlist_ctrl: PlaylistContro
     await playlist_ctrl.add_item_to_library(_folder_playlist("Named Mix", "Trips"))
     await playlist_ctrl.add_item_to_library(_folder_playlist("Plain Mix"))
     assert await playlist_ctrl.folder_names() == ["Trips"]
+
+
+async def test_library_items_filter_unfiled_by_empty_folder(
+    playlist_ctrl: PlaylistController,
+) -> None:
+    """An empty folder filter returns only the playlists filed nowhere."""
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Unfiled Mix A"))
+    await playlist_ctrl.add_item_to_library(_folder_playlist("Filed Mix A", "Shared"))
+
+    names = {item.name for item in await playlist_ctrl.library_items(folder="")}
+
+    assert names == {"Unfiled Mix A"}
+
+
+async def test_folder_names_command_is_registered(playlist_ctrl: PlaylistController) -> None:
+    """The listing's folder filter reads its options from the folder_names command."""
+    assert "music/playlists/folder_names" in playlist_ctrl.mass.command_handlers
