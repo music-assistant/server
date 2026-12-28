@@ -266,7 +266,8 @@ class TranslationController(CoreController):
         except (OSError, ValueError, TypeError) as err:
             self.logger.warning("Failed to load translations file %s: %s", path, err)
             return {}
-        return {key: value for key, value in data.items() if isinstance(value, str)}
+        # a text that a translator left empty falls back to English
+        return {key: value for key, value in data.items() if value and isinstance(value, str)}
 
 
 def _discover_locale_files(path: str) -> dict[str, str]:
