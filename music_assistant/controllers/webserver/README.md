@@ -117,11 +117,11 @@ Manages WebRTC-based remote access for external connectivity:
 **Architecture:**
 - **Signaling Server**: Cloud-based WebSocket server for WebRTC signaling (hosted at `wss://signaling.music-assistant.io/ws`)
 - **WebRTC Gateway**: Local component that bridges WebRTC data channels to the WebSocket API
-- **Remote ID**: Unique identifier (format: `MA-XXXX-XXXX`) for connecting to specific instances
+- **Remote ID**: Unique identifier (26 letters and digits) for connecting to specific instances
 
 **How it works:**
 1. Remote access can be enabled regardless of Home Assistant Link subscription
-2. A unique Remote ID is generated and stored in config
+2. A unique Remote ID is derived from the WebRTC certificate of the instance
 3. The gateway connects to the signaling server and registers with the Remote ID
 4. Remote clients (PWA or mobile apps) connect via WebRTC using the Remote ID
 5. Data channel messages are bridged to/from the local WebSocket API
@@ -186,7 +186,8 @@ Manages individual WebSocket connections:
 
 **Passkeys ([passkeys.py](passkeys.py)):**
 - `PasskeyManager`, which the authentication manager holds as `passkeys`: where passkeys work, the
-  browser prompts that are open, and adding, listing, renaming and removing the passkeys of a user
+  browser prompts that are open, adding, listing, renaming and removing the passkeys of a user, and
+  finding the user a passkey signs in
   (see [Passkeys](#passkeys))
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
@@ -417,14 +418,16 @@ provider only:
   provider verified that address is linked to the user (step 2 above), later ones find the identity
 - An administrator, a guest and a service account are never found by their email address, so none
   of them is created without a password (`role_requires_password`). A role change follows the same
-  rule: a user gets one of these roles only when it has a password or a linked identity whose auth
-  provider is loaded
+  rule: a user gets one of these roles only when it has a password, a usable passkey or a linked
+  identity whose auth provider is loaded
 - The user can set a password later, and an administrator can set one for it (`auth/user/update`)
 
-`User.login_methods` lists the ways a user can sign in: `password`, then for each linked identity
-whose auth provider is loaded, by the same rule as the last way in below, the id a client starts
-the sign-in with (`AuthProvider.sign_in_method_id`, the `provider_id` in `auth/providers`). It is
-only filled by `auth/user` and `auth/users`.
+`User.login_methods` lists the ways a user can sign in: `password`, then `passkey` when it has a
+usable [passkey](#passkeys), then for each linked identity whose auth provider is loaded, by the
+same rule as the last way in below, the id a client starts the sign-in with
+(`AuthProvider.sign_in_method_id`, the `provider_id` in `auth/providers`). It is only filled by
+`auth/user` and `auth/users`. The ids `builtin`, `password` and `passkey` are those of the server
+itself: an auth provider with one of them is not offered.
 
 **Changing a password.** Users who have a password, administrators included, pass it as
 `current_password` when they change it for themselves with `auth/user/update`; without it or with a
@@ -438,13 +441,15 @@ password: its rows in `user_identities` and its Home Assistant links in one shap
 them. Users do both for themselves; for another user listing needs the `users.read` scope and
 unlinking the `users.manage` scope.
 
-- Users can not unlink their own last way in: with no other identity left and no password, or
-  one that [the sign-in policy](#the-sign-in-policy) switches off, the unlink is refused
+- Users can not remove their own last way in, be it an identity or a passkey: with no other
+  identity and no usable passkey left, and no password or one that
+  [the sign-in policy](#the-sign-in-policy) switches off, the removal is refused
   (`last_sign_in_method`). The stored setting counts, also while it is not in force and
   passwords work for every user. An identity or a Home Assistant account whose auth provider is
   not loaded does not count as another one; in the Home Assistant add-on a Home Assistant
-  account always counts. An administrator can unlink the last one of another user. The password
-  itself is never unlinked this way
+  account always counts. An administrator can remove the last one of another user. The password
+  itself is never unlinked this way. Checking and removing run under one lock for identities and
+  passkeys, so two removals at once leave one way in
 - `auth/user/unlink_provider`, kept for older clients, removes every link of one provider type
   of another user, the password (`builtin`) included. It refuses the own account
   (`own_sign_in_unlink_refused`), so users change their own sign-ins and password by the rules
@@ -493,15 +498,18 @@ An administrator sets two things for the whole server:
   `auth/policy` still returns it and a save can pass it unchanged, and the login page gets none
   meanwhile
 
-Password sign-in can be switched off while at least one enabled administrator has a linked
-identity or Home Assistant account at an auth provider that is loaded, available and signs in
-through the browser. Otherwise that is refused (`policy_no_admin_identity`).
+Password sign-in can be switched off while at least one enabled administrator has a usable
+[passkey](#passkeys), or a linked identity or Home Assistant account at an auth provider that is
+loaded, available and signs in through the browser. Otherwise that is refused
+(`policy_no_admin_identity`).
 
 The same rule decides what is in force. While password sign-in is switched off and the rule does
-not hold, because the provider is gone or the administrator was disabled or unlinked, passwords
-work for every user, and the log says so once. As soon as the rule holds again, they no longer do.
+not hold, because the provider is gone, the administrator was disabled or unlinked, or the
+External URL that its passkey works on changed, passwords work for every user, and the log says so
+once. As soon as the rule holds again, they no longer do.
 The rule is evaluated when a sign-in or a client asks, not when a provider loads, so passwords
-also work during a start until the auth providers have loaded.
+also work during a start until the auth providers have loaded, unless a passkey of an
+administrator makes the rule hold.
 
 The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
 and Ingress work as always, and a password can still be set and changed.
@@ -514,7 +522,7 @@ are two rows in the `settings` table; without them the defaults hold.
 ### Passkeys
 
 Users add passkeys (WebAuthn credentials) to their own account. Guests and service accounts can
-not have one, by the same rule as for identities. The `fido2` library makes the options for the
+not add one, by the same rule as for identities. The `fido2` library makes the options for the
 browser and verifies what it returns; the server keeps the state in between.
 
 **Where a passkey works.** A passkey belongs to one host name, its RP ID, and a browser only offers
@@ -540,17 +548,55 @@ while Remote Access is enabled.
 only counts for the user who asked for it. The first answer uses it up, whether that is accepted or
 not; only an answer with an invalid name (`passkey_name_invalid`) can be given again. A challenge is
 not bound to the connection, as a client may reconnect while the browser prompt is open. At most 100
-are open at once, in memory. The passkey has to verify the user (by fingerprint, face or PIN) and be
-stored on the authenticator, so it can be used without a username. Where the authenticator comes
-from (attestation) is not asked for. Every refused answer gets the same error
-(`passkey_registration_failed`); the log has the reason.
+are open at once, in memory; those of a sign-in have a limit of 100 of their own. The passkey has to
+verify the user (by fingerprint, face or PIN) and be stored on the authenticator, so it can be used
+without a username. Where the authenticator comes from (attestation) is not asked for. Every refused
+answer gets the same error (`passkey_registration_failed`); the log has the reason.
+
+**Signing in.** `auth/passkey/login/options` and `auth/passkey/login/verify` work the same way for
+a client that is not signed in. The options name no user: the browser offers the passkeys it has for
+the RP ID, and the answer tells which one was used and whose it is. It signs the user in when
+
+- the challenge is one of a sign-in, not used before and not expired
+- the server has the passkey, for the RP ID of the challenge
+- the origin, the signature and the user verification are right
+- it names the user that has the passkey (the user handle)
+- the signature counter is higher than the last one. A passkey that has no counter always returns 0,
+  which is accepted for as long as it does
+- the user exists and is enabled (`user_account_disabled` for a disabled one)
+
+Any other refusal gets the same error (`passkey_sign_in_failed`); the log has the reason. A
+successful sign-in stores the counter and the time, and answers like `auth/login`. Failed ones are
+throttled per connection: a client that has to wait gets `rate_limited`, and its challenge stays
+usable. The sign-in policy does not limit passkeys, as it is about passwords.
+
+**The challenge over Remote Access.** All servers share the origin of the remote app, so there an
+answer is tied to one server by its challenge. For a sign-in the client does not pass the challenge
+in the options to the browser, but
+
+    SHA-256(challenge bytes + Remote ID)
+
+with the challenge decoded from base64url and the Remote ID the client connected to as 26 ASCII
+characters (`get_remote_challenge` in [passkeys.py](passkeys.py)). The server expects that value for
+a sign-in that was started over Remote Access. On a direct connection, and when adding a passkey, the
+challenge in the options is used as it is.
+
+**On the login page.** `auth/signin_methods` lists the method `passkey` first when an enabled user
+has a passkey for the RP ID of the connection. A client offers it on a page of the host in
+`passkey_rp_id`. It has `requires_redirect: false`, as it is not started with
+`auth/authorization_url`; it can not open by itself, and `auth/providers` does not list it.
 
 **Managing them.** `auth/passkey/list` and `auth/passkey/delete` work on the own passkeys, or on
 those of another user with the `users.read` and `users.manage` scope. `auth/passkey/rename` is for
 the own passkeys only. A passkey is listed as `usable` while its RP ID is one of this server: the
 host of the External URL when that qualifies, or the remote app while Remote Access is enabled. A
 change of the External URL keeps the passkeys of the former host, which work again when it is set
-back. Disabling a user keeps its passkeys, deleting the user removes them.
+back. Users can not remove their own last way in, by the rule for
+[unlinking an identity](#the-user-of-a-sign-in-at-an-identity-provider). Disabling a user keeps its
+passkeys, deleting the user removes them. A user who becomes a guest or service account keeps them
+as well, like its linked identities. An added or removed passkey sends
+`AUTH_SIGNIN_METHODS_UPDATED`, as it can change the methods on the login page and what the
+sign-in policy allows.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -612,16 +658,16 @@ Remote access enables users to connect to their Music Assistant instance from an
 - Handles multiple concurrent sessions
 
 **Remote ID**:
-- Format: `MA-XXXX-XXXX` (e.g., `MA-K7G3-P2M4`)
+- Format: 26 uppercase letters and digits (e.g., `KDMFRYEYL3GH6YCBRKXQZRNLLA`)
 - Uniquely identifies a Music Assistant instance
-- Generated once and stored in controller config
+- Derived from the WebRTC certificate, which is made once and kept in the storage folder
 - Used by remote clients to connect to specific instance
 
 ### Connection Flow
 
 1. **Initialization**:
    - Remote access is enabled by user in settings
-   - Remote ID generated/retrieved from config
+   - Remote ID derived from the WebRTC certificate
    - HA Link status checked (determines mode)
    - Gateway connects to signaling server with appropriate ICE servers
    - Remote ID registered with signaling server
@@ -756,7 +802,7 @@ Returns remote access status:
   "enabled": true,
   "running": true,
   "connected": true,
-  "remote_id": "MA-K7G3-P2M4",
+  "remote_id": "KDMFRYEYL3GH6YCBRKXQZRNLLA",
   "using_ha_cloud": false,
   "signaling_url": "wss://signaling.music-assistant.io/ws"
 }
@@ -860,9 +906,9 @@ connection, and its Sendspin connection with it.
   few public commands marked `authenticated=False` (such as `auth/login`)
 - **Signed tokens**: HS256 JWTs signed with a random per-server secret, each backed by an `auth_tokens` row so it can be revoked
 - **Password hashing**: PBKDF2-HMAC-SHA256 with user- and server-specific salts
-- **Rate limiting**: Progressive delays on failed login attempts and on wrong current passwords.
-  A password sign-in counts as failed from the moment it starts until it succeeds, so attempts
-  that arrive at the same time share one limit
+- **Rate limiting**: Progressive delays on failed login attempts, with a password or a passkey, and
+  on wrong current passwords. A password sign-in counts as failed from the moment it starts until
+  it succeeds, so attempts that arrive at the same time share one limit
 - **Identity providers**: A user is found by the issuer and subject of an identity, or once by an
   email address the identity provider verified. Trusting `email_verified` means trusting the
   identity provider: one that lets its users set a verified address of their choice lets them
@@ -874,7 +920,8 @@ connection, and its Sendspin connection with it.
   user holds already is never moved to another user
 - **Passkeys**: The server stores the public key only. A new passkey is accepted from the one origin
   that belongs to the connection, for the user who asked for it, and not from a page in a frame of
-  another origin
+  another origin. A sign-in follows the same rules, and over Remote Access its answer counts for the
+  server with the Remote ID that the client connected to only
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
@@ -1067,7 +1114,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
-├── passkeys.py                         # Passkeys of users and the browser prompts that add them
+├── passkeys.py                         # Passkeys of users and the browser prompts that add and use them
 ├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler
 ├── sendspin_proxy.py                   # Authenticated WebSocket proxy to the Sendspin server
