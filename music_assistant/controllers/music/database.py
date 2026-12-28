@@ -36,6 +36,7 @@ from music_assistant.constants import (
     DB_TABLE_LEGACY_PLAYLOG,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -687,6 +688,28 @@ class MusicDatabaseSetupMixin:
             await self.database.execute(
                 f"CREATE INDEX IF NOT EXISTS {db_table}_last_played_idx on {db_table}(last_played);"
             )
+
+        # track membership of playlists, so a track's playlists are answered from the
+        # library instead of fetching every provider playlist live (see track_playlists)
+        await self.database.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(
+            [playlist_id] INTEGER NOT NULL,
+            [provider_instance] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [library_item_id] INTEGER,
+            [timestamp_indexed] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY (playlist_id, provider_instance, provider_item_id)
+            );"""
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_provider_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(provider_instance,provider_item_id);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_library_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(library_item_id);"
+        )
 
         # indexes on provider_mappings table
         await self.database.execute(

@@ -40,6 +40,7 @@ from music_assistant.constants import (
     DB_TABLE_LOUDNESS_MEASUREMENTS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -1479,6 +1480,29 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     if prev_version <= 76:
         # the length of each play, so listening time covers tracks outside the library too
         await _add_play_history_duration(database, logger)
+
+    if prev_version <= 77:
+        # track membership of playlists, so a track's playlists are answered from the
+        # library instead of fetching every provider playlist live (see track_playlists)
+        await database.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(
+            [playlist_id] INTEGER NOT NULL,
+            [provider_instance] TEXT NOT NULL,
+            [provider_item_id] TEXT NOT NULL,
+            [library_item_id] INTEGER,
+            [timestamp_indexed] INTEGER NOT NULL DEFAULT (cast(strftime('%s','now') as int)),
+            PRIMARY KEY (playlist_id, provider_instance, provider_item_id)
+            );"""
+        )
+        await database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_provider_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(provider_instance,provider_item_id);"
+        )
+        await database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}_library_item_idx "
+            f"on {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}(library_item_id);"
+        )
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and

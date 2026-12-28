@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, Sequence
@@ -48,6 +49,7 @@ from music_assistant_models.media_items import (
 )
 
 from music_assistant.constants import (
+    DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP,
     DB_TABLE_PLAYLISTS,
     EXTERNAL_ID_PROVIDER,
     HOMEASSISTANT_SYSTEM_USER,
@@ -124,6 +126,14 @@ from .tracks import (
 )
 
 _PROVIDER_PLAYLIST_ADD_BATCH_SIZE: Final[int] = 100
+# how many playlists one track_playlists lookup may fetch live from a provider that has
+# no membership indexed yet; the rest are answered from the index (or not at all) so a
+# single lookup can never burn a provider's quota, however large the library is
+_TRACK_PLAYLISTS_LIVE_BUDGET: Final[int] = 8
+# how long a provider that rate-limited a lookup is left alone by it afterwards
+_TRACK_PLAYLISTS_COOLDOWN: Final[int] = 15 * 60
+# where an index fill writes its rows in one go
+_MEMBERSHIP_INDEX_BATCH_SIZE: Final[int] = 1000
 _MIGRATION_REPORT_DETAIL_LIMIT: Final[int] = 200
 _MIGRATION_RESOLVE_BATCH_SIZE: Final[int] = 5
 _MIGRATION_VERIFY_RETRY_DELAYS: Final[tuple[int, ...]] = (1, 2, 4)
@@ -269,6 +279,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
         )
         # held per library playlist while its items are being moved or removed
         self._order_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # providers that rate-limited a track_playlists lookup: instance id -> monotonic
+        # moment the cooldown ends; lookups skip their unindexed playlists until then
+        self._track_playlists_cooldown: dict[str, float] = {}
+        # guards the live-fetch budget of one track_playlists lookup across its walk
+        self._track_playlists_budget: dict[str, int] = {}
         # the latest removal of each user, by library playlist id and user id
         self._removals: dict[tuple[str, str | None], _PlaylistRemoval] = {}
         # library ids of the playlists a move is under way for
@@ -350,6 +365,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             listing = await self._list_provider_playlist(
                 item_id, provider.instance_id, force_refresh, strict_provider_instance
             )
+            if library_item is not None and listing.complete and not library_item.is_dynamic:
+                # a composed playlist's listing refreshes its membership index as well
+                await self._index_playlist_membership(library_item, listing.items)
             items = await with_user_favorites(self.mass, get_current_user(), listing.items)
         else:
             # a refresh assembles the listing anew and replaces the cached one; the fill is
@@ -423,11 +441,16 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Return the visible library playlists that contain the given library track.
 
-        Membership is matched on the track's provider item ids against each visible
-        library playlist's items, walked once via :meth:`iter_tracks`. Playlists the
-        caller may not see are skipped, as are playlists whose items cannot be listed
-        (logged, never raised): an answer is always returned. Provider playlists that
-        are not in the library are out of scope: their items are fetched on demand
+        Membership is answered from the membership index (see
+        :meth:`_index_playlist_membership`), which every listing of a playlist fills as a
+        by-product, so the common case costs no provider calls at all. A playlist whose
+        membership was never indexed is fetched live -- but only within a small per-lookup
+        budget and never from a provider that recently rate-limited a lookup: one lookup
+        must not be able to burn an account's quota the way scanning every provider
+        playlist live used to (a single track view once earned a multi-hour Retry-After).
+        Playlists the caller may not see are skipped, as are playlists whose items cannot
+        be listed (logged, never raised): an answer is always returned. Provider playlists
+        that are not in the library are out of scope: their items are fetched on demand
         and never stored, so scanning every provider playlist on every call would be
         unbounded work for an answer that changes only on sync.
 
@@ -435,11 +458,38 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :raises MediaNotFoundError: The track is not in the library.
         """
         track = await self.mass.music.tracks.get_library_item(int(track_item_id))
-        # a playlist walk yields provider tracks for a provider playlist but library
-        # tracks for a Music Assistant one, so match on the library id and on every
-        # provider item id of the track
         track_ids = {track.item_id, *(mapping.item_id for mapping in track.provider_mappings)}
-        found: list[Playlist] = []
+        prov_keys = {
+            (mapping.provider_instance, mapping.item_id)
+            for mapping in track.provider_mappings
+            if mapping.item_id
+        }
+        # step 1: the membership index, a plain library query with no provider calls
+        indexed_ids: list[int] = []
+        params: dict[str, Any] = {"library_item_id": int(track.item_id)}
+        prov_clause = ""
+        for index, (instance, prov_item_id) in enumerate(sorted(prov_keys)):
+            prov_clause += f" OR (m.provider_instance = :instance{index} AND m.provider_item_id = :item{index})"
+            params[f"instance{index}"] = instance
+            params[f"item{index}"] = prov_item_id
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT DISTINCT m.playlist_id FROM {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP} AS m "
+            f"WHERE m.library_item_id = :library_item_id{prov_clause}",
+            params,
+            limit=0,
+        )
+        indexed_ids = [int(row["playlist_id"]) for row in rows]
+        # playlists that hold any indexed membership: indexed, so a track missing from
+        # the index is a plain no and their contents are never walked live
+        indexed_playlists = {
+            int(row["playlist_id"])
+            for row in await self.mass.music.database.get_rows_from_query(
+                f"SELECT DISTINCT playlist_id FROM {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP}",
+                {},
+                limit=0,
+            )
+        }
+        # step 2: visible library playlists, to check access against and to fill the gaps
         playlists: list[Playlist] = []
         offset = 0
         while True:
@@ -448,28 +498,160 @@ class PlaylistController(MediaControllerBase[Playlist]):
             if len(page) < 500:
                 break
             offset += len(page)
-        for playlist in playlists:
-            if not self.visible_to_caller(playlist):
-                continue
-            try:
-                async for item in self.iter_tracks(
-                    str(playlist.item_id), "library", allow_dynamic_tracks=False
+        visible = {int(pl.item_id): pl for pl in playlists if self.visible_to_caller(pl)}
+        found_ids = {pid for pid in indexed_ids if pid in visible}
+        # step 3: playlists never indexed get one bounded, throttle-aware live walk each
+        token = f"track_playlists:{track.item_id}:{id(self)}"
+        self._track_playlists_budget[token] = _TRACK_PLAYLISTS_LIVE_BUDGET
+        try:
+            for playlist in playlists:
+                playlist_id = int(playlist.item_id)
+                if playlist_id in found_ids or not self.visible_to_caller(playlist):
+                    continue
+                if playlist_id in indexed_playlists:
+                    continue  # indexed, and the track is not in it: a plain no
+                if not await self._track_playlists_may_fetch_live(playlist, token):
+                    continue
+                if await self._live_playlist_contains(playlist, track_ids):
+                    found_ids.add(playlist_id)
+        finally:
+            self._track_playlists_budget.pop(token, None)
+        return [visible[pid] for pid in sorted(found_ids) if pid in visible]
+
+    async def _track_playlists_may_fetch_live(self, playlist: Playlist, token: str) -> bool:
+        """
+        Return whether a live walk of this playlist is allowed by budget and throttle.
+
+        :param playlist: The library playlist under consideration.
+        :param token: Budget key of the running lookup.
+        """
+        instance = self._playlist_live_instance(playlist)
+        if instance is None:
+            # Music Assistant composes this playlist itself: no provider quota at stake,
+            # so the bounded live budget does not apply to walking it
+            return True
+        until = self._track_playlists_cooldown.get(instance)
+        if until is not None and time.monotonic() < until:
+            return False
+        budget = self._track_playlists_budget.get(token, 0)
+        if budget <= 0:
+            return False
+        self._track_playlists_budget[token] = budget - 1
+        return True
+
+    def _playlist_live_instance(self, playlist: Playlist) -> str | None:
+        """
+        Return the provider instance a live walk of this playlist would fetch from.
+
+        :param playlist: The library playlist under consideration.
+        """
+        provider_id, _ = self._select_provider_id(playlist)
+        provider = self.mass.get_provider(provider_id, return_unavailable=True)
+        if provider is None or provider.type == ProviderType.PLUGIN or provider.domain == "builtin":
+            return None  # composed locally: always walkable without a provider call
+        return provider.instance_id
+
+    async def _live_playlist_contains(self, playlist: Playlist, track_ids: set[str]) -> bool:
+        """
+        Walk one playlist live, indexing what it holds, and report the match.
+
+        :param playlist: The library playlist to walk.
+        :param track_ids: Item ids (library and provider) that count as the track.
+        """
+        walked: list[PlaylistPlayableItem] = []
+        try:
+            async for item in self.iter_tracks(
+                str(playlist.item_id), "library", allow_dynamic_tracks=False
+            ):
+                walked.append(item)
+                if item.item_id in track_ids or (
+                    item.provider_mappings
+                    and {m.item_id for m in item.provider_mappings} & track_ids
                 ):
-                    if item.item_id in track_ids or (
-                        item.provider_mappings
-                        and {m.item_id for m in item.provider_mappings} & track_ids
-                    ):
-                        found.append(playlist)
-                        break
-            except Exception as err:  # noqa: BLE001 - one bad playlist must not fail the lookup
-                self.logger.warning(
-                    "Unable to list items of playlist %s while resolving track %s: %s",
-                    playlist.item_id,
-                    track_item_id,
-                    err,
+                    await self._index_playlist_membership(playlist, walked)
+                    return True
+        except Exception as err:  # noqa: BLE001 - one bad playlist must not fail the lookup
+            instance = self._playlist_live_instance(playlist)
+            if instance is not None and is_rate_limit_error(err):
+                self._track_playlists_cooldown[instance] = (
+                    time.monotonic() + _TRACK_PLAYLISTS_COOLDOWN
                 )
+            self.logger.warning(
+                "Unable to list items of playlist %s while resolving a track: %s",
+                playlist.item_id,
+                err,
+            )
+            return False
+        await self._index_playlist_membership(playlist, walked)
+        return False
+
+    async def _index_playlist_membership(
+        self, playlist: Playlist, items: Sequence[PlaylistPlayableItem] | None
+    ) -> None:
+        """
+        Replace a playlist's rows in the membership index with what it currently holds.
+
+        Filling from an already-assembled listing costs no provider calls; filling without
+        one (``items`` is None) reuses the listing just kept for this playlist, and keeps
+        the previous rows standing when there is none rather than indexing a partial
+        playlist or spending a live fetch on bookkeeping.
+
+        :param playlist: The library playlist whose membership to index.
+        :param items: Its items as just listed, or None to reuse the kept listing.
+        """
+        try:
+            playlist_id = int(playlist.item_id)
+        except TypeError, ValueError:
+            return
+        if items is None:
+            # per-playlist cache only first: never force a refresh for an index fill,
+            # and when even the cache has nothing, walking live here would spend the
+            # very provider calls the index exists to avoid -- keep the old rows until
+            # a real listing of this playlist fills the index
+            items = await self._kept_tracks(str(playlist.item_id), "library")
+            if items is None:
+                return
+        rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in items:
+            mappings = list(item.provider_mappings or ())
+            if not item.item_id:
                 continue
-        return found
+            library_id: int | None = None
+            try:
+                if item.provider == "library":
+                    library_id = int(item.item_id)
+            except TypeError, ValueError:
+                library_id = None
+            if not mappings:
+                mappings = [
+                    ProviderMapping(
+                        item_id=str(item.item_id),
+                        provider_domain="library",
+                        provider_instance="library",
+                    )
+                ]
+            for mapping in mappings:
+                if not mapping.item_id or not mapping.provider_instance:
+                    continue
+                rows_by_key[(mapping.provider_instance, str(mapping.item_id))] = {
+                    "playlist_id": playlist_id,
+                    "provider_instance": mapping.provider_instance,
+                    "provider_item_id": str(mapping.item_id),
+                    "library_item_id": library_id,
+                }
+        rows = list(rows_by_key.values())
+        db = self.mass.music.database
+        try:
+            await db.execute_write(
+                f"DELETE FROM {DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP} WHERE playlist_id = :playlist_id",
+                {"playlist_id": playlist_id},
+            )
+            for batch in batched(rows, _MEMBERSHIP_INDEX_BATCH_SIZE, strict=False):
+                await db.upsert_many(DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP, list(batch))
+        except Exception as err:  # noqa: BLE001 - an index fill must never fail the caller
+            self.logger.warning(
+                "Unable to store membership of playlist %s: %s", playlist.item_id, err
+            )
 
     async def get(
         self,
@@ -2072,6 +2254,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         listing = await self._list_provider_playlist(
             item_id, provider_instance_id, force_refresh, strict_provider_instance
         )
+        if library_item is not None and listing.complete:
+            # every listing of a library playlist refreshes its membership index, so a
+            # track's playlists are answered from the library, never by fetching live
+            await self._index_playlist_membership(library_item, listing.items)
         if library_item is not None or not listing.complete:
             return listing
         # whether a playlist outside the library is dynamic shows in its details only
@@ -2809,6 +2995,10 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # server-side bookkeeping after an item change, so it bypasses the edit rights that
         # a full update of the record needs
         playlist.metadata.last_refresh = None
+        # the membership changed (or may have), so the index rows go with the listings
+        await self.mass.music.database.delete(
+            DB_TABLE_PLAYLIST_TRACK_MEMBERSHIP, {"playlist_id": int(playlist.item_id)}
+        )
         await self.mass.music.database.update(
             self.db_table,
             {"item_id": int(playlist.item_id)},

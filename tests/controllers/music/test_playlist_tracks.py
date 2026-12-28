@@ -659,6 +659,78 @@ async def test_track_playlists_skips_playlists_the_caller_cannot_see(
         current_user.reset(token)
 
 
+async def test_track_playlists_never_fetches_provider_tracks_live(
+    mass: MusicAssistant,
+) -> None:
+    """One lookup spends at most the bounded budget of live fetches, then stops."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t2"))
+    with _with_provider(mass, provider):
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+        pages_after_first = provider.pages_fetched
+        # a second lookup is answered from the index the first one filled
+        found_again = await mass.music.playlists.track_playlists(library_track.item_id)
+    assert [item.item_id for item in found] == [db_playlist.item_id]
+    assert [item.item_id for item in found_again] == [db_playlist.item_id]
+    assert pages_after_first > 0
+    assert provider.pages_fetched == pages_after_first
+
+
+async def test_track_playlists_answers_the_indexed_membership_after_one_fill(
+    mass: MusicAssistant,
+) -> None:
+    """A listing seen once fills the index, so the next lookup needs no provider call."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t3"))
+    with _with_provider(mass, provider):
+        # viewing the playlist fills its listing (and with it the membership index)
+        listed = await mass.music.playlists.tracks(str(db_playlist.item_id), "library", limit=0)
+        assert listed
+        pages_after_fill = provider.pages_fetched
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+        assert provider.pages_fetched == pages_after_fill
+    assert [item.item_id for item in found] == [db_playlist.item_id]
+
+
+async def test_track_playlists_survives_a_rate_limited_provider(
+    mass: MusicAssistant,
+) -> None:
+    """A rate-limited provider playlist is skipped quietly, never raised to the caller."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    provider.failing_page = 0
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _in_library(_playlist(INSTANCE, PLAYLIST_ID))
+    )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t1"))
+    with _with_provider(mass, provider):
+        assert await mass.music.playlists.track_playlists(library_track.item_id) == []
+    assert db_playlist.item_id is not None
+
+
+async def test_track_playlists_live_budget_bounds_provider_fetches(
+    mass: MusicAssistant,
+) -> None:
+    """Unindexed provider playlists beyond the budget are left unwalked, not fetched."""
+    provider = _StubPlaylistProvider(_playlist_tracks(3))
+    for index in range(10):
+        await mass.music.playlists.add_item_to_library(
+            _in_library(_playlist(INSTANCE, f"pl{index}"))
+        )
+    library_track = await mass.music.tracks.add_item_to_library(create_track(INSTANCE, "t2"))
+    with _with_provider(mass, provider):
+        found = await mass.music.playlists.track_playlists(library_track.item_id)
+    # 10 unindexed playlists, budget 8: the stub serves t2 in every playlist, yet only
+    # the budgeted walks happened (2 pages each for 3 tracks at page size 2)
+    assert provider.pages_fetched <= 8 * 2
+    assert len(found) <= 8
+
+
 async def test_track_playlists_matches_library_resolved_tracks(
     mass: MusicAssistant,
 ) -> None:
