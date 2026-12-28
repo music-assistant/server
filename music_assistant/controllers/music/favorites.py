@@ -19,6 +19,7 @@ import builtins
 import time
 from typing import TYPE_CHECKING
 
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import MediaItem
 
@@ -343,18 +344,23 @@ class FavoritesStore:
             )
         await self.release_user(PENDING_USER_ID)
 
-    async def user_ids_of_source(self, provider_instance_id: str) -> list[str]:
+    async def user_ids_of_source(
+        self, provider_instance_id: str, people_only: bool = False
+    ) -> list[str]:
         """
         Return the users whose likes and dislikes a music source holds.
 
         That is the owner of the source, or every user it serves when it has no owner.
 
         :param provider_instance_id: The music source.
+        :param people_only: Leave out service users, such as the Home Assistant system user.
         """
         access = source_access(self.mass, provider_instance_id)
         if access and access.owner:
             return [access.owner]
         users = await self._recent_users()
+        if people_only:
+            users = [user for user in users if user.role != UserRole.SERVICE]
         return [user.user_id for user in users if _holds_favorites_for(access, user)]
 
     async def _recent_users(self) -> list[User]:
