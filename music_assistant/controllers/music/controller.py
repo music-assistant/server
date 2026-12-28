@@ -1802,14 +1802,12 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             # get_item serves a builtin track or radio as is, also when the library holds it
             full_item = library_item
-        added_to_library = False
         if full_item.provider != "library":
             if favorite is None:
                 # nothing to clear on an item that is not in the library
                 return
             if favorite:
                 full_item = await self.add_item_to_library(full_item)
-                added_to_library = True
             else:
                 # a dislike needs a library row to hang on, but the item is not in the
                 # user's library on any source: no library write to a provider, and the
@@ -1826,7 +1824,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # a row that only ever held a dislike, or that another member holds in their
             # library, joins the user's own library for real on a like
             full_item = await self.add_item_to_library(full_item)
-            added_to_library = True
         # set favorite in library db
         await ctrl.set_favorite(full_item.item_id, favorite, await self.acting_user_ids())
         # forward to the music sources this user may write to, never to somebody else's
@@ -1838,9 +1835,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 full_item.media_type == MediaType.TRACK
                 and await provider.library_tracks_are_user_likes()
             ):
-                self._write_library_like(
-                    provider, prov_mapping, full_item, favorite, added_to_library
-                )
+                self._write_library_like(provider, prov_mapping, full_item, favorite)
                 continue
             if not self.library_favorites_edit_supported(provider, full_item.media_type):
                 continue
@@ -3412,7 +3407,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         mapping: ProviderMapping,
         track: MediaItemType,
         favorite: bool | None,
-        added_to_library: bool,
     ) -> None:
         """
         Add a liked track to the library of a service whose library tracks are its likes.
@@ -3425,8 +3419,6 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param mapping: The track's provider mapping on that source.
         :param track: The library track.
         :param favorite: The user's new state on the track.
-        :param added_to_library: Whether the like just added the track to the library, which
-            also added it to the library of the service.
         """
         if not (
             self.library_edit_supported(provider, MediaType.TRACK)
@@ -3437,11 +3429,9 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if not favorite:
             self.mass.create_task(self._remove_library_like(provider, mapping, library_track_id))
             return
-        prov_item: MediaItemType | None = None
-        if not added_to_library:
-            prov_item = deepcopy(track)
-            prov_item.provider = mapping.provider_instance
-            prov_item.item_id = mapping.item_id
+        prov_item = deepcopy(track)
+        prov_item.provider = mapping.provider_instance
+        prov_item.item_id = mapping.item_id
         self.mass.create_task(
             self._add_library_like(provider, mapping, library_track_id, prov_item)
         )
@@ -3451,7 +3441,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         provider: MusicProvider,
         mapping: ProviderMapping,
         library_track_id: int,
-        prov_item: MediaItemType | None,
+        prov_item: MediaItemType,
     ) -> None:
         """
         Add a track to the library of a service whose library tracks are its likes.
@@ -3459,10 +3449,10 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         :param provider: The music source to write to.
         :param mapping: The track's provider mapping on that source.
         :param library_track_id: Library (database) id of the track.
-        :param prov_item: The track to add, None when adding it to the library already sent it.
+        :param prov_item: The track to add, as an item of that source.
         """
         async with self._library_like_locks[provider.instance_id]:
-            if prov_item is None or await provider.library_add(prov_item):
+            if await provider.library_add(prov_item):
                 await provider.list_library_track(library_track_id, mapping.item_id)
 
     async def _remove_library_like(

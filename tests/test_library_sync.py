@@ -1677,6 +1677,8 @@ class LikesLibraryProvider(FakeMusicProvider):
     likes = True
     # the like the source itself reports on each library track, as Deezer does
     reported_favorite: bool | None = None
+    # whether the service confirms a library add
+    adds_confirmed = True
 
     @property
     def library_tracks_are_likes(self) -> bool:
@@ -1690,8 +1692,8 @@ class LikesLibraryProvider(FakeMusicProvider):
             yield track
 
     async def library_add(self, item: MediaItemType) -> bool:
-        """Add a track to the library, which the service confirms."""
-        return True
+        """Add a track to the library, confirmed by the service unless told otherwise."""
+        return self.adds_confirmed
 
     async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
         """Remove a track from the library, which the service confirms."""
@@ -2169,3 +2171,21 @@ async def test_a_like_taken_back_before_the_next_sync_leaves_the_library(
 
     assert listings[MediaType.TRACK.value] == db_ids[:3]
     assert (await _source_mapping(likes_music, library_track_id)).in_library is False
+
+
+async def test_a_like_the_service_does_not_take_leaves_the_listing_alone(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A like on a track new to the library whose add the service fails is not listed."""
+    db_ids = await _first_sync(likes_music, likes_provider, monkeypatch)
+    listings = _listed_before(likes_music.mass, monkeypatch, set(db_ids[:3]))
+    tasks = _act_as_owner(likes_music, likes_provider, monkeypatch)
+    likes_provider.adds_confirmed = False
+
+    await likes_music.set_item_favorite(await likes_provider.get_track("0_0_9"), True)
+    await _run_tasks(tasks)
+
+    assert await likes_music.tracks.get_library_item_by_prov_id("0_0_9", LIKES_SOURCE)
+    assert listings[MediaType.TRACK.value] == db_ids[:3]

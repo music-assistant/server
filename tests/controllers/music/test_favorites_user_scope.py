@@ -710,10 +710,15 @@ async def test_another_members_library_of_likes_is_never_written_to(
 
 
 @pytest.mark.parametrize("outside_the_library", ["provider_track", "disliked_row"])
-async def test_a_like_on_a_track_outside_the_library_adds_it_once(
+async def test_a_like_on_a_track_outside_the_library_stores_it_once(
     monkeypatch: pytest.MonkeyPatch, outside_the_library: str
 ) -> None:
-    """The library add that a like on a new track makes is the only write to that library."""
+    """
+    A like on a track outside the library stores one library row.
+
+    The service gets the add of the library and the confirmed one of the like, which is the
+    same add twice.
+    """
     _as_user(monkeypatch, _user())
     controller, ctrl = _likes_controller()
     liked: Track
@@ -737,8 +742,8 @@ async def test_a_like_on_a_track_outside_the_library_adds_it_once(
     await _run_tasks(controller)
 
     seen = controller.providers_seen  # type: ignore[attr-defined]
-    assert seen[MINE].library_add.await_count == 1
-    # the add sent by adding the track to the library puts it in the listing as well
+    ctrl.add_item_to_library.assert_awaited_once()
+    assert seen[MINE].library_add.await_count == 2
     seen[MINE].list_library_track.assert_awaited_once_with(42, "mine-42")
     seen[MINE].set_favorite.assert_not_called()
     ctrl.set_favorite.assert_awaited_once_with("42", True, [ME])
