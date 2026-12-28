@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import EventType, MediaType
@@ -13,6 +13,7 @@ from music_assistant_models.media_items import Genre
 from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+    DB_TABLE_PROVIDER_MAPPINGS,
 )
 from music_assistant.controllers.music.media.genres import GenreController
 from music_assistant.mass import MusicAssistant
@@ -50,6 +51,15 @@ async def _mapped_genre_ids(mass: MusicAssistant, media_type: str, media_id: int
         limit=0,
     )
     return {int(row["genre_id"]) for row in rows}
+
+
+async def _remove_from_library(mass: MusicAssistant, media_type: str, media_id: int) -> None:
+    """Keep the item's row but take it out of the library."""
+    await mass.music.database.update(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {"media_type": media_type, "item_id": media_id},
+        {"in_library": 0},
+    )
 
 
 class TestGenreSources:
@@ -148,7 +158,7 @@ class TestTags:
         assert by_tag["tgxignored"].genres == []
         assert by_tag["tgxnew"].status == "unresolved"
         assert page.items[0].tag == "TgxMapped"
-        assert set(mapped.to_dict()) == {"tag", "count", "counts", "genres", "status"}
+        assert set(mapped.to_dict()) == {"tag", "count", "counts", "genres", "status", "excluded"}
         assert set(mapped.genres[0].to_dict()) == {"genre_id", "name", "translation_key", "via"}
 
     async def test_cached_until_scan_finishes(
@@ -241,6 +251,148 @@ class TestTags:
         assert page.to_dict()["unused_aliases"] == ["Tgf-Unused"]
         assert unfiltered.unused_aliases == []
         assert unfiltered.total == 4
+
+    async def test_counts_only_library_items(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Items outside the library are not counted and their tags are not carried."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TglGenre"))
+        await genre_ctrl.add_alias(genre.item_id, "TglOnlyOutside")
+        track = await _add_test_track(mass, "Tgl Track")
+        album = await _add_test_album(mass, "Tgl Album")
+        await _set_track_genres(mass, int(track.item_id), ["TglGenre"])
+        await _set_album_genres(mass, int(album.item_id), ["TglGenre", "TglOnlyOutside"])
+        await _remove_from_library(mass, "album", int(album.item_id))
+
+        page = await genre_ctrl.get_tags(genre_id=int(genre.item_id))
+
+        assert [(e.tag, e.count, e.counts.album) for e in page.items] == [("TglGenre", 1, 0)]
+        assert page.unused_aliases == ["TglOnlyOutside"]
+        assert await genre_ctrl._get_tag_spellings("tglonlyoutside") == ["TglOnlyOutside"]
+
+    async def test_excluded_items_are_counted_apart(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Excluded items leave the counts of that genre only, unless also linked."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TqeGenre"))
+        await genre_ctrl.add_alias(genre.item_id, "TqeAlias")
+        kept = await _add_test_track(mass, "Tqe Kept")
+        excluded = await _add_test_track(mass, "Tqe Excluded")
+        linked = await _add_test_track(mass, "Tqe Linked")
+        for item in (kept, excluded, linked):
+            await _set_track_genres(mass, int(item.item_id), ["TqeGenre"])
+        album = await _add_test_album(mass, "Tqe Album")
+        await _set_album_genres(mass, int(album.item_id), ["TqeAlias"])
+        await genre_ctrl.add_media_mapping(genre.item_id, MediaType.TRACK, linked.item_id)
+        # a manual link with a stale exclusion, as existing installs can hold
+        for media_type, item_id in (
+            ("track", excluded.item_id),
+            ("track", linked.item_id),
+            ("album", album.item_id),
+        ):
+            await mass.music.database.insert(
+                DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
+                {
+                    "genre_id": int(genre.item_id),
+                    "media_id": int(item_id),
+                    "media_type": media_type,
+                },
+            )
+
+        page = await genre_ctrl.get_tags(genre_id=int(genre.item_id))
+        unfiltered = await genre_ctrl.get_tags(search="tqe")
+
+        assert page.total == 2
+        assert [(e.tag, e.count, e.excluded.to_dict()) for e in page.items] == [
+            ("TqeGenre", 2, {"track": 1, "album": 0, "artist": 0}),
+            ("TqeAlias", 0, {"track": 0, "album": 1, "artist": 0}),
+        ]
+        assert page.unused_aliases == []
+        assert [(e.count, e.excluded.track) for e in unfiltered.items] == [(3, 0), (1, 0)]
+
+    async def test_inherited_items(self, mass: MusicAssistant, genre_ctrl: GenreController) -> None:
+        """Library items mapped by propagation are counted for the genre."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("TghGenre"))
+        album = await _add_test_album(mass, "Tgh Album")
+        outside = await _add_test_album(mass, "Tgh Outside")
+        for item in (album, outside):
+            await mass.music.database.insert(
+                DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+                {
+                    "genre_id": int(genre.item_id),
+                    "media_id": int(item.item_id),
+                    "media_type": "album",
+                    "is_derived": 1,
+                },
+            )
+        await _remove_from_library(mass, "album", int(outside.item_id))
+
+        page = await genre_ctrl.get_tags(genre_id=int(genre.item_id))
+
+        assert page.to_dict()["inherited"] == {"track": 0, "album": 1, "artist": 0}
+        assert (await genre_ctrl.get_tags()).inherited.album == 0
+
+
+class TestManualMappings:
+    """Tests for the manual mapping and exclusion commands."""
+
+    async def test_link_lifts_exclusion(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """A manual link removes the exclusion of the same pair."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("MmLinkGenre"))
+        track = await _add_test_track(mass, "Mm Link Track")
+        await genre_ctrl.exclude_genre_from_media_item(
+            genre.item_id, MediaType.TRACK, track.item_id
+        )
+
+        await genre_ctrl.add_media_mapping(genre.item_id, MediaType.TRACK, track.item_id)
+
+        assert not await mass.music.database.get_row(
+            DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION, {"genre_id": int(genre.item_id)}
+        )
+        assert await _mapped_genre_ids(mass, "track", int(track.item_id)) == {int(genre.item_id)}
+
+    async def test_each_write_signals_the_genre_once(
+        self, mass: MusicAssistant, genre_ctrl: GenreController, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every command signals one update of the genre, also when removal excludes."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("MmSignalGenre"))
+        album = await _add_test_album(mass, "Mm Signal Album")
+        args = (genre.item_id, MediaType.ALBUM, album.item_id)
+        signal = MagicMock()
+        monkeypatch.setattr(mass, "signal_event", signal)
+
+        async def _derive() -> None:
+            await mass.music.database.insert(
+                DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+                {
+                    "genre_id": int(genre.item_id),
+                    "media_id": int(album.item_id),
+                    "media_type": "album",
+                    "is_derived": 1,
+                },
+                allow_replace=True,
+            )
+
+        for command in (
+            genre_ctrl.add_media_mapping,
+            genre_ctrl.remove_media_mapping,
+            genre_ctrl.exclude_genre_from_media_item,
+            genre_ctrl.remove_genre_exclusion,
+            # removing a derived mapping goes through the exclusion
+            genre_ctrl.remove_media_mapping,
+        ):
+            if signal.call_count == 4:
+                await _derive()
+            await command(*args)
+            event, uri, data = signal.call_args.args
+            assert (event, uri, data.item_id) == (
+                EventType.MEDIA_ITEM_UPDATED,
+                genre.uri,
+                genre.item_id,
+            )
+        assert signal.call_count == 5
 
 
 class TestMapTag:

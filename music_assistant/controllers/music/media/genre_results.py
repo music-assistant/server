@@ -70,6 +70,8 @@ class TagEntry(DataClassDictMixin):
     counts: MediaTypeCounts
     genres: list[TagGenre]
     status: TagStatus
+    # items carrying the tag that are excluded from the requested genre, not part of the counts
+    excluded: MediaTypeCounts = field(default_factory=MediaTypeCounts)
 
 
 @dataclass
@@ -79,6 +81,8 @@ class TagPage(DataClassDictMixin):
     items: list[TagEntry]
     total: int
     unused_aliases: list[str] = field(default_factory=list)
+    # items in the requested genre through propagation from their tracks, not through a tag
+    inherited: MediaTypeCounts = field(default_factory=MediaTypeCounts)
 
 
 @dataclass
