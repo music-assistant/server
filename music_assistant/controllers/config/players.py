@@ -54,6 +54,7 @@ from music_assistant.constants import (
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_SMOOTH_VOLUME,
     CONF_ENTRY_STEREO_SOURCES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
@@ -1564,6 +1565,17 @@ class PlayerConfigMixin:
             if any(control.id == player.power_control for control in power_controls)
             else []
         )
+        # only a protocol that can control the volume of the player glides it
+        smooth_volume_entries = (
+            [CONF_ENTRY_SMOOTH_VOLUME]
+            if any(
+                {PlayerFeature.VOLUME_SET, PlayerFeature.SMOOTH_VOLUME}
+                <= protocol.supported_features
+                for protocol in (player.own_protocol, *player.audio_protocols)
+                if protocol is not None
+            )
+            else []
+        )
         # return final config entries for all options
         return [
             power_entry,
@@ -1595,6 +1607,7 @@ class PlayerConfigMixin:
             # Volume limit entries
             CONF_ENTRY_MIN_VOLUME,
             CONF_ENTRY_MAX_VOLUME,
+            *smooth_volume_entries,
             # auto-play on power on — only meaningful for individual players.
             # For group players, power on/off is purely a "capture members"
             # toggle (Fake control) and auto-starting playback there causes

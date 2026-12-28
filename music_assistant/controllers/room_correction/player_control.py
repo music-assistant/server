@@ -481,7 +481,7 @@ class PlayerControl(SessionBase):
             # read after the unmute, as a mute that parks the player at volume 0 hides its volume
             self._user_volume = player.state.volume_level if player else None
             self._volume_changed = True
-        await self.mass.players.cmd_volume_set(self.player_id, volume)
+        await self.mass.players.set_volume_instantly(self.player_id, volume)
 
     async def _end_measuring(self, resume_music: bool = True) -> None:
         """
@@ -497,7 +497,7 @@ class PlayerControl(SessionBase):
             await self._wait_stopped()
         players = self.mass.players
         if self._volume_changed and self._user_volume is not None and not self._playback_taken:
-            await self._give_back(players.cmd_volume_set(self.player_id, self._user_volume))
+            await self._give_back(players.set_volume_instantly(self.player_id, self._user_volume))
         # after the volume, which a mute that parks the player at volume 0 hides behind
         if self._unmuted and not self._playback_taken:
             await self._give_back(players.cmd_volume_mute(self.player_id, True))

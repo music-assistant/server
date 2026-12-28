@@ -15,6 +15,7 @@ from music_assistant_models.enums import PlayerFeature
 import music_assistant.providers.sendspin.player as player_module
 from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.providers.sendspin.constants import BRIDGE_PREFIX
 from music_assistant.providers.sendspin.player import SendspinBasePlayer, SendspinPlayer
 
 if TYPE_CHECKING:
@@ -47,13 +48,17 @@ def player_role(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 def _player(
-    commands: list[PlayerCommand] | None, *, allows_legacy_clients: bool = True
+    commands: list[PlayerCommand] | None,
+    *,
+    allows_legacy_clients: bool = True,
+    protocol_id: str = "p1",
 ) -> SendspinPlayer:
     """
     Create a player whose hello lists ``commands``, or none for a current client.
 
     :param commands: The commands the hello lists.
     :param allows_legacy_clients: The server accepts clients that are not spec-compliant.
+    :param protocol_id: The id of the client.
     """
     support = ClientHelloPlayerSupport(
         supported_formats=[
@@ -76,7 +81,7 @@ def _player(
             ),
         ),
     )
-    player = SendspinPlayer(provider, "p1")
+    player = SendspinPlayer(provider, protocol_id)
     player.update_state = Mock()  # type: ignore[method-assign,misc]
     return player
 
@@ -141,6 +146,24 @@ def test_the_legacy_clients_switch_decides_the_playback_methods(
 
     assert player.playback_methods == methods
     assert player.default_playback_method is default
+
+
+@pytest.mark.usefixtures("player_role")
+@pytest.mark.parametrize(
+    ("allows_legacy_clients", "protocol_id", "glides"),
+    [
+        pytest.param(False, "p1", True, id="a client"),
+        pytest.param(True, "p1", False, id="legacy clients allowed"),
+        pytest.param(False, f"{BRIDGE_PREFIX}aabbccddeeff", False, id="a bridge"),
+    ],
+)
+def test_only_a_client_on_a_server_for_compliant_clients_glides_its_volume(
+    allows_legacy_clients: bool, protocol_id: str, glides: bool
+) -> None:
+    """Smooth volume transitions are offered where each volume command is applied on arrival."""
+    player = _player(None, allows_legacy_clients=allows_legacy_clients, protocol_id=protocol_id)
+
+    assert (PlayerFeature.SMOOTH_VOLUME in player.supported_features) is glides
 
 
 @pytest.mark.usefixtures("player_role")

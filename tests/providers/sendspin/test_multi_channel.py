@@ -43,6 +43,7 @@ from music_assistant_models.enums import (
     IdentifierType,
     MediaType,
     PlaybackState,
+    PlayerFeature,
     PlayerType,
     ProtocolRole,
     ProviderType,
@@ -65,9 +66,11 @@ from music_assistant.constants import (
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
+    CONF_SMOOTH_VOLUME,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
 )
+from music_assistant.controllers.players.volume_glide import glide_steps
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_provider import PlayerProvider
 from music_assistant.providers.sendspin import multi_channel
@@ -1214,6 +1217,35 @@ async def test_a_late_report_of_a_level_the_set_sent_changes_nothing(
     await asyncio.sleep(0.1)
     assert (left.volume_commands, right.volume_commands) == ([50, 60], [50, 60])
     assert mass.players.get_player(player.player_id).volume_level == 60  # type: ignore[union-attr]
+
+
+async def test_a_set_glides_its_volume_on_every_speaker(mass: MusicAssistant) -> None:
+    """
+    Each step of a smooth volume transition of a set reaches every speaker, once.
+
+    The set shows the level it glides to, while its speakers report the steps.
+    """
+    sendspin = _sendspin(mass)
+    # a server for spec-compliant clients only, whose clients take smooth volume transitions
+    sendspin.server_api._allow_noncompliant_clients = False
+    player, left, right = await _compose(mass, sendspin)
+    set_protocol = _set_of(sendspin, player)
+    assert set_protocol.supports_feature(PlayerFeature.SMOOTH_VOLUME)
+    mass.config.set_player_value(player.player_id, CONF_SMOOTH_VOLUME, True)
+    set_protocol._attr_playback_state = PlaybackState.PLAYING
+    set_protocol.update_state()
+    left.volume_commands.clear()
+    right.volume_commands.clear()
+
+    await mass.players.cmd_volume_set(player.player_id, 70)
+    assert mass.players.get_player(player.player_id).volume_level == 70  # type: ignore[union-attr]
+    await asyncio.sleep(0.2)
+    assert mass.players.get_player(player.player_id).volume_level == 70  # type: ignore[union-attr]
+    await asyncio.sleep(1)
+
+    levels = [level for _, level in glide_steps(30, 70)]
+    assert (left.volume_commands, right.volume_commands) == (levels, levels)
+    assert mass.players.get_player(player.player_id).volume_level == 70  # type: ignore[union-attr]
 
 
 async def test_a_channel_set_on_a_speaker_swaps_with_the_speaker_that_had_it(

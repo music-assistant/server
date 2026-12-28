@@ -576,7 +576,9 @@ class CalibrationSession:
             return
         try:
             if method == SilenceMethod.VOLUME and snapshot.volume_level is not None:
-                await self.mass.players.cmd_volume_set(player.player_id, snapshot.volume_level)
+                await self.mass.players.set_volume_instantly(
+                    player.player_id, snapshot.volume_level
+                )
             elif method == SilenceMethod.MUTE:
                 await self.mass.players.cmd_volume_mute(player.player_id, snapshot.volume_muted)
         except BaseException:
@@ -688,7 +690,7 @@ class CalibrationSession:
             if method == SilenceMethod.MUTE:
                 await self.mass.players.cmd_volume_mute(player_id, True)
             else:
-                await self.mass.players.cmd_volume_set(player_id, 0)
+                await self.mass.players.set_volume_instantly(player_id, 0)
         except Exception as err:  # noqa: BLE001
             # deliberately broad: the caller decides what a member that is not
             # silenced means. CancelledError still propagates.

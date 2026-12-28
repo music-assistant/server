@@ -292,6 +292,8 @@
   "common.config_entries.scrobble_users.description": "Only register scrobbles for the selected users. Leave empty to scrobble for all users.",
   "common.config_entries.scrobble_users.label": "Scrobble for users",
   "common.config_entries.setup_content_type.label": "What do you want to add?",
+  "common.config_entries.smooth_volume.description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it.",
+  "common.config_entries.smooth_volume.label": "Smooth volume transitions",
   "common.config_entries.stereo_sources.description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over all speakers. Both sound about as loud as Off, with similar bass: the deep bass stays on the front speakers, or comes from the subwoofer when \"Bass management\" is on. Without \"Bass management\" the subwoofer (LFE) channel stays silent with stereo music. Music that plays in 5.1 or 7.1 is not changed by this setting.",
   "common.config_entries.stereo_sources.label": "Stereo upmix",
   "common.config_entries.stereo_sources.options.all_speakers": "All channel stereo",
