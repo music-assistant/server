@@ -130,9 +130,16 @@ async def test_non_hi_res_model_plays_every_codec_in_16_bit() -> None:
     assert all(playable.bit_depths == (16,) for playable in player.playable_formats)
 
 
-def test_a_beam_gen_2_plays_5_1_in_dolby_digital_plus_only() -> None:
-    """A tested soundbar lists six channels in that codec, and in nothing else."""
-    player = _make_player("Beam", model_id="S31")
+@pytest.mark.parametrize(
+    ("model", "model_id"),
+    [("Beam", "S31"), ("Arc", None), ("Arc SL", None), ("Arc Ultra", None), ("Beam Ultra", None)],
+    ids=["beam gen 2", "arc", "arc sl", "arc ultra", "beam ultra"],
+)
+def test_a_soundbar_with_dolby_digital_plus_plays_5_1_in_that_codec_only(
+    model: str, model_id: str | None
+) -> None:
+    """Such a soundbar lists six channels in that codec, and in nothing else."""
+    player = _make_player(model, model_id=model_id)
 
     six_channel_formats = [x for x in player.playable_formats if 6 in x.channels]
     assert six_channel_formats == [
@@ -145,10 +152,16 @@ def test_a_beam_gen_2_plays_5_1_in_dolby_digital_plus_only() -> None:
 
 @pytest.mark.parametrize(
     ("model", "model_id"),
-    [("Beam", "S14"), ("Beam", None), (HI_RES_MODEL, "S41"), (NON_HI_RES_MODEL, None)],
-    ids=["beam gen 1", "beam without a model number", "era 300", "connect:amp"],
+    [
+        ("Beam", "S14"),
+        ("Beam", None),
+        ("Ray", None),
+        (HI_RES_MODEL, "S41"),
+        (NON_HI_RES_MODEL, None),
+    ],
+    ids=["beam gen 1", "beam without a model number", "ray", "era 300", "connect:amp"],
 )
-def test_a_speaker_that_is_not_tested_with_5_1_stays_stereo(
+def test_a_speaker_that_is_not_listed_for_5_1_stays_stereo(
     model: str, model_id: str | None
 ) -> None:
     """A speaker that is not known to play 5.1 lists no codec with more than two channels."""
