@@ -36,7 +36,7 @@
     },
     "user": {
       "title": "Connect your Deezer account",
-      "description": "You need a paid Deezer plan.\n\n1. Sign in at [deezer.com](https://www.deezer.com/login).\n\n2. In the same browser, open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null). It shows a short text with your ARL token, the key to your account. Do not share it.\n\n3. Copy all of the text and paste it below.\n\nIf the page does not work, copy the value of the cookie `arl` of `www.deezer.com` from the developer tools of your browser instead."
+      "description": "Sign in at [deezer.com](https://www.deezer.com/login), then open [this Deezer page](https://www.deezer.com/ajax/gw-light.php?method=user.getArl&input=3&api_version=1.0&api_token=null) in the same browser. Copy its text and paste it below."
     }
   },
   "media": {
