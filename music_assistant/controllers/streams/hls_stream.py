@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from music_assistant.controllers.streams.mixed_track import MixedTrack
-    from music_assistant.controllers.streams.original_file import OriginalFile
+    from music_assistant.controllers.streams.passthrough import PassthroughFile
 
 # The codecs an HLS stream can have.
 HLS_CODECS: Final = (ContentType.FLAC, *DOLBY_DIGITAL_CODECS)
@@ -344,8 +344,8 @@ class HlsStream:
         self._segment_in_hand = realtime
         # the stream it is cut from, for a track that is mixed with its neighbours
         self.mix: MixedTrack | None = None
-        # the file it is copied from, for a track that plays untouched
-        self.original: OriginalFile | None = None
+        # the file it is copied from, for a track that is passed through
+        self.passthrough: PassthroughFile | None = None
         # whether the item after such a track was made ready
         self.next_item_prepared = False
         # the first listed segment past the end of the audio, once the audio ended before

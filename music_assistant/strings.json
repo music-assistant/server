@@ -233,9 +233,9 @@
         "upmix": "Surround upmix"
       }
     },
-    "play_original_formats": {
-      "label": "Play untouched",
-      "description": "Sends local music files in the selected formats to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
+    "passthrough_formats": {
+      "label": "Audio passthrough",
+      "description": "Passes local music files in the selected formats on to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
       "options": {
         "dolby_atmos": "Dolby Atmos"
       }
