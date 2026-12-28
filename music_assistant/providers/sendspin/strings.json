@@ -12,7 +12,7 @@
     },
     "smooth_transitions": {
       "label": "Smooth transitions",
-      "description": "Fade the music out when you pause, instead of cutting it off."
+      "description": "Fade the music out when you pause or skip, instead of cutting it off."
     },
     "playback_quality": {
       "disabled_reasons": {

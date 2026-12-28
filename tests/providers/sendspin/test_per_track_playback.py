@@ -687,6 +687,48 @@ def test_the_upcoming_item_is_the_one_after_the_item_playing_now() -> None:
     assert session.upcoming_item() is None
 
 
+@pytest.mark.parametrize(
+    ("items", "asked", "now_offset_us", "start_offset_us"),
+    [
+        pytest.param(["item-1", "item-1"], "item-1", 1_000_000, 0, id="repeat one, playing"),
+        pytest.param(
+            ["item-1", "item-1"], "item-1", 3_000_000, 3_000_000, id="repeat one, the next pass"
+        ),
+        pytest.param(["item-1", "item-2"], "item-2", 1_000_000, 3_000_000, id="sent ahead"),
+        pytest.param(["item-1", "item-2"], "item-1", 4_000_000, 0, id="ended, still shown"),
+        pytest.param(["item-1", "item-2"], "item-1", -100_000, 0, id="before any audio plays"),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 4_000_000, 5_000_000, id="skipped back to"
+        ),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 6_000_000, 5_000_000, id="played again"
+        ),
+        pytest.param(["item-1"], "item-2", 0, None, id="not in the session"),
+    ],
+)
+def test_an_item_starts_at_the_pass_that_plays_or_else_at_the_next_one(
+    items: list[str], asked: str, now_offset_us: int, start_offset_us: int | None
+) -> None:
+    """
+    An item that plays more than once starts at its pass that plays, or the one that plays next.
+
+    :param items: The queue items of the session, which start 0 s, 3 s and 5 s into its audio.
+    :param asked: The queue item whose start is asked for.
+    :param now_offset_us: When it is asked, from where the session audio starts.
+    :param start_offset_us: Where the start is, from where the session audio starts.
+    """
+    session = SendspinPlaybackSession(_player())
+    cast("Any", session)._timeline_start_us = _T0
+    offsets_us = (0, 3_000_000, 5_000_000)[: len(items)]
+    session._item_starts = [
+        (offset_us, _media(item)) for offset_us, item in zip(offsets_us, items, strict=True)
+    ]
+
+    start_us = session.item_start_us(asked, _T0 + now_offset_us)
+
+    assert start_us == (None if start_offset_us is None else _T0 + start_offset_us)
+
+
 def test_a_repeated_item_follows_its_own_pass_sent_ahead() -> None:
     """With repeat one, each pass sent ahead is followed by another until the repeat ends."""
     playing, sent_ahead = _media("item-1"), _media("item-1")

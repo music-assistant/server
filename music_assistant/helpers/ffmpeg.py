@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections import deque
@@ -85,6 +86,27 @@ _UPMIX_DELAY_SAMPLES: Final[int] = 2048
 # The least a placement starts ahead of a read that goes on inside audio that plays: a
 # window of the surround filter. The split has settled by then at every sample rate.
 _PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
+
+
+class DolbyDigitalCodec(NamedTuple):
+    """How a stream is encoded in a Dolby Digital codec."""
+
+    # the name of its ffmpeg encoder
+    encoder: str
+    # in kbit/s
+    bit_rate: int
+    frame_samples: int
+
+
+# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has the
+# highest bit rate that a frame of 1536 samples holds.
+DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
+    ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
+}
+# The dialogue level (dialnorm, in dB below full scale) a Dolby Digital stream is marked with. The
+# decoder of a speaker changes the volume to bring that level to -20 dB, so a stream marked at
+# -20 dB plays as loud as the same audio in another codec.
+_DOLBY_DIGITAL_DIALOGUE_LEVEL: Final[int] = -20
 
 
 class _SpeakerLayout(NamedTuple):
@@ -846,6 +868,38 @@ def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
     return speaker_layout.channels if speaker_layout else None
 
 
+def get_fold_scale(input_channels: int, output_channels: int) -> float:
+    """
+    Return the factor every channel is turned down by where FFmpeg folds audio.
+
+    That is the level a front channel keeps in the clip-safe fold to stereo or 5.1, and 1
+    where nothing is folded.
+
+    :param input_channels: Channel count of the audio.
+    :param output_channels: Channel count it is brought into: 2, 6 (5.1) or 8 (7.1).
+    """
+    if output_channels > 2:
+        # only the rear pair of 7.1 has no speaker of its own in 5.1
+        joined = 1 if input_channels > _SIDE_PAIR_CHANNELS >= output_channels else 0
+    else:
+        # the centre and one channel of each pair behind the front pair; the LFE is dropped
+        joined = max(input_channels - 1, 0) // 2
+    # each channel that joins another one does so at -3 dB
+    return 1 / (1 + math.sqrt(0.5) * joined)
+
+
+def get_stereo_mix_offset(channels: int) -> float:
+    """
+    Return the gain in dB that the fold of audio to its stereo mix gives every channel.
+
+    The loudness of the audio in its own layout plus this offset is taken as the loudness of
+    its stereo mix. It is 0 for mono and stereo.
+
+    :param channels: Channel count of the audio.
+    """
+    return round(20 * math.log10(get_fold_scale(channels, 2)), 2)
+
+
 def get_ffmpeg_layout_filter(
     layout: ChannelLayout, input_channels: int, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
 ) -> str | ComplexFilter | None:
@@ -1082,6 +1136,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "mp4",
             "-movflags",
             "+frag_keyframe+empty_moov+default_base_moof",
+        ]
+    elif output_format.content_type == ContentType.MP4 and (
+        dolby_digital := DOLBY_DIGITAL_CODECS.get(output_format.codec_type)
+    ):
+        # Dolby Digital in fragmented MP4, which the segments of an HLS stream are cut from. The
+        # caller gives the length of a fragment. The moov box describes the first frame, so it
+        # is written after it (delay_moov). The encoder starts 256 samples ahead of its audio:
+        # make_zero keeps that in the timeline and out of an edit list, as ffmpeg's own HLS
+        # muxer does, which is the form a Sonos soundbar is known to play
+        output_args += [
+            "-c:a",
+            dolby_digital.encoder,
+            "-b:a",
+            f"{dolby_digital.bit_rate}k",
+            "-dialnorm",
+            str(_DOLBY_DIGITAL_DIALOGUE_LEVEL),
+            "-ar",
+            str(output_format.sample_rate),
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
         ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")

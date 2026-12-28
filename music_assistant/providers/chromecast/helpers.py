@@ -324,13 +324,18 @@ def is_google_device(cast_info: CastInfo | ChromecastInfo) -> bool:
     return cast_info.manufacturer.lower() in ("google", "google inc.")
 
 
+def is_samsung_device(cast_info: CastInfo | ChromecastInfo) -> bool:
+    """Check if a device is a Samsung device, which a Cast group never reports to be."""
+    return "samsung" in (cast_info.manufacturer or "").lower()
+
+
 def plays_flac_as_hls(cast_info: CastInfo | ChromecastInfo) -> bool:
     """
     Check if a device is of a brand whose receivers are known to play FLAC as an HLS stream.
 
     A Cast group reports Google as its brand, whatever the brands of its members.
     """
-    return is_google_device(cast_info) or "samsung" in (cast_info.manufacturer or "").lower()
+    return is_google_device(cast_info) or is_samsung_device(cast_info)
 
 
 class CastStatusListener:

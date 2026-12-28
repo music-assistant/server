@@ -14,6 +14,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_args,
     get_ffmpeg_layout_filter,
     get_ffmpeg_stereo_source_filter,
+    get_fold_scale,
     get_layout_stream_channels,
 )
 from tests.controllers.streams.multi_channel_rig import LEVEL, RATE, TONES
@@ -339,3 +340,21 @@ def test_the_stream_of_a_layout() -> None:
         L.LAYOUT_5_1: 6,
         L.LAYOUT_7_1: 8,
     }
+
+
+@pytest.mark.parametrize("stream_channels", [2, 6, 8])
+@pytest.mark.parametrize("item_layout", ["3.0", "quad", "5.0", "5.1", "7.1"])
+def test_the_scale_of_a_fold_is_that_of_ffmpeg(item_layout: str, stream_channels: int) -> None:
+    """The front channels of an item keep the level that is named for its fold."""
+    channels = {"3.0": 3, "quad": 4, "5.0": 5, "5.1": 6, "7.1": 8}[item_layout]
+    frames = np.zeros((RATE // 10, channels), dtype="<f4")
+    frames[:, :2] = LEVEL
+    args = get_ffmpeg_args(_pcm_format(channels), _pcm_format(stream_channels), [])
+    # PCM does not name its channels, and FFmpeg guesses another layout for some counts
+    args[args.index("-i") : args.index("-i")] = ["-channel_layout", item_layout]
+    output = subprocess.run(args, input=frames.tobytes(), capture_output=True, check=True).stdout  # noqa: S603
+
+    folded = np.frombuffer(output, "<f4").reshape(-1, stream_channels)
+
+    scale = get_fold_scale(channels, stream_channels)
+    assert folded[len(folded) // 2, :2] == pytest.approx([LEVEL * scale] * 2, rel=1e-4)

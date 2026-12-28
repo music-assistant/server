@@ -641,6 +641,24 @@ def test_get_ffmpeg_args_encoded_output_declares_channels(
     assert _output_args(args) == ["-ac", "2", "-channel_layout", "stereo", *encoder_args, "-"]
 
 
+def test_dolby_digital_plus_output_carries_its_bit_rate_and_dialogue_level() -> None:
+    """A 5.1 stream in Dolby Digital Plus is marked with a dialogue level of -20 dB."""
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+    )
+    output_format = AudioFormat(
+        content_type=ContentType.MP4,
+        codec_type=ContentType.EAC3,
+        sample_rate=48000,
+        bit_depth=16,
+        channels=6,
+    )
+
+    args = _output_args(get_ffmpeg_args(input_format, output_format, []))
+
+    assert args[args.index("-c:a") :][:6] == ["-c:a", "eac3", "-b:a", "1024k", "-dialnorm", "-20"]
+
+
 def test_get_ffmpeg_args_single_channel_output_declares_mono() -> None:
     """A one channel target is declared as mono rather than stereo."""
     fmt = AudioFormat(

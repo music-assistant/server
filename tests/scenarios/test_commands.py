@@ -1020,6 +1020,44 @@ async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario)
     assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
 
 
+async def test_quick_nexts_on_a_speaker_that_crossfades_play_the_track_they_end_on(
+    scenario: Scenario,
+) -> None:
+    """
+    Quick Nexts on a speaker that crossfades into another track play the track they end on.
+
+    Den takes 0.1 s to cut its audio for a crossfade into another track, and plays that track
+    also when the queue breaks the Next off meanwhile, as a Sendspin player does. The second of
+    three quick Nexts breaks the first one off in its cut: Den plays the second track, the queue
+    keeps showing the last one, and Den plays that one a second after the last press.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    play_media = FakeProtocol.play_media
+
+    async def _crossfade_into(media: PlayerMedia) -> None:
+        async def _cut_and_play() -> None:
+            await asyncio.sleep(0.1)
+            await play_media(den, media)
+
+        await asyncio.shield(_cut_and_play())
+
+    den.play_media = _crossfade_into  # type: ignore[method-assign]
+
+    for index in (1, 2, 3):
+        press = await scenario.command(scenario.mass.players.cmd_next_track(den_id))
+        assert press.done()
+        assert shown == [1, 2, 3][:index]
+        await scenario.advance(0.05)
+    assert _started(scenario, den, den_id) == [1]
+    await scenario.advance(1.0)
+    assert _started(scenario, den, den_id) == [1]
+    await scenario.advance(0.2)
+
+    assert _started(scenario, den, den_id) == [1, 3]
+    assert shown == [1, 2, 3]
+    assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
+
+
 @pytest.mark.parametrize("halt", ["pause", "stop"])
 @pytest.mark.parametrize("presses", [1, 2])
 async def test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next(

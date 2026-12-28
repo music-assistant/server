@@ -1,8 +1,9 @@
 """
 A track, podcast episode or audiobook served to a player as an HLS stream.
 
-Some players take FLAC as an HLS playlist of segments in fragmented MP4. They learn the
-length of the item from the playlist, and pause, resume and seek by asking for a segment.
+Some players take FLAC, or Dolby Digital Plus (E-AC-3) for music in 5.1, as an HLS playlist
+of segments in fragmented MP4. They learn the length of the item from the playlist, and
+pause, resume and seek by asking for a segment.
 The segments are cut from an encode that runs as long as a player asks for one segment
 after the other, and the last few are kept in memory for a player that asks one again. A
 track that is mixed with its neighbours is cut from its `MixedTrack`, as a file is.
@@ -27,7 +28,7 @@ from music_assistant.controllers.streams.constants import (
     LEAD_CAP_SECONDS,
     RUN_IN_SECONDS,
 )
-from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import DOLBY_DIGITAL_CODECS, get_ffmpeg_stream
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.streams.mixed_track import MixedTrack
 
 # The codecs an HLS stream can have.
-HLS_CODECS: Final = (ContentType.FLAC,)
+HLS_CODECS: Final = (ContentType.FLAC, *DOLBY_DIGITAL_CODECS)
 
 # The names of the parts of an HLS stream, under the url of the item.
 PLAYLIST_NAME: Final[str] = "index.m3u8"
@@ -58,6 +59,11 @@ ROUND_QUERY: Final[str] = "round"
 SEGMENT_SECONDS: Final[int] = 10
 SHORT_SEGMENT_SECONDS: Final[int] = 2
 _FLAC_FRAMES_PER_SECOND: Final[int] = 10
+# A Dolby Digital frame is 1536 samples, and a segment has to be a whole number of frames. A
+# Dolby Digital stream is 48 kHz, where 8 and 4 seconds are (250 and 125 frames), and 10 and 2
+# are not.
+DOLBY_DIGITAL_SEGMENT_SECONDS: Final[int] = 8
+DOLBY_DIGITAL_SHORT_SEGMENT_SECONDS: Final[int] = 4
 
 # Seconds of audio kept in memory as the last segments made, for a player that asks for the
 # one it plays again (when it resumes, or a new leader of a group takes over). An encode of a
@@ -79,7 +85,8 @@ _SLOW_SEGMENT_SECONDS: Final[float] = 5
 RUN_IDLE_TIMEOUT: Final[int] = 30
 
 # Samples of silence in the fragment that stands in for a listed segment past the end of the
-# audio. A player that gets an error for such a segment cuts off the end of the track.
+# audio. A player that gets an error for such a segment cuts off the end of the track. A Dolby
+# Digital stream has one frame there (see `end_fragment_samples`).
 END_FRAGMENT_SAMPLES: Final[int] = 64
 
 # The flags of a tfhd box with a default sample duration, and of a trun box whose samples each
@@ -160,31 +167,53 @@ def stream_url_codec(stream_url: str) -> ContentType:
     return ContentType.try_parse(path.rsplit(".", 1)[-1])
 
 
+def segment_seconds_of(codec: ContentType, short: bool = False) -> int:
+    """
+    Return the seconds of audio in a segment of an HLS stream with its length.
+
+    :param codec: The codec of the stream.
+    :param short: Whether the stream has short segments.
+    """
+    if codec in DOLBY_DIGITAL_CODECS:
+        return DOLBY_DIGITAL_SHORT_SEGMENT_SECONDS if short else DOLBY_DIGITAL_SEGMENT_SECONDS
+    return SHORT_SEGMENT_SECONDS if short else SEGMENT_SECONDS
+
+
+def end_fragment_samples(codec: ContentType) -> int:
+    """
+    Return the samples of silence in the fragment for a listed segment past the end of the audio.
+
+    :param codec: The codec of the stream.
+    """
+    if dolby_digital := DOLBY_DIGITAL_CODECS.get(codec):
+        # the codec has no shorter frame
+        return dolby_digital.frame_samples
+    return END_FRAGMENT_SAMPLES
+
+
 def encode_format_of(output_format: AudioFormat) -> AudioFormat:
     """
-    Return the format an encode of an HLS stream is asked for: FLAC in fragmented MP4.
+    Return the format an encode of an HLS stream is asked for: its codec in fragmented MP4.
 
-    :param output_format: The FLAC format of the stream.
+    :param output_format: The format of the stream, in one of the `HLS_CODECS`.
     """
     encode_format = copy(output_format)
     encode_format.content_type = ContentType.MP4
-    encode_format.codec_type = ContentType.FLAC
+    encode_format.codec_type = output_format.content_type
     return encode_format
 
 
-def encoder_args(sample_rate: int, segment_seconds: int = SEGMENT_SECONDS) -> list[str]:
+def encoder_args(output_format: AudioFormat, segment_seconds: int) -> list[str]:
     """
     Return the encoder arguments that cut an encode into the segments of an HLS stream.
 
-    :param sample_rate: Sample rate of the stream.
+    :param output_format: The format of the stream.
     :param segment_seconds: Seconds of audio in a segment.
     """
-    return [
-        "-frame_size",
-        str(sample_rate // _FLAC_FRAMES_PER_SECOND),
-        "-frag_duration",
-        str(segment_seconds * 1_000_000),
-    ]
+    args = ["-frag_duration", str(segment_seconds * 1_000_000)]
+    if output_format.content_type == ContentType.FLAC:
+        return ["-frame_size", str(output_format.sample_rate // _FLAC_FRAMES_PER_SECOND), *args]
+    return args
 
 
 async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
@@ -193,8 +222,9 @@ async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
 
     The init segment only depends on the format, so every encode of the stream has the same.
 
-    :param output_format: The FLAC format of the stream.
+    :param output_format: The format of the stream.
     """
+    codec = output_format.content_type
     pcm_format = AudioFormat(
         content_type=ContentType.from_bit_depth(output_format.bit_depth),
         sample_rate=output_format.sample_rate,
@@ -203,7 +233,7 @@ async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
     )
 
     async def _silence() -> AsyncGenerator[bytes]:
-        yield bytes(END_FRAGMENT_SAMPLES * pcm_format.channels * pcm_format.bit_depth // 8)
+        yield bytes(end_fragment_samples(codec) * pcm_format.channels * pcm_format.bit_depth // 8)
 
     splitter = Mp4Splitter()
     fragments: list[bytes] = []
@@ -211,7 +241,7 @@ async def encode_silence(output_format: AudioFormat) -> tuple[bytes, bytes]:
         audio_input=_silence(),
         input_format=pcm_format,
         output_format=encode_format_of(output_format),
-        extra_output_args=encoder_args(output_format.sample_rate),
+        extra_output_args=encoder_args(output_format, segment_seconds_of(codec)),
     ):
         fragments += splitter.feed(chunk)
     return bytes(splitter.init), fragments[0]
@@ -277,7 +307,7 @@ class HlsStream:
         Initialize the stream, on the first request for it.
 
         :param pcm_format: PCM format the audio is read in.
-        :param output_format: The FLAC format of the stream.
+        :param output_format: The format of the stream.
         :param frames: Length of the audio the stream declares, in frames.
         :param head_start: Seconds of audio the stream may send ahead at the first request for
             a segment, the start of its allowance (see `ALLOWANCE_RATE`).
@@ -296,8 +326,8 @@ class HlsStream:
         self.start_position = start_position
         self.encode_format = encode_format_of(output_format)
         self.frames = frames
-        self.segment_seconds = (
-            SHORT_SEGMENT_SECONDS if realtime or short_segments else SEGMENT_SECONDS
+        self.segment_seconds = segment_seconds_of(
+            output_format.content_type, short=realtime or short_segments
         )
         self.segment_frames = output_format.sample_rate * self.segment_seconds
         self.segment_count = max(-(-frames // self.segment_frames), 1)
@@ -387,7 +417,7 @@ class HlsStream:
         rate = self.output_format.sample_rate
         seconds = (self.frames - index * self.segment_frames) / rate
         args = [
-            *encoder_args(rate, self.segment_seconds),
+            *encoder_args(self.output_format, self.segment_seconds),
             "-ss",
             str(run_in),
             "-t",
@@ -446,7 +476,7 @@ class HlsStream:
 
         :param index: Number of the segment, 0 for the first.
         :param open_encode: Opens an encode of the stream from the start of a segment, for as
-            long as a callable reports it is wanted. It yields FLAC in fragmented MP4.
+            long as a callable reports it is wanted. It yields fragmented MP4.
         :param connected: Reports whether the player that asks is still there.
         :return: The segment, or None when the player left before it got it, or the audio of
             the item broke off before it.
@@ -600,7 +630,8 @@ class HlsStream:
         """
         assert self.audio_end is not None
         fragment = (await self._encoded_silence())[1]
-        decode_time = self._audio_end_frame + (index - self.audio_end) * END_FRAGMENT_SAMPLES
+        silence_samples = end_fragment_samples(self.output_format.content_type)
+        decode_time = self._audio_end_frame + (index - self.audio_end) * silence_samples
         return patch_fragment(fragment, index + 1, decode_time)
 
     async def _encoded_silence(self) -> tuple[bytes, bytes]:
