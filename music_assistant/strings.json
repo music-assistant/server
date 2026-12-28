@@ -233,6 +233,13 @@
         "upmix": "Surround upmix"
       }
     },
+    "play_original_formats": {
+      "label": "Play untouched",
+      "description": "Sends local music files in the selected formats to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
+      "options": {
+        "dolby_atmos": "Dolby Atmos"
+      }
+    },
     "bass_management": {
       "label": "Bass management",
       "description": "Plays the bass of every speaker on the subwoofer while the output channel mode is 5.1 or 7.1, for a player with small speakers. The sound below the crossover frequency then comes from the subwoofer (LFE) channel instead of from the other speakers, also with stereo music. Leave this off when the amplifier or receiver already does this itself. The subwoofer channel gets louder with it, so very loud bass is turned down a little to keep it from distorting."

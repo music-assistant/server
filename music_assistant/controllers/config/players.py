@@ -63,6 +63,7 @@ from music_assistant.constants import (
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
+    CONF_PLAY_ORIGINAL_FORMATS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
@@ -101,6 +102,7 @@ from music_assistant.controllers.config.helpers import (
     _reject_encrypted_values,
     _with_translation_owner,
 )
+from music_assistant.controllers.streams.original_file import playable_original_formats
 from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
@@ -114,6 +116,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player import OutputProtocol
 
     from music_assistant import MusicAssistant
+    from music_assistant.controllers.streams.original_file import OriginalFormat
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -1352,6 +1355,10 @@ class PlayerConfigMixin:
                         replace(entry, advanced=output_channels.advanced)
                         for entry in layout_entries
                     )
+                if original_formats := playable_original_formats(player):
+                    default_entries.append(
+                        _create_play_original_formats_config_entry(original_formats)
+                    )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))
@@ -2164,6 +2171,30 @@ def _create_output_channels_config_entry(
         advanced=not offered,
         # the texts of the setting with these choices in it
         translation_key="output_channels_multi_channel",
+    )
+
+
+def _create_play_original_formats_config_entry(
+    original_formats: list[OriginalFormat],
+) -> ConfigEntry:
+    """
+    Return the entry that picks the formats of local files a protocol gets untouched.
+
+    :param original_formats: The formats the protocol can play untouched.
+    """
+    return ConfigEntry(
+        key=CONF_PLAY_ORIGINAL_FORMATS,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(original_format.format_id) for original_format in original_formats
+        ],
+        default_value=[],
+        required=False,
+        multi_value=True,
+        category="protocol_generic",
+        # the only layout these formats play in
+        depends_on=CONF_OUTPUT_CHANNELS,
+        depends_on_value=MULTI_CHANNEL_LAYOUTS[6],
     )
 
 
