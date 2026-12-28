@@ -1568,6 +1568,10 @@ class SendspinPlayer(SendspinBasePlayer):
                 PlayerFeature.GAPLESS_PLAYBACK,
             }
             self._attr_replaces_enqueued_media = True
+            if not self.protocol_id.startswith(BRIDGE_PREFIX):
+                # a client applies each volume command on arrival, with a short ramp of its
+                # own; a bridge passes it on to the protocol it carries
+                self._attr_supported_features.add(PlayerFeature.SMOOTH_VOLUME)
         self._metadata_generation = 0
         self._content_takeover_pending = False
         self._metadata_lock = asyncio.Lock()

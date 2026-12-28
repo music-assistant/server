@@ -198,6 +198,10 @@
       "label": "Minimum volume",
       "description": "Minimum device volume. The volume slider (0-100) will be scaled to this as the lower bound."
     },
+    "smooth_volume": {
+      "label": "Smooth volume transitions",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it."
+    },
     "output_channels": {
       "label": "Output channel mode",
       "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",

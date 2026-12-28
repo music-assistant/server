@@ -889,7 +889,12 @@ class _PlayerControllerBase(CoreController):
         def _group_volume_nudge_base(self, group_player: Player) -> int | None: ...
         def _unexpired_volume_target(self, player: Player) -> int | None: ...
         async def _handle_cmd_volume_set(
-            self, player_id: str, volume_level: int, *, record_target: bool = True
+            self,
+            player_id: str,
+            volume_level: int,
+            *,
+            record_target: bool = True,
+            smooth: bool = False,
         ) -> None: ...
         async def _handle_cmd_volume_mute(
             self, player: Player, mute_control: str, muted: bool

@@ -2975,7 +2975,7 @@ class TestCommandsDuringAnnouncement:
         member.extra_data[ATTR_ANNOUNCEMENT_IN_PROGRESS] = True
         with patch.object(controller, "_handle_cmd_volume_set", new=AsyncMock()) as volume:
             await controller.cmd_volume_set("member", 5)
-        volume.assert_awaited_once_with("member", 5, record_target=False)
+        volume.assert_awaited_once_with("member", 5, record_target=False, smooth=True)
 
         await controller.cmd_stop("member")
 

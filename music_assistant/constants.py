@@ -252,6 +252,7 @@ CONF_VOLUME_STEP: Final[str] = "volume_step"
 CONF_MUTE_CONTROL: Final[str] = "mute_control"
 CONF_MIN_VOLUME: Final[str] = "min_volume"
 CONF_MAX_VOLUME: Final[str] = "max_volume"
+CONF_SMOOTH_VOLUME: Final[str] = "smooth_volume"
 CONF_PREFERRED_OUTPUT_PROTOCOL: Final[str] = "preferred_output_protocol"
 CONF_ALLOW_AUDIO_ANALYSIS: Final[str] = "allow_audio_analysis"
 CONF_LEGACY_IDS: Final[str] = "legacy_ids"  # ids a player is also known under
@@ -588,6 +589,15 @@ CONF_ENTRY_MAX_VOLUME = ConfigEntry(
     default_value=100,
     category="player_controls",
     advanced=True,
+    depends_on=CONF_VOLUME_CONTROL,
+    depends_on_value_not=PLAYER_CONTROL_NONE,
+)
+
+CONF_ENTRY_SMOOTH_VOLUME = ConfigEntry(
+    key=CONF_SMOOTH_VOLUME,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="player_controls",
     depends_on=CONF_VOLUME_CONTROL,
     depends_on_value_not=PLAYER_CONTROL_NONE,
 )
@@ -1054,6 +1064,7 @@ ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
 ATTR_GROUP_VOLUME_SNAPSHOT: Final[str] = "group_volume_snapshot"
 ATTR_VOLUME_TARGET: Final[str] = "volume_target"
+ATTR_VOLUME_GLIDE: Final[str] = "volume_glide"
 ATTR_ENABLED: Final[str] = "enabled"
 ATTR_AVAILABLE: Final[str] = "available"
 ATTR_REACHABLE: Final[str] = "reachable"

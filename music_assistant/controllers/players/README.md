@@ -192,7 +192,8 @@ The modules, by concern:
 - [locks.py](locks.py): the player command locks.
 - The player commands: [playback.py](playback.py), [outputs.py](outputs.py) (the output that
   renders), [audio_sources.py](audio_sources.py) (selecting a source, and the commands of a live
-  source), [power.py](power.py), [volume.py](volume.py), [group_commands.py](group_commands.py)
+  source), [power.py](power.py), [volume.py](volume.py) (with the glides of
+  [volume_glide.py](volume_glide.py)), [group_commands.py](group_commands.py)
   (the entries of a group change, and the API commands of group players),
   [multi_channel.py](multi_channel.py) (the API commands of multi-channel players),
   [sleep_timer.py](sleep_timer.py) and [announcements.py](announcements.py).
@@ -213,8 +214,8 @@ Dependencies point one way:
   module. `merging.py` is the one exception: it uses a few module-level names of `lifecycle.py`
   and `protocol_linking.py`. `base.py` imports two types of mixin modules and
   `AudioSourceSessions` for type checking only.
-- `matching.py`, `grouping_plan.py`, `audio_source_sessions.py` and `constants.py` import nothing
-  of the controller.
+- `matching.py`, `grouping_plan.py`, `audio_source_sessions.py`, `volume_glide.py` and
+  `constants.py` import nothing of the controller.
   `grouping.py` builds the snapshot from the controller and runs the plan through it; the mixins
   that start a group change call it.
 
@@ -645,6 +646,26 @@ members.
 
 A live source that plays on a group player, such as Spotify Connect, is told the group volume, also
 when that changed because of a single member, whether by a command or on the device itself.
+
+#### Smooth Volume Transitions
+
+A protocol that applies a volume command the moment it arrives declares `SMOOTH_VOLUME`. A player
+with such a protocol among the ones that can control its volume gets the "Smooth volume
+transitions" setting (`smooth_volume`, off by default). With it on, a volume command of a user
+(a level, a step up or down, or the group volume for each member by its own setting) glides to its
+level while the player plays and is not muted: the protocol in control gets a level every 50 ms for
+half a second, evenly on the 0-100 scale ([volume_glide.py](volume_glide.py)). The first level goes
+out at once and the command returns then; a level is only sent when the whole number changes. A
+new command takes over from the level sent last, so a dragged slider is followed smoothly.
+
+The player shows the level it glides to at once. While the protocol reports levels the glide sent,
+until 2 seconds after its last step, the player keeps showing that level; any other level, such as
+one set on the device itself, shows as reported.
+
+The volume changes of the server itself land at once: the volume of an announcement, a
+measurement or a calibration (`set_volume_instantly`), enforcing the volume limits and a fake mute,
+and the hand-over to another protocol. A change on the volume path stops a glide that runs, so no
+later step of the glide lands on top of it.
 
 ### Power
 

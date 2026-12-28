@@ -233,7 +233,7 @@ async def test_a_volume_silenced_player_stays_tracked_when_its_state_lags() -> N
 
     await session.solo("a")
     await session.solo("b")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
     await session.solo("a")
 
     assert ("b", 0) in _volume_calls(mass)
@@ -994,7 +994,7 @@ async def test_a_volume_silenced_member_whose_client_disconnected_is_named() -> 
     )
     session = await _start(mass, ["a", "b"], logger=logger)
     _sendspin(mass).disconnected.add("a")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
 
     await session.stop()
 
@@ -1599,7 +1599,7 @@ def _make_mass(
     mass.players.get_player = MagicMock(side_effect=lambda player_id, *_: registry.get(player_id))
     mass.players.all_players = MagicMock(return_value=list(players))
     mass.players.cmd_volume_mute = AsyncMock(side_effect=_mute)
-    mass.players.cmd_volume_set = AsyncMock(side_effect=_set_volume)
+    mass.players.set_volume_instantly = AsyncMock(side_effect=_set_volume)
     mass.players.cmd_set_members = AsyncMock()
     mass.players.cmd_power = AsyncMock()
     mass.players.cmd_play = AsyncMock()
@@ -1683,8 +1683,10 @@ def _mute_calls(mass: MagicMock) -> list[tuple[str, bool]]:
 
 
 def _volume_calls(mass: MagicMock) -> list[tuple[str, int]]:
-    """Return every (player_id, volume_level) pair passed to cmd_volume_set."""
-    return [(call.args[0], call.args[1]) for call in mass.players.cmd_volume_set.await_args_list]
+    """Return every (player_id, volume_level) pair passed to set_volume_instantly."""
+    return [
+        (call.args[0], call.args[1]) for call in mass.players.set_volume_instantly.await_args_list
+    ]
 
 
 def _mute_command_targets(mass: MagicMock) -> set[str]:

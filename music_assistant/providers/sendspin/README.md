@@ -213,7 +213,9 @@ async with websockets.connect("ws://192.168.1.100:8927/sendspin") as ws:
 
 Sendspin players support:
 
-- **Volume control** - Set volume level (0-100) and mute
+- **Volume control** - Set volume level (0-100) and mute. With "Allow older Sendspin devices and
+  apps" off, a player that is not a bridge offers "Smooth volume transitions" (see
+  [Volume](#volume))
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
 - **5.1 and 7.1** - A client that lists such formats plays 5.1 and 7.1 sources in its layout, see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)
@@ -410,6 +412,21 @@ timed clear, when the group has a bridged player, when the crossfade would start
 2 seconds after the skip or the players take no cut in time, while an announcement, the fade of
 a pause or another crossfade plays, once the last audio of the queue was sent (about 5 seconds
 before it plays out), for an item pulled in a 5.1 or 7.1 layout, and for a live source.
+
+## Volume
+
+A volume command sets the volume of the client itself: the server sends the level and the client
+applies it the moment it arrives (the spec asks for a short ramp against clicks). The audio sent
+ahead never carries it. A client reports each level back, and that report is the level the player
+shows.
+
+With "Allow older Sendspin devices and apps" off, a Sendspin player declares `SMOOTH_VOLUME`, so
+the players controller can glide a user's volume change on it as a series of levels (see
+[Smooth Volume Transitions](../../controllers/players/README.md#smooth-volume-transitions)). A
+bridged output does not: it passes each level on to the protocol it carries. A multi-channel
+player sends each level of a glide to all of its speakers. A change made with a Sendspin
+controller (a Sendspin app, or the controls of a device) does not go through the players
+controller, so it does not glide.
 
 ## Files
 
