@@ -1405,7 +1405,8 @@ class SendspinPlaybackSession:
             history,
             key=lambda chunk: (
                 _member_input_format(chunk, input_channels),
-                input_channels > 2 and chunk.pulled is not None and chunk.pulled.at_mix_level,
+                # audio that was pulled in stereo is its own stereo mix
+                input_channels > 2 and (chunk.pulled is None or chunk.pulled.at_mix_level),
             ),
         ):
             chunks = list(group)

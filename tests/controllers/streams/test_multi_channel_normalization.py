@@ -519,6 +519,49 @@ async def test_a_crossfade_in_a_pulled_continuous_stream_reads_each_item_at_its_
     assert volumes == [(2, "volume=-6.0dB"), (6, f"volume={wide_gain}dB")]
 
 
+async def test_a_crossfade_between_items_pulled_one_by_one_keeps_the_gain_of_the_mix(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    reads: list[_Read],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The fade into a 5.1 item and its own audio after it both play at the gain of its mix."""
+    _play_in(mass, wide_player, 6)
+    _pulls_item_by_item(mass, monkeypatch, wide_player, 6)
+    mass.config.set_raw_core_config_value(
+        "streams", CONF_VOLUME_NORMALIZATION_TRACKS, VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 3)
+    mass.config.set_raw_core_config_value(
+        CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, CrossfadeMode.STANDARD_CROSSFADE
+    )
+    paths = [tmp_path / name for name in ("first.flac", "second.flac")]
+    items = await load_files(
+        mass, wide_player, [(path, write_tones(path, 6, 10), 10) for path in paths]
+    )
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    for item in items:
+        _normalize(item, -8.0)
+
+    for item in items:
+        await _pull_stream(mass, item, 6)
+
+    # the queue resolves its next item again, with the loudness that was measured by then
+    details = items[1].streamdetails
+    assert details is not None
+    assert details.target_loudness is not None
+    assert details.loudness is not None
+    second = f"volume={round(details.target_loudness - details.loudness, 2)}dB"
+    # the first item, the fade into the second one, and the second one after the fade
+    assert [read.filter_params[0] for read in reads] == ["volume=-6.0dB", second, second]
+
+
 @pytest.mark.parametrize(
     ("source_channels", "stream_channels", "method", "loudness", "offset"),
     [
