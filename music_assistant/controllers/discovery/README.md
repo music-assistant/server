@@ -23,7 +23,7 @@ This core controller owns network discovery in Music Assistant:
 
 Providers opt into discovery in `manifest.json`:
 
-- `mdns_discovery`: list of Zeroconf service types
+- `mdns_discovery`: list of Zeroconf service types. A type that devices of more than one provider announce can have a pattern for the service name in front of it, with `*` and `?` as wildcards: Sonos speakers on S1 and S2 firmware share `_sonos._tcp.local.`, where `sonos` listens to `*@*._sonos._tcp.local.` (`RINCON_<id>@<room>`) and `sonos_s1` to `Sonos-????????????._sonos._tcp.local.` (`Sonos-<MAC address>`). Only a service that matches is handed to the provider, and only then does the Marketplace suggest the provider as found on the network.
 - `upnp_discovery`: list of SSDP search targets
 
 Providers then implement the matching callbacks in their provider class:
