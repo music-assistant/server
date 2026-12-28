@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import aclosing, suppress
 from copy import deepcopy
@@ -470,6 +471,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         self.bookmarks = BookmarksController(self.mass)
         self._database: DatabaseConnection | None = None
         self._sync_lock = asyncio.Lock()
+        # the like and unlike writes to one service run in the order they were made
+        self._library_like_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # a sync ran that MUSIC_SYNC_COMPLETED has not announced yet
         self._sync_completion_pending = False
         self.manifest.name = "Music controller"
@@ -1826,9 +1829,15 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         # forward to the music sources this user may write to, never to somebody else's
         for prov_mapping in self._write_target_mappings(full_item.provider_mappings):
             provider = exact_provider(self.mass, prov_mapping.provider_instance)
-            if not isinstance(provider, MusicProvider) or not self.library_favorites_edit_supported(
-                provider, full_item.media_type
+            if not isinstance(provider, MusicProvider):
+                continue
+            if (
+                full_item.media_type == MediaType.TRACK
+                and await provider.library_tracks_are_user_likes()
             ):
+                self._write_library_like(provider, prov_mapping, full_item, favorite)
+                continue
+            if not self.library_favorites_edit_supported(provider, full_item.media_type):
                 continue
             if favorite:
                 await provider.set_favorite(prov_mapping.item_id, full_item.media_type, favorite)
@@ -3391,6 +3400,68 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             await self.genres.sync_media_item_genres(
                 item.media_type, item.item_id, set(item.metadata.genres)
             )
+
+    def _write_library_like(
+        self,
+        provider: MusicProvider,
+        mapping: ProviderMapping,
+        track: MediaItemType,
+        favorite: bool | None,
+    ) -> None:
+        """
+        Add a liked track to the library of a service whose library tracks are its likes.
+
+        A track that is no longer liked, or disliked, is removed from that library instead. The
+        writes to one service run in the order they were made; nothing is written with sync
+        back off.
+
+        :param provider: The music source to write to.
+        :param mapping: The track's provider mapping on that source.
+        :param track: The library track.
+        :param favorite: The user's new state on the track.
+        """
+        if not (
+            self.library_edit_supported(provider, MediaType.TRACK)
+            and self.library_sync_back_enabled(provider, MediaType.TRACK)
+        ):
+            return
+        library_track_id = int(track.item_id)
+        if not favorite:
+            self.mass.create_task(self._remove_library_like(provider, mapping, library_track_id))
+            return
+        prov_item = deepcopy(track)
+        prov_item.provider = mapping.provider_instance
+        prov_item.item_id = mapping.item_id
+        self.mass.create_task(
+            self._add_library_like(provider, mapping, library_track_id, prov_item)
+        )
+
+    async def _add_library_like(
+        self,
+        provider: MusicProvider,
+        mapping: ProviderMapping,
+        library_track_id: int,
+        prov_item: MediaItemType,
+    ) -> None:
+        """
+        Add a track to the library of a service whose library tracks are its likes.
+
+        :param provider: The music source to write to.
+        :param mapping: The track's provider mapping on that source.
+        :param library_track_id: Library (database) id of the track.
+        :param prov_item: The track to add, as an item of that source.
+        """
+        async with self._library_like_locks[provider.instance_id]:
+            if await provider.library_add(prov_item):
+                await provider.list_library_track(library_track_id, mapping.item_id)
+
+    async def _remove_library_like(
+        self, provider: MusicProvider, mapping: ProviderMapping, library_track_id: int
+    ) -> None:
+        """Remove a track from the library of a service whose library tracks are its likes."""
+        async with self._library_like_locks[provider.instance_id]:
+            if await provider.library_remove(mapping.item_id, MediaType.TRACK):
+                await provider.unlist_library_track(library_track_id)
 
     def _write_target_mappings(
         self,

@@ -65,6 +65,7 @@ from music_assistant.controllers.tasks.context import (
 )
 from music_assistant.helpers.images import replace_provider_images
 from music_assistant.helpers.playlists import playlist_block_move_steps
+from music_assistant.helpers.provider_access import source_owner
 from music_assistant.helpers.util import collect_cooperatively
 
 from .media_capabilities import AudioStreamMixin, MediaCatalogMixin, RecommendationsMixin
@@ -630,6 +631,17 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
     @property
     def provides_ratings(self) -> bool:
         """Return True if the items of this provider carry the rating the user gave them."""
+        return False
+
+    @property
+    def library_tracks_are_likes(self) -> bool:
+        """
+        Return True when a like on this service is the track being in the account's library.
+
+        Such as Spotify's Liked Songs. On an account of one person, the library sync then reports
+        every library track as that person's like; with sync back on, a like in Music Assistant
+        adds the track to that library and a removed like or a dislike removes it.
+        """
         return False
 
     @property
@@ -1707,6 +1719,94 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         )
         return bool(conf_value)
 
+    async def library_tracks_are_user_likes(self) -> bool:
+        """
+        Return True when the library tracks of this source are the likes of the one person it has.
+
+        That is a service whose library tracks are its likes, on an account with an owner or
+        on the account of a home where it serves a single person; service users such as the
+        Home Assistant system user do not count. An account several people share holds the
+        likes of none of them.
+        """
+        if not self.library_tracks_are_likes:
+            return False
+        people = await self.mass.music.favorites.user_ids_of_source(
+            self.instance_id, people_only=True
+        )
+        return len(people) == 1
+
+    async def list_library_track(self, library_track_id: int, prov_track_id: str) -> None:
+        """
+        Handle a track that was just added to this source's library, as the next sync would.
+
+        The track joins the last library listing and its mapping on this source is in the
+        library, so a removal before the next sync is handled as that of any listed track.
+        Before the first listing there is no listing to join.
+
+        :param library_track_id: Library (database) id of the track.
+        :param prov_track_id: The track's item id on this source.
+        """
+        prev_listing = await self.mass.cache.get(
+            key=MediaType.TRACK.value,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+        )
+        if prev_listing is not None and library_track_id not in prev_listing:
+            await self.mass.cache.set(
+                key=MediaType.TRACK.value,
+                data=[*prev_listing, library_track_id],
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+            )
+        library_track = await self.mass.music.tracks.get_library_item(library_track_id)
+        mapping = next(
+            (
+                mapping
+                for mapping in library_track.provider_mappings
+                if mapping.provider_instance == self.instance_id
+                and mapping.item_id == prov_track_id
+            ),
+            None,
+        )
+        if mapping and not mapping.in_library:
+            mapping.in_library = True
+            await self.mass.music.tracks.set_provider_mappings(
+                library_track_id, library_track.provider_mappings
+            )
+
+    async def unlist_library_track(self, library_track_id: int) -> None:
+        """
+        Handle a track that was just removed from this source's library, as the next sync would.
+
+        A track of the last library listing leaves that listing, so the next sync sees it as new
+        when the service lists it again. With library sync deletions on, it also leaves the
+        Music Assistant library for this source. A track that was not listed is left alone.
+
+        :param library_track_id: Library (database) id of the track.
+        """
+        prev_listing = await self.mass.cache.get(
+            key=MediaType.TRACK.value,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+        )
+        if not prev_listing or library_track_id not in prev_listing:
+            return
+        await self.mass.cache.set(
+            key=MediaType.TRACK.value,
+            data=[db_id for db_id in prev_listing if db_id != library_track_id],
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+        )
+        if not self.library_sync_deletions_enabled():
+            return
+        library_track = await self.mass.music.tracks.get_library_item(library_track_id)
+        for mapping in library_track.provider_mappings:
+            if mapping.provider_instance == self.instance_id:
+                mapping.in_library = False
+        await self.mass.music.tracks.set_provider_mappings(
+            library_track_id, library_track.provider_mappings
+        )
+
     async def iter_playlist_tracks(
         self,
         prov_playlist_id: str,
@@ -1762,6 +1862,9 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         if marker is not None and media_type == MediaType.ALBUM:
             # the album tracks setting changes what an album sync imports
             marker = f"{marker}|{self.library_sync_album_tracks_enabled()}"
+        elif marker is not None and media_type == MediaType.TRACK and self.library_tracks_are_likes:
+            # the likes a track sync records, and who gets them, are part of what it imports
+            marker = f"{marker}|likes:{source_owner(self.mass, self.instance_id) or ''}"
         return marker
 
     async def _run_library_sync(self, media_type: MediaType) -> None:  # noqa: PLR0915
@@ -2388,6 +2491,17 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
         self.logger.debug("Start sync of Tracks to Music Assistant library.")
         cur_db_ids: set[int] = set()
         item_count = 0
+        tracks_are_user_likes = await self.library_tracks_are_user_likes()
+        # the tracks of the previous listing of a source whose library tracks are its user's
+        # likes; None before its first listing, so a first import never overrides a choice
+        prev_listed_ids: set[int] | None = None
+        if tracks_are_user_likes:
+            prev_listing = await self.mass.cache.get(
+                key=MediaType.TRACK.value,
+                provider=self.instance_id,
+                category=CACHE_CATEGORY_PREV_LIBRARY_IDS,
+            )
+            prev_listed_ids = set(prev_listing) if prev_listing is not None else None
         async for prov_item in self.get_library_tracks():
             item_count += 1
             self._update_sync_task_item_status(MediaType.TRACK, item_count, prov_item.name)
@@ -2442,9 +2556,16 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
                     await self._sync_provider_images(
                         self.mass.music.tracks, db_id, stored_images, prov_item
                     )
-                    if prov_item.favorite is not None:
+                    favorite = True if tracks_are_user_likes else prov_item.favorite
+                    if favorite and prev_listed_ids is not None and db_id not in prev_listed_ids:
+                        # a track new in the listing was liked at the source since the last
+                        # sync, which replaces a like the user removed or a dislike
+                        await self.mass.music.favorites.replace_from_provider(
+                            self.instance_id, MediaType.TRACK, db_id, favorite
+                        )
+                    elif favorite is not None:
                         await self.mass.music.favorites.record_from_provider(
-                            self.instance_id, MediaType.TRACK, db_id, prov_item.favorite
+                            self.instance_id, MediaType.TRACK, db_id, favorite
                         )
                     fallback_genres = (
                         set(prov_item.metadata.genres)
