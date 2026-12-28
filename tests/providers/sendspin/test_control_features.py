@@ -154,7 +154,7 @@ def test_the_legacy_clients_switch_decides_the_playback_methods(
     [
         pytest.param(False, "p1", True, id="a client"),
         pytest.param(True, "p1", False, id="legacy clients allowed"),
-        pytest.param(False, f"{BRIDGE_PREFIX}aabbccddeeff", False, id="a bridge"),
+        pytest.param(False, f"{BRIDGE_PREFIX}aabbccddeeff", False, id="a bridge on its own"),
     ],
 )
 def test_only_a_client_on_a_server_for_compliant_clients_glides_its_volume(
@@ -164,6 +164,34 @@ def test_only_a_client_on_a_server_for_compliant_clients_glides_its_volume(
     player = _player(None, allows_legacy_clients=allows_legacy_clients, protocol_id=protocol_id)
 
     assert (PlayerFeature.SMOOTH_VOLUME in player.supported_features) is glides
+
+
+@pytest.mark.usefixtures("player_role")
+@pytest.mark.parametrize("allows_legacy_clients", [True, False])
+def test_a_bridge_glides_its_volume_where_the_protocol_it_rides_on_does(
+    allows_legacy_clients: bool,
+) -> None:
+    """A bridge follows the protocol it rides on now, whatever clients the server allows."""
+    player = _player(
+        None,
+        allows_legacy_clients=allows_legacy_clients,
+        protocol_id=f"{BRIDGE_PREFIX}aabbccddeeff",
+    )
+    attached = {
+        "squeezelite": SimpleNamespace(supports_feature={PlayerFeature.SMOOTH_VOLUME}.__contains__),
+        "airplay": SimpleNamespace(supports_feature={PlayerFeature.VOLUME_SET}.__contains__),
+    }
+    player.mass = cast("Any", SimpleNamespace(players=SimpleNamespace(get_protocol=attached.get)))
+
+    def _glides_on(underlying_protocol_id: str) -> bool:
+        player._attr_underlying_protocol_id = underlying_protocol_id
+        return player.supports_feature(PlayerFeature.SMOOTH_VOLUME)
+
+    assert _glides_on("squeezelite")
+    assert not _glides_on("airplay")
+    assert _glides_on("squeezelite")
+    del attached["squeezelite"]
+    assert not _glides_on("squeezelite")
 
 
 @pytest.mark.usefixtures("player_role")

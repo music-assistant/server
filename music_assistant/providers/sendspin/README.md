@@ -214,8 +214,8 @@ async with websockets.connect("ws://192.168.1.100:8927/sendspin") as ws:
 Sendspin players support:
 
 - **Volume control** - Set volume level (0-100) and mute. With "Allow older Sendspin devices and
-  apps" off, a player that is not a bridge offers "Smooth volume transitions" (see
-  [Volume](#volume))
+  apps" off, a Sendspin client offers "Smooth volume transitions". A bridge offers it when the
+  protocol it rides on does (see [Volume](#volume))
 - **Synchronized playback** - Sample-accurate sync across grouped players
 - **Per-player DSP** - Individual equalizer settings per device
 - **5.1 and 7.1** - A client that lists such formats plays 5.1 and 7.1 sources in its layout, see [Players with a 5.1 or 7.1 layout](#players-with-a-51-or-71-layout)
@@ -423,10 +423,10 @@ shows.
 With "Allow older Sendspin devices and apps" off, a Sendspin player declares `SMOOTH_VOLUME`, so
 the players controller can glide a user's volume change on it as a series of levels (see
 [Smooth Volume Transitions](../../controllers/players/README.md#smooth-volume-transitions)). A
-bridged output does not: it passes each level on to the protocol it carries. A multi-channel
-player sends each level of a glide to all of its speakers. A change made with a Sendspin
-controller (a Sendspin app, or the controls of a device) does not go through the players
-controller, so it does not glide.
+bridged output passes each level on to the protocol it rides on, so it declares `SMOOTH_VOLUME`
+when that protocol does, whatever that setting is. A multi-channel player sends each level of a
+glide to all of its speakers. A change made with a Sendspin controller (a Sendspin app, or the
+controls of a device) does not go through the players controller, so it does not glide.
 
 ## Files
 
