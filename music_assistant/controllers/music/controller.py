@@ -1799,12 +1799,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         ):
             # get_item serves a builtin track or radio as is, also when the library holds it
             full_item = library_item
+        added_to_library = False
         if full_item.provider != "library":
             if favorite is None:
                 # nothing to clear on an item that is not in the library
                 return
             if favorite:
                 full_item = await self.add_item_to_library(full_item)
+                added_to_library = True
             else:
                 # a dislike needs a library row to hang on, but the item is not in the
                 # user's library on any source: no library write to a provider, and the
@@ -1821,6 +1823,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             # a row that only ever held a dislike, or that another member holds in their
             # library, joins the user's own library for real on a like
             full_item = await self.add_item_to_library(full_item)
+            added_to_library = True
         # set favorite in library db
         await ctrl.set_favorite(full_item.item_id, favorite, await self.acting_user_ids())
         # forward to the music sources this user may write to, never to somebody else's
@@ -1828,8 +1831,13 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             provider = exact_provider(self.mass, prov_mapping.provider_instance)
             if not isinstance(provider, MusicProvider):
                 continue
-            if full_item.media_type == MediaType.TRACK and provider.library_tracks_are_likes:
-                await self._write_library_like(provider, prov_mapping, full_item, favorite)
+            if (
+                full_item.media_type == MediaType.TRACK
+                and await provider.library_tracks_are_user_likes()
+            ):
+                self._write_library_like(
+                    provider, prov_mapping, full_item, favorite, added_to_library
+                )
                 continue
             if not self.library_favorites_edit_supported(provider, full_item.media_type):
                 continue
@@ -3395,43 +3403,46 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 item.media_type, item.item_id, set(item.metadata.genres)
             )
 
-    async def _write_library_like(
+    def _write_library_like(
         self,
         provider: MusicProvider,
         mapping: ProviderMapping,
         track: MediaItemType,
         favorite: bool | None,
+        added_to_library: bool,
     ) -> None:
         """
         Add a liked track to the library of a service whose library tracks are its likes.
 
         A track that is no longer liked, or disliked, is removed from that library instead.
-        Nothing is written with sync back off or when that library already matches.
+        Nothing is written with sync back off.
 
         :param provider: The music source to write to.
         :param mapping: The track's provider mapping on that source.
         :param track: The library track.
         :param favorite: The user's new state on the track.
+        :param added_to_library: Whether the like just added the track to the library, which
+            also added it to the library of the service.
         """
         if not (
             self.library_edit_supported(provider, MediaType.TRACK)
             and self.library_sync_back_enabled(provider, MediaType.TRACK)
         ):
             return
-        in_library = bool(favorite)
-        if bool(mapping.in_library) == in_library:
-            return
-        if in_library:
+        if not favorite:
+            self.mass.create_task(self._remove_library_like(provider, mapping, int(track.item_id)))
+        elif not added_to_library:
             prov_item = deepcopy(track)
             prov_item.provider = mapping.provider_instance
             prov_item.item_id = mapping.item_id
             self.mass.create_task(provider.library_add(prov_item))
-        else:
-            self.mass.create_task(provider.library_remove(mapping.item_id, MediaType.TRACK))
-        # the next like or unlike sees what the service holds now, not what the last sync saw
-        await self.tracks.update_provider_mapping(
-            track.item_id, mapping.provider_instance, mapping.item_id, in_library=in_library
-        )
+
+    async def _remove_library_like(
+        self, provider: MusicProvider, mapping: ProviderMapping, library_track_id: int
+    ) -> None:
+        """Remove a track from the library of a service whose library tracks are its likes."""
+        if await provider.library_remove(mapping.item_id, MediaType.TRACK):
+            await provider.unlist_library_track(library_track_id, mapping.item_id)
 
     def _write_target_mappings(
         self,

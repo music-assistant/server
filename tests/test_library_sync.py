@@ -14,6 +14,7 @@ from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
     EventType,
     MediaType,
+    ProviderFeature,
     ProviderSharing,
     ProviderType,
 )
@@ -53,6 +54,8 @@ from music_assistant.providers.tidal.provider import TidalProvider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from music_assistant.mass import MusicAssistant
 
 # --- Helpers ---
@@ -1684,6 +1687,10 @@ class LikesLibraryProvider(FakeMusicProvider):
             track.favorite = self.reported_favorite
             yield track
 
+    async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """Remove a track from the library, which the service confirms."""
+        return True
+
     def _handle_sync_item_failure(
         self, media_type: MediaType, item_ref: str | None, err: Exception
     ) -> None:
@@ -1721,30 +1728,45 @@ def likes_provider(mass_minimal: MusicAssistant) -> LikesLibraryProvider:
         CONF_LOG_LEVEL: "GLOBAL",
     }
     config.get_value.side_effect = lambda key, default=None: values.get(key, default)
-    return LikesLibraryProvider(mass_minimal, manifest, config)
+    return LikesLibraryProvider(
+        mass_minimal,
+        manifest,
+        config,
+        {ProviderFeature.LIBRARY_TRACKS, ProviderFeature.LIBRARY_TRACKS_EDIT},
+    )
 
 
 def _listed_before(
     mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, db_ids: set[int] | None
-) -> None:
+) -> dict[str, list[int]]:
     """
     Let the cache hold the given tracks as the source's previous listing.
 
     :param db_ids: The library ids of the previous listing, None for a source never listed.
+    :return: The previous listings the cache holds, by media type.
     """
+    listings = {} if db_ids is None else {MediaType.TRACK.value: sorted(db_ids)}
 
     async def _get(key: str, category: int = 0, **kwargs: Any) -> Any:
-        if category == CACHE_CATEGORY_PREV_LIBRARY_IDS and key == MediaType.TRACK.value:
-            return None if db_ids is None else list(db_ids)
+        if category == CACHE_CATEGORY_PREV_LIBRARY_IDS:
+            return listings.get(key)
         return kwargs.get("default")
 
+    async def _set(key: str, data: Any, category: int = 0, **_kwargs: Any) -> None:
+        if category == CACHE_CATEGORY_PREV_LIBRARY_IDS:
+            listings[key] = data
+
     monkeypatch.setattr(mass.cache, "get", _get)
+    monkeypatch.setattr(mass.cache, "set", _set)
+    return listings
 
 
-async def _owner_states(music: MusicController) -> dict[int, bool | None]:
-    """Return the owner's stored state per library track."""
+async def _owner_states(
+    music: MusicController, user_id: str = LIKES_OWNER
+) -> dict[int, bool | None]:
+    """Return the stored state per library track of the owner, or of the given user."""
     rows = await music.database.get_rows(
-        DB_TABLE_FAVORITES, {"media_type": MediaType.TRACK.value, "user_id": LIKES_OWNER}
+        DB_TABLE_FAVORITES, {"media_type": MediaType.TRACK.value, "user_id": user_id}
     )
     return {
         int(row["item_id"]): None if row["favorite"] is None else bool(row["favorite"])
@@ -1762,6 +1784,23 @@ async def _first_sync(
     await music.favorites.set(MediaType.TRACK, removed, None, [LIKES_OWNER])
     await music.favorites.set(MediaType.TRACK, disliked, False, [LIKES_OWNER])
     return db_ids
+
+
+def _home_of(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, *user_ids: str) -> None:
+    """Let the server have the given users."""
+    webserver = MagicMock()
+    webserver.auth.list_users = AsyncMock(
+        return_value=[
+            User(user_id=user_id, username=user_id, role=UserRole.USER) for user_id in user_ids
+        ]
+    )
+    monkeypatch.setattr(mass, "webserver", webserver, raising=False)
+
+
+async def _source_mapping(music: MusicController, db_id: int) -> ProviderMapping:
+    """Return the mapping of a library track on the likes source."""
+    track = await music.tracks.get_library_item(db_id)
+    return next(m for m in track.provider_mappings if m.provider_instance == LIKES_SOURCE)
 
 
 async def test_every_listed_track_of_a_library_of_likes_is_liked(
@@ -1843,3 +1882,131 @@ async def test_a_track_new_in_another_library_keeps_a_dislike(
 def test_services_whose_library_tracks_are_their_likes(provider_cls: type[MusicProvider]) -> None:
     """On Spotify, Tidal and Qobuz a liked track is a track in the account's library."""
     assert object.__new__(provider_cls).library_tracks_are_likes is True
+
+
+@pytest.mark.parametrize("reported_favorite", [None, True])
+async def test_a_library_of_likes_several_users_share_holds_none_of_their_likes(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    reported_favorite: bool | None,
+) -> None:
+    """An account of the whole home with two users only fills in what it reports, for both."""
+    set_music_source_access(likes_music.mass, {LIKES_SOURCE: None})
+    _home_of(likes_music.mass, monkeypatch, LIKES_OWNER, "user-b")
+    likes_provider.reported_favorite = reported_favorite
+    _listed_before(likes_music.mass, monkeypatch, None)
+    db_ids = sorted(await likes_provider._sync_library_tracks())
+    await likes_music.favorites.set(MediaType.TRACK, db_ids[0], False, [LIKES_OWNER])
+    _listed_before(likes_music.mass, monkeypatch, set())
+
+    await likes_provider._sync_library_tracks()
+
+    reported = {} if reported_favorite is None else dict.fromkeys(db_ids[1:], True)
+    assert await _owner_states(likes_music) == {db_ids[0]: False, **reported}
+    other = {} if reported_favorite is None else dict.fromkeys(db_ids, True)
+    assert await _owner_states(likes_music, "user-b") == other
+
+
+@pytest.mark.parametrize(
+    ("access", "users"),
+    [
+        # an owned account is its owner's, however many users the home has
+        (ProviderAccess(owner=LIKES_OWNER), (LIKES_OWNER, "user-b")),
+        (None, (LIKES_OWNER,)),
+    ],
+)
+async def test_a_library_of_likes_of_one_user_holds_that_users_likes(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    access: ProviderAccess | None,
+    users: tuple[str, ...],
+) -> None:
+    """The library tracks of an account of one user are that user's likes, also when new."""
+    set_music_source_access(likes_music.mass, {LIKES_SOURCE: access})
+    _home_of(likes_music.mass, monkeypatch, *users)
+    db_ids = await _first_sync(likes_music, likes_provider, monkeypatch)
+    _listed_before(likes_music.mass, monkeypatch, set())
+
+    await likes_provider._sync_library_tracks()
+
+    assert await _owner_states(likes_music) == dict.fromkeys(db_ids, True)
+    assert await _owner_states(likes_music, "user-b") == {}
+
+
+@pytest.mark.parametrize("deletions", [True, False])
+async def test_an_unlisted_track_leaves_the_listing(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    deletions: bool,
+) -> None:
+    """A track removed from the service leaves the listing, and the library with deletions on."""
+    db_ids = await _first_sync(likes_music, likes_provider, monkeypatch)
+    listings = _listed_before(likes_music.mass, monkeypatch, set(db_ids))
+    monkeypatch.setattr(likes_provider, "library_sync_deletions_enabled", lambda: deletions)
+    mapping = await _source_mapping(likes_music, db_ids[2])
+
+    await likes_provider.unlist_library_track(db_ids[2], mapping.item_id)
+
+    assert listings[MediaType.TRACK.value] == [db_ids[0], db_ids[1], db_ids[3]]
+    assert (await _source_mapping(likes_music, db_ids[2])).in_library is not deletions
+
+
+async def test_a_track_that_was_not_listed_stays_in_the_library(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A track the last listing did not hold, such as one an album import brought in, stays."""
+    db_ids = await _first_sync(likes_music, likes_provider, monkeypatch)
+    listings = _listed_before(likes_music.mass, monkeypatch, set(db_ids[:3]))
+    mapping = await _source_mapping(likes_music, db_ids[3])
+
+    await likes_provider.unlist_library_track(db_ids[3], mapping.item_id)
+
+    assert listings[MediaType.TRACK.value] == db_ids[:3]
+    assert (await _source_mapping(likes_music, db_ids[3])).in_library is True
+
+
+async def test_a_like_given_again_at_the_service_after_an_unlike_brings_the_heart_back(
+    likes_music: MusicController,
+    likes_provider: LikesLibraryProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unlike in Music Assistant, then a like at the service before the next sync."""
+    db_ids = await _first_sync(likes_music, likes_provider, monkeypatch)
+    listings = _listed_before(likes_music.mass, monkeypatch, set(db_ids))
+    likes_provider.available = True
+    monkeypatch.setattr(
+        likes_music.mass,
+        "get_provider",
+        lambda instance_id, *_a, **_k: likes_provider if instance_id == LIKES_SOURCE else None,
+    )
+    monkeypatch.setattr(likes_music.mass.cache, "delete", AsyncMock())
+    # get_item reads the audio analysis of a track
+    streams = MagicMock()
+    streams.audio_analysis.get_track_audio_metadata = AsyncMock(return_value=None)
+    monkeypatch.setattr(likes_music.mass, "streams", streams, raising=False)
+    tasks: list[Coroutine[Any, Any, Any]] = []
+    monkeypatch.setattr(
+        likes_music.mass, "create_task", lambda target, *_a, **_k: tasks.append(target)
+    )
+    owner = User(user_id=LIKES_OWNER, username=LIKES_OWNER, role=UserRole.USER)
+    unliked = db_ids[2]
+
+    with patch("music_assistant.controllers.music.controller.get_current_user", return_value=owner):
+        await likes_music.set_item_favorite(
+            await likes_music.tracks.get_library_item(unliked), None
+        )
+    for task in tasks:
+        await task
+
+    assert unliked not in listings[MediaType.TRACK.value]
+    assert (await _source_mapping(likes_music, unliked)).in_library is False
+    # the service lists the track again: the user liked it there
+    await likes_provider._sync_library_tracks()
+
+    assert (await _owner_states(likes_music))[unliked] is True
+    assert (await _source_mapping(likes_music, unliked)).in_library is True

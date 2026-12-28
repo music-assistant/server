@@ -111,7 +111,7 @@ class FavoritesStore:
         :param item_id: Library (database) id of the item.
         :param favorite: True for a like, False for a dislike.
         """
-        if not (user_ids := await self._user_ids_of_source(provider_instance_id)):
+        if not (user_ids := await self.user_ids_of_source(provider_instance_id)):
             return
         timestamp = int(time.time())
         rows = ", ".join(
@@ -148,7 +148,7 @@ class FavoritesStore:
         :param item_id: Library (database) id of the item.
         :param favorite: True for a like, False for a dislike, None to clear the state.
         """
-        user_ids = await self._user_ids_of_source(provider_instance_id)
+        user_ids = await self.user_ids_of_source(provider_instance_id)
         if favorite is None:
             # a user without a state has nothing to clear, and a cleared state would keep
             # another source from filling one in
@@ -343,8 +343,14 @@ class FavoritesStore:
             )
         await self.release_user(PENDING_USER_ID)
 
-    async def _user_ids_of_source(self, provider_instance_id: str) -> list[str]:
-        """Return the users that get the states a source reports: its owner, else all it serves."""
+    async def user_ids_of_source(self, provider_instance_id: str) -> list[str]:
+        """
+        Return the users whose likes and dislikes a music source holds.
+
+        That is the owner of the source, or every user it serves when it has no owner.
+
+        :param provider_instance_id: The music source.
+        """
         access = source_access(self.mass, provider_instance_id)
         if access and access.owner:
             return [access.owner]
