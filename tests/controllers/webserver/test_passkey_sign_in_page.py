@@ -697,8 +697,8 @@ async def test_the_page_is_never_framed_or_cached(
     nonce = re.search(r"script-src 'nonce-([^']+)'", policy)
     assert nonce is not None
     page = await first.text()
-    assert re.findall(r"<script[^>]*>", page) == [f'<script nonce="{nonce[1]}">']
-    assert not re.search(r"<style|\sstyle=|\son\w+=", page)
+    assert re.findall(r"<script[^>]*>", page, re.IGNORECASE) == [f'<script nonce="{nonce[1]}">']
+    assert not re.search(r"<style|\sstyle=|\son\w+=", page, re.IGNORECASE)
     assert nonce[1] not in second.headers["Content-Security-Policy"]
 
 
