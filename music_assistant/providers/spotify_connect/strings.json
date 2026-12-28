@@ -56,10 +56,6 @@
     }
   },
   "setup_flow": {
-    "backend": {
-      "title": "Playback engine",
-      "description": "Spotify Connect runs on Spotify Soloist by default, Spotify's official playback engine."
-    },
     "soloist_terms": {
       "title": "About Spotify Soloist",
       "description": "Spotify Soloist is Spotify's official playback engine for devices without a screen. Spotify does not allow Music Assistant to include it, so your permission is needed below.\n\n[Soloist documentation](https://developer.spotify.com/documentation/soloist) · [Spotify's terms of use](https://www.spotify.com/legal/end-user-agreement/)"
@@ -75,7 +71,7 @@
   },
   "errors": {
     "not_active_device": "'{0}' is not the active Spotify playback device. Open the Spotify app, select it as the playback device, and try again.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Continue with Spotify Soloist to go back to that step.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
     "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose go-librespot (deprecated) instead.",
     "soloist_download_failed": "The Spotify Soloist app could not be downloaded from Spotify. Check the server's internet connection and try again.",

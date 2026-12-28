@@ -2598,11 +2598,10 @@ async def test_spotify_flow_hosted_bounce_roundtrip(
         assert step.flow_id in base64.urlsafe_b64decode(state + "=" * (-len(state) % 4)).decode()
         session = flow_mass.config._setup_flows[step.flow_id].session
         await _fire_callback(flow_mass, step.flow_id, "code=auth_code&state=xyz")
-        # playback needs an explicit backend choice; stay on librespot here
+        # the soloist step holds the backend choice; stay on librespot here
         await _wait_for(
             lambda: (
-                session.current_step is not None
-                and session.current_step.step_id == "playback_backend"
+                session.current_step is not None and session.current_step.step_id == "soloist_terms"
             )
         )
         await flow_mass.config.submit_setup_flow(
@@ -3102,11 +3101,10 @@ async def test_spotify_flow_rejects_playback_authorized_by_another_account(
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
         session = flow_mass.config._setup_flows[step.flow_id].session
         await _fire_callback(flow_mass, step.flow_id, "code=auth_code&state=xyz")
-        # playback needs an explicit backend choice; stay on librespot here
+        # the soloist step holds the backend choice; stay on librespot here
         await _wait_for(
             lambda: (
-                session.current_step is not None
-                and session.current_step.step_id == "playback_backend"
+                session.current_step is not None and session.current_step.step_id == "soloist_terms"
             )
         )
         await flow_mass.config.submit_setup_flow(
