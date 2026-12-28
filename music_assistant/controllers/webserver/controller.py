@@ -59,7 +59,6 @@ from yarl import URL
 
 from music_assistant.constants import (
     APP_MA_HOST,
-    CONF_AUTH_ALLOW_SELF_REGISTRATION,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_VALUE_AUTO,
@@ -958,14 +957,6 @@ class WebserverController(CoreController):
                 default_value=_default_server_name(),
                 # not required: clearing the value restores the default name
                 required=False,
-                requires_reload=False,
-            ),
-            ConfigEntry(
-                key=CONF_AUTH_ALLOW_SELF_REGISTRATION,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=True,
-                hidden=not any(provider.domain == "hass" for provider in self.mass.providers),
-                category="account_access",
                 requires_reload=False,
             ),
             ConfigEntry(

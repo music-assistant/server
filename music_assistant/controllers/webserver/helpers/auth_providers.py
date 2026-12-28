@@ -500,11 +500,6 @@ class LoginProvider(ABC):
         self.logger = LOGGER
 
     @property
-    def allow_self_registration(self) -> bool:
-        """Return whether self-registration is allowed for this provider."""
-        return False
-
-    @property
     def auth_manager(self) -> AuthenticationManager:
         """Get auth manager from webserver."""
         return self.mass.webserver.auth

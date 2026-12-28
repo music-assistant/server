@@ -624,8 +624,7 @@
     "discover": "Discover",
     "debug": "Debug",
     "server": "Server",
-    "recommendations": "Recommendations",
-    "account_access": "Account access"
+    "recommendations": "Recommendations"
   },
   "media": {
     "genre": {

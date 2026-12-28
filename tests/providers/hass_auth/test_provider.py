@@ -23,7 +23,7 @@ from music_assistant_models.enums import ProviderType
 from music_assistant_models.errors import RateLimited
 from music_assistant_models.provider import ProviderManifest
 
-from music_assistant.constants import CONF_AUTH_ALLOW_SELF_REGISTRATION, HOMEASSISTANT_SYSTEM_USER
+from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.webserver.auth import (
     SIGN_IN_EXPIRED_MESSAGE,
     AuthenticationManager,
@@ -44,7 +44,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
 )
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.providers import hass_auth
-from music_assistant.providers.hass_auth import HomeAssistantAuthProvider
+from music_assistant.providers.hass_auth import CONF_CREATE_USERS, HomeAssistantAuthProvider
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -83,7 +83,7 @@ async def auth_manager(mass_minimal: MusicAssistant) -> AsyncGenerator[Authentic
 
 
 @pytest.fixture
-def provider(auth_manager: AuthenticationManager) -> HomeAssistantAuthProvider:
+async def provider(auth_manager: AuthenticationManager) -> HomeAssistantAuthProvider:
     """
     Load the Home Assistant sign-in, next to a hass plugin that is not connected.
 
@@ -98,6 +98,9 @@ def provider(auth_manager: AuthenticationManager) -> HomeAssistantAuthProvider:
         values={}, type=ProviderType.AUTH, domain="hass_auth", instance_id="hass_auth", enabled=True
     )
     provider = HomeAssistantAuthProvider(mass, manifest, config)
+    for entry in await provider.get_config_entries():
+        entry.parse_value(None)
+        config.values[entry.key] = entry
     provider.available = True
     mass._providers[provider.instance_id] = provider
     return provider
@@ -220,11 +223,11 @@ async def test_ha_login_callback_signs_in_an_enabled_linked_user(
     assert result.user.display_name == "Alice from HA"
 
 
-async def test_ha_login_callback_refuses_a_new_user_with_self_registration_off(
+async def test_ha_login_callback_refuses_a_new_user_with_create_users_off(
     auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
 ) -> None:
-    """With self-registration off, the HA login refuses an unknown HA user and creates nothing."""
-    auth_manager.webserver.config.update({CONF_AUTH_ALLOW_SELF_REGISTRATION: False})
+    """With creating users off, the HA login refuses an unknown HA user and creates nothing."""
+    provider.config.update({CONF_CREATE_USERS: False})
     user_count = len(await auth_manager.list_users())
 
     result = await _ha_login_callback(
@@ -236,6 +239,25 @@ async def test_ha_login_callback_refuses_a_new_user_with_self_registration_off(
     )
     assert len(await auth_manager.list_users()) == user_count
     assert await _get_ha_link(auth_manager, "ha_carol") is None
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "same_username"])
+async def test_ha_login_callback_signs_in_an_existing_user_with_create_users_off(
+    auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider, linked: bool
+) -> None:
+    """
+    With creating users off, a user that exists still signs in with Home Assistant.
+
+    :param linked: Whether the user is linked to the HA account, else it shares its username.
+    """
+    provider.config.update({CONF_CREATE_USERS: False})
+    user = await _create_user(auth_manager, "alice", ha_user_id="ha_alice" if linked else None)
+
+    result = await _ha_login_callback(auth_manager, provider, "ha_alice", ("alice", None, None))
+
+    assert result.success
+    assert result.user is not None
+    assert result.user.user_id == user.user_id
 
 
 async def test_ha_login_callback_keeps_the_username_link_guards(
@@ -720,26 +742,26 @@ async def test_a_failed_ha_lookup_is_not_retried_right_away(
 
 
 @pytest.mark.parametrize(
-    ("disabled", "self_registration", "translation_key"),
+    ("disabled", "create_users", "translation_key"),
     [(True, True, "user_account_disabled"), (False, False, "self_registration_disabled")],
-    ids=["disabled_user", "self_registration_off"],
+    ids=["disabled_user", "create_users_off"],
 )
 async def test_ha_login_exchange_refuses_a_user_that_may_not_sign_in(
     auth_manager: AuthenticationManager,
     provider: HomeAssistantAuthProvider,
     disabled: bool,
-    self_registration: bool,
+    create_users: bool,
     translation_key: str,
 ) -> None:
     """
-    The remote app exchange refuses a disabled user and an unknown one without self-registration.
+    The remote app exchange refuses a disabled user and an unknown one when no users are created.
 
     :param disabled: Whether the linked user exists and is disabled (else no user exists).
-    :param self_registration: Whether self-registration is allowed.
+    :param create_users: Whether the option to create users is on.
     :param translation_key: The expected translation key of the error.
     """
     mass = auth_manager.mass
-    auth_manager.webserver.config.update({CONF_AUTH_ALLOW_SELF_REGISTRATION: self_registration})
+    provider.config.update({CONF_CREATE_USERS: create_users})
     if disabled:
         await _create_user(auth_manager, "alice", ha_user_id="ha_alice", disabled=True)
     user_count = len(await auth_manager.list_users())
