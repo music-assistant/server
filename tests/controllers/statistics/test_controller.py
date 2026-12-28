@@ -681,6 +681,7 @@ async def test_history_candidates_selects_unique_searchable_music_sources(
     """Default searches use one streaming account per service; explicit selection keeps both."""
     providers = []
     for instance_id, domain, is_streaming in (
+        ("stream-unavailable", "stream", True),
         ("stream-one", "stream", True),
         ("stream-two", "stream", True),
         ("local-one", "local", False),
@@ -691,7 +692,7 @@ async def test_history_candidates_selects_unique_searchable_music_sources(
         provider.instance_id = instance_id
         provider.domain = domain
         provider.is_streaming_provider = is_streaming
-        provider.available = True
+        provider.available = instance_id != "stream-unavailable"
         provider.supported_features = (
             set() if instance_id == "no-search" else {ProviderFeature.SEARCH}
         )
@@ -705,7 +706,10 @@ async def test_history_candidates_selects_unique_searchable_music_sources(
             mass.config,
             "get_provider_configs",
             new_callable=AsyncMock,
-            return_value=[Mock(instance_id="stream-offline", domain="stream", enabled=True)],
+            return_value=[
+                Mock(instance_id="stream-offline", domain="stream", enabled=True),
+                Mock(instance_id="stream-unavailable", domain="stream", enabled=True),
+            ],
         ),
         patch.object(
             mass.music,
@@ -791,11 +795,53 @@ async def test_history_candidates_match_title_version(mass: MusicAssistant) -> N
     ] == [["remaster-2011", "inline-2011"], ["original"], ["feat-alice"], []]
 
 
-async def test_history_candidates_reports_unloaded_music_source(mass: MusicAssistant) -> None:
-    """Automatic selection cannot silently omit an enabled music source."""
-    config = Mock(instance_id="offline", enabled=True)
+@pytest.mark.parametrize(
+    ("has_available_provider", "offline_loaded"),
+    [(True, False), (False, False), (True, True)],
+    ids=["mixed", "all-offline", "loaded-but-unavailable"],
+)
+async def test_history_candidates_reports_unavailable_music_source(
+    mass: MusicAssistant, has_available_provider: bool, offline_loaded: bool
+) -> None:
+    """Keep available matches and mark unmatched tracks incomplete when a source is offline."""
+    config = Mock(instance_id="offline", domain="offline", enabled=True)
+    provider = Mock(spec=MusicProvider)
+    provider.instance_id = "test-provider"
+    provider.domain = "test"
+    provider.available = True
+    provider.is_streaming_provider = True
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    loaded = [provider] if has_available_provider else []
+    if offline_loaded:
+        loaded.append(
+            Mock(
+                spec=MusicProvider,
+                instance_id=config.instance_id,
+                domain=config.domain,
+                available=False,
+                supported_features={ProviderFeature.SEARCH},
+                supported_media_types={MediaType.TRACK},
+            )
+        )
+    track = Track(
+        item_id="track",
+        provider=provider.instance_id,
+        name="Found",
+        artists=UniqueList(
+            [ItemMapping(item_id="artist", provider=provider.instance_id, name="Artist")]
+        ),
+        album=ItemMapping(item_id="album", provider=provider.instance_id, name="Album"),
+        provider_mappings={_provider_mapping("track")},
+    )
+    args = (["Found", "Missing"], ["Artist"] * 2, ["Album"] * 2, [""] * 2)
     with (
-        patch.object(type(mass.music), "providers", new_callable=PropertyMock, return_value=[]),
+        patch.object(
+            type(mass.music),
+            "providers",
+            new_callable=PropertyMock,
+            return_value=loaded,
+        ),
         patch.object(
             mass.config, "get_provider_configs", new_callable=AsyncMock, return_value=[config]
         ),
@@ -803,13 +849,35 @@ async def test_history_candidates_reports_unloaded_music_source(mass: MusicAssis
             "music_assistant.controllers.statistics.history.visible_music_sources",
             return_value=None,
         ),
-        pytest.raises(ResourceTemporarilyUnavailable, match="offline"),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(
+            mass.music,
+            "search_provider",
+            new_callable=AsyncMock,
+            return_value=SearchResults(tracks=[track]),
+        ) as search,
     ):
-        await mass.statistics.search_history_candidates(["Track"], ["Artist"], ["Album"], [""])
+        expected_match = SearchResults(tracks=[track]) if has_available_provider else None
+        assert await mass.statistics.search_history_candidates(*args) == [expected_match, None]
+        assert [call.args[1] for call in search.await_args_list] == (
+            ["test-provider"] if has_available_provider else []
+        )
+        if has_available_provider:
+            explicit = await mass.statistics.search_history_candidates(
+                *args, providers=["test-provider"]
+            )
+            assert explicit == [expected_match, SearchResults()]
 
 
-async def test_import_provider_history_from_search(mass: MusicAssistant) -> None:
-    """Only the searching user can import a fresh, visible provider candidate."""
+@pytest.mark.parametrize("candidate_duration", [0, 200])
+async def test_import_provider_history_from_search(
+    mass: MusicAssistant, candidate_duration: int
+) -> None:
+    """Only the searching user can import a fresh, visible candidate, with a known duration."""
     user = await mass.webserver.auth.create_user("provider-history-import")
     other_user = await mass.webserver.auth.create_user("other-history-import")
     provider = Mock(spec=MusicProvider)
@@ -820,7 +888,7 @@ async def test_import_provider_history_from_search(mass: MusicAssistant) -> None
         item_id="track",
         provider="test",
         name="Track",
-        duration=180,
+        duration=candidate_duration,
         provider_mappings={_provider_mapping("track")},
         album=ItemMapping(item_id="album", provider="test", name="Album"),
         artists=UniqueList(
@@ -856,7 +924,7 @@ async def test_import_provider_history_from_search(mass: MusicAssistant) -> None
                 == "would_import"
             )
             library_track = await mass.music.tracks.add_item_to_library(
-                replace(track, name="Local title", provider="library", item_id="0")
+                replace(track, name="Local title", provider="library", item_id="0", duration=180)
             )
             await mass.music.database.insert(
                 DB_TABLE_PLAY_HISTORY,
@@ -873,6 +941,25 @@ async def test_import_provider_history_from_search(mass: MusicAssistant) -> None
                 await mass.statistics.import_track_play("track", 1_000, provider="test-provider")
                 == "possible_duplicate"
             )
+            assert (
+                await mass.statistics.import_track_play(
+                    "track", 1_000, dry_run=False, provider="test-provider"
+                )
+                == "possible_duplicate"
+            )
+            duration = candidate_duration or library_track.duration
+            repeat_at = 1_010 + duration
+            assert (
+                await mass.statistics.import_track_play(
+                    "track", repeat_at, dry_run=False, provider="test-provider"
+                )
+                == "imported"
+            )
+            play = await mass.music.database.get_row(
+                DB_TABLE_PLAY_HISTORY, {"userid": user.user_id, "timestamp": repeat_at}
+            )
+            assert play is not None
+            assert play["duration"] == duration
             with (
                 patch.object(
                     mass.music,

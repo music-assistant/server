@@ -263,11 +263,11 @@ async def search_history_candidates(
     Find historical track candidates using bounded searches on selected providers.
 
     Results follow the input order. Each result contains compact tracks, or is null when no
-    candidate was found in incomplete results. Candidate lists may be incomplete, and a single
-    candidate is not proof of identity. For imports, use the provider_instance from a
-    provider mapping whose item_id matches the track's item_id, not the track's provider
-    field, which may be a service domain. Candidates are temporary; search again if
-    one is unavailable.
+    candidate was found in incomplete results, for example when a default source is unavailable.
+    Candidate lists may be incomplete, and a single candidate is not proof of identity.
+    For imports, use the provider_instance from a mapping whose item_id matches the
+    track's item_id, not the track's provider field, which may be a service domain.
+    Candidates are temporary; search again if one is unavailable.
     Unmatched tracks may be searched by artist and title when an artist search may be truncated.
     By default, at most one visible account per streaming service is searched.
 
@@ -308,6 +308,7 @@ async def import_track_play(
     mappings), only exact timestamps are checked.
     Review possible duplicates before importing; nearby plays can be distinct repeats.
     Imports count the track's known duration as listening time, not the actual time heard.
+    If the candidate has no duration, use the matching library track's duration when known.
     Provider tracks must come from a recent candidate search; search again if unavailable.
 
     :param track_id: Track ID on the selected provider.

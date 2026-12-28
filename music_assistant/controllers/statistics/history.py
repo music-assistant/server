@@ -74,10 +74,11 @@ class HistoryMixin(_StatisticsBase):
         Find provider candidates for historical tracks using bounded provider searches.
 
         The result corresponds to the input order. None means no candidate was found and
-        a provider result may have been truncated or lacks full track details. An empty
-        result means no sufficiently supported candidate was found. Candidate lists may
-        be incomplete and do not prove that no other matches exist. When an artist search
-        may have been truncated, unmatched tracks are also searched by artist and title.
+        a source in the default selection may be unavailable, or a provider result was
+        possibly truncated or lacked full track details. An empty result means no sufficiently
+        supported candidate was found. Candidate lists may be incomplete and do not prove
+        that no other matches exist. When an artist search may have been truncated, unmatched
+        tracks are also searched by artist and title.
         Candidates are temporarily cached for import and may need to be searched again.
         By default, at most one visible account per streaming service is searched.
 
@@ -108,9 +109,10 @@ class HistoryMixin(_StatisticsBase):
             artist_names.setdefault(artist.strip().casefold(), artist.strip())
         if len(artist_names) > 5:
             raise InvalidDataError("At most five artists can be searched at once")
+        sources_incomplete = False
         if providers is None:
-            providers = await self._get_default_history_search_providers()
-        if not providers or len(set(providers)) != len(providers):
+            providers, sources_incomplete = await self._get_default_history_search_providers()
+        if (not providers and not sources_incomplete) or len(set(providers)) != len(providers):
             raise InvalidDataError("Select at least one distinct searchable provider")
         for instance_id in providers:
             provider = self.mass.music.resolve_visible_provider(instance_id, strict=True)
@@ -169,7 +171,9 @@ class HistoryMixin(_StatisticsBase):
                     if _matches_history_candidate(track, title, artist, album, mbid, True)
                 ]
             matched.append(
-                None if not candidates and key in incomplete else SearchResults(tracks=candidates)
+                None
+                if not candidates and (sources_incomplete or key in incomplete)
+                else SearchResults(tracks=candidates)
             )
         if user := get_current_user():
             await self._cache_history_candidates(user.user_id, matched, set(providers))
@@ -278,7 +282,8 @@ class HistoryMixin(_StatisticsBase):
         reported as a possible duplicate. Without a known duration or matching track IDs
         (including library mappings), only exact timestamps are checked.
         Nearby plays can be distinct repeats. Imports count the track's known duration as
-        listening time, not the actual time heard.
+        listening time, not the actual time heard. If a candidate has no duration, a
+        matching library track supplies it when known.
         The import does not update playback progress, library play counts, or last-played
         fields, and does not send play reports to providers.
         A successful import refreshes the user's seasonal wraps on the next request.
@@ -317,6 +322,7 @@ class HistoryMixin(_StatisticsBase):
                     "History candidate is unavailable or expired; search again in a smaller batch"
                 )
             track = cached[1]
+        track_duration = track.duration
         provider_domain = None
         if track.provider == "library":
             provider = "library"
@@ -326,6 +332,8 @@ class HistoryMixin(_StatisticsBase):
                 track.item_id, provider
             )
             library_id = library_track.item_id if library_track is not None else None
+            if track_duration <= 0 and library_track is not None:
+                track_duration = library_track.duration
             # Some providers stamp plays with the domain instead of the account. Only
             # catalogue IDs shared by the service's accounts are safe to match that way.
             if isinstance(source_provider, MusicProvider) and source_provider.is_streaming_provider:
@@ -340,7 +348,7 @@ class HistoryMixin(_StatisticsBase):
                     None,
                 )
 
-        duration = track.duration if track.duration > 0 else None
+        duration = track_duration if track_duration > 0 else None
         timestamp_match = (
             "history.timestamp > :earliest AND history.timestamp < :latest"
             if duration
@@ -438,35 +446,42 @@ class HistoryMixin(_StatisticsBase):
             await self.mass.statistics.invalidate_seasonal_wrap(user_id)
         return "imported" if inserted else "possible_duplicate"
 
-    async def _get_default_history_search_providers(self) -> list[str]:
-        """Select visible searchable sources, using one account per streaming service."""
+    async def _get_default_history_search_providers(self) -> tuple[list[str], bool]:
+        """Select visible search sources and report whether any may be missing."""
         configs = await self.mass.config.get_provider_configs(
             provider_type=ProviderType.MUSIC, include_unavailable=True
         )
         loaded = {provider.instance_id: provider for provider in self.mass.music.providers}
-        providers = [
-            instance_id
-            for instance_id in self.mass.music.get_unique_providers()
-            if ProviderFeature.SEARCH in loaded[instance_id].supported_features
-            and MediaType.TRACK in loaded[instance_id].supported_media_types
-        ]
-        covered_streaming_domains = {
-            loaded[instance_id].domain
-            for instance_id in providers
-            if loaded[instance_id].is_streaming_provider
-        }
+        providers: list[str] = []
+        unavailable: set[str] = set()
+        covered_streaming_domains: set[str] = set()
+        for instance_id, provider in loaded.items():
+            if (
+                ProviderFeature.SEARCH not in provider.supported_features
+                or MediaType.TRACK not in provider.supported_media_types
+            ):
+                continue
+            if not provider.available:
+                unavailable.add(instance_id)
+                continue
+            if provider.is_streaming_provider:
+                if provider.domain in covered_streaming_domains:
+                    continue
+                covered_streaming_domains.add(provider.domain)
+            providers.append(instance_id)
         visible = visible_music_sources(self.mass, get_current_user())
         for config in configs:
             if (
                 config.enabled
                 and (visible is None or config.instance_id in visible)
-                and config.instance_id not in loaded
+                and (config.instance_id not in loaded or config.instance_id in unavailable)
                 and config.domain not in covered_streaming_domains
             ):
-                raise ResourceTemporarilyUnavailable(
-                    f"Configured music source {config.instance_id} is unavailable"
+                self.logger.debug(
+                    "History search could not use music source %s", config.instance_id
                 )
-        return providers
+                return providers, True
+        return providers, False
 
     async def _cache_history_candidates(
         self, user_id: str, results: list[SearchResults | None], providers: set[str]
