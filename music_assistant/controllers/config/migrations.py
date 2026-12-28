@@ -166,6 +166,10 @@ LEGACY_CLICK_ACTION_KEYS = (
     "default_click_action_podcast_episode",
 )
 
+# removed web server setting for creating a user at a Home Assistant sign-in, only referenced by
+# its migration
+LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY = "auth_allow_self_registration"
+
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
 # its migration
@@ -942,6 +946,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # another zone while the speaker is away. It reads the split tree, so it runs after the split.
     # TODO: remove after 2.13 release
     if _migrate_sonos_zones(data):
+        changed = True
+
+    # Move the web server setting for creating a user at a Home Assistant sign-in to the option
+    # of that sign-in method.
+    # TODO: remove after 2.13 release
+    if _migrate_self_registration_to_hass_auth(data):
         changed = True
 
     return changed
@@ -2946,6 +2956,40 @@ def _migrate_sonos_zones(data: dict[str, Any]) -> bool:
         identifiers.append([IdentifierType.ZONE.value, zone])
         changed = True
     return changed
+
+
+def _migrate_self_registration_to_hass_auth(data: dict[str, Any]) -> bool:
+    """Move a switched off web server self-registration to the Home Assistant sign-in method."""
+    core_cfg = data.get(CONF_CORE)
+    webserver_cfg = core_cfg.get("webserver") if isinstance(core_cfg, dict) else None
+    webserver_values = webserver_cfg.get("values") if isinstance(webserver_cfg, dict) else None
+    if (
+        not isinstance(webserver_values, dict)
+        or LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY not in webserver_values
+    ):
+        return False
+    all_provider_configs = data.setdefault(CONF_PROVIDERS, {})
+    if not isinstance(all_provider_configs, dict):
+        return False
+    # creating users is on by default, so only a stored off has to be kept
+    if webserver_values.pop(LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY) is not False:
+        return True
+    hass_auth_cfg = all_provider_configs.get("hass_auth")
+    if not isinstance(hass_auth_cfg, dict):
+        # the startup only creates the config of a builtin provider that has none, so the
+        # value is stored in the config it would create
+        hass_auth_cfg = all_provider_configs["hass_auth"] = {
+            "type": ProviderType.AUTH.value,
+            "domain": "hass_auth",
+            "instance_id": "hass_auth",
+            "name": "Home Assistant",
+            "enabled": True,
+        }
+    if not isinstance(values := hass_auth_cfg.get("values"), dict):
+        values = hass_auth_cfg["values"] = {}
+    values["create_users"] = False
+    LOGGER.info("Moved the self-registration setting to the Home Assistant sign-in method")
+    return True
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:

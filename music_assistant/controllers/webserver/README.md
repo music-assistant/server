@@ -281,12 +281,12 @@ app with its query kept: the web app has its own sign-in page and reads a join c
 4. **Token Exchange**: Code exchanged for HA access token. The server exchanges the code itself;
    as add-on it reaches Home Assistant on its internal URL first, then the external and cloud URL
 5. **User Lookup/Creation**: The user linked to the HA account is used. Otherwise the HA account
-   is linked to the MA user with the same username, or a new user is created (when
-   self-registration allows it). Linking by username is refused for a service account or the
-   reserved system account, for an account already linked to another external account or to an
-   identity at an identity provider, and for an administrator when the HA user is not one or its
-   role can not be read. A refused link fails the sign-in and creates no second account. An HA
-   user with the reserved system username gets no account
+   is linked to the MA user with the same username, or a new user is created (unless the
+   `create_users` option of `hass_auth` is off). Linking by username is refused for a service
+   account or the reserved system account, for an account already linked to another external
+   account or to an identity at an identity provider, and for an administrator when the HA user is
+   not one or its role can not be read. A refused link fails the sign-in and creates no second
+   account. An HA user with the reserved system username gets no account
 6. **Token Generation**: For a client that sent no `code_challenge` (one that did gets a one-time
    code after step 3, see below), a short-lived MA token is created and the callback answers with
    [oauth_callback.html](../../helpers/resources/oauth_callback.html), which carries the token and
@@ -363,7 +363,7 @@ a URL on this path.
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
    connection. The server takes the pending sign-in (single use), checks the verifier against the
    challenge, exchanges the code with the identity provider using its own PKCE verifier,
-   resolves the user like the regular flow (self-registration and disabled users included) and
+   resolves the user like the regular flow (creating users and refusing disabled ones included) and
    answers like `auth/login`. Failed exchanges are throttled per connection
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
