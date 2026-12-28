@@ -161,6 +161,8 @@ class _AliasRemovalPlan:
     staying: dict[tuple[str, int], str]
     # the raw spellings of the removed alias that the genre's mappings store
     spellings: list[str]
+    # the affected items that are in the library
+    in_library: set[tuple[str, int]]
 
 
 # Curated default genres per taxonomy: (content_type, mapping). Music keeps content_type None;
@@ -1057,8 +1059,8 @@ class GenreController(MediaControllerBase[Genre]):
         )
         genre_names = await self._get_genre_names(genre.content_type)
         return AliasRemovalPreview(
-            leaving=self._count_by_media_type(plan.leaving),
-            staying=self._count_by_media_type(plan.staying),
+            leaving=self._count_by_media_type(plan.in_library.intersection(plan.leaving)),
+            staying=self._count_by_media_type(plan.in_library.intersection(plan.staying)),
             resolves_to_after=[
                 GenreRef(gid, genre_names[gid][0], genre_names[gid][1])
                 for gid in resolved_ids
@@ -1140,8 +1142,8 @@ class GenreController(MediaControllerBase[Genre]):
         :param limit: Maximum number of tags to return.
         :param offset: Number of tags to skip.
         :param genre_id: Only return tags that resolve to this genre, and list its aliases that
-            no item carries as a tag. Items excluded from the genre are counted separately, as
-            are the items that are in it without carrying a tag.
+            no library item carries as a tag. Also report per tag how many of its items are
+            excluded from the genre, and how many items are in it without carrying a tag.
         """
         if order_by not in (TAGS_ORDER_BY_COUNT, TAGS_ORDER_BY_NAME):
             msg = f"order_by must be '{TAGS_ORDER_BY_COUNT}' or '{TAGS_ORDER_BY_NAME}'"
@@ -1174,7 +1176,6 @@ class GenreController(MediaControllerBase[Genre]):
                 continue
             display_tag = max(tag_counts, key=lambda tag: (tag_counts[tag], tag))
             excluded = excluded_by_tag.get(tag_norm, MediaTypeCounts())
-            media_counts = self._subtract_counts(media_counts, excluded)
             entries.append((tag_norm, display_tag, media_counts, excluded))
         if order_by == TAGS_ORDER_BY_NAME:
             entries.sort(key=lambda entry: (entry[1].lower(), entry[1]))
@@ -1358,19 +1359,20 @@ class GenreController(MediaControllerBase[Genre]):
             "media_type": media_type.value,
         }
         db = self.mass.music.database
-        # no commit in between, so both statements are committed atomically
-        await db.execute(
-            f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} "
-            "WHERE genre_id = :genre_id AND media_id = :media_id AND media_type = :media_type",
-            params,
-        )
-        await db.execute(
-            f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
-            "(genre_id, media_id, media_type, alias, is_manual) "
-            "VALUES (:genre_id, :media_id, :media_type, :alias, 1)",
-            {**params, "alias": alias},
-        )
-        await db.commit()
+        # both statements are committed together
+        async with db.deferred_commit():
+            await db.execute_write(
+                f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} "
+                "WHERE genre_id = :genre_id AND media_id = :media_id "
+                "AND media_type = :media_type",
+                params,
+            )
+            await db.execute_write(
+                f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING}"
+                "(genre_id, media_id, media_type, alias, is_manual) "
+                "VALUES (:genre_id, :media_id, :media_type, :alias, 1)",
+                {**params, "alias": alias},
+            )
         await self._signal_genre_updated(genre_id)
 
     async def remove_media_mapping(
@@ -1425,19 +1427,18 @@ class GenreController(MediaControllerBase[Genre]):
             "media_type": media_type.value,
         }
         db = self.mass.music.database
-        # Run both statements without committing between them so the exclusion insert
-        # and the mapping delete are committed atomically.
-        await db.execute(
-            f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION}"
-            "(genre_id, media_id, media_type) VALUES (:genre_id, :media_id, :media_type)",
-            params,
-        )
-        await db.execute(
-            f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
-            "WHERE genre_id = :genre_id AND media_id = :media_id AND media_type = :media_type",
-            params,
-        )
-        await db.commit()
+        # both statements are committed together
+        async with db.deferred_commit():
+            await db.execute_write(
+                f"INSERT OR REPLACE INTO {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION}"
+                "(genre_id, media_id, media_type) VALUES (:genre_id, :media_id, :media_type)",
+                params,
+            )
+            await db.execute_write(
+                f"DELETE FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} WHERE genre_id = :genre_id "
+                "AND media_id = :media_id AND media_type = :media_type",
+                params,
+            )
         await self._signal_genre_updated(genre_id)
 
     async def remove_genre_exclusion(
@@ -3020,7 +3021,9 @@ class GenreController(MediaControllerBase[Genre]):
         ]
         params = {"genre_id": genre_id, "spellings": json_dumps(spellings)}
         affected_rows = await db.get_rows_from_query(
-            f"SELECT media_type, media_id FROM {gm} WHERE genre_id = :genre_id "
+            f"SELECT media_type, media_id, "
+            f"{self._in_library_clause(f'{gm}.media_id', f'{gm}.media_type')} AS in_library "
+            f"FROM {gm} WHERE genre_id = :genre_id "
             "AND alias IN (SELECT value FROM json_each(:spellings))",
             params,
             limit=0,
@@ -3053,11 +3056,13 @@ class GenreController(MediaControllerBase[Genre]):
                     create_safe_string(row["tag"], True, True) in remaining_norms
                 ):
                     keeping_tags[key] = row["tag"]
-        plan = _AliasRemovalPlan(leaving=[], staying={}, spellings=spellings)
+        plan = _AliasRemovalPlan(leaving=[], staying={}, spellings=spellings, in_library=set())
         for index, row in enumerate(affected_rows):
             if index % LOOP_YIELD_EVERY_ROWS == 0:
                 await asyncio.sleep(0)
             key = (row["media_type"], int(row["media_id"]))
+            if row["in_library"]:
+                plan.in_library.add(key)
             if key in keeping_tags and key not in excluded:
                 plan.staying[key] = keeping_tags[key]
             else:
@@ -3128,8 +3133,10 @@ class GenreController(MediaControllerBase[Genre]):
         """
         parts = [
             f"SELECT TRIM(g.value) AS tag, '{media_type.value}' AS media_type, "
-            "COUNT(DISTINCT CASE WHEN "
-            f"{self._in_library_clause(f'{table}.item_id', repr(media_type.value))} "
+            # an IN list is built once, a correlated EXISTS runs for every tag of every item
+            f"COUNT(DISTINCT CASE WHEN {table}.item_id IN "
+            f"(SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"WHERE media_type = '{media_type.value}' AND in_library = 1) "
             f"THEN {table}.item_id END) AS cnt FROM {table}, "
             f"json_each({table}.metadata, '$.genres') AS g "
             f"WHERE json_type({table}.metadata, '$.genres') = 'array' "
@@ -3269,16 +3276,6 @@ class GenreController(MediaControllerBase[Genre]):
         """Return the number of items over all media types."""
         return counts.track + counts.album + counts.artist
 
-    @staticmethod
-    def _subtract_counts(counts: MediaTypeCounts, subtract: MediaTypeCounts) -> MediaTypeCounts:
-        """Return the counts without the subtracted ones, never below zero."""
-        # the cached tag counts can lag behind a fresh query
-        return MediaTypeCounts(
-            track=max(counts.track - subtract.track, 0),
-            album=max(counts.album - subtract.album, 0),
-            artist=max(counts.artist - subtract.artist, 0),
-        )
-
     async def _get_excluded_genre_ids(
         self, search_name: str, content_type: MediaType | None
     ) -> list[int]:
@@ -3302,10 +3299,10 @@ class GenreController(MediaControllerBase[Genre]):
 
     async def _get_unused_aliases(self, genre_id: int, carried_tag_norms: set[str]) -> list[str]:
         """
-        Return the aliases of a genre that no music item carries as a tag.
+        Return the aliases of a genre that no library item carries as a tag.
 
         :param genre_id: Database ID of the genre.
-        :param carried_tag_norms: Normalised tags carried by music items.
+        :param carried_tag_norms: Normalised tags carried by library items.
         """
         genre = await self.get_library_item(genre_id)
         name_norm = create_safe_string(genre.name, True, True)

@@ -70,7 +70,7 @@ class TagEntry(DataClassDictMixin):
     counts: MediaTypeCounts
     genres: list[TagGenre]
     status: TagStatus
-    # items carrying the tag that are excluded from the requested genre, not part of the counts
+    # items carrying the tag that are excluded from the requested genre, a subset of the counts
     excluded: MediaTypeCounts = field(default_factory=MediaTypeCounts)
 
 

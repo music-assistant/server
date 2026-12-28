@@ -273,7 +273,7 @@ class TestTags:
     async def test_excluded_items_are_counted_apart(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
-        """Excluded items leave the counts of that genre only, unless also linked."""
+        """Excluded items are reported next to the counts, for that genre only, unless linked."""
         genre = await genre_ctrl.add_item_to_library(_make_genre("TqeGenre"))
         await genre_ctrl.add_alias(genre.item_id, "TqeAlias")
         kept = await _add_test_track(mass, "Tqe Kept")
@@ -304,8 +304,8 @@ class TestTags:
 
         assert page.total == 2
         assert [(e.tag, e.count, e.excluded.to_dict()) for e in page.items] == [
-            ("TqeGenre", 2, {"track": 1, "album": 0, "artist": 0}),
-            ("TqeAlias", 0, {"track": 0, "album": 1, "artist": 0}),
+            ("TqeGenre", 3, {"track": 1, "album": 0, "artist": 0}),
+            ("TqeAlias", 1, {"track": 0, "album": 1, "artist": 0}),
         ]
         assert page.unused_aliases == []
         assert [(e.count, e.excluded.track) for e in unfiltered.items] == [(3, 0), (1, 0)]
@@ -611,6 +611,29 @@ class TestPreviewRemoveAlias:
         assert carried.resolves_to_after == []
         assert carried.becomes_own_genre
         assert not unused.becomes_own_genre
+
+    async def test_counts_only_library_items(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Items outside the library are not counted, but lose the genre all the same."""
+        genre = await genre_ctrl.add_item_to_library(_make_genre("PrlGenre"))
+        await genre_ctrl.add_alias(genre.item_id, "PrlAlias")
+        leaving = await _add_test_album(mass, "Prl Leaving")
+        staying = await _add_test_album(mass, "Prl Staying")
+        await _set_album_genres(mass, int(leaving.item_id), ["PrlAlias"])
+        await _set_album_genres(mass, int(staying.item_id), ["PrlAlias", "PrlGenre"])
+        for album in (leaving, staying):
+            await genre_ctrl.add_media_mapping(
+                genre.item_id, MediaType.ALBUM, album.item_id, "PrlAlias"
+            )
+            await _remove_from_library(mass, "album", int(album.item_id))
+
+        preview = await genre_ctrl.preview_remove_alias(genre.item_id, "PrlAlias")
+        await genre_ctrl.remove_alias(genre.item_id, "PrlAlias")
+
+        assert preview.leaving.album == preview.staying.album == 0
+        assert await _mapped_genre_ids(mass, "album", int(leaving.item_id)) == set()
+        assert await _mapped_genre_ids(mass, "album", int(staying.item_id)) == {int(genre.item_id)}
 
     async def test_self_alias_raises(self, genre_ctrl: GenreController) -> None:
         """Previewing the removal of a genre's own name raises like the command does."""
