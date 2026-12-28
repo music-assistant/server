@@ -111,6 +111,10 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._starting = False
         # unregister callbacks of the stream routes, which exist while the group is attached
         self._route_unregisters: list[Callable[[], None]] = []
+        # the members as configured, which are only a preset when the group is dynamic
+        self._preset_members: list[str] = []
+        # who is in the group when it is dynamic, also the members that can not play right now
+        self._dynamic_members: list[str] = []
         self._set_attributes()
 
     @property
@@ -195,12 +199,16 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def on_config_updated(self) -> None:
         """Handle logic when the PlayerConfig is first loaded or updated."""
-        static_members = cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []))
-        self._attr_static_group_members = static_members.copy()
+        preset_members = cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []))
+        self._attr_static_group_members = [] if self.is_dynamic else preset_members.copy()
+        if not self.is_active_session or preset_members != self._preset_members:
+            # a change of the configured members applies at the next start of a group that plays
+            self._dynamic_members = preset_members.copy()
+        self._preset_members = preset_members.copy()
         if not self.is_active_session:
-            # only realign members to the configured static set when the group
+            # only realign members to the configured set when the group
             # is dormant — otherwise we would lose any dynamic adds mid-session.
-            self._attr_group_members = static_members.copy()
+            self._attr_group_members = preset_members.copy()
 
     @cached_property
     def is_dynamic(self) -> bool:
@@ -282,6 +290,10 @@ class UniversalGroupPlayer(PlayerProtocol):
         self._attr_powered = powered
 
         if powered:
+            # a configured member that left is back once the group is switched on again
+            self._dynamic_members = list(
+                dict.fromkeys((*self._preset_members, *self._dynamic_members))
+            )
             await self._capture_members()
         elif prev_power:
             # handle TURN_OFF of the group player by turning off all members
@@ -298,8 +310,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                             await self.mass.players._handle_cmd_power(member.player_id, False)
 
         if not powered:
-            # reset the original group members when powered off
-            self._attr_group_members = self._attr_static_group_members.copy()
+            # list all members again when powered off
+            self._attr_group_members = self._all_member_ids.copy()
         self.update_state()
 
     async def play_media(self, media: PlayerMedia) -> None:
@@ -318,7 +330,7 @@ class UniversalGroupPlayer(PlayerProtocol):
                 translation_args=[self.display_name],
             )
         # form on play: cancel any pending idle-grace release, then capture the
-        # configured members and free them of any conflicting prior allegiance.
+        # members and free them of any conflicting prior allegiance.
         self._cancel_idle_grace_timer()
         await self._capture_members()
 
@@ -443,16 +455,18 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     def leave_shared_stream(self, media: PlayerMedia) -> None:
         """
-        Play on without the member this group handed this media, until the group plays anew.
+        Play on without the member this group handed this media.
 
-        Nothing is sent to the member. Media of another stream than the one the group plays
-        now changes nothing.
+        It has left a dynamic group. A fixed group takes it back once it plays anew. Nothing
+        is sent to the member. Media of another stream than the one the group plays now
+        changes nothing.
 
         :param media: The media a member was asked to play.
         """
         if (member_id := self._shared_stream_member(media)) is None:
             return
         self._attr_group_members.remove(member_id)
+        self._dynamic_members = [x for x in self._dynamic_members if x != member_id]
         # publishing the member list frees the member and leaves it out of the stream members
         self.update_state()
         if member := self.mass.players.get_player(member_id):
@@ -496,6 +510,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                 # This is player is part of a syncgroup - ungroup it first
                 await self.mass.players._detach_member(child_player)
             self._attr_group_members.append(player_id)
+            if player_id not in self._dynamic_members:
+                self._dynamic_members.append(player_id)
             # let the newly added member join the stream if it's still live —
             # the `self.powered` gate that used to guard this is gone with the
             # session-lifecycle refactor (groups now have `_attr_powered=None`
@@ -517,9 +533,17 @@ class UniversalGroupPlayer(PlayerProtocol):
                 )
             self._attr_group_members.remove(player_id)
             child_player = self.mass.players.get_player(player_id)
+            # a member that drops off while the group holds it stays in the group, which plays
+            # on it again at a later start, once it is back
+            dropped_off = child_player not in self._playable_members() and (
+                self.is_active_session or self._attr_powered is True
+            )
+            if not dropped_off:
+                self._dynamic_members = [x for x in self._dynamic_members if x != player_id]
             # a member that can not be reached is only taken off the list
             if (
-                child_player is not None
+                self.stream is not None
+                and child_player is not None
                 and child_player.available
                 and child_player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
             ):
@@ -670,15 +694,15 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def _capture_members(self) -> None:
         """
-        Resolve collisions and prepare the configured members for grouping.
+        Resolve collisions and prepare the members for grouping.
 
-        Rebuilds the effective member list from the configured static set,
+        Rebuilds the effective member list from the members that can play,
         powers on each member that has a power control, releases members
         that are currently captured by another group / sync session, and
         leaves the group ready for playback. Idempotent: safe to call on an
         already-prepared group.
         """
-        # rebuild the effective member list from the configured static set
+        # rebuild the effective member list, without the members that can not play right now
         self._attr_group_members = [member.player_id for member in self._playable_members()]
         # the members below are those the group player publishes, which may still lack one
         # the group let go of during its last play
@@ -700,6 +724,8 @@ class UniversalGroupPlayer(PlayerProtocol):
                     if (
                         PlayerFeature.SET_MEMBERS in other_group.supported_features
                         and member.player_id not in other_group.static_group_members
+                        # a group that would be left without members is stopped, and keeps them
+                        and not set(self._attr_group_members).issuperset(other_group.group_members)
                     ):
                         async with self.mass.players.wait_for_player_update(
                             member.player_id, timeout=5
@@ -729,11 +755,16 @@ class UniversalGroupPlayer(PlayerProtocol):
                 with suppress(PlayerUnavailableError):
                     await self.mass.players.cmd_power(member.player_id, True)
 
+    @property
+    def _all_member_ids(self) -> list[str]:
+        """Return the ids of all members of the group, also those that can not play right now."""
+        return self._dynamic_members if self.is_dynamic else self._attr_static_group_members
+
     def _playable_members(self) -> list[Player]:
-        """Return the configured members that can be played to right now."""
+        """Return the members that can be played to right now."""
         return [
             member
-            for member_id in self._attr_static_group_members
+            for member_id in self._all_member_ids
             if (member := self.mass.players.get_player(member_id))
             and member.available
             and not member.offline_by_power_control
@@ -823,9 +854,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         """Release the members once the group's stream is gone, unless Fake power pins them."""
         released_member_ids = self._attr_group_members
         if self._attr_powered is not True:
-            # snap group_members back to the configured static set so we don't
-            # keep stale dynamic adds around once the session has ended.
-            self._attr_group_members = self._attr_static_group_members.copy()
+            # list all members again, also those that were left out of the session
+            self._attr_group_members = self._all_member_ids.copy()
         # a member derives its active group from the session of this group, which no state
         # change of the group needs to tell it about
         for member_id in released_member_ids:

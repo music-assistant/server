@@ -49,6 +49,7 @@ every scenario test once and that every test it names exists.
 - [What a stopped player keeps for a moment](#what-a-stopped-player-keeps-for-a-moment) (KEEP)
 - [Grouping speakers](#grouping-speakers) (GROUP)
 - [Sync groups and their leaders](#sync-groups-and-their-leaders) (GROUP)
+- [Members of a universal group](#members-of-a-universal-group) (GROUP)
 - [A group that switches its members on](#a-group-that-switches-its-members-on) (GROUP)
 - [Announcements to a group](#announcements-to-a-group) (GROUP)
 - [Multi-channel players in a group](#multi-channel-players-in-a-group) (GROUP)
@@ -2389,6 +2390,82 @@ members and its power.
   - `tests/providers/sync_group/test_lifecycle.py::test_a_new_group_comes_back_with_its_members_after_a_restart`
   - `tests/providers/universal_group/test_lifecycle.py::test_a_new_group_comes_back_with_its_members_after_a_restart`
 
+## Members of a universal group
+
+A universal group hands its music to each of its members. Its settings name its members, and
+other speakers can join it and leave it, unless it has a fixed member list.
+
+### GROUP-108 · A speaker that joined a universal group plays along at every start, one that left it at none
+
+Downstairs is a universal group of Kitchen and Office whose members can change. The user adds Den,
+while Downstairs is idle or plays: Den plays along, also with what Downstairs starts afterwards,
+be it the next track, other music, a play after a pause or a stop, or an announcement. The user
+takes a member out, in the member list or by ungrouping it: that speaker stops, the others play
+on, and it gets nothing of what Downstairs starts afterwards. A speaker that plays its own music
+plays on when it is taken out of an idle Downstairs. When Downstairs is created without members,
+it plays on the speakers that joined it.
+
+- End-to-end: **yes**. A universal group of two Squeezelite players, and a third one that joins.
+- Proven by:
+  - `test_universal_group_members.py::test_a_speaker_that_joined_a_universal_group_plays_along_at_every_start`
+  - `test_universal_group_members.py::test_a_speaker_that_left_a_universal_group_stays_out_at_every_start`
+  - `test_universal_group_members.py::test_a_speaker_that_leaves_an_idle_universal_group_plays_its_own_music_on`
+  - `test_universal_group_members.py::test_a_universal_group_created_without_members_plays_on_those_that_joined`
+
+### GROUP-109 · No speaker joins or leaves a universal group with a fixed member list
+
+Downstairs is a universal group with a fixed member list, Kitchen and Office, and plays. Den can
+not be added to it, and Office can not be taken out. An ungroup of Office stops Downstairs, as it
+stops a sync group with a fixed member list (GROUP-17). A play of Downstairs after that is on both
+again.
+
+- End-to-end: **yes**. A static universal group of two Squeezelite players, and a third player.
+- Proven by: `test_universal_group_members.py::test_a_universal_group_with_a_fixed_member_list_keeps_its_configured_members`
+
+### GROUP-110 · A member that can not be reached keeps its place in a universal group
+
+Den, a member of the universal group Downstairs, is offline when Downstairs starts, or goes while
+it plays: Den drops off the network, or the smart plug that cuts its power is switched off.
+Downstairs plays on Kitchen and Office. Den comes back, and plays along from the next start of
+Downstairs on, whether its members can change or not. Den keeps its place as well when it drops off
+while Downstairs has a power control of its own, is on and plays nothing. When the user takes Den
+out while it is offline, it stays out.
+
+- End-to-end: **yes**. A universal group of three Squeezelite players; restart the container of a
+  member.
+- Proven by:
+  - `test_universal_group_members.py::test_a_member_that_can_not_be_reached_keeps_its_place_in_a_universal_group`
+  - `test_universal_group_members.py::test_a_member_that_drops_off_a_universal_group_that_is_on_keeps_its_place`
+  - `test_universal_group_members.py::test_an_offline_member_that_is_taken_out_of_a_universal_group_stays_out`
+
+### GROUP-111 · A universal group is back to its configured members after a restart or a change of its settings
+
+Den joined Downstairs, a universal group that is configured with Kitchen and Office, and Office
+left it. After a restart, or once the settings of the idle Downstairs are saved, its members are
+Kitchen and Office again. Settings that are saved while Downstairs plays leave its members alone,
+unless the user edited which members it is configured with: it plays on those from its next start
+on. A Downstairs with a power control has Office back once it is switched on again, and keeps Den.
+
+- End-to-end: **yes**. A universal group of two Squeezelite players, and a third one that joins;
+  restart the server.
+- Proven by:
+  - `test_universal_group_members.py::test_a_universal_group_is_back_to_its_configured_members`
+  - `test_universal_group_members.py::test_settings_saved_while_a_universal_group_plays_only_change_members_that_were_edited`
+  - `test_universal_group_members.py::test_a_universal_group_that_is_switched_on_has_its_configured_members_back`
+
+### GROUP-112 · A universal group leaves another group the speakers it does not take
+
+Downstairs, a universal group of Kitchen, Office and Den, plays. Upstairs, a universal group of
+Den, starts: Den leaves Downstairs, which plays on, on Kitchen and Office. When a universal group
+of all speakers starts while Downstairs plays, Downstairs would be left without members. So
+Downstairs, which can be a sync group as well, stops and keeps its members, and a later play of it
+is on them again.
+
+- End-to-end: **yes**. Two universal groups that share a Squeezelite player.
+- Proven by:
+  - `test_universal_group_members.py::test_a_universal_group_plays_on_without_a_speaker_another_group_takes`
+  - `test_universal_group_members.py::test_a_group_keeps_its_speakers_when_a_universal_group_takes_all_of_them`
+
 ## A group that switches its members on
 
 A speaker that is switched off at a power control that cuts its power is switched on first: the
@@ -2409,8 +2486,9 @@ When their start-up time is over, Downstairs starts once, on all three.
 
 ### GROUP-23 · Every command that starts a group waits for its members, also while the group plays
 
-Downstairs is a sync group with a fixed member list or a universal group. A command that starts
-it switches Den's plug on and waits, and Downstairs starts on all three once Den has started up.
+Downstairs is a group with a fixed member list, a sync group or a universal group. A command that
+starts it switches Den's plug on and waits, and Downstairs starts on all three once Den has started
+up.
 
 | Downstairs | A command that starts it | Meanwhile |
 |---|---|---|
@@ -2419,9 +2497,9 @@ it switches Den's plug on and waits, and Downstairs starts on all three once Den
 | started without Den as in the row above and still reads as playing while its queue does not play: Kitchen plays something of its own instead, or, for a sync group, Kitchen and Office play the track out | a resume of its queue | — |
 
 A power on of Downstairs when it has a power control of its own switches the plug on as well, and
-Downstairs is on once Den has started up. A sync group whose members can change let Den go when
-it started without it: while it plays it has no member to switch on, and Den is a member again
-once it has stopped (GROUP-24).
+Downstairs is on once Den has started up. A group whose members can change let Den go when it
+started without it: while it plays it has no member to switch on, and Den is a member again once
+it has stopped (GROUP-24).
 
 - End-to-end: **possible with** a power control the lab can switch, which stops and starts the
   container of a virtual player; for a group that plays, a power control the lab can switch and
@@ -2448,12 +2526,12 @@ switched on, is over. The plug is not switched a second time.
 
 ### GROUP-39 · A play on a member that goes to its group waits for the members of the group
 
-Downstairs plays on Kitchen and Office, without Den, whose plug works again. Office is set to
-send what is played on it to its group. The user resumes the queue of Office, plays an item of
-it, or media is played on Office: that starts Downstairs, so Den's plug is switched on, the
-command waits, and Downstairs plays on all three once Den has started up. Without that
-setting, as a player is by default, Office is taken out of Downstairs and plays alone: Den's
-plug stays off and nothing waits.
+Downstairs, a group with a fixed member list, plays on Kitchen and Office, without Den, whose plug
+works again. Office is set to send what is played on it to its group. The user resumes the queue
+of Office, plays an item of it, or media is played on Office: that starts Downstairs, so Den's plug
+is switched on, the command waits, and Downstairs plays on all three once Den has started up.
+Without that setting, as a player is by default, Office is taken out of Downstairs and plays alone:
+Den's plug stays off and nothing waits.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by:
@@ -2481,12 +2559,12 @@ is in no group and switched off, refuses a next, a previous and a seek.
 
 ### GROUP-42 · A source that is selected on a group switches a member on only when it plays
 
-Den's plug is switched off, and Downstairs plays on Kitchen and Office or is idle. The user
-selects the queue of Downstairs, or the paused queue of Bedroom, which moves to Downstairs
-(MOVE-15), as its source: neither starts anything, so Den's plug stays off and nothing waits. The
-user selects a live source of a plugin on Downstairs, or plays it on the queue of Downstairs: that
-starts Downstairs, so Den's plug is switched on, the command waits, and the source plays on all
-three once Den has started up.
+Den's plug is switched off, and Downstairs, a group with a fixed member list, plays on Kitchen and
+Office or is idle. The user selects the queue of Downstairs, or the paused queue of Bedroom, which
+moves to Downstairs (MOVE-15), as its source: neither starts anything, so Den's plug stays off and
+nothing waits. The user selects a live source of a plugin on Downstairs, or plays it on the queue
+of Downstairs: that starts Downstairs, so Den's plug is switched on, the command waits, and the
+source plays on all three once Den has started up.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse, and a
   plugin with a live source.
@@ -2844,6 +2922,17 @@ also when the clip fails. Downstairs plays all along.
 - Proven by:
   - `test_announcements.py::test_an_announcement_to_a_member_of_a_fixed_group_leaves_the_group_playing`
   - `test_announcements.py::test_a_member_of_a_fixed_group_returns_to_it_after_an_announcement_that_failed`
+
+### GROUP-113 · An announcement to a member of a universal group whose members can change plays on that member alone
+
+Downstairs is a universal group of Kitchen, Office and Den whose members can change, and plays. An
+announcement to Office takes Office out of Downstairs for the clip, while Kitchen and Den play on.
+Office is a member of Downstairs again after the clip, also when the clip fails, and plays along at
+the next start of Downstairs too.
+
+- End-to-end: **possible with** three speakers that do not announce natively, and a client that
+  sends an announcement.
+- Proven by: `test_universal_group_members.py::test_a_member_returns_to_its_universal_group_after_an_announcement`
 
 ### GROUP-76 · A universal group stops for an announcement to the only member that plays it
 
