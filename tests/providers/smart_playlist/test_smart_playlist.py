@@ -32,6 +32,7 @@ from music_assistant_models.errors import (
     ProviderUnavailableError,
 )
 from music_assistant_models.media_items import (
+    AudioMetadata,
     BrowseFolder,
     Genre,
     ItemMapping,
@@ -58,6 +59,7 @@ from music_assistant.providers.smart_playlist import (
     CONF_AI_ENGINE,
     MAX_AI_DESCRIPTION_BYTES,
     SmartPlaylistProvider,
+    _filter_by_metadata,
 )
 from music_assistant.providers.smart_playlist.helpers import (
     LOGIC_AND,
@@ -3796,3 +3798,116 @@ async def test_plugin_does_not_serve_a_smart_playlist_the_caller_may_not_see(
     for playlist_id in ("abc", "7"):
         with pytest.raises(MediaNotFoundError):
             await plugin.get_playlist(playlist_id)
+
+
+class TestMetadataRuleFields:
+    """The metadata rule fields (rating, play count, analysis, dates) round-trip and validate."""
+
+    def test_metadata_fields_round_trip(self) -> None:
+        """The metadata bounds survive a to_dict/from_dict round trip."""
+        rules = SmartPlaylistRules.from_dict(
+            {
+                "min_rating": 4.0,
+                "min_play_count": 3,
+                "max_play_count": 20,
+                "bpm_min": 100,
+                "bpm_max": 140,
+                "musical_keys": ["8A", "11A"],
+                "min_energy": 5,
+                "favorited_within_value": 30,
+                "favorited_within_unit": "days",
+            }
+        )
+        assert rules.min_rating == 4.0
+        assert rules.min_play_count == 3
+        assert rules.max_play_count == 20
+        assert rules.bpm_min == 100
+        assert rules.bpm_max == 140
+        assert rules.musical_keys == ["8A", "11A"]
+        assert rules.min_energy == 5
+        assert rules.favorited_within_value == 30
+        assert rules.favorited_within_unit == "days"
+        round_tripped = SmartPlaylistRules.from_dict(rules.to_dict())
+        assert round_tripped == rules
+
+    def test_defaults_are_unset(self) -> None:
+        """Every metadata bound defaults to unset (no filtering)."""
+        rules = SmartPlaylistRules()
+        assert rules.min_rating is None
+        assert rules.min_play_count is None
+        assert rules.max_play_count is None
+        assert rules.bpm_min is None
+        assert rules.bpm_max is None
+        assert rules.musical_keys == []
+        assert rules.min_energy is None
+        assert rules.favorited_within_value is None
+        assert rules.favorited_within_unit is None
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            ({"min_rating": 6.0}, "min_rating"),
+            ({"min_rating": -1.0}, "min_rating"),
+            ({"min_play_count": -1}, "min_play_count"),
+            ({"min_play_count": 10, "max_play_count": 3}, "min_play_count"),
+            ({"bpm_min": 301}, "bpm_min"),
+            ({"bpm_min": 140, "bpm_max": 100}, "bpm_min"),
+            ({"min_energy": 11}, "min_energy"),
+            ({"favorited_within_unit": "parsecs"}, "favorited_within_unit"),
+            ({"favorited_within_value": 0}, "favorited_within_value"),
+        ],
+    )
+    def test_invalid_metadata_fields_rejected(self, kwargs: dict, match: str) -> None:
+        """Out-of-range metadata bounds are refused by validate_rules."""
+        rules = SmartPlaylistRules(**kwargs)
+        with pytest.raises(InvalidDataError, match=match):
+            validate_rules(rules)
+
+
+def _rated_track(item_id: str, rating: float | None, plays: int = 0) -> Track:
+    """Return a track carrying the given effective rating and play count."""
+    track = Track(
+        item_id=item_id,
+        provider="library",
+        name=f"Track {item_id}",
+        duration=200,
+        provider_mappings=set(),
+    )
+    track.metadata.rating = rating
+    track.play_count = plays
+    return track
+
+
+class TestMetadataFilters:
+    """The metadata post-filters keep exactly the tracks their bounds describe."""
+
+    def test_rating_and_play_count_bounds(self) -> None:
+        """Rating and play-count bounds keep only tracks within them."""
+        tracks = [
+            _rated_track("1", 5.0, plays=12),
+            _rated_track("2", 3.0, plays=12),
+            _rated_track("3", 4.5, plays=0),
+            _rated_track("4", None, plays=99),
+        ]
+        rules = SmartPlaylistRules(min_rating=4.0, min_play_count=1)
+        assert [t.item_id for t in _filter_by_metadata(tracks, rules)] == ["1"]
+        rules = SmartPlaylistRules(max_play_count=0)
+        assert [t.item_id for t in _filter_by_metadata(tracks, rules)] == ["3"]
+
+    def test_bpm_energy_and_key_bounds(self) -> None:
+        """BPM, key and energy bounds keep only analysed tracks within them."""
+        def analysed(item_id: str, bpm: float | None, key: str | None, energy: int | None) -> Track:
+            track = _rated_track(item_id, None)
+            track.audio_metadata = AudioMetadata(
+                bpm=bpm, musical_key=key, camelot_key=key, energy_level=energy
+            )
+            return track
+
+        tracks = [
+            analysed("1", 128.0, "8A", 8),
+            analysed("2", 90.0, "8A", 8),
+            analysed("3", 128.0, "11A", 8),
+            analysed("4", None, None, None),
+        ]
+        rules = SmartPlaylistRules(bpm_min=120, bpm_max=135, musical_keys=["8A"], min_energy=7)
+        assert [t.item_id for t in _filter_by_metadata(tracks, rules)] == ["1"]

@@ -37,6 +37,15 @@ def _coerce_optional_int(value: Any, field_name: str) -> int | None:
         raise InvalidDataError(f"Invalid value for {field_name}: {value!r}") from err
 
 
+def _coerce_optional_float(value: Any, field_name: str) -> float | None:
+    """Coerce an optional float field, raising InvalidDataError on bad input."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidDataError(f"Expected number for {field_name}, got {type(value).__name__}")
+    return float(value)
+
+
 def _coerce_optional_bool(value: Any, field_name: str) -> bool | None:
     """Coerce a value to bool | None, raising InvalidDataError on bad input."""
     if value is None:
@@ -139,6 +148,19 @@ class SmartPlaylistRules:
     last_played_before_value: int | None = None
     last_played_before_unit: str | None = None  # "hours", "days", "weeks", "months"
     exclude_favorites: bool = False
+    # metadata bounds, applied by _filter_by_metadata over the sampled tracks:
+    # the effective rating (the user's own stars over the source rating)
+    min_rating: float | None = None
+    min_play_count: int | None = None
+    max_play_count: int | None = None
+    # bounds on the stored audio analysis; tracks without analysis never match
+    bpm_min: int | None = None
+    bpm_max: int | None = None
+    musical_keys: list[str] = field(default_factory=list)  # Camelot codes, e.g. "8A"
+    min_energy: int | None = None  # 1-10
+    # only tracks the sampling user liked within the given period
+    favorited_within_value: int | None = None
+    favorited_within_unit: str | None = None  # "hours", "days", "weeks", "months"
 
     def all_seed_uris(self) -> list[str]:
         """Return every seed URI across the four seed lists, deduplicated, original order."""
@@ -192,6 +214,15 @@ class SmartPlaylistRules:
             "max_duration": self.max_duration,
             "last_played_before_value": self.last_played_before_value,
             "last_played_before_unit": self.last_played_before_unit,
+            "min_rating": self.min_rating,
+            "min_play_count": self.min_play_count,
+            "max_play_count": self.max_play_count,
+            "bpm_min": self.bpm_min,
+            "bpm_max": self.bpm_max,
+            "musical_keys": self.musical_keys,
+            "min_energy": self.min_energy,
+            "favorited_within_value": self.favorited_within_value,
+            "favorited_within_unit": self.favorited_within_unit,
         }
 
     @classmethod
@@ -251,13 +282,24 @@ class SmartPlaylistRules:
             explicit=_coerce_optional_bool(data.get("explicit"), "explicit"),
             min_duration=_coerce_optional_int(data.get("min_duration"), "min_duration"),
             max_duration=_coerce_optional_int(data.get("max_duration"), "max_duration"),
+            min_rating=_coerce_optional_float(data.get("min_rating"), "min_rating"),
+            min_play_count=_coerce_optional_int(data.get("min_play_count"), "min_play_count"),
+            max_play_count=_coerce_optional_int(data.get("max_play_count"), "max_play_count"),
+            bpm_min=_coerce_optional_int(data.get("bpm_min"), "bpm_min"),
+            bpm_max=_coerce_optional_int(data.get("bpm_max"), "bpm_max"),
+            musical_keys=_coerce_str_list(data.get("musical_keys"), "musical_keys"),
+            min_energy=_coerce_optional_int(data.get("min_energy"), "min_energy"),
+            favorited_within_value=_coerce_optional_int(
+                data.get("favorited_within_value"), "favorited_within_value"
+            ),
+            favorited_within_unit=data.get("favorited_within_unit"),
             last_played_before_value=_coerce_optional_int(
                 data.get("last_played_before_value"), "last_played_before_value"
             ),
             last_played_before_unit=data.get("last_played_before_unit"),
         )
 
-    def human_readable(self) -> str:
+    def human_readable(self) -> str:  # noqa: PLR0915
         """Return a human-readable summary of the rules."""
         parts: list[str] = []
         if self.favorites_only:
@@ -312,6 +354,8 @@ class SmartPlaylistRules:
             parts.append(duration_range)
         if last_played_str := self._format_last_played():
             parts.append(last_played_str)
+        if metadata_str := self._format_metadata_bounds():
+            parts.append(metadata_str)
         if not parts and not self.exclude_favorites:
             return "No rules (all library tracks)"
         connector = f" {self.logic} "
@@ -338,6 +382,35 @@ class SmartPlaylistRules:
             return f"Duration: ≤{self.max_duration}s"
         return None
 
+    def _format_metadata_bounds(self) -> str | None:
+        """Format the metadata bounds as one human-readable string."""
+        parts: list[str] = []
+        if self.min_rating is not None:
+            parts.append(f"Rating: ≥{self.min_rating:g}★")
+        if self.min_play_count is not None or self.max_play_count is not None:
+            if self.min_play_count is not None and self.max_play_count is not None:
+                parts.append(f"Plays: {self.min_play_count}-{self.max_play_count}")
+            elif self.min_play_count is not None:
+                parts.append(f"Plays: ≥{self.min_play_count}")
+            else:
+                parts.append(f"Plays: ≤{self.max_play_count}")
+        if self.bpm_min is not None or self.bpm_max is not None:
+            if self.bpm_min is not None and self.bpm_max is not None:
+                parts.append(f"BPM: {self.bpm_min}-{self.bpm_max}")
+            elif self.bpm_min is not None:
+                parts.append(f"BPM: ≥{self.bpm_min}")
+            else:
+                parts.append(f"BPM: ≤{self.bpm_max}")
+        if self.musical_keys:
+            parts.append(f"Key: {', '.join(self.musical_keys)}")
+        if self.min_energy is not None:
+            parts.append(f"Energy: ≥{self.min_energy}")
+        if self.favorited_within_value is not None and self.favorited_within_unit is not None:
+            parts.append(
+                f"Favorited in last {self.favorited_within_value} {self.favorited_within_unit}"
+            )
+        return "; ".join(parts) or None
+
     def _format_last_played(self) -> str | None:
         """Format last played filter as human-readable string."""
         if self.last_played_before_value is None or self.last_played_before_unit is None:
@@ -346,7 +419,7 @@ class SmartPlaylistRules:
         return f"Not played in {self.last_played_before_value} {unit_display}"
 
 
-def validate_rules(rules: SmartPlaylistRules) -> None:
+def validate_rules(rules: SmartPlaylistRules) -> None:  # noqa: PLR0915
     """Raise InvalidDataError if any rule field is out of allowed range."""
     if not isinstance(rules.exclude_favorites, bool):
         raise InvalidDataError("exclude_favorites must be a boolean")
@@ -422,6 +495,58 @@ def validate_rules(rules: SmartPlaylistRules) -> None:
         "months",
     ):
         msg = f"last_played_before_unit must be hours/days/weeks/months, got {rules.last_played_before_unit}"
+        raise InvalidDataError(msg)
+
+    _validate_metadata_bounds(rules)
+
+
+def _validate_metadata_bounds(rules: SmartPlaylistRules) -> None:
+    """Raise InvalidDataError if any metadata bound is out of allowed range."""
+    if rules.min_rating is not None and not (0 < rules.min_rating <= 5):
+        msg = f"min_rating must be between 0.5 and 5, got {rules.min_rating}"
+        raise InvalidDataError(msg)
+    if rules.min_play_count is not None and rules.min_play_count < 0:
+        msg = f"min_play_count must be >= 0, got {rules.min_play_count}"
+        raise InvalidDataError(msg)
+    if rules.max_play_count is not None and rules.max_play_count < 0:
+        msg = f"max_play_count must be >= 0, got {rules.max_play_count}"
+        raise InvalidDataError(msg)
+    if (
+        rules.min_play_count is not None
+        and rules.max_play_count is not None
+        and rules.min_play_count > rules.max_play_count
+    ):
+        msg = (
+            f"min_play_count must be <= max_play_count, "
+            f"got {rules.min_play_count}>{rules.max_play_count}"
+        )
+        raise InvalidDataError(msg)
+    if rules.bpm_min is not None and not (1 <= rules.bpm_min <= 300):
+        msg = f"bpm_min must be between 1 and 300, got {rules.bpm_min}"
+        raise InvalidDataError(msg)
+    if rules.bpm_max is not None and not (1 <= rules.bpm_max <= 300):
+        msg = f"bpm_max must be between 1 and 300, got {rules.bpm_max}"
+        raise InvalidDataError(msg)
+    if rules.bpm_min is not None and rules.bpm_max is not None and rules.bpm_min > rules.bpm_max:
+        msg = f"bpm_min must be <= bpm_max, got {rules.bpm_min}>{rules.bpm_max}"
+        raise InvalidDataError(msg)
+    if rules.min_energy is not None and not (1 <= rules.min_energy <= 10):
+        msg = f"min_energy must be between 1 and 10, got {rules.min_energy}"
+        raise InvalidDataError(msg)
+    # Validate favorited_within fields (mirrors the last_played pair)
+    if (rules.favorited_within_value is None) != (rules.favorited_within_unit is None):
+        msg = "favorited_within_value and favorited_within_unit must both be set or both be None"
+        raise InvalidDataError(msg)
+    if rules.favorited_within_value is not None and rules.favorited_within_value < 1:
+        msg = f"favorited_within_value must be >= 1, got {rules.favorited_within_value}"
+        raise InvalidDataError(msg)
+    if rules.favorited_within_unit is not None and rules.favorited_within_unit not in (
+        "hours",
+        "days",
+        "weeks",
+        "months",
+    ):
+        msg = f"favorited_within_unit must be hours/days/weeks/months, got {rules.favorited_within_unit}"
         raise InvalidDataError(msg)
 
 

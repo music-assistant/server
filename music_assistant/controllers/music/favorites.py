@@ -392,6 +392,8 @@ async def with_user_favorites[ItemT: MediaItem](
     """
     library_states: dict[tuple[str, int], bool | None] = {}
     source_states: dict[tuple[str, str, str], bool | None] = {}
+    library_ratings: dict[tuple[str, int], float | None] = {}
+    source_ratings: dict[tuple[str, str, str], float | None] = {}
     if user and items:
         instances = sorted(
             {
@@ -417,7 +419,7 @@ async def with_user_favorites[ItemT: MediaItem](
         # one query for the whole list, bound by the states the user holds rather than by the
         # length of the list: each state comes with the source ids of its library item
         rows = await mass.music.database.get_rows_from_query(
-            "SELECT favorites.media_type, favorites.item_id, favorites.favorite, "
+            "SELECT favorites.media_type, favorites.item_id, favorites.favorite, favorites.rating, "
             f"{source_ids}FROM {DB_TABLE_FAVORITES} AS favorites {source_ids_join}"
             "WHERE favorites.user_id = :user_id AND favorites.media_type IN :media_types",
             {
@@ -430,13 +432,22 @@ async def with_user_favorites[ItemT: MediaItem](
         for row in rows:
             state = parse_optional_bool(row["favorite"])
             library_states[(row["media_type"], row["item_id"])] = state
+            # rows from older stubs may lack the column; sqlite3.Row membership
+            # tests values, so check the column names explicitly
+            library_ratings[(row["media_type"], row["item_id"])] = (
+                row["rating"] if "rating" in row.keys() else None  # noqa: SIM118
+            )
             if row["provider_instance"] is not None:
                 source_key = (row["media_type"], row["provider_instance"], row["provider_item_id"])
                 source_states[source_key] = state
+                source_ratings[source_key] = (
+                    row["rating"] if "rating" in row.keys() else None  # noqa: SIM118
+                )
     for item in items:
         media_type = item.media_type.value
         if item.provider == "library":
             item.favorite = library_states.get((media_type, int(item.item_id)))
+            _apply_user_rating(item, library_ratings.get((media_type, int(item.item_id))))
             continue
         item.favorite = next(
             (
@@ -447,7 +458,18 @@ async def with_user_favorites[ItemT: MediaItem](
             ),
             None,
         )
+        for mapping in item.provider_mappings:
+            source_key = (media_type, mapping.provider_instance, mapping.item_id)
+            if source_key in source_ratings:
+                _apply_user_rating(item, source_ratings[source_key])
+                break
     return list(items)
+
+
+def _apply_user_rating(item: MediaItem, rating: float | None) -> None:
+    """Stamp a user's own rating onto an item's metadata (source rating stands without one)."""
+    if rating is not None:
+        item.metadata.rating = float(rating)
 
 
 async def without_disliked_tracks(

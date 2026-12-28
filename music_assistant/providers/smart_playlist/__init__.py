@@ -163,6 +163,71 @@ def _filter_by_duration(
     return tracks
 
 
+def _filter_by_metadata(tracks: list[Track], rules: SmartPlaylistRules) -> list[Track]:
+    """
+    Filter tracks by the metadata bounds of the rules.
+
+    Bounds are strict where their data exists: a track without an analysis
+    never matches a BPM/key/energy bound, a track the sampling user never
+    liked never matches a favorited-within bound, and an unrated track never
+    matches a minimum rating. Play counts are always known on library items
+    (0 when never played).
+
+    :param tracks: The sampled tracks to filter.
+    :param rules: The smart playlist rules carrying the bounds.
+    :return: The tracks within every set bound.
+    """
+    if rules.min_rating is not None:
+        tracks = [
+            t
+            for t in tracks
+            if t.metadata
+            and t.metadata.rating is not None
+            and t.metadata.rating >= rules.min_rating
+        ]
+    if rules.min_play_count is not None:
+        tracks = [t for t in tracks if t.play_count >= rules.min_play_count]
+    if rules.max_play_count is not None:
+        tracks = [t for t in tracks if t.play_count <= rules.max_play_count]
+    if (
+        rules.bpm_min is not None
+        or rules.bpm_max is not None
+        or rules.musical_keys
+        or rules.min_energy is not None
+    ):
+
+        def _analysed(track: Track) -> bool:
+            meta = track.audio_metadata
+            if meta is None:
+                return False
+            if rules.bpm_min is not None and (meta.bpm is None or meta.bpm < rules.bpm_min):
+                return False
+            if rules.bpm_max is not None and (meta.bpm is None or meta.bpm > rules.bpm_max):
+                return False
+            if rules.musical_keys and meta.camelot_key not in rules.musical_keys:
+                return False
+            return not (
+                rules.min_energy is not None
+                and (meta.energy_level is None or meta.energy_level < rules.min_energy)
+            )
+
+        tracks = [t for t in tracks if _analysed(t)]
+    if rules.favorited_within_value is not None and rules.favorited_within_unit is not None:
+        seconds_per_unit = {"hours": 3600, "days": 86400, "weeks": 604800, "months": 2592000}
+        seconds = rules.favorited_within_value * seconds_per_unit.get(
+            rules.favorited_within_unit, 86400
+        )
+        threshold = int(time.time()) - seconds
+        tracks = [
+            t
+            for t in tracks
+            if t.favorite is True
+            and t.date_favorited is not None
+            and int(t.date_favorited.timestamp()) >= threshold
+        ]
+    return tracks
+
+
 def _filter_by_last_played(tracks: list[Track], value: int | None, unit: str | None) -> list[Track]:
     """
     Filter tracks not played within a specified time period.
@@ -804,6 +869,25 @@ class SmartPlaylistProvider(PluginProvider):
         """Delegate to module-level validate_rules helper."""
         validate_rules(rules)
 
+    @staticmethod
+    def _needs_audio_analysis(rules: SmartPlaylistRules) -> bool:
+        """Whether any active bound needs the stored audio analysis attached."""
+        return (
+            rules.bpm_min is not None
+            or rules.bpm_max is not None
+            or bool(rules.musical_keys)
+            or rules.min_energy is not None
+        )
+
+    async def _enrich_audio_metadata(self, tracks: list[Track]) -> None:
+        """Attach the stored audio analysis (BPM/key/energy) to analysed tracks."""
+        if not tracks:
+            return
+        analysis = self.mass.streams.audio_analysis
+        for track in tracks:
+            if track.audio_metadata is None:
+                track.audio_metadata = await analysis.get_track_audio_metadata(track)
+
     async def _evaluate_rules(
         self,
         rules: SmartPlaylistRules,
@@ -856,6 +940,7 @@ class SmartPlaylistProvider(PluginProvider):
             tracks = _filter_by_last_played(
                 tracks, rules.last_played_before_value, rules.last_played_before_unit
             )
+            tracks = await self._apply_metadata_rules(tracks, rules)
 
         # Apply exclusions regardless of source mode. Recency (don't repeat recently-played) is
         # no longer handled here: the player queue owns it globally for dynamic playlists.
@@ -879,6 +964,33 @@ class SmartPlaylistProvider(PluginProvider):
         tracks = self._deduplicate_tracks(tracks)
         random.shuffle(tracks)
         return tracks[: rules.limit]
+
+    async def _apply_metadata_rules(
+        self, tracks: list[Track], rules: SmartPlaylistRules
+    ) -> list[Track]:
+        """
+        Apply the metadata bounds, stamping the sampling user's state first.
+
+        Ratings and favorite dates are personal: the cached/dynamic sample is
+        re-stamped with the current user's favorites (which stamps their
+        rating too) before filtering, exactly like exclude_favorites.
+        """
+        if (
+            rules.min_rating is None
+            and rules.min_play_count is None
+            and rules.max_play_count is None
+            and rules.bpm_min is None
+            and rules.bpm_max is None
+            and not rules.musical_keys
+            and rules.min_energy is None
+            and rules.favorited_within_value is None
+        ):
+            return tracks
+        if rules.min_rating is not None or rules.favorited_within_value is not None:
+            tracks = await with_user_favorites(self.mass, get_current_user(), tracks)
+        if self._needs_audio_analysis(rules):
+            await self._enrich_audio_metadata(tracks)
+        return _filter_by_metadata(tracks, rules)
 
     async def _apply_seed_post_filters(
         self,
@@ -942,9 +1054,10 @@ class SmartPlaylistProvider(PluginProvider):
 
         # Apply duration and last_played filters in seed mode
         tracks = _filter_by_duration(tracks, rules.min_duration, rules.max_duration)
-        return _filter_by_last_played(
+        tracks = _filter_by_last_played(
             tracks, rules.last_played_before_value, rules.last_played_before_unit
         )
+        return await self._apply_metadata_rules(tracks, rules)
 
     def _apply_exclusions(
         self,
