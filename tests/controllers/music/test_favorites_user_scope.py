@@ -14,13 +14,22 @@ from collections import defaultdict
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
-from music_assistant_models.errors import InsufficientPermissions
-from music_assistant_models.media_items import ProviderMapping, Track
+from music_assistant_models.enums import ArtistType, MediaType, ProviderSharing, ProviderType
+from music_assistant_models.errors import InsufficientPermissions, MusicAssistantError
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    Audiobook,
+    MediaItemType,
+    ProviderMapping,
+    Track,
+    UniqueList,
+)
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.music import MusicController
@@ -30,6 +39,9 @@ from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping
+
+    from music_assistant.controllers.music.media.base import MediaControllerBase
+    from music_assistant.mass import MusicAssistant
 
 GET_CURRENT_USER = "music_assistant.controllers.music.controller.get_current_user"
 
@@ -357,6 +369,7 @@ async def test_remove_item_from_library_writes_only_to_the_own_source(
     full_item = Mock(media_type=MediaType.TRACK, provider_mappings=mappings)
     ctrl = Mock(
         get_library_item=AsyncMock(return_value=full_item),
+        get_sources_of_items_removed_with=AsyncMock(return_value=[]),
         remove_item_from_library=AsyncMock(),
         check_removal_allowed=Mock(),
     )
@@ -390,7 +403,9 @@ def _removal(
     mappings = [_mapping(source, "42", in_library=held) for source, held in in_library.items()]
     full_item = Mock(media_type=MediaType.TRACK, provider_mappings=mappings)
     ctrl = Mock(
-        get_library_item=AsyncMock(return_value=full_item), remove_item_from_library=AsyncMock()
+        get_library_item=AsyncMock(return_value=full_item),
+        get_sources_of_items_removed_with=AsyncMock(return_value=[]),
+        remove_item_from_library=AsyncMock(),
     )
     controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
     controller.library_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
@@ -442,6 +457,252 @@ async def test_any_other_item_is_removed(
     await controller.remove_item_from_library(MediaType.TRACK, "42")
 
     ctrl.remove_item_from_library.assert_awaited_once_with("42", True)
+
+
+@pytest.fixture
+def library_remove() -> AsyncMock:
+    """Return the call that takes an item out of the library of a music source."""
+    return AsyncMock(return_value=True)
+
+
+@pytest.fixture
+async def shared_library(
+    music_mass_module: MusicAssistant, monkeypatch: pytest.MonkeyPatch, library_remove: AsyncMock
+) -> MusicAssistant:
+    """Return a server with a real library, fed by the sources of several users."""
+    mass = music_mass_module
+    set_music_source_access(mass, REMOVAL_SOURCES)
+    monkeypatch.setattr(mass.cache, "delete", AsyncMock())
+    streams = Mock()
+    streams.audio_analysis.delete_audio_analysis = AsyncMock()
+    monkeypatch.setattr(mass, "streams", streams, raising=False)
+    monkeypatch.setattr(mass.webserver.auth, "get_user", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "music_assistant.controllers.music.controller.exact_provider",
+        Mock(return_value=Mock(spec=MusicProvider, library_remove=library_remove)),
+    )
+    monkeypatch.setattr(mass.music, "library_edit_supported", Mock(return_value=True))
+    monkeypatch.setattr(mass.music, "library_sync_back_enabled", Mock(return_value=True))
+    return mass
+
+
+def _held_by(*sources: str) -> set[ProviderMapping]:
+    """Return the mappings of a new item that is in the library of these sources."""
+    return {_mapping(source, uuid4().hex, in_library=True) for source in sources}
+
+
+async def _add_artist(
+    mass: MusicAssistant, *sources: str, artist_type: ArtistType = ArtistType.SINGER
+) -> Artist:
+    """Add an artist held by these sources to the library."""
+    return await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name=uuid4().hex,
+            artist_type=artist_type,
+            provider_mappings=_held_by(*sources),
+        )
+    )
+
+
+async def _add_album(mass: MusicAssistant, artist: Artist, *sources: str) -> Album:
+    """Add an album of this artist, held by these sources, to the library."""
+    return await mass.music.albums.add_item_to_library(
+        Album(
+            item_id="0",
+            provider="library",
+            name=uuid4().hex,
+            artists=UniqueList([artist]),
+            provider_mappings=_held_by(*sources),
+        )
+    )
+
+
+async def _add_track(
+    mass: MusicAssistant, artist: Artist, album: Album | None, *sources: str
+) -> Track:
+    """Add a track of this artist, held by these sources, to the library."""
+    return await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name=uuid4().hex,
+            duration=180,
+            artists=UniqueList([artist]),
+            album=album,
+            provider_mappings=_held_by(*sources),
+        )
+    )
+
+
+async def _add_audiobook(mass: MusicAssistant, author: Artist, *sources: str) -> Audiobook:
+    """Add an audiobook of this author or narrator, held by these sources, to the library."""
+    is_author = author.artist_type == ArtistType.AUTHOR
+    return await mass.music.audiobooks.add_item_to_library(
+        Audiobook(
+            item_id="0",
+            provider="library",
+            name=uuid4().hex,
+            duration=3600,
+            authors=UniqueList([author] if is_author else []),
+            narrators=UniqueList([] if is_author else [author]),
+            provider_mappings=_held_by(*sources),
+        )
+    )
+
+
+async def _add_with_dependent(mass: MusicAssistant, dependent: str, *sources: str) -> MediaItemType:
+    """
+    Add an own item to the library with one item below it that these sources hold.
+
+    :param mass: The server to add them to.
+    :param dependent: Which item below which item, one of DEPENDENTS.
+    :param sources: The sources that have the item below it in their library.
+    :return: The own item, whose removal takes the other one with it.
+    """
+    if dependent in ("book-of-author", "book-of-narrator"):
+        artist_type = ArtistType(dependent.removeprefix("book-of-"))
+        author = await _add_artist(mass, MINE, artist_type=artist_type)
+        await _add_audiobook(mass, author, *sources)
+        return author
+    artist = await _add_artist(mass, MINE)
+    if dependent == "track-of-artist":
+        await _add_track(mass, artist, None, *sources)
+        return artist
+    if dependent == "album-of-artist":
+        await _add_album(mass, artist, *sources)
+        return artist
+    # by somebody else, so it only goes because it is on the album
+    album = await _add_album(mass, artist, MINE)
+    await _add_track(mass, await _add_artist(mass, MINE), album, *sources)
+    return album if dependent == "track-of-album" else artist
+
+
+async def _library_rows(mass: MusicAssistant) -> set[tuple[Any, ...]]:
+    """Return every library item with its sources and whether it is in their library."""
+    rows = await mass.music.database.get_rows_from_query(
+        "SELECT media_type, item_id, provider_instance, in_library FROM provider_mappings", limit=0
+    )
+    return {tuple(row) for row in rows}
+
+
+DEPENDENTS = [
+    "track-of-album",
+    "album-of-artist",
+    "track-on-album-of-artist",
+    "track-of-artist",
+    "book-of-author",
+    "book-of-narrator",
+]
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+@pytest.mark.parametrize("dependent", DEPENDENTS)
+async def test_a_removal_that_takes_an_item_only_others_hold_is_refused(
+    shared_library: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    library_remove: AsyncMock,
+    dependent: str,
+    role: UserRole,
+) -> None:
+    """The own album or artist stays as a whole when something of another user goes with it."""
+    item = await _add_with_dependent(shared_library, dependent, THEIRS)
+    before = await _library_rows(shared_library)
+    _as_user(monkeypatch, _user(role=role))
+
+    with pytest.raises(InsufficientPermissions) as err:
+        await shared_library.music.remove_item_from_library(item.media_type, item.item_id)
+
+    assert err.value.translation_key == "library_removal_affects_other_user"
+    assert await _library_rows(shared_library) == before
+    library_remove.assert_not_called()
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize(
+    ("sources", "user"),
+    [
+        pytest.param([THEIRS, MINE], _user(), id="own-account-holds-it-too"),
+        pytest.param([WHOLE_HOME], _user(), id="source-without-an-owner"),
+        pytest.param([THEIRS], None, id="internal-caller"),
+    ],
+)
+@pytest.mark.parametrize("dependent", DEPENDENTS)
+async def test_any_other_removal_takes_the_items_below_it(
+    shared_library: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    dependent: str,
+    sources: list[str],
+    user: User | None,
+) -> None:
+    """An item the user may remove by itself does not stand in the way of the removal."""
+    before = await _library_rows(shared_library)
+    item = await _add_with_dependent(shared_library, dependent, *sources)
+    _as_user(monkeypatch, user)
+
+    await shared_library.music.remove_item_from_library(item.media_type, item.item_id)
+
+    left = await _library_rows(shared_library) - before
+    # only the artist of the album or of the track on it may be left
+    assert {row[0] for row in left} <= {MediaType.ARTIST.value}
+    assert (item.media_type.value, int(item.item_id)) not in {row[:2] for row in left}
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("remove", ["album", "artist", "author"])
+async def test_the_sources_are_those_of_exactly_the_removed_items(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, remove: str
+) -> None:
+    """Every item that goes along is reported once, and an item that stays is not."""
+    mass = shared_library
+    _as_user(monkeypatch, None)
+    artist, other_artist = await _add_artist(mass, "self"), await _add_artist(mass, "stays-1")
+    author = await _add_artist(mass, "self", artist_type=ArtistType.AUTHOR)
+    album = await _add_album(mass, artist, "self" if remove == "album" else "album")
+    other_album = await _add_album(mass, other_artist, "stays-2")
+    track = await _add_track(mass, artist, album, "a", "b")
+    await mass.music.tracks.add_provider_mappings(
+        track.item_id, [_mapping("not-in-library", uuid4().hex)]
+    )
+    await _add_track(mass, other_artist, album, "c")
+    await _add_track(mass, artist, other_album, "d")
+    await _add_track(mass, other_artist, other_album, "stays-3")
+    await _add_audiobook(mass, author, "e", "f")
+    cases: dict[str, tuple[MediaItemType, list[set[str]]]] = {
+        "album": (album, [{"a", "b"}, {"c"}]),
+        "artist": (artist, [{"a", "b"}, {"album"}, {"c"}, {"d"}]),
+        "author": (author, [{"e", "f"}]),
+    }
+    item, expected = cases[remove]
+    before = await _library_rows(mass)
+    ctrl = cast("MediaControllerBase[MediaItemType]", mass.music.get_controller(item.media_type))
+
+    sources = await ctrl.get_sources_of_items_removed_with(item)
+    await mass.music.remove_item_from_library(item.media_type, item.item_id)
+
+    assert sorted(sources, key=sorted) == expected
+    removed = {row[2] for row in before - await _library_rows(mass)}
+    assert removed - {"not-in-library"} == {"self"}.union(*expected)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("dependent", DEPENDENTS)
+async def test_a_removal_that_leaves_the_items_below_it_still_fails_on_them(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, dependent: str
+) -> None:
+    """Without recursive nothing goes along, so the items that are still linked are the reason."""
+    item = await _add_with_dependent(shared_library, dependent, THEIRS)
+    before = await _library_rows(shared_library)
+    _as_user(monkeypatch, _user())
+
+    with pytest.raises(MusicAssistantError, match=r"still has \w+ linked"):
+        await shared_library.music.remove_item_from_library(
+            item.media_type, item.item_id, recursive=False
+        )
+
+    assert await _library_rows(shared_library) == before
 
 
 async def test_add_item_to_library_writes_only_to_the_own_source(
