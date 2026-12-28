@@ -262,3 +262,14 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
         cast("Any", tracker), cast("Any", queue), state, state, record_play=False
     )
     tracker._report_to_scrobblers.assert_not_called()
+
+    # A short track can meet the completion threshold at position zero; don't send
+    # that report through the early path where scrobbler plugins could scrobble it.
+    item.streamdetails = None
+    item.duration = 8
+    state["elapsed_time"] = 0
+    state["last_playing_elapsed_time"] = 0
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
+    )
+    tracker._report_to_scrobblers.assert_not_called()

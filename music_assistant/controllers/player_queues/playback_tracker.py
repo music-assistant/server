@@ -1275,9 +1275,12 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 data=report,
             )
 
-        # A newly active item also needs to reach scrobblers immediately so they can send a
-        # now-playing update. This report must not count as a play or emit MEDIA_ITEM_PLAYED.
-        if record_play or (is_current_item and is_playing and not has_stream_error):
+        # A newly active, not-yet-fully-played item also needs an immediate report for
+        # now-playing updates. Keep fully-played reports on the existing record_play path:
+        # short tracks can meet the completion threshold at position zero.
+        if record_play or (
+            is_current_item and is_playing and not fully_played and not has_stream_error
+        ):
             self._report_to_scrobblers(report)
         state = (
             queue.state
