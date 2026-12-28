@@ -39,6 +39,8 @@ PROV_OWNED = "spotify--1"
 PROV_HOUSEHOLD = "subsonic--1"
 USER_A = "user-a"
 USER_B = "user-b"
+USER_C = "user-c"
+USER_D = "user-d"
 
 
 @pytest.fixture
@@ -311,6 +313,69 @@ async def test_a_provider_favorite_replaced_by_none_is_cleared(
 
     rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
     assert rows == {USER_A: None}
+
+
+async def test_get_returns_the_state_of_one_user(favorites_mass: MusicAssistant) -> None:
+    """Each user reads their own state on the item; a cleared state reads like no state."""
+    mass = favorites_mass
+    store = mass.music.favorites
+    track = await _add_track(mass, "Read One State")
+    other = await _add_track(mass, "Read Another State")
+    item_id = int(track.item_id)
+    await store.set(MediaType.TRACK, item_id, True, [USER_A])
+    await store.set(MediaType.TRACK, item_id, False, [USER_B])
+    await store.set(MediaType.TRACK, item_id, None, [USER_C])
+    # states of the same user on another item and on another media type with the same id
+    await store.set(MediaType.TRACK, int(other.item_id), True, [USER_D])
+    await store.set(MediaType.ALBUM, item_id, True, [USER_D])
+
+    assert await store.get(MediaType.TRACK, item_id, USER_A) is True
+    assert await store.get(MediaType.TRACK, item_id, USER_B) is False
+    assert await store.get(MediaType.TRACK, item_id, USER_C) is None
+    assert await store.get(MediaType.TRACK, item_id, USER_D) is None
+
+
+async def test_forget_drops_only_the_given_users_states(favorites_mass: MusicAssistant) -> None:
+    """Forgetting removes the rows of the given users on that item, nothing else."""
+    mass = favorites_mass
+    store = mass.music.favorites
+    track = await _add_track(mass, "Forget Some States")
+    other = await _add_track(mass, "Keep Other States")
+    item_id = int(track.item_id)
+    for liked in (track, other):
+        await store.set(MediaType.TRACK, int(liked.item_id), True, [USER_A, USER_B])
+    await store.set(MediaType.TRACK, item_id, None, [USER_C])
+    await store.set(MediaType.ALBUM, item_id, True, [USER_C])
+
+    await store.forget(MediaType.TRACK, item_id, [USER_A, USER_C])
+
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
+    assert rows == {USER_B: 1}
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, other.item_id)}
+    assert rows == {USER_A: 1, USER_B: 1}
+    album_row = await mass.music.database.get_row(
+        DB_TABLE_FAVORITES,
+        {"user_id": USER_C, "media_type": MediaType.ALBUM.value, "item_id": item_id},
+    )
+    assert album_row is not None
+
+
+async def test_a_source_fills_in_a_forgotten_state_but_not_a_cleared_one(
+    favorites_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After forget a provider report sets the state again; after clearing it does not."""
+    mass = favorites_mass
+    track = await _add_track(mass, "Liked Again At The Source", PROV_HOUSEHOLD)
+    item_id = int(track.item_id)
+    set_music_source_access(mass, {PROV_HOUSEHOLD: None})
+    _known_users(mass, monkeypatch, USER_A, USER_B)
+    await mass.music.favorites.set(MediaType.TRACK, item_id, None, [USER_A, USER_B])
+
+    await mass.music.favorites.forget(MediaType.TRACK, item_id, [USER_A])
+    await mass.music.favorites.record_from_provider(PROV_HOUSEHOLD, MediaType.TRACK, item_id, True)
+
+    rows = {row["user_id"]: row["favorite"] for row in await _favorite_rows(mass, track.item_id)}
+    assert rows == {USER_A: 1, USER_B: None}
 
 
 async def _park_favorite(mass: MusicAssistant, item_id: int, timestamp: int) -> None:

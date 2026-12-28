@@ -26,6 +26,7 @@ from music_assistant.constants import (
     DB_TABLE_FAVORITES,
     DB_TABLE_PROVIDER_MAPPINGS,
 )
+from music_assistant.helpers.database import query_params
 from music_assistant.helpers.provider_access import (
     access_allows,
     music_sources_access,
@@ -61,6 +62,21 @@ class FavoritesStore:
         self.mass = mass
         self._users: tuple[float, list[User]] | None = None
 
+    async def get(self, media_type: MediaType, item_id: int, user_id: str) -> bool | None:
+        """
+        Return the state of the given user on a library item.
+
+        :param media_type: Media type of the library item.
+        :param item_id: Library (database) id of the item.
+        :param user_id: The user whose state is returned.
+        :return: True for a like, False for a dislike, None when the user has none or cleared it.
+        """
+        row = await self.mass.music.database.get_row(
+            DB_TABLE_FAVORITES,
+            {"user_id": user_id, "media_type": media_type.value, "item_id": item_id},
+        )
+        return parse_optional_bool(row["favorite"]) if row else None
+
     async def set(
         self,
         media_type: MediaType,
@@ -89,6 +105,25 @@ class FavoritesStore:
                 }
                 for user_id in user_ids
             ],
+        )
+
+    async def forget(self, media_type: MediaType, item_id: int, user_ids: list[str]) -> None:
+        """
+        Remove the state of the given users on a library item, as if they never expressed one.
+
+        A report of a music source (:meth:`record_from_provider`) can then fill in a state
+        again, which a state cleared with :meth:`set` prevents.
+
+        :param media_type: Media type of the library item.
+        :param item_id: Library (database) id of the item.
+        :param user_ids: The users whose state is removed.
+        """
+        await self.mass.music.database.execute_write(
+            *query_params(
+                f"DELETE FROM {DB_TABLE_FAVORITES} WHERE media_type = :media_type "
+                "AND item_id = :item_id AND user_id IN :user_ids",
+                {"media_type": media_type.value, "item_id": item_id, "user_ids": user_ids},
+            )
         )
 
     async def record_from_provider(
