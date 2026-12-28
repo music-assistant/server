@@ -103,8 +103,9 @@ NON_HIRES_MODELS = (
     "Connect:Amp",
     "Table lamp",
 )
-# The soundbars that are known to play 5.1 in Dolby Digital Plus, by their model number: both
-# generations of the Beam have the same model name.
+# The soundbars that play 5.1 in Dolby Digital Plus. The Beam (Gen 2) goes by its model number:
+# both generations of the Beam have the same model name.
+SURROUND_SOUNDBAR_MODELS = ("Arc", "Arc SL", "Arc Ultra", "Beam Ultra")
 SURROUND_SOUNDBAR_MODEL_IDS = ("S31",)  # Beam (Gen 2)
 
 # model lists as known to soco (used by the Home Assistant Sonos integration)
