@@ -901,6 +901,92 @@ async def test_history_candidates_match_title_version(mass: MusicAssistant) -> N
     ] == [["remaster-2011", "inline-2011"], ["original"], ["feat-alice"], []]
 
 
+@pytest.mark.parametrize("search_mode", ["artist", "title", "fallback"])
+@pytest.mark.parametrize("base_title", ["Track", "Track - 2020"])
+async def test_history_candidates_match_featured_artist_in_track_credits(
+    mass: MusicAssistant, search_mode: str, base_title: str
+) -> None:
+    """A featured artist named in the history title must be credited on the provider track."""
+    provider = Mock(spec=MusicProvider)
+    provider.supported_features = {ProviderFeature.SEARCH}
+    provider.supported_media_types = {MediaType.TRACK}
+    album = ItemMapping(
+        item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album"
+    )
+    tracks = [
+        Track(
+            item_id=item_id,
+            provider="test-provider",
+            name=title,
+            version=version,
+            artists=UniqueList(
+                [
+                    ItemMapping(
+                        item_id=name,
+                        provider="test-provider",
+                        media_type=MediaType.ARTIST,
+                        name=name,
+                    )
+                    for name in artist_names
+                ]
+            ),
+            album=album,
+            provider_mappings={_provider_mapping(item_id)},
+        )
+        for item_id, title, version, artist_names in (
+            ("featured", base_title, "", ("Artist", "Alice")),
+            ("different-guest", base_title, "", ("Artist", "Bob")),
+            ("no-guest", base_title, "", ("Artist",)),
+            ("different-version", base_title, "Live", ("Artist", "Alice")),
+            ("conflicting-title", f"{base_title} (feat. Bob)", "", ("Artist", "Alice", "Bob")),
+        )
+    ]
+
+    async def search_provider(
+        query: str, _provider_id: str, _media_types: list[MediaType], **_kwargs: object
+    ) -> SearchResults:
+        if query == "Artist" and search_mode == "fallback":
+            return SearchResults(
+                tracks=[
+                    Track(
+                        item_id=str(index),
+                        provider="test-provider",
+                        name=f"Unmatched {index}",
+                        provider_mappings={_provider_mapping(str(index))},
+                    )
+                    for index in range(20)
+                ]
+            )
+        if query in ("Artist", f"Artist {base_title}"):
+            return SearchResults(tracks=tracks)
+        return SearchResults()
+
+    with (
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(mass.music, "resolve_visible_provider", return_value=provider),
+        patch.object(mass.music, "search_provider", side_effect=search_provider) as search,
+    ):
+        (match,) = await mass.statistics.search_history_candidates(
+            [f"{base_title} (feat. Alice)"],
+            ["Artist"],
+            ["" if search_mode == "title" else "Album"],
+            [""],
+            ["test-provider"],
+            search_by_title=search_mode == "title",
+        )
+
+    assert match is not None
+    assert [track.item_id for track in match.tracks] == ["featured"]
+    assert [call.args[0] for call in search.await_args_list] == {
+        "artist": ["Artist"],
+        "title": [f"Artist {base_title}"],
+        "fallback": ["Artist", f"Artist {base_title}"],
+    }[search_mode]
+
+
 @pytest.mark.parametrize(
     ("has_available_provider", "offline_loaded"),
     [(True, False), (False, False), (True, True)],

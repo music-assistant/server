@@ -88,8 +88,9 @@ class HistoryMixin(_StatisticsBase):
         possibly truncated or lacked full track details. An empty result means no sufficiently
         supported candidate was found. Candidate lists may be incomplete and do not prove
         that no other matches exist. Combined artist credits can match tracks that list
-        their artists separately. When an artist search may have been truncated, unmatched tracks
-        are also searched by artist and title.
+        their artists separately, including a guest named only in the history title. When an
+        artist search may have been truncated, unmatched tracks are also searched by artist
+        and title.
         Candidates are temporarily cached for import and may need to be searched again.
         By default, at most one visible account per streaming service is searched.
 
@@ -145,7 +146,9 @@ class HistoryMixin(_StatisticsBase):
         for key, artist in artist_names.items():
             found[key] = []
             capped_providers[key] = []
-            search_query = f"{artist} {titles[0].strip()}" if search_by_title else artist
+            search_query = (
+                f"{artist} {_history_search_title(titles[0])}" if search_by_title else artist
+            )
             for instance_id in providers:
                 results = await search_provider(search_query, instance_id)
                 if results is None:
@@ -573,7 +576,7 @@ class HistoryMixin(_StatisticsBase):
             await asyncio.sleep(0)
             artist_key = artist.strip().casefold()
             key = (artist_key, title.strip().casefold())
-            title_names.setdefault(key, title.strip())
+            title_names.setdefault(key, _history_search_title(title))
             if capped_providers[artist_key] and not any(
                 _matches_history_candidate(track, title, artist, album, mbid, False)
                 for track in found[artist_key]
@@ -688,6 +691,15 @@ def _validate_history_search_request(
     return artist_names
 
 
+def _history_search_title(title: str) -> str:
+    """Keep title and version information when removing a guest credit for search."""
+    if extract_title_artist_credits(title):
+        search_title, version = parse_title_and_version(title)
+        if search_title:
+            return f"{search_title} {version}".rstrip()
+    return title.strip()
+
+
 def _matches_history_candidate(
     track: Track,
     title: str,
@@ -701,20 +713,22 @@ def _matches_history_candidate(
         return False
     title_credits = extract_title_artist_credits(title)
     track_credits = extract_title_artist_credits(track.name)
-    if len(title_credits) != len(track_credits) or not all(
-        compare_strings(credit, track_credit)
-        for credit, track_credit in zip(title_credits, track_credits, strict=True)
-    ):
-        return False
     title, version = parse_title_and_version(title)
     track_title, track_version = parse_title_and_version(track.name, track.version)
+    if not compare_strings(title, track_title, strict=True) or not compare_version(
+        version, track_version
+    ):
+        return False
+    if track_credits:
+        if len(title_credits) != len(track_credits) or not all(
+            compare_strings(credit, track_credit)
+            for credit, track_credit in zip(title_credits, track_credits, strict=True)
+        ):
+            return False
+    elif not all(_matches_history_artist_credit(track, credit) for credit in title_credits):
+        return False
     return (
-        compare_strings(title, track_title, strict=True)
-        and compare_version(version, track_version)
-        and (
-            any(compare_strings(artist, credit.name, strict=True) for credit in track.artists)
-            or compare_artist_credit(artist, track.artists, allow_primary_only=False)
-        )
+        _matches_history_artist_credit(track, artist)
         and (not album or (track.album is not None and compare_album_name(album, track.album.name)))
         and (
             not mbid
@@ -735,4 +749,11 @@ def _matches_history_candidate(
                 )
             )
         )
+    )
+
+
+def _matches_history_artist_credit(track: Track, name: str) -> bool:
+    """Match one exact credit or all names in a credit the provider lists separately."""
+    return any(compare_strings(name, artist.name, strict=True) for artist in track.artists) or (
+        compare_artist_credit(name, track.artists, allow_primary_only=False)
     )
