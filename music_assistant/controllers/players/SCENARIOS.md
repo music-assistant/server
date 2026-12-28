@@ -1565,13 +1565,16 @@ Next or a Previous 6 s later. A Next within 5 s of another one shows its track a
 when no further one came in for a second. Den may still be starting the track of the first Next by
 then, which can take seconds: it gives that start up, so no press waits for it. Nexts that go on
 after the queue shows its last track change nothing: the last track plays. A Previous while Den
-still starts a track goes to the one before it, however long that start takes.
+still starts a track goes to the one before it, however long that start takes. When Den crossfades
+into another track out of the one it plays, a Next that a quick Next breaks off still crossfades
+into its track, and the queue keeps showing the track the presses end on, which Den plays next.
 
 - End-to-end: **yes**.
 - Proven by:
   - `test_commands.py::test_a_next_or_a_previous_plays_its_track_at_once`
   - `test_commands.py::test_a_next_soon_after_another_one_waits_a_second_for_a_further_one`
   - `test_commands.py::test_quick_nexts_break_off_a_start_that_takes_long`
+  - `test_commands.py::test_quick_nexts_on_a_speaker_that_crossfades_play_the_track_they_end_on`
   - `test_commands.py::test_a_previous_goes_further_back_while_a_track_starts_slowly`
   - `test_commands.py::test_nexts_past_the_last_track_play_the_last_track`
 

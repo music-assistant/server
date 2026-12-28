@@ -382,6 +382,35 @@ would start more than 2 seconds after the pause, once the last audio of the queu
 (up to about 30 seconds before it plays), while an announcement is mixed in, and for a live
 source such as Spotify Connect or a line-in, which ends its audio itself when it pauses.
 
+## Skipping
+
+A skip to another item of the same queue (next, previous, a tap on a queue item, play now)
+crossfades into that item when "Smooth transitions" is on and the player plays its queue track
+by track, queued on the player: a playback method a Sendspin player offers once "Allow older
+Sendspin devices and apps" is off. The session plays on and keeps its stream: it cuts its audio
+at the first audio the players can take anew, as for an announcement, and from there the item
+that played fades out over 0.3 seconds while the new item fades in (`SkipCrossfade`,
+`skip_crossfade.py`). The two curves add up to the full level, so two loud items do not clip.
+The item that played fades out with the audio the session had produced of it beyond the cut, so
+its source is not opened again; when less of it is left there, before the end of the item, the
+crossfade is shorter. The player shows the new item at once, and its position from where that
+item starts. The session takes over the queue session the queue started for the item, so the
+items after it are handed over as before. The queue opens that session before it loads the item,
+which ends the stream the session reads; the session keeps the audio it has until the skip
+arrives.
+
+The new item plays at the cut when its first audio is there in time for the commit that places
+it there. When it comes later, the item that played fades out to silence, and the new item
+starts at the end of the crossfade. So does an item that ends or fails without audio.
+
+A seek, a previous that restarts the item and media from another queue or source cut the audio.
+A skip cuts it too when the setting is off, when the player plays its queue as one continuous
+stream (the queue starts that stream anew for any item), when a player of the group takes no
+timed clear, when the group has a bridged player, when the crossfade would start more than
+2 seconds after the skip or the players take no cut in time, while an announcement, the fade of
+a pause or another crossfade plays, once the last audio of the queue was sent (about 5 seconds
+before it plays out), for an item pulled in a 5.1 or 7.1 layout, and for a live source.
+
 ## Files
 
 | File | Description |
@@ -392,6 +421,7 @@ source such as Spotify Connect or a line-in, which ends its audio itself when it
 | `announce.py` | Announcements mixed into playback: which session, the volume around the clip |
 | `announce_overlay.py` | The mix itself: the clip placed in the session audio, with the music ducked |
 | `pause_fade.py` | The fade out of a pause, placed in the session audio like an announcement |
+| `skip_crossfade.py` | The crossfade of a skip into another item, placed in the session audio like an announcement |
 | `sources.py` | Line-in sources of source-role clients, with their clock bridge and autostart |
 | `calibration.py` | Speaker calibration: the calibration track and the `sendspin/calibration/` API commands |
 | `calibration_session.py` | A calibration session: grouping, isolating and restoring the speakers, and the offset to static delay maths |
