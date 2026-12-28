@@ -35,7 +35,12 @@ from music_assistant.controllers.statistics.queries import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.compare import compare_album_name, compare_strings, compare_version
+from music_assistant.helpers.compare import (
+    compare_album_name,
+    compare_artist_credit,
+    compare_strings,
+    compare_version,
+)
 from music_assistant.helpers.database import query_params
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import visible_music_sources
@@ -82,8 +87,9 @@ class HistoryMixin(_StatisticsBase):
         a source in the default selection failed or was unavailable, or a provider result was
         possibly truncated or lacked full track details. An empty result means no sufficiently
         supported candidate was found. Candidate lists may be incomplete and do not prove
-        that no other matches exist. When an artist search may have been truncated, unmatched
-        tracks are also searched by artist and title.
+        that no other matches exist. Combined artist credits can match tracks that list
+        their artists separately. When an artist search may have been truncated, unmatched tracks
+        are also searched by artist and title.
         Candidates are temporarily cached for import and may need to be searched again.
         By default, at most one visible account per streaming service is searched.
 
@@ -705,7 +711,10 @@ def _matches_history_candidate(
     return (
         compare_strings(title, track_title, strict=True)
         and compare_version(version, track_version)
-        and any(compare_strings(artist, credit.name, strict=True) for credit in track.artists)
+        and (
+            any(compare_strings(artist, credit.name, strict=True) for credit in track.artists)
+            or compare_artist_credit(artist, track.artists, allow_primary_only=False)
+        )
         and (not album or (track.album is not None and compare_album_name(album, track.album.name)))
         and (
             not mbid

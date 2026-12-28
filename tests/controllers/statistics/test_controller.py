@@ -682,27 +682,42 @@ async def test_history_candidates_do_not_fall_back_below_threshold(mass: MusicAs
     assert search.await_count == 1
 
 
-async def test_selected_history_track_uses_artist_and_title_search(mass: MusicAssistant) -> None:
-    """A selected track outside an artist-only search can be found and previewed."""
+async def test_selected_history_track_matches_combined_artist_credit(mass: MusicAssistant) -> None:
+    """Find and preview a track by its combined credit without accepting another collaboration."""
     user = await mass.webserver.auth.create_user("selected-history-track")
     provider = Mock(spec=MusicProvider)
     provider.instance_id = "test-provider"
     provider.supported_features = {ProviderFeature.SEARCH}
     provider.supported_media_types = {MediaType.TRACK}
-    artist = ItemMapping(
-        item_id="artist", provider="test-provider", media_type=MediaType.ARTIST, name="Artist"
-    )
     album = ItemMapping(
         item_id="album", provider="test-provider", media_type=MediaType.ALBUM, name="Album"
     )
-    track = Track(
-        item_id="selected",
-        provider="test-provider",
-        name="Selected",
-        artists=UniqueList([artist]),
-        album=album,
-        provider_mappings={_provider_mapping("selected")},
-    )
+    tracks = [
+        Track(
+            item_id=item_id,
+            provider="test-provider",
+            name="Selected",
+            artists=UniqueList(
+                [
+                    ItemMapping(
+                        item_id=name,
+                        provider="test-provider",
+                        media_type=MediaType.ARTIST,
+                        name=name,
+                    )
+                    for name in artist_names
+                ]
+            ),
+            album=album,
+            provider_mappings={_provider_mapping(item_id)},
+        )
+        for item_id, artist_names in (
+            ("selected", ("FISHER", "LAUREL")),
+            ("other-collaboration", ("FISHER", "Other Artist")),
+            ("solo", ("FISHER",)),
+            ("duplicate-primary", ("FISHER", "Fisher")),
+        )
+    ]
     with (
         _as_user(user),
         patch(
@@ -714,11 +729,16 @@ async def test_selected_history_track_uses_artist_and_title_search(mass: MusicAs
             mass.music,
             "search_provider",
             new_callable=AsyncMock,
-            return_value=SearchResults(tracks=[track]),
+            return_value=SearchResults(tracks=tracks),
         ) as search,
     ):
         results = await mass.statistics.search_history_candidates(
-            [" Selected "], [" Artist "], [""], [""], ["test-provider"], search_by_title=True
+            [" Selected "],
+            [" FISHER & LAUREL "],
+            [""],
+            [""],
+            ["test-provider"],
+            search_by_title=True,
         )
         assert results[0] is not None
         assert [candidate.item_id for candidate in results[0].tracks] == ["selected"]
@@ -745,7 +765,7 @@ async def test_selected_history_track_uses_artist_and_title_search(mass: MusicAs
         ]
         assert search.await_count == 1
         for call in search.await_args_list:
-            assert call.args == ("Artist Selected", "test-provider", [MediaType.TRACK])
+            assert call.args == ("FISHER & LAUREL Selected", "test-provider", [MediaType.TRACK])
             assert call.kwargs == {
                 "limit": 50,
                 "allowed_provider_instances": {"test-provider"},
