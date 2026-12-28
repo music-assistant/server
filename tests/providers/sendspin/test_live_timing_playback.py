@@ -196,6 +196,7 @@ async def _play(
     source_stream.aclose = AsyncMock()
     player.mass.streams.open_audio_source_stream = AsyncMock(return_value=source_stream)
     player.mass.streams.get_stream.return_value = audio
+    player.mass.streams.audio.pulled_level_offset.return_value = None
 
     session = SendspinPlaybackSession(player)
     monkeypatch.setattr(

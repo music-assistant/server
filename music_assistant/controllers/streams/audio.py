@@ -2118,10 +2118,8 @@ class StreamsAudio:
             VolumeNormalizationMode.MEASUREMENT_ONLY,
         ):
             return None
-        buffer = cast("AudioBuffer | None", streamdetails.buffer)
-        return self._unfolded_level_offset(
-            streamdetails, buffer.pcm_format.channels if buffer else channels, channels
-        )
+        audio_buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        return self._unfolded_level_offset(streamdetails, audio_buffer, channels)
 
     def item_output_format(
         self, output_codec: ContentType, player: PlayerProtocol, streamdetails: StreamDetails
@@ -2555,10 +2553,7 @@ class StreamsAudio:
                 0.0
                 if pulled
                 else self._unfolded_level_offset(
-                    streamdetails,
-                    audio_buffer.pcm_format.channels,
-                    pcm_format.channels,
-                    flow_layout,
+                    streamdetails, audio_buffer, pcm_format.channels, flow_layout
                 ),
             )
 
@@ -6442,7 +6437,7 @@ class StreamsAudio:
     def _unfolded_level_offset(
         self,
         streamdetails: StreamDetails,
-        buffer_channels: int,
+        audio_buffer: AudioBuffer | None,
         stream_channels: int,
         flow_layout: FlowLayout | None = None,
     ) -> float:
@@ -6450,7 +6445,8 @@ class StreamsAudio:
         Return the gain in dB that brings an item to the level its stereo mix plays at.
 
         :param streamdetails: The stream details of the item.
-        :param buffer_channels: Channel count of the buffer its audio is read from.
+        :param audio_buffer: The buffer its audio is read from, None for one that holds the
+            channels of the stream.
         :param stream_channels: Channel count of the stream.
         :param flow_layout: The layout of a multi-channel player the stream is built in,
             None for a stream that is in the layout its channel count names.
@@ -6460,6 +6456,7 @@ class StreamsAudio:
             return 0.0
         # the loudness of an item is that of its stereo mix, whose fold turns every channel
         # down. The folds on the way to this stream have done a part of that already
+        buffer_channels = audio_buffer.pcm_format.channels if audio_buffer else stream_channels
         folded = get_fold_scale(source_channels, buffer_channels) * get_fold_scale(
             buffer_channels, stream_channels, flow_layout.layout if flow_layout else None
         )
