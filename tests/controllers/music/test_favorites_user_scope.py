@@ -19,6 +19,7 @@ import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
+from music_assistant_models.errors import InsufficientPermissions
 from music_assistant_models.media_items import ProviderMapping, Track
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
@@ -370,6 +371,76 @@ async def test_remove_item_from_library_writes_only_to_the_own_source(
     assert THEIRS not in seen
     # the other account's mapping keeps its in_library flag: nothing was removed there
     assert [m.in_library for m in mappings] == [False, True]
+    ctrl.remove_item_from_library.assert_awaited_once_with("42", True)
+
+
+REMOVAL_SOURCES: dict[str, ProviderAccess | None] = {
+    MINE: _owned(ME),
+    THEIRS: _owned(SOMEBODY_ELSE, ProviderSharing.EVERYONE),
+    WHOLE_HOME: None,
+}
+
+
+def _removal(
+    monkeypatch: pytest.MonkeyPatch, in_library: Mapping[str, bool], user: User | None
+) -> tuple[MusicController, Mock]:
+    """Return a controller holding one track with these mappings, and its tracks controller."""
+    _as_user(monkeypatch, user)
+    controller = _controller(REMOVAL_SOURCES)
+    mappings = [_mapping(source, "42", in_library=held) for source, held in in_library.items()]
+    full_item = Mock(media_type=MediaType.TRACK, provider_mappings=mappings)
+    ctrl = Mock(
+        get_library_item=AsyncMock(return_value=full_item), remove_item_from_library=AsyncMock()
+    )
+    controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
+    controller.library_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
+    controller.library_sync_back_enabled = Mock(return_value=True)  # type: ignore[method-assign]
+    return controller, ctrl
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+@pytest.mark.parametrize(
+    "in_library",
+    [
+        pytest.param({THEIRS: True}, id="only-theirs"),
+        pytest.param({THEIRS: True, MINE: False}, id="own-account-does-not-hold-it"),
+        pytest.param({THEIRS: True, "smart_playlist": True}, id="plugin-does-not-count"),
+        pytest.param({THEIRS: True, "spotify--gone": True}, id="gone-source-does-not-count"),
+    ],
+)
+async def test_an_item_only_others_hold_is_not_removed(
+    monkeypatch: pytest.MonkeyPatch, in_library: dict[str, bool], role: UserRole
+) -> None:
+    """Removing the row would hide the item from the user whose account holds it."""
+    controller, ctrl = _removal(monkeypatch, in_library, _user(role=role))
+
+    with pytest.raises(InsufficientPermissions) as err:
+        await controller.remove_item_from_library(MediaType.TRACK, "42")
+
+    assert err.value.translation_key == "library_item_of_other_user"
+    ctrl.remove_item_from_library.assert_not_awaited()
+    assert controller.providers_seen == {}  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("in_library", "user"),
+    [
+        pytest.param({THEIRS: True, MINE: True}, _user(), id="own-account-holds-it-too"),
+        pytest.param({THEIRS: True, WHOLE_HOME: True}, _user(), id="whole-home-holds-it-too"),
+        pytest.param({THEIRS: False}, _user(), id="in-nobodys-library"),
+        pytest.param({"smart_playlist": True}, _user(), id="only-a-plugin"),
+        pytest.param({"spotify--gone": True}, _user(), id="only-a-gone-source"),
+        pytest.param({THEIRS: True}, None, id="internal-caller"),
+    ],
+)
+async def test_any_other_item_is_removed(
+    monkeypatch: pytest.MonkeyPatch, in_library: dict[str, bool], user: User | None
+) -> None:
+    """Only an item that nobody but others hold is refused."""
+    controller, ctrl = _removal(monkeypatch, in_library, user)
+
+    await controller.remove_item_from_library(MediaType.TRACK, "42")
+
     ctrl.remove_item_from_library.assert_awaited_once_with("42", True)
 
 

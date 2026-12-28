@@ -764,7 +764,8 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     handler_called = asyncio.Event()
 
     async def fake_get_library_item(_db_playlist_id: int) -> SimpleNamespace:
-        return SimpleNamespace(name="Test playlist", access=None)
+        mapping = SimpleNamespace(provider_domain="builtin", provider_instance="builtin")
+        return SimpleNamespace(name="Test playlist", access=None, provider_mappings=[mapping])
 
     async def fake_handle_add_playlist_tracks(
         db_playlist_id: str | int,

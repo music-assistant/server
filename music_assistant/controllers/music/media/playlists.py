@@ -88,7 +88,11 @@ from music_assistant.helpers.playlists import (
     generate_m3u,
     media_item_to_playlist_item,
 )
-from music_assistant.helpers.provider_access import access_allows, visible_music_sources
+from music_assistant.helpers.provider_access import (
+    access_allows,
+    may_write_to_source,
+    visible_music_sources,
+)
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     is_rate_limit_error,
@@ -433,6 +437,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param media_types: Media types the playlist must support.
         :param provider_instance_or_domain: Destination provider instance ID or domain.
         :param strict_provider_instance: Do not fall back to another provider instance.
+        :raises InsufficientPermissions: The destination is not a music source the caller may
+            write to.
         """
         # if provider is omitted, just pick builtin provider
         provider = self.mass.music.resolve_visible_provider(
@@ -478,6 +484,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         if len(media_types_set) > 1 and not mix_allowed:
             msg = f"Provider {provider.name} does not support mixed media_types in playlists."
             raise InvalidDataError(msg)
+
+        self._check_may_write_to_source(provider.instance_id)
 
         # create playlist on the provider
         playlist = await provider.create_playlist(name, media_types=media_types_set)
@@ -804,6 +812,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param name: Optional destination playlist name.
         :param match_policy: Lowest track-match confidence that may be accepted.
         :return: Managed background task performing the migration.
+        :raises InsufficientPermissions: The destination is not a music source the caller may
+            write to.
         """
         source_playlist = await self._get_visible_library_item(db_playlist_id)
         if source_playlist.is_dynamic:
@@ -843,6 +853,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             raise InvalidDataError(f"Provider {provider.name} does not support editing playlists")
         if MediaType.TRACK not in provider.supported_media_types:
             raise InvalidDataError(f"Provider {provider.name} does not support track playlists")
+        self._check_may_write_to_source(provider.instance_id)
         destination_name = name or source_playlist.name
 
         user = get_current_user()
@@ -1040,13 +1051,17 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Raise when the calling user may not change the contents of the given playlist.
 
         :param item: The library playlist about to be changed.
-        :raises MediaNotFoundError: The caller may not see the playlist.
+        :raises MediaNotFoundError: The caller may not see the playlist, or it is on none of
+            the caller's music sources that are available.
         :raises InsufficientPermissions: The caller may see, but not edit the playlist.
         """
         # a library manager is never masked, anyone else must be able to see it first
         if not self._may_manage(item):
             self._check_visible(item)
         self._check_may_edit_items(item)
+        if get_current_user() is not None and not self._is_music_assistant_playlist(item):
+            # it has no access record of its own: the source the edit goes to decides
+            self._check_may_write_to_source(self._select_provider_id(item)[0])
 
     def new_playlist_access(self, user: User | None) -> PlaylistAccess | None:
         """
@@ -2771,6 +2786,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         ):
             return
         raise self._not_owned_error(playlist)
+
+    def _check_may_write_to_source(self, instance_id: str) -> None:
+        """Raise when the calling user may not change the playlists of the given music source."""
+        # no user context means an internal (server-side) caller, which is trusted
+        if (user := get_current_user()) is None or may_write_to_source(
+            self.mass, instance_id, user
+        ):
+            return
+        raise InsufficientPermissions(
+            "Only the owner of this music source can change its playlists",
+            translation_key="source_playlists_owner_only",
+        )
 
     def _check_may_manage(self, playlist: Playlist) -> None:
         """Raise when the calling user may not manage the given playlist."""

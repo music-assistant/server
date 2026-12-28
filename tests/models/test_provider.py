@@ -7,12 +7,15 @@ from dataclasses import fields
 from typing import cast
 from unittest.mock import MagicMock
 
-from music_assistant_models.enums import EventType, ProviderType
+import pytest
+from music_assistant_models.access import ProviderAccess
+from music_assistant_models.enums import EventType, ProviderSharing, ProviderType
 from music_assistant_models.errors import LoginFailed
 from music_assistant_models.provider import ProviderInstance
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.models.provider import Provider
+from tests.common import set_music_source_access
 
 
 def _make_base_provider(log_level: str = "GLOBAL") -> Provider:
@@ -29,11 +32,44 @@ def _make_base_provider(log_level: str = "GLOBAL") -> Provider:
 
 
 def test_to_dict_matches_provider_instance_schema() -> None:
-    """to_dict() emits exactly the fields declared by the ProviderInstance model."""
+    """to_dict() emits the fields declared by the ProviderInstance model, and the owner."""
     result = _make_base_provider().to_dict()
-    assert set(result) == {f.name for f in fields(ProviderInstance)}
+    assert set(result) == {f.name for f in fields(ProviderInstance)} | {"owner"}
     # the served payload must also deserialize back into the model
     ProviderInstance.from_dict(result)
+
+
+@pytest.mark.parametrize(
+    ("provider_type", "access", "owner"),
+    [
+        pytest.param(
+            ProviderType.MUSIC,
+            ProviderAccess(owner="user-owner", sharing=ProviderSharing.EVERYONE),
+            "user-owner",
+            id="owned",
+        ),
+        pytest.param(
+            ProviderType.MUSIC,
+            ProviderAccess(sharing=ProviderSharing.EVERYONE),
+            None,
+            id="shared-without-owner",
+        ),
+        pytest.param(ProviderType.MUSIC, None, None, id="no-access-record"),
+        pytest.param(ProviderType.PLAYER, None, None, id="player-provider"),
+    ],
+)
+def test_to_dict_names_the_owner_of_a_music_source(
+    provider_type: ProviderType, access: ProviderAccess | None, owner: str | None
+) -> None:
+    """Clients read who owns a music source from the provider itself."""
+    provider = _make_base_provider()
+    provider.manifest.type = provider_type
+    set_music_source_access(cast("MagicMock", provider.mass), {"test_instance": access})
+
+    result = provider.to_dict()
+
+    assert "owner" in result
+    assert result["owner"] == owner
 
 
 def test_default_name_uses_instance_number_fallback() -> None:

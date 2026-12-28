@@ -186,7 +186,8 @@ from music_assistant.helpers.provider_access import (
     access_allows,
     exact_provider,
     hidden_music_sources,
-    own_music_sources,
+    may_write_to_source,
+    music_sources_access,
     playback_instance_for,
     source_owner,
     visible_items,
@@ -1891,11 +1892,18 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Remove item from the library.
 
         Destructive! Will remove the item and all dependants.
+
+        :param media_type: The media type of the item.
+        :param library_item_id: Library id of the item.
+        :param recursive: Also remove the items that depend on it, such as the tracks of an album.
+        :raises InsufficientPermissions: The item is only in the library of music sources of
+            other users, or is a playlist the caller may not manage.
         """
         ctrl = self.get_controller(media_type)
         full_item = await ctrl.get_library_item(library_item_id)
         # ctrl is chosen by media_type, so it matches full_item's runtime type
         cast("MediaControllerBase[MediaItemType]", ctrl).check_removal_allowed(full_item)
+        self._check_library_removal_allowed(full_item.provider_mappings)
         # remove from the music sources this user may write to, never from somebody else's
         for prov_mapping in self._write_target_mappings(full_item.provider_mappings):
             if not prov_mapping.in_library:
@@ -3485,18 +3493,34 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         user = get_current_user()
         if user is None:
             return list(provider_mappings)
-        own = set(own_music_sources(self.mass, user))
-        visible = visible_music_sources(self.mass, user)
-        targets: list[ProviderMapping] = []
-        for mapping in provider_mappings:
-            instance_id = mapping.provider_instance
-            if instance_id in own:
-                targets.append(mapping)
-            elif source_owner(self.mass, instance_id) is not None:
-                continue
-            elif visible is None or instance_id in visible:
-                targets.append(mapping)
-        return targets
+        return [
+            mapping
+            for mapping in provider_mappings
+            if may_write_to_source(self.mass, mapping.provider_instance, user)
+        ]
+
+    def _check_library_removal_allowed(self, provider_mappings: Iterable[ProviderMapping]) -> None:
+        """
+        Raise when only music sources the current user may not write to hold an item.
+
+        :param provider_mappings: The provider mappings of the library item to remove.
+        :raises InsufficientPermissions: Every music source that has the item in its library
+            is one the user may not write to.
+        """
+        if (user := get_current_user()) is None:
+            return
+        # a mapping on a plugin or on a source that no longer exists has nobody to ask
+        music_sources = music_sources_access(self.mass)
+        holding = {
+            mapping.provider_instance
+            for mapping in provider_mappings
+            if mapping.in_library and mapping.provider_instance in music_sources
+        }
+        if holding and not any(may_write_to_source(self.mass, x, user) for x in holding):
+            raise InsufficientPermissions(
+                "This item is in the library of another user's music source",
+                translation_key="library_item_of_other_user",
+            )
 
     def _apply_user_provider_filter(
         self,
