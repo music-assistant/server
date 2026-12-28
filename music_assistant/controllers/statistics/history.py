@@ -36,13 +36,18 @@ from music_assistant.controllers.statistics.queries import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.compare import compare_album_name, compare_strings, compare_version
+from music_assistant.helpers.database import query_params
 from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.helpers.provider_access import visible_music_sources
+from music_assistant.helpers.throttle_retry import is_rate_limit_error
 from music_assistant.helpers.util import extract_title_artist_credits, parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models import ProviderInstanceType
 
 MAX_CONCURRENT_HISTORY_FALLBACK_PROVIDERS = 3
 MIN_POSSIBLY_CAPPED_HISTORY_RESULTS = 20
@@ -74,7 +79,7 @@ class HistoryMixin(_StatisticsBase):
         Find provider candidates for historical tracks using bounded provider searches.
 
         The result corresponds to the input order. None means no candidate was found and
-        a source in the default selection may be unavailable, or a provider result was
+        a source in the default selection failed or was unavailable, or a provider result was
         possibly truncated or lacked full track details. An empty result means no sufficiently
         supported candidate was found. Candidate lists may be incomplete and do not prove
         that no other matches exist. When an artist search may have been truncated, unmatched
@@ -89,39 +94,44 @@ class HistoryMixin(_StatisticsBase):
         :param providers: Visible provider instance IDs, or None for the default selection.
         :param search_by_title: Search for one selected track by artist and title.
         """
-        if not 1 <= len(titles) <= 200:
-            raise InvalidDataError("Provide between 1 and 200 tracks")
-        if search_by_title and len(titles) != 1:
-            raise InvalidDataError("A title search requires exactly one selected track")
-        if (
-            len(artists) != len(titles)
-            or len(albums) != len(titles)
-            or len(recording_mbids) != len(titles)
-        ):
-            raise InvalidDataError("Track metadata lists must have equal lengths")
-        if any(
-            not title.strip() or not artist.strip()
-            for title, artist in zip(titles, artists, strict=True)
-        ):
-            raise InvalidDataError("Every track needs a title and artist")
-        artist_names: dict[str, str] = {}
-        for artist in artists:
-            artist_names.setdefault(artist.strip().casefold(), artist.strip())
-        if len(artist_names) > 5:
-            raise InvalidDataError("At most five artists can be searched at once")
+        artist_names = _validate_history_search_request(
+            titles, artists, albums, recording_mbids, search_by_title
+        )
+        use_default_providers = providers is None
         sources_incomplete = False
         if providers is None:
             providers, sources_incomplete = await self._get_default_history_search_providers()
         if (not providers and not sources_incomplete) or len(set(providers)) != len(providers):
             raise InvalidDataError("Select at least one distinct searchable provider")
-        for instance_id in providers:
-            provider = self.mass.music.resolve_visible_provider(instance_id, strict=True)
-            if (
-                not isinstance(provider, MusicProvider)
-                or ProviderFeature.SEARCH not in provider.supported_features
-                or MediaType.TRACK not in provider.supported_media_types
-            ):
-                raise InvalidDataError("A selected provider does not support track search")
+        if not use_default_providers:
+            for instance_id in providers:
+                provider = self.mass.music.resolve_visible_provider(instance_id, strict=True)
+                if (
+                    not isinstance(provider, MusicProvider)
+                    or ProviderFeature.SEARCH not in provider.supported_features
+                    or MediaType.TRACK not in provider.supported_media_types
+                ):
+                    raise InvalidDataError("A selected provider does not support track search")
+
+        failed_providers: set[str] = set()
+
+        async def search_provider(query: str, instance_id: str) -> SearchResults | None:
+            if instance_id in failed_providers:
+                return None
+            try:
+                return await self.mass.music.search_provider(
+                    query,
+                    instance_id,
+                    [MediaType.TRACK],
+                    limit=50,
+                    allowed_provider_instances={instance_id},
+                )
+            except ResourceTemporarilyUnavailable as err:
+                if not use_default_providers or is_rate_limit_error(err):
+                    raise
+                self.logger.debug("History search stopped using %s: %s", instance_id, err)
+                failed_providers.add(instance_id)
+                return None
 
         found: dict[str, list[Track]] = {}
         incomplete: set[str] = set()
@@ -131,13 +141,10 @@ class HistoryMixin(_StatisticsBase):
             capped_providers[key] = []
             search_query = f"{artist} {titles[0].strip()}" if search_by_title else artist
             for instance_id in providers:
-                results = await self.mass.music.search_provider(
-                    search_query,
-                    instance_id,
-                    [MediaType.TRACK],
-                    limit=50,
-                    allowed_provider_instances={instance_id},
-                )
+                results = await search_provider(search_query, instance_id)
+                if results is None:
+                    incomplete.add(key)
+                    continue
                 if len(results.tracks) >= MIN_POSSIBLY_CAPPED_HISTORY_RESULTS:
                     capped_providers[key].append(instance_id)
                     incomplete.add(key)
@@ -150,7 +157,12 @@ class HistoryMixin(_StatisticsBase):
             {}
             if search_by_title
             else await self._search_history_fallbacks(
-                metadata, artist_names, found, capped_providers, providers
+                metadata,
+                artist_names,
+                found,
+                capped_providers,
+                [instance_id for instance_id in providers if instance_id not in failed_providers],
+                search_provider,
             )
         )
 
@@ -233,6 +245,8 @@ class HistoryMixin(_StatisticsBase):
         """
         Get completed plays with their event IDs and timestamps for the current user.
 
+        Missing library artists remain credited but are marked unavailable.
+
         :param limit: Maximum number of items to return.
         :param media_types: Media types to include, defaulting to playable types.
         :param played_after_timestamp: Optional earliest timestamp, in Unix seconds.
@@ -263,7 +277,10 @@ class HistoryMixin(_StatisticsBase):
             )
             for row in rows
         ]
-        await self._refresh_item_references(list(result))
+        artist_references = [artist for item in result for artist in item.artists]
+        for artist in artist_references:
+            artist.available = artist.provider in available_providers
+        await self._refresh_item_references([*result, *artist_references])
         return result
 
     @api_command("statistics/import_track_play", required_scope=Scope.LIBRARY_WRITE)
@@ -280,7 +297,8 @@ class HistoryMixin(_StatisticsBase):
 
         A matching track at the same timestamp or less than one track duration apart is
         reported as a possible duplicate. Without a known duration or matching track IDs
-        (including library mappings), only exact timestamps are checked.
+        (including library mappings and shared catalogue IDs across accounts), only exact
+        timestamps are checked.
         Nearby plays can be distinct repeats. Imports count the track's known duration as
         listening time, not the actual time heard. If a candidate has no duration, a
         matching library track supplies it when known.
@@ -323,9 +341,8 @@ class HistoryMixin(_StatisticsBase):
                 )
             track = cached[1]
         track_duration = track.duration
-        provider_domain = None
         if track.provider == "library":
-            provider = "library"
+            history_provider, duplicate_providers = "library", ["library"]
             library_id: str | None = track.item_id
         else:
             library_track = await self.mass.music.tracks.get_visible_library_item_by_prov_id(
@@ -334,19 +351,9 @@ class HistoryMixin(_StatisticsBase):
             library_id = library_track.item_id if library_track is not None else None
             if track_duration <= 0 and library_track is not None:
                 track_duration = library_track.duration
-            # Some providers stamp plays with the domain instead of the account. Only
-            # catalogue IDs shared by the service's accounts are safe to match that way.
-            if isinstance(source_provider, MusicProvider) and source_provider.is_streaming_provider:
-                provider_domain = next(
-                    (
-                        mapping.provider_domain
-                        for mapping in track.provider_mappings
-                        if mapping.provider_instance == provider
-                        and mapping.item_id == track.item_id
-                        and not mapping.is_unique
-                    ),
-                    None,
-                )
+            history_provider, duplicate_providers = await self._get_history_import_providers(
+                track, provider, source_provider
+            )
 
         duration = track_duration if track_duration > 0 else None
         timestamp_match = (
@@ -365,7 +372,7 @@ class HistoryMixin(_StatisticsBase):
             WHERE history.userid = :userid AND history.media_type = :media_type
                 AND {timestamp_match}
                 AND (
-                    (history.item_id = :item_id AND history.provider IN (:provider, :provider_domain))
+                    (history.item_id = :item_id AND history.provider IN :duplicate_providers)
                     OR (history.provider = 'library' AND history.item_id = :library_id)
                     OR EXISTS (
                         SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} AS mapping
@@ -391,8 +398,8 @@ class HistoryMixin(_StatisticsBase):
             "media_type": MediaType.TRACK.value,
             "timestamp": played_at,
             "item_id": track.item_id,
-            "provider": provider,
-            "provider_domain": provider_domain,
+            "provider": history_provider,
+            "duplicate_providers": duplicate_providers,
             "library_id": library_id,
             "name": track.name,
             "artists": serialize_to_json(
@@ -401,6 +408,7 @@ class HistoryMixin(_StatisticsBase):
         }
         if duration:
             params.update({"earliest": played_at - duration, "latest": played_at + duration})
+        duplicate_query, params = query_params(duplicate_query, params)
         if dry_run:
             matches = await self.mass.music.database.get_rows_from_query(
                 duplicate_query, params, limit=1
@@ -421,6 +429,39 @@ class HistoryMixin(_StatisticsBase):
                 task_name="import_track_play",
             )
         )
+
+    async def _get_history_import_providers(
+        self, track: Track, instance_id: str, source: ProviderInstanceType | None
+    ) -> tuple[str, list[str]]:
+        """Return the write provider and all provider keys safe to check for duplicates."""
+        if (
+            not isinstance(source, MusicProvider)
+            or not source.is_streaming_provider
+            or not any(
+                mapping.provider_instance == instance_id
+                and mapping.provider_domain == source.domain
+                and mapping.item_id == track.item_id
+                and not mapping.is_unique
+                for mapping in track.provider_mappings
+            )
+        ):
+            return instance_id, [instance_id]
+        configs = await self.mass.config.get_provider_configs(
+            provider_type=ProviderType.MUSIC,
+            provider_domain=source.domain,
+            include_unavailable=True,
+        )
+        # Config managers may see accounts they cannot use as music sources.
+        visible_sources = visible_music_sources(self.mass, get_current_user())
+        duplicate_providers = {instance_id, source.domain}
+        duplicate_providers.update(
+            config.instance_id
+            for config in configs
+            if visible_sources is None or config.instance_id in visible_sources
+        )
+        # Keep the same history key as live plays for tracks represented by the domain.
+        history_provider = track.provider if track.provider == source.domain else instance_id
+        return history_provider, sorted(duplicate_providers)
 
     async def _write_imported_play(
         self, duplicate_query: str, params: dict[str, Any], user_id: str
@@ -517,6 +558,7 @@ class HistoryMixin(_StatisticsBase):
         found: dict[str, list[Track]],
         capped_providers: dict[str, list[str]],
         providers: list[str],
+        search_provider: Callable[[str, str], Coroutine[Any, Any, SearchResults | None]],
     ) -> dict[tuple[str, str], list[Track]]:
         """Search distinct unmatched artist and title pairs on possibly capped providers."""
         title_names: dict[tuple[str, str], str] = {}
@@ -547,12 +589,9 @@ class HistoryMixin(_StatisticsBase):
             jobs = [(instance_id, fallback_jobs[instance_id].popleft()) for instance_id in active]
             tasks = [
                 asyncio.create_task(
-                    self.mass.music.search_provider(
+                    search_provider(
                         f"{artist_names[key[0]]} {title_names[key]}",
                         instance_id,
-                        [MediaType.TRACK],
-                        limit=50,
-                        allowed_provider_instances={instance_id},
                     )
                 )
                 for instance_id, key in jobs
@@ -564,7 +603,10 @@ class HistoryMixin(_StatisticsBase):
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-            for (_, key), result in zip(jobs, results, strict=True):
+            for (instance_id, key), result in zip(jobs, results, strict=True):
+                if result is None:
+                    fallback_jobs[instance_id].clear()
+                    continue
                 fallback_tracks[key].extend(
                     track for track in result.tracks if isinstance(track, Track)
                 )
@@ -607,6 +649,37 @@ class HistoryMixin(_StatisticsBase):
         return await self.mass.music.database.get_rows_from_query(
             query, params, limit=limit, offset=offset
         )
+
+
+def _validate_history_search_request(
+    titles: list[str],
+    artists: list[str],
+    albums: list[str],
+    recording_mbids: list[str],
+    search_by_title: bool,
+) -> dict[str, str]:
+    """Validate the request and return the credited artist names by normalized key."""
+    if not 1 <= len(titles) <= 200:
+        raise InvalidDataError("Provide between 1 and 200 tracks")
+    if search_by_title and len(titles) != 1:
+        raise InvalidDataError("A title search requires exactly one selected track")
+    if (
+        len(artists) != len(titles)
+        or len(albums) != len(titles)
+        or len(recording_mbids) != len(titles)
+    ):
+        raise InvalidDataError("Track metadata lists must have equal lengths")
+    if any(
+        not title.strip() or not artist.strip()
+        for title, artist in zip(titles, artists, strict=True)
+    ):
+        raise InvalidDataError("Every track needs a title and artist")
+    artist_names: dict[str, str] = {}
+    for artist in artists:
+        artist_names.setdefault(artist.strip().casefold(), artist.strip())
+    if len(artist_names) > 5:
+        raise InvalidDataError("At most five artists can be searched at once")
+    return artist_names
 
 
 def _matches_history_candidate(

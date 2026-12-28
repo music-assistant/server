@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
+from music_assistant_models.access import ProviderAccess
 from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.enums import (
     ArtistType,
@@ -15,6 +16,7 @@ from music_assistant_models.enums import (
     ImageType,
     MediaType,
     ProviderFeature,
+    ProviderSharing,
     ProviderType,
 )
 from music_assistant_models.errors import (
@@ -22,6 +24,7 @@ from music_assistant_models.errors import (
     InvalidDataError,
     RateLimited,
     ResourceTemporarilyUnavailable,
+    RetriesExhausted,
     UserNotFoundError,
 )
 from music_assistant_models.media_items import (
@@ -52,6 +55,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import set_cu
 from music_assistant.helpers.json import serialize_to_json
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 
 @contextmanager
@@ -443,7 +447,18 @@ async def test_history_candidates_fall_back_only_for_capped_provider(
         assert search.await_count == 4
 
 
-async def test_history_fallback_stops_on_provider_rate_limit(mass: MusicAssistant) -> None:
+@pytest.mark.parametrize("providers", [None, ["test-provider"]], ids=["default", "explicit"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        RateLimited("Rate limited", backoff_time=90),
+        RetriesExhausted("Rate limited", translation_key="rate_limited_minutes"),
+    ],
+    ids=["rate-limit", "retries-exhausted"],
+)
+async def test_history_fallback_stops_on_provider_rate_limit(
+    mass: MusicAssistant, providers: list[str] | None, error: RateLimited | RetriesExhausted
+) -> None:
     """Do not schedule later fallback searches after a provider asks us to wait."""
     provider = Mock(spec=MusicProvider)
     provider.supported_features = {ProviderFeature.SEARCH}
@@ -460,23 +475,94 @@ async def test_history_fallback_stops_on_provider_rate_limit(mass: MusicAssistan
         ]
     )
     with (
+        patch.object(
+            mass.statistics,
+            "_get_default_history_search_providers",
+            AsyncMock(return_value=(["test-provider"], False)),
+        ),
         patch.object(mass.music, "resolve_visible_provider", return_value=provider),
         patch.object(
             mass.music,
             "search_provider",
             new_callable=AsyncMock,
-            side_effect=[results, RateLimited("Rate limited", backoff_time=90)],
+            side_effect=[results, error],
         ) as search,
-        pytest.raises(RateLimited),
+        pytest.raises(type(error)),
     ):
         await mass.statistics.search_history_candidates(
             ["First", "Second"],
             ["Artist", "Artist"],
             ["Album", "Album"],
             ["", ""],
-            ["test-provider"],
+            providers,
         )
     assert [call.args[0] for call in search.await_args_list] == ["Artist", "Artist First"]
+
+
+@pytest.mark.parametrize("fail_during_fallback", [False, True], ids=["artist", "fallback"])
+async def test_default_history_search_keeps_other_sources_when_one_fails(
+    mass: MusicAssistant, fail_during_fallback: bool
+) -> None:
+    """Keep good matches and avoid any later requests to the source that stopped answering."""
+    failed_source = "other-provider"
+    track = Track(
+        item_id="track",
+        provider="test-provider",
+        name="Found",
+        artists=UniqueList(
+            [ItemMapping(item_id="artist", provider="test-provider", name="Artist")]
+        ),
+        album=ItemMapping(item_id="album", provider="test-provider", name="Album"),
+        provider_mappings={_provider_mapping("track")},
+    )
+    capped = SearchResults(
+        tracks=[
+            replace(track, item_id=str(index), name=f"Unmatched {index}") for index in range(20)
+        ]
+    )
+
+    async def search_provider(
+        query: str, provider_id: str, _media_types: list[MediaType], **_kwargs: object
+    ) -> SearchResults:
+        if provider_id == failed_source:
+            if fail_during_fallback:
+                if query == "Artist":
+                    return capped
+                if query == "Other Artist":
+                    return SearchResults()
+            raise ResourceTemporarilyUnavailable("Provider failed or timed out")
+        if query == "Artist" and fail_during_fallback:
+            return capped
+        if query in ("Artist", "Artist Found"):
+            return SearchResults(tracks=[track])
+        return SearchResults()
+
+    with (
+        patch.object(
+            mass.statistics,
+            "_get_default_history_search_providers",
+            AsyncMock(return_value=([failed_source, "test-provider"], False)),
+        ),
+        patch(
+            "music_assistant_models.media_items.media_item.get_global_cache_value",
+            return_value={"test-provider"},
+        ),
+        patch.object(mass.music, "search_provider", side_effect=search_provider) as search,
+    ):
+        results = await mass.statistics.search_history_candidates(
+            ["Found", "Missing", "Also missing"],
+            ["Artist", "Artist", "Other Artist"],
+            ["Album"] * 3,
+            [""] * 3,
+        )
+    assert results == [
+        SearchResults(tracks=[track]),
+        None,
+        SearchResults() if fail_during_fallback else None,
+    ]
+    assert [call.args[0] for call in search.await_args_list if call.args[1] == failed_source] == (
+        ["Artist", "Other Artist", "Artist Found"] if fail_during_fallback else ["Artist"]
+    )
 
 
 @pytest.mark.parametrize("result_count", [20, 25, 50])
@@ -1180,25 +1266,35 @@ async def test_import_history_preview_duplicates_and_user_isolation(mass: MusicA
 
 
 @pytest.mark.parametrize(
-    ("streaming", "unique", "expected_preview", "expected_import"),
-    [
-        (True, None, "possible_duplicate", "possible_duplicate"),
-        (False, None, "would_import", "imported"),
-        (True, True, "would_import", "imported"),
-    ],
+    ("streaming", "unique", "shared_catalogue"),
+    [(True, None, True), (False, None, False), (True, True, False)],
     ids=["shared-catalogue", "local-catalogue", "account-specific-item"],
 )
-async def test_import_detects_domain_history_only_for_shared_catalogue_tracks(
+@pytest.mark.parametrize(
+    "recorded_provider",
+    ["test", "test--other", "test--private"],
+    ids=["domain", "other-account", "private-account"],
+)
+async def test_import_matches_other_identities_only_for_shared_catalogue_tracks(
     mass: MusicAssistant,
     streaming: bool,
     unique: bool | None,
-    expected_preview: str,
-    expected_import: str,
+    shared_catalogue: bool,
+    recorded_provider: str,
 ) -> None:
-    """A nearby play under the domain identifies a track only if its ID is account independent."""
-    user = await mass.webserver.auth.create_user("domain-history")
+    """Match nearby plays only for visible accounts and account-independent IDs."""
+    user = await mass.webserver.auth.create_user("domain-history", role=UserRole.ADMIN)
+    set_music_source_access(
+        mass,
+        {
+            "test--other": None,
+            "test--private": ProviderAccess(owner="another-user", sharing=ProviderSharing.PRIVATE),
+        },
+    )
+    duplicate = shared_catalogue and recorded_provider != "test--private"
     provider = Mock(spec=MusicProvider)
     provider.instance_id = "test-provider"
+    provider.domain = "test"
     provider.is_streaming_provider = streaming
     provider.supported_features = {ProviderFeature.SEARCH}
     provider.supported_media_types = {MediaType.TRACK}
@@ -1220,7 +1316,7 @@ async def test_import_detects_domain_history_only_for_shared_catalogue_tracks(
         DB_TABLE_PLAY_HISTORY,
         {
             "item_id": track.item_id,
-            "provider": "test",
+            "provider": recorded_provider,
             "media_type": MediaType.TRACK.value,
             "userid": user.user_id,
             "name": track.name,
@@ -1244,16 +1340,29 @@ async def test_import_detects_domain_history_only_for_shared_catalogue_tracks(
         await mass.statistics.search_history_candidates(
             ["Track"], ["Artist"], [""], [""], ["test-provider"], search_by_title=True
         )
-        assert (
-            await mass.statistics.import_track_play(track.item_id, 1_000, provider="test-provider")
-            == expected_preview
-        )
-        assert (
-            await mass.statistics.import_track_play(
-                track.item_id, 1_000, dry_run=False, provider="test-provider"
+        assert await mass.statistics.import_track_play(
+            track.item_id, 1_000, provider="test-provider"
+        ) == ("possible_duplicate" if duplicate else "would_import")
+        assert await mass.statistics.import_track_play(
+            track.item_id, 1_000, dry_run=False, provider="test-provider"
+        ) == ("possible_duplicate" if duplicate else "imported")
+        imported_at = 1_000
+        if duplicate:
+            imported_at = 2_000
+            assert (
+                await mass.statistics.import_track_play(
+                    track.item_id, imported_at, dry_run=False, provider="test-provider"
+                )
+                == "imported"
             )
-            == expected_import
-        )
+        events = await mass.statistics.get_play_history_events()
+        assert {event.played_at: event.provider for event in events} == {
+            1_010: recorded_provider,
+            imported_at: "test" if shared_catalogue else "test-provider",
+        }
+        if duplicate and recorded_provider == "test":
+            top = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+            assert [(result.item.provider, result.play_count) for result in top] == [("test", 2)]
 
 
 @pytest.mark.parametrize("duration", [0, 180])
@@ -2203,7 +2312,15 @@ async def test_statistics_preserve_unavailable_library_history(
                     "name": "Credited track",
                     "timestamp": 1_000,
                     "artists": serialize_to_json(
-                        [{"item_id": str(library_id), "provider": "library", "name": name}]
+                        [
+                            ItemMapping(
+                                item_id=str(library_id),
+                                provider="library",
+                                name=name,
+                                media_type=MediaType.ARTIST,
+                                available=name != "Available",
+                            ).to_dict()
+                        ]
                     ),
                 },
             )
@@ -2227,6 +2344,9 @@ async def test_statistics_preserve_unavailable_library_history(
         ranking = await mass.statistics.get_top_items(media_type, period="all_time")
         history = await mass.statistics.get_play_history(media_types=[media_type])
         responses = [[result.item for result in ranking], history]
+        if media_type == MediaType.ARTIST:
+            events = await mass.statistics.get_play_history_events(media_types=[MediaType.TRACK])
+            responses.append([artist for event in events for artist in event.artists])
 
     for items in responses:
         assert {item.name: item.available for item in items} == {
