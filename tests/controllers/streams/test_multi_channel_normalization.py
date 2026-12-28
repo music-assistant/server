@@ -139,6 +139,13 @@ def _normalize(item: QueueItem, loudness: float | None, album: bool = False) -> 
         item.streamdetails.loudness = loudness
 
 
+def _give_files_a_key(mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the files of the rig have a loudness in the store, as those of a music provider do."""
+    monkeypatch.setattr(
+        mass.streams.audio_analysis, "_analysis_provider_key", lambda provider: provider
+    )
+
+
 async def _supply(
     mass: MusicAssistant,
     monkeypatch: pytest.MonkeyPatch,
@@ -147,24 +154,25 @@ async def _supply(
     loudness_album: float | None = None,
 ) -> None:
     """Store a loudness of an item as its music provider supplies it."""
-    # the files of the rig are of no music provider, which alone has a key in the store
-    monkeypatch.setattr(
-        mass.streams.audio_analysis, "_analysis_provider_key", lambda provider: provider
-    )
+    _give_files_a_key(mass, monkeypatch)
     assert item.streamdetails is not None
     await mass.streams.audio_analysis.set_track_loudness(
         item.streamdetails.item_id, item.streamdetails.provider, loudness, loudness_album
     )
 
 
-async def _measure(mass: MusicAssistant, item: QueueItem, loudness: float) -> None:
-    """Store a loudness of an item as measured of its stereo mix."""
+async def _measure(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, item: QueueItem, loudness: float
+) -> None:
+    """Store a loudness of an item as measured of its stereo mix, so no play measures it again."""
+    _give_files_a_key(mass, monkeypatch)
     assert item.streamdetails is not None
     await mass.streams.audio_analysis.set_audio_analysis(
         item.streamdetails.item_id,
         item.streamdetails.provider,
         LOUDNESS_ANALYSIS_DOMAIN,
         AudioAnalysisData(loudness_integrated=loudness),
+        LoudnessAnalysisProvider.analysis_version,
     )
 
 
@@ -343,6 +351,7 @@ async def test_a_crossfade_reads_each_item_at_its_own_level(
     mass: MusicAssistant,
     wide_player: PlayerProtocol,
     reads: list[_Read],
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     route: str,
 ) -> None:
@@ -359,28 +368,23 @@ async def test_a_crossfade_reads_each_item_at_its_own_level(
     items = await load_files(
         mass, wide_player, [(path, write_tones(path, channels, 10), 10) for path, channels in files]
     )
+    for item, loudness in zip(items, (-8.0, -10.0), strict=True):
+        await _measure(mass, monkeypatch, item, loudness)
+        _normalize(item, loudness)
     mass.player_queues.set_crossfade(items[0].queue_id, True)
     preparation = mass.player_queues.prepare_next_audio_buffer(
         items[0].queue_id, items[0].queue_item_id
     )
     assert preparation is not None
     await preparation
-    for item in items:
-        _normalize(item, -8.0)
 
     # the fade into the second item, and the audio of that item after it
     await fetch_stream(mass, route, items[0], wide_player, 6)
     if route == "single":
         await fetch_stream(mass, route, items[1], wide_player, 6)
 
-    # the queue resolves its next item again, with the loudness that was measured by then
-    details = items[1].streamdetails
-    assert details is not None
-    assert details.target_loudness is not None
-    assert details.loudness is not None
-    wide_gain = round(details.target_loudness - details.loudness + OFFSET_5_1, 2)
     volumes = {(read.channels, read.filter_params[0]) for read in reads}
-    assert volumes == {(2, "volume=-6.0dB"), (6, f"volume={wide_gain}dB")}
+    assert volumes == {(2, "volume=-6.0dB"), (6, f"volume={-4.0 + OFFSET_5_1:.2f}dB")}
     assert [read.channels for read in reads].count(6) == (2 if route == "single" else 1)
 
 
@@ -481,6 +485,7 @@ async def test_a_crossfade_in_a_pulled_continuous_stream_reads_each_item_at_its_
     mass: MusicAssistant,
     pulling_player: PlayerProtocol,
     reads: list[_Read],
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """A stereo and a 5.1 item keep their own gain where a protocol pulls them as one stream."""
@@ -497,26 +502,22 @@ async def test_a_crossfade_in_a_pulled_continuous_stream_reads_each_item_at_its_
         pulling_player,
         [(path, write_tones(path, channels, 10), 10) for path, channels in files],
     )
+    for item, loudness in zip(items, (-8.0, -10.0), strict=True):
+        await _measure(mass, monkeypatch, item, loudness)
+        _normalize(item, loudness)
     mass.player_queues.set_crossfade(items[0].queue_id, True)
     preparation = mass.player_queues.prepare_next_audio_buffer(
         items[0].queue_id, items[0].queue_item_id
     )
     assert preparation is not None
     await preparation
-    for item in items:
-        _normalize(item, -8.0)
 
     pcm, pcm_format = await _pull_stream(mass, items[0], 6)
 
     # the two overlap, so the stream is shorter than both
     assert len(pcm) < 19 * pcm_format.pcm_sample_size
-    details = items[1].streamdetails
-    assert details is not None
-    assert details.target_loudness is not None
-    assert details.loudness is not None
-    wide_gain = round(details.target_loudness - details.loudness + OFFSET_5_1, 2)
     volumes = [(read.channels, read.filter_params[0]) for read in reads]
-    assert volumes == [(2, "volume=-6.0dB"), (6, f"volume={wide_gain}dB")]
+    assert volumes == [(2, "volume=-6.0dB"), (6, f"volume={-4.0 + OFFSET_5_1:.2f}dB")]
 
 
 async def test_a_crossfade_between_items_pulled_one_by_one_keeps_the_gain_of_the_mix(
@@ -540,26 +541,22 @@ async def test_a_crossfade_between_items_pulled_one_by_one_keeps_the_gain_of_the
     items = await load_files(
         mass, wide_player, [(path, write_tones(path, 6, 10), 10) for path in paths]
     )
+    for item, loudness in zip(items, (-8.0, -10.0), strict=True):
+        await _measure(mass, monkeypatch, item, loudness)
+        _normalize(item, loudness)
     mass.player_queues.set_crossfade(items[0].queue_id, True)
     preparation = mass.player_queues.prepare_next_audio_buffer(
         items[0].queue_id, items[0].queue_item_id
     )
     assert preparation is not None
     await preparation
-    for item in items:
-        _normalize(item, -8.0)
 
     for item in items:
         await _pull_stream(mass, item, 6)
 
-    # the queue resolves its next item again, with the loudness that was measured by then
-    details = items[1].streamdetails
-    assert details is not None
-    assert details.target_loudness is not None
-    assert details.loudness is not None
-    second = f"volume={round(details.target_loudness - details.loudness, 2)}dB"
     # the first item, the fade into the second one, and the second one after the fade
-    assert [read.filter_params[0] for read in reads] == ["volume=-6.0dB", second, second]
+    volumes = [read.filter_params[0] for read in reads]
+    assert volumes == ["volume=-6.0dB", "volume=-4.0dB", "volume=-4.0dB"]
 
 
 @pytest.mark.parametrize(
@@ -691,7 +688,7 @@ async def test_an_album_of_mixed_values_keeps_its_balance(
     for item in items:
         _play_from(item, album)
     await _supply(mass, monkeypatch, items[0], -8.0 - get_stereo_mix_offset(channels))
-    await _measure(mass, items[1], -8.0)
+    await _measure(mass, monkeypatch, items[1], -8.0)
 
     gains = []
     for item in items:
@@ -717,7 +714,7 @@ async def test_a_value_of_the_provider_equal_to_the_measurement_is_of_the_stereo
     item = await _load(mass, wide_player, tmp_path, 6)
     # the value as it is read back from a tag of "-9.66 dB"
     await _supply(mass, monkeypatch, item, -18 - -9.66)
-    await _measure(mass, item, -8.34)
+    await _measure(mass, monkeypatch, item, -8.34)
 
     audio = await fetch_stream(mass, "single", item, wide_player, stream_channels)
 
