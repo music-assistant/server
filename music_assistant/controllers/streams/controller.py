@@ -824,6 +824,14 @@ class StreamsController(CoreController):
                 )
             )
             output_codec = protocol_player.output_codec_for(media.media_type, source_is_lossy)
+            if not flow_mode:
+                output_codec = self._item_delivery.multi_channel_codec(
+                    protocol_player,
+                    output_codec,
+                    media.source_id,
+                    media.queue_item_id,
+                    media.queue_session_id,
+                )
         else:
             output_codec = ContentType.FLAC
         fmt = output_codec.value
@@ -953,17 +961,25 @@ class StreamsController(CoreController):
         Return the codec the stream a queue item plays in goes out in for a player.
 
         That is the codec its stream url names (see `resolve_stream_url`): that of the flow
-        stream for a player that plays its queue as one, else that of the item.
+        stream for a player that plays its queue as one, else that of the item, which for an
+        item with more than two channels can be another one than the player is streamed in
+        otherwise (see `ItemDelivery.multi_channel_codec`).
 
         :param player: The protocol that renders the stream.
         :param queue_item: The queue item the stream carries.
         """
-        source_is_lossy = not plays_as_flow(
-            player, queue_item.media_type
-        ) and self._item_delivery.source_is_lossy(
+        if plays_as_flow(player, queue_item.media_type):
+            return player.output_codec_for(queue_item.media_type)
+        source_is_lossy = self._item_delivery.source_is_lossy(
             queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
         )
-        return player.output_codec_for(queue_item.media_type, source_is_lossy)
+        return self._item_delivery.multi_channel_codec(
+            player,
+            player.output_codec_for(queue_item.media_type, source_is_lossy),
+            queue_item.queue_id,
+            queue_item.queue_item_id,
+            None,
+        )
 
     def serves_as_file(
         self,
@@ -1646,7 +1662,11 @@ class StreamsController(CoreController):
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
         # an item served in parts (a file or an HLS stream with its length) keeps its own
         # pace, so it gets no live DSP stage
-        output_codec = ContentType.try_parse(request.match_info["fmt"])
+        output_codec_str = request.match_info["fmt"]
+        output_codec = ContentType.try_parse(output_codec_str)
+        if "hls_part" in request.match_info:
+            output_codec = self._item_delivery.hls_codec(player, queue_item, output_codec)
+            output_codec_str = output_codec.value
         dsp_stage = self.item_delivery(player, queue_item, output_codec) == Delivery.STREAM
 
         # pick output format based on the streamdetails and player capabilities
@@ -1659,7 +1679,7 @@ class StreamsController(CoreController):
             output_codec=output_codec,
         )
         output_format = await self.audio.get_output_format(
-            output_format_str=request.match_info["fmt"],
+            output_format_str=output_codec_str,
             player=player,
             content_sample_rate=pcm_format.sample_rate,
             content_bit_depth=pcm_format.bit_depth,
@@ -3250,7 +3270,7 @@ class StreamsController(CoreController):
             queue_item_id=queue_item_id,
             pacing_args=output_pacing_args(burst=live.head_start_seconds),
             encode_format=encode_format_of(output_format),
-            encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
+            encoder_args=encoder_args(output_format, LIVE_SEGMENT_SECONDS),
             live_source=live_source,
             head_start=live.head_start_seconds,
         )

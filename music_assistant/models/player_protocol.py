@@ -207,8 +207,8 @@ class Delivery(StrEnum):
     """
     How a player can be handed a stream.
 
-    A file is WAV or MP3, an HLS stream FLAC; a way that a playable format names for another
-    codec is not used.
+    A file is WAV or MP3, an HLS stream FLAC or Dolby Digital Plus (E-AC-3); a way that a
+    playable format names for another codec is not used.
     """
 
     # one response without a length
@@ -228,7 +228,10 @@ class PlayableFormat:
     The deliveries are the only ways the player takes a stream in the codec, in order of
     preference. None declared leaves it to the traits of its protocol, see
     `PlayerProtocol.deliveries_for`. The channels are the channel counts the player takes a
-    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1.
+    stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1. A layout that is listed
+    only in a codec that no playback quality level picks is played for the items with more
+    than two channels alone (see `ItemDelivery.multi_channel_codec`). Dolby Digital Plus goes
+    out as HLS at 48 kHz only.
     """
 
     codec: ContentType
@@ -775,7 +778,9 @@ class PlayerProtocol(ABC):
 
         That is the layout its output channels setting asks for when its playable formats list it
         for the codec music goes out in, whoever it plays with (see
-        `StreamsAudio.requested_channel_count`). None for stereo.
+        `StreamsAudio.requested_channel_count`). None for stereo, also for a player that
+        plays the layout only for items with more than two channels (see
+        `ItemDelivery.multi_channel_codec`): its other music plays in stereo.
         """
         channels = self.mass.streams.audio.requested_channel_count(self, self.output_codec)
         return channels if channels > 2 else None

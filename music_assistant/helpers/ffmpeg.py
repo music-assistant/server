@@ -87,6 +87,27 @@ _UPMIX_DELAY_SAMPLES: Final[int] = 2048
 _PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
 
 
+class DolbyDigitalCodec(NamedTuple):
+    """How a stream is encoded in a Dolby Digital codec."""
+
+    # the name of its ffmpeg encoder
+    encoder: str
+    # in kbit/s
+    bit_rate: int
+    frame_samples: int
+
+
+# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has the
+# highest bit rate that a frame of 1536 samples holds.
+DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
+    ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
+}
+# The dialogue level (dialnorm, in dB below full scale) a Dolby Digital stream is marked with. The
+# decoder of a speaker changes the volume to bring that level to -20 dB, so a stream marked at
+# -20 dB plays as loud as the same audio in another codec.
+_DOLBY_DIGITAL_DIALOGUE_LEVEL: Final[int] = -20
+
+
 class _SpeakerLayout(NamedTuple):
     """How audio is brought into a layout of a multi-channel player."""
 
@@ -1082,6 +1103,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "mp4",
             "-movflags",
             "+frag_keyframe+empty_moov+default_base_moof",
+        ]
+    elif output_format.content_type == ContentType.MP4 and (
+        dolby_digital := DOLBY_DIGITAL_CODECS.get(output_format.codec_type)
+    ):
+        # Dolby Digital in fragmented MP4, which the segments of an HLS stream are cut from. The
+        # caller gives the length of a fragment. The moov box describes the first frame, so it
+        # is written after it (delay_moov). The encoder starts 256 samples ahead of its audio:
+        # make_zero keeps that in the timeline and out of an edit list, as ffmpeg's own HLS
+        # muxer does, which is the form a Sonos soundbar is known to play
+        output_args += [
+            "-c:a",
+            dolby_digital.encoder,
+            "-b:a",
+            f"{dolby_digital.bit_rate}k",
+            "-dialnorm",
+            str(_DOLBY_DIGITAL_DIALOGUE_LEVEL),
+            "-ar",
+            str(output_format.sample_rate),
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
         ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
