@@ -85,6 +85,7 @@ def test_frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat, expecte
     ("crossfade_mode", "expected"),
     [
         (CrossfadeMode.SMART_CROSSFADE, SMART_CROSSFADE_DURATION),
+        (CrossfadeMode.RADIO_DJ_MIX, SMART_CROSSFADE_DURATION),
         (CrossfadeMode.STANDARD_CROSSFADE, 8),
         # a mode without a window of its own takes the standard one
         (CrossfadeMode.VOICE_OVER, 8),

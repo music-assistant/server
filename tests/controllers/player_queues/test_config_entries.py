@@ -265,6 +265,16 @@ def test_queue_config_smart_crossfade_unavailable() -> None:
     assert smart.disabled is True
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_queue_config_radio_dj_mix_only_needs_the_buffer(available: bool) -> None:
+    """Radio DJ Mix can be chosen without smart fades, as long as the buffer is large enough."""
+    mass = _mass(similar_tracks=True, smart_fades=False)
+    mass.streams.long_fades_available = available
+    options = _by_key(core_config_entries(mass))[CONF_CROSSFADE_MODE].options
+    radio = next(opt for opt in options if opt.value == CrossfadeMode.RADIO_DJ_MIX.value)
+    assert radio.disabled is not available
+
+
 def test_queue_config_smart_crossfade_available() -> None:
     """With smart fades available, smart crossfade is the global default and stays enabled."""
     mass = _mass(similar_tracks=True, smart_fades=True)

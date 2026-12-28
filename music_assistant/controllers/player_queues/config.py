@@ -407,6 +407,9 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
     mode_options = [
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
         ConfigValueOption(CrossfadeMode.SMART_CROSSFADE, disabled=not smart_fades_available),
+        ConfigValueOption(
+            CrossfadeMode.RADIO_DJ_MIX, disabled=not mass.streams.long_fades_available
+        ),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))

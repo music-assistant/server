@@ -42,17 +42,19 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.\n\nRadio DJ Mix lets each track play to its ending and then starts the next one right away, without beatmatching. It uses the audio analysis of a track, and measures the track while it plays when there is none yet.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
+        "radio_dj_mix": "Radio DJ Mix",
         "global": "Global"
       },
       "option_descriptions": {
         "global": "Follow the default for all players."
       },
       "disabled_reasons": {
-        "smart_crossfade": "Not available on this server: smart crossfade needs the smart fades analysis provider and a larger audio buffer (balanced or higher)."
+        "smart_crossfade": "Not available on this server: smart crossfade needs the smart fades analysis provider and a larger audio buffer (balanced or higher).",
+        "radio_dj_mix": "Not available on this server: Radio DJ Mix needs a larger audio buffer (balanced or higher)."
       }
     },
     "smart_shuffle_enabled": {

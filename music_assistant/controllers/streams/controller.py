@@ -417,22 +417,25 @@ class StreamsController(CoreController):
         Requires a large-enough audio buffer (at least balanced) and a loaded
         smart fades audio analysis provider.
         """
+        return self.long_fades_available and self.audio_analysis.smart_fades_provider_available
+
+    @property
+    def long_fades_available(self) -> bool:
+        """Return whether the audio buffer is large enough (at least balanced) for long tails."""
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
                 self.domain, CONF_BUFFER_SIZE, CONF_BUFFER_SIZE_DEFAULT
             )
         )
-        return (
-            buffer_size != BufferSize.MINIMAL and self.audio_analysis.smart_fades_provider_available
-        )
+        return buffer_size != BufferSize.MINIMAL
 
     def get_crossfade_mode(self, queue: PlayerQueue) -> CrossfadeMode:
         """
         Return the effective crossfade mode for a queue.
 
         Combines the per-play on/off toggle with the crossfade_mode setting and smart fades
-        availability: smart when enabled, selected and available; standard when enabled but smart
-        is not selected/available; disabled otherwise.
+        availability: smart or radio dj mix when enabled, selected and available; standard when
+        enabled but neither is selected/available; disabled otherwise.
 
         :param queue: The queue to return the crossfade mode for.
         """
@@ -449,6 +452,8 @@ class StreamsController(CoreController):
         )
         if mode == CrossfadeMode.SMART_CROSSFADE and self.smart_fades_available:
             return CrossfadeMode.SMART_CROSSFADE
+        if mode == CrossfadeMode.RADIO_DJ_MIX and self.long_fades_available:
+            return CrossfadeMode.RADIO_DJ_MIX
         return CrossfadeMode.STANDARD_CROSSFADE
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
@@ -2733,8 +2738,9 @@ class StreamsController(CoreController):
         end_ms = start_position * 1000 + -(-frames * 1000 // output_format.sample_rate)
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
-        if mix_mode == CrossfadeMode.SMART_CROSSFADE:
+        if mix_mode in (CrossfadeMode.SMART_CROSSFADE, CrossfadeMode.RADIO_DJ_MIX):
             tail_ms = end_ms - (SMART_CROSSFADE_DURATION + 1) * 1000
+        if mix_mode == CrossfadeMode.SMART_CROSSFADE:
             frames += SMART_FADE_STRETCH * output_format.sample_rate
             end_ms += SMART_FADE_STRETCH * 1000
         if mix_mode is None:

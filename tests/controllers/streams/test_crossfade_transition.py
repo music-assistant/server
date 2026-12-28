@@ -27,9 +27,12 @@ from tests.controllers.streams.transition_rig import (
     TEST_PCM_FORMAT,
     flow_queue_item,
     install_flow_item_streams,
+    install_item_streams,
     install_lossless_mixer,
+    open_item_stream,
     reported_crossfade_modes,
     two_track_flow_audio,
+    voice_over_item_audio,
 )
 
 if TYPE_CHECKING:
@@ -789,3 +792,45 @@ async def test_flow_fades_out_over_exactly_the_window(
     assert len(build.await_args.kwargs["fade_out_data"]) == window
     assert build.await_args.kwargs["fade_out_data"] == first_audio[-window:]
     assert bytes(output) == first_audio + second_audio
+
+
+async def test_flow_measures_the_usual_level_for_radio_dj_mix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flow stream hands the mixer the level it heard, however the audio is cut in chunks."""
+    first, second = flow_queue_item("item-1", "One", 60), flow_queue_item("item-2", "Two", 60)
+    audio, queue, _mass = two_track_flow_audio(
+        monkeypatch,
+        next_item=second,
+        load_next=[second, QueueEmpty],
+        crossfade_mode=CrossfadeMode.RADIO_DJ_MIX,
+    )
+    install_flow_item_streams(monkeypatch, audio, {"item-1": 60, "item-2": 60})
+
+    await _drain(
+        audio.get_queue_flow_stream(
+            cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT, session_id="session-1"
+        )
+    )
+
+    build = cast("AsyncMock", audio.smart_fades_mixer.build)
+    assert build.await_args is not None
+    assert build.await_args.kwargs["mode"] == CrossfadeMode.RADIO_DJ_MIX
+    # the rig plays samples of 0x2010
+    assert build.await_args.kwargs["fade_out_heard_level"] == pytest.approx(-12.0, abs=0.5)
+
+
+async def test_item_stream_measures_the_usual_level_for_radio_dj_mix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stream of a single item hands the mixer the level it heard."""
+    first, second = flow_queue_item("item-1", "One", 60), flow_queue_item("item-2", "Two", 60)
+    audio, _mass = voice_over_item_audio(monkeypatch, next_item=second, load_next=[second])
+    install_item_streams(monkeypatch, audio)
+
+    await _drain(open_item_stream(audio, first, CrossfadeMode.RADIO_DJ_MIX))
+
+    build = cast("AsyncMock", audio.smart_fades_mixer.build)
+    assert build.await_args is not None
+    # the rig plays samples of 0x1010
+    assert build.await_args.kwargs["fade_out_heard_level"] == pytest.approx(-18.0, abs=0.5)

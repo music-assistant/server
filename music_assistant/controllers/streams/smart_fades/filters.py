@@ -419,6 +419,7 @@ class StreamingCrossfadeFilter(Filter):
         crossfade_samples: int,
         *,
         pre_crossfade_samples: int = 0,
+        fadeout_delay_samples: int = 0,
         fadeout_curve: str = "qsin",
         fadein_curve: str = "qsin",
         limit_db: float | None = None,
@@ -430,6 +431,8 @@ class StreamingCrossfadeFilter(Filter):
         :param crossfade_samples: Overlap length in PCM samples.
         :param pre_crossfade_samples: Samples of the outgoing stream played
             untouched before the overlap begins.
+        :param fadeout_delay_samples: Samples of the overlap in which the outgoing stream
+            still plays at full level, before it fades over the rest.
         :param fadeout_curve: afade curve applied to the outgoing stream.
         :param fadein_curve: afade curve applied to the incoming stream.
         :param limit_db: Peak ceiling in dB the mix is limited to; None leaves it unlimited.
@@ -437,6 +440,7 @@ class StreamingCrossfadeFilter(Filter):
         """
         self.crossfade_samples = crossfade_samples
         self.pre_crossfade_samples = pre_crossfade_samples
+        self.fadeout_delay_samples = fadeout_delay_samples
         self.fadeout_curve = fadeout_curve
         self.fadein_curve = fadein_curve
         self.limit_db = limit_db
@@ -447,7 +451,11 @@ class StreamingCrossfadeFilter(Filter):
         """Apply the afade+adelay+amix filter chain."""
         ns = self.crossfade_samples
         pre = self.pre_crossfade_samples
-        fadeout_chain = f"afade=t=out:start_sample={pre}:nb_samples={ns}:curve={self.fadeout_curve}"
+        delay = self.fadeout_delay_samples
+        fadeout_chain = (
+            f"afade=t=out:start_sample={pre + delay}:nb_samples={ns - delay}"
+            f":curve={self.fadeout_curve}"
+        )
         fadein_chain = f"afade=t=in:start_sample=0:nb_samples={ns}:curve={self.fadein_curve}"
         if pre:
             fadeout_chain += f",atrim=end_sample={pre + ns}"
