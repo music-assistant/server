@@ -8,9 +8,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from music_assistant_models.enums import (
+    ChannelLayout,
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlayerFeature,
     VolumeNormalizationMode,
 )
 from music_assistant_models.media_items import AudioFormat, ItemMapping, ProviderMapping, Track
@@ -20,14 +22,17 @@ from music_assistant_models.queue_item import QueueItemOrigin
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
+    CONF_PLAYBACK_METHOD,
     CONF_PLAYER_QUEUES,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    PlaybackMethod,
 )
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_analysis import LOUDNESS_ANALYSIS_DOMAIN
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo
-from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
+from music_assistant.helpers.ffmpeg import FlowLayout, get_stereo_mix_offset
 from music_assistant.helpers.tags import async_parse_tags
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.providers.loudness_analysis.provider import LoudnessAnalysisProvider
@@ -42,6 +47,8 @@ from tests.controllers.streams.multi_channel_rig import (
     load_files,
     write_tones,
 )
+from tests.controllers.streams.test_flow_layout_routes import _pull as _pull_stream
+from tests.controllers.streams.test_flow_layout_routes import _pulls_in, pulling_player
 from tests.controllers.streams.test_multi_channel_routes import PLAYER_ID, _play_in, wide_player
 
 if TYPE_CHECKING:
@@ -52,7 +59,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
 
-__all__ = ["wide_player"]
+__all__ = ["pulling_player", "wide_player"]
 
 TARGET_LOUDNESS = -14
 # what volume normalization turns an item without a loudness of any kind down by
@@ -180,6 +187,16 @@ def _play_from(item: QueueItem, album: ItemMapping) -> None:
         },
     )
     item.origin = QueueItemOrigin(container=album)
+
+
+def _pulls_item_by_item(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, player: PlayerProtocol, channels: int
+) -> None:
+    """Let the protocol of a player pull each item of its queue by itself in a channel count."""
+    _pulls_in(monkeypatch, player, channels)
+    player.supported_features.update({PlayerFeature.ENQUEUE, PlayerFeature.GAPLESS_PLAYBACK})
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PLAYBACK_METHOD, PlaybackMethod.PLAYER_QUEUE)
+    assert not player.flow_mode
 
 
 async def _pull(mass: MusicAssistant, item: QueueItem) -> tuple[bytes, AudioFormat]:
@@ -383,7 +400,7 @@ async def test_a_pulled_stream_folds_to_the_level_of_the_stereo_mix(
         method=VolumeNormalizationMode.MEASUREMENT_ONLY,
         loudness=-8.0,
     )
-    monkeypatch.setattr(type(wide_player), "pull_channel_count", lambda _self, _source: 6)
+    _pulls_item_by_item(mass, monkeypatch, wide_player, 6)
 
     assert _front_gain(*await _pull(mass, item)) == pytest.approx(-6.0 + OFFSET_5_1, abs=0.1)
 
@@ -420,6 +437,202 @@ async def test_a_loudness_of_the_provider_is_that_of_the_layout(
     assert item.streamdetails.volume_normalization_gain_correct == pytest.approx(gain, abs=0.01)
 
 
+@pytest.mark.parametrize(
+    ("source_channels", "stream_channels", "layout"),
+    [
+        pytest.param(6, 6, None, id="5.1"),
+        pytest.param(8, 8, None, id="7.1"),
+        pytest.param(6, 6, ChannelLayout.LAYOUT_5_1, id="5.1 on a 5.1 set"),
+        pytest.param(6, 6, ChannelLayout.LAYOUT_3_0, id="5.1 on a 3.0 set"),
+        pytest.param(6, 6, ChannelLayout.LAYOUT_4_0, id="5.1 on a 4.0 set"),
+        pytest.param(8, 6, ChannelLayout.LAYOUT_3_0, id="7.1 on a 3.0 set"),
+        pytest.param(8, 6, ChannelLayout.LAYOUT_4_0, id="7.1 on a 4.0 set"),
+    ],
+)
+async def test_a_pulled_continuous_stream_plays_as_loud_as_the_stereo_mix(
+    mass: MusicAssistant,
+    pulling_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_channels: int,
+    stream_channels: int,
+    layout: ChannelLayout | None,
+) -> None:
+    """A continuous stream pulled in 5.1 or 7.1 is at the level of the stereo mix itself."""
+    _pulls_in(monkeypatch, pulling_player, stream_channels)
+    item = await _load(
+        mass,
+        pulling_player,
+        tmp_path,
+        source_channels,
+        method=VolumeNormalizationMode.MEASUREMENT_ONLY,
+        loudness=-8.0,
+    )
+
+    audio = await _pull_stream(
+        mass, item, stream_channels, FlowLayout(layout) if layout is not None else None
+    )
+
+    level = -6.0 + get_stereo_mix_offset(source_channels)
+    assert _front_gain(*audio) == pytest.approx(level, abs=0.1)
+
+
+async def test_a_crossfade_in_a_pulled_continuous_stream_reads_each_item_at_its_own_level(
+    mass: MusicAssistant,
+    pulling_player: PlayerProtocol,
+    reads: list[_Read],
+    tmp_path: Path,
+) -> None:
+    """A stereo and a 5.1 item keep their own gain where a protocol pulls them as one stream."""
+    mass.config.set_raw_core_config_value(
+        "streams", CONF_VOLUME_NORMALIZATION_TRACKS, VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 3)
+    mass.config.set_raw_core_config_value(
+        CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, CrossfadeMode.STANDARD_CROSSFADE
+    )
+    files = [(tmp_path / f"{channels}.flac", channels) for channels in (2, 6)]
+    items = await load_files(
+        mass,
+        pulling_player,
+        [(path, write_tones(path, channels, 10), 10) for path, channels in files],
+    )
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    for item in items:
+        _normalize(item, -8.0)
+
+    pcm, pcm_format = await _pull_stream(mass, items[0], 6)
+
+    # the two overlap, so the stream is shorter than both
+    assert len(pcm) < 19 * pcm_format.pcm_sample_size
+    details = items[1].streamdetails
+    assert details is not None
+    assert details.target_loudness is not None
+    assert details.loudness is not None
+    wide_gain = round(details.target_loudness - details.loudness + OFFSET_5_1, 2)
+    volumes = [(read.channels, read.filter_params[0]) for read in reads]
+    assert volumes == [(2, "volume=-6.0dB"), (6, f"volume={wide_gain}dB")]
+
+
+async def test_a_crossfade_between_items_pulled_one_by_one_keeps_the_gain_of_the_mix(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    reads: list[_Read],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The fade into a 5.1 item and its own audio after it both play at the gain of its mix."""
+    _play_in(mass, wide_player, 6)
+    _pulls_item_by_item(mass, monkeypatch, wide_player, 6)
+    mass.config.set_raw_core_config_value(
+        "streams", CONF_VOLUME_NORMALIZATION_TRACKS, VolumeNormalizationMode.MEASUREMENT_ONLY
+    )
+    mass.config.set_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_DURATION, 3)
+    mass.config.set_raw_core_config_value(
+        CONF_PLAYER_QUEUES, CONF_CROSSFADE_MODE, CrossfadeMode.STANDARD_CROSSFADE
+    )
+    paths = [tmp_path / name for name in ("first.flac", "second.flac")]
+    items = await load_files(
+        mass, wide_player, [(path, write_tones(path, 6, 10), 10) for path in paths]
+    )
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+    for item in items:
+        _normalize(item, -8.0)
+
+    for item in items:
+        await _pull_stream(mass, item, 6)
+
+    # the queue resolves its next item again, with the loudness that was measured by then
+    details = items[1].streamdetails
+    assert details is not None
+    assert details.target_loudness is not None
+    assert details.loudness is not None
+    second = f"volume={round(details.target_loudness - details.loudness, 2)}dB"
+    # the first item, the fade into the second one, and the second one after the fade
+    assert [read.filter_params[0] for read in reads] == ["volume=-6.0dB", second, second]
+
+
+@pytest.mark.parametrize(
+    ("source_channels", "stream_channels", "method", "loudness", "offset"),
+    [
+        pytest.param(
+            *(6, 6, VolumeNormalizationMode.MEASUREMENT_ONLY, -8.0, OFFSET_5_1), id="measured"
+        ),
+        pytest.param(
+            *(6, 6, VolumeNormalizationMode.FALLBACK_DYNAMIC, None, OFFSET_5_1), id="estimate"
+        ),
+        pytest.param(
+            *(6, 6, VolumeNormalizationMode.FALLBACK_FIXED_GAIN, -8.0, OFFSET_5_1),
+            id="fixed gain not needed",
+        ),
+        pytest.param(*(8, 8, VolumeNormalizationMode.FALLBACK_DYNAMIC, -8.0, OFFSET_7_1), id="7.1"),
+        pytest.param(
+            *(8, 6, VolumeNormalizationMode.FALLBACK_DYNAMIC, -8.0, OFFSET_7_1_IN_5_1),
+            id="7.1 in 5.1",
+        ),
+        pytest.param(
+            *(6, 6, VolumeNormalizationMode.FALLBACK_FIXED_GAIN, None, None),
+            id="fallback fixed gain",
+        ),
+        pytest.param(*(6, 6, VolumeNormalizationMode.FIXED_GAIN, -8.0, None), id="fixed gain"),
+        pytest.param(
+            *(6, 6, VolumeNormalizationMode.MEASUREMENT_ONLY, None, None), id="not measured"
+        ),
+        pytest.param(*(6, 6, VolumeNormalizationMode.DISABLED, -8.0, None), id="off"),
+    ],
+)
+async def test_the_offset_a_protocol_asks_brings_a_pulled_item_to_its_stereo_mix(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    source_channels: int,
+    stream_channels: int,
+    method: VolumeNormalizationMode,
+    loudness: float | None,
+    offset: float | None,
+) -> None:
+    """An item that is pulled by itself keeps the gain of its mix, and has an offset to it."""
+    _play_in(mass, wide_player, stream_channels)
+    _pulls_item_by_item(mass, monkeypatch, wide_player, stream_channels)
+    item = await _load(
+        mass, wide_player, tmp_path, source_channels, method=method, loudness=loudness
+    )
+    details = item.streamdetails
+    assert details is not None
+
+    pulled = await _pull_stream(mass, item, stream_channels)
+
+    assert mass.streams.audio.pulled_level_offset(details, stream_channels) == offset
+    if offset is not None:
+        gain = FIXED_GAIN if loudness is None else TARGET_LOUDNESS - loudness
+        assert _front_gain(*pulled) + offset == pytest.approx(
+            gain + get_stereo_mix_offset(source_channels), abs=0.1
+        )
+
+
+def test_an_item_pulled_wide_from_a_stereo_buffer_is_at_the_level_of_its_mix_already(
+    tmp_path: Path,
+) -> None:
+    """What the buffer folded to stereo is not turned down again."""
+    path = tmp_path / "item.flac"
+    details = file_details(path, write_tones(path, 6))
+    details.volume_normalization_mode = VolumeNormalizationMode.MEASUREMENT_ONLY
+    details.buffer = MagicMock(pcm_format=MagicMock(channels=2))
+
+    assert StreamsAudio(MagicMock()).pulled_level_offset(details, 6) == 0.0
+
+
 async def test_a_pulled_stream_folds_to_the_loudness_of_the_provider(
     mass: MusicAssistant,
     wide_player: PlayerProtocol,
@@ -430,7 +643,7 @@ async def test_a_pulled_stream_folds_to_the_loudness_of_the_provider(
     _play_in(mass, wide_player, 6)
     item = await _load(mass, wide_player, tmp_path, 6)
     await _supply(mass, monkeypatch, item, -8.0)
-    monkeypatch.setattr(type(wide_player), "pull_channel_count", lambda _self, _source: 6)
+    _pulls_item_by_item(mass, monkeypatch, wide_player, 6)
 
     assert _front_gain(*await _pull(mass, item)) == pytest.approx(-6.0, abs=0.1)
 

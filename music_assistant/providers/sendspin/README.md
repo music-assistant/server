@@ -552,6 +552,17 @@ has what differs.
   of 5.1 and 7.1 it has (`pull_channel_count()`), and the stereo audio is the core's mix-down
   of each chunk. An item of one or two channels is pulled in stereo. A chunk carries both, so
   the two stay aligned through the queue, the history, a join and an announcement.
+- **The level of the pulled audio.** With volume normalization an item plays at the gain of its
+  stereo mix, whose fold turns every channel down: 7.66 dB for 5.1 and 9.89 dB for 7.1. Members
+  with a layout do not fold it, so the session turns the pulled audio down by as much
+  (`StreamsAudio.pulled_level_offset()`, asked with the first audio of each item) once the
+  stereo audio is made of it, and every member of a group plays the item equally loud. The
+  setting of the queue decides, not that of a member. An item whose gain does not follow from a
+  loudness (normalization off, a fixed gain) keeps the level it is pulled at, and so does a
+  live input. A chunk holds whether its pulled audio was turned down (`_PulledAudio`): a member
+  that folds the audio into a layout with fewer channels gets it louder by the scale of that
+  fold, so it ends at the same level. A continuous stream of 5.1 or 7.1 has the level of each
+  item from the streams controller.
 - **What a member plays.** A member with a layout has a pipeline of its own, as a member with
   DSP has, which always gives its layout. From a stereo item it takes the stereo audio and
   places it by its "Stereo upmix" setting (the front speakers by default), ahead of its own
@@ -603,7 +614,8 @@ has what differs.
   player plays in the channels of its continuous stream: the layout its members share, or
   the stereo mix in a group of members with and without one.
 - **An announcement** is mixed into the stereo audio and, on a 5.1 or 7.1 item, also into the
-  pulled audio: the clip on the front pair, the music ducked on every channel.
+  pulled audio: the clip on the front pair, the music ducked on every channel. It is mixed in
+  after the pulled audio was turned down, so the clip keeps its own level.
 - **When a stream starts again.** A member with a layout that joins plays at once, whatever
   plays. A second after a join in a group with a layout, or after the layout of a member that
   plays changed, the session looks whether its stream has to start again
@@ -633,6 +645,9 @@ Limits that are accepted:
 - A member that joins hears what was sent ahead of an item pulled in another layout than the
   session pulls now as that audio converted by the core: a stereo stretch on its front pair
   whatever its "Stereo upmix" setting, a 5.1 or 7.1 stretch as its stereo mix.
+- The level of a member with a layout steps at the end of a crossfade between two items that are
+  turned down by a different amount, and loud peaks of an item that is turned up are limited more
+  than on another protocol (see Volume Normalization in the streams controller's README).
 - A member with a layout that joins once all audio of the last item of a queue was sent, in
   the seconds that are left of it, hears nothing until the next start: a join is finished
   with the next chunk the session sends. A member with DSP has the same.
@@ -839,7 +854,8 @@ for.
   (`get_ffmpeg_layout_filter()` of the core): a stereo item placed by the "Stereo upmix" setting
   of the set (the front speakers by default), a 5.1 or 7.1 item with each channel the set has
   no speaker for mixed into the ones it has, as the center of a 5.1 item on the front pair of a
-  4.0 set. Then the output plan of the set runs on that stream (see the streams controller's
+  4.0 set. With volume normalization that fold leaves the item at the level of its stereo mix.
+  Then the output plan of the set runs on that stream (see the streams controller's
   README): the bass rule of a set, the DSP of the set, the pick of the channels of this
   speaker and, for the subwoofer, a limiter last. A speaker on the LFE and another channel
   gets that plan twice, for its LFE and for its other channel, joined behind the limiter of
