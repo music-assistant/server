@@ -2592,6 +2592,32 @@ async def _stop(scenario: Scenario, player_id: str, *, idle: bool = True) -> Non
         await scenario.idle()
 
 
+def _report_releases_late(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, leader: FakeProtocol, interval: float
+) -> None:
+    """
+    Let a leader report the members it lets go of one by one, after the command returned.
+
+    :param leader: The leader.
+    :param interval: Seconds before each report.
+    """
+    set_members = leader.set_members
+
+    async def _set_members(
+        player_ids_to_add: list[str] | None = None, player_ids_to_remove: list[str] | None = None
+    ) -> None:
+        for number, member_id in enumerate(player_ids_to_remove or [], start=1):
+            scenario.mass.loop.call_later(
+                number * interval,
+                lambda x: leader._report_members(leader.group_members, [x]),
+                member_id,
+            )
+        if player_ids_to_add:
+            await set_members(player_ids_to_add)
+
+    monkeypatch.setattr(leader, "set_members", _set_members)
+
+
 async def _switch_off(scenario: Scenario, speaker: FakeProtocol) -> FakePowerControl:
     """
     Put a speaker on a smart plug that cuts its power, and switch the plug off.
