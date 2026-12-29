@@ -949,8 +949,10 @@ class SyncGroupPlayer(PlayerProtocol):
         if released is not None:
             # not under the old leader's lock, as a member may take a moment to be back
             await self._join_released_members(*released)
-        # a leader that dropped off is last in line to lead again
-        self._attr_group_members += [x for x in dropped_off if x not in self._attr_group_members]
+        for member_id in dropped_off:
+            if member_id not in self._attr_group_members:
+                # a leader keeps its place, behind the member that took over, if any
+                self._attr_group_members.insert(int(self.sync_leader is not None), member_id)
         # NOTE: If we weren't playing before, we don't need to do anything else,
         # since the syncing will be done once playback starts
         self.mass.players.trigger_player_update(group_player_id)

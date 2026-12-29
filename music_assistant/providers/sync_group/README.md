@@ -113,7 +113,7 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Flexible membership**: Members can be added/removed at any time
 - **Use case**: Ad-hoc grouping based on current needs
 - **Behavior**: Supports `SET_MEMBERS` feature for runtime changes
-- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. A leader that dropped off is last in line to lead by then. When all members drop off the group stops, and has them all again once they are back
+- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. When the leader drops off, another member takes over and keeps the lead. When all members drop off the group stops, and has them all again once they are back. The same member leads then, as its device may still hold the others
 - **Configuration**: Enable "Dynamic members" option when creating the group
 
 ## Protocol Compatibility

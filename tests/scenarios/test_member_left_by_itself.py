@@ -421,13 +421,17 @@ async def test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back
 
 
 @pytest.mark.parametrize("leader_first", [True, False])
+@pytest.mark.parametrize("still_grouped", [True, False])
 async def test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back(
-    scenario: Scenario, leader_first: bool
+    scenario: Scenario, leader_first: bool, still_grouped: bool
 ) -> None:
     """
     A group keeps its speakers when they all drop off the network, as when a router restarts.
 
+    The same speaker leads it again.
+
     :param leader_first: Whether the leader is the first to drop off, or the last.
+    :param still_grouped: Whether the leader's device holds the others again once they are back.
     """
     kitchen, office, den, group_id = await _playing_group(scenario)
     speakers = [kitchen, office, den] if leader_first else [den, office, kitchen]
@@ -439,13 +443,17 @@ async def test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_a
     assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
     for speaker in speakers:
         await _come_back(scenario, speaker)
+    if still_grouped:
+        await scenario.report(
+            kitchen, group_members=[x.protocol_id for x in (kitchen, office, den)]
+        )
 
     await scenario.play(group_id)
     await scenario.idle()
 
-    assert set(_state(scenario, group_id).group_members) == {
-        _player_id(scenario, x) for x in speakers
-    }
+    assert _state(scenario, group_id).group_members == [
+        _player_id(scenario, x) for x in (kitchen, office, den)
+    ]
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
     await _stop(scenario, group_id)
 

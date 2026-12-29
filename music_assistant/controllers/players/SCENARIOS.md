@@ -2123,7 +2123,8 @@ That holds as well when Kitchen's device let Office go a moment before, and when
 Kitchen out meanwhile: Den leads then, and takes Office once it is back. When Kitchen is the one
 that drops off, another member takes the lead, and takes Kitchen back once that is back. When all
 of them drop off, as when the router restarts, Downstairs stops. It has all its members again once
-they are back, and plays on them when the user plays it.
+they are back. When the user plays it, it plays on them with Kitchen leading, also when Kitchen's
+device still holds the others.
 
 - End-to-end: **yes**. A dynamic sync group of three Squeezelite players; restart the container of
   a member, of the leader, or of all three.

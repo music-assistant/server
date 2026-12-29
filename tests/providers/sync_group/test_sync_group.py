@@ -4837,8 +4837,8 @@ class TestDebouncedReform:
 
             mass.players._handle_cmd_stop.assert_any_await("leader")
             assert sgp.sync_leader is None
-            # it stays in the group until it is back, last in line to lead
-            assert sgp._attr_group_members == ["m2", "m3", "leader"]
+            # it stays in the group until it is back
+            assert sgp._attr_group_members == ["leader", "m2", "m3"]
             task = sgp._reform_task
             assert task is not None
 
@@ -4848,7 +4848,7 @@ class TestDebouncedReform:
         new_leader = getattr(sgp, "sync_leader")  # noqa: B009
         assert new_leader is self._member(mass, "m2")
         mass.players._handle_set_members.assert_any_await(
-            new_leader, player_ids_to_add=["m3", "leader"], new_content=False
+            new_leader, player_ids_to_add=["leader", "m3"], new_content=False
         )
         mass.players.cmd_resume.assert_awaited_once()
         assert sgp._reform_task is None
