@@ -1311,12 +1311,8 @@ class SpotifyProvider(MusicProvider):
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
-        try:
-            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
-                playback = await self._get_data("me/player")
-        except Exception as err:  # noqa: BLE001 - see the comment below
+        if (playback := await self._get_playback()) is None:
             # not knowing where the account plays must not keep the item from playing
-            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
             return None
         device = playback.get("device") or {}
         if not playback.get("is_playing") or device.get("name") == SOLOIST_DEVICE_NAME:
@@ -1324,6 +1320,11 @@ class SpotifyProvider(MusicProvider):
         device_name = str(device.get("name") or "another device")
         self.logger.debug("This Spotify account plays on %s", device_name)
         return device_name
+
+    async def account_is_idle(self) -> bool:
+        """Return whether Spotify confirms that no device plays this account or holds it paused."""
+        playback = await self._get_playback()
+        return playback is not None and not playback.get("device")
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -2544,6 +2545,15 @@ class SpotifyProvider(MusicProvider):
         """Get etag and total item count for a paginated api endpoint."""
         _res = await self._get_data(endpoint, **kwargs)
         return {"etag": _res.get("etag"), "total": _res.get("total", 0)}
+
+    async def _get_playback(self) -> dict[str, Any] | None:
+        """Return what this account plays and where, empty for nowhere, None if unknown."""
+        try:
+            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+                return await self._get_data("me/player")
+        except Exception as err:  # noqa: BLE001 - every caller copes with not knowing
+            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
+            return None
 
     async def _get_data(self, endpoint: str, **kwargs: Any) -> dict[str, Any]:
         """
