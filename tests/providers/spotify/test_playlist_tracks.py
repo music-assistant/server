@@ -627,7 +627,16 @@ async def test_refresh_of_an_unchanged_playlist_takes_one_request(
         if needs_global_session and not kwargs.get("use_global_session"):
             raise MediaNotFoundError("developer session forbidden")
         if endpoint == f"playlists/{PLAYLIST_ID}":
-            return {"snapshot_id": "s1", "items": {"total": 120}}
+            return {
+                "id": PLAYLIST_ID,
+                "name": "Playlist",
+                "owner": {"id": "owner", "display_name": "Owner"},
+                "collaborative": False,
+                "external_urls": {"spotify": f"https://open.spotify.com/playlist/{PLAYLIST_ID}"},
+                "images": [],
+                "snapshot_id": "s1",
+                "items": {"total": 120},
+            }
         return _playlist_page(120, f"track-{kwargs['offset']}")
 
     async def list_playlist() -> list[str]:
