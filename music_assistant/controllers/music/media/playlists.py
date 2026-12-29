@@ -2828,6 +2828,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Return the provider instance and playlist id there that a change of the items goes to.
 
+        The user's own account comes before one without an owner.
+
         :param playlist: The library playlist about to be changed.
         :raises MediaNotFoundError: The playlist is on no available music source of the caller.
         :raises InsufficientPermissions: The caller may write to none of its music sources.
@@ -2841,6 +2843,15 @@ class PlaylistController(MediaControllerBase[Playlist]):
             for mapping in playlist.provider_mappings
             if may_write_to_source(self.mass, mapping.provider_instance, user)
         }
+        own = {
+            mapping
+            for mapping in writable
+            if source_owner(self.mass, mapping.provider_instance) == user.user_id
+        }
+        if own:
+            # an own account that is down leaves the change to one without an owner
+            with suppress(MediaNotFoundError):
+                return self._select_provider_id(replace(playlist, provider_mappings=own))
         if writable:
             return self._select_provider_id(replace(playlist, provider_mappings=writable))
         target = self._select_provider_id(playlist)

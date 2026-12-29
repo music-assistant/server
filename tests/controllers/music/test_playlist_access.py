@@ -1376,8 +1376,8 @@ async def test_a_queued_edit_needs_the_owner_of_the_source(
 
 # accounts on one media server, in the order in which a read picks them
 ACCOUNT_OF_OWNER = "opensubsonic--1-owner"
-ACCOUNT_OF_MEMBER = "opensubsonic--2-member"
-ACCOUNT_OF_HOME = "opensubsonic--3-home"
+ACCOUNT_OF_HOME = "opensubsonic--2-home"
+ACCOUNT_OF_MEMBER = "opensubsonic--3-member"
 
 
 @pytest.fixture
@@ -1476,7 +1476,10 @@ def _edited(accounts: dict[str, MagicMock]) -> list[str]:
             [ACCOUNT_OF_OWNER, ACCOUNT_OF_HOME], ADMIN, ACCOUNT_OF_HOME, id="source-without-owner"
         ),
         pytest.param(
-            [ACCOUNT_OF_MEMBER, ACCOUNT_OF_HOME], MEMBER, ACCOUNT_OF_MEMBER, id="several-writable"
+            [ACCOUNT_OF_HOME, ACCOUNT_OF_MEMBER],
+            MEMBER,
+            ACCOUNT_OF_MEMBER,
+            id="own-sorts-after-source-without-owner",
         ),
         pytest.param(
             [ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER], None, ACCOUNT_OF_OWNER, id="internal-caller"
@@ -1556,6 +1559,19 @@ async def test_an_edit_does_not_fall_back_on_the_account_of_another_user(
         await _edit(playlists, "add", added.item_id, MEMBER)
 
     assert _edited(accounts) == []
+
+
+async def test_an_edit_falls_back_on_an_account_without_an_owner(
+    playlists: PlaylistController, accounts: dict[str, MagicMock]
+) -> None:
+    """With the own account down the change goes through an account without an owner."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_HOME, ACCOUNT_OF_MEMBER)
+    accounts[ACCOUNT_OF_MEMBER].available = False
+
+    with _as_user(MEMBER):
+        await _edit(playlists, "add", added.item_id, MEMBER)
+
+    assert _edited(accounts) == [ACCOUNT_OF_HOME]
 
 
 async def test_adding_a_single_track_needs_the_owner_of_the_source(
