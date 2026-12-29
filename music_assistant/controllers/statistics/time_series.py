@@ -33,6 +33,7 @@ from music_assistant.controllers.statistics.base import (
 from music_assistant.controllers.statistics.queries import (
     PLAY_HISTORY_EVENT_TYPE_SQL,
     PLAY_HISTORY_EVENT_TYPES,
+    PLAY_HISTORY_HIDDEN_FILTER,
     PLAY_SECONDS,
     TRACK_ARTISTS_CTE,
     TRACK_HISTORY_CTE,
@@ -118,6 +119,7 @@ class TimeSeriesMixin(_StatisticsBase):
                         AND timestamp >= :cutoff_timestamp
                         AND timestamp < :end_timestamp
                         AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                        AND {PLAY_HISTORY_HIDDEN_FILTER}
                     GROUP BY bucket
                 )
                 GROUP BY time_bucket
@@ -319,6 +321,7 @@ class TimeSeriesMixin(_StatisticsBase):
                     AND timestamp >= :cutoff_timestamp
                     AND timestamp < :end_timestamp
                     AND media_type IN ({PLAY_HISTORY_EVENT_TYPE_SQL})
+                    AND {PLAY_HISTORY_HIDDEN_FILTER}
                 GROUP BY bucket
             )
             GROUP BY hour, weekday
@@ -356,6 +359,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 AND timestamp >= :cutoff_timestamp
                 AND timestamp < :end_timestamp
                 AND media_type IN :media_types
+                AND {PLAY_HISTORY_HIDDEN_FILTER}
             GROUP BY bucket
         """
         zone = get_timezone(timezone)

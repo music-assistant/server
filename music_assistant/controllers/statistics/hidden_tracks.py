@@ -1,0 +1,163 @@
+"""Commands for hiding and un-hiding tracks from a user's statistics."""
+
+from __future__ import annotations
+
+from music_assistant_models.auth import Scope
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import AuthenticationRequired
+from music_assistant_models.media_items import ItemMapping
+from music_assistant_models.media_items.metadata import MediaItemImage
+
+from music_assistant.constants import (
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+)
+from music_assistant.controllers.statistics.base import _StatisticsBase
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.api import api_command
+from music_assistant.helpers.json import json_dumps, json_loads
+
+
+class HiddenTracksMixin(_StatisticsBase):
+    """Commands for hiding and un-hiding tracks from a user's statistics."""
+
+    @api_command("statistics/hide_track", required_scope=Scope.LIBRARY_WRITE)
+    async def hide_track(
+        self,
+        item_id: str,
+        provider: str,
+        name: str,
+        image: MediaItemImage | None = None,
+    ) -> None:
+        """
+        Hide a track from the current user's statistics.
+
+        :param item_id: The item ID of the track to hide.
+        :param provider: The provider of the track (e.g. 'library' or a provider instance id).
+        :param name: Display name of the track, stored so the hidden list can show it later.
+        :param image: Optional image for the track.
+        :raises AuthenticationRequired: If no user is authenticated.
+        :raises InvalidDataError: If the media type is not supported.
+        """
+        current_user = get_current_user()
+        if current_user is None:
+            raise AuthenticationRequired("Not authenticated")
+
+        # Resolve to library id when available so the hidden entry covers all provider plays.
+        resolved_provider, resolved_item_id = await self._resolve_track_identity(item_id, provider)
+
+        await self.mass.music.database.insert_or_replace(
+            DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+            {
+                "user_id": current_user.user_id,
+                "media_type": MediaType.TRACK.value,
+                "provider": resolved_provider,
+                "item_id": resolved_item_id,
+                "name": name,
+                "image": json_dumps(image.to_dict()) if image else None,
+            },
+        )
+
+    @api_command("statistics/show_track", required_scope=Scope.LIBRARY_WRITE)
+    async def show_track(
+        self,
+        item_id: str,
+        provider: str,
+    ) -> None:
+        """
+        Remove a track from the current user's hidden-tracks list.
+
+        :param item_id: The item ID of the track.
+        :param provider: The provider of the track.
+        :raises AuthenticationRequired: If no user is authenticated.
+        """
+        current_user = get_current_user()
+        if current_user is None:
+            raise AuthenticationRequired("Not authenticated")
+
+        resolved_provider, resolved_item_id = await self._resolve_track_identity(item_id, provider)
+
+        await self.mass.music.database.delete(
+            DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+            {
+                "user_id": current_user.user_id,
+                "media_type": MediaType.TRACK.value,
+                "provider": resolved_provider,
+                "item_id": resolved_item_id,
+            },
+        )
+        # When the library mapping was removed after hiding, the stored entry still carries the
+        # original (provider, item_id). Delete that too so the track is always un-hideable.
+        if (resolved_provider, resolved_item_id) != (provider, item_id):
+            await self.mass.music.database.delete(
+                DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+                {
+                    "user_id": current_user.user_id,
+                    "media_type": MediaType.TRACK.value,
+                    "provider": provider,
+                    "item_id": item_id,
+                },
+            )
+
+    @api_command("statistics/list_hidden_tracks", required_scope=Scope.LIBRARY_READ)
+    async def list_hidden_tracks(self) -> list[ItemMapping]:
+        """
+        List the tracks the current user has hidden from their statistics.
+
+        :raises AuthenticationRequired: If no user is authenticated.
+        """
+        current_user = get_current_user()
+        if current_user is None:
+            raise AuthenticationRequired("Not authenticated")
+
+        rows = await self.mass.music.database.get_rows(
+            DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+            {
+                "user_id": current_user.user_id,
+                "media_type": MediaType.TRACK.value,
+            },
+            limit=0,
+        )
+        result: list[ItemMapping] = []
+        for row in rows:
+            image = None
+            if row["image"] and (image_dict := json_loads(row["image"])):
+                image = MediaItemImage.from_dict(image_dict)
+            result.append(
+                ItemMapping(
+                    item_id=row["item_id"],
+                    provider=row["provider"],
+                    media_type=MediaType.TRACK,
+                    name=row["name"],
+                    image=image,
+                )
+            )
+        await self._refresh_item_references(result)
+        return result
+
+    async def _resolve_track_identity(self, item_id: str, provider: str) -> tuple[str, str]:
+        """
+        Resolve a track reference to its library identity when available.
+
+        :param item_id: The item ID of the track.
+        :param provider: The provider of the track.
+        :return: (resolved_provider, resolved_item_id) — library id when in the library.
+        """
+        if provider == "library":
+            return provider, item_id
+
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = :media_type AND provider_item_id = :item_id "
+            "AND (provider_instance = :provider OR provider_domain = :provider) "
+            "ORDER BY item_id",
+            {
+                "media_type": MediaType.TRACK.value,
+                "item_id": item_id,
+                "provider": provider,
+            },
+            limit=1,
+        )
+        if rows:
+            return "library", str(rows[0]["item_id"])
+        return provider, item_id

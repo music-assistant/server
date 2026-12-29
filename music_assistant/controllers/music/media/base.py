@@ -70,6 +70,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACK_ARTISTS,
     EXTERNAL_ID_PROVIDER,
     MASS_LOGGER_NAME,
@@ -5105,6 +5106,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         await self.mass.music.database.execute_write(
             f"UPDATE {DB_TABLE_PLAY_HISTORY} SET item_id = :target_id "
+            "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+            values,
+        )
+        # Keep the hidden list in sync: source library id → target library id.
+        await self.mass.music.database.execute_write(
+            f"UPDATE {DB_TABLE_STATISTICS_HIDDEN_TRACKS} SET item_id = :target_id "
             "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
             values,
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from music_assistant.constants import DB_TABLE_PLAY_HISTORY
+from music_assistant.controllers.statistics.hidden_tracks import HiddenTracksMixin
 from music_assistant.controllers.statistics.history import HistoryMixin
 from music_assistant.controllers.statistics.rankings import RankingsMixin
 from music_assistant.controllers.statistics.time_series import TimeSeriesMixin
@@ -17,7 +18,9 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
 
 
-class StatisticsController(WrapMixin, RankingsMixin, HistoryMixin, TimeSeriesMixin):
+class StatisticsController(
+    WrapMixin, RankingsMixin, HistoryMixin, TimeSeriesMixin, HiddenTracksMixin
+):
     """Controller handling playlog statistics and analytics."""
 
     def __init__(self, mass: MusicAssistant) -> None:

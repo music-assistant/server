@@ -26,6 +26,7 @@ from music_assistant.controllers.statistics.base import (
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
+    PLAY_HISTORY_HIDDEN_FILTER,
     PLAYED_ITEM_KEY_COLUMNS,
     PLAYED_ITEM_MAPPING_JOIN,
     PROVIDER_MAPPING_JOIN,
@@ -195,6 +196,7 @@ class RankingsMixin(_StatisticsBase):
                         AND play_history.item_id = candidate_keys.item_id
                     WHERE play_history.userid IN :user_ids
                         AND play_history.media_type = :media_type
+                        AND {PLAY_HISTORY_HIDDEN_FILTER}
                     GROUP BY play_history.provider, play_history.item_id, play_history.media_type
                 ), normalized_history AS (
                     SELECT
@@ -331,6 +333,7 @@ class RankingsMixin(_StatisticsBase):
                         AND media_type = :media_type
                         AND timestamp >= :cutoff_timestamp
                         AND timestamp < :end_timestamp
+                        AND {PLAY_HISTORY_HIDDEN_FILTER}
                     GROUP BY provider, item_id, media_type
                 ), normalized_history AS (
                     SELECT

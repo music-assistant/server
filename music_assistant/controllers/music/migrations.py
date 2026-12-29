@@ -44,6 +44,7 @@ from music_assistant.constants import (
     DB_TABLE_PODCASTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_RADIOS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACKS,
     DEFAULT_GENRE_MAPPING,
     GENRE_ICONS_DIR_NAME,
@@ -1479,6 +1480,24 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     if prev_version <= 76:
         # the length of each play, so listening time covers tracks outside the library too
         await _add_play_history_duration(database, logger)
+
+    if prev_version <= 77:
+        with suppress(Exception):
+            await database.execute(
+                f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_STATISTICS_HIDDEN_TRACKS}(
+                    [user_id] TEXT NOT NULL,
+                    [media_type] TEXT NOT NULL,
+                    [provider] TEXT NOT NULL,
+                    [item_id] TEXT NOT NULL,
+                    [name] TEXT NOT NULL,
+                    [image] json,
+                    UNIQUE(user_id, media_type, provider, item_id));"""
+            )
+        with suppress(Exception):
+            await database.execute(
+                f"CREATE INDEX IF NOT EXISTS {DB_TABLE_STATISTICS_HIDDEN_TRACKS}_user_idx "
+                f"on {DB_TABLE_STATISTICS_HIDDEN_TRACKS}(user_id,media_type);"
+            )
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and

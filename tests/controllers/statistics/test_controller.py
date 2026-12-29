@@ -32,6 +32,7 @@ from music_assistant.constants import (
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     DB_TABLE_TRACKS,
 )
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
@@ -85,33 +86,57 @@ async def _insert_plays(mass: MusicAssistant, user: User, timestamps: tuple[str,
 
 async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) -> None:
     """All statistics mixins retain their registered commands, parameters and scopes."""
-    expected_parameters = {
-        "statistics/top_items": ("media_type", "period", "limit", "timezone", "users", "all_users"),
-        "statistics/genre_distribution": ("period", "limit", "timezone", "users", "all_users"),
-        "statistics/plays_over_time": ("period", "granularity", "timezone", "users", "all_users"),
-        "statistics/listening_activity": ("period", "timezone", "users", "all_users"),
-        "statistics/listening_time": (
-            "period",
-            "group_by",
-            "limit",
-            "timezone",
-            "users",
-            "all_users",
+    expected = {
+        "statistics/top_items": (
+            ("media_type", "period", "limit", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
         ),
-        "statistics/decade_distribution": ("period", "limit", "timezone", "users", "all_users"),
-        "statistics/play_history": ("limit", "media_types", "played_after_timestamp", "offset"),
-        "statistics/play_count": ("item_id", "provider", "media_type", "users", "all_users"),
-        "statistics/seasonal_wrap": ("timezone",),
+        "statistics/genre_distribution": (
+            ("period", "limit", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/plays_over_time": (
+            ("period", "granularity", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/listening_activity": (
+            ("period", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/listening_time": (
+            ("period", "group_by", "limit", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/decade_distribution": (
+            ("period", "limit", "timezone", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/play_history": (
+            ("limit", "media_types", "played_after_timestamp", "offset"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/play_count": (
+            ("item_id", "provider", "media_type", "users", "all_users"),
+            Scope.LIBRARY_READ,
+        ),
+        "statistics/seasonal_wrap": (("timezone",), Scope.LIBRARY_READ),
+        "statistics/hide_track": (
+            ("item_id", "provider", "name", "image"),
+            Scope.LIBRARY_WRITE,
+        ),
+        "statistics/show_track": (("item_id", "provider"), Scope.LIBRARY_WRITE),
+        "statistics/list_hidden_tracks": ((), Scope.LIBRARY_READ),
     }
     commands = {
         command: handler
         for command, handler in mass.command_handlers.items()
         if command.startswith("statistics/")
     }
-    assert commands.keys() == expected_parameters.keys()
+    assert commands.keys() == expected.keys()
     for command, handler in commands.items():
-        assert tuple(handler.signature.parameters) == expected_parameters[command]
-        assert handler.required_scope == Scope.LIBRARY_READ
+        expected_params, expected_scope = expected[command]
+        assert tuple(handler.signature.parameters) == expected_params
+        assert handler.required_scope == expected_scope
 
 
 async def test_top_items_counts_history_not_media_progress(mass: MusicAssistant) -> None:
@@ -1739,3 +1764,275 @@ async def test_plays_over_time_rejects_unsupported_parameters(mass: MusicAssista
             await mass.statistics.get_plays_over_time(granularity="fortnight")
         with pytest.raises(InvalidDataError):
             await mass.statistics.get_plays_over_time(period="fortnight")
+
+
+# ---------------------------------------------------------------------------
+# Hidden tracks
+# ---------------------------------------------------------------------------
+
+
+async def _insert_provider_track_play(
+    mass: MusicAssistant,
+    user: User,
+    item_id: str,
+    provider: str,
+    timestamp: float = 1_000.0,
+) -> None:
+    """Insert a completed provider-sourced track play."""
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": item_id,
+            "provider": provider,
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": f"Track {item_id}",
+            "timestamp": timestamp,
+        },
+    )
+
+
+async def test_hidden_track_excluded_from_top_items(mass: MusicAssistant) -> None:
+    """A hidden library track disappears from top_items after hiding."""
+    user = await mass.webserver.auth.create_user("hidden-top-items")
+    # Insert two plays: one for track-1 (will be hidden), one for track-2.
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": "1",
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Hidden Track",
+            "timestamp": 1_000,
+        },
+    )
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": "2",
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Visible Track",
+            "timestamp": 1_001,
+        },
+    )
+
+    with _as_user(user):
+        before = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        await mass.statistics.hide_track("1", "library", "Hidden Track")
+        after = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        hidden_list = await mass.statistics.list_hidden_tracks()
+
+    assert {e.item.item_id for e in before} == {"1", "2"}
+    assert {e.item.item_id for e in after} == {"2"}
+    assert len(hidden_list) == 1
+    assert hidden_list[0].item_id == "1"
+
+
+async def test_show_track_restores_it_to_statistics(mass: MusicAssistant) -> None:
+    """Un-hiding a track makes it reappear in top_items."""
+    user = await mass.webserver.auth.create_user("hidden-show-track")
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": "1",
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Track",
+            "timestamp": 1_000,
+        },
+    )
+
+    with _as_user(user):
+        await mass.statistics.hide_track("1", "library", "Track")
+        hidden = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        await mass.statistics.show_track("1", "library")
+        restored = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        empty_list = await mass.statistics.list_hidden_tracks()
+
+    assert hidden == []
+    assert len(restored) == 1
+    assert restored[0].item.item_id == "1"
+    assert empty_list == []
+
+
+async def test_hidden_track_excluded_for_one_user_not_another(mass: MusicAssistant) -> None:
+    """Hiding a track for user A does not affect user B's statistics."""
+    admin = await mass.webserver.auth.create_user("hidden-admin", role=UserRole.ADMIN)
+    alice = await mass.webserver.auth.create_user("hidden-alice")
+    bob = await mass.webserver.auth.create_user("hidden-bob")
+
+    for user in (alice, bob):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": "1",
+                "provider": "library",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": "Track",
+                "timestamp": 1_000,
+            },
+        )
+
+    with _as_user(alice):
+        await mass.statistics.hide_track("1", "library", "Track")
+
+    with _as_user(admin):
+        alice_top = await mass.statistics.get_top_items(
+            MediaType.TRACK, period="all_time", users=[alice.user_id]
+        )
+        bob_top = await mass.statistics.get_top_items(
+            MediaType.TRACK, period="all_time", users=[bob.user_id]
+        )
+        combined = await mass.statistics.get_top_items(
+            MediaType.TRACK, period="all_time", users=[alice.user_id, bob.user_id]
+        )
+
+    assert alice_top == []
+    assert len(bob_top) == 1
+    assert bob_top[0].play_count == 1
+    # combined: alice's play is hidden, bob's is not → one play total
+    assert len(combined) == 1
+    assert combined[0].play_count == 1
+
+
+async def test_hidden_track_excluded_from_provider_plays(mass: MusicAssistant) -> None:
+    """A provider-sourced play of a library track is hidden when the library entry is hidden."""
+    user = await mass.webserver.auth.create_user("hidden-provider-play")
+
+    # Create a library track with a provider mapping.
+    track_id = await mass.music.database.insert(
+        DB_TABLE_TRACKS,
+        {
+            "name": "Mapped Track",
+            "sort_name": "mapped track",
+            "duration": 180,
+            "metadata": "{}",
+            "search_name": "mapped track",
+            "search_sort_name": "mapped track",
+        },
+    )
+    await mass.music.database.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {
+            "media_type": MediaType.TRACK.value,
+            "item_id": track_id,
+            "provider_domain": "test",
+            "provider_instance": "test-provider",
+            "provider_item_id": "prov-track-1",
+            "audio_format": serialize_to_json(AudioFormat().to_dict()),
+        },
+    )
+    # Play was stored under the provider identity.
+    await _insert_provider_track_play(mass, user, "prov-track-1", "test-provider")
+
+    with _as_user(user):
+        before = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        # Hide via the library identity (what the top-items list would show).
+        await mass.statistics.hide_track(str(track_id), "library", "Mapped Track")
+        after = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        play_count = await mass.statistics.get_play_count(str(track_id), "library", MediaType.TRACK)
+
+    assert len(before) == 1
+    assert after == []
+    assert play_count == 0
+
+
+async def test_hidden_track_outside_library_filtered_by_provider_identity(
+    mass: MusicAssistant,
+) -> None:
+    """A track that is not in the library can be hidden by its provider identity."""
+    user = await mass.webserver.auth.create_user("hidden-no-library")
+    await _insert_provider_track_play(mass, user, "prov-only-1", "test-provider")
+
+    with _as_user(user):
+        before = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        await mass.statistics.hide_track("prov-only-1", "test-provider", "Unlibrary Track")
+        after = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        await mass.statistics.show_track("prov-only-1", "test-provider")
+        restored = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+
+    assert len(before) == 1
+    assert after == []
+    assert len(restored) == 1
+
+
+async def test_hidden_tracks_deleted_with_user(mass: MusicAssistant) -> None:
+    """Deleting a user removes their hidden tracks from the table."""
+    admin = await mass.webserver.auth.create_user("hidden-del-admin", role=UserRole.ADMIN)
+    target = await mass.webserver.auth.create_user("hidden-del-target")
+
+    with _as_user(target):
+        await mass.statistics.hide_track("1", "library", "Track")
+
+    rows_before = await mass.music.database.get_rows(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": target.user_id}, limit=0
+    )
+
+    with _as_user(admin):
+        await mass.webserver.auth.delete_user(target.user_id)
+
+    rows_after = await mass.music.database.get_rows(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": target.user_id}, limit=0
+    )
+
+    assert len(rows_before) == 1
+    assert rows_after == []
+
+
+async def test_hidden_tracks_excluded_from_plays_over_time(mass: MusicAssistant) -> None:
+    """A hidden track does not appear in plays_over_time counts."""
+    user = await mass.webserver.auth.create_user("hidden-time-series")
+    for item_id, ts in (("1", 1_704_067_200.0), ("2", 1_704_153_600.0)):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": item_id,
+                "provider": "library",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": f"Track {item_id}",
+                "timestamp": ts,
+            },
+        )
+
+    with _as_user(user), _frozen_now("2024-01-31T00:00:00"):
+        before = await mass.statistics.get_plays_over_time(period="month", granularity="day")
+        await mass.statistics.hide_track("1", "library", "Track 1")
+        after = await mass.statistics.get_plays_over_time(period="month", granularity="day")
+
+    total_before = sum(p.value for p in before)
+    total_after = sum(p.value for p in after)
+    assert total_before == 2
+    assert total_after == 1
+
+
+async def test_hidden_tracks_excluded_from_listening_activity(mass: MusicAssistant) -> None:
+    """A hidden track does not count in the listening-activity heatmap."""
+    user = await mass.webserver.auth.create_user("hidden-activity")
+    for item_id, ts in (("1", 1_704_067_200.0), ("2", 1_704_153_600.0)):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": item_id,
+                "provider": "library",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": f"Track {item_id}",
+                "timestamp": ts,
+            },
+        )
+
+    with _as_user(user):
+        before = await mass.statistics.get_listening_activity(period="all_time")
+        await mass.statistics.hide_track("1", "library", "Track 1")
+        after = await mass.statistics.get_listening_activity(period="all_time")
+
+    total_before = sum(p.value for p in before)
+    total_after = sum(p.value for p in after)
+    assert total_before == 2
+    assert total_after == 1

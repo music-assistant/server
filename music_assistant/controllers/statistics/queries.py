@@ -7,7 +7,34 @@ from music_assistant.constants import (
     DB_TABLE_ALBUMS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
 )
+
+# Correlated NOT EXISTS that excludes plays of a track the playing user has hidden.
+# References play_history columns by their table name so the inner provider_mappings
+# join does not shadow them. Usable in any WHERE clause whose outer FROM is play_history.
+PLAY_HISTORY_HIDDEN_FILTER = f"""
+    NOT EXISTS (
+        SELECT 1 FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+        WHERE h.user_id = {DB_TABLE_PLAY_HISTORY}.userid
+            AND h.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
+            AND (
+                (
+                    h.provider = {DB_TABLE_PLAY_HISTORY}.provider
+                    AND h.item_id = {DB_TABLE_PLAY_HISTORY}.item_id
+                )
+                OR (
+                    h.provider = 'library'
+                    AND EXISTS (
+                        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} hidden_pm
+                        WHERE hidden_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
+                            AND hidden_pm.provider_item_id = {DB_TABLE_PLAY_HISTORY}.item_id
+                            AND CAST(hidden_pm.item_id AS TEXT) = h.item_id
+                    )
+                )
+            )
+    )
+"""
 
 PLAY_HISTORY_EVENT_TYPES = (
     MediaType.TRACK.value,
@@ -87,6 +114,7 @@ TRACK_HISTORY_CTE = f"""
             AND media_type = :media_type
             AND timestamp >= :cutoff_timestamp
             AND timestamp < :end_timestamp
+            AND {PLAY_HISTORY_HIDDEN_FILTER}
         GROUP BY provider, item_id, media_type
     ), history_tracks AS (
         SELECT provider_mappings.item_id AS track_id,
@@ -142,6 +170,7 @@ TRACK_ARTISTS_CTE = f"""
             AND userid IN :user_ids
             AND timestamp >= :cutoff_timestamp
             AND timestamp < :end_timestamp
+            AND {PLAY_HISTORY_HIDDEN_FILTER}
         GROUP BY provider, item_id, media_type, artists
     ), normalized_artist_credits AS (
         SELECT
