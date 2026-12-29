@@ -1951,11 +1951,14 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             )
         if not recursive:
             return
-        if any(map(_only_others_hold, await ctrl.get_sources_of_items_removed_with(item))):
-            raise InsufficientPermissions(
-                "Removing this item would remove items in the library of another user's music source",
-                translation_key="library_removal_affects_other_user",
-            )
+        for sources in await ctrl.get_sources_of_items_removed_with(item):
+            await asyncio.sleep(0)  # yield to eventloop
+            if _only_others_hold(sources):
+                raise InsufficientPermissions(
+                    "Removing this item would remove items in the library of another user's "
+                    "music source",
+                    translation_key="library_removal_affects_other_user",
+                )
 
     @api_command("music/library/add_item", required_scope=Scope.LIBRARY_WRITE)
     async def add_item_to_library(
