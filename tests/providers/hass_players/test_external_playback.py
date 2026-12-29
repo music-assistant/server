@@ -266,16 +266,55 @@ async def test_external_media_is_cleared_when_the_entity_goes_idle(
     assert player._attr_current_media is None
 
 
+def _external_song_with_position() -> dict[str, Any]:
+    """Return external song attributes with a reported playback position."""
+    return {
+        **_external_attributes(),
+        "media_position": 150,
+        "media_position_updated_at": "2025-01-01T00:00:00+00:00",
+    }
+
+
+async def test_partial_position_updates_keep_unchanged_fields(player: HomeAssistantPlayer) -> None:
+    """A seek to zero keeps the timestamp and unrelated updates keep both fields."""
+    _push_change(player, {"s": "playing", "a": _external_song_with_position()})
+    timestamp = player.elapsed_time_last_updated
+    assert timestamp is not None
+
+    _push_change(player, {"a": {"media_position": 0}})
+    _push_change(player, {"a": {"volume_level": 0.5}})
+
+    assert player.elapsed_time == 0
+    assert player.elapsed_time_last_updated == timestamp
+
+    _push_change(player, {}, removed=["media_position_updated_at"])
+    assert player.elapsed_time == 0
+    assert player.elapsed_time_last_updated is None
+
+
 async def test_removed_detail_does_not_bring_back_the_source_before_ours(
     player: HomeAssistantPlayer,
 ) -> None:
     """An entity that drops old details before it reports our stream URL keeps our session ours."""
     player._reports_stream_url = True
-    _push_change(player, {"s": "playing", "a": _external_attributes()})
+    _push_change(player, {"s": "playing", "a": _external_song_with_position()})
     media = PlayerMedia(uri="library://track/1", title="MA Track")
     await player.play_media(media)
 
-    _push_change(player, {}, removed=["media_artist"])
+    started = player.elapsed_time_last_updated
+    assert started is not None
 
-    assert player._attr_active_source is None
-    assert player._attr_current_media is media
+    def assert_ma_playback() -> None:
+        assert player.elapsed_time == 0
+        assert player.elapsed_time_last_updated == started
+        assert player._attr_active_source is None
+        assert player._attr_current_media is media
+
+    _push_change(
+        player, {}, removed=["media_artist", "media_position", "media_position_updated_at"]
+    )
+    assert_ma_playback()
+    _push_change(player, {"a": {"volume_level": 0.4}})
+    assert_ma_playback()
+    _push_change(player, {"a": {"media_content_id": f"{BASE_URL}/flow/s1/q1/i1/x.mp3"}})
+    assert_ma_playback()

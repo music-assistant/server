@@ -323,6 +323,9 @@ class HomeAssistantPlayer(PlayerProtocol):
         # a source the entity played before is over, and it may never report an
         # attribute change to tell us so
         self._attr_active_source = None
+        if self._reports_stream_url:
+            # A partial update before our URL arrives must not revive the previous source.
+            self._hass_attributes.pop("media_content_id", None)
         self._attr_current_media = media
         self._attr_elapsed_time = 0
         self._attr_elapsed_time_last_updated = time.time()
@@ -512,9 +515,13 @@ class HomeAssistantPlayer(PlayerProtocol):
             and self.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # External playback detected - set current_media from HA attributes
+            if "media_position" not in self._hass_attributes:
+                self._attr_elapsed_time = None
+            if "media_position_updated_at" not in self._hass_attributes:
+                self._attr_elapsed_time_last_updated = None
             ha_content_type = self._hass_attributes.get("media_content_type", "")
             media_type = MediaType.RADIO if ha_content_type == "radio" else MediaType.UNKNOWN
-            current_media = PlayerMedia(
+            self._attr_current_media = PlayerMedia(
                 uri=media_content_id,
                 media_type=media_type,
                 title=media_title,
@@ -523,7 +530,6 @@ class HomeAssistantPlayer(PlayerProtocol):
                 image_url=self._get_image_url(self._hass_attributes),
                 duration=int(self._hass_attributes.get("media_duration", 0) or 0) or None,
             )
-            self._attr_current_media = current_media
             self._attr_active_source = "External"
 
         elif self.playback_state == PlaybackState.IDLE:
