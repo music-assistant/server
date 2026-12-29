@@ -6,8 +6,8 @@ tests lock down the logic around that: the capture's pacing, lead-silence
 trimming, the cushion and the sink backpressure, the padding a loading or
 paused engine leaves in the capture, the end of an item against its exact
 length, seeking a live engine, startup and event handling, delivery
-validation, run acquisition (busy/held/superseded), paired-session adoption
-and setup. No PulseAudio is involved, and a real child process stands in for
+validation, run acquisition (busy/held/superseded), the release of the account
+after the last run, paired-session adoption and setup. No PulseAudio is involved, and a real child process stands in for
 the engine only where the run's teardown is under test.
 """
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -2202,6 +2203,161 @@ async def test_what_is_dropped_leaves_the_burst_of_a_start_to_the_audio_after_it
     assert fifo.read_s(2.0, 3.0) == pytest.approx(
         (_PACE_BURST_S + 1.0) * _PACE_RATE, abs=2 * _CHUNK_S
     )
+
+
+class _ReleaseEngine(_FakeEngine):
+    """Stands in for the ordinary engine run that releases the account."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, backend: SoloistBackend) -> None:
+        """
+        Replace what the release spawns, and let the backend's tasks run.
+
+        :param monkeypatch: Patches the backend module and the provider.
+        :param backend: The backend whose account is released.
+        """
+        super().__init__(monkeypatch)
+        self.active = False
+        self.idle = AsyncMock(return_value=True)
+        monkeypatch.setattr(backend.provider, "account_is_idle", self.idle, raising=False)
+        monkeypatch.setattr(backend.mass, "create_task", MagicMock(side_effect=asyncio.create_task))
+        self.proc.__aenter__.side_effect = lambda: self.order.append("spawn")
+        self.proc.__aexit__.side_effect = lambda *_: self.order.append("closed")
+        for command in ("activate", "pause", "deactivate"):
+            getattr(self.client, command).side_effect = partial(self._command, command)
+        self.client.get_auth_state.side_effect = self._report_auth_state
+
+    def _command(self, command: str, **_kwargs: Any) -> None:
+        self.order.append(command)
+        self.active = command != "deactivate"
+
+    async def _report_auth_state(self) -> None:
+        state = SoloistAuthState(logged_in=True, is_active=self.active)
+        await self.handlers[-1](SoloistEvent(type="auth_state", data=state, raw={}))
+
+
+async def _end_a_run(tmp_path: Path, backend: SoloistBackend) -> _SingleTrackRun:
+    """End the backend's current run after it played, and return it."""
+    run = _make_run(tmp_path, backend=backend)
+    run._started_at = 0.0
+    run.stop = AsyncMock()  # type: ignore[method-assign]
+    backend._run = run
+    await backend.discard_run(run)
+    return run
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_the_account_is_released_after_the_last_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ordinary engine run takes the account over and lets it go, playing nothing."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    await _end_a_run(tmp_path, backend)
+
+    await asyncio.sleep(4)
+    # another item of the queue may still follow
+    assert engine.order == []
+    await asyncio.sleep(20)
+    assert engine.order == ["spawn", "activate", "pause", "deactivate", "closed"]
+    assert "--single-track" not in engine.process_class.call_args.args[0]
+    # nothing the engine prints may reach the log: it can hold the API key
+    assert engine.process_class.call_args.kwargs["stdout"] == asyncio.subprocess.DEVNULL
+    engine.client.play.assert_not_called()
+    engine.sink.unload.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_an_account_in_use_is_not_taken_over_to_release_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release must never take the music from a phone that plays meanwhile."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    engine.idle.return_value = False
+    await _end_a_run(tmp_path, backend)
+
+    await asyncio.sleep(30)
+    assert engine.order == ["spawn", "closed"]
+    engine.sink.unload.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize("why", ["lost_account", "never_played"])
+async def test_no_release_follows_a_run_that_left_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    """Playing on another device clears the account, and a run that never played left it alone."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    run = _make_run(tmp_path, backend=backend)
+    run.stop = AsyncMock()  # type: ignore[method-assign]
+    if why == "lost_account":
+        run._started_at = 0.0
+        run.lost_account = True
+    backend._run = run
+    await backend.discard_run(run)
+
+    await asyncio.sleep(30)
+    assert engine.order == []
+
+
+@pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize(("after_s", "released"), [(2, []), (6, ["spawn", "activate", "closed"])])
+async def test_a_new_run_ends_the_release_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_s: float, released: list[str]
+) -> None:
+    """The next item may only start once the data directory is free, and stays undisturbed."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    ended = await _end_a_run(tmp_path, backend)
+    await asyncio.sleep(after_s)
+
+    ensure_fresh, _ = _fresh_runs()
+    start = AsyncMock(side_effect=lambda: engine.order.append("next run"))
+    with ensure_fresh, patch.object(_SingleTrackRun, "start", start):
+        run = await backend._acquire_run(
+            TRACK_B, 0, _streamdetails_for(uri=TRACK_B), continuation=False
+        )
+    # a failed run is torn down twice, the second time possibly this late
+    await backend.discard_run(ended)
+    await asyncio.sleep(30)
+    assert engine.order == [*released, "next run"]
+    assert _current_run(backend) is run
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_a_run_that_fails_to_start_does_not_cost_the_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A last item that Spotify refuses leaves the account as the item before it did."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    await _end_a_run(tmp_path, backend)
+
+    ensure_fresh, _ = _fresh_runs()
+    start = AsyncMock(side_effect=AudioError("refused"))
+    with ensure_fresh, patch.object(_SingleTrackRun, "start", start), pytest.raises(AudioError):
+        await backend._acquire_run(TRACK_B, 0, _streamdetails_for(uri=TRACK_B), continuation=False)
+    await asyncio.sleep(30)
+    assert engine.order == ["spawn", "activate", "pause", "deactivate", "closed"]
+
+
+@pytest.mark.usefixtures("virtual_clock")
+async def test_unloading_ends_the_release_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release's engine plays into the capture server, which goes with the provider."""
+    backend = _streamable_backend(tmp_path)
+    engine = _ReleaseEngine(monkeypatch, backend)
+    server = MagicMock()
+    server.release = AsyncMock(side_effect=lambda: engine.order.append("server released"))
+    backend._server = server
+    await _end_a_run(tmp_path, backend)
+    await asyncio.sleep(6)
+    await backend.unload()
+
+    await asyncio.sleep(30)
+    assert engine.order == ["spawn", "activate", "closed", "server released"]
 
 
 def _install_build(monkeypatch: pytest.MonkeyPatch, version: str = "1.2.3") -> MagicMock:

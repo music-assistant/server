@@ -243,6 +243,17 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   pause from the app or Web API stalls the stream, so the run stops the queue once the
   pause has lasted 2 s. Play in Music Assistant resumes at the same position; play in
   the Spotify app does not.
+- **The account is released after the last run.** However a single-track run ends (stopped,
+  sent `deactivate` first, or done with its item), a Spotify app opened after it lists every
+  device as unavailable, until the account is used in the ordinary way again. The Web API
+  and the engine's own reports show nothing of it: only a real app that was closed and
+  opened again does. So once 5 s pass with no new run (`_ACCOUNT_RELEASE_DELAY_S`), an
+  engine without `--single-track` signs in with the same data directory, takes the account
+  over (`activate`), and lets it go (`pause`, `deactivate`), playing nothing. It does that
+  only when Spotify confirms that no device plays the account or holds it paused
+  (`GET me/player`), so it never takes the music from a phone. A new run calls it off, or
+  ends its engine first, as both need the data directory. No release follows a run that lost
+  the account to another device, as playing there clears it too.
 - **A queue asks before it takes the account from another device.** Before a run starts,
   `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
   and names the device when it plays right now and is not "Music Assistant Playback". The
