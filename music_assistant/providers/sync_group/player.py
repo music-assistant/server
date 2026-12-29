@@ -2625,6 +2625,8 @@ class SyncGroupPlayer(PlayerProtocol):
                 member.playback_state == PlaybackState.PLAYING
                 and member.synced_to is None
                 and member.active_group is None
+                # a snapclient that led the group plays its stream on by itself once it is back
+                and member.active_source != self._group_player.active_source
             )
             # its protocol in the session can bring it back by itself, or it left by itself
             and not (

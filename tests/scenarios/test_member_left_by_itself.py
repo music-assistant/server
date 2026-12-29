@@ -103,14 +103,18 @@ async def _leave_at_the_device(
     await scenario.idle()
 
 
-async def _come_back(scenario: Scenario, speaker: FakeProtocol) -> None:
-    """Let a speaker that dropped off the network come back at rest, and let its group take it."""
+async def _come_back(scenario: Scenario, speaker: FakeProtocol, **state: object) -> None:
+    """
+    Let a speaker that dropped off the network come back, and let its group take it.
+
+    :param speaker: The protocol of the speaker.
+    :param state: What it reports once it is back; by default it is at rest.
+    """
     await scenario.report(
         speaker,
         available=True,
         group_members=[],
-        playback_state=PlaybackState.IDLE,
-        current_media=None,
+        **(state or {"playback_state": PlaybackState.IDLE, "current_media": None}),
     )
     # past any debounce of the group
     await scenario.advance(5)
@@ -401,19 +405,31 @@ async def test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("plays_on", [True, False])
 async def test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back(
-    scenario: Scenario,
+    scenario: Scenario, plays_on: bool
 ) -> None:
-    """A leader that drops off the network follows the member that leads by then once it is back."""
+    """
+    A leader that drops off the network follows the member that leads by then once it is back.
+
+    :param plays_on: Whether it plays the music of the group by itself then, as on Snapcast.
+    """
     kitchen, office, den, group_id = await _playing_group(scenario)
     office_id = _player_id(scenario, office)
+    media = kitchen.current_media
+    assert media is not None
     scenario.expect_log("is not available")
     await scenario.report(kitchen, available=False)
     await scenario.advance(5)
     await scenario.idle()
     assert _state(scenario, group_id).group_members == [office_id, _player_id(scenario, den)]
 
-    await _come_back(scenario, kitchen)
+    playing: dict[str, object] = {
+        "playback_state": PlaybackState.PLAYING,
+        "current_media": media,
+        "active_source": media.source_id,
+    }
+    await _come_back(scenario, kitchen, **(playing if plays_on else {}))
 
     assert _state(scenario, _player_id(scenario, kitchen)).synced_to == office_id
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING

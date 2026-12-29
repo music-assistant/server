@@ -5712,6 +5712,7 @@ class TestMemberRejoin:
         mass = _make_mock_mass()
         sgp, _leader, display = _static_group_with_a_member_away(mass)
         display.state.playback_state = PlaybackState.PLAYING
+        display.state.active_source = display.player_id
         await sgp._rejoin_members()
         mass.players._handle_set_members.assert_not_awaited()
 

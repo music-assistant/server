@@ -2121,10 +2121,11 @@ Downstairs is a dynamic sync group and plays with Kitchen leading. Office drops 
 Downstairs plays on without it, and once Office is back Kitchen takes it back, without a new play.
 That holds as well when Kitchen's device let Office go a moment before, and when the user takes
 Kitchen out meanwhile: Den leads then, and takes Office once it is back. When Kitchen is the one
-that drops off, another member takes the lead, and takes Kitchen back once that is back. When all
-of them drop off, as when the router restarts, Downstairs stops. It has all its members again once
-they are back. When the user plays it, it plays on them with Kitchen leading, also when Kitchen's
-device still holds the others.
+that drops off, another member takes the lead, and takes Kitchen back once that is back, also when
+Kitchen plays the music on by itself then, as a Snapcast speaker does. When all of them drop off,
+as when the router restarts, Downstairs stops. It has all its members again once they are back.
+When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
+holds the others.
 
 - End-to-end: **yes**. A dynamic sync group of three Squeezelite players; restart the container of
   a member, of the leader, or of all three.
