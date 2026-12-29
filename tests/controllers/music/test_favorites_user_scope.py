@@ -670,6 +670,84 @@ async def test_the_remove_command_of_a_media_type_removes_what_is_nobodys(
     assert (item.media_type.value, int(item.item_id)) not in left
 
 
+async def _unlink(mass: MusicAssistant, item: MediaItemType, source: str) -> None:
+    """Unlink the item from this source with the API command."""
+    mapping = next(x for x in item.provider_mappings if x.provider_instance == source)
+    await mass.music.remove_provider_mapping(item.media_type, item.item_id, mapping)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("dependent", ["none", "track-of-album"])
+async def test_unlinking_the_last_source_goes_by_the_removal_rule(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, dependent: str
+) -> None:
+    """An administrator does not remove an item of another user by unlinking its only source."""
+    mass = shared_library
+    item: MediaItemType
+    if dependent == "none":
+        item = await _add_track(mass, await _add_artist(mass, MINE), None, THEIRS)
+        source, error = THEIRS, "library_item_of_other_user"
+    else:
+        item = await _add_with_dependent(mass, dependent, THEIRS)
+        source, error = MINE, "library_removal_affects_other_user"
+    before = await _library_rows(mass)
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+
+    with pytest.raises(InsufficientPermissions) as err:
+        await _unlink(mass, item, source)
+
+    assert err.value.translation_key == error
+    assert await _library_rows(mass) == before
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_a_source_of_another_user_is_unlinked_while_another_one_remains(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wrong match is repaired whoever owns the source, as the item itself stays."""
+    mass = shared_library
+    track = await _add_track(mass, await _add_artist(mass, MINE), None, THEIRS, WHOLE_HOME)
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+
+    await _unlink(mass, track, THEIRS)
+
+    left = await mass.music.tracks.get_library_item(track.item_id)
+    assert {x.provider_instance for x in left.provider_mappings} == {WHOLE_HOME}
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("source", [MINE, WHOLE_HOME])
+async def test_unlinking_the_last_source_the_user_may_change_removes_the_item(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """An item of the user or of the home goes along with its last source, also a second time."""
+    mass = shared_library
+    track = await _add_track(mass, await _add_artist(mass, MINE), None, source)
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+
+    await _unlink(mass, track, source)
+    await _unlink(mass, track, source)
+
+    rows = {row[:2] for row in await _library_rows(mass)}
+    assert (MediaType.TRACK.value, int(track.item_id)) not in rows
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_the_server_itself_unlinks_the_last_source_within_the_request_of_a_user(
+    shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup of the server does not go by who asked for the change it follows."""
+    mass = shared_library
+    track = await _add_track(mass, await _add_artist(mass, MINE), None, THEIRS)
+    mapping = next(iter(track.provider_mappings))
+    _as_user(monkeypatch, _user(role=UserRole.ADMIN))
+
+    await mass.music.tracks.remove_provider_mapping(track.item_id, THEIRS, mapping.item_id)
+
+    rows = {row[:2] for row in await _library_rows(mass)}
+    assert (MediaType.TRACK.value, int(track.item_id)) not in rows
+
+
 @pytest.mark.asyncio(loop_scope="module")
 async def test_the_server_itself_removes_an_item_within_the_request_of_a_user(
     shared_library: MusicAssistant, monkeypatch: pytest.MonkeyPatch

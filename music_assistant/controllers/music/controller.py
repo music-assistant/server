@@ -3068,8 +3068,25 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
     async def remove_provider_mapping(
         self, media_type: MediaType, db_id: str, mapping: ProviderMapping
     ) -> None:
-        """Remove provider mapping from the given library item."""
+        """
+        Remove a provider mapping from a library item, and the item along with its last mapping.
+
+        :param media_type: The media type of the item.
+        :param db_id: Library id of the item.
+        :param mapping: The provider mapping to remove.
+        :raises InsufficientPermissions: It is the last mapping, and the caller may not remove
+            the item from the library.
+        """
         ctrl = self.get_controller(media_type)
+        try:
+            library_item = await ctrl.get_library_item(db_id)
+        except MediaNotFoundError:
+            return  # already removed
+        if all(
+            x.provider_instance == mapping.provider_instance and x.item_id == mapping.item_id
+            for x in library_item.provider_mappings
+        ):
+            await self.check_library_removal_allowed(library_item, recursive=True)
         await ctrl.remove_provider_mapping(db_id, mapping.provider_instance, mapping.item_id)
 
     @api_command("music/match_providers", required_scope=Scope.LIBRARY_MANAGE)

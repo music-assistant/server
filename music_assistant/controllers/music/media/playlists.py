@@ -91,6 +91,7 @@ from music_assistant.helpers.playlists import (
 from music_assistant.helpers.provider_access import (
     access_allows,
     may_write_to_source,
+    source_owner,
     visible_music_sources,
 )
 from music_assistant.helpers.throttle_retry import (
@@ -435,7 +436,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
 
         :param name: Playlist name.
         :param media_types: Media types the playlist must support.
-        :param provider_instance_or_domain: Destination provider instance ID or domain.
+        :param provider_instance_or_domain: Destination provider instance ID or domain. A domain
+            stands for an account of that service the caller may write to.
         :param strict_provider_instance: Do not fall back to another provider instance.
         :raises InsufficientPermissions: The destination is not a music source the caller may
             write to.
@@ -458,6 +460,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
 
         provider = cast("MusicProvider", provider)
+        if provider.instance_id != (provider_instance_or_domain or "builtin"):
+            provider = self._select_writable_account(provider)
 
         mix_allowed = ProviderFeature.PLAYLIST_CREATE_MIXED in provider.supported_features
         supported_types: set[MediaType] = set()
@@ -808,7 +812,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Queue copying a playlist to another provider or Music Assistant.
 
         :param db_playlist_id: Library database ID of the source playlist.
-        :param destination_provider: Destination provider instance ID or domain.
+        :param destination_provider: Destination provider instance ID or domain. A domain stands
+            for an account of that service the caller may write to.
         :param name: Optional destination playlist name.
         :param match_policy: Lowest track-match confidence that may be accepted.
         :return: Managed background task performing the migration.
@@ -835,6 +840,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
         if not provider or not isinstance(provider, MusicProvider):
             raise ProviderUnavailableError(f"Provider {destination_provider} is not available")
+        if provider.instance_id != destination_provider:
+            provider = self._select_writable_account(provider)
         if provider.domain != "builtin" and not provider.is_streaming_provider:
             raise InvalidDataError(
                 "Playlists can only be migrated to Music Assistant or a streaming provider"
@@ -2821,6 +2828,30 @@ class PlaylistController(MediaControllerBase[Playlist]):
         with suppress(InsufficientPermissions, MediaNotFoundError):
             return self._select_edit_target(playlist)
         return self._select_provider_id(playlist)
+
+    def _select_writable_account(self, provider: MusicProvider) -> MusicProvider:
+        """
+        Return the account of the same music service that the calling user may write to.
+
+        The user's own account comes before one without an owner. The given account is returned
+        when there is none.
+
+        :param provider: The account that was found by the name of the service.
+        """
+        if (user := get_current_user()) is None:
+            return provider
+        writable = [
+            account
+            for account in self.mass.music.providers
+            if account.available
+            and account.domain == provider.domain
+            and may_write_to_source(self.mass, account.instance_id, user)
+        ]
+        return min(
+            writable,
+            key=lambda account: source_owner(self.mass, account.instance_id) != user.user_id,
+            default=provider,
+        )
 
     def _check_may_write_to_source(self, instance_id: str) -> None:
         """Raise when the calling user may not change the playlists of the given music source."""
