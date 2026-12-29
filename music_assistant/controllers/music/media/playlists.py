@@ -6,7 +6,7 @@ import asyncio
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import AsyncGenerator, AsyncIterable, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import batched
@@ -857,7 +857,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         destination_name = name or source_playlist.name
 
         user = get_current_user()
-        source_provider, source_item_id = self._select_provider_id(source_playlist)
+        source_provider, source_item_id = self._select_listing_source(source_playlist)
         allowed_provider_instances = {item.instance_id for item in available_providers}
         source_provider_obj = self.mass.get_provider(
             source_provider,
@@ -1883,7 +1883,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         if provider_instance_id_or_domain == "library":
             library_item = await self._get_visible_library_item(item_id)
-            provider_instance_id_or_domain, item_id = self._select_provider_id(library_item)
+            provider_instance_id_or_domain, item_id = self._select_listing_source(library_item)
             return item_id, provider_instance_id_or_domain, library_item
         if self._is_music_assistant_provider(provider_instance_id_or_domain) and (
             composed_item := await self.get_library_item_by_prov_id(
@@ -2809,6 +2809,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         target = self._select_provider_id(playlist)
         self._check_may_write_to_source(target[0])
         return target
+
+    def _select_listing_source(self, playlist: Playlist) -> tuple[str, str]:
+        """
+        Return the provider instance and playlist id there that the items are listed from.
+
+        :param playlist: The library playlist to list.
+        :raises MediaNotFoundError: The playlist is on no available music source of the caller.
+        """
+        # an edit goes by the positions the user sees, so list the copy that it would change
+        with suppress(InsufficientPermissions, MediaNotFoundError):
+            return self._select_edit_target(playlist)
+        return self._select_provider_id(playlist)
 
     def _check_may_write_to_source(self, instance_id: str) -> None:
         """Raise when the calling user may not change the playlists of the given music source."""

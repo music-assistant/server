@@ -1506,6 +1506,45 @@ async def test_an_edit_goes_through_an_account_the_user_may_change(
     assert _edited(accounts) == ([target] if target else [])
 
 
+@pytest.mark.parametrize(
+    ("user", "source"),
+    [
+        pytest.param(MEMBER, ACCOUNT_OF_MEMBER, id="own-account"),
+        pytest.param(OWNER, ACCOUNT_OF_OWNER, id="own-account-sorts-first"),
+        pytest.param(ADMIN, ACCOUNT_OF_OWNER, id="no-own-account"),
+        pytest.param(None, ACCOUNT_OF_OWNER, id="internal-caller"),
+    ],
+)
+async def test_a_playlist_is_listed_from_the_account_an_edit_goes_to(
+    playlists: PlaylistController,
+    accounts: dict[str, MagicMock],
+    user: User | None,
+    source: str,
+) -> None:
+    """The positions a user sees are those of the copy that an edit changes."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER)
+
+    with _as_user(user):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+
+    assert [item.provider for item in listed] == [source]
+    others = [provider for instance_id, provider in accounts.items() if instance_id != source]
+    assert not any(provider.get_playlist_tracks.await_count for provider in others)
+
+
+async def test_a_playlist_is_still_listed_with_the_own_account_down(
+    playlists: PlaylistController, accounts: dict[str, MagicMock]
+) -> None:
+    """Another account that lists the playlist serves it to look at and to play."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER)
+    accounts[ACCOUNT_OF_MEMBER].available = False
+
+    with _as_user(MEMBER):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+
+    assert [item.provider for item in listed] == [ACCOUNT_OF_OWNER]
+
+
 async def test_an_edit_does_not_fall_back_on_the_account_of_another_user(
     playlists: PlaylistController, accounts: dict[str, MagicMock]
 ) -> None:
