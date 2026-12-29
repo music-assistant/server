@@ -789,6 +789,8 @@ A live overlay can follow what plays. The contract with its provider:
 - It is mixed in from its first sample on, silence included, and is not looped.
 - It is read as fast as the stream is built, which runs ahead of what plays, so the provider
   must not pace it.
+- It holds a stream slot of its provider while it plays (see [Pacing](#pacing)). Without a free
+  slot the music plays without the overlay.
 - When it ends, fails or hands over nothing for 5 seconds (`LIVE_OVERLAY_TIMEOUT`), the music
   plays on without it.
 
