@@ -63,6 +63,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     SoloistTrackChanged,
     SoloistVolumeChanged,
 )
+from tests.common import virtual_loop_clock
 
 TRACK_A = "spotify:track:aaa"
 TRACK_B = "spotify:track:bbb"
@@ -80,6 +81,13 @@ _SLOW_EXIT_ENGINE = (
     "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit(0))); "
     "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"
 )
+
+
+@pytest.fixture
+async def virtual_clock() -> AsyncGenerator[None]:
+    """Run a test on time that moves only when the event loop has nothing to do."""
+    with virtual_loop_clock():
+        yield
 
 
 def test_trim_drops_an_all_zero_chunk_within_the_bound() -> None:
