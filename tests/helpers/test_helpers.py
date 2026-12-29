@@ -304,6 +304,9 @@ def test_bare_credit_marker_without_leading_title_is_not_stripped() -> None:
         ("X-Mas Time", "X-Mas Time"),
         # an earlier " - " part without a version word stays in the title
         ("Tosca - Act 1 - Live", "Tosca - Act 1"),
+        # a featuring credit only counts right after the separator
+        ("Song - Part 2 feat. Alice", "Song - Part 2"),
+        ("Suite - Light as a Feather", "Suite - Light as a Feather"),
     ],
 )
 def test_hyphen_version_suffix_stripped_for_search(title: str, expected: str) -> None:
