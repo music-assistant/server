@@ -823,6 +823,7 @@ def test_the_args_run_the_single_track_mode_on_the_item(tmp_path: Path) -> None:
     args = backend._session_args(TRACK_A)
     assert args[args.index("--single-track") + 1] == TRACK_A
     assert "--device-name" in args
+    assert args[args.index("--integrator-name") + 1] == "music-assistant"
 
 
 async def test_the_engine_wandering_to_another_item_ends_this_one(tmp_path: Path) -> None:
