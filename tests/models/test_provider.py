@@ -32,9 +32,9 @@ def _make_base_provider(log_level: str = "GLOBAL") -> Provider:
 
 
 def test_to_dict_matches_provider_instance_schema() -> None:
-    """to_dict() emits the fields declared by the ProviderInstance model, and the owner."""
+    """to_dict() emits exactly the fields declared by the ProviderInstance model."""
     result = _make_base_provider().to_dict()
-    assert set(result) == {f.name for f in fields(ProviderInstance)} | {"owner"}
+    assert set(result) == {f.name for f in fields(ProviderInstance)}
     # the served payload must also deserialize back into the model
     ProviderInstance.from_dict(result)
 
