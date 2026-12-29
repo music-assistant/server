@@ -634,6 +634,30 @@ async def test_a_new_receiver_moves_to_where_it_answers_as_itself_and_learns_its
     assert protocol.advertised_audio_formats == ALAC_44100_24
 
 
+@pytest.mark.parametrize(
+    ("answer", "aac_supported"),
+    [
+        (ReceiverInfo(DEVICE_ID, ALAC_44100_24, lists_aac=True), True),
+        (ReceiverInfo(DEVICE_ID, ALAC_44100_24), False),
+        # a receiver that refuses the probe tells nothing
+        (ReceiverInfo(), None),
+    ],
+)
+async def test_a_new_receiver_tells_whether_it_takes_aac(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    answer: ReceiverInfo,
+    aac_supported: bool | None,
+) -> None:
+    """The answer that tells the audio formats of a new player also tells whether it takes AAC."""
+    with patch(PROBE, _probe({ADDRESS: answer})):
+        protocol = await _announce(scenario, provider, _resolving_to(ADDRESS))
+        await scenario.settle()
+
+    assert protocol is not None
+    assert protocol.aac_supported is aac_supported
+
+
 async def test_a_new_receiver_takes_no_formats_from_another_device(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:

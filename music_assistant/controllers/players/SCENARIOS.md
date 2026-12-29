@@ -60,6 +60,7 @@ every scenario test once and that every test it names exists.
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
 - [A player's own queue as its source](#a-players-own-queue-as-its-source) (SOURCE)
 - [Moving music to another player](#moving-music-to-another-player) (MOVE)
+- [Songs of a Music Quiz](#songs-of-a-music-quiz) (QUIZ)
 
 ## A device appears
 
@@ -209,6 +210,30 @@ the queue still has that item at that position. A resume plays the item from the
 
 - End-to-end: **yes**. Stop the container of a playing virtual player, start it again, resume.
 - Proven by: `test_attach_detach.py::test_a_returning_device_resumes_where_its_queue_was`
+
+### AWAY-36 · A device that plays on while its provider is away keeps the track of its queue
+
+The Kitchen speaker plays its queue as one continuous stream through Home Assistant, which
+restarts. The speaker plays on, and is found again playing, without a position. The queue goes on
+at the track the speaker plays by then, not at the first track of the stream. A pause of the
+speaker, before the restart or after it, is not counted: the queue holds its position.
+
+- End-to-end: **no**: no virtual player plays on while its provider is away.
+- Proven by:
+  - `test_attach_detach.py::test_a_device_that_plays_on_while_away_keeps_the_track_of_its_queue`
+  - `test_attach_detach.py::test_a_pause_is_not_counted_for_a_device_that_returns_without_a_position`
+
+### AWAY-37 · The audio a device still fetches is kept while its provider reloads
+
+The Kitchen speaker fetches the stream of its queue. When its provider reloads, the audio of the
+queue is kept, so the track plays to its end, and so are the audio processing details the queue
+shows. When the provider loses the speaker, or reloads while the speaker fetches nothing, both are
+released at once.
+
+- End-to-end: **no**: no virtual player plays on while its provider is away.
+- Proven by:
+  - `test_attach_detach.py::test_audio_is_kept_only_for_a_device_that_still_fetches_it`
+  - `test_attach_detach.py::test_the_processing_details_of_a_queue_go_with_its_audio`
 
 ### AWAY-3 · A command to a player whose device is gone fails, except power on
 
@@ -1526,12 +1551,92 @@ to the next track, which starts on all three once Den has started up (GROUP-40).
 
 Den plays the first of its tracks. An automation tops up the queue while the user skips: each of
 two quick Nexts has media enqueued right behind it, added, set to play next, or set to replace
-what is next. The queue shows the second track and then the third, never the first one again, and
-the speaker gets only the third. The same holds when what is added is a mix, which makes the queue
+what is next. The queue shows the second track and then the third, never one it already left, and
+the speaker ends up on the third. The same holds when what is added is a mix, which makes the queue
 a dynamic one.
 
 - End-to-end: **yes**. Send the enqueue within a second of the Next.
 - Proven by: `test_commands.py::test_a_next_moves_on_when_media_is_enqueued_right_behind_it`
+
+### BUSY-16 · A single Next plays at once, quick Nexts play the track they end on
+
+Den plays the first of four tracks. A Next plays the second track without a wait, and so does a
+Next or a Previous 6 s later. A Next within 5 s of another one shows its track at once and plays it
+when no further one came in for a second. Den may still be starting the track of the first Next by
+then, which can take seconds: it gives that start up, so no press waits for it. Nexts that go on
+after the queue shows its last track change nothing: the last track plays. A Previous while Den
+still starts a track goes to the one before it, however long that start takes. When Den crossfades
+into another track out of the one it plays, a Next that a quick Next breaks off still crossfades
+into its track, and the queue keeps showing the track the presses end on, which Den plays next.
+
+- End-to-end: **yes**.
+- Proven by:
+  - `test_commands.py::test_a_next_or_a_previous_plays_its_track_at_once`
+  - `test_commands.py::test_a_next_soon_after_another_one_waits_a_second_for_a_further_one`
+  - `test_commands.py::test_quick_nexts_break_off_a_start_that_takes_long`
+  - `test_commands.py::test_quick_nexts_on_a_speaker_that_crossfades_play_the_track_they_end_on`
+  - `test_commands.py::test_a_previous_goes_further_back_while_a_track_starts_slowly`
+  - `test_commands.py::test_nexts_past_the_last_track_play_the_last_track`
+
+### BUSY-17 · A pause or a stop right after a Next halts on the track of that Next
+
+Den takes a few seconds to start a track. The user presses Next, perhaps another Next or a Previous
+right after it, and then pauses or stops Den, before the track the queue shows plays. Den is halted
+at once and nothing starts by itself. The queue stays on that track, also when Den takes a moment to
+stop and still reports the track before it, or a jump in it. A play after that starts that track
+from its beginning, also when the pause or the stop had to wait for a command before it. When Den
+did not play before the Next, or goes idle before it plays the next track, it is halted as soon as
+it reports to play what it was sent. That can be the track of an earlier Next, which the queue does
+not go back to.
+
+- End-to-end: **yes**. Send the pause or the stop within a second of the last Next.
+- Proven by:
+  - `test_commands.py::test_a_pause_or_a_stop_right_after_a_next_stays_on_its_track`
+  - `test_commands.py::test_a_pause_or_a_stop_reaches_a_stopped_speaker_that_starts_a_next`
+  - `test_commands.py::test_a_stop_reaches_a_speaker_that_goes_idle_before_it_plays_a_next`
+  - `test_commands.py::test_a_queue_stays_on_the_track_of_a_next_while_its_speaker_still_stops`
+  - `test_commands.py::test_a_position_jump_in_the_track_before_a_next_does_not_move_its_track`
+  - `test_commands.py::test_a_pause_or_a_stop_that_waits_behind_a_next_keeps_the_start_of_its_track`
+
+### BUSY-18 · A play while a speaker starts a Next plays the track of that Next
+
+Den plays or is paused, and takes a few seconds to start a track. The user presses Next and, while
+Den starts that track, play, resume or a position in the track. Den plays the track of the Next from
+its beginning, or from that position for the last one, and is not unpaused on the track before it.
+The same goes for a Previous on a queue that played to its end, also when the play comes after a
+pause or a stop: the queue does not start over from its first track.
+
+- End-to-end: **yes**. Send the play within a second of the Next.
+- Proven by:
+  - `test_commands.py::test_a_play_while_a_speaker_starts_a_next_plays_that_track`
+  - `test_commands.py::test_a_previous_on_a_finished_queue_stays_on_its_track`
+
+### BUSY-19 · The queue follows its speaker again when nothing plays the track of a Next
+
+Den plays and takes a few seconds to start a track. The user presses Next and, before its track
+plays, sends something that ends that Next without playing the queue on. A position past the end of
+the track is refused: Den plays its first track on, the queue shows that track, and a pause at Den
+itself shows on the queue as well. The same holds when another command keeps Den busy for two
+minutes, so that the Next, or a stop behind it, gives up. An input that is selected on Den plays,
+and the queue is idle.
+
+- End-to-end: **yes** for the refused position. The input needs a player that has one.
+- Proven by:
+  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_refused_seek_behind_a_next`
+  - `test_commands.py::test_a_queue_follows_its_speaker_again_after_a_next_on_a_busy_speaker`
+  - `test_commands.py::test_an_input_selected_right_after_a_next_ends_that_next`
+
+### BUSY-20 · A clear while Den starts a track leaves nothing to play
+
+Den plays or is stopped, and takes a few seconds to start a track. The user presses Next, or plays
+another track of the queue, and clears the queue before that track plays. Den is stopped, the queue
+is empty and shows no track, and tracks that are added after that do not start by themselves. A track
+whose music service is still looking it up at the clear does not go to Den at all.
+
+- End-to-end: **yes**. Send the clear within a second of the Next.
+- Proven by:
+  - `test_commands.py::test_a_clear_right_after_a_next_leaves_nothing_to_play`
+  - `test_commands.py::test_a_clear_while_a_track_still_loads_starts_nothing`
 
 ## What a stopped player keeps for a moment
 
@@ -1838,6 +1943,17 @@ Sendspin the same way when it starts.
   - `test_grouping.py::test_a_member_without_the_groups_audio_protocol_joins_natively_beside_it`
   - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
   - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
+
+### GROUP-114 · What players would group on is known without grouping them
+
+Kitchen and Office are Sonos speakers that are not grouped. A provider asks what the two would
+play through as a group: Kitchen's own protocol, with Office's on it. For Kitchen alone it is
+Kitchen's own protocol with nothing on it. No speaker gets a command for the answer, and a join
+afterwards goes as told. A sync group that does not play yet uses it to prepare its first track
+for the protocol its members then play on.
+
+- End-to-end: **no**: the answer goes to a provider, a client does not see it.
+- Proven by: `test_grouping.py::test_what_players_would_play_through_as_a_group_is_told_without_grouping_them`
 
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
@@ -2492,13 +2608,15 @@ start-up time run in the same way.
 
 As in GROUP-40: Downstairs does not play, and a next has switched Den's plug on and waits. The
 user stops Downstairs, pauses it or powers it off: nothing starts, also not when Den has started
-up. Den's plug stays on, and the server logs nothing above the debug level for it. A seek or a
-skip that waits is ended by a stop the same way and fails as called off; a skip that was called
-off does not add to a later one.
+up. Den's plug stays on, and the server logs nothing above the debug level for it. A play after
+that starts the track of the next from its beginning. A clear of the queue calls the next off as
+well: tracks added after it do not start by themselves. A seek or a skip that waits is ended by a
+stop the same way and fails as called off; a skip that was called off does not add to a later one.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse.
 - Proven by:
   - `test_group_power_on.py::test_a_stop_during_the_wait_of_a_next_starts_nothing`
+  - `test_group_power_on.py::test_a_clear_during_the_wait_of_a_next_starts_nothing`
   - `test_group_power_on.py::test_a_stop_during_the_wait_of_a_seek_ends_the_seek_and_starts_nothing`
 
 ### GROUP-43 · A start during the wait of a next takes the place of that next
@@ -2516,10 +2634,10 @@ on Downstairs itself. A
 user who may not use Downstairs is refused and leaves the next in place: it plays the second
 track once Den has started up.
 
-A speaker that is in no group waits for nobody, but a next still holds its track back for a
-second. Bedroom is paused on the first of two tracks and the user presses next and, within that
-second, play: the second track starts from its beginning, once, and Bedroom is not unpaused on
-the first.
+A speaker that is in no group waits for nobody, but a next soon after another one still holds its
+track back for a second (BUSY-16). Bedroom went to the second of its three tracks with a next and
+is paused on it. The user presses next again and, within that second, play: the third track starts
+from its beginning, once, and Bedroom is not unpaused on the second.
 
 - End-to-end: **possible with** a power control the lab can switch and can make refuse, for the
   live source a plugin that has one, and for the refusal a user limited to one player. The play
@@ -2749,6 +2867,103 @@ Kitchen and Office.
   its own app, and a client that sends an announcement.
 - Proven by:
   `test_announcements.py::test_a_universal_group_stops_for_an_announcement_to_its_only_member_that_plays`
+
+### GROUP-99 · Music that a member plays itself continues after an announcement to its idle group
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing, while Kitchen,
+Office or each of them plays its own music. An announcement to Downstairs stops that music, plays on
+both, and the music then continues where it was, also when the clip fails. A sleep timer stays set.
+A member that played nothing stays idle.
+
+- End-to-end: **possible with** two speakers that do not announce natively, and a client that sends
+  an announcement.
+- Proven by:
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_their_own_music_on_after_its_announcement`
+  - `test_announcements.py::test_the_members_of_an_idle_group_play_on_after_its_announcement_failed`
+
+### GROUP-100 · Members of an idle group stay grouped as they were after its announcement
+
+Downstairs, a sync group or a universal group of Kitchen and Office, plays nothing. Kitchen and
+Office were grouped by hand and play, or Office plays with Den, which is not in Downstairs. After an
+announcement to Downstairs they play on in the same group. Den plays all along: only Office leaves it
+for the clip.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_plays_on_with_the_player_it_was_grouped_with`
+
+### GROUP-101 · A member of an idle group returns to its own source after its announcement
+
+Office, a member of the idle group Downstairs, plays Spotify Connect or the TV that is connected to
+it. After an announcement to Downstairs, Spotify Connect plays on on Office, or Office is back on its
+TV input.
+
+- End-to-end: **possible with** a speaker that has an input and does not announce natively, a Spotify
+  account, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_group_returns_to_its_source_after_the_announcement`
+
+### GROUP-102 · A user without access to a member leaves its own music playing after an announcement
+
+A user has access to the idle group Downstairs, but not to its members Kitchen and Office. Kitchen
+plays its own music and Office plays with Den. After an announcement of that user to Downstairs,
+Kitchen plays on and Office is grouped with Den again.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a user with access to the group alone.
+- Proven by: `test_announcements.py::test_the_music_of_a_member_plays_on_after_an_announcement_of_a_user_without_access_to_it`
+
+### GROUP-103 · A member of two groups returns to the one that plays after an announcement to the other
+
+Office is a member of Downstairs, which plays nothing, and of Upstairs, a sync group that plays and
+is led by Den. Office leaves Upstairs for an announcement to Downstairs and joins it again after it.
+Upstairs plays all along, and takes no other command while Office leaves it or joins it.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_two_groups_returns_to_the_one_that_plays_after_the_announcement`
+
+### GROUP-104 · A member of an idle Google Cast group plays on after its announcement
+
+Everywhere, a Google Cast group of Kitchen and Office, is switched off, while Office plays its own
+music or Spotify Connect. An announcement to Everywhere switches it on, and it holds its members
+until it reports that it is off again. Office then plays on, and Everywhere stays off.
+
+- End-to-end: **possible with** two Google Cast speakers in a Cast group, a Spotify account, and a
+  client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_member_of_an_idle_cast_group_plays_on_after_its_announcement`
+
+### GROUP-105 · A group plays on as a whole after an announcement to an idle group of its members
+
+Kitchen and Office are the members of Downstairs, which plays nothing. They also play in Upstairs, a
+sync group or a universal group, alone or with Den. An announcement to Downstairs takes all members of
+Upstairs, or the one that leads it. Upstairs then plays on where it was, on all of its members. It
+also plays on when it is a universal group whose third member was stopped on the speaker itself.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by:
+  - `test_announcements.py::test_a_group_plays_on_as_a_whole_after_an_announcement_to_another_group_of_its_members`
+  - `test_announcements.py::test_a_group_plays_on_after_an_announcement_to_the_members_of_it_that_still_play`
+
+### GROUP-106 · Announcements to two groups that share a member play after each other
+
+Office is a member of Downstairs, with Kitchen, and of Upstairs, with Den. Upstairs plays, or Office
+plays its own music, or nothing plays. An announcement is sent to one of the groups, and at the same
+time or a second later to the other. Office plays both in full, one after the other, and what played
+before then plays on.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and an automation that announces to two groups.
+- Proven by: `test_announcements.py::test_announcements_to_two_groups_that_share_a_member_play_after_each_other`
+
+### GROUP-107 · A group stopped during an announcement to another group of its member stays stopped
+
+Upstairs, a group of Office and Den, plays. While an announcement plays on the idle group Downstairs,
+of which Office is a member too, Upstairs is stopped. It does not play on after the announcement.
+
+- End-to-end: **possible with** three speakers that group on their own protocol and do not announce
+  natively, and a client that sends an announcement.
+- Proven by: `test_announcements.py::test_a_group_that_is_stopped_during_the_clip_that_interrupts_it_stays_stopped`
 
 ## Multi-channel players in a group
 
@@ -3040,6 +3255,19 @@ Study's receiver gets that level and mute before the music starts.
   - `test_outputs.py::test_a_stopped_leader_takes_volume_on_its_own_protocol_while_it_keeps_its_group`
   - `test_outputs.py::test_a_member_plays_again_at_the_level_it_got_while_its_group_was_stopped`
 
+### VOLUME-10 · A live source on a group follows the group volume when one member changes
+
+Spotify Connect plays on a sync group of Kitchen at level 60 and Office at 50. Office is turned up
+to 80, by a command or on the speaker itself: the group volume becomes 80 and Spotify Connect is
+told so. Turned down to 40 instead, Office leaves the group volume at 60 and nothing is told. When
+the group is set to 30 and Office is slow to follow, the group is at 50 for a moment, but Spotify
+Connect is only told 30.
+
+- End-to-end: **possible with** a Spotify Connect session in the lab that syncs the app volume.
+- Proven by:
+  - `test_live_source_volume.py::test_a_live_source_is_told_the_group_volume_after_a_member_changed`
+  - `test_live_source_volume.py::test_a_live_source_is_not_told_a_level_in_between`
+
 ## A pause, a stop and the end of a queue
 
 A queue whose player plays its last item out is taken for ended 5 s later: it is parked on its
@@ -3287,6 +3515,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
 | comes on a speaker that is slow to start, and the pause timeout falls meanwhile | Clients see the player go from paused to playing, never idle in between, and the pause timeout no longer counts. |
 | is taken by the speaker, which never plays | The player is idle a pause timeout after the play. |
 | is followed by a pause before the speaker plays | The pause stops the speaker again: the player stays paused, and a play after that plays the track on from 5 s. |
+| comes while the speaker still fades the music out for the pause, as a Sendspin player does | The play waits until the fade has played out and the speaker stopped, then plays the track on from 5 s. |
 
 - End-to-end: **yes** for a play 5 s after the pause: the `elapsed_tracks_pause` check of the lab
   on its Sendspin player, which resumes 5 s after the pause; **possible with** a check of the lab
@@ -3297,6 +3526,7 @@ The Kitchen speaker is paused 5 s into a track of its queue and resumed: the use
   - `test_queue_paused_by_a_stop.py::test_a_resume_shortly_before_the_pause_timeout_plays_on`
   - `test_queue_paused_by_a_stop.py::test_a_resume_that_never_plays_leaves_its_player_idle`
   - `test_queue_paused_by_a_stop.py::test_a_pause_during_a_resume_stops_the_start_and_stays_paused`
+  - `test_queue_paused_by_a_stop.py::test_a_resume_during_the_fade_of_a_pause_waits_for_it_and_plays_on`
 
 ### PAUSE-18 · A queue paused on a player that can not pause keeps its position
 
@@ -3563,11 +3793,12 @@ queue and fails as there is nothing to move. Kitchen plays the music, and Office
 
 ### MOVE-3 · A step on a stopped player plays nowhere once its music moved away
 
-Den is stopped with two tracks. A Next on Den shows the second track and would play it after a
-second, but within that second Den's music moves to Kitchen. Kitchen holds the queue on the second
-track and stays stopped, and what the Kitchen speaker reports afterwards reaches its queue.
+Den, with three tracks, went to the second one with a Next and is stopped. Another Next soon after
+shows the third track and would play it after a second (BUSY-16), but within that second Den's
+music moves to Kitchen. Kitchen holds the queue on the third track and stays stopped, and what the
+Kitchen speaker reports afterwards reaches its queue.
 
-- End-to-end: **yes**. Send the move right behind the Next.
+- End-to-end: **yes**. Send the move right behind the second Next.
 - Proven by: `test_queue_move.py::test_a_step_on_a_stopped_player_does_not_play_on_the_player_its_queue_moved_to`
 
 ### MOVE-4 · What Autoplay still looked for on the target does not land on the source
@@ -3702,3 +3933,47 @@ music, and Bedroom keeps its own empty queue as its source.
 
 - End-to-end: **possible with** a user limited to one player of the lab.
 - Proven by: `tests/controllers/webserver/test_legacy_player_ids.py::test_queue_selected_as_source_by_a_legacy_id_needs_access_to_its_player`
+
+## Songs of a Music Quiz
+
+A Music Quiz plays its songs through the queue of the player it runs on. What a display shows must
+not give a song away.
+
+### QUIZ-1 · A song people have to guess is hidden on displays until its answer is shown
+
+A quiz without a name plays a song on Kitchen. The speaker and the clients get "Music Quiz" with
+the Music Assistant logo, without an artist or an album. The next song is queued behind it and goes
+to the speaker the same way. When the answer is shown, the player shows the title, artist, album
+and cover of the song, and the next one stays hidden.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz.
+- Proven by: `test_music_quiz_display.py::test_a_song_is_hidden_from_the_speaker_until_it_is_shown`
+
+### QUIZ-2 · The song of a Trivia answer shows what it is
+
+A Trivia question is answered and its song starts on Kitchen. It is part of the answer, so the
+speaker gets its own title and artist.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_song_of_a_trivia_reveal_is_shown`
+
+### QUIZ-3 · The music of a Trivia game plays on under the questions
+
+Kitchen plays its own music when a Trivia game of two questions starts on it. A random song opens
+the game, hidden, as a later question may be about it. The song of the first answer starts when the
+answer is shown and plays on under the second question, until the second answer brings its own song.
+After the last answer the music stops and Kitchen has the queue of before the game back.
+
+- End-to-end: **possible with** a game that is played through the API of the Music Quiz and an AI
+  engine for its questions.
+- Proven by: `test_music_quiz_display.py::test_the_music_of_a_trivia_game_plays_on_under_the_questions`
+
+### QUIZ-4 · A slow speaker holds up no Trivia question
+
+Kitchen takes long to start a song. The questions of a Trivia game open without waiting for it. The
+song of the first answer starts when the second question is open already, and plays under that one;
+the song that opened the game never plays. A reset of the game stops the music.
+
+- End-to-end: **no**: a run can not make a speaker start late at the right moment.
+- Proven by: `test_music_quiz_display.py::test_a_trivia_song_that_starts_late_plays_under_the_next_question`

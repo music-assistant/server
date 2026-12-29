@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -11,7 +12,7 @@ from xml.sax.saxutils import escape as xmlescape
 import aiohttp
 from music_assistant_models.enums import MediaType
 
-from music_assistant.constants import MASS_LOGO_ONLINE
+from music_assistant.constants import MAIN_ZONE, MASS_LOGO_ONLINE
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.helpers.player import served_duration
 
@@ -19,6 +20,22 @@ if TYPE_CHECKING:
     from music_assistant.models.player import PlayerMedia
 
 LOGGER = logging.getLogger(__name__)
+
+# RINCON_<MAC address><port>: port 01400 is the speaker itself, another port an extra
+# zone of the same chassis (such as the headphone zone of an Amp or soundbar)
+SONOS_UUID_PATTERN = re.compile(r"RINCON_[0-9A-F]{12}(?P<port>\d{5})", re.IGNORECASE)
+SONOS_MAIN_ZONE_PORT = "01400"
+
+
+def get_sonos_zone(sonos_uuid: str) -> str | None:
+    """
+    Return the zone of the Sonos chassis a Sonos UUID belongs to, None for another UUID.
+
+    :param sonos_uuid: The UUID of a Sonos player, or of its renderer without the "_MR" suffix.
+    """
+    if not (match := SONOS_UUID_PATTERN.fullmatch(sonos_uuid)):
+        return None
+    return MAIN_ZONE if match["port"] == SONOS_MAIN_ZONE_PORT else sonos_uuid
 
 
 # XML
@@ -194,20 +211,6 @@ def create_didl_metadata(
     # the same flag the stream itself answers with
     dlna_op = "01" if served_as_file else "00"
 
-    def escape_metadata(data: str) -> str:
-        """Escape didl metadata."""
-        data = xmlescape(data)
-        # Escape non-ascii to decimal code.
-        result = ""
-        for char in data:
-            unicode_code = ord(char)
-            if unicode_code < 128:
-                # ascii
-                result += char
-            else:
-                result += f"&#{unicode_code};"
-        return result
-
     ext = uri.split(".")[-1].split("?")[0]
     mime_type = get_mime_type(ext)
     image_url = media.image_url or MASS_LOGO_ONLINE
@@ -218,12 +221,12 @@ def create_didl_metadata(
         return (
             '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
             f'<item id="flowmode" parentID="0" restricted="1">'
-            f"<dc:title>{escape_metadata(title)}</dc:title>"
-            f"<upnp:albumArtURI>{escape_metadata(image_url)}</upnp:albumArtURI>"
-            f"<dc:queueItemId>{escape_metadata(uri)}</dc:queueItemId>"
+            f"<dc:title>{xmlescape(title)}</dc:title>"
+            f"<upnp:albumArtURI>{xmlescape(image_url)}</upnp:albumArtURI>"
+            f"<dc:queueItemId>{xmlescape(uri)}</dc:queueItemId>"
             f"<dc:description>Music Assistant</dc:description>"
             "<upnp:class>object.item.audioItem.audioBroadcast</upnp:class>"
-            f'<res protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{escape_metadata(uri)}</res>'
+            f'<res protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000">{xmlescape(uri)}</res>'
             "</item>"
             "</DIDL-Lite>"
         )
@@ -245,15 +248,15 @@ def create_didl_metadata(
     return (
         '<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/">'
         f'<item id="{media.queue_item_id or xmlescape(uri)}" restricted="true" parentID="{media.source_id or ""}">'
-        f"<dc:title>{escape_metadata(media.title or uri)}</dc:title>"
-        f"<dc:creator>{escape_metadata(media.artist or '')}</dc:creator>"
-        f"<upnp:album>{escape_metadata(media.album or '')}</upnp:album>"
-        f"<upnp:artist>{escape_metadata(media.artist or '')}</upnp:artist>"
-        f"<dc:queueItemId>{escape_metadata(media.queue_item_id)}</dc:queueItemId>"
+        f"<dc:title>{xmlescape(media.title or uri)}</dc:title>"
+        f"<dc:creator>{xmlescape(media.artist or '')}</dc:creator>"
+        f"<upnp:album>{xmlescape(media.album or '')}</upnp:album>"
+        f"<upnp:artist>{xmlescape(media.artist or '')}</upnp:artist>"
+        f"<dc:queueItemId>{xmlescape(media.queue_item_id)}</dc:queueItemId>"
         f"<dc:description>Music Assistant</dc:description>"
-        f"<upnp:albumArtURI>{escape_metadata(image_url)}</upnp:albumArtURI>"
+        f"<upnp:albumArtURI>{xmlescape(image_url)}</upnp:albumArtURI>"
         "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
-        f'<res duration="{duration_str}" protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000">{escape_metadata(uri)}</res>'
+        f'<res duration="{duration_str}" protocolInfo="http-get:*:{mime_type}:DLNA.ORG_OP={dlna_op};DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01500000000000000000000000000000">{xmlescape(uri)}</res>'
         '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">RINCON_AssociatedZPUDN</desc>'
         "</item>"
         "</DIDL-Lite>"
@@ -288,7 +291,6 @@ class AVTransport:
     client: aiohttp.ClientSession
     ctrl_url: str
     user_agent: str
-    encoding: str = "utf-8"
 
     async def play(self) -> None:
         """Play."""
@@ -344,16 +346,14 @@ class AVTransport:
             "User-Agent": self.user_agent,
         }
         # commands skip the body, a renderer can hold it back until it fetched the stream
-        async with self.client.post(
-            self.ctrl_url, headers=headers, data=xml.encode(self.encoding)
-        ) as response:
+        async with self.client.post(self.ctrl_url, headers=headers, data=xml.encode()) as response:
             if response.status < 400:
                 if not read_body:
                     return None
-                return (await response.read()).decode(self.encoding, errors="replace")
+                return (await response.read()).decode(errors="replace")
             body_excerpt = ""
             with suppress(aiohttp.ClientError):
-                body_excerpt = (await response.read())[:300].decode(self.encoding, errors="replace")
+                body_excerpt = (await response.read())[:300].decode(errors="replace")
         LOGGER.warning(
             "AVT %s failed: status=%s url=%s body=%s",
             op_name,

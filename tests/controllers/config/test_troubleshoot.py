@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncGenerator
 from types import MethodType
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import Scope, User, UserRole
@@ -804,6 +804,38 @@ async def test_describe_answered_when_asked_again(
 
     assert step.step_id == "ai_answer"
     assert _translation_params(step, CONF_AI_ANSWER)[1] == "Lower the delay."
+
+
+async def test_describe_reaches_a_failed_engine_when_asked_again(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asking again right after an error of the engine calls the engine again."""
+    ai_query = use_ai_engine(mass, monkeypatch, AI_REPLY)
+    ai_query.side_effect = [RuntimeError("model overloaded"), AI_REPLY]
+    _add_provider(mass)
+    step = await _describe_at_provider(mass)
+    assert step.step_id == "ai_failed"
+    ai_query.assert_awaited_once()
+
+    step = await _submit(mass, step, {CONF_AI_ACTION: "retry"})
+
+    assert step.step_id == "ai_answer"
+    assert ai_query.await_count == 2
+
+
+async def test_describe_asks_the_engine_as_a_person_who_waits(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine of the note is asked, with the deadline of the flow and not in the background."""
+    use_ai_engine(mass, monkeypatch, AI_REPLY)
+    engine = await troubleshoot_ai.get_ai_engine(mass)
+    query = AsyncMock(return_value=AI_REPLY)
+    monkeypatch.setattr(mass.ai, "query_text_engine", query)
+    _add_provider(mass)
+
+    await _describe_at_provider(mass)
+
+    query.assert_awaited_once_with(ANY, timeout=150, engine=engine)
 
 
 async def test_describe_ends_when_the_answer_helps(

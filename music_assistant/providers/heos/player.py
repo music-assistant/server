@@ -28,7 +28,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.models.player import PlayerMedia
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 from music_assistant.providers.heos.helpers import media_uri_from_now_playing_media
 
 from .constants import (
@@ -85,9 +85,10 @@ class HeosPlayer(PlayerProtocol):
         return self._device.now_playing_media.source_id != const.MUSIC_SOURCE_LOCAL_MUSIC
 
     @property
-    def requires_zero_wav_data_size(self) -> bool:
-        """HEOS stops near 2 GiB when the WAV data chunk declares 0xFFFFFFFF."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of HEOS in how it wants its audio delivered."""
+        # HEOS stops near 2 GiB when the WAV data chunk declares 0xFFFFFFFF
+        return {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE}
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:

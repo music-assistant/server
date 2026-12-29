@@ -24,6 +24,7 @@ from music_assistant.controllers.players.grouping_plan import (
     GroupChange,
     GroupingSnapshot,
 )
+from music_assistant.controllers.players.power import PowerMixin
 from tests.controllers.players.test_grouping_plan import (
     PLAYING,
     PLAYS,
@@ -36,6 +37,7 @@ from tests.controllers.players.test_grouping_plan import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 PAUSED = PlaybackState.PAUSED
 
@@ -101,6 +103,7 @@ class _Devices:
         self.protocol_objects: dict[str, _Protocol] = {}
         self.player_objects: dict[str, _Player] = {}
         self.read_error: Exception | None = None
+        self.resumes_continuing: list[bool] = []
 
     def get_protocol(self, protocol_id: str) -> _Protocol | None:
         """Return the protocol object of an id in the world."""
@@ -148,7 +151,12 @@ class _Devices:
         await self.call("set_output", player.player_id, output_id)
         self.set_output(player.player_id, output_id)
 
+    def without_member_power_on(self) -> AbstractContextManager[None]:
+        """Run the code inside as playback the server continues, as the controller does."""
+        return PowerMixin.without_member_power_on(self)  # type: ignore[arg-type]
+
     async def cmd_resume(self, player_id: str) -> None:
+        self.resumes_continuing.append(PowerMixin.continues_playback(self))  # type: ignore[arg-type]
         await self.call("resume", player_id)
 
     async def _handle_set_members(self, player: _Player, **lists: Any) -> None:
@@ -316,6 +324,8 @@ async def test_a_playing_switch_stops_the_old_protocol_resumes_and_regroups() ->
         ("resume", "l"),
         ("member_change", "l", {"player_ids_to_add": ["x"]}),
     ]
+    # the resume is playback the server continues, so it takes no other player's stream
+    assert devices.resumes_continuing == [True]
     devices.logger.log.assert_any_call(
         20,
         "Handing the output of %s over to the %s protocol%s",

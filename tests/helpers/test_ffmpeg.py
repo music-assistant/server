@@ -641,6 +641,24 @@ def test_get_ffmpeg_args_encoded_output_declares_channels(
     assert _output_args(args) == ["-ac", "2", "-channel_layout", "stereo", *encoder_args, "-"]
 
 
+def test_dolby_digital_plus_output_carries_its_bit_rate_and_dialogue_level() -> None:
+    """A 5.1 stream in Dolby Digital Plus is marked with a dialogue level of -20 dB."""
+    input_format = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=48000, bit_depth=32, channels=6
+    )
+    output_format = AudioFormat(
+        content_type=ContentType.MP4,
+        codec_type=ContentType.EAC3,
+        sample_rate=48000,
+        bit_depth=16,
+        channels=6,
+    )
+
+    args = _output_args(get_ffmpeg_args(input_format, output_format, []))
+
+    assert args[args.index("-c:a") :][:6] == ["-c:a", "eac3", "-b:a", "1024k", "-dialnorm", "-20"]
+
+
 def test_get_ffmpeg_args_single_channel_output_declares_mono() -> None:
     """A one channel target is declared as mono rather than stereo."""
     fmt = AudioFormat(
@@ -1091,6 +1109,41 @@ async def test_ffmpeg_stream_writes_plain_wave_header(
     # format tag 1 (PCM): players such as Sonos refuse WAVE_FORMAT_EXTENSIBLE (0xFFFE)
     assert int.from_bytes(data[20:22], "little") == 1
     assert len(data) - len(header) == frames * 2 * bit_depth // 8
+
+
+@pytest.mark.parametrize("bit_depth", [16, 24])
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_ffmpeg_stream_declares_a_known_wave_size(
+    bit_depth: int, zero_wav_data_size: bool
+) -> None:
+    """A WAV stream of a known size declares it, whatever an unknown size is declared as."""
+    output_format = AudioFormat(
+        content_type=ContentType.WAV, sample_rate=44100, bit_depth=bit_depth, channels=2
+    )
+
+    async def audio_input() -> AsyncGenerator[bytes]:
+        yield b"\x01\x02\x03\x04" * 4410
+
+    data = b"".join(
+        await _collect_chunks(
+            get_ffmpeg_stream(
+                audio_input=audio_input(),
+                input_format=AudioFormat(
+                    content_type=ContentType.PCM_S16LE,
+                    sample_rate=44100,
+                    bit_depth=16,
+                    channels=2,
+                ),
+                output_format=output_format,
+                zero_wav_data_size=zero_wav_data_size,
+                wav_data_size=1_000_000,
+            )
+        )
+    )
+
+    assert int.from_bytes(data[4:8], "little") == 1_000_036
+    assert data[36:40] == b"data"
+    assert int.from_bytes(data[40:44], "little") == 1_000_000
 
 
 def _limit_error() -> ProviderStreamLimitError:
@@ -2367,8 +2420,27 @@ def _probe_output(**stream: object) -> bytes:
             {"codec_name": "aac", "sample_fmt": "fltp", "sample_rate": "48000", "channels": 1},
             FFMpegStreamInfo(codec=ContentType.AAC, sample_rate=48000, channels=1),
         ),
+        (
+            {
+                "codec_name": "eac3",
+                "profile": "Dolby Digital Plus + Dolby Atmos",
+                "sample_fmt": "fltp",
+                "sample_rate": "48000",
+                "channels": 6,
+                "bit_rate": "768000",
+                "duration": "254.240000",
+            },
+            FFMpegStreamInfo(
+                codec=ContentType.EAC3,
+                sample_rate=48000,
+                bit_rate=768,
+                channels=6,
+                profile="Dolby Digital Plus + Dolby Atmos",
+                duration=254.24,
+            ),
+        ),
     ],
-    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy"],
+    ids=["flac-24-48", "alac-16-44", "alac-from-sample-fmt", "aac-lossy", "eac3-atmos"],
 )
 def test_parse_ffprobe_stream_info(stream: dict[str, object], expected: FFMpegStreamInfo) -> None:
     """The raw sample depth wins; the sample format only counts for lossless codecs."""
@@ -2552,3 +2624,37 @@ async def test_log_reader_notes_a_duration_that_ffmpeg_only_estimated(estimated:
 
     assert ffmpeg.parsed_duration == 3540
     assert ffmpeg.duration_estimated is estimated
+
+
+async def test_probe_audio_stream_asks_for_the_variant_and_the_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dolby Atmos is told apart by its profile, and a raw stream has the length of its file."""
+    output = {
+        "streams": [{"codec_name": "eac3", "profile": "Dolby Digital Plus + Dolby Atmos"}],
+        "format": {"duration": "254.24"},
+    }
+    proc = _FakeProbeProcess(json.dumps(output).encode())
+    monkeypatch.setattr("music_assistant.helpers.ffmpeg.AsyncProcess", proc)
+
+    info = await probe_audio_stream("/music/atmos.ec3")
+
+    entries = proc.args[proc.args.index("-show_entries") + 1]
+    assert "profile" in entries
+    assert entries.endswith(":format=duration")
+    assert info is not None
+    assert (info.profile, info.duration) == ("Dolby Digital Plus + Dolby Atmos", 254.24)
+
+
+def test_mp4_without_a_codec_is_a_copy_of_the_source() -> None:
+    """The compressed frames are copied: no encoder, and no filter that needs decoded audio."""
+    copied = AudioFormat(content_type=ContentType.MP4, sample_rate=48000, channels=6)
+
+    args = get_ffmpeg_args(copied, copied, [])
+
+    assert args[args.index("-c:a") + 1] == "copy"
+    assert args[args.index("-map") + 1] == "0:a:0"
+    assert "-af" not in args
+    assert "-filter_complex" not in args
+    assert "-ac" not in args
+    assert "-ar" not in args

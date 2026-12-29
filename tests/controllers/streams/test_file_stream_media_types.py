@@ -63,8 +63,6 @@ async def _item(media_type: MediaType, *, seek_position: int = 0) -> SingleItemR
     item = SingleItemRig(
         make_tone(12), duration=12, media_type=media_type, seek_position=seek_position
     )
-    # a stream without a length gets none made up for this player
-    item.player.requires_content_length = False
     await item.decode()
     return item
 
@@ -156,7 +154,6 @@ async def test_what_stays_a_stream_without_a_length(media_type: MediaType, chang
 async def test_an_audiobook_whose_wav_file_would_pass_4_gib_stays_a_stream() -> None:
     """A WAV header cannot hold more than 4 GiB, so a longer book has no file in WAV."""
     book = SingleItemRig(b"", duration=LONG_BOOK_SECONDS, media_type=MediaType.AUDIOBOOK)
-    book.player.requires_content_length = False
 
     resp, _ = await book.fetch(method="HEAD")
 
@@ -306,7 +303,6 @@ async def test_the_wait_ends_once_the_source_told_its_length() -> None:
 async def test_an_episode_stays_a_stream_when_its_source_takes_too_long() -> None:
     """The wait is short, and what the request then got stands while the episode plays."""
     episode = SingleItemRig(make_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
-    episode.player.requires_content_length = False
     episode.ctrl.audio.get_queue_item_stream.side_effect = None
     episode.ctrl.audio.get_queue_item_stream.return_value = no_audio()
     in_time = asyncio.Event()
@@ -382,7 +378,6 @@ async def test_a_fetch_of_an_item_whose_source_is_open_is_answered_at_once(
 async def test_a_fetch_of_an_episode_whose_source_has_no_length_to_tell_does_not_wait() -> None:
     """A source that is open and told no length keeps its episode a stream, at once."""
     episode = SingleItemRig(make_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
-    episode.player.requires_content_length = False
     episode.ctrl.audio.get_queue_item_stream.side_effect = None
     episode.ctrl.audio.get_queue_item_stream.return_value = no_audio()
     await episode.decode(finished=False)
@@ -496,7 +491,6 @@ async def test_a_request_in_a_format_its_file_cannot_hold_gets_the_stream() -> N
     book = SingleItemRig(
         b"", duration=6 * 3600, media_type=MediaType.AUDIOBOOK, output_format=sent_in
     )
-    book.player.requires_content_length = False
     # six hours fit in a WAV file at 44.1 kHz in 16 bit, the format that was expected
     book.ctrl.audio.item_output_format.return_value = WAV_16
     book.ctrl.audio.get_queue_item_stream.side_effect = None
@@ -513,7 +507,6 @@ async def test_a_request_in_a_format_its_file_cannot_hold_gets_the_stream() -> N
 async def test_a_probe_does_not_settle_how_an_item_goes_out() -> None:
     """A player that only asks about an episode before its source is open still gets its file."""
     episode = SingleItemRig(make_tone(12), duration=12, media_type=MediaType.PODCAST_EPISODE)
-    episode.player.requires_content_length = False
     probe, _ = await episode.fetch(method="HEAD")
 
     await episode.decode()

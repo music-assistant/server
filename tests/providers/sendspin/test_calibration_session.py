@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.player import OutputProtocol
 
+from music_assistant.controllers.players.power import PowerMixin
 from music_assistant.providers.sendspin.calibration_session import (
     CalibrationSession,
     CalibrationSessionState,
@@ -231,7 +233,7 @@ async def test_a_volume_silenced_player_stays_tracked_when_its_state_lags() -> N
 
     await session.solo("a")
     await session.solo("b")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
     await session.solo("a")
 
     assert ("b", 0) in _volume_calls(mass)
@@ -428,6 +430,31 @@ async def test_stop_restarts_a_group_that_cannot_take_members_back() -> None:
 
     mass.players.cmd_set_members.assert_not_awaited()
     mass.players.cmd_play.assert_awaited_once_with("group")
+
+
+@pytest.mark.parametrize("resumed", ["group", "player"])
+async def test_the_restore_resumes_as_playback_the_server_continues(resumed: str) -> None:
+    """The resume stops no other player to take over the stream of a one-stream account."""
+    if resumed == "group":
+        mass = _make_mass(
+            _make_player("a", active_group="group", playback_state=PlaybackState.PLAYING),
+            _make_player("group", supported_features=set(), type=PlayerType.GROUP),
+        )
+        resume = mass.players.cmd_play
+    else:
+        mass = _make_mass(
+            _make_player("a", playback_state=PlaybackState.PLAYING, active_source="a_queue")
+        )
+        resume = mass.players.cmd_resume
+    mass.players.without_member_power_on = partial(PowerMixin.without_member_power_on, mass.players)
+    mass.players.continues_playback = partial(PowerMixin.continues_playback, mass.players)
+    continued: list[bool] = []
+    resume.side_effect = lambda *_args: continued.append(mass.players.continues_playback())
+    session = await _start(mass, ["a"], force=True)
+
+    await session.stop()
+
+    assert continued == [True]
 
 
 async def test_stop_powers_a_player_back_off() -> None:
@@ -967,7 +994,7 @@ async def test_a_volume_silenced_member_whose_client_disconnected_is_named() -> 
     )
     session = await _start(mass, ["a", "b"], logger=logger)
     _sendspin(mass).disconnected.add("a")
-    mass.players.cmd_volume_set.reset_mock()
+    mass.players.set_volume_instantly.reset_mock()
 
     await session.stop()
 
@@ -1572,7 +1599,7 @@ def _make_mass(
     mass.players.get_player = MagicMock(side_effect=lambda player_id, *_: registry.get(player_id))
     mass.players.all_players = MagicMock(return_value=list(players))
     mass.players.cmd_volume_mute = AsyncMock(side_effect=_mute)
-    mass.players.cmd_volume_set = AsyncMock(side_effect=_set_volume)
+    mass.players.set_volume_instantly = AsyncMock(side_effect=_set_volume)
     mass.players.cmd_set_members = AsyncMock()
     mass.players.cmd_power = AsyncMock()
     mass.players.cmd_play = AsyncMock()
@@ -1656,8 +1683,10 @@ def _mute_calls(mass: MagicMock) -> list[tuple[str, bool]]:
 
 
 def _volume_calls(mass: MagicMock) -> list[tuple[str, int]]:
-    """Return every (player_id, volume_level) pair passed to cmd_volume_set."""
-    return [(call.args[0], call.args[1]) for call in mass.players.cmd_volume_set.await_args_list]
+    """Return every (player_id, volume_level) pair passed to set_volume_instantly."""
+    return [
+        (call.args[0], call.args[1]) for call in mass.players.set_volume_instantly.await_args_list
+    ]
 
 
 def _mute_command_targets(mass: MagicMock) -> set[str]:

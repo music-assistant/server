@@ -1033,7 +1033,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # played yet still plays its item
         if option not in (QueueOption.ADD, QueueOption.NEXT, QueueOption.REPLACE_NEXT):
             # cancel any pending play_index calls for this queue to prevent conflicts
-            self.mass.cancel_timer(f"queue_play_index_{queue_id}")
+            self._drop_step(queue_id)
             self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")

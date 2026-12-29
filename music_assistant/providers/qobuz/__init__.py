@@ -185,6 +185,11 @@ class QobuzProvider(MusicProvider):
     # This ensures a single rate limit even if multiple Qobuz accounts are configured.
     throttler = ThrottlerManager(rate_limit=2, period=1)
 
+    @property
+    def library_tracks_are_likes(self) -> bool:
+        """Return True: the library tracks of a Qobuz account are its favorite tracks."""
+        return True
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
         return (

@@ -11,10 +11,11 @@ from uuid import uuid4
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ChannelLayout, ContentType, MediaType, PlayerType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import (
+    MULTI_CHANNEL_LAYOUTS,
     STEREO_SOURCES_ALL_SPEAKERS,
     STEREO_SOURCES_FRONT_SPEAKERS,
     STEREO_SOURCES_UPMIX,
@@ -22,7 +23,12 @@ from music_assistant.constants import (
 from music_assistant.controllers.streams.audio import LiveDspAnswer, StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo, resample_pcm_audio
-from music_assistant.helpers.ffmpeg import get_ffmpeg_stereo_source_filter, get_ffmpeg_stream
+from music_assistant.helpers.ffmpeg import (
+    get_ffmpeg_stereo_source_filter,
+    get_ffmpeg_stream,
+    get_fold_scale,
+    get_stereo_mix_offset,
+)
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
@@ -182,6 +188,20 @@ def _source_chunk(item_id: str, index: int, channels: int) -> bytes:
     return samples.astype("<f4").tobytes()
 
 
+def _front_chunk(item_id: str, index: int, channels: int) -> bytes:
+    """Return a chunk of an item with a signal on its front pair only."""
+    seed = sum(item_id.encode()) * 1000 + index
+    frames = np.zeros((_CHUNK_FRAMES, channels), dtype="<f4")
+    frames[:, :2] = np.random.default_rng(seed).uniform(-0.1, 0.1, (_CHUNK_FRAMES, 2))
+    return frames.tobytes()
+
+
+def _layout_owner(channels: int | None) -> SimpleNamespace:
+    """Return what a session reads of a player that plays 5.1 or 7.1, or stereo for None."""
+    layout = ChannelLayout(MULTI_CHANNEL_LAYOUTS[channels]) if channels is not None else None
+    return SimpleNamespace(type=PlayerType.PLAYER, speaker_layout=lambda **_: layout)
+
+
 class _LayoutSession:
     """A session that plays items of given channel counts to members with given layouts."""
 
@@ -222,9 +242,12 @@ class _LayoutSession:
         monkeypatch.setattr(playback, "_START_QUEUE_US", start_queue_us)
         monkeypatch.setattr(SendspinPlaybackSession, "_wait_for_buffer_drain", AsyncMock())
         monkeypatch.setattr(session, "_member_layout", layouts.get)
+        player.layout_owners = lambda: [_layout_owner(count) for count in layouts.values()]
         # what the player answers the streams controller for these layouts
         player.pull_channel_count = lambda source_channels: playback.pull_channel_count(
-            set(layouts.values()), player.flow_mode, source_channels
+            {owner.speaker_layout() for owner in player.layout_owners()},
+            player.flow_mode,
+            source_channels,
         )
         session._members.update(layouts.keys() - {LEADER_ID})
         audio = player.mass.streams.audio
@@ -360,7 +383,7 @@ async def test_a_multi_channel_source_is_pulled_in_its_layout_and_sent_as_its_st
     source = rig.source("item-1", pulled)
     assert rig.sent() == fold_pcm_to_stereo(source, _pcm(pulled))
     assert rig.sent_channels() == {2}
-    assert b"".join(chunk.pulled or b"" for chunk in rig.history) == source
+    assert b"".join(chunk.pulled.pcm for chunk in rig.history if chunk.pulled) == source
     assert {chunk.pull_channels for chunk in rig.history} == {pulled}
 
 
@@ -538,7 +561,7 @@ async def test_the_audio_of_the_start_queue_keeps_its_layout(
     first = rig.history[0]
     assert first.duration_us == 2 * _CHUNK_DURATION_US
     assert first.pulled is not None
-    assert first.pcm == fold_pcm_to_stereo(first.pulled, _pcm(6))
+    assert first.pcm == fold_pcm_to_stereo(first.pulled.pcm, _pcm(6))
 
 
 @pytest.mark.parametrize("items", [{"item-1": 2, "item-2": 6}, {"item-1": 8, "item-2": 2}])
@@ -852,6 +875,61 @@ async def test_every_member_is_sent_audio_in_its_own_channel_count(
     np.testing.assert_allclose(
         six[2 * item_frames : 3 * item_frames], _frames(mixed_down, 6), atol=1e-6
     )
+
+
+@pytest.mark.parametrize("source_channels", [6, 8])
+async def test_every_member_plays_a_normalized_item_as_loud_as_its_stereo_mix(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int
+) -> None:
+    """The front pair of a 5.1 or 7.1 item is as loud on a 5.1, a 7.1 and a stereo member."""
+    monkeypatch.setitem(globals(), "_source_chunk", _front_chunk)
+    rig = _LayoutSession(
+        monkeypatch, {"item-1": source_channels}, {LEADER_ID: None, "six": 6, "eight": 8}
+    )
+    rig.player.mass.streams.audio.pulled_level_offset.return_value = get_stereo_mix_offset(
+        source_channels
+    )
+
+    await rig.play()
+
+    stereo = _frames(rig.sent(), 2)
+    assert np.abs(stereo).max() > 0.03
+    for player_id, layout in (("six", 6), ("eight", 8)):
+        played = _frames(rig.sent(rig.channel_of(player_id)), layout)
+        # the offset is known to a hundredth of a dB
+        np.testing.assert_allclose(played[:, :2], stereo, rtol=2e-3, atol=1e-6)
+
+
+@pytest.mark.parametrize("source_channels", [6, 8])
+async def test_the_level_of_the_pulled_audio_changes_on_the_first_frame_of_an_item(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int
+) -> None:
+    """An item without an offset after one with an offset is played as it is pulled."""
+    items = {"item-1": source_channels, "item-2": source_channels}
+    rig = _LayoutSession(monkeypatch, items, {LEADER_ID: None, MEMBER_ID: 6})
+    offset = get_stereo_mix_offset(source_channels)
+    rig.player.mass.streams.audio.pulled_level_offset.side_effect = [offset, None]
+
+    await rig.play()
+
+    played = _frames(rig.sent(rig.channel_of(MEMBER_ID)), 6)
+    # what the member plays of each item without an offset
+    first, second = [
+        _frames(
+            b"".join(
+                [
+                    chunk
+                    async for chunk in resample_pcm_audio(
+                        rig.source(item_id, source_channels), _pcm(source_channels), _pcm(6)
+                    )
+                ]
+            ),
+            6,
+        )
+        for item_id in items
+    ]
+    scale = 10 ** (offset / 20) / get_fold_scale(source_channels, 6)
+    np.testing.assert_allclose(played, np.concatenate([first * scale, second]), atol=1e-6)
 
 
 @pytest.mark.parametrize(

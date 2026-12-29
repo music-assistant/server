@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -216,26 +215,14 @@ async def test_device_volume_updates_volume(
     player.update_volume_from_device.assert_called_once_with(50, -15.0)
 
 
-async def test_device_volume_mute_threshold_mutes(
+async def test_device_volume_reports_a_mute(
     airplay_provider: AirPlayProvider, mock_mass: MagicMock
 ) -> None:
-    """dmcp.device-volume at/below the mute threshold mutes the player and sends VOLUME=0."""
+    """dmcp.device-volume of a muted device reaches the player with its dB value."""
     player = make_player(mock_mass)
     raw = build_dacp_request("/ctrl-int/1/setproperty?dmcp.device-volume=-144.000000")
     await replay(airplay_provider, raw)
-    assert player._attr_volume_muted is True
-    player.stream.send_cli_command.assert_called_once_with("VOLUME=0")
-
-
-async def test_device_volume_mute_reaches_the_sendspin_bridge(
-    airplay_provider: AirPlayProvider, mock_mass: MagicMock
-) -> None:
-    """A mute the device reports reaches the bridge of its AirPlay protocol."""
-    player = make_player(mock_mass)
-    raw = build_dacp_request("/ctrl-int/1/setproperty?dmcp.device-volume=-144.000000")
-    await replay(airplay_provider, raw)
-    sync_volume = cast("MagicMock", airplay_provider.bridge_manager).sync_volume
-    sync_volume.assert_called_once_with(player.protocol_id)
+    player.update_volume_from_device.assert_called_once_with(0, -144.0)
 
 
 async def test_device_volume_ignored_for_apple_device(
@@ -346,6 +333,30 @@ async def test_denon_transient_prevent_playback_pair_keeps_stream(
     player.stream.stop.assert_not_called()
     mock_mass.players.cmd_ungroup.assert_not_called()
     assert player.stream.prevent_playback is False
+
+
+async def test_group_member_that_returns_from_an_outage_keeps_its_stream(
+    airplay_provider: AirPlayProvider, mock_mass: MagicMock
+) -> None:
+    """
+    A prevent-playback=1/=0 pair between connecting and starting leaves a member in its group.
+
+    A Sonos Port sends it when it still holds the session it lost the network on. The same
+    message counts from the moment the member plays.
+    """
+    player = make_player(mock_mass, synced_to="parent", stream_started=False)
+
+    await replay(airplay_provider, build_dacp_request(_PREVENT_1))
+    await replay(airplay_provider, build_dacp_request(_PREVENT_0))
+
+    mock_mass.players.cmd_ungroup.assert_not_called()
+    assert player.stream.prevent_playback is False
+
+    player.stream.started = True
+    await replay(airplay_provider, build_dacp_request(_PREVENT_1))
+
+    mock_mass.players.cmd_ungroup.assert_called_once_with(player.player.player_id)
+    assert player.stream.prevent_playback is True
 
 
 async def test_empty_request_returns_early(

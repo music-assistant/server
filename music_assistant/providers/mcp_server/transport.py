@@ -76,7 +76,11 @@ class MCPTransport:
                 None, INVALID_REQUEST, f"Unsupported protocol version {protocol_version}", 400
             )
         set_request_priority(RequestPriority.NORMAL)
-        body = await request.read()
+        try:
+            body = await request.read()
+        except ConnectionError:
+            # the client went away before its request was complete, nobody is left to answer
+            return web.Response(status=400)
         if LOGGER.isEnabledFor(VERBOSE_LOG_LEVEL):
             LOGGER.log(VERBOSE_LOG_LEVEL, "Received on MCP: %s", redact_json_secrets(body))
         try:

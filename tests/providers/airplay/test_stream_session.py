@@ -10,7 +10,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import AudioError, PlayerCommandFailed
 
 from music_assistant.helpers.timeline_clock import TimelineClock
@@ -40,6 +40,7 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
+from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 
 PCM_SAMPLE_SIZE = 176400  # 44.1kHz / 16-bit / 2ch
@@ -788,6 +789,41 @@ def test_warm_replace_supports_every_streaming_protocol(
     session.sync_clients = players
 
     assert session.can_replace(players, session.pcm_format)
+
+
+def test_a_changed_codec_takes_the_cold_path() -> None:
+    """A session is not replaced warm once a member plays in another codec than it was started in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
+    player.stream_codec = ContentType.ALAC
+    stream = AirPlayStream(player)
+    stream._cli_proc = MagicMock(closed=False, stdin_closed=False)
+    stream._connected.set()
+    player.stream = stream
+    assert session.can_replace([player], session.pcm_format)
+
+    player.stream_codec = ContentType.AAC
+
+    assert not session.can_replace([player], session.pcm_format)
+
+
+@pytest.mark.parametrize(("codec", "bit_rate"), [(ContentType.ALAC, None), (ContentType.AAC, 256)])
+def test_the_output_plan_names_the_codec_that_is_sent(
+    codec: ContentType, bit_rate: int | None
+) -> None:
+    """The playback details of a member show the codec its stream goes out in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    stream = MagicMock(output_codec=codec, pcm_format=AIRPLAY_PCM_FORMAT)
+
+    session.publish_output_plan(player, stream, session.media)
+
+    get_plan = cast("MagicMock", session.mass.streams.audio.get_player_output_plan)
+    output_format = get_plan.call_args.kwargs["output_format"]
+    assert (output_format.content_type, output_format.bit_rate) == (codec, bit_rate)
+    assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+    assert get_plan.call_args.kwargs["handoff_format"] == AIRPLAY_PCM_FORMAT
 
 
 @pytest.mark.asyncio
@@ -3038,6 +3074,38 @@ async def test_stop_cancels_a_pending_stall_check() -> None:
     await session.stop()
 
     mass.cancel_timer.assert_any_call(session._shift_check_task_id)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_is_cancelled_ends_its_caller_and_stops_every_member() -> None:
+    """A pause can cancel a cold start while the session it replaces still winds down."""
+    session = _make_group_session(0.0, 0.0)
+    clients: list[Any] = list(session.sync_clients)
+    for client in clients:
+        client.stream.session = session
+        client.stream.stop = AsyncMock()
+    winding_down = asyncio.Event()
+
+    async def _old_audio() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            winding_down.set()
+            await asyncio.sleep(0.01)
+
+    session._audio_source_task = asyncio.create_task(_old_audio())
+    # let it reach its wait, so the cancellation lands inside its try
+    await asyncio.sleep(0)
+
+    stop = asyncio.create_task(session.stop())
+    await winding_down.wait()
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+
+    assert not session.sync_clients
+    for client in clients:
+        client.stream.stop.assert_awaited()
 
 
 @pytest.mark.asyncio

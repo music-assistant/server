@@ -13,16 +13,16 @@ import pytest
 from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from aiosendspin.server.push_stream import MAIN_CHANNEL
 from music_assistant_models.dsp import DSPConfig
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.helpers.announcements import ANNOUNCEMENT_DUCK_LEAD_S
+from music_assistant.helpers.live_timeline import MAX_DEVIATION_US
 from music_assistant.helpers.live_timing import LiveTiming
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sendspin.announce_overlay import AnnouncementOverlay
-from music_assistant.providers.sendspin.live_timeline import MAX_DEVIATION_US
 from music_assistant.providers.sendspin.playback import (
     _START_LOG_COMMITS,
     SendspinPlaybackSession,
@@ -42,7 +42,9 @@ _SAMPLE_RATE = 48_000
 _FRAME_SIZE = 4 * 2
 _CHUNK_FRAMES = 4800  # one 100 ms producer slice
 _CHUNK = b"\x00" * (_CHUNK_FRAMES * _FRAME_SIZE)
-_PCM_FORMAT = AudioFormat(sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2)
+_PCM_FORMAT = AudioFormat(
+    content_type=ContentType.PCM_F32LE, sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2
+)
 _SENDSPIN_PCM_FORMAT = SendspinAudioFormat(
     sample_rate=_SAMPLE_RATE, bit_depth=32, channels=2, sample_type="float"
 )
@@ -163,6 +165,7 @@ async def _play(
     media_type: MediaType = MediaType.AUDIO_SOURCE,
     push_stream: _FakePushStream | None = None,
     clients: list[MagicMock] | None = None,
+    pull_channels: int = 2,
 ) -> tuple[_FakePushStream, MagicMock]:
     """
     Run one playback session of a live source that provides the given timing.
@@ -171,6 +174,7 @@ async def _play(
     :param media_type: Media type the session plays.
     :param push_stream: Push stream to use, for tests that set it up beforehand.
     :param clients: The clients of the group, a list the test can change during playback.
+    :param pull_channels: Channels of the audio the source provides.
     """
     player = MagicMock()
     player.player_id = "leader"
@@ -192,12 +196,14 @@ async def _play(
     source_stream.aclose = AsyncMock()
     player.mass.streams.open_audio_source_stream = AsyncMock(return_value=source_stream)
     player.mass.streams.get_stream.return_value = audio
+    player.mass.streams.audio.pulled_level_offset.return_value = None
 
     session = SendspinPlaybackSession(player)
     monkeypatch.setattr(
         session, "_select_session_pcm_formats", lambda: (_PCM_FORMAT, _SENDSPIN_PCM_FORMAT)
     )
     push_stream.session = session
+    monkeypatch.setattr(session, "_pull_channels_for", MagicMock(return_value=pull_channels))
     monkeypatch.setattr(session, "_create_push_stream", lambda: push_stream)
     monkeypatch.setattr(session, "_wait_for_buffer_drain", AsyncMock())
     monkeypatch.setattr(
@@ -361,6 +367,36 @@ async def test_player_with_a_layout_gets_the_same_part_of_the_audio(
         assert middle == pytest.approx(levels, abs=0.01)
 
 
+async def test_history_keeps_all_channels_of_a_multichannel_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that joins or starts over gets all channels, cut and resampled like the stereo."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    levels = np.arange(1, 7, dtype=np.float32) / 10
+    chunk = np.tile(levels, _CHUNK_FRAMES).tobytes()
+    history = []
+
+    async def _source(push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+        yield chunk
+        # repeats 30 ms of the audio before it, which is cut off
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 70_000_000)
+        yield chunk
+        timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + 170_000_000)
+        yield chunk
+        await push_stream.wait_for_commits(3)
+        history.extend(list(push_stream.session._history)[:2])
+
+    push_stream, _ = await _play(monkeypatch, timing, _source, pull_channels=6)
+
+    assert len(history) == 2
+    for sent, (_, _, frames) in zip(history, push_stream.commits, strict=False):
+        assert sent.pulled is not None
+        pulled = np.frombuffer(sent.pulled.pcm, np.float32).reshape(-1, 6)
+        assert len(pulled) == frames
+        assert pulled[frames // 2] == pytest.approx(levels, abs=0.01)
+
+
 async def test_late_audio_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
     """Audio due before it can reach the clients is dropped, later audio anchors anew."""
     timing = LiveTiming(_SAMPLE_RATE)
@@ -376,7 +412,7 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """What one player had the whole group wait for is won back once it left the group."""
-    chunks = 20
+    chunks = 40
     timing = LiveTiming(_SAMPLE_RATE)
     for i in range(chunks):
         timing.add_audio(_CHUNK_FRAMES, _PLAY_NS + i * 100_000_000)
@@ -391,15 +427,46 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
                 del clients[0]
                 push_stream.players_lead_us = 200_000
             yield _CHUNK
-            await push_stream.wait_for_commits(min(i, chunks // 2))
-            push_stream._now_us += 100_000
+            # by then the players catch up, and the audio skipped for that is not committed
+            if i <= chunks - 10:
+                await push_stream.wait_for_commits(i)
+            if i <= chunks - 9:
+                push_stream._now_us += 100_000
 
     await _play(monkeypatch, timing, _source, push_stream=push_stream, clients=clients)
 
     _, start_us, _ = push_stream.commits[5]
     assert start_us - (_PLAY_US + 500_000) >= 500_000
+    # caught up in one cut: the audio the resampler holds back comes first
     _, start_us, _ = push_stream.commits[-1]
-    assert start_us == pytest.approx(_PLAY_US + (chunks - 1) * 100_000, abs=1_000)
+    held_us = _HELD * 1_000_000 // _SAMPLE_RATE
+    assert start_us == pytest.approx(_PLAY_US + (chunks - 1) * 100_000 - held_us, abs=1_000)
+
+
+@pytest.mark.parametrize(
+    ("max_lead", "later_us"),
+    [
+        pytest.param(None, 0, id="unknown"),
+        pytest.param(0.0, 950_000, id="handed_over_when_it_is_due"),
+        pytest.param(0.5, 450_000, id="handed_over_too_late"),
+        pytest.param(2.0, 0, id="handed_over_early_enough"),
+    ],
+)
+async def test_a_source_that_hands_its_audio_over_late_plays_later(
+    monkeypatch: pytest.MonkeyPatch, max_lead: float | None, later_us: int
+) -> None:
+    """The audio plays as much later as the players need, instead of being moved again and again."""
+    timing = LiveTiming(_SAMPLE_RATE)
+    timing.max_lead = max_lead
+    timing.add_audio(_CHUNK_FRAMES, _PLAY_NS)
+
+    async def _source(_push_stream: _FakePushStream) -> AsyncIterator[bytes]:
+        yield _CHUNK
+
+    clients = [_client(min_buffer_us=700_000), _client(min_buffer_us=300_000)]
+    push_stream, _ = await _play(monkeypatch, timing, _source, clients=clients)
+
+    assert push_stream.explicit_starts == [_PLAY_US + later_us]
 
 
 @pytest.mark.parametrize(

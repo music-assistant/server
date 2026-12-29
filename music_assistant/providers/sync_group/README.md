@@ -85,6 +85,8 @@ Within steps 2 to 5 the first member leads, unless it can group with none of the
 
 In steps 2 to 5 a member that plays an input of its own, such as a soundbar its TV, does not lead while another member can: it is left to its input as any other member (see Starting Playback). When every member plays an input of its own, the first one leads and its input is stopped.
 
+A group is formed after the first track of a play is chosen, so a group that is not formed can be asked for the channels its audio is pulled in (`pull_channel_count`). It answers for the member these steps select, on the protocol the players controller would group the members on (`get_next_group_protocols`), without grouping anything.
+
 ### Leader Responsibilities
 
 The sync leader is the **source of truth** for the group's playback state:

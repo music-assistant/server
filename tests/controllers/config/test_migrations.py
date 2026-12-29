@@ -63,8 +63,10 @@ from music_assistant.controllers.config.migrations import (
     _migrate_prefer_wav_to_live_source_quality,
     _migrate_raumfeld_icy_basic,
     _migrate_remove_retired_builtin_providers,
+    _migrate_self_registration_to_hass_auth,
     _migrate_sendspin_format_to_playback_quality,
     _migrate_smart_fades_below_recommended,
+    _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
     migrate,
@@ -2845,6 +2847,70 @@ def test_migrate_stereo_pair_player_type_survives_malformed_players() -> None:
         assert data == before
 
 
+def test_migrate_sonos_zones_stores_the_zone_of_the_uuid() -> None:
+    """A stored Sonos speaker without a zone gets that of its UUID; other protocols stay."""
+    speaker_id = "RINCON_00112233445501400"
+    zone_id = "RINCON_00112233445501500"
+    s1_id = "RINCON_66778899AABB01400"
+    data: dict[str, Any] = {
+        "providers": {"sonos--1": {"domain": "sonos"}},
+        "player_protocols": {
+            speaker_id: {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["uuid", speaker_id]]},
+            },
+            zone_id: {"provider": "sonos--1", "values": {}},
+            s1_id: {"provider": "sonos_s1--1"},
+            "RINCON_00112233445501600": {
+                "provider": "sonos--1",
+                "values": {"identifiers": [["zone", "RINCON_00112233445501600"]]},
+            },
+            f"uuid:{speaker_id}_MR": {"provider": "dlna--1", "values": {}},
+        },
+    }
+
+    assert _migrate_sonos_zones(data) is True
+    assert {
+        protocol_id: (record.get("values") or {}).get("identifiers")
+        for protocol_id, record in data["player_protocols"].items()
+    } == {
+        speaker_id: [["uuid", speaker_id], ["zone", "main"]],
+        zone_id: [["zone", zone_id]],
+        s1_id: [["zone", "main"]],
+        "RINCON_00112233445501600": [["zone", "RINCON_00112233445501600"]],
+        f"uuid:{speaker_id}_MR": None,
+    }
+
+    assert _migrate_sonos_zones(data) is False
+
+
+def test_migrate_sonos_zones_survives_malformed_protocols() -> None:
+    """Malformed protocol records are skipped or filled in without raising."""
+    speaker_id = "RINCON_00112233445501400"
+    cases: list[dict[str, Any]] = [
+        {},
+        {"player_protocols": "broken"},
+        {"player_protocols": {speaker_id: "broken", "other": {"provider": "sonos"}}},
+    ]
+    for data in cases:
+        before = deepcopy(data)
+        assert _migrate_sonos_zones(data) is False
+        assert data == before
+
+    for values in (None, "broken", {"identifiers": "broken"}):
+        data = {"player_protocols": {speaker_id: {"provider": "sonos", "values": values}}}
+        assert _migrate_sonos_zones(data) is True
+        assert data["player_protocols"][speaker_id]["values"] == {"identifiers": [["zone", "main"]]}
+    half_written: list[Any] = ["uuid", [], None]
+    data = {
+        "player_protocols": {
+            speaker_id: {"provider": "sonos", "values": {"identifiers": half_written}}
+        }
+    }
+    assert _migrate_sonos_zones(data) is True
+    assert half_written == ["uuid", [], None, ["zone", "main"]]
+
+
 def _ai_engines_data() -> dict[str, Any]:
     """Return settings in the shape stored before the default AI engines existed."""
     return {
@@ -3657,3 +3723,127 @@ def test_migrate_local_files_album_artist_tolerates_malformed_data() -> None:
             assert data["providers"]["z"]["values"] == {"various_artists_reread_due": True}
         else:
             assert data == before
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        None,
+        {},
+        {"hass_auth": None},
+        {"hass_auth": {"last_error": "a stub without a domain"}},
+    ],
+    ids=["no_providers", "no_sign_in_config", "odd_sign_in_config", "stub"],
+)
+async def test_migrate_self_registration_creates_the_missing_sign_in_config(
+    providers: dict[str, Any] | None,
+) -> None:
+    """
+    Self-registration that was off is stored in a new config of the Home Assistant sign-in, once.
+
+    :param providers: The stored provider configs, None when there are none.
+    """
+    data: dict[str, Any] = {"core": {"webserver": _self_registration_config(allowed=False)}}
+    if providers is not None:
+        data["providers"] = providers
+
+    assert await migrate(data) is True
+
+    assert data["providers"]["hass_auth"] == {
+        "type": "auth",
+        "domain": "hass_auth",
+        "instance_id": "hass_auth",
+        "name": "Home Assistant",
+        "enabled": True,
+        "values": {"create_users": False},
+    }
+    assert data["core"]["webserver"] == {"domain": "webserver", "values": {"bind_port": 8095}}
+
+    before = deepcopy(data)
+    await migrate(data)
+    assert data == before
+
+
+@pytest.mark.parametrize("values", [{"log_level": "DEBUG"}, {}, None, "odd"])
+def test_migrate_self_registration_keeps_the_existing_sign_in_config(values: Any) -> None:
+    """
+    Self-registration that was off is added to the stored config of the Home Assistant sign-in.
+
+    :param values: The stored values of the sign-in.
+    """
+    sign_in = {"type": "auth", "domain": "hass_auth", "instance_id": "hass_auth", "enabled": False}
+    data: dict[str, Any] = {
+        "core": {"webserver": _self_registration_config(allowed=False)},
+        "providers": {"hass_auth": {**sign_in, "values": values}},
+    }
+
+    assert _migrate_self_registration_to_hass_auth(data) is True
+
+    kept = values if isinstance(values, dict) else {}
+    assert data["providers"]["hass_auth"] == {**sign_in, "values": {**kept, "create_users": False}}
+    assert data["core"]["webserver"]["values"] == {"bind_port": 8095}
+
+    # done once: the option can be switched on afterwards
+    data["providers"]["hass_auth"]["values"].pop("create_users")
+    before = deepcopy(data)
+    assert _migrate_self_registration_to_hass_auth(data) is False
+    assert data == before
+
+
+@pytest.mark.parametrize("stored", [True, None, "off", 0, ["a"]])
+def test_migrate_self_registration_leaves_the_default_on(stored: Any) -> None:
+    """
+    A stored value other than off is only dropped, as creating users is on by default.
+
+    :param stored: The stored value of the self-registration setting.
+    """
+    data: dict[str, Any] = {
+        "core": {"webserver": _self_registration_config(allowed=stored)},
+        "providers": {"hass_auth": {"domain": "hass_auth", "values": {}}},
+    }
+
+    assert _migrate_self_registration_to_hass_auth(data) is True
+
+    assert data == {
+        "core": {"webserver": {"domain": "webserver", "values": {"bind_port": 8095}}},
+        "providers": {"hass_auth": {"domain": "hass_auth", "values": {}}},
+    }
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": None},
+        {"core": {"webserver": "odd"}},
+        {"core": {"webserver": {"values": ["auth_allow_self_registration"]}}},
+        {"core": {"webserver": {"values": {"bind_port": 8095}}}},
+        {
+            "core": {"webserver": {"values": {"auth_allow_self_registration": False}}},
+            "providers": "odd",
+        },
+    ],
+)
+def test_migrate_self_registration_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    Settings without a stored self-registration, or that can not be read, are left as they are.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_self_registration_to_hass_auth(data) is False
+
+    assert data == before
+
+
+def _self_registration_config(*, allowed: Any) -> dict[str, Any]:
+    """
+    Return a stored web server config with the self-registration setting.
+
+    :param allowed: The stored value of the setting.
+    """
+    return {
+        "domain": "webserver",
+        "values": {"bind_port": 8095, "auth_allow_self_registration": allowed},
+    }

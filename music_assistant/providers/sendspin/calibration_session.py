@@ -576,7 +576,9 @@ class CalibrationSession:
             return
         try:
             if method == SilenceMethod.VOLUME and snapshot.volume_level is not None:
-                await self.mass.players.cmd_volume_set(player.player_id, snapshot.volume_level)
+                await self.mass.players.set_volume_instantly(
+                    player.player_id, snapshot.volume_level
+                )
             elif method == SilenceMethod.MUTE:
                 await self.mass.players.cmd_volume_mute(player.player_id, snapshot.volume_muted)
         except BaseException:
@@ -610,7 +612,9 @@ class CalibrationSession:
         leader = self.mass.players.get_player(previous_leader)
         if leader is not None and PlayerFeature.SET_MEMBERS not in leader.state.supported_features:
             if snapshot.active_group == previous_leader and snapshot.was_playing:
-                await self.mass.players.cmd_play(previous_leader)
+                # restarted by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.players.cmd_play(previous_leader)
             return
         await self.mass.players.cmd_set_members(
             previous_leader, player_ids_to_add=[player.player_id]
@@ -625,10 +629,12 @@ class CalibrationSession:
         if not snapshot.was_playing or snapshot.synced_to or snapshot.active_group:
             return
         # the player may have been on a plugin's source rather than its own
-        # queue, so resume through the player controller with what it was playing
-        await self.mass.players.cmd_resume(
-            player.player_id, snapshot.active_source, snapshot.current_media
-        )
+        # queue, so resume through the player controller with what it was playing;
+        # resumed by the server itself, so it takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            await self.mass.players.cmd_resume(
+                player.player_id, snapshot.active_source, snapshot.current_media
+            )
 
     async def _close_shared_session(self) -> None:
         """Remove the hidden anchor player and its queue, once."""
@@ -684,7 +690,7 @@ class CalibrationSession:
             if method == SilenceMethod.MUTE:
                 await self.mass.players.cmd_volume_mute(player_id, True)
             else:
-                await self.mass.players.cmd_volume_set(player_id, 0)
+                await self.mass.players.set_volume_instantly(player_id, 0)
         except Exception as err:  # noqa: BLE001
             # deliberately broad: the caller decides what a member that is not
             # silenced means. CancelledError still propagates.

@@ -57,6 +57,9 @@ ITEM_ID = "1"
 PREFER_LOCAL = StreamSourcePolicy(mode=StreamSourceMode.PREFER_LOCAL)
 PER_TRACK = StreamSourcePolicy(mode=StreamSourceMode.BEST_QUALITY_PER_TRACK)
 UPGRADE_LOSSLESS = StreamSourcePolicy(upgrade_below=QualityTier.LOSSLESS)
+SURROUND = StreamSourcePolicy(surround=True)
+SURROUND_PREFER_LOCAL = StreamSourcePolicy(mode=StreamSourceMode.PREFER_LOCAL, surround=True)
+SURROUND_UPGRADE = StreamSourcePolicy(upgrade_below=QualityTier.LOSSLESS, surround=True)
 
 
 def _format(
@@ -120,6 +123,9 @@ def _candidate(
 
 MP3 = _format(ContentType.MP3, bit_rate=320)
 HIRES = _format(sample_rate=96000, bit_depth=24)
+CD_5_1 = _format(channels=6)
+HIRES_5_1 = _format(sample_rate=96000, bit_depth=24, channels=6)
+LOSSY_5_1 = _format(ContentType.EAC3, bit_rate=640, channels=6)
 
 
 def _ids(ranked: list[SourceCandidate]) -> list[str]:
@@ -339,6 +345,87 @@ def test_rank_stream_sources_level(
     assert ranked[0].reason == reason
 
 
+@pytest.mark.parametrize(
+    ("candidates", "options", "expected", "reason"),
+    [
+        (
+            [
+                _candidate(LOCAL, item_id=str(n), audio_format=f)
+                for n, f in ((1, HIRES), (2, LOSSY_5_1))
+            ],
+            {"policy": SURROUND},
+            [f"{LOCAL}/2", f"{LOCAL}/1"],
+            "channels fit",
+        ),
+        (
+            [
+                _candidate(LOCAL, item_id=str(n), audio_format=f)
+                for n, f in ((1, HIRES_5_1), (2, MP3))
+            ],
+            {},
+            [f"{LOCAL}/2", f"{LOCAL}/1"],
+            "channels fit",
+        ),
+        (
+            [
+                _candidate(TIDAL, audio_format=_format(channels=1)),
+                _candidate(QOBUZ, audio_format=_format(channels=4)),
+            ],
+            {"policy": SURROUND},
+            [f"{QOBUZ}/1", f"{TIDAL}/1"],
+            "channels fit",
+        ),
+        (
+            [_candidate(TIDAL, audio_format=LOSSY_5_1), _candidate(QOBUZ, audio_format=CD_5_1)],
+            {"policy": SURROUND},
+            [f"{QOBUZ}/1", f"{TIDAL}/1"],
+            "lossless 44.1/16",
+        ),
+        (
+            [_candidate(TIDAL, audio_format=MP3), _candidate(QOBUZ, audio_format=HIRES_5_1)],
+            {"pinned": (TIDAL, ITEM_ID), "policy": SURROUND},
+            [f"{TIDAL}/1", f"{QOBUZ}/1"],
+            "pinned",
+        ),
+        (
+            [
+                _candidate(LOCAL, is_streaming=False, audio_format=MP3),
+                _candidate(QOBUZ, audio_format=HIRES_5_1),
+            ],
+            {"policy": SURROUND_PREFER_LOCAL},
+            [f"{LOCAL}/1", f"{QOBUZ}/1"],
+            "local source",
+        ),
+        (
+            [_candidate(TIDAL, audio_format=MP3), _candidate(QOBUZ, audio_format=HIRES_5_1)],
+            {"preferred": [TIDAL], "policy": SURROUND},
+            [f"{TIDAL}/1", f"{QOBUZ}/1"],
+            "own account",
+        ),
+    ],
+    ids=[
+        "a surround copy before a better stereo one on a surround player",
+        "a stereo copy before a better surround one on a stereo player",
+        "mono counts as stereo and quad as surround",
+        "quality decides between copies that both fit",
+        "the pin comes before a copy that fits",
+        "a local source comes before a copy that fits when preferring local",
+        "the own account comes before a copy that fits",
+    ],
+)
+def test_rank_stream_sources_channels(
+    candidates: list[SourceCandidate],
+    options: dict[str, Any],
+    expected: list[str],
+    reason: str,
+) -> None:
+    """The copy whose channels fit the player goes before a better one, after what you chose."""
+    ranked = rank_stream_sources(candidates, **options)
+
+    assert _ids(ranked) == expected
+    assert ranked[0].reason == reason
+
+
 def test_the_order_does_not_depend_on_the_input_order() -> None:
     """Shuffling the candidates never changes the ranking, ties included."""
     candidates = [
@@ -477,6 +564,48 @@ def test_rank_stream_sources_upgrade(
     assert ranked[0].reason == reason
 
 
+@pytest.mark.parametrize(
+    ("formats", "options", "expected"),
+    [
+        ({TIDAL: LOSSY_5_1, QOBUZ: HIRES}, {"policy": SURROUND_UPGRADE}, [TIDAL, QOBUZ]),
+        ({TIDAL: MP3, QOBUZ: HIRES_5_1}, {"policy": UPGRADE_LOSSLESS}, [TIDAL, QOBUZ]),
+        (
+            {TIDAL: MP3, QOBUZ: HIRES, DEEZER: CD_5_1},
+            {"pinned": (TIDAL, ITEM_ID), "policy": SURROUND_UPGRADE},
+            [DEEZER, TIDAL, QOBUZ],
+        ),
+        (
+            {TIDAL: MP3, QOBUZ: HIRES, DEEZER: LOSSY_5_1},
+            {"pinned": (TIDAL, ITEM_ID), "policy": SURROUND_UPGRADE},
+            [TIDAL, DEEZER, QOBUZ],
+        ),
+        ({TIDAL: MP3, QOBUZ: HIRES}, {"policy": SURROUND_UPGRADE}, [QOBUZ, TIDAL]),
+        (
+            {TIDAL: MP3, QOBUZ: HIRES},
+            {"pinned": (TIDAL, ITEM_ID), "policy": SURROUND_UPGRADE},
+            [QOBUZ, TIDAL],
+        ),
+    ],
+    ids=[
+        "a stereo copy does not jump a surround one on a surround player",
+        "a surround copy does not jump a stereo one on a stereo player",
+        "a better copy that fits jumps the pin, one that does not stays behind",
+        "a better copy that does not fit stays behind an equal one that does",
+        "without a copy that fits the better one goes first",
+        "without a copy that fits a better one jumps the pin",
+    ],
+)
+def test_an_upgrade_leaves_the_copies_that_fit_ahead(
+    formats: dict[str, AudioFormat], options: dict[str, Any], expected: list[str]
+) -> None:
+    """The upgrade puts no copy that does not fit the player ahead of one that does."""
+    candidates = [_candidate(instance, audio_format=fmt) for instance, fmt in formats.items()]
+
+    ranked = rank_stream_sources(candidates, **options)
+
+    assert _ids(ranked) == [f"{instance}/1" for instance in expected]
+
+
 def test_the_copies_reaching_the_upgrade_quality_go_first() -> None:
     """Better copies that reach the upgrade quality go first, alike ones in the usual order."""
     ranked = rank_stream_sources(
@@ -595,6 +724,36 @@ async def test_rank_provider_mappings_pins_the_streamed_copy_and_knows_local_sou
             OTHER_TIDAL,
         ),
         (
+            [_listing(TIDAL, HIRES), _listing(QOBUZ, LOSSY_5_1)],
+            {"policy": SURROUND},
+            QOBUZ,
+        ),
+        (
+            [_listing(TIDAL, HIRES_5_1), _listing(QOBUZ, MP3)],
+            {},
+            QOBUZ,
+        ),
+        (
+            [_listing(TIDAL, HIRES, HIRES), _listing(QOBUZ, LOSSY_5_1, MP3)],
+            {"policy": SURROUND},
+            QOBUZ,
+        ),
+        (
+            [_listing(TIDAL, HIRES, HIRES), _listing(QOBUZ, HIRES_5_1, complete=False)],
+            {"policy": SURROUND},
+            TIDAL,
+        ),
+        (
+            [_listing(TIDAL), _listing(QOBUZ, HIRES_5_1)],
+            {"preferred": [TIDAL], "policy": SURROUND},
+            TIDAL,
+        ),
+        (
+            [_listing(LOCAL, MP3, is_streaming=False), _listing(QOBUZ, HIRES_5_1)],
+            {"policy": SURROUND_PREFER_LOCAL},
+            LOCAL,
+        ),
+        (
             [_listing(DEEZER), _listing(PLEX, is_streaming=False)],
             {},
             PLEX,
@@ -613,6 +772,12 @@ async def test_rank_provider_mappings_pins_the_streamed_copy_and_knows_local_sou
         "quality decides over a local source by default",
         "the poorest copy decides the quality tier",
         "the median score decides within a tier",
+        "surround copies come before better stereo ones on a surround player",
+        "stereo copies come before better surround ones on a stereo player",
+        "one stereo track does not cost a surround album its place",
+        "a complete listing comes before a partial one that fits",
+        "the own account comes before a listing that fits",
+        "a local source comes before a listing that fits when preferring local",
         "a local source wins a tie",
         "equal listings are chosen by instance id",
     ],
@@ -654,7 +819,8 @@ def test_no_container_source_without_a_listed_copy() -> None:
 def test_read_stream_source_policy(stored: dict[str, str], mode: StreamSourceMode) -> None:
     """Each mode the setting offers is read as such, an unknown or missing one as the default."""
     streams = SimpleNamespace(
-        get_config_value=lambda key, default=None, **_kwargs: stored.get(key, default)
+        get_config_value=lambda key, default=None, **_kwargs: stored.get(key, default),
+        audio=SimpleNamespace(queue_channel_count=lambda _queue_id: 2),
     )
     mass = cast("MusicAssistant", SimpleNamespace(streams=streams))
 
@@ -723,7 +889,8 @@ async def test_the_setting_offers_every_mode_and_defaults_to_best_quality(
 def test_read_upgrade_quality(stored: dict[str, str], policy: StreamSourcePolicy) -> None:
     """Each upgrade quality the setting offers is read as its tier, an unknown one as off."""
     streams = SimpleNamespace(
-        get_config_value=lambda key, default=None, **_kwargs: stored.get(key, default)
+        get_config_value=lambda key, default=None, **_kwargs: stored.get(key, default),
+        audio=SimpleNamespace(queue_channel_count=lambda _queue_id: 2),
     )
     mass = cast("MusicAssistant", SimpleNamespace(streams=streams))
 

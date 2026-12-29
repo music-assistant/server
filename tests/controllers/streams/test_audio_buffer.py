@@ -1277,6 +1277,31 @@ async def test_seekable_buffer_backpressure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_source_is_paced_by_playback_once_it_had_to_wait_for_room() -> None:
+    """A source that fits in its buffer is not; one that filled it up stays so as it is read."""
+    assert AudioBuffer(TEST_PCM_FORMAT, is_realtime=True).paced_by_playback
+    buf = AudioBuffer(TEST_PCM_FORMAT)
+    buf.max_size_seconds = 2
+    await buf._put(_make_chunk(0))
+    await buf._put(_make_chunk(1))
+    # read into a local, so mypy does not narrow the property for the asserts below
+    paced_while_it_fits = buf.paced_by_playback
+    assert not paced_while_it_fits
+
+    putting = asyncio.ensure_future(buf._put(_make_chunk(2)))
+    await asyncio.sleep(0)
+    assert not putting.done()
+    assert buf.paced_by_playback
+
+    # reading on makes room, and the source still only goes on as fast as it is read
+    assert await buf._get(chunk_number=1) == _make_chunk(1)
+    await asyncio.wait_for(putting, 5)
+    assert buf.seconds_available == 2
+    assert buf.paced_by_playback
+    await buf.clear()
+
+
+@pytest.mark.asyncio
 async def test_seekable_buffer_keeps_played_audio_for_a_skip_back() -> None:
     """A full window keeps the retained seconds behind playback and fills the rest ahead."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.BALANCED)

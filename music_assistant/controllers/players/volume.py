@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.constants import (
@@ -20,7 +20,7 @@ from music_assistant_models.constants import (
     PLAYER_CONTROL_NATIVE,
     PLAYER_CONTROL_NONE,
 )
-from music_assistant_models.enums import PlayerFeature, PlayerType
+from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
 from music_assistant_models.errors import UnsupportedFeaturedException
 
 from music_assistant.constants import (
@@ -29,11 +29,14 @@ from music_assistant.constants import (
     ATTR_GROUP_VOLUME_SNAPSHOT,
     ATTR_MUTE_LOCK,
     ATTR_PREVIOUS_VOLUME,
+    ATTR_VOLUME_GLIDE,
     ATTR_VOLUME_TARGET,
     CONF_ENTRY_MAX_VOLUME,
     CONF_ENTRY_MIN_VOLUME,
+    CONF_ENTRY_SMOOTH_VOLUME,
     CONF_MAX_VOLUME,
     CONF_MIN_VOLUME,
+    CONF_SMOOTH_VOLUME,
     CONF_VOLUME_STEP,
 )
 from music_assistant.helpers.api import api_command
@@ -42,6 +45,10 @@ from music_assistant.models.player import Player, PlayerState
 from .base import _PlayerControllerBase
 from .constants import PlayerLockPurpose, SwitchedOffAction
 from .helpers import handle_player_command
+from .volume_glide import VolumeGlide
+
+if TYPE_CHECKING:
+    from music_assistant.models.player_protocol import PlayerProtocol
 
 # How long the volume level of the last command outranks the level the player reports.
 # Long enough to cover a burst of volume nudges on a player that only reports its volume
@@ -58,20 +65,25 @@ class VolumeMixin(_PlayerControllerBase):
         """
         Send VOLUME_SET command to given player.
 
+        A player with smooth volume transitions on glides to the level while it plays.
+
         :param player_id: player_id of the player to handle the command.
         :param volume_level: volume level (0..100) to set on the player.
         """
-        volume_level = max(0, min(100, volume_level))
-        # record the level and invalidate the group volume state up front, before waiting
-        # for the volume lock: a command that is still queued would otherwise undo what a
-        # command issued after it already recorded.
-        # skip for group players since _handle_cmd_volume_set redirects those to
-        # set_group_volume which creates/uses the snapshot itself
-        if (player := self.get_player(player_id)) and player.type != PlayerType.GROUP:
-            self._record_volume_target(player, volume_level)
-            self._invalidate_group_volume_snapshot(player_id)
-        async with self.get_player_lock(player_id, PlayerLockPurpose.VOLUME):
-            await self._handle_cmd_volume_set(player_id, volume_level, record_target=False)
+        await self._set_volume(player_id, volume_level, smooth=True)
+
+    @handle_player_command(switched_off=SwitchedOffAction.IGNORE)
+    async def set_volume_instantly(self, player_id: str, volume_level: int) -> None:
+        """
+        Set the volume of a player at once, without a smooth volume transition.
+
+        For a volume change of the server itself that has to land at a known moment, such as
+        that of an announcement or a measurement.
+
+        :param player_id: player_id of the player to handle the command.
+        :param volume_level: volume level (0..100) to set on the player.
+        """
+        await self._set_volume(player_id, volume_level, smooth=False)
 
     @api_command("players/cmd/volume_up", required_scope=Scope.PLAYERS_CONTROL)
     @handle_player_command(switched_off=SwitchedOffAction.IGNORE)
@@ -475,10 +487,39 @@ class VolumeMixin(_PlayerControllerBase):
         # take the volume lock of the member itself, so a group volume change and an
         # individual volume command for that member can not overtake one another
         async with self.get_player_lock(player_id, PlayerLockPurpose.VOLUME):
-            await self._handle_cmd_volume_set(player_id, volume_level, record_target=False)
+            await self._handle_cmd_volume_set(
+                player_id, volume_level, record_target=False, smooth=True
+            )
+
+    async def _set_volume(self, player_id: str, volume_level: int, *, smooth: bool) -> None:
+        """
+        Set the volume of a player under its volume lock.
+
+        :param player_id: player_id of the player to handle the command.
+        :param volume_level: volume level (0..100) to set on the player.
+        :param smooth: Let the volume glide to the level, where the player takes that.
+        """
+        volume_level = max(0, min(100, volume_level))
+        # record the level and invalidate the group volume state up front, before waiting
+        # for the volume lock: a command that is still queued would otherwise undo what a
+        # command issued after it already recorded.
+        # skip for group players since _handle_cmd_volume_set redirects those to
+        # set_group_volume which creates/uses the snapshot itself
+        if (player := self.get_player(player_id)) and player.type != PlayerType.GROUP:
+            self._record_volume_target(player, volume_level)
+            self._invalidate_group_volume_snapshot(player_id)
+        async with self.get_player_lock(player_id, PlayerLockPurpose.VOLUME):
+            await self._handle_cmd_volume_set(
+                player_id, volume_level, record_target=False, smooth=smooth
+            )
 
     async def _handle_cmd_volume_set(
-        self, player_id: str, volume_level: int, *, record_target: bool = True
+        self,
+        player_id: str,
+        volume_level: int,
+        *,
+        record_target: bool = True,
+        smooth: bool = False,
     ) -> None:
         """
         Handle Player volume set command.
@@ -489,6 +530,7 @@ class VolumeMixin(_PlayerControllerBase):
         :param volume_level: logical volume level (0..100) to set on the player.
         :param record_target: Set to False when the caller already recorded the level as
             the base for the next volume nudge, before it waited for the volume lock.
+        :param smooth: Let the volume glide to the level, where the player takes that.
         """
         player = self._get_reachable_player(player_id)
 
@@ -526,7 +568,7 @@ class VolumeMixin(_PlayerControllerBase):
         # Handle native volume control support
         if player.volume_control == PLAYER_CONTROL_NATIVE and (own := player.own_protocol):
             # player supports volume command natively: forward to player
-            await own.volume_set(device_volume)
+            await self._set_protocol_volume(player, own, device_volume, smooth=smooth)
             return
         # Handle fake volume control support
         if player.volume_control == PLAYER_CONTROL_FAKE:
@@ -563,8 +605,78 @@ class VolumeMixin(_PlayerControllerBase):
                 "Redirecting volume command to protocol %s",
                 protocol_player.provider.manifest.name,
             )
-            await protocol_player.volume_set(device_volume)
+            await self._set_protocol_volume(player, protocol_player, device_volume, smooth=smooth)
             return
+
+    async def _set_protocol_volume(
+        self, player: Player, protocol: PlayerProtocol, device_volume: int, *, smooth: bool
+    ) -> None:
+        """
+        Hand a level to the protocol that controls the volume of a player.
+
+        :param player: The player whose volume is set.
+        :param protocol: The protocol that controls the volume of the player.
+        :param device_volume: The level on the scale of the device.
+        :param smooth: Let the volume glide to the level, where the player takes that.
+        """
+        previous = self._stop_volume_glide(player)
+        from_level = protocol.volume_level
+        if previous is not None and previous.is_echo(protocol, from_level):
+            # the device is on its way to the level the glide sent last
+            from_level = previous.level_sent
+        if (
+            not smooth
+            or from_level is None
+            or from_level == device_volume
+            or not self._glides_volume(player, protocol)
+        ):
+            if previous is not None:
+                # what the volume control reports counts again
+                player.refresh_state()
+            await protocol.volume_set(device_volume)
+            return
+        glide = VolumeGlide(protocol, from_level, device_volume, follows=previous)
+        player.extra_data[ATTR_VOLUME_GLIDE] = glide
+        # the player shows the level it glides to at once
+        player.refresh_state()
+        try:
+            await glide.start()
+        except BaseException:
+            self._stop_volume_glide(player)
+            player.refresh_state()
+            raise
+        self.mass.create_task(
+            self._finish_volume_glide(player, glide),
+            task_id=_volume_glide_task_id(player.player_id),
+            task_name="volume_glide",
+        )
+
+    def _glides_volume(self, player: Player, protocol: PlayerProtocol) -> bool:
+        """Return whether a volume command glides to its level on a player right now."""
+        return (
+            protocol.supports_feature(PlayerFeature.SMOOTH_VOLUME)
+            and player.playback_state == PlaybackState.PLAYING
+            and not player.volume_muted
+            and bool(
+                self.mass.config.get_player_value(
+                    player.player_id, CONF_SMOOTH_VOLUME, CONF_ENTRY_SMOOTH_VOLUME.default_value
+                )
+            )
+        )
+
+    async def _finish_volume_glide(self, player: Player, glide: VolumeGlide) -> None:
+        """Send the other steps of a glide, and drop it once its levels came back."""
+        try:
+            await glide.finish()
+        finally:
+            if player.extra_data.get(ATTR_VOLUME_GLIDE) is glide:
+                del player.extra_data[ATTR_VOLUME_GLIDE]
+                player.refresh_state()
+
+    def _stop_volume_glide(self, player: Player) -> VolumeGlide | None:
+        """Stop the glide of the volume of a player, and return it, None without one."""
+        self.mass.cancel_task(_volume_glide_task_id(player.player_id))
+        return cast("VolumeGlide | None", player.extra_data.pop(ATTR_VOLUME_GLIDE, None))
 
     @staticmethod
     def _is_in_group(state: PlayerState) -> bool:
@@ -733,3 +845,8 @@ class VolumeMixin(_PlayerControllerBase):
                     player.name,
                     err,
                 )
+
+
+def _volume_glide_task_id(player_id: str) -> str:
+    """Return the id of the task that glides the volume of a player."""
+    return f"volume_glide_{player_id}"

@@ -18,7 +18,7 @@ import sys
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType
@@ -62,7 +62,7 @@ from music_assistant.providers.spotify_connect.soloist.runtime import (
     SoloistTrackChanged,
     SoloistVolumeChanged,
 )
-from tests.common import hold_loop_clock
+from tests.common import hold_loop_clock, virtual_loop_clock
 
 TRACK_A = "spotify:track:aaa"
 TRACK_B = "spotify:track:bbb"
@@ -70,15 +70,23 @@ TRACK_B = "spotify:track:bbb"
 CHAPTER_A = "spotify:episode:ch1"
 CHAPTER_B = "spotify:episode:ch2"
 CHAPTER_C = "spotify:episode:ch3"
+EPISODE = "spotify:episode:pod1"
 
-# Stands in for an engine that honours SIGINT but takes a moment to exit on it:
-# longer than the (shortened) wait close() grants the run's log reader, yet well
-# within the time close() then waits for the exit before it sends SIGKILL.
+# Stands in for an engine that honours SIGINT but takes a moment to exit on it,
+# so it is still running when close() starts to wait for its exit. Left alone it
+# ends with an error, which tells its own end apart from an exit on the signal.
 _SLOW_EXIT_ENGINE = (
     "import signal, sys, time; "
     "signal.signal(signal.SIGINT, lambda *_: (time.sleep(0.5), sys.exit(0))); "
-    "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"
+    "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30); sys.exit(1)"
 )
+
+
+@pytest.fixture
+async def virtual_clock() -> AsyncGenerator[None]:
+    """Run a test on time that moves only when the event loop has nothing to do."""
+    with virtual_loop_clock():
+        yield
 
 
 def test_trim_drops_an_all_zero_chunk_within_the_bound() -> None:
@@ -582,6 +590,7 @@ async def test_a_full_cushion_still_ends_the_stream(tmp_path: Path) -> None:
     assert len(await _collect(run)) == delivery.chunks.maxsize * 64
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_stream_letting_go_frees_a_capture_waiting_on_its_cushion(tmp_path: Path) -> None:
     """The capture must not stay blocked on audio nobody takes anymore."""
     run = _live_run(tmp_path)
@@ -703,7 +712,8 @@ async def test_stop_does_not_report_an_engine_that_exits_on_its_own(
     close has to reap the engine without reading that pipe itself; the warning
     is reserved for an engine that survived the SIGKILL escalation.
     """
-    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0.2)
+    # close() leaves the pipe to the log reader at once
+    monkeypatch.setattr(process_module, "STREAM_RELEASE_TIMEOUT", 0)
     run = _make_run(tmp_path)
     ready = asyncio.Event()
     run.logger = MagicMock()
@@ -711,6 +721,9 @@ async def test_stop_does_not_report_an_engine_that_exits_on_its_own(
     proc = AsyncProcess(
         [sys.executable, "-c", _SLOW_EXIT_ENGINE], stdout=True, stderr=asyncio.subprocess.STDOUT
     )
+    # the loop's clock stands still while the engine lives, so close() never gets
+    # to its SIGKILL of an engine that is exiting, however slow the machine is
+    hold_loop_clock(monkeypatch, until=lambda: proc.returncode is not None)
     await proc.start()
     run._proc = proc
     run._log_task = asyncio.create_task(run._log_output(proc))
@@ -822,6 +835,7 @@ async def test_the_engine_wandering_to_another_item_ends_this_one(tmp_path: Path
     assert await _collect(run) == _audio(2.0)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_idle_engine_is_done_with_its_item(tmp_path: Path) -> None:
     """The engine reports idle right before it exits: the sink's padding then ends the item."""
     run = _live_run(tmp_path)
@@ -914,6 +928,7 @@ async def test_losing_the_device_with_no_stream_stands_down_quietly(tmp_path: Pa
     cast("MagicMock", run.mass).player_queues.stop.assert_not_called()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_takeover_stops_the_queue_before_its_stream_fails(tmp_path: Path) -> None:
     """A stream failing before the queue stopped skips to the next item, taking the account back."""
     run = _live_run(tmp_path)
@@ -945,6 +960,7 @@ def _shorten_pause_grace(monkeypatch: pytest.MonkeyPatch) -> float:
     return 0.1
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_pause_from_spotify_mid_item_stops_the_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -985,6 +1001,7 @@ async def test_a_pause_as_the_run_ends_does_not_stop_the_queue(
     cast("MagicMock", run.mass).player_queues.stop.assert_not_called()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_pause_the_app_takes_back_does_not_stop_the_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1123,6 +1140,7 @@ async def _stop_reading(run: _SingleTrackRun, reading: asyncio.Future[None]) -> 
     _cancel_run_tasks(run)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_what_the_sink_renders_before_the_item_starts_is_dropped(tmp_path: Path) -> None:
     """The capture is read from the spawn on, and the item starts on a whole frame."""
     run = _make_run(tmp_path)
@@ -1139,6 +1157,7 @@ async def test_what_the_sink_renders_before_the_item_starts_is_dropped(tmp_path:
     await _stop_reading(run, reading)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize("status", ["buffering", "paused"])
 async def test_padding_while_the_engine_holds_is_not_the_items_audio(
     tmp_path: Path, status: str
@@ -1158,6 +1177,7 @@ async def test_padding_while_the_engine_holds_is_not_the_items_audio(
     await _stop_reading(run, reading)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_silence_while_the_engine_loads_at_the_items_end_is_its_own(tmp_path: Path) -> None:
     """In its last seconds the engine reports loading while the rest of the item still renders."""
     run = _live_run(tmp_path, duration=180)
@@ -1179,6 +1199,7 @@ def _shorten_stall_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(soloist_backend, "_STALL_TIMEOUT_S", 0.05)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_capture_that_runs_dry_fails_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1191,6 +1212,7 @@ async def test_a_capture_that_runs_dry_fails_the_run(
     assert run._error == "Spotify stopped sending audio"
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_only_padding_from_a_loading_engine_still_fails_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1210,6 +1232,7 @@ async def test_only_padding_from_a_loading_engine_still_fails_the_run(
     assert await asyncio.wait_for(reader.read(1), 0.1)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_padding_from_a_paused_engine_is_no_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1227,6 +1250,7 @@ async def test_padding_from_a_paused_engine_is_no_stall(
     await _stop_reading(run, reading)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize("hold", ["cushion_full", "seeking"])
 async def test_a_sink_held_on_purpose_is_no_stall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str
@@ -1245,6 +1269,7 @@ async def test_a_sink_held_on_purpose_is_no_stall(
     await _stop_reading(run, reading)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_sinks_padding_after_the_engine_left_ends_the_stream_at_once(
     tmp_path: Path,
 ) -> None:
@@ -1257,13 +1282,15 @@ async def test_the_sinks_padding_after_the_engine_left_ends_the_stream_at_once(
     _engine_exited(run)
     # what the FIFO still held of the item is read first
     reader.feed_data(_audio(0.05, 2))
-    await asyncio.sleep(0.05)
+    # shorter than an emptied FIFO takes to end the stream by itself
+    await asyncio.sleep(soloist_backend._DRAIN_QUIET_S / 2)
     reader.feed_data(_silence(0.2))
     await asyncio.wait_for(reading, 2)
     assert _delivery(run).done
     assert _cushioned(run) == _audio(0.2) + _audio(0.05, 2)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_capture_that_ran_empty_after_the_engine_left_ends_the_stream(
     tmp_path: Path,
 ) -> None:
@@ -1481,6 +1508,7 @@ async def test_a_seek_never_steals_a_run_its_stream_still_holds(tmp_path: Path) 
     _client(live).seek.assert_not_called()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_seek_waits_for_the_stream_it_replaces_to_let_go(tmp_path: Path) -> None:
     """A seek races the release of the stream it replaces, and takes the engine after it."""
     backend = _streamable_backend(tmp_path)
@@ -1567,6 +1595,7 @@ async def test_a_run_whose_item_ended_stops_with_its_stream(
     assert backend._run is None
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_run_let_go_mid_item_stops_when_no_seek_comes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1659,6 +1688,7 @@ async def test_a_stream_cancelled_again_during_its_release_frees_the_run(
     assert backend._run is None
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_account_stays_music_assistants_between_two_items(tmp_path: Path) -> None:
     """No run is up between two items of a queue, yet nobody else took the account."""
     backend = _streamable_backend(tmp_path)
@@ -1716,6 +1746,7 @@ class _FakeEngine:
         proc.close = AsyncMock()
         self.process_class = MagicMock(return_value=proc)
         self._reports = reports
+        self.capture = asyncio.StreamReader()
         monkeypatch.setattr(soloist_backend, "SoloistClient", MagicMock(return_value=client))
         monkeypatch.setattr(soloist_backend, "AsyncProcess", self.process_class)
         monkeypatch.setattr(
@@ -1725,7 +1756,7 @@ class _FakeEngine:
 
     async def _open_reader(self, _path: Any) -> tuple[asyncio.StreamReader, None]:
         self.order.append("reader")
-        return asyncio.StreamReader(), None
+        return self.capture, None
 
     async def _listen(self, handler: Callable[[SoloistEvent], Any]) -> None:
         self.handlers.append(handler)
@@ -1739,7 +1770,8 @@ class _FakeEngine:
         await asyncio.Event().wait()
 
     async def _seek(self, position_ms: int, **_kwargs: Any) -> None:
-        await self.handlers[0](_playback_event("buffering", uri=TRACK_A, position_ms=position_ms))
+        self.order.append("seek")
+        await self.handlers[0](_playback_event("buffering", position_ms=position_ms))
 
     async def _hang(self) -> None:
         await asyncio.Event().wait()
@@ -1750,6 +1782,7 @@ class _FakeEngine:
             yield line
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_run_starts_with_its_sink_running_and_its_capture_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1777,6 +1810,7 @@ async def test_a_run_starts_with_its_sink_running_and_its_capture_read(
     engine.sink.unload.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_run_starting_from_a_position_seeks_before_any_audio_is_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1797,6 +1831,159 @@ async def test_a_run_starting_from_a_position_seeks_before_any_audio_is_released
         await run.stop()
 
 
+async def _start_with_audio(run: _SingleTrackRun, engine: _FakeEngine, audio: bytes) -> bytes:
+    """Start the run, its engine rendering the audio on its own; return what is cushioned."""
+    start = asyncio.create_task(run.start())
+    try:
+        async with asyncio.timeout(5):
+            await run._started.wait()
+            engine.capture.feed_data(audio)
+            await start
+            await asyncio.sleep(0.05)
+    finally:
+        start.cancel()
+    return _cushioned(run)
+
+
+@pytest.mark.parametrize("media_type", [MediaType.PODCAST_EPISODE, MediaType.AUDIOBOOK])
+@pytest.mark.parametrize(
+    "reports",
+    [
+        [_playback_event("playing", uri=EPISODE, position_ms=226_000)],
+        # the engine reports 0 while it loads an item it then plays from further in
+        [
+            _playback_event("buffering", uri=EPISODE, position_ms=0),
+            _playback_event("playing", uri=EPISODE, position_ms=226_000),
+        ],
+        # it never tells where it plays
+        [_track_event(EPISODE)],
+        [_playback_event("buffering", uri=EPISODE, position_ms=0)],
+    ],
+    ids=["resume point", "loading at 0 first", "no position", "loading only"],
+)
+async def test_an_episode_the_engine_resumes_is_taken_back_to_its_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reports: list[SoloistEvent],
+    media_type: MediaType,
+) -> None:
+    """Spotify's own resume point does not decide where an episode or chapter starts."""
+    monkeypatch.setattr(soloist_backend, "_START_POSITION_TIMEOUT_S", 0.3)
+    backend = _streamable_backend(tmp_path)
+    details = _streamdetails_for(uri=EPISODE, media_type=media_type)
+    run = _SingleTrackRun(backend, EPISODE, 0, details)
+    engine = _FakeEngine(monkeypatch, *reports)
+    try:
+        assert await _start_with_audio(run, engine, _audio(0.1)) == b""
+        engine.client.seek.assert_awaited_once_with(0)
+        assert not run._seeking
+        engine.capture.feed_data(_audio(0.1, 2))
+        await asyncio.sleep(0.05)
+        assert _cushioned(run) == _audio(0.1, 2)
+    finally:
+        await run.stop()
+
+
+async def test_an_episode_that_ignored_the_seek_while_loading_is_taken_back_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report of 0 while the engine still loads does not prove that it took the seek."""
+    monkeypatch.setattr(soloist_backend, "_START_POSITION_TIMEOUT_S", 0.3)
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, EPISODE, 0, _streamdetails_for(uri=EPISODE))
+    engine = _FakeEngine(monkeypatch, _playback_event("buffering", uri=EPISODE, position_ms=0))
+
+    async def _resume_after_loading(**_kwargs: Any) -> None:
+        if engine.client.seek.await_count == 1:
+            engine.capture.feed_data(_audio(0.1))
+            await asyncio.sleep(0.05)
+            await engine.handlers[0](_playback_event("playing", uri=EPISODE, position_ms=226_000))
+
+    engine.sink.resume.side_effect = _resume_after_loading
+    try:
+        async with asyncio.timeout(5):
+            await run.start()
+        assert engine.client.seek.await_args_list == [call(0), call(0)]
+        engine.capture.feed_data(_audio(0.1, 2))
+        await asyncio.sleep(0.05)
+        assert _cushioned(run) == _audio(0.1, 2)
+    finally:
+        await run.stop()
+
+
+async def test_an_episode_starting_at_its_beginning_keeps_its_first_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An episode without a resume point needs no seek and loses nothing to the check."""
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, EPISODE, 0, _streamdetails_for(uri=EPISODE))
+    engine = _FakeEngine(monkeypatch, _playback_event("buffering", uri=EPISODE, position_ms=0))
+    start = asyncio.create_task(run.start())
+    try:
+        async with asyncio.timeout(5):
+            await run._started.wait()
+            engine.capture.feed_data(_audio(0.1))
+            await asyncio.sleep(0.1)
+            # not decided before the engine plays
+            assert not start.done()
+            await engine.handlers[0](_playback_event("playing", uri=EPISODE, position_ms=40))
+            await start
+        engine.client.seek.assert_not_called()
+        engine.sink.suspend.assert_not_called()
+        assert _cushioned(run) == _audio(0.1)
+    finally:
+        start.cancel()
+        await run.stop()
+
+
+async def test_an_episode_resumed_by_music_assistant_seeks_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A requested position wins over the one Spotify holds."""
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, EPISODE, 30_000, _streamdetails_for(uri=EPISODE))
+    engine = _FakeEngine(monkeypatch, _playback_event("playing", uri=EPISODE, position_ms=226_000))
+    try:
+        assert await _start_with_audio(run, engine, _audio(0.1)) == b""
+        engine.client.seek.assert_awaited_once_with(30_000)
+    finally:
+        await run.stop()
+
+
+async def test_a_track_is_not_checked_for_a_resume_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only episodes have one, and a track should start without delay."""
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, TRACK_A, 0, _streamdetails_for(uri=TRACK_A))
+    engine = _FakeEngine(monkeypatch, _playback_event("playing", uri=TRACK_A, position_ms=5000))
+    try:
+        assert await _start_with_audio(run, engine, _audio(0.1)) == _audio(0.1)
+        engine.client.seek.assert_not_called()
+    finally:
+        await run.stop()
+
+
+async def test_an_episode_whose_engine_ends_during_the_check_is_left_to_its_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refused episode is reported as refused, not as a failed seek."""
+    backend = _streamable_backend(tmp_path)
+    run = _SingleTrackRun(backend, EPISODE, 0, _streamdetails_for(uri=EPISODE))
+    engine = _FakeEngine(
+        monkeypatch,
+        _playback_event("buffering", uri=EPISODE, position_ms=0),
+        _playback_event("idle", uri=EPISODE),
+    )
+    try:
+        async with asyncio.timeout(3):
+            await run.start()
+        engine.client.seek.assert_not_called()
+    finally:
+        await run.stop()
+
+
+@pytest.mark.usefixtures("virtual_clock")
 async def test_a_seek_is_sent_again_until_the_engine_confirms_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1823,6 +2010,7 @@ async def test_a_seek_the_engine_cannot_take_fails_as_an_audio_error(tmp_path: P
         await run._seek(_client(run), 30_000)
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_the_drain_waits_for_a_capture_busy_elsewhere(tmp_path: Path) -> None:
     """Audio read but not yet taken by a capture blocked on a cushion is not yet drained."""
     run = _live_run(tmp_path)
@@ -2263,6 +2451,7 @@ async def _never_ready(*_args: Any) -> bool:
     return False
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize(
     ("exit_code", "lines", "error"),
     [
@@ -2295,6 +2484,7 @@ async def test_an_engine_exiting_at_its_start_fails_the_start_at_once(
         manager.ensure_fresh.assert_not_called()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_engine_without_a_stored_login_sends_the_user_back_through_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2321,6 +2511,7 @@ async def test_an_engine_without_a_stored_login_sends_the_user_back_through_setu
     assert (backend._data_dir / "settings").is_dir()
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_an_expired_build_is_named_in_the_warning_not_its_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

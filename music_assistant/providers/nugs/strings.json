@@ -13,6 +13,12 @@
       }
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to nugs.net",
+      "description": "Enter the username and password you sign in with at [nugs.net](https://www.nugs.net). You need a paid subscription."
+    }
+  },
   "media": {
     "recommendations": {
       "nugs_popular_shows": { "name": "Most Popular" },

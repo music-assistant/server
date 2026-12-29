@@ -1,32 +1,35 @@
 {
   "config_entries": {
+    "auth_method": {
+      "label": "How do you want to sign in?",
+      "options": {
+        "password": "Username and password",
+        "api_key": "API key"
+      },
+      "option_descriptions": {
+        "api_key": "Not every server has API keys."
+      }
+    },
     "api_key": {
-      "label": "API Key",
-      "description": "API key for authentication. If provided, username and password are not required."
+      "label": "API key"
+    },
+    "api_key_saved": {
+      "label": "[%key:provider.opensubsonic::config_entries::api_key::label%]",
+      "description": "Leave this empty to keep the API key you entered before."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "Your username for this Open Subsonic server. Not required when using an API key."
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "The password associated with the username. Not required when using an API key."
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "baseURL": {
-      "label": "Base URL",
-      "description": "Base URL for the server, e.g. https://subsonic.mydomain.tld"
-    },
-    "port": {
-      "label": "Port",
-      "description": "Port Number for the server"
-    },
-    "path": {
-      "label": "Server Path",
-      "description": "Path to append to the base URL for the Subsonic server, this is likely empty unless you are path routing on a proxy"
+      "label": "Server",
+      "description": "For example `http://192.168.1.4:4533` or `https://music.example.com`."
     },
     "music_folder_id": {
-      "label": "Music Folder ID",
-      "description": "Limit library sync, search, and the starred, newest, and most-played rows to this folder. Playlists, artist albums, top tracks, and similar tracks are not filtered."
+      "label": "Music folder ID",
+      "description": "Leave this empty to use all folders. Enter an ID to limit library sync, search, and the starred, newest, and most-played rows to this folder. Playlists, artist albums, top tracks, and similar tracks are not filtered."
     },
     "enable_podcasts": {
       "label": "Enable Podcasts",
@@ -38,7 +41,7 @@
     },
     "enable_legacy_auth": {
       "label": "Send Password Instead of Token",
-      "description": "Send your password itself instead of a secure token when signing in, for servers that don't support token sign-in. Without HTTPS, others on your network can then read your password. Not used with an API key."
+      "description": "Send your password itself instead of a secure token when signing in, for servers that don't support token sign-in. Without HTTPS, others on your network can then read your password."
     },
     "recommend_favorites": {
       "label": "Recommend Favorites",
@@ -65,6 +68,20 @@
       "description": "When enumerating items from the server, how many should be in each request. Smaller will require more requests but is better for low bandwidth connections. The Open Subsonic spec says the max value for this is 500 items."
     }
   },
+  "setup_flow": {
+    "auth_method": {
+      "title": "Connect to your music server",
+      "description": "This works with servers that support the OpenSubsonic API, such as Navidrome and Gonic."
+    },
+    "user": {
+      "title": "Connect to your music server",
+      "description": "Enter the address of your server, and the username and password you sign in with there."
+    },
+    "api_key": {
+      "title": "Connect to your music server",
+      "description": "Enter the address of your server and an API key. You create that key on your server, in the settings of your account."
+    }
+  },
   "media": {
     "recommendations": {
       "starred_items": {
@@ -78,6 +95,7 @@
   "errors": {
     "certificate_not_trusted": "The certificate of {0} is not trusted.",
     "connect_failed": "Failed to connect to {0}, check your settings.",
+    "invalid_address": "Enter the full address, starting with http:// or https://. For example http://192.168.1.4:4533.",
     "create_playlist_failed": "Failed to create playlist with name '{0}'.",
     "secure_connection_failed": "Could not open a secure connection to {0}. If the server only serves plain http, use an http:// address."
   }

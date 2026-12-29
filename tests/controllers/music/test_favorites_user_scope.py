@@ -9,21 +9,26 @@ source, so a shared account is readable and still never written to.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from collections import defaultdict
+from functools import partial
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import MediaType, ProviderSharing, ProviderType
-from music_assistant_models.media_items import ProviderMapping
+from music_assistant_models.media_items import ProviderMapping, Track
 
+from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.music import MusicController
+from music_assistant.controllers.music.favorites import FavoritesStore
 from music_assistant.models.music_provider import MusicProvider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Coroutine, Mapping
 
 GET_CURRENT_USER = "music_assistant.controllers.music.controller.get_current_user"
 
@@ -57,6 +62,7 @@ def _controller(
     sources: Mapping[str, ProviderAccess | None],
     unavailable: set[str] | None = None,
     served_by: Mapping[str, str] | None = None,
+    likes_sources: set[str] | None = None,
 ) -> MusicController:
     """
     Build a controller stub whose only live parts are the access records and the registry.
@@ -65,23 +71,36 @@ def _controller(
     :param unavailable: Sources whose provider is loaded but not available.
     :param served_by: Sources whose lookup widens to another instance, the way
         ``mass.get_provider`` widens to a sibling account of the same domain.
+    :param likes_sources: Sources whose library tracks are their likes, like Spotify.
     """
     controller = MusicController.__new__(MusicController)
     controller.mass = Mock()
     controller.genres = AsyncMock()
+    controller.mass.music.favorites = FavoritesStore(controller.mass)
+    controller._library_like_locks = defaultdict(asyncio.Lock)
     set_music_source_access(controller.mass, dict(sources))
     unavailable = unavailable or set()
     served_by = served_by or {}
+    likes_sources = likes_sources or set()
     providers: dict[str, Mock] = {}
 
     def _provider_for(instance_id: str) -> Mock:
         if instance_id not in providers:
-            providers[instance_id] = Mock(
+            prov = Mock(
                 spec=MusicProvider,
                 set_favorite=AsyncMock(),
-                library_add=AsyncMock(),
-                library_remove=AsyncMock(),
+                library_add=AsyncMock(return_value=True),
+                library_remove=AsyncMock(return_value=True),
+                list_library_track=AsyncMock(),
+                unlist_library_track=AsyncMock(),
+                library_tracks_are_likes=instance_id in likes_sources,
             )
+            prov.mass = controller.mass
+            # the real rule, against the access records and the users of this stub
+            prov.library_tracks_are_user_likes = partial(
+                MusicProvider.library_tracks_are_user_likes, prov
+            )
+            providers[instance_id] = prov
         prov = providers[instance_id]
         prov.type = ProviderType.MUSIC
         prov.instance_id = instance_id
@@ -393,7 +412,11 @@ async def test_a_dislike_on_a_provider_item_pulls_it_into_the_library(
     )
     controller.get_item = AsyncMock(return_value=prov_item)  # type: ignore[method-assign]
     controller.add_item_to_library = AsyncMock()  # type: ignore[method-assign]
-    ctrl = Mock(set_favorite=AsyncMock(), add_item_to_library=AsyncMock(return_value=library_item))
+    ctrl = Mock(
+        set_favorite=AsyncMock(),
+        add_item_to_library=AsyncMock(return_value=library_item),
+        get_visible_library_item_by_prov_id=AsyncMock(return_value=None),
+    )
     controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
     controller.library_favorites_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
 
@@ -477,7 +500,9 @@ async def test_clearing_a_favorite_on_a_provider_item_changes_nothing(
     )
     controller.get_item = AsyncMock(return_value=prov_item)  # type: ignore[method-assign]
     controller.add_item_to_library = AsyncMock()  # type: ignore[method-assign]
-    ctrl = Mock(set_favorite=AsyncMock())
+    ctrl = Mock(
+        set_favorite=AsyncMock(), get_visible_library_item_by_prov_id=AsyncMock(return_value=None)
+    )
     controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
 
     await controller.set_item_favorite(prov_item, None)
@@ -514,3 +539,310 @@ async def test_a_down_own_source_is_skipped_rather_than_served_by_a_sibling(
     assert all(not prov.set_favorite.called for prov in seen.values())
     # the library row is still the user's own, so the star is not lost
     ctrl.set_favorite.assert_awaited_once_with("42", True, [ME])
+
+
+# sources whose library tracks are their likes (like Spotify): MINE, THEIRS and WHOLE_HOME;
+# ALSO_MINE keeps a favorite of its own (like Apple Music)
+LIKES_ACCOUNTS: dict[str, ProviderAccess | None] = {
+    **THREE_ACCOUNTS,
+    ALSO_MINE: _owned(ME),
+    WHOLE_HOME: None,
+}
+HOME_ASSISTANT = User(user_id="user-ha", username=HOMEASSISTANT_SYSTEM_USER, role=UserRole.SERVICE)
+
+
+def _likes_controller(
+    sync_back: bool = True, users: tuple[User, ...] = (_user(ME), _user(SOMEBODY_ELSE))
+) -> tuple[MusicController, Mock]:
+    """
+    Return a controller stub whose MINE, THEIRS and WHOLE_HOME sources hold their likes.
+
+    Background tasks are kept until :func:`_run_tasks` runs them.
+
+    :param sync_back: Whether library sync back is on for every source.
+    :param users: The users of the home.
+    """
+    controller = _controller(LIKES_ACCOUNTS, likes_sources={MINE, THEIRS, WHOLE_HOME})
+    mass = cast("Mock", controller.mass)
+    mass.webserver.auth.list_users = AsyncMock(return_value=list(users))
+    pending: list[Coroutine[Any, Any, Any]] = []
+    mass.create_task.side_effect = lambda target, *_a, **_k: pending.append(target)
+    controller.pending_tasks = pending  # type: ignore[attr-defined]
+    ctrl = Mock(set_favorite=AsyncMock())
+    controller.get_controller = Mock(return_value=ctrl)  # type: ignore[method-assign]
+    controller.library_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
+    controller.library_sync_back_enabled = Mock(return_value=sync_back)  # type: ignore[method-assign]
+    controller.library_favorites_edit_supported = Mock(return_value=True)  # type: ignore[method-assign]
+    return controller, ctrl
+
+
+async def _run_tasks(controller: MusicController) -> None:
+    """Run the background tasks the controller started, as the event loop would."""
+    pending: list[Coroutine[Any, Any, Any]] = controller.pending_tasks  # type: ignore[attr-defined]
+    while pending:
+        await pending.pop(0)
+
+
+def _library_track(*mappings: ProviderMapping) -> Track:
+    """Return library track 42 with the given provider mappings."""
+    return Track(item_id="42", provider="library", name="Track", provider_mappings=set(mappings))
+
+
+@pytest.mark.parametrize("in_library", [False, True])
+async def test_a_like_adds_the_track_to_a_library_that_holds_the_likes(
+    monkeypatch: pytest.MonkeyPatch, in_library: bool
+) -> None:
+    """
+    A like is a library add on the service, not a favorite.
+
+    Also for a track the library holds without a like at the service, such as one an album
+    import brought in.
+    """
+    _as_user(monkeypatch, _user())
+    controller, _ = _likes_controller()
+    row = _library_track(
+        _mapping(MINE, "mine-42", in_library=in_library),
+        _mapping(ALSO_MINE, "also-42", in_library=True),
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+
+    await controller.add_item_to_favorites(row)
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    seen[MINE].library_add.assert_awaited_once()
+    added = seen[MINE].library_add.call_args.args[0]
+    assert (added.provider, added.item_id) == (MINE, "mine-42")
+    seen[MINE].list_library_track.assert_awaited_once_with(42, "mine-42")
+    seen[MINE].set_favorite.assert_not_called()
+    seen[MINE].library_remove.assert_not_called()
+    # the other source keeps its own favorite
+    seen[ALSO_MINE].set_favorite.assert_awaited_once_with("also-42", MediaType.TRACK, True)
+
+
+@pytest.mark.parametrize("in_library", [True, False])
+@pytest.mark.parametrize("favorite", [None, False])
+async def test_a_removed_like_or_a_dislike_removes_the_track_from_that_library(
+    monkeypatch: pytest.MonkeyPatch, favorite: bool | None, in_library: bool
+) -> None:
+    """Taking the like off or disliking the track removes it there, then unlists it."""
+    _as_user(monkeypatch, _user())
+    controller, ctrl = _likes_controller()
+    row = _library_track(
+        _mapping(MINE, "mine-42", in_library=in_library),
+        _mapping(ALSO_MINE, "also-42", in_library=True),
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+
+    await controller.set_item_favorite(row, favorite)
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    seen[MINE].library_remove.assert_awaited_once_with("mine-42", MediaType.TRACK)
+    seen[MINE].unlist_library_track.assert_awaited_once_with(42)
+    seen[MINE].library_add.assert_not_called()
+    seen[MINE].set_favorite.assert_not_called()
+    ctrl.set_favorite.assert_awaited_once_with("42", favorite, [ME])
+
+
+@pytest.mark.parametrize("favorite", [True, None])
+async def test_a_write_the_service_did_not_confirm_keeps_the_listing(
+    monkeypatch: pytest.MonkeyPatch, favorite: bool | None
+) -> None:
+    """Only an add or removal the service confirmed changes what the last listing holds."""
+    _as_user(monkeypatch, _user())
+    controller, _ = _likes_controller()
+    row = _library_track(_mapping(MINE, "mine-42", in_library=True))
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+    mine = cast("Mock", controller.mass.get_provider(MINE))
+    mine.library_add.return_value = False
+    mine.library_remove.return_value = False
+
+    await controller.set_item_favorite(row, favorite)
+    await _run_tasks(controller)
+
+    assert mine.library_add.await_count + mine.library_remove.await_count == 1
+    mine.list_library_track.assert_not_awaited()
+    mine.unlist_library_track.assert_not_awaited()
+
+
+@pytest.mark.parametrize("favorite", [True, None, False])
+async def test_nothing_is_written_to_that_library_with_sync_back_off(
+    monkeypatch: pytest.MonkeyPatch, favorite: bool | None
+) -> None:
+    """With sync back off the service's library is left alone, whatever the user does."""
+    _as_user(monkeypatch, _user())
+    controller, ctrl = _likes_controller(sync_back=False)
+    row = _library_track(
+        _mapping(MINE, "mine-42", in_library=not favorite),
+        _mapping(ALSO_MINE, "also-42", in_library=True),
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+
+    await controller.set_item_favorite(row, favorite)
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    seen[MINE].library_add.assert_not_called()
+    seen[MINE].library_remove.assert_not_called()
+    seen[MINE].set_favorite.assert_not_called()
+    ctrl.set_favorite.assert_awaited_once_with("42", favorite, [ME])
+
+
+async def test_another_members_library_of_likes_is_never_written_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user's unlike removes the track from their own account only."""
+    _as_user(monkeypatch, _user())
+    controller, ctrl = _likes_controller()
+    row = _library_track(
+        _mapping(MINE, "mine-42", in_library=True), _mapping(THEIRS, "theirs-42", in_library=True)
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+    ctrl.get_library_item = AsyncMock(return_value=row)
+
+    await controller.remove_item_from_favorites(MediaType.TRACK, "42")
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    seen[MINE].library_remove.assert_awaited_once_with("mine-42", MediaType.TRACK)
+    assert THEIRS not in seen
+
+
+@pytest.mark.parametrize("outside_the_library", ["provider_track", "disliked_row"])
+async def test_a_like_on_a_track_outside_the_library_stores_it_once(
+    monkeypatch: pytest.MonkeyPatch, outside_the_library: str
+) -> None:
+    """
+    A like on a track outside the library stores one library row.
+
+    The service gets the add of the library and the confirmed one of the like, which is the
+    same add twice.
+    """
+    _as_user(monkeypatch, _user())
+    controller, ctrl = _likes_controller()
+    liked: Track
+    if outside_the_library == "provider_track":
+        liked = Track(
+            item_id="mine-42",
+            provider=MINE,
+            name="Track",
+            provider_mappings={_mapping(MINE, "mine-42")},
+        )
+    else:
+        liked = _library_track(_mapping(MINE, "mine-42", in_library=False))
+    # what the database hands back: the add stored the mapping as in the library
+    stored = _library_track(_mapping(MINE, "mine-42", in_library=True))
+    controller.get_item = AsyncMock(return_value=liked)  # type: ignore[method-assign]
+    ctrl.get_visible_library_item_by_prov_id = AsyncMock(return_value=None)
+    ctrl.add_item_to_library = AsyncMock(return_value=stored)
+    controller.mass.metadata.update_metadata = AsyncMock()  # type: ignore[method-assign]
+
+    await controller.add_item_to_favorites(liked)
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    ctrl.add_item_to_library.assert_awaited_once()
+    assert seen[MINE].library_add.await_count == 2
+    seen[MINE].list_library_track.assert_awaited_once_with(42, "mine-42")
+    seen[MINE].set_favorite.assert_not_called()
+    ctrl.set_favorite.assert_awaited_once_with("42", True, [ME])
+
+
+async def test_an_unlike_taken_back_before_the_next_sync_adds_the_track_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A like right after an unlike must add the track back, not trust the last sync."""
+    _as_user(monkeypatch, _user())
+    controller, _ = _likes_controller()
+    row = _library_track(
+        _mapping(MINE, "mine-42", in_library=True),
+        _mapping(ALSO_MINE, "also-42", in_library=True),
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+
+    await controller.set_item_favorite(row, None)
+    await controller.set_item_favorite(row, True)
+    await _run_tasks(controller)
+
+    seen = controller.providers_seen  # type: ignore[attr-defined]
+    seen[MINE].library_remove.assert_awaited_once_with("mine-42", MediaType.TRACK)
+    seen[MINE].library_add.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("source", "users", "coupled"),
+    [
+        # a source of the whole home in a home of two people holds no one person's likes
+        pytest.param(WHOLE_HOME, (_user(ME), _user(SOMEBODY_ELSE)), False, id="home-two"),
+        pytest.param(WHOLE_HOME, (_user(ME),), True, id="home-one"),
+        # the Home Assistant system user is no person
+        pytest.param(WHOLE_HOME, (_user(ME), HOME_ASSISTANT), True, id="home-one-ha"),
+        pytest.param(
+            WHOLE_HOME, (_user(ME), _user(SOMEBODY_ELSE), HOME_ASSISTANT), False, id="home-two-ha"
+        ),
+        pytest.param(MINE, (_user(ME), _user(SOMEBODY_ELSE)), True, id="owned-two"),
+    ],
+)
+async def test_only_an_account_of_one_user_writes_likes_to_its_library(
+    monkeypatch: pytest.MonkeyPatch, source: str, users: tuple[User, ...], coupled: bool
+) -> None:
+    """The library of an account several users share is no user's likes, so it is not written."""
+    _as_user(monkeypatch, _user())
+    controller, _ = _likes_controller(users=users)
+    row = _library_track(
+        _mapping(source, "liked-42", in_library=True),
+        _mapping(ALSO_MINE, "also-42", in_library=True),
+    )
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+
+    await controller.set_item_favorite(row, True)
+    await controller.set_item_favorite(row, None)
+    await _run_tasks(controller)
+
+    prov = controller.providers_seen[source]  # type: ignore[attr-defined]
+    assert prov.library_add.await_count == (1 if coupled else 0)
+    assert prov.library_remove.await_count == (1 if coupled else 0)
+    # an account that is not coupled takes the favorite as any other source does
+    assert prov.set_favorite.call_count == (0 if coupled else 2)
+
+
+async def test_a_quick_unlike_and_like_reach_the_service_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A like given while the service still handles the unlike before it waits for that."""
+    _as_user(monkeypatch, _user())
+    controller, _ = _likes_controller()
+    row = _library_track(_mapping(MINE, "mine-42", in_library=True))
+    controller.get_item = AsyncMock(return_value=row)  # type: ignore[method-assign]
+    mine = cast("Mock", controller.mass.get_provider(MINE))
+    writes: list[str] = []
+    removal_answered = asyncio.Event()
+
+    def _record(write: str, result: bool | None = None) -> Callable[..., bool | None]:
+        def _side_effect(*_args: object) -> bool | None:
+            writes.append(write)
+            return result
+
+        return _side_effect
+
+    async def _library_remove(*_args: object) -> bool:
+        writes.append("remove")
+        await removal_answered.wait()
+        return True
+
+    mine.library_remove.side_effect = _library_remove
+    mine.unlist_library_track.side_effect = _record("unlist")
+    mine.library_add.side_effect = _record("add", True)
+    mine.list_library_track.side_effect = _record("list")
+
+    await controller.set_item_favorite(row, None)
+    await controller.set_item_favorite(row, True)
+    pending: list[Coroutine[Any, Any, Any]] = controller.pending_tasks  # type: ignore[attr-defined]
+    running = [asyncio.create_task(write) for write in pending]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    removal_answered.set()
+    await asyncio.gather(*running)
+
+    assert writes == ["remove", "unlist", "add", "list"]

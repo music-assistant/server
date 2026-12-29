@@ -1228,6 +1228,7 @@ async def test_track_on_a_source_the_queue_may_not_use_is_skipped(
     ctrl.mass.get_provider = music.mass.get_provider
     ctrl.mass.streams.get_config_value.return_value = -17
     ctrl.mass.streams.audio = StreamsAudio(ctrl.mass)
+    ctrl.player_id_for = Mock(return_value=None)
     ctrl.update_items = Mock()
     current, blocked, following = _queue(
         ctrl,

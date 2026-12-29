@@ -30,7 +30,10 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_authenticated_user,
     set_current_user,
 )
-from music_assistant.controllers.webserver.helpers.login_flow import LoginFlowError
+from music_assistant.controllers.webserver.helpers.login_flow import (
+    ExternalIdentity,
+    LoginFlowError,
+)
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 
 if TYPE_CHECKING:
@@ -833,6 +836,24 @@ async def test_ha_username_link_refuses_an_account_linked_to_another_ha_user(
         await _link_by_username(auth_manager, "ha_other", "alice", ha_admin=True)
 
     assert await _get_ha_link(auth_manager, "ha_other") is None
+
+
+async def test_ha_username_link_refuses_an_account_linked_to_an_identity(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An account that signs in at an identity provider is not linked by username."""
+    existing = await auth_manager.create_user(username="alice")
+    identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC, issuer="https://idp.example.com/", subject="sub-1"
+    )
+    await auth_manager.identities.add_identity(existing.user_id, "oidc--1", identity)
+
+    with pytest.raises(auth_providers.HomeAssistantLinkRefused) as err:
+        await _link_by_username(auth_manager, "ha_alice", "alice", ha_admin=True)
+
+    assert err.value.translation_key == "home_assistant_link_refused"
+    assert await _get_ha_link(auth_manager, "ha_alice") is None
+    assert len(await auth_manager.database.get_rows("users")) == 1
 
 
 async def test_ha_username_link_leaves_an_already_linked_admin_signing_in(

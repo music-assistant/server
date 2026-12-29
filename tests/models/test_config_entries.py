@@ -95,12 +95,11 @@ class TestWebserverControllerConfigEntries:
         # These keys should have requires_reload=False (read dynamically)
         entries_not_requiring_reload = {
             "base_url",
-            "auth_allow_self_registration",
         }
 
         # This test documents the expected behavior
         assert len(entries_requiring_reload) == 5
-        assert len(entries_not_requiring_reload) == 2
+        assert len(entries_not_requiring_reload) == 1
 
 
 class MockMass:

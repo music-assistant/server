@@ -1,4 +1,4 @@
-"""Place a live source on the Sendspin timeline at the times the source wants it played."""
+"""Place a live source on a player's timeline at the times the source wants it played."""
 
 from __future__ import annotations
 
@@ -17,21 +17,24 @@ if TYPE_CHECKING:
 # beyond this the source's play times broke (seek, pause, dropout) instead of drifting
 MAX_DEVIATION_US = 20_000
 # under one cent of pitch, and far more than the skew between two real clocks
-_MAX_ADJUST = 500e-6
+MAX_ADJUST = 500e-6
 # AirPlay play times jitter by up to ~2 ms, so the loop acts on a smoothed deviation
 _SMOOTHING_S = 2.0
 # settling time of the critically damped drift loop; slow enough to stay inaudible
 _LOOP_TIME_CONSTANT_S = 25.0
-# aiosendspin moved a continuing commit later, as it does when audio comes too late for the
-# players' minimum buffer
+# the player's stream moved a continuing commit later, as aiosendspin does when audio comes
+# too late for the players' minimum buffer
 _REBASE_US = 1_000
 # audio that would end sooner than this from now can't reach the players in time
 MIN_LEAD_US = 50_000
-# lead kept beyond aiosendspin's floor, so the source's jitter doesn't get the audio moved again
+# lead kept beyond the stream's floor, so the source's jitter doesn't get the audio moved again
 _FLOOR_MARGIN_US = 20_000
 # lead beyond the floor at which the latency is won back: a win back is an audible cut, so a
 # lead that jitters by up to 20 ms must not have the audio moved and won back over and over
 _WIN_BACK_MARGIN_US = 40_000
+# how long the lead has to be that much beyond the floor first, as audio that comes in blocks
+# has a lead that goes up and down by the length of a block
+_WIN_BACK_AFTER_US = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +48,7 @@ class Placement:
     # fraction of extra output per input frame to resample the chunk with
     adjust: float
     generation: int
-    # when the chunk was placed, to learn aiosendspin's floor from where it moves a commit to
+    # when the chunk was placed, to learn the stream's floor from where it moves a commit to
     placed_at_us: int
     # placed at a play time, not just after the audio before it
     timed: bool = True
@@ -59,9 +62,9 @@ class LiveTimeline:
     and the timeline is absorbed by resampling at the ratio each placement carries, never by
     cutting the audio.
 
-    When the source sends its audio with less lead than the players' buffer needs, the audio
-    plays that much later than the source asks (the latency), until the source's lead grows
-    enough to win it back.
+    A stream can move audio that comes with less lead than its players' buffer needs, as the
+    one of Sendspin does. The audio then plays that much later than the source asks (the
+    latency), until the source's lead grows enough to win it back.
     """
 
     def __init__(self, sample_rate: int) -> None:
@@ -77,10 +80,12 @@ class LiveTimeline:
         self.rebases = 0
         # how much later than the source asks the audio plays, so the players get their buffer
         self.latency_us = 0
-        # lead aiosendspin needs from now on (the players' buffer), learned when it moves a commit
+        # lead the stream needs from now on (the players' buffer), learned when it moves a commit
         self._floor_us: int | None = None
         # lead the players ask for, which the floor follows when their group changes
         self._players_lead_us = 0
+        # since when the source's lead is enough to win the latency back, None while it is not
+        self._spare_since_us: int | None = None
         # the source's lead grew, so the audio that plays too late is being skipped
         self._winning_back = False
         self._generation = 0
@@ -118,7 +123,12 @@ class LiveTimeline:
             if self._end_us is None:
                 # nothing committed holds a new anchor back: take only the latency it needs
                 self.latency_us = round(short_us) + _FLOOR_MARGIN_US if short_us > 0 else 0
-            elif self.latency_us and -short_us >= _WIN_BACK_MARGIN_US:
+                self._spare_since_us = None
+            elif not self.latency_us or -short_us < _WIN_BACK_MARGIN_US:
+                self._spare_since_us = None
+            elif self._spare_since_us is None:
+                self._spare_since_us = now_us
+            elif now_us - self._spare_since_us >= _WIN_BACK_AFTER_US:
                 # the audio that now plays too late is skipped below, in one cut
                 self.latency_us = 0
                 self._winning_back = True
@@ -211,7 +221,7 @@ class LiveTimeline:
         error = self._deviation_us / 1e6
         skew = self._skew + error * dt / _LOOP_TIME_CONSTANT_S**2
         raw = 2 * error / _LOOP_TIME_CONSTANT_S + skew
-        if abs(raw) < _MAX_ADJUST:
+        if abs(raw) < MAX_ADJUST:
             # learning the skew while saturated would overshoot once the error is gone
             self._skew = skew
         self._adjust = self._clamp(raw)
@@ -222,7 +232,7 @@ class LiveTimeline:
 
     @staticmethod
     def _clamp(adjust: float) -> float:
-        return max(-_MAX_ADJUST, min(_MAX_ADJUST, adjust))
+        return max(-MAX_ADJUST, min(MAX_ADJUST, adjust))
 
 
 class DriftResampler:
@@ -255,7 +265,7 @@ class DriftResampler:
             joining = stream is None
             if stream is None:
                 stream = self._streams[channel_id] = soxr.ResampleStream(
-                    rate * (1 + _MAX_ADJUST), rate, audio_channels, dtype="float32", vr=True
+                    rate * (1 + MAX_ADJUST), rate, audio_channels, dtype="float32", vr=True
                 )
                 self._held[channel_id] = 0.0
             stream.set_io_ratio(rate * (1 - adjust), rate)
@@ -269,6 +279,14 @@ class DriftResampler:
             frames = np.frombuffer(pcm, dtype=np.float32).reshape(-1, audio_channels)
             out.append(self._feed(channel_id, stream, frames, adjust))
         return out
+
+    def held_frames(self, channel_id: UUID) -> float:
+        """
+        Return how many input frames of a channel are held back, to be put out with the next.
+
+        :param channel_id: The id of the channel.
+        """
+        return self._held.get(channel_id, 0.0)
 
     def reset(self) -> None:
         """Drop the audio held back, for a new anchor."""

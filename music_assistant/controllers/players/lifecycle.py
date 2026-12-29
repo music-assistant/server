@@ -757,7 +757,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
                 # the audio of the player went with this protocol: let the plugin owning
                 # a live source release its session, and the queue go idle
                 await self._release_audio_source(player.player_id)
-                self.mass.player_queues.on_player_detached(player.player_id)
+                self.mass.player_queues.on_player_detached(
+                    player.player_id, provider_unloading=protocol.provider.unloading
+                )
         protocol.set_player(None)
         await self._run_on_detach(protocol)
         return player

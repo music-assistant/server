@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
@@ -64,7 +64,12 @@ from music_assistant.controllers.streams.constants import PacingProfile
 from music_assistant.helpers.audio import get_mime_type
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import Player
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from tests.common import (
@@ -1486,7 +1491,11 @@ class TestMemberCodec:
         _set_playback_quality(member, PlaybackQuality.LOSSLESS_UNCOMPRESSED)
         ugp.stream = MagicMock(done=False, session_id="session-1")
         # the member plays this start through another protocol, set to the compressed level
-        linked_protocol = MagicMock(output_codec=ContentType.MP3, playable_formats=[])
+        linked_protocol = MagicMock(
+            output_codec=ContentType.MP3,
+            playable_formats=[],
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
+        )
         linked_protocol.deliveries_for = partial(PlayerProtocol.deliveries_for, linked_protocol)
         linked_protocol.deliverable_codec = partial(
             PlayerProtocol.deliverable_codec, linked_protocol
@@ -1825,9 +1834,11 @@ class TestMemberStream:
 
         with patch.object(
             type(protocol),
-            "requires_zero_wav_data_size",
+            "default_playback_quirks",
             new_callable=PropertyMock,
-            return_value=member_needs_it,
+            return_value=(
+                {PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE} if member_needs_it else set()
+            ),
         ):
             await _serve_member(mass, ugp, f"/ugp/{GROUP_PROTOCOL_ID}.wav{query}", stream_kwargs)
 
@@ -1926,8 +1937,10 @@ class _MemberQueue(UnlinkedQueueIds):
     def on_player_update(self, player: Player, changed_values: dict[str, tuple[Any, Any]]) -> None:
         """Ignore the player updates."""
 
-    def _drop_pending_step(self, queue_id: str) -> None:
-        """Hold no step to drop."""
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """Hold no step to take the place of."""
+        yield
 
     _show_play_action = PlayerQueuesController._show_play_action
 
@@ -2079,9 +2092,9 @@ class TestStreamContentLength:
         )
         with patch.object(
             type(protocol),
-            "requires_content_length",
+            "default_playback_quirks",
             new_callable=PropertyMock,
-            return_value=member_requires_it,
+            return_value={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if member_requires_it else set(),
         ):
             return await ugp._serve_ugp_stream(request)
 

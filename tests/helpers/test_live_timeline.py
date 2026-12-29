@@ -19,7 +19,7 @@ from aiosendspin.server.clock import ManualClock
 from aiosendspin.server.push_stream import MAIN_CHANNEL, PushStream
 from aiosendspin.server.roles import AudioRequirements
 
-from music_assistant.providers.sendspin.live_timeline import (
+from music_assistant.helpers.live_timeline import (
     MAX_DEVIATION_US,
     MIN_LEAD_US,
     DriftResampler,
@@ -204,16 +204,19 @@ def test_winning_back_more_than_a_chunk_skips_on_into_the_next() -> None:
     # the players' buffer moves it 12 ms
     timeline.committed(second, _START_US + chunk_us + 12_000, frames, frames)
 
-    skips = []
-    for index in range(2, 7):
-        placement = timeline.place(_START_US + index * chunk_us, frames, now_us - 100_000)
+    skips = {}
+    for index in range(2, 300):
+        play_us = _START_US + index * chunk_us
+        placement = timeline.place(play_us, frames, play_us - 400_000)
         assert placement is not None
-        skips.append(placement.skip_frames)
+        if placement.skip_frames:
+            skips[index] = placement.skip_frames
         if frames_in := frames - placement.skip_frames:
             assert timeline._end_us is not None
             timeline.committed(placement, round(timeline._end_us), frames_in, frames_in)
 
-    assert skips == [240, 240, 96, 0, 0]
+    # once the source has sent that much further ahead for a second
+    assert skips == {202: 240, 203: 240, 204: 96}
 
 
 def test_lead_that_stays_short_keeps_the_latency() -> None:
@@ -275,7 +278,7 @@ def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
     assert timeline.rebases == 1
     assert timeline.latency_us == pytest.approx(latency_us, abs=1_000)
     skipped = [i for i, p in enumerate(placements) if p.skip_frames]
-    assert skipped == ([] if latency_us else list(range(20, 26)))
+    assert skipped == ([] if latency_us else list(range(30, 36)))
     assert _deviation_us(timeline, _START_US + 6_000_000 + latency_us) == pytest.approx(
         0, abs=1_000
     )
@@ -294,6 +297,22 @@ def test_jittering_lead_is_not_moved_and_won_back_over_and_over(lead_over_floor_
     _run(timeline, play, now_us=now_us, floor_us=600_000)
 
     assert timeline.rebases <= 3
+    assert timeline.skipped_frames == 0
+
+
+@pytest.mark.parametrize("lead_over_floor_us", range(-60_000, 100_000, 20_000))
+def test_audio_in_blocks_is_not_moved_and_won_back_over_and_over(lead_over_floor_us: int) -> None:
+    """Audio that comes in blocks of 90 ms has a lead that goes up and down by as much."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(3000)]
+    now_us = [
+        round(p - 600_000 - lead_over_floor_us - (index % 4) * 30_000)
+        for index, p in enumerate(play)
+    ]
+
+    _run(timeline, play, now_us=now_us, floor_us=600_000)
+
+    assert timeline.rebases <= 2
     assert timeline.skipped_frames == 0
 
 
@@ -318,6 +337,31 @@ def test_new_anchor_takes_only_the_latency_its_lead_needs(lead_us: int, latency_
     assert anchor is not None
     assert timeline.latency_us == pytest.approx(latency_us, abs=1_000)
     assert anchor.play_start_us == pytest.approx(play_us + latency_us, abs=1_000)
+
+
+def test_new_anchor_does_not_win_back_at_once() -> None:
+    """The time the lead was long enough before a flush does not count after it."""
+    timeline = LiveTimeline(_RATE)
+    play = [_START_US + i * 100_000 for i in range(8)]
+    _run(
+        timeline,
+        play,
+        now_us=[p - (300_000 if i < 5 else 700_000) for i, p in enumerate(play)],
+        floor_us=600_000,
+    )
+    assert timeline.latency_us == pytest.approx(300_000, abs=1_000)
+
+    timeline.reset()
+    again = [_START_US + 10_000_000 + i * 100_000 for i in range(3)]
+    placements = _run(
+        timeline,
+        again,
+        now_us=[again[0] - 550_000, *(p - 660_000 for p in again[1:])],
+        floor_us=600_000,
+    )
+
+    assert timeline.latency_us == pytest.approx(70_000, abs=1_000)
+    assert [placement.skip_frames for placement in placements] == [0, 0, 0]
 
 
 @pytest.mark.parametrize(

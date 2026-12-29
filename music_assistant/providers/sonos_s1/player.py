@@ -35,9 +35,9 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.helpers.player import StreamPositionCounter
-from music_assistant.helpers.upnp import create_didl_metadata
+from music_assistant.helpers.upnp import create_didl_metadata, get_sonos_zone
 from music_assistant.models.player import DeviceInfo, Player, PlayerMedia, PlayerSource
-from music_assistant.models.player_protocol import PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import PlayableFormat, PlaybackQuirk, PlayerProtocol
 
 from .constants import (
     AVAILABILITY_TIMEOUT,
@@ -109,6 +109,9 @@ class SonosPlayer(PlayerProtocol):
         )
         self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, soco.ip_address)
         self._attr_device_info.add_identifier(IdentifierType.UUID, soco.uid)
+        # a renderer of another zone of the chassis shares its MAC address
+        if zone := get_sonos_zone(soco.uid):
+            self._attr_device_info.add_identifier(IdentifierType.ZONE, zone)
         mac_address = self._extract_mac_from_player_id()
         if mac_address:
             self._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac_address)
@@ -153,14 +156,14 @@ class SonosPlayer(PlayerProtocol):
         return SUBSCRIPTION_SERVICES - subscribed_services
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: a speaker pauses, resumes and seeks by asking for a part of a track."""
-        return True
-
-    @property
-    def requires_complete_files(self) -> bool:
-        """Return True: a WAV file that ends short of its length makes a speaker beep."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of a speaker in how it wants its audio delivered."""
+        return {
+            # a speaker pauses, resumes and seeks by asking for a part of a track
+            PlaybackQuirk.FETCHES_FILES,
+            # a WAV file that ends short of its length makes a speaker beep
+            PlaybackQuirk.REQUIRES_COMPLETE_FILES,
+        }
 
     @property
     def default_icy_metadata(self) -> IcyMetadata:
@@ -504,6 +507,8 @@ class SonosPlayer(PlayerProtocol):
         )
         self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, soco.ip_address)
         self._attr_device_info.add_identifier(IdentifierType.UUID, self.protocol_id)
+        if zone := get_sonos_zone(self.protocol_id):
+            self._attr_device_info.add_identifier(IdentifierType.ZONE, zone)
         mac_address = self._extract_mac_from_player_id()
         if mac_address:
             self._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac_address)

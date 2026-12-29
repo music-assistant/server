@@ -24,6 +24,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.constants import CONF_PLAYBACK_METHOD, CONF_SAMPLE_RATES, PlaybackMethod
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.raumfeld.constants import PLAYER_CONFIG_ENTRIES
 from music_assistant.providers.raumfeld.helpers import library_uri, play_mode_for
 from music_assistant.providers.raumfeld.player import (
@@ -189,7 +190,7 @@ def test_continuous_stream_is_the_default_playback_method() -> None:
 
 def test_a_room_fetches_files() -> None:
     """A room gets a track as a file where that is possible, so no setting has to tell."""
-    assert _flow_player().fetches_files is True
+    assert PlaybackQuirk.FETCHES_FILES in _flow_player().declared_playback_quirks
 
 
 def test_a_room_plays_flac_by_default() -> None:

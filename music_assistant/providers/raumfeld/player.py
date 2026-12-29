@@ -38,6 +38,7 @@ from music_assistant.constants import (
 from music_assistant.helpers.upnp import create_didl_metadata
 from music_assistant.models.player_protocol import (
     PlayableFormat,
+    PlaybackQuirk,
     PlayerProtocol,
     playable_formats_for,
 )
@@ -384,9 +385,10 @@ class RaumfeldPlayer(PlayerProtocol):
         return self._attr_supported_features
 
     @property
-    def fetches_files(self) -> bool:
-        """Return True: with flow mode off, a room gets a track in WAV or MP3 as a file."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of a room in how it wants its audio delivered."""
+        # with flow mode off, a room gets a track in WAV or MP3 as a file
+        return {PlaybackQuirk.FETCHES_FILES}
 
     @property
     def default_playback_method(self) -> PlaybackMethod:
@@ -1871,14 +1873,16 @@ class RaumfeldPlayer(PlayerProtocol):
                     "" if rates_fit else ", and may not play the format of its stream",
                 )
                 try:
-                    if queue.current_item.duration:
-                        await self.mass.player_queues.seek(
-                            queue.queue_id, int(queue.corrected_elapsed_time)
-                        )
-                    else:
-                        # a live stream (radio) has no position to seek to, so it starts again
-                        # live; a restart is no command that starts a Sync Group it renders
-                        with self.mass.players.without_member_power_on():
+                    # a restart is no command that starts a Sync Group it renders, nor one that
+                    # takes another player's stream
+                    with self.mass.players.without_member_power_on():
+                        if queue.current_item.duration:
+                            await self.mass.player_queues.seek(
+                                queue.queue_id, int(queue.corrected_elapsed_time)
+                            )
+                        else:
+                            # a live stream (radio) has no position to seek to, so it starts
+                            # again live
                             await self.mass.player_queues.resume(queue.queue_id, fade_in=False)
                 except MusicAssistantError as err:
                     self.logger.debug(

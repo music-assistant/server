@@ -242,7 +242,7 @@ async def test_live_level_follows_the_volume_until_stopped(
         if volume_level == 35:
             at_35.set()
 
-    monkeypatch.setattr(mass.players, "cmd_volume_set", AsyncMock(side_effect=_set_volume))
+    monkeypatch.setattr(mass.players, "set_volume_instantly", AsyncMock(side_effect=_set_volume))
 
     controller.set_volume(session.session_id, 35)
     await at_35.wait()
