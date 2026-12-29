@@ -28,6 +28,7 @@ FAKE_JWT = "eyJmYWtl.eyJmYWtlLXBheWxvYWQ.ZmFrZS1zaWduYXR1cmU"
         "code",
         "Code",
         "code_verifier",
+        "device_code",
         "Values",
     ],
 )
