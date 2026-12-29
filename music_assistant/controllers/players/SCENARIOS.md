@@ -1944,6 +1944,17 @@ Sendspin the same way when it starts.
   - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
   - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
 
+### GROUP-114 · What players would group on is known without grouping them
+
+Kitchen and Office are Sonos speakers that are not grouped. A provider asks what the two would
+play through as a group: Kitchen's own protocol, with Office's on it. For Kitchen alone it is
+Kitchen's own protocol with nothing on it. No speaker gets a command for the answer, and a join
+afterwards goes as told. A sync group that does not play yet uses it to prepare its first track
+for the protocol its members then play on.
+
+- End-to-end: **no**: the answer goes to a provider, a client does not see it.
+- Proven by: `test_grouping.py::test_what_players_would_play_through_as_a_group_is_told_without_grouping_them`
+
 ### GROUP-10 · A playing leader moves to the protocol a new member needs
 
 Lounge plays through its own protocol. The user adds Study, which can only follow over AirPlay:
