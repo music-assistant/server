@@ -2131,10 +2131,18 @@ holds the others. The members also keep their place when they drop off while Dow
 control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline,
 it stays out.
 
+When Office restarts, Kitchen's device can let it go seconds before the old connection to Office
+ends, as with Sonos. Office itself still says that it follows Kitchen then, so it stays in
+Downstairs and plays along again once it is connected, also with a fixed member list. When Office
+says that it follows no one any more, it was taken out in the vendor's app, and it stays out
+(GROUP-78, GROUP-80).
+
 - End-to-end: **yes**. A dynamic sync group of three AirPlay, Sendspin or Snapcast players; take a
-  member, the leader, or all three off the network for a while.
+  member, the leader, or all three off the network for a while. The restart needs two Sonos
+  speakers, one of them on a socket the lab can switch.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `test_member_left_by_itself.py::test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
   - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_leader_that_left_the_network_plays_along_again_once_it_is_back`

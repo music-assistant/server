@@ -9,6 +9,8 @@ from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature
 from music_assistant_models.player import PlayerSource
 
+from music_assistant.models.player_protocol import PlayerProtocol
+
 from .harness import DEFAULT_FEATURES, FakeProtocol, Scenario
 
 if TYPE_CHECKING:
@@ -412,6 +414,62 @@ async def test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back
         assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
         assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
     await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, dynamic: bool, restarted: bool
+) -> None:
+    """
+    A member that restarted plays along again; one that was taken out at the device stays out.
+
+    The leader lets it go in both cases, seconds before the member itself says anything: it
+    loses its old connection and comes back, or reports that it follows no one any more.
+
+    :param dynamic: Whether the members of the group can change.
+    :param restarted: Whether the device of the member restarted.
+    """
+    silent: set[str] = set()
+    derived = PlayerProtocol.synced_to
+    monkeypatch.setattr(
+        FakeProtocol,
+        "synced_to",
+        property(
+            lambda protocol: (
+                "sonos_kitchen"
+                if protocol.protocol_id in silent
+                else derived.__get__(protocol, FakeProtocol)
+            )
+        ),
+    )
+    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=dynamic)
+    office_id = _player_id(scenario, office)
+    silent.add(office.protocol_id)
+    await scenario.report(kitchen, group_members=[kitchen.protocol_id, den.protocol_id])
+    await scenario.advance(10)
+    kitchen.commands.clear()
+
+    silent.clear()
+    if restarted:
+        await scenario.report(office, available=False)
+        await scenario.advance(5)
+        await _come_back(scenario, office)
+    else:
+        await scenario.report(office, playback_state=PlaybackState.IDLE, current_media=None)
+        await scenario.advance(5)
+        # the leader reports on, as at a change of volume or track
+        await scenario.report(kitchen, volume_level=30)
+        await scenario.advance(5)
+        await scenario.idle()
+
+    assert (("set_members", ["sonos_office"], None) in kitchen.commands) is restarted
+    leader_id = _player_id(scenario, kitchen) if restarted else None
+    assert _state(scenario, office_id).synced_to == leader_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+    is_member = office_id in _state(scenario, group_id).group_members
+    assert is_member is (restarted or not dynamic)
 
 
 @pytest.mark.parametrize("plays_on", [True, False])

@@ -2469,6 +2469,11 @@ class SyncGroupPlayer(PlayerProtocol):
             if member is None or not _is_online(member):
                 # a member that dropped off the network stays in the group until it is back
                 continue
+            if member.synced_to == current_leader.player_id:
+                # it did not say itself that it left, as a speaker that restarted: judge it later
+                self._left_member_ids.add(member_id)
+                self._schedule_drop_left_members(current_leader)
+                continue
             target = self._resolve_session_target(member, domain)
             if target and target.rejoins_group(group_id):
                 continue
