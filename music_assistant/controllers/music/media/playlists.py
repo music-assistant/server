@@ -2828,7 +2828,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         """
         Return the provider instance and playlist id there that a change of the items goes to.
 
-        The user's own account comes before one without an owner.
+        An account that has the playlist in its library comes before one that does not,
+        and the user's own account before one without an owner.
 
         :param playlist: The library playlist about to be changed.
         :raises MediaNotFoundError: The playlist is on no available music source of the caller.
@@ -2837,6 +2838,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
         user = get_current_user()
         if user is None or self._is_music_assistant_playlist(playlist):
             return self._select_provider_id(playlist)
+        # the other accounts of a streaming service only got a copy of the link
+        if held := {x for x in playlist.provider_mappings if x.in_library}:
+            playlist = replace(playlist, provider_mappings=held)
         # several accounts of a media server can list the same playlist
         writable = {
             mapping

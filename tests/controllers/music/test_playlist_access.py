@@ -53,7 +53,7 @@ from music_assistant.providers.builtin import BuiltinProvider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from music_assistant.controllers.music.media.playlists import PlaylistController
     from music_assistant.mass import MusicAssistant
@@ -1412,17 +1412,23 @@ def accounts(
         music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
 
 
-async def _add_listed_by(playlists: PlaylistController, *instance_ids: str) -> Playlist:
-    """Add one playlist that each of these accounts lists to the library."""
+async def _add_listed_by(
+    playlists: PlaylistController, *instance_ids: str, copied_to: Iterable[str] = ()
+) -> Playlist:
+    """
+    Add one playlist that each of these accounts lists to the library.
+
+    :param copied_to: Accounts that only got a copy of the link, as on a streaming service.
+    """
     playlist = _playlist("On the media server", provider_domain="opensubsonic")
     playlist.provider_mappings = {
         ProviderMapping(
             item_id=playlist.item_id,
             provider_domain="opensubsonic",
             provider_instance=instance_id,
-            in_library=True,
+            in_library=None if instance_id in copied_to else True,
         )
-        for instance_id in instance_ids
+        for instance_id in (*instance_ids, *copied_to)
     }
     return await _add(playlists, playlist)
 
@@ -1572,6 +1578,35 @@ async def test_an_edit_falls_back_on_an_account_without_an_owner(
         await _edit(playlists, "add", added.item_id, MEMBER)
 
     assert _edited(accounts) == [ACCOUNT_OF_HOME]
+
+
+@pytest.mark.parametrize(
+    ("held_by", "target"),
+    [
+        pytest.param(ACCOUNT_OF_HOME, ACCOUNT_OF_HOME, id="source-without-owner"),
+        pytest.param(ACCOUNT_OF_OWNER, None, id="source-of-another-user"),
+    ],
+)
+async def test_an_account_with_only_a_copied_link_is_passed_over(
+    playlists: PlaylistController,
+    accounts: dict[str, MagicMock],
+    held_by: str,
+    target: str | None,
+) -> None:
+    """The link copied to the user's own account is not the playlist in its library."""
+    added = await _add_listed_by(playlists, held_by, copied_to=[ACCOUNT_OF_MEMBER])
+
+    with _as_user(MEMBER):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+        if target is None:
+            with pytest.raises(InsufficientPermissions) as err:
+                await _edit(playlists, "add", added.item_id, MEMBER)
+            assert err.value.translation_key == "source_playlists_owner_only"
+        else:
+            await _edit(playlists, "add", added.item_id, MEMBER)
+
+    assert [item.provider for item in listed] == [held_by]
+    assert _edited(accounts) == ([target] if target else [])
 
 
 async def test_adding_a_single_track_needs_the_owner_of_the_source(
