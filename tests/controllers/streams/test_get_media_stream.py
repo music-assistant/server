@@ -2228,12 +2228,11 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
     """HLS radio is read at playback pace with a head start, and makes up a slow segment reload."""
     audio = _make_audio_controller()
 
-    async def _get_source(_details: StreamDetails) -> tuple[str, int, float]:
-        return "http://test.invalid/media.m3u8", 4, 20.0
+    async def _get_source(_details: StreamDetails) -> tuple[str, int]:
+        return "http://test.invalid/media.m3u8", 4
 
     monkeypatch.setattr(audio._radio, "get_hls_radio_source", _get_source)
     streamdetails = StreamDetails(
-        data={},
         provider="test_provider",
         item_id="station-1",
         audio_format=AudioFormat(content_type=ContentType.AAC),
@@ -2244,7 +2243,6 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
 
     _, _, extra_input_args = await audio._resolve_media_stream_source(streamdetails, 0, [])
 
-    assert streamdetails.data["hls_start_seconds"] == 20.0
     assert extra_input_args == [
         "-stream_loop",
         "-1",
@@ -2546,28 +2544,3 @@ async def test_full_radio_station_error_from_ffmpeg_feeder_remains_typed(
                 _make_pcm_format(),
             )
         )
-
-
-@pytest.mark.asyncio
-async def test_redundant_hls_radio_keeps_its_variant_on_restart(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A clean end of a redundant live stream reopens it with the same preference."""
-    audio, details, refresh, _ = _radio_refresh_setup(monkeypatch)
-    variant = "https://radio.example.com/b.m3u8"
-
-    async def _run(current: StreamDetails, *_args: Any) -> AsyncGenerator[bytes]:
-        if not refresh.await_count:
-            current.data = {"hls_radio_variant": variant}
-            yield b"first"
-        else:
-            assert current.data is not None
-            assert current.data["hls_radio_variant"] == variant
-            yield b"second"
-
-    monkeypatch.setattr(audio, "_get_media_stream", _run)
-    stream = audio.get_media_stream(details, _make_pcm_format())
-    assert await anext(stream) == b"first"
-    assert await anext(stream) == b"second"
-    await stream.aclose()
-    refresh.assert_awaited_once()

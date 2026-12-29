@@ -149,8 +149,6 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
-    STREAMDETAILS_HLS_START_SECONDS_KEY,
-    STREAMDETAILS_HLS_VARIANT_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
@@ -159,7 +157,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.dsp_loudness import PlayerDspLoudness
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.inband_titles import keep_title_state
+from music_assistant.controllers.streams.inband_titles import keep_radio_state
 from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
@@ -5868,13 +5866,6 @@ class StreamsAudio:
                         played = True
                         run_bytes += len(chunk)
                         yield chunk
-                if (
-                    run_bytes
-                    and streamdetails.stream_type == StreamType.HLS
-                    and isinstance(streamdetails.data, dict)
-                    and STREAMDETAILS_HLS_VARIANT_KEY in streamdetails.data
-                ):
-                    raise AudioError("HLS radio stream ended")
                 return
             except ProviderStreamLimitError:
                 raise
@@ -5907,18 +5898,7 @@ class StreamsAudio:
         streamdetails.path = fresh.path
         streamdetails.stream_type = fresh.stream_type
         streamdetails.audio_format = fresh.audio_format
-        data = keep_title_state(streamdetails.data, fresh.data)
-        if (
-            fresh.stream_type == StreamType.HLS
-            and isinstance(streamdetails.data, dict)
-            and STREAMDETAILS_HLS_VARIANT_KEY in streamdetails.data
-            and (data is None or isinstance(data, dict))
-        ):
-            data = {
-                **(data or {}),
-                STREAMDETAILS_HLS_VARIANT_KEY: streamdetails.data[STREAMDETAILS_HLS_VARIANT_KEY],
-            }
-        streamdetails.data = data
+        streamdetails.data = keep_radio_state(streamdetails.data, fresh.data)
 
     def _report_crossfade_mode(
         self,
@@ -6311,14 +6291,8 @@ class StreamsAudio:
             if streamdetails.media_type != MediaType.RADIO:
                 substream = await self._radio.get_hls_substream(streamdetails.path)
                 return substream.path, seek_position, extra_input_args
-            # HLS streams (especially the BBC) struggle when they're played directly
-            # with ffmpeg, where they just stop after some minutes,
-            # so we tell ffmpeg to loop around in this case.
-            path, start_segments, start_seconds = await self._radio.get_hls_radio_source(
-                streamdetails
-            )
-            if isinstance(streamdetails.data, dict):
-                streamdetails.data[STREAMDETAILS_HLS_START_SECONDS_KEY] = start_seconds
+            path, start_segments = await self._radio.get_hls_radio_source(streamdetails)
+            # Some HLS stations (especially the BBC) stop after a few minutes without looping.
             extra_input_args += [
                 "-stream_loop",
                 "-1",

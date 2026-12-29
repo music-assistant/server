@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import Any, Self, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
-from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.errors import AudioError, InvalidDataError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
@@ -379,23 +380,21 @@ async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
         aiohttp.ClientResponseError(MagicMock(), (), status=404),
         backup,
         _master_response(),
-        backup,
+        aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        aiohttp.ClientResponseError(MagicMock(), (), status=404),
         _master_response("new.m3u8"),
         backup,
     ]
-    for _ in range(2):
-        path, _, args = await audio._resolve_media_stream_source(details, 0, [])
-        assert path == _BACKUP
-        assert args[args.index("-live_start_index") + 1] == "-4"
-        assert details.data is not None
-        assert details.data["hls_start_seconds"] == 24.0
-    assert [str(call.args[0]) for call in get.call_args_list] == [
-        _MASTER,
-        "https://radio.example.com/a.m3u8",
-        _BACKUP,
-        _MASTER,
-        _BACKUP,
-    ]
+    path, _, args = await audio._resolve_media_stream_source(details, 0, [])
+    assert path == _BACKUP
+    assert args[args.index("-live_start_index") + 1] == "-4"
+    assert details.data is not None
+    assert details.data["hls_start_seconds"] == 24.0
+    assert details.data["hls_media_playlist_url"] == _BACKUP
+    path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
+    assert path == _BACKUP
+    assert details.data is not None
+    assert details.data["hls_radio_variant"] == _BACKUP
     path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
     assert path == "https://radio.example.com/a.m3u8"
 
@@ -428,3 +427,42 @@ async def test_hls_radio_only_tries_an_equivalent_backup_on_404(
     path, _, _ = await StreamsAudio(mass)._resolve_media_stream_source(_radio_details(), 0, [])
     assert path == "https://radio.example.com/a.m3u8"
     assert get.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_hls_radio_switches_on_restart_and_keeps_playing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restart loop resolves the actual playlist again and keeps the backup on refresh."""
+    mass = MagicMock()
+    audio = StreamsAudio(mass)
+    mass.get_provider.return_value.get_stream_details = AsyncMock(
+        side_effect=lambda *_: _radio_details()
+    )
+    monkeypatch.setattr(audio._radio, "resolve_radio_stream_details", AsyncMock())
+    monkeypatch.setattr("music_assistant.controllers.streams.audio.RADIO_RESTART_DELAY", 0)
+    media = _FakeResponse(b"", None, _MASTER)
+    mass.http_session_no_ssl.get.side_effect = [
+        _master_response(),
+        media,
+        _master_response(),
+        aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        media,
+        _master_response(),
+        media,
+    ]
+
+    async def _run(details: StreamDetails, *_args: Any) -> AsyncGenerator[bytes]:
+        path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
+        assert isinstance(path, str)
+        yield path.encode()
+        raise AudioError("Lost stream")
+
+    monkeypatch.setattr(audio, "_get_media_stream", _run)
+    stream = audio._get_restarting_radio_media_stream(
+        _radio_details(), AudioFormat(content_type=ContentType.PCM_S16LE), 0, None, 1
+    )
+    assert await anext(stream) == b"https://radio.example.com/a.m3u8"
+    assert await anext(stream) == _BACKUP.encode()
+    assert await anext(stream) == _BACKUP.encode()
+    await stream.aclose()

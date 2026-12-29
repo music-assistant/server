@@ -406,7 +406,7 @@ class RadioStreams:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
         return (await self.get_hls_variants(url))[0]
 
-    async def get_hls_variants(self, url: str, *, radio: bool = False) -> list[PlaylistItem]:
+    async def get_hls_variants(self, url: str) -> list[PlaylistItem]:
         """Resolve the best HLS variant and an equivalent backup if advertised."""
         timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
         # fetch master playlist and select (best) child playlist
@@ -447,7 +447,8 @@ class RadioStreams:
         if not _is_stream_url(substream.path):
             raise InvalidDataError(f"Unsupported HLS substream URL: {substream.path}")
         info = substream.stream_info
-        if radio and info and info.get("BANDWIDTH") and info.get("CODECS"):
+        # The parser splits at commas, leaving a multi-codec value without its closing quote.
+        if info and info.get("BANDWIDTH") and info.get("CODECS", "").endswith('"'):
             for other in substreams[1:]:
                 if other.stream_info != info:
                     continue
@@ -459,29 +460,35 @@ class RadioStreams:
                     return [substream, other]
         return [substream]
 
-    async def get_hls_radio_source(
-        self, streamdetails: StreamDetails
-    ) -> tuple[str, int, float | None]:
-        """Start on the last selected variant while the master still lists it."""
+    async def get_hls_radio_source(self, streamdetails: StreamDetails) -> tuple[str, int]:
+        """Return the radio URL and start offset in segments, trying its mirror on a 404."""
         assert isinstance(streamdetails.path, str)
-        variants = await self.get_hls_variants(streamdetails.path, radio=True)
+        variants = await self.get_hls_variants(streamdetails.path)
         if streamdetails.data is None:
             streamdetails.data = {}
         data = streamdetails.data
         if isinstance(data, dict):
-            previous = data.pop(STREAMDETAILS_HLS_VARIANT_KEY, None)
-            variants.sort(key=lambda variant: variant.path != previous)
-        selected = variants[0].path
-        try:
-            segments, seconds = await self.get_hls_radio_start(selected)
-        except MediaNotFoundError:
+            previous = data.get(STREAMDETAILS_HLS_VARIANT_KEY)
+            variants.sort(key=lambda item: item.path != previous)
             if len(variants) == 1:
-                return selected, HLS_RADIO_MIN_START_SEGMENTS, None
-            selected = variants[1].path
-            segments, seconds = await self.get_hls_radio_start(selected)
-        if len(variants) > 1 and isinstance(data, dict):
-            data[STREAMDETAILS_HLS_VARIANT_KEY] = selected
-        return selected, segments, seconds
+                data.pop(STREAMDETAILS_HLS_VARIANT_KEY, None)
+        for variant in variants:
+            try:
+                segments, seconds = await self.get_hls_radio_start(variant.path)
+            except MediaNotFoundError:
+                continue
+            if variant is not variants[0]:
+                self.logger.debug("Using an alternate HLS radio playlist after a 404")
+            break
+        else:
+            # The probe is advisory. Let ffmpeg try the preferred URL as before.
+            variant, segments, seconds = variants[0], HLS_RADIO_MIN_START_SEGMENTS, None
+        if isinstance(data, dict):
+            data[STREAMDETAILS_HLS_START_SECONDS_KEY] = seconds
+            data["hls_media_playlist_url"] = variant.path
+            if len(variants) > 1:
+                data[STREAMDETAILS_HLS_VARIANT_KEY] = variant.path
+        return variant.path, segments
 
     async def get_shoutcast_stream(  # noqa: PLR0915
         self, url: str, streamdetails: StreamDetails
@@ -986,9 +993,7 @@ class RadioStreams:
             # We cache the media_playlist_url in streamdetails.data to avoid re-resolving
             if streamdetails.data is None:
                 streamdetails.data = {}
-            media_playlist_url = streamdetails.data.get(
-                STREAMDETAILS_HLS_VARIANT_KEY
-            ) or streamdetails.data.get("hls_media_playlist_url")
+            media_playlist_url = streamdetails.data.get("hls_media_playlist_url")
             if not media_playlist_url:
                 try:
                     assert isinstance(streamdetails.path, str)  # for type checking
