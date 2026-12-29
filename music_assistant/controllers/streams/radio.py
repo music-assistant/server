@@ -406,7 +406,7 @@ class RadioStreams:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
         return (await self.get_hls_variants(url))[0]
 
-    async def get_hls_variants(self, url: str) -> list[PlaylistItem]:
+    async def get_hls_variants(self, url: str, preferred: str | None = None) -> list[PlaylistItem]:
         """Resolve the best HLS variant and an equivalent backup if advertised."""
         timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
         # fetch master playlist and select (best) child playlist
@@ -457,21 +457,17 @@ class RadioStreams:
                 except ValueError:
                     continue
                 if other.path != substream.path and _is_stream_url(other.path):
-                    return [substream, other]
+                    return [other, substream] if other.path == preferred else [substream, other]
         return [substream]
 
     async def get_hls_radio_source(self, streamdetails: StreamDetails) -> tuple[str, int]:
         """Return the radio URL and start offset in segments, trying its mirror on a 404."""
         assert isinstance(streamdetails.path, str)
-        variants = await self.get_hls_variants(streamdetails.path)
         if streamdetails.data is None:
             streamdetails.data = {}
         data = streamdetails.data
-        if isinstance(data, dict):
-            previous = data.get(STREAMDETAILS_HLS_VARIANT_KEY)
-            variants.sort(key=lambda item: item.path != previous)
-            if len(variants) == 1:
-                data.pop(STREAMDETAILS_HLS_VARIANT_KEY, None)
+        previous = data.get(STREAMDETAILS_HLS_VARIANT_KEY) if isinstance(data, dict) else None
+        variants = await self.get_hls_variants(streamdetails.path, previous)
         for variant in variants:
             try:
                 segments, seconds = await self.get_hls_radio_start(variant.path)
@@ -485,9 +481,12 @@ class RadioStreams:
             variant, segments, seconds = variants[0], HLS_RADIO_MIN_START_SEGMENTS, None
         if isinstance(data, dict):
             data[STREAMDETAILS_HLS_START_SECONDS_KEY] = seconds
-            data["hls_media_playlist_url"] = variant.path
-            if len(variants) > 1:
+            if len(variants) > 1 or previous:
+                data["hls_media_playlist_url"] = variant.path
+            if variant.path == previous or variant is not variants[0]:
                 data[STREAMDETAILS_HLS_VARIANT_KEY] = variant.path
+            else:
+                data.pop(STREAMDETAILS_HLS_VARIANT_KEY, None)
         return variant.path, segments
 
     async def get_shoutcast_stream(  # noqa: PLR0915
@@ -651,9 +650,9 @@ class RadioStreams:
                 resp.raise_for_status()
                 playlist = (await resp.read()).decode("utf-8", errors="replace")
         except (aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("Could not read the HLS radio playlist: %s", err)
             if isinstance(err, aiohttp.ClientResponseError) and err.status == 404:
                 raise MediaNotFoundError("HLS radio playlist not found") from err
-            self.logger.debug("Could not read the HLS radio playlist: %s", err)
             return HLS_RADIO_MIN_START_SEGMENTS, None
         durations = [float(value) for value in _EXTINF_DURATION.findall(playlist)]
         if not any(durations):
@@ -997,8 +996,10 @@ class RadioStreams:
             if not media_playlist_url:
                 try:
                     assert isinstance(streamdetails.path, str)  # for type checking
-                    substream = await self.get_hls_substream(streamdetails.path)
-                    media_playlist_url = substream.path
+                    preferred = streamdetails.data.get(STREAMDETAILS_HLS_VARIANT_KEY)
+                    media_playlist_url = (
+                        await self.get_hls_variants(streamdetails.path, preferred)
+                    )[0].path
                     streamdetails.data["hls_media_playlist_url"] = media_playlist_url
                 except Exception as err:  # noqa: BLE001 - metadata polling must never break playback
                     self.logger.debug(

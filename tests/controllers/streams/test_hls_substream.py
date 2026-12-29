@@ -324,16 +324,9 @@ class TestHlsRadioTitle:
             RadioArtworkMixin.normalize_radio_artist_name
         )
         mass.metadata.get_radio_stream_station_image.return_value = None
-        details = StreamDetails(
-            item_id="radio1",
-            provider="test",
-            audio_format=AudioFormat(content_type=ContentType.AAC),
-            media_type=MediaType.RADIO,
-            stream_type=StreamType.HLS,
-            path="https://a.example/master.m3u8",
-            data={"hls_media_playlist_url": "https://a.example"},
-            queue_id="queue1",
-        )
+        details = _radio_details()
+        details.data = {"hls_media_playlist_url": "https://a.example"}
+        details.queue_id = "queue1"
 
         for poll_artist, poll_title in [(artist, title)] * 3 + [("Daft Punk", "One More Time")]:
             playlist = f'#EXTM3U\n#EXTINF:4,title="{poll_title}",artist="{poll_artist}"\nseg.aac\n'
@@ -347,7 +340,7 @@ class TestHlsRadioTitle:
 
 
 _MASTER = "https://radio.example.com/master.m3u8"
-_VARIANT = '#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2"'
+_VARIANT = '#EXT-X-STREAM-INF:BANDWIDTH=324857,CODECS="mp4a.40.2"'
 _BACKUP = "https://radio.example.com/b.m3u8"
 
 
@@ -374,14 +367,18 @@ async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
     audio = StreamsAudio(mass)
     details = _radio_details()
     backup = _FakeResponse(_playlist([6.0] * 8).encode(), "utf-8", _BACKUP)
-    get = mass.http_session_no_ssl.get
-    get.side_effect = [
+    missing = aiohttp.ClientResponseError(MagicMock(), (), status=404)
+    mass.http_session_no_ssl.get.side_effect = [
         _master_response(),
-        aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        missing,
         backup,
         _master_response(),
-        aiohttp.ClientResponseError(MagicMock(), (), status=404),
-        aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        missing,
+        missing,
+        _FakeResponse(f"#EXTM3U\n{_VARIANT}\nb.m3u8\n".encode(), None, _MASTER),
+        backup,
+        _master_response(),
+        backup,
         _master_response("new.m3u8"),
         backup,
     ]
@@ -391,10 +388,9 @@ async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
     assert details.data is not None
     assert details.data["hls_start_seconds"] == 24.0
     assert details.data["hls_media_playlist_url"] == _BACKUP
-    path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
-    assert path == _BACKUP
-    assert details.data is not None
-    assert details.data["hls_radio_variant"] == _BACKUP
+    for _ in range(3):
+        path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
+        assert path == _BACKUP
     path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
     assert path == "https://radio.example.com/a.m3u8"
 
@@ -405,7 +401,7 @@ async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
     [
         ("b.m3u8", _VARIANT, 200),
         ("b.m3u8", _VARIANT, 403),
-        ("b.m3u8", _VARIANT.replace("320000", "96000"), 404),
+        ("b.m3u8", _VARIANT.replace("324857", "96000"), 404),
         ("b.m3u8", _VARIANT.replace("mp4a.40.2", "ac-3"), 404),
         ("a.m3u8", _VARIANT, 404),
         ("file:/tmp/no.m3u8", _VARIANT, 404),
@@ -437,7 +433,7 @@ async def test_hls_radio_switches_on_restart_and_keeps_playing(
     mass = MagicMock()
     audio = StreamsAudio(mass)
     mass.get_provider.return_value.get_stream_details = AsyncMock(
-        side_effect=lambda *_: _radio_details()
+        side_effect=[_radio_details(), _radio_details()]
     )
     monkeypatch.setattr(audio._radio, "resolve_radio_stream_details", AsyncMock())
     monkeypatch.setattr("music_assistant.controllers.streams.audio.RADIO_RESTART_DELAY", 0)
@@ -459,8 +455,8 @@ async def test_hls_radio_switches_on_restart_and_keeps_playing(
         raise AudioError("Lost stream")
 
     monkeypatch.setattr(audio, "_get_media_stream", _run)
-    stream = audio._get_restarting_radio_media_stream(
-        _radio_details(), AudioFormat(content_type=ContentType.PCM_S16LE), 0, None, 1
+    stream = audio.get_media_stream(
+        _radio_details(), AudioFormat(content_type=ContentType.PCM_S16LE)
     )
     assert await anext(stream) == b"https://radio.example.com/a.m3u8"
     assert await anext(stream) == _BACKUP.encode()
