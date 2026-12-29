@@ -1275,11 +1275,19 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 data=report,
             )
 
+        stopped_playing = (
+            prev_state["state"] == PlaybackState.PLAYING
+            and new_state["state"] != PlaybackState.PLAYING
+            and not is_playing
+        )
         # A newly active, not-yet-fully-played item also needs an immediate report for
-        # now-playing updates. Keep fully-played reports on the existing record_play path:
-        # short tracks can meet the completion threshold at position zero.
+        # now-playing updates, and a transition out of playing needs one so displays can
+        # clear it even before 5s elapsed. Keep fully-played reports on the existing
+        # record_play path: short tracks can meet the completion threshold at position zero.
         if record_play or (
-            is_current_item and is_playing and not fully_played and not has_stream_error
+            ((is_current_item and is_playing) or stopped_playing)
+            and not fully_played
+            and not has_stream_error
         ):
             self._report_to_scrobblers(report)
         state = (

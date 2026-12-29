@@ -273,3 +273,101 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
         cast("Any", tracker), cast("Any", queue), state, state, record_play=False
     )
     tracker._report_to_scrobblers.assert_not_called()
+
+
+def test_stop_before_threshold_notifies_scrobblers() -> None:
+    """Stopping or clearing a queue before 5s still sends an is_playing=False report."""
+    track = Track(
+        item_id="1",
+        provider="library",
+        name="Track",
+        provider_mappings={
+            ProviderMapping(
+                item_id="1",
+                provider_domain="filesystem_local",
+                provider_instance="filesystem_local--abcd",
+            )
+        },
+    )
+    item = SimpleNamespace(
+        queue_item_id="qi-1",
+        media_item=track,
+        streamdetails=None,
+        duration=180,
+        media_type=MediaType.TRACK,
+        name="Track",
+        extra_attributes={},
+        userid="user-1",
+    )
+    logger = MagicMock()
+    logger.isEnabledFor.return_value = False
+    tracker = SimpleNamespace(
+        _queue_data={
+            QUEUE_ID: SimpleNamespace(
+                userid="owner-1",
+                enqueued_media_items=[],
+                credited_albums=set(),
+                served_item_ids={"qi-1": None},
+                started_session_id=None,
+                halted_by_command=True,
+            )
+        },
+        get_item=Mock(return_value=item),
+        _apply_probed_duration=Mock(),
+        _should_mark_played=Mock(return_value=True),
+        _is_user_initiated_play=Mock(return_value=True),
+        _report_to_scrobblers=Mock(),
+        _report_to_streaming_provider=Mock(),
+        logger=logger,
+        mass=SimpleNamespace(
+            signal_event=Mock(),
+            metadata=MagicMock(),
+            create_task=Mock(),
+            music=SimpleNamespace(mark_item_played=Mock()),
+        ),
+    )
+    use_queue_id_binding(tracker)
+    for name in ("_pick_item_to_report", "_judge_play", "_record_play"):
+        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.IDLE)
+    prev_playing = CompareState(
+        queue_id=QUEUE_ID,
+        state=PlaybackState.PLAYING,
+        current_item_id="qi-1",
+        current_item=cast("Any", item),
+        next_item_id=None,
+        elapsed_time=2,
+        last_playing_elapsed_time=2,
+        stream_title=None,
+        codec_type=None,
+        output_player_ids=None,
+    )
+    stopped_state = CompareState({**prev_playing, "state": PlaybackState.IDLE})
+
+    # Stopping before 5s elapsed notifies scrobblers without recording a play.
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), prev_playing, stopped_state
+    )
+    tracker.mass.signal_event.assert_not_called()
+    tracker.mass.music.mark_item_played.assert_not_called()
+    tracker._report_to_scrobblers.assert_called_once()
+    stop_report = tracker._report_to_scrobblers.call_args.args[0]
+    assert not stop_report.is_playing
+    assert not stop_report.fully_played
+
+    # Clearing the queue while playing (< 5s elapsed) also notifies scrobblers.
+    cleared_state = CompareState({**stopped_state, "current_item_id": None, "current_item": None})
+    tracker._report_to_scrobblers.reset_mock()
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), prev_playing, cleared_state
+    )
+    tracker._report_to_scrobblers.assert_called_once()
+    assert not tracker._report_to_scrobblers.call_args.args[0].is_playing
+
+    # A stream error on stop must not emit a stop report either.
+    item.streamdetails = SimpleNamespace(stream_error=True, duration=None)
+    tracker._report_to_scrobblers.reset_mock()
+    PlaybackTrackerMixin._handle_playback_progress_report(
+        cast("Any", tracker), cast("Any", queue), prev_playing, stopped_state
+    )
+    tracker._report_to_scrobblers.assert_not_called()
