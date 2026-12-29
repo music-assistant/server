@@ -41,7 +41,7 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Volume normalization (Automatic, measurement-based, and fixed gain)
 - Smart crossfading between tracks
 - Flow mode for continuous queue playback
-- Audio overlay: a looping sound effect (e.g. rain) mixed into queue playback
+- Audio overlay: a sound effect (e.g. rain) mixed into queue playback
 - Announcement and live source streaming
 - Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
 - Guards of the usage policy: every stream of provider audio to a player paced to about playback speed, a limit on the streams a provider runs at once, and background analysis of local files only (see [Pacing](#pacing) and [Audio Analysis](#audio-analysis))
@@ -760,11 +760,13 @@ python -m scripts.smart_fades_replay \
 ## Audio Overlay
 
 The audio overlay is a per-queue feature (configured via `player_queues/overlay`) that mixes a
-looping sound effect — any `sound_effect` media item offered by a provider — into the queue's
+sound effect — any `sound_effect` media item offered by a provider — into the queue's
 audio stream:
 
-- Mixing happens once per queue stream (ffmpeg `amix`, overlay looped via `-stream_loop -1`),
-  so all (synced) players consuming the stream hear the identical mix.
+- The overlay is either a file or URL (`LOCAL_FILE`, `HTTP`), which is looped, or a live stream
+  of the provider (`CUSTOM`), see below.
+- Mixing happens once per queue stream (ffmpeg `amix`), so all (synced) players consuming the
+  stream hear the identical mix.
 - The overlay plays on the flow stream only: it must play continuously across track
   boundaries, which is impossible with per-item stream requests. It can therefore only be
   switched on for a player with the "Continuous stream" playback method. Radio is the
@@ -776,6 +778,21 @@ audio stream:
 - Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
   which is why the queue controller restarts playback on an audible change. For the same
   reason a seek can momentarily shift the overlay position — acceptable for ambient content.
+
+A live overlay can follow what plays. The contract with its provider:
+
+- `get_audio_stream()` is called for every queue stream, with the queue it is mixed into in
+  `streamdetails.queue_id`. Its generator is closed when that stream ends for whatever reason: a
+  stop, a seek, an error in the music.
+- It hands over raw PCM in the format `arriving_audio_format()` gives. An encoded format is
+  refused, because ffmpeg stops, and the music with it, on an input it can not open.
+- It is mixed in from its first sample on, silence included, and is not looped.
+- It is read as fast as the stream is built, which runs ahead of what plays, so the provider
+  must not pace it.
+- It holds a stream slot of its provider while it plays (see [Pacing](#pacing)). Without a free
+  slot the music plays without the overlay.
+- When it ends, fails or hands over nothing for 5 seconds (`LIVE_OVERLAY_TIMEOUT`), the music
+  plays on without it.
 
 ## Multi-channel Streams
 

@@ -6,10 +6,11 @@ import asyncio
 import logging
 import math
 import re
+import socket
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import suppress
+from contextlib import AsyncExitStack, aclosing, suppress
 from copy import copy
 from dataclasses import dataclass
 from itertools import pairwise
@@ -43,6 +44,8 @@ CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
+# Maximum seconds the music waits for the next audio of a live overlay.
+LIVE_OVERLAY_TIMEOUT: Final[int] = 5
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 # Options whose value can hold a secret, with the placeholder logged in its place
@@ -235,6 +238,21 @@ class FlowLayout:
     layout: ChannelLayout
     # how a mono or stereo item plays (the stereo sources setting)
     stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+
+
+@dataclass(frozen=True)
+class LiveOverlay:
+    """
+    An audio overlay that comes in as a stream of raw PCM.
+
+    It plays once, from its first sample on, until it ends, fails or hands over nothing for
+    `LIVE_OVERLAY_TIMEOUT` seconds.
+    """
+
+    audio: AsyncGenerator[bytes]
+    audio_format: AudioFormat
+    # what the log calls the overlay
+    name: str
 
 
 class FFMpeg(AsyncProcess):
@@ -758,7 +776,7 @@ async def get_ffmpeg_stream(  # noqa: PLR0913
 
 async def get_ffmpeg_overlay_stream(
     audio_input: AsyncGenerator[bytes],
-    overlay_input: str,
+    overlay_input: str | LiveOverlay,
     pcm_format: AudioFormat,
     overlay_volume: int = 100,
     chunk_size: int | None = None,
@@ -766,16 +784,16 @@ async def get_ffmpeg_overlay_stream(
     verify_ssl: bool = True,
 ) -> AsyncGenerator[bytes]:
     """
-    Mix a looping audio overlay into a PCM audio stream.
+    Mix an audio overlay into a PCM audio stream.
 
-    The overlay is looped for the full duration of the main stream and the mixed
-    output has the exact same PCM format and duration as the main input. For a stereo
-    output, a mono overlay mixes in at the same level as an equivalent stereo one. In a
-    5.1 or 7.1 output the overlay plays on the front pair. If the overlay input fails
-    mid-stream, the main audio continues unaffected.
+    A file or URL is looped for the full duration of the main stream, a live overlay plays
+    once and is closed when the stream ends. The mixed output has the exact same PCM format
+    and duration as the main input. For a stereo output, a mono overlay mixes in at the same
+    level as an equivalent stereo one. In a 5.1 or 7.1 output the overlay plays on the front
+    pair. If the overlay input fails mid-stream, the main audio continues unaffected.
 
     :param audio_input: The main audio stream (raw PCM in ``pcm_format``).
-    :param overlay_input: File path or URL of the overlay audio.
+    :param overlay_input: File path or URL of the overlay audio, or a live overlay.
     :param overlay_volume: Overlay loudness relative to the main audio in
         percent (100 = equally loud, max 200).
     :param pcm_format: PCM format of both the main input and the mixed output.
@@ -784,16 +802,36 @@ async def get_ffmpeg_overlay_stream(
     :param pass_fds: Descriptors ffmpeg needs to open the overlay input.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
     """
-    async with FFMpeg(
-        audio_input=audio_input,
-        # ffmpeg mirrors the metadata it probes from the input onto input_format,
-        # so hand it a copy to keep that mutation off the caller's format.
-        input_format=copy(pcm_format),
-        output_format=pcm_format,
-        filter_params=[_build_overlay_mixer(overlay_input, pcm_format, overlay_volume, verify_ssl)],
-        collect_log_history=True,
-        pass_fds=pass_fds,
-    ) as ffmpeg_proc:
+
+    def mixing_process(mixer: ComplexFilter, overlay_fds: tuple[int, ...]) -> FFMpeg:
+        return FFMpeg(
+            audio_input=audio_input,
+            # ffmpeg mirrors the metadata it probes from the input onto input_format,
+            # so hand it a copy to keep that mutation off the caller's format.
+            input_format=copy(pcm_format),
+            output_format=pcm_format,
+            filter_params=[mixer],
+            collect_log_history=True,
+            pass_fds=overlay_fds,
+        )
+
+    async with AsyncExitStack() as stack:
+        if isinstance(overlay_input, LiveOverlay):
+            our_end, ffmpeg_end = map(stack.enter_context, socket.socketpair())
+            our_end.setblocking(False)
+            fd = ffmpeg_end.fileno()
+            mixer = _build_overlay_mixer(
+                f"pipe:{fd}", pcm_format, overlay_volume, live_format=overlay_input.audio_format
+            )
+            ffmpeg_proc = await stack.enter_async_context(mixing_process(mixer, (fd,)))
+            # with a copy of it open here, a write would not fail once ffmpeg is gone
+            ffmpeg_end.close()
+            feeder = asyncio.create_task(_feed_live_overlay(overlay_input, our_end))
+            # stopped before ffmpeg is, which can not exit while it waits for overlay audio
+            stack.push_async_callback(_stop_feeder, feeder)
+        else:
+            mixer = _build_overlay_mixer(overlay_input, pcm_format, overlay_volume, verify_ssl)
+            ffmpeg_proc = await stack.enter_async_context(mixing_process(mixer, pass_fds))
         iterator: AsyncIterator[bytes]
         if chunk_size:
             iterator = ffmpeg_proc.iter_chunked(chunk_size)
@@ -1458,15 +1496,21 @@ def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str
 
 
 def _build_overlay_mixer(
-    overlay_input: str, pcm_format: AudioFormat, overlay_volume: int, verify_ssl: bool = True
+    overlay_input: str,
+    pcm_format: AudioFormat,
+    overlay_volume: int,
+    verify_ssl: bool = True,
+    live_format: AudioFormat | None = None,
 ) -> ComplexFilter:
     """
-    Build the filter that mixes a looping audio overlay into the main audio.
+    Build the filter that mixes an audio overlay into the main audio.
 
-    :param overlay_input: File path or URL of the overlay audio.
+    :param overlay_input: File path or URL of the overlay audio, or the pipe of a live overlay.
     :param pcm_format: PCM format of the main input and the mixed output.
     :param overlay_volume: Overlay loudness relative to the main audio in percent.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
+    :param live_format: PCM format of a live overlay, which is mixed in as it comes. Without
+        it the overlay is looped and starts at its first audible sound.
     """
     input_args = []
     if overlay_input.startswith("http"):
@@ -1480,7 +1524,28 @@ def _build_overlay_mixer(
         ]
     input_args += tls_verify_args(overlay_input, verify_ssl)
     input_args += user_agent_args(overlay_input)
-    input_args += ["-stream_loop", "-1"]
+    if live_format:
+        input_args += [
+            # _input_read_args takes pipe:N for a URL, which may not open descriptors
+            "-protocol_whitelist",
+            "pipe",
+            # raw PCM has nothing to probe
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            *get_ffmpeg_channel_args(live_format),
+            "-ar",
+            str(live_format.sample_rate),
+            "-acodec",
+            live_format.content_type.name.lower(),
+            "-f",
+            live_format.content_type.value,
+        ]
+    else:
+        input_args += ["-stream_loop", "-1"]
+    # silence at the start of a live overlay is part of its timing
+    skip_intro = "" if live_format else "silenceremove=start_periods=1:start_threshold=-40dB,"
     # conform the overlay to the main stream's layout so amix sees two matching inputs;
     # an unnameable count is left to FFmpeg's own negotiation
     layout = _get_channel_layout_name(pcm_format.channels)
@@ -1502,7 +1567,7 @@ def _build_overlay_mixer(
                 # in turn has to stay ahead of the resample and conform steps, which
                 # replace the source's own channel count with the output's.
                 filters=(
-                    f"silenceremove=start_periods=1:start_threshold=-40dB,"
+                    f"{skip_intro}"
                     f"{_get_overlay_volume_filter(overlay_volume, pcm_format.channels)},"
                     f"aresample={pcm_format.sample_rate}"
                     f"{conform_filter}"
@@ -1511,6 +1576,44 @@ def _build_overlay_mixer(
             )
         ],
     )
+
+
+async def _feed_live_overlay(overlay: LiveOverlay, sock: socket.socket) -> None:
+    """
+    Write a live overlay to ffmpeg for as long as it lasts, and close it.
+
+    An overlay that fails or takes too long ends with a warning, not with an error.
+
+    :param overlay: The overlay to read.
+    :param sock: The socket ffmpeg reads the other end of, closed to end the overlay there.
+    """
+    loop = asyncio.get_running_loop()
+    with sock:
+        try:
+            async with aclosing(overlay.audio):
+                while True:
+                    # not around the write as well: that waits for as long as a player is paused
+                    async with asyncio.timeout(LIVE_OVERLAY_TIMEOUT):
+                        chunk = await anext(overlay.audio, None)
+                    if chunk is None:
+                        return
+                    try:
+                        await loop.sock_sendall(sock, chunk)
+                    except OSError:
+                        # ffmpeg is done with the overlay
+                        return
+        except Exception as err:  # noqa: BLE001 - provider code, the music goes on without it
+            LOGGER.warning(
+                "Audio overlay %s stopped giving audio (%s) - continuing without overlay",
+                overlay.name,
+                str(err) or err.__class__.__name__,
+            )
+
+
+async def _stop_feeder(feeder: asyncio.Task[None]) -> None:
+    """Cancel the feeder of a live overlay and wait until it has closed the overlay."""
+    feeder.cancel()
+    await asyncio.wait([feeder])
 
 
 def _build_filtergraph_args(
