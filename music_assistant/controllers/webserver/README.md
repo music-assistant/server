@@ -170,6 +170,9 @@ Manages individual WebSocket connections:
 - Built-in username/password provider
 - Account lookup and linking for a Home Assistant sign-in (the sign-in itself is the
   `hass_auth` provider)
+- The picture of a Home Assistant user: read once from the connected Home Assistant, in the
+  background, and kept in `avatar_url` as the data URL of a small JPEG, so it loads wherever Music
+  Assistant does. A picture the user already has stays; clearing it reads the current one again
 - Rate limiting implementation
 
 **Identities ([identities.py](identities.py)):**
