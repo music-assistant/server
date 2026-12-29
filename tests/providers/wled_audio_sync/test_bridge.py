@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -15,7 +15,7 @@ from music_assistant.providers.wled_audio_sync.bridge import WledBridge
 from music_assistant.providers.wled_audio_sync.constants import SPECTRUM_BINS, ScalingMode
 
 
-def _make_bridge() -> tuple[WledBridge, Mock, Mock]:
+def _make_bridge(source_ip: str | None = None) -> tuple[WledBridge, Mock, Mock]:
     call_later = Mock(return_value=Mock())
     mass = SimpleNamespace(
         loop=SimpleNamespace(call_later=call_later, create_datagram_endpoint=AsyncMock()),
@@ -35,6 +35,7 @@ def _make_bridge() -> tuple[WledBridge, Mock, Mock]:
         gain_db=0.0,
         scaling_mode=ScalingMode.LINEAR,
         latency_ms=0,
+        source_ip=source_ip,
     )
     return bridge, call_later, server.remove_client
 
@@ -57,6 +58,24 @@ async def test_start_opens_transport_before_registering_client() -> None:
     with pytest.raises(OSError, match="bind failed"):
         await bridge.start()
     cast("Any", bridge.sendspin_provider).register_bridge_player_type.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("source_ip", "local_addr"), [(None, None), ("192.168.1.5", ("192.168.1.5", 0))]
+)
+async def test_start_binds_to_the_source_ip(
+    source_ip: str | None, local_addr: tuple[str, int] | None
+) -> None:
+    """A source IP pins the sending interface, without one the OS picks it."""
+    bridge, _, _ = _make_bridge(source_ip)
+    create_endpoint = cast("Any", bridge.mass.loop).create_datagram_endpoint
+    create_endpoint.return_value = (Mock(), Mock())
+    with patch.object(bridge, "register_client"):
+        await bridge.start()
+    assert create_endpoint.await_args.kwargs == {
+        "local_addr": local_addr,
+        "remote_addr": ("239.0.0.1", 11988),
+    }
 
 
 async def test_stop_removes_client_and_closes_transport() -> None:

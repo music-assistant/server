@@ -8,7 +8,8 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 from music_assistant_models.errors import SetupFailedError
 
-from music_assistant.constants import CONF_PORT
+from music_assistant.constants import CONF_PORT, CONF_VALUE_AUTO
+from music_assistant.helpers.util import get_ip_addresses
 from music_assistant.models.plugin import PluginProvider
 
 from .bridge import WledBridge
@@ -16,6 +17,7 @@ from .constants import (
     CONF_GAIN_DB,
     CONF_LATENCY_MS,
     CONF_SCALING_MODE,
+    CONF_SOURCE_IP,
     DEFAULT_GAIN_DB,
     DEFAULT_LATENCY_MS,
     DEFAULT_PORT,
@@ -67,6 +69,19 @@ class WledProvider(PluginProvider):
                 immediate_apply=True,
                 category="settings",
             ),
+            ConfigEntry(
+                key=CONF_SOURCE_IP,
+                type=ConfigEntryType.STRING,
+                default_value=CONF_VALUE_AUTO,
+                options=[
+                    ConfigValueOption(CONF_VALUE_AUTO),
+                    *(ConfigValueOption(ip, title=ip) for ip in await get_ip_addresses()),
+                ],
+                required=False,
+                advanced=True,
+                requires_reload=True,
+                category="settings",
+            ),
         )
 
     async def handle_async_init(self) -> None:
@@ -83,6 +98,8 @@ class WledProvider(PluginProvider):
                 )
         sendspin_provider = cast("SendspinProvider", self.mass.get_provider("sendspin"))
         settings = get_settings(self.config)
+        configured_ip = cast("str | None", self.config.get_value(CONF_SOURCE_IP))
+        source_ip = None if configured_ip in (None, "", CONF_VALUE_AUTO) else configured_ip
         bridge = WledBridge(
             self,
             sendspin_provider,
@@ -90,8 +107,18 @@ class WledProvider(PluginProvider):
             gain_db=settings.gain_db,
             scaling_mode=settings.scaling_mode,
             latency_ms=settings.latency_ms,
+            source_ip=source_ip,
         )
-        await bridge.start()
+        try:
+            await bridge.start()
+        except OSError as err:
+            if source_ip is None:
+                raise
+            raise SetupFailedError(
+                f"Unable to send from network address {source_ip}: {err}",
+                translation_key="source_ip_unavailable",
+                translation_owner=f"provider.{self.domain}",
+            ) from err
         self._bridge = bridge
 
     async def unload(self, is_removed: bool = False) -> None:
