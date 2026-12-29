@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import partial
@@ -38,7 +38,11 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import PlayerUnavailableError, UnsupportedFeaturedException
+from music_assistant_models.errors import (
+    AudioError,
+    PlayerUnavailableError,
+    UnsupportedFeaturedException,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_control import PlayerControl
@@ -2147,3 +2151,127 @@ class TestStreamContentLength:
         resp = await self._serve(member_requires_it=True, member_id="ghost")
 
         assert resp.content_length is None
+
+
+class TestLateMember:
+    """A member that asks for the stream once it was handed out, long before it is played."""
+
+    # three seconds of recognisable audio, eight bytes in each chunk
+    AUDIO = bytes(range(30 * 8))
+
+    @asynccontextmanager
+    async def _handed_out(self, media_type: MediaType) -> AsyncIterator[UniversalGroupPlayer]:
+        """
+        Play media on a group, of which member m1 took the whole stream a second ago.
+
+        :param media_type: The type of the media.
+        """
+        mass = _make_mock_mass()
+        _real_output_formats(mass)
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1", "m2"]
+        _group_members_of(mass, _make_member(mass, "m1"), _make_member(mass, "m2"))
+
+        async def _source() -> AsyncIterator[bytes]:
+            for start in range(0, len(self.AUDIO), 8):
+                yield self.AUDIO[start : start + 8]
+
+        async def _unchanged(**kwargs: Any) -> AsyncIterator[bytes]:
+            async for chunk in kwargs["audio_input"]:
+                yield chunk
+
+        mass.streams.get_stream.return_value = _source()
+        with (
+            patch(
+                "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream", _unchanged
+            ),
+            patch.object(
+                mass.streams.audio,
+                "get_player_output_plan",
+                return_value=MagicMock(filter_params=[]),
+            ),
+            patch.object(ugp, "update_state"),
+            virtual_loop_clock(),
+        ):
+            async with asyncio.timeout(60):
+                await ugp.play_media(
+                    MagicMock(
+                        uri="x://y",
+                        source_id="src",
+                        queue_session_id="session-1",
+                        media_type=media_type,
+                    )
+                )
+                assert await self._serve(ugp, "m1") == self.AUDIO
+                await asyncio.sleep(1.02)
+                assert ugp.stream is not None
+                assert ugp.stream.done
+                yield ugp
+
+    async def _serve(
+        self,
+        ugp: UniversalGroupPlayer,
+        member_id: str,
+        on_prepare: Callable[[Any], None] | None = None,
+    ) -> bytes:
+        """
+        Serve the stream of a group to a member and return the audio it gets.
+
+        :param ugp: The group.
+        :param member_id: The member that asks for the stream.
+        :param on_prepare: Called when the response starts.
+        """
+        request = MagicMock(
+            path=f"/ugp/{GROUP_PROTOCOL_ID}.mp3", query={"player_id": member_id}, method="GET"
+        )
+        response = MagicMock(prepare=AsyncMock(side_effect=on_prepare), write=AsyncMock())
+        with patch(
+            "music_assistant.providers.universal_group.player.web.StreamResponse",
+            return_value=response,
+        ):
+            await ugp._serve_ugp_stream(request)
+        return b"".join(call.args[0] for call in response.write.await_args_list)
+
+    @pytest.mark.parametrize(
+        ("media_type", "starts_at"),
+        [(MediaType.ANNOUNCEMENT, 0), (MediaType.FLOW_STREAM, 10 * 8)],
+        ids=["announcement", "music"],
+    )
+    async def test_a_late_member_is_served_the_ended_stream_once(
+        self, media_type: MediaType, starts_at: int
+    ) -> None:
+        """It gets an announcement in full and the rest of music, and a 404 when it asks again."""
+        async with self._handed_out(media_type) as ugp:
+            assert await self._serve(ugp, "m2") == self.AUDIO[starts_at:]
+            for member_id in ("m1", "m2"):
+                with pytest.raises(web.HTTPNotFound):
+                    await self._serve(ugp, member_id)
+
+    async def test_a_late_member_is_served_while_the_group_lets_go_of_the_stream(self) -> None:
+        """The others may have played the stream to its end while the response starts."""
+        async with self._handed_out(MediaType.ANNOUNCEMENT) as ugp:
+
+            def _let_go(_request: Any) -> None:
+                ugp.stream = None
+
+            assert await self._serve(ugp, "m2", _let_go) == self.AUDIO
+
+    @pytest.mark.parametrize(
+        "pcm_format",
+        [
+            PIVOT_FORMAT,
+            AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=48000, bit_depth=16),
+        ],
+        ids=["format of the group", "other format"],
+    )
+    async def test_a_late_member_that_takes_pcm_gets_the_ended_stream_once(
+        self, pcm_format: AudioFormat
+    ) -> None:
+        """A member that does not fetch the stream over HTTP is refused when it asks again."""
+        media = PlayerMedia(uri=f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m2")
+        async with self._handed_out(MediaType.ANNOUNCEMENT) as ugp:
+            audio = ugp.get_shared_stream(media, pcm_format)
+            assert audio is not None
+            assert b"".join([chunk async for chunk in audio]) == self.AUDIO
+            with pytest.raises(AudioError):
+                ugp.get_shared_stream(media, pcm_format)
