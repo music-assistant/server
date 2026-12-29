@@ -578,7 +578,8 @@ async def test_pairing_captures_its_output_and_redacts_the_api_key(
     (tmp_path / "data").mkdir()
     with caplog.at_level(logging.DEBUG):
         await pair_soloist_session(MagicMock(), api_key, tmp_path / "data")
-    _args, kwargs = spawns[0]
+    args, kwargs = spawns[0]
+    assert args[args.index("--integrator-name") + 1] == "music-assistant"
     # an unset stdout is inherited, which would put the argv on the server console
     assert kwargs["stdout"] is True
     assert kwargs["stderr"] == asyncio.subprocess.STDOUT
