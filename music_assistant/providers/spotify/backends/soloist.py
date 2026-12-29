@@ -70,6 +70,7 @@ from music_assistant.providers.spotify_connect.soloist import (
 from music_assistant.providers.spotify_connect.soloist.runtime import (
     DATA_DIR_BUSY_MARKER,
     EXIT_CODE_BUILD_EXPIRED,
+    INTEGRATOR_ARGS,
     KNOWN_ENGINE_MESSAGES,
     LOGIN_FAILED_MARKER,
     NO_STORED_LOGIN_MARKER,
@@ -761,6 +762,7 @@ class SoloistBackend(SpotifyPlaybackBackend):
             # the actual endpoint in its data dir where SoloistClient finds it
             "--ws",
             "127.0.0.1:0",
+            *INTEGRATOR_ARGS,
         ]
 
 

@@ -354,6 +354,7 @@ class UniversalGroupPlayer(PlayerProtocol):
             queue_id=media.source_id,
             session_id=get_media_session_id(media),
             pacing=pacing_profile(media.media_type),
+            announcement=media.media_type == MediaType.ANNOUNCEMENT,
         )
 
         # set the state optimistically
@@ -409,17 +410,18 @@ class UniversalGroupPlayer(PlayerProtocol):
         :param media: The media a member was asked to play.
         :param pcm_format: The PCM format the member wants the audio in.
         :return: The audio, or None for other media, such as the queue of the group itself.
-        :raises AudioError: If the stream of the group has ended.
+        :raises AudioError: If the stream of the group has no more audio for the member.
         """
         if not media.uri or f"/ugp/{self.protocol_id}." not in media.uri:
             return None
-        if not self.stream or self.stream.done:
+        player_id = dict(parse_qsl(urlparse(media.uri).query)).get("player_id")
+        if not self.stream or not self.stream.has_audio_for(player_id):
             raise AudioError(f"There is no active stream for {self.display_name}")
-        member = self._member_name(dict(parse_qsl(urlparse(media.uri).query)).get("player_id"))
+        member = self._member_name(player_id)
         if self.stream.base_pcm_format == pcm_format:
             # no conversion needed
-            return self.stream.subscribe_raw(member)
-        return self.stream.get_stream(output_format=pcm_format, member=member)
+            return self.stream.subscribe_raw(member, player_id)
+        return self.stream.get_stream(output_format=pcm_format, member=member, player_id=player_id)
 
     def get_shared_stream_url(self, media: PlayerMedia, protocol: PlayerProtocol) -> str | None:
         """
@@ -917,7 +919,9 @@ class UniversalGroupPlayer(PlayerProtocol):
 
         if not (ugp_player := self.provider.get_protocol(ugp_player_id)):
             raise web.HTTPNotFound(reason=f"Unknown UGP player: {ugp_player_id}")
-        if not self.stream or self.stream.done:
+        # the group lets go of its stream once no member plays the end of it any more
+        stream = self.stream
+        if not stream or not stream.has_audio_for(child_player_id):
             raise web.HTTPNotFound(body=f"There is no active UGP stream for {ugp_player_id}!")
 
         # ask the player that actually renders the audio
@@ -929,8 +933,8 @@ class UniversalGroupPlayer(PlayerProtocol):
         output_format = await self.mass.streams.audio.get_output_format(
             output_format_str=output_format_str,
             player=output_protocol or self,
-            content_sample_rate=self.stream.base_pcm_format.sample_rate,
-            content_bit_depth=self.stream.base_pcm_format.bit_depth,
+            content_sample_rate=stream.base_pcm_format.sample_rate,
+            content_bit_depth=stream.base_pcm_format.bit_depth,
             media_type=MediaType.FLOW_STREAM,
         )
         headers = {
@@ -962,24 +966,25 @@ class UniversalGroupPlayer(PlayerProtocol):
         if output_protocol:
             output_plan = self.mass.streams.audio.get_player_output_plan(
                 output_protocol.protocol_id,
-                self.stream.input_format,
+                stream.input_format,
                 output_format,
-                queue_id=self.stream.queue_id,
-                session_id=self.stream.session_id,
+                queue_id=stream.queue_id,
+                session_id=stream.session_id,
             )
 
-        # the stream runs at real time: a member that joins late, or a live source the group
-        # plays, has no audio ahead of it
+        # the stream may have no audio ahead of what plays: with a live source, or a member
+        # that reads at playback speed
         head_start = (
             output_protocol.live_stream_head_start(output_format.content_type)
             if output_protocol
             else 0
         )
-        async for chunk in self.stream.get_stream(
+        async for chunk in stream.get_stream(
             output_format,
             filter_params=output_plan.filter_params if output_plan else None,
             head_start_s=head_start,
             member=self._member_name(child_player_id),
+            player_id=child_player_id,
             zero_wav_data_size=bool(
                 output_protocol
                 and PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in output_protocol.playback_quirks
