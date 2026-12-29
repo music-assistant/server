@@ -63,7 +63,7 @@ from music_assistant.constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Sequence
 
     from music_assistant_models.config_entries import (
         ConfigActionResult,
@@ -759,7 +759,9 @@ class PlayerProtocol(ABC):
         """
         return False
 
-    def pull_channel_count(self, source_channels: int | None) -> int | None:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int | None:
         """
         Return the channel count this protocol pulls the audio of a source in, or None.
 
@@ -772,6 +774,7 @@ class PlayerProtocol(ABC):
 
         :param source_channels: Channel count of the source, None for the most channels the
             protocol pulls any source in.
+        :param joining: Protocols that are to join the group of this one before it plays.
         """
         return None
 

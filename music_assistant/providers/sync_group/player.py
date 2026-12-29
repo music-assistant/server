@@ -58,7 +58,7 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
     from music_assistant_models.enums import RepeatMode
     from music_assistant_models.player import PlayerSource
@@ -263,6 +263,40 @@ class SyncGroupPlayer(PlayerProtocol):
     def resolve_output_protocol(self) -> PlayerProtocol:
         """Return the protocol of the sync leader that plays the stream, else the group itself."""
         return self._active_session_protocol() or self
+
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int | None:
+        """
+        Return the channel count the leader pulls the audio of a source in, or None.
+
+        A group that is not formed answers what it gives once it plays: that of the member that
+        would lead, with the others in its group.
+
+        :param source_channels: Channel count of the source, None for the most channels any
+            source is pulled in.
+        :param joining: Protocols that are to join the leader before it plays.
+        """
+        if session := self._active_session_protocol():
+            return session.pull_channel_count(source_channels, joining)
+        leader, _ = self._find_sync_leader()
+        if leader is None:
+            return None
+        # the members a forming group keeps; one that is away is not in the list of the leader
+        joinable = _can_group_with_once_playing(leader)
+        protocol, members = self.mass.players.get_next_group_protocols(
+            leader,
+            [
+                x
+                for x in self._attr_group_members
+                if x in joinable
+                and (member := self.mass.players.get_player(x))
+                and not _plays_own_input(member)
+            ],
+        )
+        return (
+            protocol.pull_channel_count(source_channels, [*members, *joining]) if protocol else None
+        )
 
     @property
     def stops_on_pause(self) -> bool:

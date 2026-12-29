@@ -868,7 +868,9 @@ where it has to know the width of a pull before the pull is made: `queue_item_ch
 so the buffer of an item holds what the pull reads, `queue_channel_count()`, so the source
 selection ranks for what the pull can carry, and the width check ahead of a crossfade in
 a stream that is pulled, so two items are mixed only when both are pulled in the same count and
-play gapless otherwise.
+play gapless otherwise. A sync group answers with what its leader pulls. Before it is formed that
+is what the member that would lead pulls with the others in its group (see the sync group
+provider README), so the first track of a play is chosen and buffered for the group that plays it.
 Sendspin is such a protocol: while a member of a group has a 5.1 or
 7.1 layout, its session pulls a 5.1 or 7.1 source in that source's layout and a stereo source
 in stereo, so there a stereo item and a 5.1 or 7.1 item play gapless and do not crossfade (see

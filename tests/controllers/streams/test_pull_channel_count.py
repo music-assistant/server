@@ -49,7 +49,7 @@ from tests.controllers.streams.test_stream_channel_count import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
     from music_assistant_models.queue_item import QueueItem
@@ -77,7 +77,9 @@ class _PullingProtocol(_Protocol):
     pulls: Callable[[int | None], int | None]
     asked: list[int | None]
 
-    def pull_channel_count(self, source_channels: int | None) -> int | None:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int | None:
         """Return the answer the test gave."""
         self.asked.append(source_channels)
         return self.pulls(source_channels)
