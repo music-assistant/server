@@ -150,6 +150,7 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
     STREAMDETAILS_HLS_START_SECONDS_KEY,
+    STREAMDETAILS_HLS_VARIANT_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
@@ -5867,6 +5868,13 @@ class StreamsAudio:
                         played = True
                         run_bytes += len(chunk)
                         yield chunk
+                if (
+                    run_bytes
+                    and streamdetails.stream_type == StreamType.HLS
+                    and isinstance(streamdetails.data, dict)
+                    and STREAMDETAILS_HLS_VARIANT_KEY in streamdetails.data
+                ):
+                    raise AudioError("HLS radio stream ended")
                 return
             except ProviderStreamLimitError:
                 raise
@@ -5899,7 +5907,18 @@ class StreamsAudio:
         streamdetails.path = fresh.path
         streamdetails.stream_type = fresh.stream_type
         streamdetails.audio_format = fresh.audio_format
-        streamdetails.data = keep_title_state(streamdetails.data, fresh.data)
+        data = keep_title_state(streamdetails.data, fresh.data)
+        if (
+            fresh.stream_type == StreamType.HLS
+            and isinstance(streamdetails.data, dict)
+            and STREAMDETAILS_HLS_VARIANT_KEY in streamdetails.data
+            and (data is None or isinstance(data, dict))
+        ):
+            data = {
+                **(data or {}),
+                STREAMDETAILS_HLS_VARIANT_KEY: streamdetails.data[STREAMDETAILS_HLS_VARIANT_KEY],
+            }
+        streamdetails.data = data
 
     def _report_crossfade_mode(
         self,
@@ -6289,33 +6308,32 @@ class StreamsAudio:
             return audio_source, 0, extra_input_args
         if stream_type == StreamType.HLS:
             assert isinstance(streamdetails.path, str)  # for type checking
-            substream = await self._radio.get_hls_substream(streamdetails.path)
-            if streamdetails.media_type == MediaType.RADIO:
-                # HLS streams (especially the BBC) struggle when they're played directly
-                # with ffmpeg, where they just stop after some minutes,
-                # so we tell ffmpeg to loop around in this case.
-                start_segments, start_seconds = await self._radio.get_hls_radio_start(
-                    substream.path
-                )
-                if streamdetails.data is None:
-                    streamdetails.data = {}
-                if isinstance(streamdetails.data, dict):
-                    streamdetails.data[STREAMDETAILS_HLS_START_SECONDS_KEY] = start_seconds
-                extra_input_args += [
-                    "-stream_loop",
-                    "-1",
-                    "-live_start_index",
-                    str(-start_segments),
-                    "-seg_max_retry",
-                    str(HLS_RADIO_SEGMENT_RETRIES),
-                    "-readrate",
-                    "1",
-                    "-readrate_initial_burst",
-                    str(HLS_RADIO_INPUT_BURST),
-                    "-readrate_catchup",
-                    str(HLS_RADIO_INPUT_CATCHUP),
-                ]
-            return substream.path, seek_position, extra_input_args
+            if streamdetails.media_type != MediaType.RADIO:
+                substream = await self._radio.get_hls_substream(streamdetails.path)
+                return substream.path, seek_position, extra_input_args
+            # HLS streams (especially the BBC) struggle when they're played directly
+            # with ffmpeg, where they just stop after some minutes,
+            # so we tell ffmpeg to loop around in this case.
+            path, start_segments, start_seconds = await self._radio.get_hls_radio_source(
+                streamdetails
+            )
+            if isinstance(streamdetails.data, dict):
+                streamdetails.data[STREAMDETAILS_HLS_START_SECONDS_KEY] = start_seconds
+            extra_input_args += [
+                "-stream_loop",
+                "-1",
+                "-live_start_index",
+                str(-start_segments),
+                "-seg_max_retry",
+                str(HLS_RADIO_SEGMENT_RETRIES),
+                "-readrate",
+                "1",
+                "-readrate_initial_burst",
+                str(HLS_RADIO_INPUT_BURST),
+                "-readrate_catchup",
+                str(HLS_RADIO_INPUT_CATCHUP),
+            ]
+            return path, seek_position, extra_input_args
 
         # all other stream types (HTTP, FILE, etc)
         if stream_type == StreamType.ENCRYPTED_HTTP:

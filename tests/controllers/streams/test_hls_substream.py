@@ -343,3 +343,88 @@ class TestHlsRadioTitle:
 
         assert mass.player_queues.signal_update.call_count == 2
         assert mass.call_later.call_count == 2
+
+
+_MASTER = "https://radio.example.com/master.m3u8"
+_VARIANT = '#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS="mp4a.40.2"'
+_BACKUP = "https://radio.example.com/b.m3u8"
+
+
+def _master_response(other: str = "b.m3u8", info: str = _VARIANT) -> _FakeResponse:
+    playlist = f"#EXTM3U\n{_VARIANT}\na.m3u8\n{info}\n{other}\n"
+    return _FakeResponse(playlist.encode(), "utf-8", _MASTER)
+
+
+def _radio_details() -> StreamDetails:
+    return StreamDetails(
+        provider="test",
+        item_id="radio",
+        audio_format=AudioFormat(content_type=ContentType.AAC),
+        media_type=MediaType.RADIO,
+        stream_type=StreamType.HLS,
+        path=_MASTER,
+    )
+
+
+@pytest.mark.asyncio
+async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
+    """On a 404, use the other encoder's durations and prefer it on the next restart."""
+    mass = MagicMock()
+    audio = StreamsAudio(mass)
+    details = _radio_details()
+    backup = _FakeResponse(_playlist([6.0] * 8).encode(), "utf-8", _BACKUP)
+    get = mass.http_session_no_ssl.get
+    get.side_effect = [
+        _master_response(),
+        aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        backup,
+        _master_response(),
+        backup,
+        _master_response("new.m3u8"),
+        backup,
+    ]
+    for _ in range(2):
+        path, _, args = await audio._resolve_media_stream_source(details, 0, [])
+        assert path == _BACKUP
+        assert args[args.index("-live_start_index") + 1] == "-4"
+        assert details.data is not None
+        assert details.data["hls_start_seconds"] == 24.0
+    assert [str(call.args[0]) for call in get.call_args_list] == [
+        _MASTER,
+        "https://radio.example.com/a.m3u8",
+        _BACKUP,
+        _MASTER,
+        _BACKUP,
+    ]
+    path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
+    assert path == "https://radio.example.com/a.m3u8"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other", "info", "status"),
+    [
+        ("b.m3u8", _VARIANT, 200),
+        ("b.m3u8", _VARIANT, 403),
+        ("b.m3u8", _VARIANT.replace("320000", "96000"), 404),
+        ("b.m3u8", _VARIANT.replace("mp4a.40.2", "ac-3"), 404),
+        ("a.m3u8", _VARIANT, 404),
+        ("file:/tmp/no.m3u8", _VARIANT, 404),
+        ("https://[invalid", _VARIANT, 404),
+    ],
+)
+async def test_hls_radio_only_tries_an_equivalent_backup_on_404(
+    other: str, info: str, status: int
+) -> None:
+    """A healthy variant, a different error or no matching mirror keeps the original path."""
+    mass = MagicMock()
+    get = mass.http_session_no_ssl.get
+    get.side_effect = [
+        _master_response(other, info),
+        _FakeResponse(b"", None, _MASTER)
+        if status == 200
+        else aiohttp.ClientResponseError(MagicMock(), (), status=status),
+    ]
+    path, _, _ = await StreamsAudio(mass)._resolve_media_stream_source(_radio_details(), 0, [])
+    assert path == "https://radio.example.com/a.m3u8"
+    assert get.call_count == 2

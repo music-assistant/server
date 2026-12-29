@@ -39,6 +39,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_MIN_START_SEGMENTS,
     ICY_PLACEHOLDER_IMAGE_URLS,
     STREAMDETAILS_HLS_START_SECONDS_KEY,
+    STREAMDETAILS_HLS_VARIANT_KEY,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_STATION_TITLE_KEY,
 )
@@ -403,6 +404,10 @@ class RadioStreams:
 
     async def get_hls_substream(self, url: str) -> PlaylistItem:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
+        return (await self.get_hls_variants(url))[0]
+
+    async def get_hls_variants(self, url: str, *, radio: bool = False) -> list[PlaylistItem]:
+        """Resolve the best HLS variant and an equivalent backup if advertised."""
         timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
         # fetch master playlist and select (best) child playlist
         # https://datatracker.ietf.org/doc/html/draft-pantos-http-live-streaming-19#section-10
@@ -427,7 +432,7 @@ class RadioStreams:
             if (x.length or x.path.endswith((".mp4", ".aac")))
             and not x.path.endswith((".m3u", ".m3u8"))
         ):
-            return PlaylistItem(path=url, key=substreams[0].key)
+            return [PlaylistItem(path=url, key=substreams[0].key)]
         # sort substreams on best quality (highest bandwidth) when available
         if any(x for x in substreams if x.stream_info):
             substreams.sort(
@@ -441,7 +446,42 @@ class RadioStreams:
             substream.path = urljoin(url, substream.path)
         if not _is_stream_url(substream.path):
             raise InvalidDataError(f"Unsupported HLS substream URL: {substream.path}")
-        return substream
+        info = substream.stream_info
+        if radio and info and info.get("BANDWIDTH") and info.get("CODECS"):
+            for other in substreams[1:]:
+                if other.stream_info != info:
+                    continue
+                try:
+                    other.path = urljoin(url, other.path)
+                except ValueError:
+                    continue
+                if other.path != substream.path and _is_stream_url(other.path):
+                    return [substream, other]
+        return [substream]
+
+    async def get_hls_radio_source(
+        self, streamdetails: StreamDetails
+    ) -> tuple[str, int, float | None]:
+        """Start on the last selected variant while the master still lists it."""
+        assert isinstance(streamdetails.path, str)
+        variants = await self.get_hls_variants(streamdetails.path, radio=True)
+        if streamdetails.data is None:
+            streamdetails.data = {}
+        data = streamdetails.data
+        if isinstance(data, dict):
+            previous = data.pop(STREAMDETAILS_HLS_VARIANT_KEY, None)
+            variants.sort(key=lambda variant: variant.path != previous)
+        selected = variants[0].path
+        try:
+            segments, seconds = await self.get_hls_radio_start(selected)
+        except MediaNotFoundError:
+            if len(variants) == 1:
+                return selected, HLS_RADIO_MIN_START_SEGMENTS, None
+            selected = variants[1].path
+            segments, seconds = await self.get_hls_radio_start(selected)
+        if len(variants) > 1 and isinstance(data, dict):
+            data[STREAMDETAILS_HLS_VARIANT_KEY] = selected
+        return selected, segments, seconds
 
     async def get_shoutcast_stream(  # noqa: PLR0915
         self, url: str, streamdetails: StreamDetails
@@ -604,6 +644,8 @@ class RadioStreams:
                 resp.raise_for_status()
                 playlist = (await resp.read()).decode("utf-8", errors="replace")
         except (aiohttp.ClientError, TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientResponseError) and err.status == 404:
+                raise MediaNotFoundError("HLS radio playlist not found") from err
             self.logger.debug("Could not read the HLS radio playlist: %s", err)
             return HLS_RADIO_MIN_START_SEGMENTS, None
         durations = [float(value) for value in _EXTINF_DURATION.findall(playlist)]
@@ -944,7 +986,9 @@ class RadioStreams:
             # We cache the media_playlist_url in streamdetails.data to avoid re-resolving
             if streamdetails.data is None:
                 streamdetails.data = {}
-            media_playlist_url = streamdetails.data.get("hls_media_playlist_url")
+            media_playlist_url = streamdetails.data.get(
+                STREAMDETAILS_HLS_VARIANT_KEY
+            ) or streamdetails.data.get("hls_media_playlist_url")
             if not media_playlist_url:
                 try:
                     assert isinstance(streamdetails.path, str)  # for type checking
