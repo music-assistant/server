@@ -83,7 +83,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_HIGH_PASS_MAIN_SPEAKERS,
     CONF_OUTPUT_CHANNELS,
-    CONF_PLAY_ORIGINAL_FORMATS,
+    CONF_PASSTHROUGH_FORMATS,
     CONF_STEREO_SOURCES,
     CONF_SUBWOOFER_LEVEL,
     CONF_SUBWOOFER_OWN_CROSSOVER,
@@ -167,9 +167,9 @@ from music_assistant.controllers.streams.item_gain import (
     corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
-from music_assistant.controllers.streams.original_file import (
-    OriginalFiles,
-    selected_original_formats,
+from music_assistant.controllers.streams.passthrough import (
+    PassthroughFiles,
+    selected_passthrough_formats,
 )
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
@@ -1095,7 +1095,7 @@ class StreamsAudio:
         self.logger = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.audio")
         # the gains of the items that play with Automatic normalization on an estimate
         self.item_gains = ItemGains()
-        self.original_files = OriginalFiles(self)
+        self.passthrough_files = PassthroughFiles(self)
         # the ids of the stream details of the items played as part of an album that started
         # playing; an id leaves with its stream details
         self._album_items_started: set[int] = set()
@@ -1428,7 +1428,7 @@ class StreamsAudio:
                 excluded_provider_instances,
             )
             queue_item.streamdetails = streamdetails
-            await self._identify_original(queue_item, streamdetails)
+            await self._identify_passthrough(queue_item, streamdetails)
             self.mass.streams.audio_analysis.record_related_items(
                 streamdetails, queue_item.media_item
             )
@@ -1471,15 +1471,15 @@ class StreamsAudio:
         :param user: The party the buffer is for, which uses it from here until it calls
             ``release``. Without one this call only waits for the buffer, which keeps nothing.
         :return: The buffer, or None when the consumer reported it left, the queue no longer
-            wants audio for the item, or a call without a user is for an item that plays
-            untouched.
+            wants audio for the item, or a call without a user is for an item that is
+            passed through.
         :raises ProviderStreamLimitError: If no source slot becomes available within the budget.
         :raises ProviderStreamHeldError: If another player's playback holds the only slot of the
             source and the item needs a new one, refused without waiting.
         """
         # the file of such an item goes to the player without being decoded. A user reads the
         # decoded audio, for a stream that carries the item some other way
-        if user is None and self._plays_original(queue_item):
+        if user is None and self._passes_through(queue_item):
             return None
         lock_key = (queue_item.queue_id, queue_item.queue_item_id)
         if (buffer_lock := self._audio_buffer_locks.get(lock_key)) is None:
@@ -2045,9 +2045,9 @@ class StreamsAudio:
             player, player.protocol_id, CONF_STEREO_SOURCES, STEREO_SOURCES_FRONT_SPEAKERS
         )
 
-    def get_original_format_ids(self, player: PlayerProtocol) -> list[str]:
+    def get_passthrough_format_ids(self, player: PlayerProtocol) -> list[str]:
         """
-        Return the formats a protocol is set to get untouched, by `OriginalFormat.format_id`.
+        Return the formats a protocol is set to get passed through, by `PassthroughFormat.format_id`.
 
         Stored where the output channels of that protocol are (see `get_output_channels`).
 
@@ -2055,7 +2055,7 @@ class StreamsAudio:
         """
         no_formats: list[str] = []
         return self._get_rendering_protocol_value(
-            player, player.protocol_id, CONF_PLAY_ORIGINAL_FORMATS, no_formats
+            player, player.protocol_id, CONF_PASSTHROUGH_FORMATS, no_formats
         )
 
     def requested_channel_count(self, player: PlayerProtocol, codec: ContentType) -> int:
@@ -4156,8 +4156,8 @@ class StreamsAudio:
         next_item = next_queue_item or self.mass.player_queues.get_next_item(
             queue_item.queue_id, queue_item.queue_item_id
         )
-        if any(item and self._plays_original(item) for item in (queue_item, next_item)):
-            self.logger.debug("Skipping crossfade: an item that plays untouched has no mix")
+        if any(item and self._passes_through(item) for item in (queue_item, next_item)):
+            self.logger.debug("Skipping crossfade: an item that is passed through has no mix")
             return False
         if queue_item.streamdetails and (tail_overlap := queue_item.streamdetails.tail_overlap):
             # a declared overlap plays only into the track it was planned against
@@ -6730,19 +6730,21 @@ class StreamsAudio:
         params = room_correction_params(stage, input_format)
         return (params, profile) if params else None
 
-    def _plays_original(self, queue_item: QueueItem) -> bool:
+    def _passes_through(self, queue_item: QueueItem) -> bool:
         """
-        Return whether the player of a queue gets the audio of one of its items untouched.
+        Return whether an item is passed through to the player of its queue.
 
         :param queue_item: The queue item.
         """
-        return self.original_files.get(
+        return self.passthrough_files.get(
             queue_item.streamdetails
-        ) is not None and self.mass.streams.plays_original(queue_item)
+        ) is not None and self.mass.streams.passes_through(queue_item)
 
-    async def _identify_original(self, queue_item: QueueItem, streamdetails: StreamDetails) -> None:
+    async def _identify_passthrough(
+        self, queue_item: QueueItem, streamdetails: StreamDetails
+    ) -> None:
         """
-        Find out whether an item plays untouched, on a player that is set to get such files.
+        Find out whether an item is passed through, on a player that is set to get such files.
 
         :param queue_item: The queue item.
         :param streamdetails: The stream details of the item.
@@ -6752,12 +6754,12 @@ class StreamsAudio:
         protocol = self._get_next_play_protocol(
             self.mass.player_queues.player_id_for(queue_item.queue_id)
         )
-        if protocol is None or not selected_original_formats(self, protocol):
+        if protocol is None or not selected_passthrough_formats(self, protocol):
             return
-        if await self.original_files.identify(streamdetails) is None:
+        if await self.passthrough_files.identify(streamdetails) is None:
             return
         # settled here, before the item before it can start a fade into it
-        if self.mass.streams.plays_original(queue_item, protocol):
+        if self.mass.streams.passes_through(queue_item, protocol):
             streamdetails.volume_normalization_mode = VolumeNormalizationMode.DISABLED
 
     def _remove_live_dsp_handler(

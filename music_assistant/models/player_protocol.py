@@ -231,9 +231,9 @@ class PlayableFormat:
     stream of the codec in: 2 for stereo, 6 for 5.1 and 8 for 7.1. A layout that is listed
     only in a codec that no playback quality level picks is played for the items with more
     than two channels alone (see `ItemDelivery.multi_channel_codec`). Dolby Digital Plus goes
-    out as HLS at 48 kHz only. Plays original says that the player also decodes what a local
+    out as HLS at 48 kHz only. Passthrough says that the player also decodes what a local
     file in the codec carries beyond its channels, such as Dolby Atmos, so the user can choose
-    to have such a file play untouched (see `ItemDelivery.plays_original`).
+    to have such a file passed through (see `ItemDelivery.passes_through`).
     """
 
     codec: ContentType
@@ -241,7 +241,7 @@ class PlayableFormat:
     bit_depths: tuple[int, ...]
     deliveries: tuple[Delivery, ...] = ()
     channels: tuple[int, ...] = (2,)
-    plays_original: bool = False
+    passthrough: bool = False
 
 
 def playable_formats_for(

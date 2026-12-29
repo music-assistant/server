@@ -195,8 +195,8 @@ CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
 STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
 STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
 STEREO_SOURCES_UPMIX: Final[str] = "upmix"
-# The formats of local files a player gets untouched, by OriginalFormat.format_id.
-CONF_PLAY_ORIGINAL_FORMATS: Final[str] = "play_original_formats"
+# The formats of local files that are passed through to a player, by PassthroughFormat.format_id.
+CONF_PASSTHROUGH_FORMATS: Final[str] = "passthrough_formats"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"

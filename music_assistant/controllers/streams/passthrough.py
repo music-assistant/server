@@ -1,5 +1,5 @@
 """
-Local files whose audio a player gets untouched, because it decodes the format itself.
+Audio passthrough: local files that go to a player as they are, as it decodes the format itself.
 
 Such a format carries more than its decoded channels: a decoder on this side drops the Atmos
 layer of Dolby Digital Plus. The compressed frames of the file are copied into the segments of
@@ -37,8 +37,8 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class OriginalFormat:
-    """An audio format that a player can play untouched, as ffprobe names it."""
+class PassthroughFormat:
+    """An audio format that can be passed through to a player, as ffprobe names it."""
 
     # the value of the format in the setting of a player, which is stored
     format_id: str
@@ -50,8 +50,8 @@ class OriginalFormat:
     extensions: frozenset[str]
 
 
-ORIGINAL_FORMATS: Final = (
-    OriginalFormat(
+PASSTHROUGH_FORMATS: Final = (
+    PassthroughFormat(
         format_id="dolby_atmos",
         codec=ContentType.EAC3,
         profile="Dolby Digital Plus + Dolby Atmos",
@@ -67,10 +67,10 @@ _RUN_IN_SECONDS: Final[int] = 10
 
 
 @dataclass(frozen=True)
-class OriginalFile:
-    """The audio of a local file that can play untouched."""
+class PassthroughFile:
+    """The audio of a local file that can be passed through."""
 
-    original_format: OriginalFormat
+    passthrough_format: PassthroughFormat
     # the format as it is reported to clients
     audio_format: AudioFormat
     # number of compressed frames
@@ -79,7 +79,7 @@ class OriginalFile:
     @property
     def frame_samples(self) -> int:
         """Return the samples of a compressed frame, per channel."""
-        return DOLBY_DIGITAL_CODECS[self.original_format.codec].frame_samples
+        return DOLBY_DIGITAL_CODECS[self.passthrough_format.codec].frame_samples
 
     def frame_at(self, seconds: float) -> int:
         """
@@ -88,12 +88,13 @@ class OriginalFile:
         :param seconds: The position in the file.
         """
         return min(
-            int(seconds * self.original_format.sample_rate) // self.frame_samples, self.frames - 1
+            int(seconds * self.passthrough_format.sample_rate) // self.frame_samples,
+            self.frames - 1,
         )
 
 
-class OriginalFiles:
-    """The local files that can play untouched, each kept as long as the stream details of it."""
+class PassthroughFiles:
+    """The local files that can be passed through, each kept as long as the stream details of it."""
 
     def __init__(self, audio: StreamsAudio) -> None:
         """
@@ -104,19 +105,19 @@ class OriginalFiles:
         self._audio = audio
         # by the id of the stream details, None for a file in no such format; an entry leaves
         # with its stream details
-        self._files: dict[int, OriginalFile | None] = {}
+        self._files: dict[int, PassthroughFile | None] = {}
 
-    def get(self, streamdetails: StreamDetails | None) -> OriginalFile | None:
+    def get(self, streamdetails: StreamDetails | None) -> PassthroughFile | None:
         """
-        Return the file of an item when it was identified as one that can play untouched.
+        Return the file of an item when it was identified as one that can be passed through.
 
         :param streamdetails: The stream details of the item.
         """
         return self._files.get(id(streamdetails)) if streamdetails is not None else None
 
-    async def identify(self, streamdetails: StreamDetails) -> OriginalFile | None:
+    async def identify(self, streamdetails: StreamDetails) -> PassthroughFile | None:
         """
-        Find out whether the audio of an item is a local file that can play untouched.
+        Find out whether the audio of an item is a local file that can be passed through.
 
         The stream details of such an item get the format its file really has.
 
@@ -124,17 +125,17 @@ class OriginalFiles:
         """
         key = id(streamdetails)
         if key not in self._files:
-            original = await self._probe(streamdetails)
-            self._files[key] = original
+            passthrough = await self._probe(streamdetails)
+            self._files[key] = passthrough
             weakref.finalize(streamdetails, self._files.pop, key, None)
-            if original is not None:
-                streamdetails.audio_format = replace(original.audio_format)
+            if passthrough is not None:
+                streamdetails.audio_format = replace(passthrough.audio_format)
         return self._files[key]
 
     async def copy(
         self,
         streamdetails: StreamDetails,
-        original: OriginalFile,
+        passthrough: PassthroughFile,
         first_frame: int,
         output_args: list[str],
     ) -> AsyncGenerator[bytes]:
@@ -142,14 +143,14 @@ class OriginalFiles:
         Yield the audio of an identified file, untouched, as fragmented MP4.
 
         :param streamdetails: The stream details of the item.
-        :param original: The file.
+        :param passthrough: The file.
         :param first_frame: Number of the compressed frame to start at, 0 for the first.
         :param output_args: Extra ffmpeg output arguments, such as the length of a fragment.
         :raises AudioError: If the file can not be read.
         """
         input_args: list[str] = []
         if first_frame:
-            frame_seconds = original.frame_samples / original.original_format.sample_rate
+            frame_seconds = passthrough.frame_samples / passthrough.passthrough_format.sample_rate
             opened_at = max(first_frame * frame_seconds - _RUN_IN_SECONDS, 0.0)
             # half a frame early, as containers round the times of their frames
             dropped = (first_frame - 0.5) * frame_seconds - opened_at
@@ -158,8 +159,8 @@ class OriginalFiles:
         # in and out are the same audio: MP4 without a codec is a copy of the frames
         copy_format = AudioFormat(
             content_type=ContentType.MP4,
-            sample_rate=original.original_format.sample_rate,
-            channels=original.original_format.channels,
+            sample_rate=passthrough.passthrough_format.sample_rate,
+            channels=passthrough.passthrough_format.channels,
         )
         path, fds = await self._open(streamdetails)
         try:
@@ -179,26 +180,28 @@ class OriginalFiles:
             for fd in fds:
                 os.close(fd)
 
-    async def init_segment(self, streamdetails: StreamDetails, original: OriginalFile) -> bytes:
+    async def init_segment(
+        self, streamdetails: StreamDetails, passthrough: PassthroughFile
+    ) -> bytes:
         """
         Return the init segment that goes with every copy of an identified file.
 
         :param streamdetails: The stream details of the item.
-        :param original: The file.
+        :param passthrough: The file.
         :raises AudioError: If the file can not be read.
         """
         splitter = Mp4Splitter()
         # the segment describes the first frame, so a copy of that frame is enough
-        async with aclosing(self.copy(streamdetails, original, 0, ["-frames:a", "1"])) as copied:
+        async with aclosing(self.copy(streamdetails, passthrough, 0, ["-frames:a", "1"])) as copied:
             async for chunk in copied:
                 splitter.feed(chunk)
         if not splitter.init_complete:
             raise AudioError(f"No audio in {streamdetails.uri}")
         return bytes(splitter.init)
 
-    async def _probe(self, streamdetails: StreamDetails) -> OriginalFile | None:
+    async def _probe(self, streamdetails: StreamDetails) -> PassthroughFile | None:
         """
-        Return the audio of a local file when it is in a format that can play untouched.
+        Return the audio of a local file when it is in a format that can be passed through.
 
         :param streamdetails: The stream details of the item.
         """
@@ -208,9 +211,9 @@ class OriginalFiles:
         extension = PurePath(streamdetails.path).suffix.removeprefix(".").lower()
         # a probe reads the file, which can take seconds on a slow network share
         candidates = [
-            original_format
-            for original_format in ORIGINAL_FORMATS
-            if extension in original_format.extensions
+            passthrough_format
+            for passthrough_format in PASSTHROUGH_FORMATS
+            if extension in passthrough_format.extensions
         ]
         if not candidates:
             return None
@@ -226,26 +229,28 @@ class OriginalFiles:
                 os.close(fd)
         if info is None or not info.duration:
             return None
-        for original_format in candidates:
+        for passthrough_format in candidates:
             if (info.codec, info.profile, info.sample_rate, info.channels) != (
-                original_format.codec,
-                original_format.profile,
-                original_format.sample_rate,
-                original_format.channels,
+                passthrough_format.codec,
+                passthrough_format.profile,
+                passthrough_format.sample_rate,
+                passthrough_format.channels,
             ):
                 continue
-            frame_samples = DOLBY_DIGITAL_CODECS[original_format.codec].frame_samples
-            return OriginalFile(
-                original_format,
+            frame_samples = DOLBY_DIGITAL_CODECS[passthrough_format.codec].frame_samples
+            return PassthroughFile(
+                passthrough_format,
                 replace(
                     streamdetails.audio_format,
-                    codec_type=original_format.codec,
-                    sample_rate=original_format.sample_rate,
-                    channels=original_format.channels,
+                    codec_type=passthrough_format.codec,
+                    sample_rate=passthrough_format.sample_rate,
+                    channels=passthrough_format.channels,
                     bit_rate=info.bit_rate or streamdetails.audio_format.bit_rate,
                 ),
                 # an encoder can start ahead of its audio, which the length of a file leaves out
-                frames=max(round(info.duration * original_format.sample_rate / frame_samples), 1),
+                frames=max(
+                    round(info.duration * passthrough_format.sample_rate / frame_samples), 1
+                ),
             )
         return None
 
@@ -281,34 +286,38 @@ class OriginalFiles:
         return path, fds
 
 
-def playable_original_formats(player: PlayerProtocol) -> list[OriginalFormat]:
+def playable_passthrough_formats(player: PlayerProtocol) -> list[PassthroughFormat]:
     """
-    Return the formats a player can play untouched.
+    Return the formats that can be passed through to a player.
 
     :param player: The player.
     """
     return [
-        original_format
-        for original_format in ORIGINAL_FORMATS
+        passthrough_format
+        for passthrough_format in PASSTHROUGH_FORMATS
         if any(
-            playable.plays_original
-            and playable.codec == original_format.codec
-            and original_format.channels in playable.channels
+            playable.passthrough
+            and playable.codec == passthrough_format.codec
+            and passthrough_format.channels in playable.channels
             for playable in player.playable_formats
         )
     ]
 
 
-def selected_original_formats(audio: StreamsAudio, player: PlayerProtocol) -> list[OriginalFormat]:
+def selected_passthrough_formats(
+    audio: StreamsAudio, player: PlayerProtocol
+) -> list[PassthroughFormat]:
     """
-    Return the formats a player can play untouched and that its setting asks for.
+    Return the formats that can be passed through to a player and that its setting asks for.
 
     :param audio: Reads the setting.
     :param player: The player.
     """
-    if not (playable := playable_original_formats(player)):
+    if not (playable := playable_passthrough_formats(player)):
         return []
-    selected = audio.get_original_format_ids(player)
+    selected = audio.get_passthrough_format_ids(player)
     return [
-        original_format for original_format in playable if original_format.format_id in selected
+        passthrough_format
+        for passthrough_format in playable
+        if passthrough_format.format_id in selected
     ]

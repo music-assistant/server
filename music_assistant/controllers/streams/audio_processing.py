@@ -56,7 +56,7 @@ class AudioOutputPlan:
     # the number of filter params of the player's DSP, which lead the list
     dsp_param_count: int = 0
     # the player gets the audio of the source as it is, also in a lossy codec
-    untouched: bool = False
+    passthrough: bool = False
 
 
 @dataclass(slots=True)
@@ -77,7 +77,7 @@ class _AudioOutputEntry:
     handoff_format: AudioFormat | None = None
     dsp_config_id: str | None = None
     alters_audio: bool = False
-    untouched: bool = False
+    passthrough: bool = False
 
 
 @dataclass(slots=True)
@@ -305,7 +305,7 @@ class AudioProcessingManager:
                 handoff_format=deepcopy(output_plan.handoff_format),
                 dsp_config_id=output_plan.dsp_config_id,
                 alters_audio=output_plan.alters_audio,
-                untouched=output_plan.untouched,
+                passthrough=output_plan.passthrough,
             )
             entry.details.player_ids = [destination_player_id]
             entries[destination_player_id] = entry
@@ -677,12 +677,12 @@ class AudioProcessingManager:
         return current_changed
 
 
-def untouched_output_plan(player_id: str, output_format: AudioFormat) -> AudioOutputPlan:
+def passthrough_output_plan(player_id: str, output_format: AudioFormat) -> AudioOutputPlan:
     """
-    Return the output of a player that gets the audio of a file as it is.
+    Return the output of a player that a file is passed through to.
 
     :param player_id: The player.
-    :param output_format: The format of that audio.
+    :param output_format: The format of the file.
     """
     return AudioOutputPlan(
         filter_params=[],
@@ -692,7 +692,7 @@ def untouched_output_plan(player_id: str, output_format: AudioFormat) -> AudioOu
             output_format=output_format,
         ),
         input_format=output_format,
-        untouched=True,
+        passthrough=True,
     )
 
 
@@ -891,7 +891,7 @@ def _is_bit_perfect(
     source_format = streamdetails.audio_format
     queue_processing = item.queue_processing
     output_format = output.details.output_format
-    if output.untouched:
+    if output.passthrough:
         return True
     if output_format is None or queue_processing is None or queue_processing.pcm_format is None:
         return None

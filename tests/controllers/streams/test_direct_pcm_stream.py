@@ -83,7 +83,7 @@ def _controller(queue_item: QueueItem) -> tuple[StreamsController, dict[str, Any
         return object()
 
     controller.audio = MagicMock()
-    controller.audio.original_files.get.return_value = None
+    controller.audio.passthrough_files.get.return_value = None
     controller.audio_processing = MagicMock()
     controller.audio.get_queue_item_stream.side_effect = _record
     return controller, call_kwargs

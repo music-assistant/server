@@ -120,7 +120,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.mass = mass
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
-    mass.streams.audio.original_files.get.return_value = None
+    mass.streams.audio.passthrough_files.get.return_value = None
     mass.streams._item_delivery = ItemDelivery(mass.streams)
     mass.streams.audio.item_output_format.return_value = AudioFormat(
         content_type=ContentType.WAV, sample_rate=44100, bit_depth=16
