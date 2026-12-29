@@ -2146,6 +2146,9 @@ class PlayerQueuesController(
         if cur_index is None:
             # this is just a guard for bad data
             raise QueueEmpty("Invalid item id for queue given.")
+        queue_data = self._queue_data[queue_id]
+        session_id = queue_data.session_id
+        subscription_skips: set[str] = set()
         next_item: QueueItem | None = None
         idx = 0
         while True:
@@ -2172,12 +2175,18 @@ class PlayerQueuesController(
                     # refilled), so go on with the item that took its place
                     cur_index, idx = rebuilt_index, 0
                     continue
-                # we're all set, this is our next item
+                if not subscription_skips and queue_data.session_id == session_id:
+                    queue_data.subscription_skips = None
                 next_item = queue_item
                 break
-            except ProviderStreamLimitError, ProviderSubscriptionError:
-                # Account and capacity limits don't make the track unavailable.
+            except ProviderStreamLimitError:
                 raise
+            except ProviderSubscriptionError:
+                # The player rechecks the next item before handover. Skip it there too,
+                # but let a fresh load try again after renewal.
+                subscription_skips.add(queue_item.queue_item_id)
+                queue_data.subscription_skips = (session_id, current_item_id, subscription_skips)
+                idx += 1
             except (MediaNotFoundError, AudioError) as err:
                 # No stream details found, skip this QueueItem
                 self.logger.warning(
@@ -2624,15 +2633,24 @@ class PlayerQueuesController(
             index = resolved_index
         else:
             index = cur_index
-        # At this point index is guaranteed to be int
+        queue_data = self._queue_data[queue_id]
+        skipped_ids: set[str] = set()
+        if queue_data.subscription_skips:
+            session_id, from_item_id, blocked_ids = queue_data.subscription_skips
+            current = self.get_item(queue_id, index)
+            if (
+                session_id == queue_data.session_id
+                and current
+                and current.queue_item_id == from_item_id
+            ):
+                skipped_ids = blocked_ids
         for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
             if next_item is None:
                 continue
-            if not next_item.available:
-                # ensure that we skip unavailable items (set by load_next track logic)
+            if not next_item.available or next_item.queue_item_id in skipped_ids:
                 continue
             return next_item
         return None

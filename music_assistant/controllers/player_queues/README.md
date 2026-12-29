@@ -513,8 +513,10 @@ enqueue path — it is triggered by the Streams Controller near the end of the s
 once a realtime source delivered all of its audio, via a callback into the queue controller, and
 always targets the item after the streamed one.
 
-Loading the next item marks each item that fails as unavailable and tries the one after it;
-looking up the next item passes over unavailable items. Both stop `_NEXT_ITEM_LOOKAHEAD` items after
+When loading the next item, the queue marks missing tracks unavailable and tries the one after.
+If a subscription is missing, the queue skips the track for this handover without marking it
+unavailable, so it can play after renewal. The player receives the next playable track.
+Loading and looking up the next item both stop `_NEXT_ITEM_LOOKAHEAD` items after
 the current one, so the handover finds the item the load settled on. A handover that finds no
 playable item after the current one hands nothing over and logs why.
 
@@ -530,9 +532,9 @@ locks nothing.
 
 A start loads its item first. An item that can not be loaded is skipped for the next one, up to
 `_MAX_LOAD_ATTEMPTS` items, and a dynamic queue that runs out meanwhile is refilled once; an item
-that is not found is marked unavailable. A provider at its stream limit or asking to back off,
-and a radio station that refuses the stream, fail the start instead, as the item itself is
-playable.
+that is not found is marked unavailable. Explicitly starting a track that requires a missing
+subscription reports the subscription error instead of skipping the track. A provider at its
+stream limit or asking to back off, and a radio station that refuses the stream, also fail the start.
 
 Buffers and crossfade data are released when the queue stops or is cleared, or its player refuses
 a start; what the queue moves away from while it plays goes when it leaves the queue's scope

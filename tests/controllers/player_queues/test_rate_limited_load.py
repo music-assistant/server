@@ -146,17 +146,19 @@ async def test_next_item_load_stops_on_a_provider_backing_off(error: MusicAssist
 
 
 async def test_next_item_can_be_retried_after_subscription_renewal() -> None:
-    """A subscription denial stops the lookup without skipping or disabling any tracks."""
-    ctrl, load_mock, _ = _controller(ProviderSubscriptionError("Subscription expired"))
+    """Handover skips a subscription denial, but a fresh load can play the renewed item."""
+    error = ProviderSubscriptionError("Subscription expired")
+    ctrl, load_mock, _ = _controller(error)
     items = ctrl._queue_data[QUEUE_ID].items
+    load_mock.side_effect = [error, None, None]
 
-    with pytest.raises(ProviderSubscriptionError):
-        await ctrl.load_next_queue_item(QUEUE_ID, "item0")
-
-    load_mock.assert_awaited_once()
+    assert await ctrl.load_next_queue_item(QUEUE_ID, "item0") is items[2]
+    assert ctrl.get_next_item(QUEUE_ID, "item0") is items[2]
+    assert ctrl.get_next_item(QUEUE_ID, 0) is items[2]
     assert all(item.available for item in items)
-    load_mock.side_effect = None
+
     assert await ctrl.load_next_queue_item(QUEUE_ID, "item0") is items[1]
+    assert ctrl.get_next_item(QUEUE_ID, "item0") is items[1]
 
 
 async def test_next_item_load_skips_items_that_are_not_found() -> None:
