@@ -70,6 +70,7 @@ GROUPS = {
     "dynamic sync group": ("sync_group", True),
     "fixed sync group": ("sync_group", False),
     "universal group": ("universal_group", True),
+    "fixed universal group": ("universal_group", False),
 }
 
 # media that is not an item of a queue
@@ -734,8 +735,8 @@ async def test_a_start_of_a_group_that_plays_waits_for_its_members(
     The group plays on Kitchen and Office, without Den. A play, a resume or a play of an item
     of its queue, a play of other media, and a resume or a play of media through the player
     switch Den's plug on and wait, while Kitchen and Office play on. Once Den has started
-    up the group starts again, once, on all three. A sync group whose members can change
-    let Den go when it started without it: while it plays it has no member to switch on.
+    up the group starts again, once, on all three. A group whose members can change let Den
+    go when it started without it: while it plays it has no member to switch on.
 
     :param start: The command the group gets.
     """
@@ -755,7 +756,7 @@ async def test_a_start_of_a_group_that_plays_waits_for_its_members(
     command = await scenario.command(starts[start]())
     await scenario.advance(5)
 
-    if group == "dynamic sync group":
+    if GROUPS[group][1]:
         assert command.done()
         await command
         assert plug.commands == []
@@ -794,7 +795,7 @@ async def _bedroom(scenario: Scenario) -> str:
     return _player_id(scenario, bedroom)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_members(
     scenario: Scenario, group: str
 ) -> None:
@@ -835,7 +836,7 @@ async def test_a_queue_that_is_transferred_to_a_group_that_plays_waits_for_its_m
         ("fixed sync group", "its members played out"),
         ("fixed sync group", "a member plays something else"),
         # a universal group whose members played out is idle at once
-        ("universal group", "a member plays something else"),
+        ("fixed universal group", "a member plays something else"),
     ],
 )
 async def test_a_resume_of_a_group_that_still_reads_as_playing_waits_for_its_members(
@@ -1067,7 +1068,7 @@ async def test_a_step_or_a_seek_on_a_paused_group_player_holds_no_lock_while_it_
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("call_off", ["stop", "pause", "power off"])
 async def test_a_stop_during_the_wait_of_a_next_starts_nothing(
     scenario: Scenario, group: str, call_off: str, caplog: pytest.LogCaptureFixture
@@ -1372,7 +1373,7 @@ async def test_a_selection_of_a_queue_switches_no_member_on(
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("state", ["plays", "is idle"])
 @pytest.mark.parametrize("through", ["the player", "its queue"])
 async def test_a_selection_of_a_source_that_plays_waits_for_the_members_of_a_group(
@@ -1997,7 +1998,7 @@ def _play_on_office(scenario: Scenario, office_id: str, play: str) -> Coroutine[
     return plays[play]()
 
 
-@pytest.mark.parametrize("group", ["fixed sync group", "universal group"])
+@pytest.mark.parametrize("group", ["fixed sync group", "fixed universal group"])
 @pytest.mark.parametrize("play", MEMBER_PLAYS)
 async def test_a_play_on_a_member_that_goes_to_its_group_waits_for_the_members_of_the_group(
     scenario: Scenario, group: str, play: str

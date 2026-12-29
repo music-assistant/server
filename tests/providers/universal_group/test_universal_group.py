@@ -43,6 +43,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
@@ -519,6 +520,7 @@ class TestPowerlessLifecycle:
         member = _make_member(mass, "m1", active_group="pl_other_group")
         other_group = _make_member(mass, "pl_other_group", player_type=PlayerType.GROUP)
         other_group.state.supported_features = {PlayerFeature.SET_MEMBERS}
+        other_group.state.group_members = UniqueList(["m1", "m2"])
         _group_members_of(mass, member)
 
         with patch.object(ugp, "update_state"):
@@ -639,6 +641,7 @@ class TestSetMembers:
         """A removed member that plays the group stream is stopped by player id."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass, dynamic=True)
+        ugp.stream = MagicMock(done=False)
         _make_member(mass, "m1", playback_state=PlaybackState.PLAYING)
         ugp._attr_group_members = ["m1"]
 
@@ -1097,7 +1100,7 @@ class TestFollowsItsMembers:
         mass = _make_mock_mass()
         ugp = _make_ugp(mass, dynamic=True)
         ugp.stream = MagicMock(done=False, stop=AsyncMock())
-        ugp._attr_static_group_members = ["m1"]
+        ugp._dynamic_members = ["m1", "m2"]
         ugp._attr_group_members = ["m1", "m2"]
         members = [
             _make_member(mass, member_id, active_group=GROUP_PLAYER_ID)
@@ -1112,7 +1115,7 @@ class TestFollowsItsMembers:
             else:
                 await TestIdleGraceTimer._run_grace(ugp)
 
-        assert ugp._attr_group_members == ["m1"]
+        assert ugp._attr_group_members == ["m1", "m2"]
         assert {call.args[0] for call in trigger_player_update.call_args_list} == {"m1", "m2"}
 
 
@@ -1325,6 +1328,13 @@ class TestSupportedFeaturesSetMembers:
         ugp = _make_ugp(_make_mock_mass(), members=["m1", "m2"])
         await ugp.on_config_updated()
         assert ugp.static_group_members == ["m1", "m2"]
+        assert ugp._attr_group_members == ["m1", "m2"]
+
+    async def test_the_configured_members_of_a_dynamic_group_are_not_static(self) -> None:
+        """The configured members of a dynamic group are its members, and each of them can leave."""
+        ugp = _make_ugp(_make_mock_mass(), dynamic=True, members=["m1", "m2"])
+        await ugp.on_config_updated()
+        assert ugp.static_group_members == []
         assert ugp._attr_group_members == ["m1", "m2"]
 
 
@@ -1633,19 +1643,21 @@ class TestTakenOverMember:
 
     @staticmethod
     def _playing_group(
-        *states: PlaybackState,
+        *states: PlaybackState, dynamic: bool = False
     ) -> tuple[MagicMock, UniversalGroupPlayer, list[Player]]:
         """
         Return a group that plays its stream to the members m1, m2, ..., as they play it.
 
         :param states: The playback state of each member.
+        :param dynamic: Whether the group allows changing its members.
         """
         mass = _make_mock_mass()
         # the members of the group, as its player publishes them
         mass.players.iter_group_members = partial(PlayerController.iter_group_members, mass.players)
         member_ids = [f"m{index}" for index in range(1, len(states) + 1)]
-        ugp = _make_ugp(mass, members=member_ids)
-        ugp._attr_static_group_members = member_ids.copy()
+        ugp = _make_ugp(mass, dynamic=dynamic, members=member_ids)
+        ugp._attr_static_group_members = [] if dynamic else member_ids.copy()
+        ugp._dynamic_members = member_ids.copy()
         ugp._attr_group_members = member_ids.copy()
         members = [
             _make_member(mass, member_id, playback_state=state, active_group=GROUP_PLAYER_ID)
@@ -1740,6 +1752,21 @@ class TestTakenOverMember:
             "m1",
             "m2",
         }
+
+    async def test_the_next_play_of_a_dynamic_group_leaves_the_member_alone(self) -> None:
+        """The member has left a dynamic group, which plays on without it from then on."""
+        mass, ugp, (taken_over, _) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING, dynamic=True
+        )
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+
+        await ugp.play_media(
+            PlayerMedia(uri="track://x", media_type=MediaType.TRACK, source_id="src")
+        )
+
+        assert ugp._attr_group_members == ["m2"]
+        mass.players._handle_cmd_stop.assert_not_awaited()
+        assert [call.args[0] for call in mass.players._handle_play_media.await_args_list] == ["m2"]
 
 
 class TestMemberStream:

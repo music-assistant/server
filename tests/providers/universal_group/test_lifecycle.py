@@ -129,7 +129,7 @@ async def test_a_new_group_is_announced_with_its_members(scenario: Scenario) -> 
         if event == EventType.PLAYER_ADDED and isinstance(data, Player):
             announced.append(
                 (
-                    list(data.static_group_members),
+                    list(data.group_members),
                     PlayerFeature.SET_MEMBERS in data.supported_features,
                 )
             )
