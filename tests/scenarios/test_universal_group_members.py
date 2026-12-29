@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from music_assistant_models.player import PlayerMedia
 
-    from .harness import FakeProtocol, Scenario
+    from .harness import FakePowerControl, FakeProtocol, Scenario
 
 KITCHEN, OFFICE, DEN = SPEAKERS = ("Kitchen", "Office", "Den")
 
@@ -133,6 +133,18 @@ async def _leave(
         if way_out == "ungroup"
         else players.cmd_set_members(downstairs.group_id, player_ids_to_remove=[player_id]),
     )
+
+
+async def _put_on_a_plug(
+    scenario: Scenario, downstairs: _Downstairs, name: str
+) -> FakePowerControl:
+    """Put a speaker on a smart plug that cuts its power, and return the plug, which is on."""
+    plug = await scenario.add_power_control(f"switch.{name}_plug", f"{name} plug", powered=True)
+    player_id = downstairs.player_ids[name]
+    await scenario.configure_player(player_id, power_control=plug.control_id)
+    # this setting is offered once the plug is the power control of the player
+    await scenario.configure_player(player_id, power_control_cuts_power=True)
+    return plug
 
 
 def _members(scenario: Scenario, downstairs: _Downstairs) -> set[str]:
@@ -299,12 +311,10 @@ async def test_a_member_that_can_not_be_reached_keeps_its_place_in_a_universal_g
     :param dynamic: Whether the members of Downstairs can change.
     """
     downstairs = await _downstairs(scenario, *SPEAKERS, dynamic=dynamic)
-    den, den_id = downstairs.speakers[DEN], downstairs.player_ids[DEN]
+    den = downstairs.speakers[DEN]
     plug = None
     if away == "is switched off":
-        plug = await scenario.add_power_control("switch.den_plug", "Den plug", powered=True)
-        await scenario.configure_player(den_id, power_control=plug.control_id)
-        await scenario.configure_player(den_id, power_control_cuts_power=True)
+        plug = await _put_on_a_plug(scenario, downstairs, DEN)
     if away == "offline":
         await scenario.report(den, available=False)
     await _play(scenario, downstairs)
@@ -438,8 +448,8 @@ async def test_a_universal_group_that_is_switched_on_has_its_configured_members_
     A power on of a universal group brings back the configured members that left it.
 
     Downstairs has a power control. While it is on, Den joins it and Office, a configured
-    member, leaves it. It plays without Office and lists the same members once it is switched
-    off. Switched on again, it has Office back next to Den.
+    member, leaves it. It plays without Office, and lists it again once it is switched off.
+    Switched on again, it has Office back next to Den.
     """
     downstairs = await _downstairs(scenario, KITCHEN, OFFICE)
     group_id, players = downstairs.group_id, scenario.mass.players
@@ -451,10 +461,43 @@ async def test_a_universal_group_that_is_switched_on_has_its_configured_members_
     await _play(scenario, downstairs)
     assert _playing(scenario, downstairs) == {KITCHEN, DEN}
     await _run(scenario, players.cmd_power(group_id, False))
-    assert _members(scenario, downstairs) == {KITCHEN, DEN}
+    assert _members(scenario, downstairs) == {KITCHEN, OFFICE, DEN}
 
     await _run(scenario, players.cmd_power(group_id, True))
     assert _members(scenario, downstairs) == {KITCHEN, OFFICE, DEN}
+    await _run(scenario, players.cmd_power(group_id, False))
+
+
+async def test_a_universal_group_that_is_switched_on_switches_on_a_configured_member_that_left(
+    scenario: Scenario,
+) -> None:
+    """
+    A power on of a universal group switches on the plug of a configured member that left it.
+
+    Downstairs has a power control, and Office is on a smart plug that cuts its power. The user
+    switches Office off while Downstairs plays: Office leaves it, and Kitchen plays on. The user
+    then switches Downstairs off and on again. That switches the plug on, and Office plays along
+    when Downstairs is played.
+    """
+    downstairs = await _downstairs(scenario, KITCHEN, OFFICE)
+    group_id, players = downstairs.group_id, scenario.mass.players
+    office = downstairs.speakers[OFFICE]
+    plug = await _put_on_a_plug(scenario, downstairs, OFFICE)
+    await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
+    await _play(scenario, downstairs)
+    await _run(scenario, players.cmd_power(downstairs.player_ids[OFFICE], False))
+    await scenario.unregister(office)
+    await scenario.idle()
+    assert _playing(scenario, downstairs) == _members(scenario, downstairs) == {KITCHEN}
+
+    await _run(scenario, players.cmd_power(group_id, False))
+    power_on = await scenario.command(players.cmd_power(group_id, True))
+    assert plug.commands == [False, True]
+    await _come_back(scenario, office)
+    await power_on
+    await _play(scenario, downstairs)
+
+    assert _playing(scenario, downstairs) == _members(scenario, downstairs) == {KITCHEN, OFFICE}
     await _run(scenario, players.cmd_power(group_id, False))
 
 

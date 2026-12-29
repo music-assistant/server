@@ -2444,7 +2444,9 @@ Den joined Downstairs, a universal group that is configured with Kitchen and Off
 left it. After a restart, or once the settings of the idle Downstairs are saved, its members are
 Kitchen and Office again. Settings that are saved while Downstairs plays leave its members alone,
 unless the user edited which members it is configured with: it plays on those from its next start
-on. A Downstairs with a power control has Office back once it is switched on again, and keeps Den.
+on. A Downstairs with a power control has Office back once it is switched off and on again, and
+keeps Den. When Office left because the user switched it off, at a smart plug that cuts its power,
+the power on of Downstairs switches that plug on.
 
 - End-to-end: **yes**. A universal group of two Squeezelite players, and a third one that joins;
   restart the server.
@@ -2452,6 +2454,7 @@ on. A Downstairs with a power control has Office back once it is switched on aga
   - `test_universal_group_members.py::test_a_universal_group_is_back_to_its_configured_members`
   - `test_universal_group_members.py::test_settings_saved_while_a_universal_group_plays_only_change_members_that_were_edited`
   - `test_universal_group_members.py::test_a_universal_group_that_is_switched_on_has_its_configured_members_back`
+  - `test_universal_group_members.py::test_a_universal_group_that_is_switched_on_switches_on_a_configured_member_that_left`
 
 ### GROUP-112 · A universal group leaves another group the speakers it does not take
 

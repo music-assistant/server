@@ -289,11 +289,11 @@ class UniversalGroupPlayer(PlayerProtocol):
         prev_power = self._attr_powered
         self._attr_powered = powered
 
+        # a configured member that left is back once the group is switched off and on. It is
+        # listed from the switch off on: a power on of the group first switches on the members
+        # it lists that are off at their power control
+        self._dynamic_members = list(dict.fromkeys((*self._preset_members, *self._dynamic_members)))
         if powered:
-            # a configured member that left is back once the group is switched on again
-            self._dynamic_members = list(
-                dict.fromkeys((*self._preset_members, *self._dynamic_members))
-            )
             await self._capture_members()
         elif prev_power:
             # handle TURN_OFF of the group player by turning off all members
