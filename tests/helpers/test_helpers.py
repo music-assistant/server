@@ -292,6 +292,25 @@ def test_bare_credit_marker_without_leading_title_is_not_stripped() -> None:
     ) == ("Featuring Bob", "")
 
 
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Thank God It's Christmas - Non-Album Single", "Thank God It's Christmas"),
+        ("Song - Mono Version", "Song"),
+        ("Song - 2011 Remaster", "Song"),
+        ("Song - Mixed by DJ X", "Song"),
+        # a hyphen inside a word is no separator, even before a version word
+        ("Italo-Disco Nights", "Italo-Disco Nights"),
+        ("X-Mas Time", "X-Mas Time"),
+        # an earlier " - " part without a version word stays in the title
+        ("Tosca - Act 1 - Live", "Tosca - Act 1"),
+    ],
+)
+def test_hyphen_version_suffix_stripped_for_search(title: str, expected: str) -> None:
+    """A " - " suffix that names a version is stripped for search; hyphenated words stay."""
+    assert util.parse_title_and_version(title, strip_for_search=True) == (expected, "")
+
+
 async def test_uri_parsing() -> None:
     """Test parsing of URI."""
     # test regular uri

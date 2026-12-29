@@ -645,8 +645,11 @@ _SEARCH_PAREN_PATTERN = re.compile(
     rf"[\(\[][^\)\]]*\b({_SEARCH_PATTERN})\b[^\)\]]*[\)\]]",
     re.IGNORECASE,
 )
+# strips from the first spaced " - " whose part (up to the next one) starts with a year or has a
+# word starting with a version word ("Mixed" too); a hyphen inside a word ("Non-Album") is no
+# separator
 _SEARCH_HYPHEN_PATTERN = re.compile(
-    rf"(\s*-\s*(\d{{4}}|{_SEARCH_PATTERN}).*)$",
+    rf"\s+-\s+(?:\d{{4}}\b|(?:(?!\s-\s).)*?\b(?:{_SEARCH_PATTERN})).*$",
     re.IGNORECASE,
 )
 
