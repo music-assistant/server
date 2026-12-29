@@ -32,7 +32,7 @@
       },
       "option_descriptions": {
         "soloist": "Spotify's official playback engine. It works with all Premium Spotify accounts but requires a personal API key and a few extra setup steps.",
-        "librespot": "Simpler to set up and quicker to start, but Spotify is phasing this engine out: it only works for accounts that already used it in the past year, and Spotify can refuse it at any time."
+        "librespot": "Spotify is phasing this engine out, so it can stop working at any moment. It only still works for some older accounts that already played through librespot or an older Spotify Connect device before. Only choose it when you know it works for your account."
       }
     },
     "soloist_download_consent": {
@@ -110,10 +110,6 @@
       "title": "You're all set",
       "description": "Spotify has been added to Music Assistant. Press Finish to start.\n\nOptionally, you can connect your own Spotify developer key. Your requests then count against your own Spotify app instead of the one all Music Assistant users share. Such an app needs Spotify Premium and allows 5 users, and Spotify can hold it back for hours when its quota is used up; Music Assistant then uses the shared app for browsing and playback. It takes a few extra steps to set up. Most people can skip this, and you can always add it later."
     },
-    "playback_backend": {
-      "title": "Choose how Spotify audio is played",
-      "description": "Music Assistant can use two different Spotify playback engines:"
-    },
     "soloist_terms": {
       "title": "About Spotify Soloist",
       "description": "Spotify Soloist is Spotify's official playback engine for devices without a screen. Spotify does not allow Music Assistant to include it, so your permission is needed below.\n\n[Soloist documentation](https://developer.spotify.com/documentation/soloist) · [Spotify's terms of use](https://www.spotify.com/legal/end-user-agreement/)"
@@ -182,7 +178,7 @@
     "playback_account_mismatch": "Playback was approved with a different Spotify account than the one you signed in with. Use the same account for both, so your music library and the audio come from the same place.",
     "librespot_unavailable": "Music Assistant has no Spotify playback support for this system, so Spotify audio cannot be played here.",
     "librespot_account_refused": "Spotify no longer lets this account play through librespot. Reconfigure Spotify and choose Spotify Soloist as the playback engine.",
-    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download. Select Spotify Soloist again to review that step, or choose librespot (deprecated) instead.",
+    "soloist_consent_required": "Spotify Soloist can only be used after you allow the download.",
     "soloist_unsupported_platform": "Spotify Soloist is not available for this system. Choose librespot (deprecated) instead.",
     "soloist_api_key_invalid": "This does not look like a complete API key. Copy the entire key from the Spotify page and paste it again.",
     "soloist_pairing_not_completed": "Music Assistant Pairing wasn't selected in the Spotify app in time. Try again.",

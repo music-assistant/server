@@ -1,11 +1,13 @@
 """
 Setup flow for the Spotify Connect plugin.
 
-The flow starts with an explicit backend choice: Spotify Soloist (Spotify's
-official headless client, guarded by a download consent step and a personal
-API key) or the community go-librespot daemon. When the plugin is added, a
-last step asks which players get a Spotify Connect device; the pick is stored
-as the regular provider option, which reconfigure leaves alone.
+The flow starts with the Soloist step: the download consent that Spotify Soloist
+(Spotify's official headless client) needs, followed by a personal API key. That
+first step also holds the backend choice, with the community go-librespot daemon
+as the other backend. Spotify is phasing go-librespot out, so the choice is an
+advanced setting unless the setup runs on it or Soloist cannot run here. When the
+plugin is added, a last step asks which players get a Spotify Connect device; the pick
+is stored as the regular provider option, which reconfigure leaves alone.
 Reconfigure preselects the stored backend and re-runs the branch steps;
 switching away from soloist clears the soloist secrets, but only once the new
 setup finishes successfully.
@@ -54,21 +56,30 @@ async def run_setup(session: SetupSession) -> None:
     stored_backend = str(
         setup_data.get(CONF_BACKEND) or session.context.values.get(CONF_BACKEND) or ""
     )
-    selected = stored_backend or BACKEND_SOLOIST
+    # a setup that predates the choice runs on go-librespot
+    current = stored_backend or (
+        BACKEND_SOLOIST if session.context.kind == "setup" else BACKEND_GO_LIBRESPOT
+    )
+    # a key another Soloist setup on the server holds comes with its download consent
+    reused_key = None if setup_data.get(CONF_API_KEY) else find_reusable_api_key(session)
+    consent = bool(setup_data.get(CONF_SOLOIST_CONSENT) or reused_key)
+    selected = current
     connected_players: list[str] = []
     choice_errors: dict[str, str | SetupFlowError] | None = None
     while True:
-        selected = await _choose_backend(session, selected, choice_errors)
+        selected = await _choose_backend(session, current, selected, consent, choice_errors)
         choice_errors = None
-        # rebuild from the stored setup data each round so a refused soloist
+        # rebuild from the stored setup data each round so a failed soloist
         # attempt does not leak partial values into a later selection
         collected = dict(setup_data)
         collected[CONF_BACKEND] = selected
         if selected == BACKEND_SOLOIST:
-            if not await _run_soloist_steps(session, collected):
-                # consent refused: back to the backend choice with a clear error
-                choice_errors = {"base": "soloist_consent_required"}
-                continue
+            consent = True
+            collected[CONF_SOLOIST_CONSENT] = True
+            if reused_key:
+                collected[CONF_API_KEY] = reused_key
+            else:
+                await _ask_api_key(session, collected)
         elif stored_backend == BACKEND_SOLOIST:
             # switching away from soloist: overwrite the soloist secrets; they
             # only reach the stored setup_data when finish() succeeds, so an
@@ -87,16 +98,31 @@ async def run_setup(session: SetupSession) -> None:
 
 
 async def _choose_backend(
-    session: SetupSession, preselect: str, errors: dict[str, str | SetupFlowError] | None
+    session: SetupSession,
+    current: str,
+    selected: str,
+    consent: bool,
+    errors: dict[str, str | SetupFlowError] | None,
 ) -> str:
     """
-    Show the backend choice step until a usable backend is selected.
+    Show the Soloist step until a usable backend is selected.
+
+    The step asks for the Soloist download consent. Its backend choice is an
+    advanced setting while the setup is on Soloist and Soloist is preselected.
 
     :param session: The setup session driving the flow.
-    :param preselect: Backend to preselect (the stored or previously chosen one).
+    :param current: Backend the setup runs on, Soloist for a new setup.
+    :param selected: Backend to preselect (the stored or previously chosen one).
+    :param consent: Whether the Soloist download consent is already given.
     :param errors: Optional errors to display on the first render.
+    :return: The selected backend; Soloist only with the download consent given.
     """
+    soloist_supported = _soloist_supported()
     while True:
+        if selected == BACKEND_SOLOIST and not soloist_supported:
+            # Soloist cannot run here: the way out is preselected and in sight
+            selected = BACKEND_GO_LIBRESPOT
+            errors = {"base": "soloist_unsupported_platform"}
         values = await session.form(
             [
                 ConfigEntry(
@@ -104,70 +130,46 @@ async def _choose_backend(
                     type=ConfigEntryType.STRING,
                     required=True,
                     default_value=BACKEND_SOLOIST,
-                    value=preselect,
+                    value=selected,
                     options=[
                         ConfigValueOption(BACKEND_SOLOIST),
                         ConfigValueOption(BACKEND_GO_LIBRESPOT),
                     ],
                     expanded_options=True,
+                    # go-librespot is on its way out at Spotify: only a setup that is on
+                    # it, or that cannot run Soloist, gets the choice without asking
+                    advanced=current == selected == BACKEND_SOLOIST,
+                ),
+                ConfigEntry(
+                    key=CONF_SOLOIST_CONSENT,
+                    type=ConfigEntryType.BOOLEAN,
+                    required=False,
+                    default_value=False,
+                    value=consent,
+                    depends_on=CONF_BACKEND,
+                    depends_on_value=BACKEND_SOLOIST,
                 ),
             ],
-            step_id="backend",
+            step_id="soloist_terms",
             errors=errors,
         )
         selected = str(values[CONF_BACKEND])
-        if selected == BACKEND_SOLOIST:
-            try:
-                verify_platform_supported()
-            except UnsupportedPlatformError:
-                errors = {"base": "soloist_unsupported_platform"}
-                preselect = BACKEND_GO_LIBRESPOT
-                continue
-        return selected
+        consent = bool(values.get(CONF_SOLOIST_CONSENT))
+        if selected != BACKEND_SOLOIST:
+            return selected
+        if soloist_supported:
+            if consent:
+                return selected
+            errors = {CONF_SOLOIST_CONSENT: "soloist_consent_required"}
 
 
-async def _run_soloist_steps(session: SetupSession, collected: dict[str, Any]) -> bool:
-    """
-    Run the soloist branch: the download consent step, then the API key step.
-
-    Both steps are skipped when this setup has no key yet and another Soloist setup on
-    the server has one to take over.
-
-    :param session: The setup session driving the flow.
-    :param collected: The values collected so far; updated in place.
-    :return: True when the branch completed, False when consent was refused.
-    """
-    if not collected.get(CONF_API_KEY) and (api_key := find_reusable_api_key(session)):
-        collected[CONF_API_KEY] = api_key
-        collected[CONF_SOLOIST_CONSENT] = True
-        return True
-    if not await _ask_consent(session, bool(collected.get(CONF_SOLOIST_CONSENT))):
+def _soloist_supported() -> bool:
+    """Return whether Spotify Soloist has a build for this system."""
+    try:
+        verify_platform_supported()
+    except UnsupportedPlatformError:
         return False
-    collected[CONF_SOLOIST_CONSENT] = True
-    await _ask_api_key(session, collected)
     return True
-
-
-async def _ask_consent(session: SetupSession, prefill: bool) -> bool:
-    """
-    Show the soloist warning/consent step and return whether consent was given.
-
-    :param session: The setup session driving the flow.
-    :param prefill: Whether consent was already given on an earlier run.
-    """
-    values = await session.form(
-        [
-            ConfigEntry(
-                key=CONF_SOLOIST_CONSENT,
-                type=ConfigEntryType.BOOLEAN,
-                required=False,
-                default_value=False,
-                value=prefill,
-            ),
-        ],
-        step_id="soloist_terms",
-    )
-    return bool(values.get(CONF_SOLOIST_CONSENT))
 
 
 async def _ask_api_key(session: SetupSession, collected: dict[str, Any]) -> None:

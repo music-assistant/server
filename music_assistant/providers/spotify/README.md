@@ -112,12 +112,16 @@ The heavy lifting (managed binary install with 90-day build expiry, WebSocket cl
 audio prefs, wire models) is shared infrastructure owned by the Spotify Connect provider
 (`providers/spotify_connect/soloist/`) — do not duplicate it here.
 
-- **Setup**: explicit backend choice → download consent → personal API key (created
-  with a Premium account) → `soloist --pair` against a flow-private data dir, which the
-  provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
+- **Setup**: Soloist step (download consent, with the backend choice on the same step) →
+  personal API key (created with a Premium account) → `soloist --pair` against a
+  flow-private data dir, which the provider adopts into
+  `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
-  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
+  librespot, and a reconfigure preselects that for them. For a new setup and a setup on
+  Soloist the choice is an advanced setting, so librespot is only offered openly to a setup
+  that is on it or to a system Soloist cannot run on. When another Soloist setup on the
+  server has a key to take over (`find_reusable_api_key`), the consent is prefilled and
+  the key step is skipped.
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
