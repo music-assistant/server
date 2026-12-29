@@ -1739,9 +1739,10 @@ Den. A member that can no longer be reached is let go by its leader the same way
 Office drops off the network while it is a member of a group, and the user takes it out, as the
 group editor does. Office is no longer listed, and nothing is sent to it. When Kitchen leads
 Office and Kitchen's device still lists it, Kitchen's own protocol is asked to let Office go.
-Downstairs, a sync group or a universal group, idle or playing, lists Kitchen and Den from then
-on. When Downstairs has a fixed member list, the removal of Office is refused with the same error
-as that of Den, which is online.
+Downstairs, a sync group or a universal group, lists Kitchen and Den from then on. One that plays
+stopped listing Office when that dropped off, so there is nothing to take out, and it has Office
+again once that is back (GROUP-110, GROUP-115). When Downstairs has a fixed member list, the
+removal of Office is refused with the same error as that of Den, which is online.
 
 - End-to-end: **yes**. A universal group of two Squeezelite players: stop the container of one,
   then remove it from the group.
