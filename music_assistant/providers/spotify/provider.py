@@ -986,13 +986,9 @@ class SpotifyProvider(MusicProvider):
 
         # Liked songs are read with the same session as the library sync,
         # so both share their cached pages
-        # For other playlists, call get_playlist first to trigger the fallback logic
-        # and populate the cache for which token to use
         if is_liked_songs:
             use_global = False
         else:
-            # This call is cached and will determine/cache if global token is needed
-            await self.get_playlist(prov_playlist_id)
             use_global = await self._playlist_requires_global_token(prov_playlist_id)
 
         page_size = 50
@@ -2031,7 +2027,11 @@ class SpotifyProvider(MusicProvider):
         :returns: True if the playlist requires global token.
         """
         cache_key = f"playlist_global_token_{prov_playlist_id}"
-        return bool(await self.mass.cache.get(cache_key, provider=self.instance_id))
+        # which session may read a playlist does not change with its contents, so a refresh
+        # does not try the developer session again
+        return bool(
+            await self.mass.cache.get(cache_key, provider=self.instance_id, allow_bypass=False)
+        )
 
     async def _set_playlist_requires_global_token(self, prov_playlist_id: str) -> None:
         """
