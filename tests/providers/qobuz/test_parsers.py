@@ -935,3 +935,34 @@ class TestArtistIdGuard:
         assert await mock_provider.library_remove("Unknown Artist", MediaType.ARTIST) is False
 
         mock_provider._get_data.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("media_item", "id_param"),
+        [
+            (Artist, "artist_ids"),
+            (Album, "album_ids"),
+            (Track, "track_ids"),
+        ],
+    )
+    async def test_library_add_remove_id_param(
+        self,
+        mock_provider: QobuzProvider,
+        media_item: type[Artist | Album | Track],
+        id_param: str,
+    ) -> None:
+        """Test library add and remove send the id in the parameter Qobuz expects."""
+        mock_provider._get_data = AsyncMock(return_value={})  # type: ignore[method-assign]
+        item = media_item(
+            item_id="123456",
+            provider="qobuz_test",
+            name="Test Item",
+            provider_mappings=set(),
+        )
+
+        assert await mock_provider.library_add(item) is True
+        assert await mock_provider.library_remove("123456", item.media_type) is True
+
+        assert mock_provider._get_data.await_args_list == [
+            call("favorite/create", **{id_param: "123456"}),
+            call("favorite/delete", **{id_param: "123456"}),
+        ]

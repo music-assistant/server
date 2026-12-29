@@ -563,7 +563,7 @@ class QobuzProvider(MusicProvider):
         if item.media_type == MediaType.ARTIST:
             if not _is_qobuz_artist_id(item.item_id):
                 return False
-            result = await self._get_data("favorite/create", artist_id=item.item_id)
+            result = await self._get_data("favorite/create", artist_ids=item.item_id)
         elif item.media_type == MediaType.ALBUM:
             result = await self._get_data("favorite/create", album_ids=item.item_id)
         elif item.media_type == MediaType.TRACK:
