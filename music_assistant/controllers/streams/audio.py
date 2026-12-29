@@ -2113,17 +2113,21 @@ class StreamsAudio:
 
         :param queue_item: The queue item, which plays on the player of its queue.
         """
-        protocol = self._get_next_play_protocol(
-            self.mass.player_queues.player_id_for(queue_item.queue_id)
+        return self._queue_channel_count(
+            queue_item.queue_id,
+            lambda protocol: [self.mass.streams.queue_item_codec(protocol, queue_item)],
         )
-        if protocol is None:
-            return 2
-        # the stream of a group is pulled by the protocol of its leader
-        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
-            return pulled
-        return self.stream_channel_count(
-            protocol, self.mass.streams.queue_item_codec(protocol, queue_item)
-        )
+
+    def queue_channel_count(self, queue_id: str) -> int:
+        """
+        Return the most channels a track can play in on the player of a queue: 2, 6 or 8.
+
+        For whoever chooses what to play before there is an item with stream details, whose
+        own stream can be narrower (see `queue_item_channel_count`).
+
+        :param queue_id: The queue, stereo when it has no player that can play.
+        """
+        return self._queue_channel_count(queue_id, self.mass.streams.track_codecs)
 
     def pulled_level_offset(self, streamdetails: StreamDetails, channels: int) -> float | None:
         """
@@ -6540,6 +6544,23 @@ class StreamsAudio:
         return get_ffmpeg_stereo_source_filter(
             self.get_stereo_sources(protocol), input_channels, output_channels
         )
+
+    def _queue_channel_count(
+        self, queue_id: str, get_codecs: Callable[[PlayerProtocol], Iterable[ContentType]]
+    ) -> int:
+        """
+        Return the most channels the player of a queue gets a stream in.
+
+        :param queue_id: The queue.
+        :param get_codecs: Gives the codecs the stream can go out in for the protocol that plays.
+        """
+        protocol = self._get_next_play_protocol(self.mass.player_queues.player_id_for(queue_id))
+        if protocol is None:
+            return 2
+        # the stream of a group is pulled by the protocol of its leader
+        if (pulled := protocol.resolve_output_protocol().pull_channel_count(None)) is not None:
+            return pulled
+        return max(self.stream_channel_count(protocol, codec) for codec in get_codecs(protocol))
 
     def _get_next_play_protocol(self, player_id: str | None) -> PlayerProtocol | None:
         """

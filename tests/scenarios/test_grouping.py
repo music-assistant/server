@@ -2391,6 +2391,11 @@ async def test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_nee
     kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
     patio_id = _player_id(scenario, patio)
     group_id = await _sync_group(scenario, kitchen_id, office_id, patio_id)
+    # known before the group forms
+    assert _next_group(scenario, kitchen_id, office_id, patio_id) == (
+        "sendspin_bridge_kitchen",
+        ["sendspin_patio", "sendspin_bridge_office"],
+    )
 
     await scenario.play(group_id)
     await scenario.idle()
@@ -2406,6 +2411,28 @@ async def test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_nee
     assert _active_output(scenario, kitchen_id) == "sendspin_bridge_kitchen"
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
     await _stop(scenario, group_id)
+
+
+async def test_what_players_would_play_through_as_a_group_is_told_without_grouping_them(
+    scenario: Scenario,
+) -> None:
+    """
+    Players that would group tell the protocols a join then puts them on.
+
+    A player without another one plays by itself.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+
+    assert _next_group(scenario, kitchen_id, office_id) == ("sonos_kitchen", ["sonos_office"])
+    assert _next_group(scenario, kitchen_id) == ("sonos_kitchen", [])
+    assert _grouping_timeline(scenario) == []
+
+    await scenario.mass.players.cmd_set_members(kitchen_id, player_ids_to_add=[office_id])
+    await scenario.idle()
+    assert _grouping_timeline(scenario) == [
+        ("sonos_kitchen", ("set_members", ["sonos_office"], None))
+    ]
 
 
 async def test_a_member_is_controlled_through_its_leader_and_leaves_on_its_own_access(
@@ -2529,6 +2556,16 @@ async def test_a_member_of_a_speaker_group_of_its_own_shows_what_the_group_plays
         sent = scenario.player_as_sent(den_id)
         assert sent is not None
         assert sent.active_source == group_id
+
+
+def _next_group(
+    scenario: Scenario, leader_id: str, *member_ids: str
+) -> tuple[str | None, list[str]]:
+    """Return the ids of the protocols a leader and its members would play through as a group."""
+    leader = scenario.mass.players.get_player(leader_id)
+    assert leader is not None
+    protocol, joining = scenario.mass.players.get_next_group_protocols(leader, member_ids)
+    return protocol.protocol_id if protocol else None, [x.protocol_id for x in joining]
 
 
 async def _sync_group(scenario: Scenario, *member_ids: str) -> str:

@@ -372,6 +372,8 @@ def _content_type(codec: AudioCodec) -> ContentType:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from aiosendspin.models.core import ClientHelloPayload
     from aiosendspin.models.player import SupportedAudioFormat
     from aiosendspin.noise.trust_store import ServerPairingRecord
@@ -1962,7 +1964,9 @@ class SendspinPlayer(SendspinBasePlayer):
                 owners[None] = None
         return list(owners.values())
 
-    def pull_channel_count(self, source_channels: int | None) -> int:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int:
         """
         Return the channel count the session of this player's group pulls a source in.
 
@@ -1971,10 +1975,14 @@ class SendspinPlayer(SendspinBasePlayer):
 
         :param source_channels: Channel count of the source, None for the most channels any
             source is pulled in.
+        :param joining: Players that are to join the group of this one before it plays.
         """
-        layouts = {
-            owner.speaker_layout() if owner is not None else None for owner in self.layout_owners()
-        }
+        owners = [
+            *self.layout_owners(),
+            # a player that renders no audio does not count, and those it plays with now stay
+            *(x for x in joining if isinstance(x, SendspinPlayer) and x in x.layout_owners()),
+        ]
+        layouts = {owner.speaker_layout() if owner is not None else None for owner in owners}
         return pull_channel_count(layouts, self.flow_mode, source_channels)
 
     async def on_config_updated(self) -> None:
