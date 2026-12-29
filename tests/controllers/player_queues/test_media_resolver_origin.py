@@ -445,6 +445,145 @@ async def test_an_album_plays_from_the_source_whose_channels_fit_the_player(
     assert _pin(resolved)[0] == source
 
 
+# (most channels the player plays, format of the copy that must lose, format of the copy to play)
+_COMPETING_COPIES = [(6, HIRES, LOSSY_5_1), (2, HIRES_5_1, LOSSY), (2, LOSSY, HIRES)]
+_COMPETING_COPIES_IDS = ["surround player", "stereo player", "stereo copies"]
+
+
+def _files_listing(rows: list[Track], *folders: list[str]) -> AlbumListing:
+    """
+    Return the listing of a library album whose files are in the given folders of one instance.
+
+    :param rows: The album's library rows, each with all of its files.
+    :param folders: The files in each folder; its listing hands back the rows that have one.
+    """
+    listings = [
+        (FILESYSTEM, [replace(row, provider_mappings=own) for row in rows if (own := _of(row, x))])
+        for x in folders
+    ]
+    return album_listing(rows, listings)
+
+
+def _of(row: Track, item_ids: list[str]) -> set[ProviderMapping]:
+    """Return the copies a track has under the given item ids."""
+    return {x for x in row.provider_mappings if x.item_id in item_ids}
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "other", "best"), _COMPETING_COPIES, ids=_COMPETING_COPIES_IDS
+)
+@pytest.mark.parametrize(
+    ("other_path", "best_path", "folders"),
+    [
+        ("al A/{}", "al B/{}", [["al A/1", "al A/2"], ["al B/1", "al B/2"]]),
+        ("al A/{}", "al B/{}", [["al B/1", "al B/2"], ["al A/1", "al A/2"]]),
+        ("al/{}a", "al/{}b", [["al/1a", "al/1b", "al/2a", "al/2b"]]),
+    ],
+    ids=["two folders", "two folders, the best one first", "one folder"],
+)
+async def test_an_album_plays_the_copy_of_each_track_that_ranks_first_on_its_source(
+    channels: int,
+    other: AudioFormat,
+    best: AudioFormat,
+    other_path: str,
+    best_path: str,
+    folders: list[list[str]],
+) -> None:
+    """Of two files of a track on one instance, the best one for the player plays."""
+    rows = [
+        _track(
+            str(x),
+            "library",
+            _copy(FILESYSTEM, other_path.format(x), other),
+            _copy(FILESYSTEM, best_path.format(x), best),
+        )
+        for x in (1, 2)
+    ]
+    listing = _files_listing(rows, *folders)
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=channels)
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert [x.item for x in resolved] == rows
+    assert [_pin(x) for x in resolved] == [
+        (FILESYSTEM, best_path.format(1)),
+        (FILESYSTEM, best_path.format(2)),
+    ]
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_track_the_surround_folder_lacks_plays_from_the_stereo_folder() -> None:
+    """An album plays every track, also one that only its other folder on the instance has."""
+    both = _track(
+        "1", "library", _copy(FILESYSTEM, "al A/1", HIRES), _copy(FILESYSTEM, "al B/1", HIRES_5_1)
+    )
+    stereo_only = _track("2", "library", _copy(FILESYSTEM, "al A/2", HIRES))
+    listing = _files_listing([both, stereo_only], ["al B/1"], ["al A/1", "al A/2"])
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=6)
+
+    with _sources():
+        resolved = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert [_pin(x) for x in resolved] == [(FILESYSTEM, "al B/1"), (FILESYSTEM, "al A/2")]
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_a_copy_the_album_does_not_list_is_not_played() -> None:
+    """A better copy of a track that is in another album's folder does not take part."""
+    row = _track(
+        "1",
+        "library",
+        _copy(FILESYSTEM, "al A/1", LOSSY),
+        _copy(FILESYSTEM, "al B/1", CD_QUALITY),
+        _copy(FILESYSTEM, "compilation/1", HIRES),
+    )
+    listing = _files_listing([row], ["al B/1"], ["al A/1"])
+    resolver = _album_resolver(listing, local={FILESYSTEM})
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert _pin(resolved) == (FILESYSTEM, "al B/1")
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_an_entry_the_track_is_not_mapped_under_does_not_take_part() -> None:
+    """A source that lists a track twice plays the entry the library track is mapped under."""
+    row = _track("1", "library", _copy(TIDAL, "t2", LOSSY))
+    row.disc_number, row.track_number = 1, 1
+    row.external_ids = {(ExternalID.ISRC, "GBAYC2100001")}
+    unmapped = _entry(TIDAL, 1, HIRES)
+    mapped = replace(unmapped, item_id="t2", provider_mappings={_copy(TIDAL, "t2", LOSSY)})
+    resolver = _album_resolver(album_listing([row], [(TIDAL, [unmapped]), (TIDAL, [mapped])]))
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item == row
+    assert _pin(resolved) == (TIDAL, "t2")
+
+
+@pytest.mark.usefixtures("loaded_sources")
+async def test_the_copies_of_an_album_are_not_pinned_when_tracks_are_ranked_on_their_own() -> None:
+    """With every track ranked on its own, two folders of an album pin nothing."""
+    row = _track(
+        "1", "library", _copy(FILESYSTEM, "al A/1", LOSSY), _copy(FILESYSTEM, "al B/1", HIRES)
+    )
+    resolver = _album_resolver(
+        _files_listing([row], ["al A/1"], ["al B/1"]),
+        local={FILESYSTEM},
+        mode=StreamSourceMode.BEST_QUALITY_PER_TRACK,
+    )
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item == row
+    assert _pin(resolved) == (None, None)
+
+
 @pytest.mark.usefixtures("loaded_sources")
 @pytest.mark.parametrize(
     ("channels", "surround_format", "stereo_format", "source"),

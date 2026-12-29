@@ -889,6 +889,12 @@ mode, then the playback user's own accounts, then a source that lists every libr
 the source with the most copies whose channels fit what the player of the queue plays, then
 quality. Assembling the listing links a library track without a copy on one of the album's
 streaming services to that service's track with the same ISRC, or the same position and title.
+A source can list more than one copy of a track: a library album that is a stereo and a 5.1 folder
+on one file source, or an album folder with a FLAC and an MP3 file of each track. It then counts
+with, and plays, the copy of each track that ranks first in the stream source selection (see the
+streams README): the channels that fit the player of the queue, then the quality. Only the copies
+the source lists for this album take part. An album played without its sources' listings (when only
+its library tracks are to play) plays the copy with the lowest item id.
 Each track is pinned to the chosen source's entry; a track that source lacks plays as the
 album lists it. When every track is to be ranked on its own (the `best_quality_per_track` mode) no
 source is chosen and nothing is pinned, and a track outside the library plays the best entry any
