@@ -424,9 +424,10 @@ With "Allow older Sendspin devices and apps" off, a Sendspin player declares `SM
 the players controller can glide a user's volume change on it as a series of levels (see
 [Smooth Volume Transitions](../../controllers/players/README.md#smooth-volume-transitions)). A
 bridged output passes each level on to the protocol it rides on, so it declares `SMOOTH_VOLUME`
-when that protocol does, whatever that setting is. A multi-channel player sends each level of a
-glide to all of its speakers. A change made with a Sendspin controller (a Sendspin app, or the
-controls of a device) does not go through the players controller, so it does not glide.
+when that protocol does, whatever that setting is, and glides while that protocol can
+(`can_glide_volume`). A multi-channel player sends each level of a glide to all of its speakers. A
+change made with a Sendspin controller (a Sendspin app, or the controls of a device) does not go
+through the players controller, so it does not glide.
 
 ## Files
 
