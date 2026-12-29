@@ -819,6 +819,16 @@ class SyncGroupPlayer(PlayerProtocol):
             if member_id != sync_leader.player_id:
                 final_players_to_add.append(member_id)
 
+        # a member that dropped off the network only leaves the playback: it stays in the group
+        # until it is back
+        dropped_off = [
+            x
+            for x in player_ids_to_remove or []
+            if x in members
+            and self.is_active_session
+            and (member := self.mass.players.get_player(x))
+            and not member.available
+        ]
         # handle removals
         final_players_to_remove: list[str] = []
         leader_removed = False
@@ -852,7 +862,8 @@ class SyncGroupPlayer(PlayerProtocol):
                     translation_owner=self.translation_owner,
                     translation_args=[self.display_name],
                 )
-            members.remove(member_id)
+            if member_id not in dropped_off:
+                members.remove(member_id)
             final_players_to_remove.append(member_id)
 
         # the members a leader switch released, with the new leader and its session protocol
@@ -938,6 +949,8 @@ class SyncGroupPlayer(PlayerProtocol):
         if released is not None:
             # not under the old leader's lock, as a member may take a moment to be back
             await self._join_released_members(*released)
+        # a leader that dropped off is last in line to lead again
+        self._attr_group_members += [x for x in dropped_off if x not in self._attr_group_members]
         # NOTE: If we weren't playing before, we don't need to do anything else,
         # since the syncing will be done once playback starts
         self.mass.players.trigger_player_update(group_player_id)
@@ -1000,7 +1013,7 @@ class SyncGroupPlayer(PlayerProtocol):
             self._left_member_ids.discard(member_player.player_id)
         self._update_attributes()
         super().on_group_member_updated(member_player, changed_values)
-        if not self.is_dynamic and self.sync_leader is not None:
+        if self.sync_leader is not None:
             self._schedule_rejoin_missing_members()
 
     async def on_session_leader_lost(self, leader: PlayerProtocol) -> bool:
@@ -1424,7 +1437,13 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 continue
             taken = [x for x in group._attr_group_members if x in self._attr_group_members]
-            if group.is_dynamic and len(taken) < len(group._attr_group_members):
+            others_play_on = any(
+                x not in taken
+                and (member := self.mass.players.get_player(x))
+                and _is_online(member)
+                for x in group._attr_group_members
+            )
+            if group.is_dynamic and others_play_on:
                 # the players we leave it keep playing in that group, on a new leader
                 self.logger.info(
                     "Taking %s from syncgroup %s into syncgroup %s, its other members play on",
@@ -2344,7 +2363,7 @@ class SyncGroupPlayer(PlayerProtocol):
         for member_id in self._attr_group_members:
             if member_id == leader.player_id or member_id in outside_ids:
                 continue
-            if member := self.mass.players.get_player(member_id):
+            if (member := self.mass.players.get_player(member_id)) and _is_online(member):
                 target = self._resolve_session_target(member, domain)
                 # one that lost its stream is left to its own return, one that left stays out
                 if (
@@ -2562,7 +2581,7 @@ class SyncGroupPlayer(PlayerProtocol):
         return (time.monotonic() - self._playback_start_at) < PLAYBACK_START_TIMEOUT
 
     def _schedule_rejoin_missing_members(self) -> None:
-        """Debounce a re-add of the configured members the live leader is not holding."""
+        """Debounce a re-add of the members the live leader is not holding."""
         if self.sync_leader is not None and self._missing_members(self.sync_leader):
             # the leader reports every state change, so the next one is the retry
             self.mass.call_later(
@@ -2573,7 +2592,7 @@ class SyncGroupPlayer(PlayerProtocol):
 
     def _missing_members(self, leader: Player) -> list[str]:
         """
-        Return the configured members the leader can group with but is not holding.
+        Return the members the leader can group with but is not holding.
 
         :param leader: The group's live sync leader.
         """
@@ -2587,7 +2606,7 @@ class SyncGroupPlayer(PlayerProtocol):
         domain = session.provider.domain if session else None
         return [
             member_id
-            for member_id in self._attr_static_group_members
+            for member_id in self._attr_static_group_members or self._attr_group_members
             if member_id != leader.player_id
             and member_id not in grouped
             # the leader lists the available players it can group with, so a member
@@ -2623,7 +2642,7 @@ class SyncGroupPlayer(PlayerProtocol):
 
     async def _rejoin_members(self) -> None:
         """
-        Re-add the configured members that returned to the live leader, playback untouched.
+        Re-add the members that returned to the live leader, playback untouched.
 
         While a command works on the group nothing changes, and a member that is busy with a
         command of its own is left out: the next report of the leader tries again.

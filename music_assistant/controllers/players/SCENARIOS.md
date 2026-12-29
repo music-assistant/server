@@ -2106,15 +2106,31 @@ the group itself works on them, and that costs them nothing. The user takes Kitc
 Downstairs plays on with Office leading and Den following Office. A member that only has AirPlay
 joins: Kitchen moves its members from its own group to AirPlay, and they stay members. An AirPlay
 member that lost its stream and is on its way back stays a member as well, and playing Downstairs
-again takes it back. So does a member that drops off the network right after Kitchen let it go,
-once it is back.
+again takes it back.
 
 - End-to-end: **possible with** three speakers of one kind and a fourth with AirPlay only.
 - Proven by:
   - `test_member_left_by_itself.py::test_the_members_follow_the_member_that_leads_once_the_leader_is_taken_out`
   - `test_member_left_by_itself.py::test_a_member_that_follows_its_leader_onto_airplay_stays_in_the_group`
   - `test_member_left_by_itself.py::test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play`
+
+### GROUP-115 · A member of a dynamic sync group that drops off the network joins it again once it is back
+
+Downstairs is a dynamic sync group and plays with Kitchen leading. Office drops off the network:
+Downstairs plays on without it, and once Office is back Kitchen takes it back, without a new play.
+That holds as well when Kitchen's device let Office go a moment before, and when the user takes
+Kitchen out meanwhile: Den leads then, and takes Office once it is back. When Kitchen is the one
+that drops off, another member takes the lead, and takes Kitchen back once that is back. When all
+of them drop off, as when the router restarts, Downstairs stops. It has all its members again once
+they are back, and plays on them when the user plays it.
+
+- End-to-end: **yes**. A dynamic sync group of three Squeezelite players; restart the container of
+  a member, of the leader, or of all three.
+- Proven by:
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `test_member_left_by_itself.py::test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back`
+  - `test_member_left_by_itself.py::test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead`
 
 ### GROUP-80 · A member that leaves the leader of a fixed sync group by itself stays out until the group plays again
 
