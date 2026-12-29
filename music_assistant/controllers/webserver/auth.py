@@ -75,7 +75,6 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
-    PKCE_CHALLENGE_RE,
     SHORT_CODE_CHARSET,
     AuthorizationCodeStore,
     AuthTransport,
@@ -87,6 +86,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     RedirectTarget,
     SignInAuthorizer,
     SignInTest,
+    is_valid_code_challenge,
     verify_pkce,
 )
 from music_assistant.controllers.webserver.identities import (
@@ -1381,8 +1381,8 @@ class AuthenticationManager:
             )
             if not is_valid:
                 return {"authorization_url": None, "error": "Invalid return_url"}
-        if (code_challenge or code_challenge_method) and (
-            code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.fullmatch(code_challenge or "")
+        if (code_challenge or code_challenge_method) and not is_valid_code_challenge(
+            code_challenge, code_challenge_method
         ):
             return {"authorization_url": None, "error": "Invalid code_challenge"}
         if redirect_target not in ("server", "app"):
@@ -1674,6 +1674,51 @@ class AuthenticationManager:
                 pending, PASSKEY_SIGN_IN_METHOD_ID, verified.user_id
             )
         return _get_completed_sign_in(pending, PASSKEY_SIGN_IN_METHOD_ID, verified)
+
+    def issue_sign_in_code(
+        self, provider_id: str, user: User, return_url: str, code_challenge: str
+    ) -> tuple[str, str]:
+        """
+        Issue a one-time code for the client of a user who signed in with credentials.
+
+        The client completes the sign-in with it (auth/exchange), like a redirect sign-in.
+
+        :param provider_id: The id of the login provider that verified the credentials.
+        :param user: The user who signed in.
+        :param return_url: The (validated) URL the client gets the code at.
+        :param code_challenge: The client's (validated) PKCE S256 code challenge.
+        :return: The state of the sign-in and its one-time code.
+        :raises RateLimited: If too many sign-ins are pending or waiting to be completed.
+        """
+        pending = self.pending_logins.start(
+            provider_id,
+            AuthTransport.DIRECT,
+            redirect_uri="",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            from_sign_in_page=True,
+            idp_code_verifier="",
+        )
+        # the user is verified already, so the browser does not return for this sign-in
+        self.pending_logins.pop(pending.state)
+        return pending.state, self.authorization_codes.issue(pending, user.user_id)
+
+    async def redeem_sign_in_code(self, state: str, code: str, code_verifier: str) -> User:
+        """
+        Complete a sign-in for a caller inside the server and return its user, without a token.
+
+        The code works once, as with auth/exchange: any attempt uses it up. Attempts are not
+        throttled here.
+
+        :param state: The state the browser returned with.
+        :param code: The one-time code the browser returned with.
+        :param code_verifier: The PKCE code verifier of the code_challenge the caller started the
+            sign-in with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        user, _ = await self._complete_exchange(state, code, code_verifier)
+        return user
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(

@@ -449,13 +449,24 @@
     },
     "/auth/login": {
       "post": {
-        "description": "Login with username and password to obtain an access token.",
+        "description": "Login with username and password to obtain an access token, or a one-time code for the return_url when a code_challenge is given.",
         "operationId": "auth_login",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "code_challenge": {
+                    "description": "PKCE code challenge, to get a one-time code (completed with auth/exchange) at the return_url instead of a token",
+                    "type": "string"
+                  },
+                  "code_challenge_method": {
+                    "description": "Method of the code_challenge",
+                    "enum": [
+                      "S256"
+                    ],
+                    "type": "string"
+                  },
                   "credentials": {
                     "description": "Provider-specific credentials",
                     "properties": {
@@ -472,6 +483,10 @@
                     "description": "Auth provider ID (defaults to 'builtin')",
                     "example": "builtin",
                     "type": "string"
+                  },
+                  "return_url": {
+                    "description": "URL the client returns to after the login",
+                    "type": "string"
                   }
                 },
                 "type": "object"
@@ -486,6 +501,10 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "redirect_to": {
+                      "description": "Where to send the browser, for a login with a return_url",
+                      "type": "string"
+                    },
                     "success": {
                       "type": "boolean"
                     },
