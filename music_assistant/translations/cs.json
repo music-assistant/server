@@ -57,7 +57,6 @@
   "provider.sync_group.config_entries.group_members.label": "Členové skupiny",
   "provider.universal_group.config_entries.group_members.label": "Členové skupiny",
   "provider.yandex_music.config_entries.delete_wave_preset.action_label": "Smazat",
-  "provider.zvuk_music.config_entries.quality.options.lossless": "Bezeztrátové (FLAC)",
   "common.config_entries.content_type.options.audiobooks": "Audioknihy",
   "common.config_entries.content_type.options.music": "Hudba",
   "common.config_entries.content_type.options.podcasts": "Podcasty"
