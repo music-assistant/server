@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 from abc import ABCMeta, abstractmethod
+from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -416,11 +417,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             alias=True,
         )
         self._register_update_command()
-        self.mass.register_api_command(
-            f"music/{api_base}/remove",
-            self.remove_item_from_library,
-            required_scope=Scope.LIBRARY_MANAGE,
-        )
+        self._register_remove_command()
         self._db_add_lock = asyncio.Lock()
         # the column list of a collection query, per summary flag; it follows the database
         # schema, so it is kept for the life of the process rather than in the cache
@@ -553,6 +550,31 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param item: The library item about to be removed.
         """
+
+    async def get_sources_of_items_removed_with(self, item: ItemCls) -> list[set[str]]:
+        """
+        Return which music sources hold the library items that are removed along with an item.
+
+        One set of provider instance ids per removed item, with every provider that has it in
+        its library. The given item itself and items in no library at all are left out.
+
+        :param item: The library item that would be removed, together with all that depends on it.
+        """
+        return []
+
+    @final
+    async def remove_library_item(self, item_id: str | int, recursive: bool = True) -> None:
+        """
+        Remove an item from the library on behalf of the current user.
+
+        :param item_id: The library item id of the item.
+        :param recursive: Also remove the items that depend on it, such as the tracks of an album.
+        :raises InsufficientPermissions: The item, or an item removed along with it, is only
+            in the library of music sources of other users.
+        """
+        library_item = await self.get_library_item(item_id)
+        await self.mass.music.check_library_removal_allowed(library_item, recursive)
+        await self.remove_item_from_library(item_id, recursive)
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete library record from the database."""
@@ -2568,6 +2590,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             required_scope=Scope.LIBRARY_MANAGE,
         )
 
+    def _register_remove_command(self) -> None:
+        """
+        Register the API command that removes a library item.
+
+        A controller of items that no music source holds may override this to register its own
+        handler.
+        """
+        self.mass.register_api_command(
+            f"music/{self.api_base}/remove",
+            self.remove_library_item,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+
     @final
     async def _get_library_item_by_match(self, item: ItemCls | ItemMapping) -> int | None:
         if (library_id := await self._get_library_item_by_own_mapping(item)) is not None:
@@ -4109,6 +4144,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # every mapping is on a music source this user may not use
         msg = f"{library_item.name} is not available on any music source of this user"
         raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
+
+    @final
+    async def _get_sources_by_library_item(
+        self, item_ids_queries: dict[MediaType, str], query_params: dict[str, Any]
+    ) -> list[set[str]]:
+        """
+        Return per library item the provider instances that have it in their library.
+
+        :param item_ids_queries: Per media type a query that selects the library ids of the items.
+        :param query_params: Bound parameters of those queries.
+        """
+        query = " UNION ALL ".join(
+            f"SELECT media_type, item_id, provider_instance FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"WHERE media_type = '{media_type.value}' AND item_id IN ({item_ids_query}) "
+            "AND in_library = 1"
+            for media_type, item_ids_query in item_ids_queries.items()
+        )
+        sources: defaultdict[tuple[str, int], set[str]] = defaultdict(set)
+        for row in await self.mass.music.database.get_rows_from_query(query, query_params, limit=0):
+            await asyncio.sleep(0)  # yield to eventloop
+            sources[(row["media_type"], row["item_id"])].add(row["provider_instance"])
+        return list(sources.values())
 
     async def _delete_removed_mapping_analysis(
         self,

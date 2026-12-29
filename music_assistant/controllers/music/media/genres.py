@@ -1412,6 +1412,15 @@ class GenreController(MediaControllerBase[Genre]):
             "last_scan_mapped": self._last_scan_mapped,
         }
 
+    def _register_remove_command(self) -> None:
+        """Register the API command that removes a genre."""
+        # a genre is Music Assistant's own and in the library of no music source
+        self.mass.register_api_command(
+            "music/genres/remove",
+            self.remove_item_from_library,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+
     async def _replace_thumbs(self, genre: Genre, thumbs: list[MediaItemImage]) -> None:
         """Persist the genre's metadata with its thumb images replaced by the given ones."""
         genre.metadata.images = (
