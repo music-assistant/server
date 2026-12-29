@@ -70,6 +70,8 @@ FOLDER_PATH = "Music/Miles Davis/Kind of Blue"
 CD_QUALITY = AudioFormat(content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16)
 HIRES = AudioFormat(content_type=ContentType.FLAC, sample_rate=96000, bit_depth=24)
 LOSSY = AudioFormat(content_type=ContentType.OGG, bit_rate=320)
+HIRES_5_1 = replace(HIRES, channels=6)
+LOSSY_5_1 = replace(LOSSY, channels=6)
 # the music sources an album plays from, each a household source unless a test says otherwise
 ALBUM_SOURCES = (TIDAL, OTHER_TIDAL, SPOTIFY, OWN_SPOTIFY, QOBUZ, FILESYSTEM, OTHER_FILESYSTEM)
 MEMBER = "member"
@@ -228,6 +230,7 @@ def _album_resolver(
     gone: dict[str, str] | None = None,
     mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY,
     upgrade: UpgradeQuality = UpgradeQuality.OFF,
+    channels: int = 2,
 ) -> MediaResolver:
     """
     Build a bare resolver that plays an album the given listing lists.
@@ -237,8 +240,12 @@ def _album_resolver(
     :param gone: The instances that are no longer loaded, with the account answering for each.
     :param mode: The source selection mode of the streams settings.
     :param upgrade: The upgrade quality of the streams settings.
+    :param channels: The most channels the player of the queue plays a track in.
     """
     resolver = _resolver()
+    resolver.mass.streams.audio.queue_channel_count = Mock(  # type: ignore[method-assign]
+        side_effect={"q1": channels}.__getitem__
+    )
     # the album selection setting is not the library tracks only
     resolver.queues = Mock()
     resolver.mass.music.albums.playback_listing = AsyncMock(return_value=listing)  # type: ignore[method-assign]
@@ -410,6 +417,55 @@ async def test_the_source_selection_mode_decides_the_album_source(
 
     assert [_container(x) for x in resolved] == [ItemMapping.from_item(album)] * 3
     assert [_pin(x) for x in resolved] == pins
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "surround_format", "stereo_format", "source"),
+    [(6, LOSSY_5_1, HIRES, FILESYSTEM), (2, HIRES_5_1, LOSSY, TIDAL)],
+    ids=["a surround player", "a stereo player"],
+)
+async def test_an_album_plays_from_the_source_whose_channels_fit_the_player(
+    channels: int, surround_format: AudioFormat, stereo_format: AudioFormat, source: str
+) -> None:
+    """The source whose copies fit the player of the queue is chosen over a better one."""
+    track = _track(
+        "1",
+        "library",
+        _copy(FILESYSTEM, "surround", surround_format),
+        _copy(TIDAL, "stereo", stereo_format),
+    )
+    uri = str(track.uri)
+    listing = AlbumListing([track], {FILESYSTEM: {uri: "surround"}, TIDAL: {uri: "stereo"}}, {})
+    resolver = _album_resolver(listing, local={FILESYSTEM}, channels=channels)
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert _pin(resolved)[0] == source
+
+
+@pytest.mark.usefixtures("loaded_sources")
+@pytest.mark.parametrize(
+    ("channels", "surround_format", "stereo_format", "source"),
+    [(6, LOSSY_5_1, HIRES, SPOTIFY), (2, HIRES_5_1, LOSSY, TIDAL)],
+    ids=["a surround player", "a stereo player"],
+)
+async def test_a_track_ranked_on_its_own_plays_the_entry_whose_channels_fit_the_player(
+    channels: int, surround_format: AudioFormat, stereo_format: AudioFormat, source: str
+) -> None:
+    """Without one source for the album, a track plays the entry that fits the player."""
+    surround, stereo = _entry(SPOTIFY, 1, surround_format), _entry(TIDAL, 1, stereo_format)
+    resolver = _album_resolver(
+        album_listing([], [(TIDAL, [stereo]), (SPOTIFY, [surround])]),
+        mode=StreamSourceMode.BEST_QUALITY_PER_TRACK,
+        channels=channels,
+    )
+
+    with _sources():
+        (resolved,) = await resolver._resolve_media_items(_album(), queue_id="q1")
+
+    assert resolved.item.provider == source
 
 
 def _entry(instance: str, position: int, audio_format: AudioFormat) -> Track:

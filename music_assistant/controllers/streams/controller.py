@@ -118,7 +118,11 @@ from music_assistant.controllers.streams.declared_length import (
     declared_stream_size,
     declared_wav_data_size,
 )
-from music_assistant.controllers.streams.delivery import ItemDelivery, item_stream_mix_refusal
+from music_assistant.controllers.streams.delivery import (
+    ItemDelivery,
+    item_stream_mix_refusal,
+    multi_channel_codecs,
+)
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError, root_cause
 from music_assistant.controllers.streams.file_stream import (
     FILE_CODECS,
@@ -983,6 +987,21 @@ class StreamsController(CoreController):
             queue_item.queue_item_id,
             None,
         )
+
+    def track_codecs(self, player: PlayerProtocol) -> list[ContentType]:
+        """
+        Return the codecs a track of a queue can go out in for a player.
+
+        That of its playback quality, then those only a track with more than two channels goes
+        out in (see `ItemDelivery.multi_channel_codec`). For whoever has no queue item yet, see
+        `queue_item_codec` for the codec of one.
+
+        :param player: The protocol that renders the stream.
+        """
+        codec = player.output_codec_for(MediaType.TRACK)
+        if plays_as_flow(player, MediaType.TRACK):
+            return [codec]
+        return [codec, *multi_channel_codecs(player, codec)]
 
     def passes_through(self, queue_item: QueueItem, player: PlayerProtocol | None = None) -> bool:
         """
