@@ -630,10 +630,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 playlist, (from_position,), None if uri is None else [uri]
             )
             await provider.move_playlist_track(playlist_prov_item_id, from_position, to_position)
-            await self._refresh_provider_playlist_tracks(
-                playlist_prov_item_id, provider.instance_id
+            await self._after_tracks_change(
+                playlist, provider, playlist_prov_item_id, read_back=True
             )
-            await self._request_metadata_refresh(playlist)
 
     async def move_playlist_tracks(
         self,
@@ -682,10 +681,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             finally:
                 # a provider that replays the block as single moves can fail part way and
                 # leave the playlist partly moved, so read it back and announce it even then
-                await self._refresh_provider_playlist_tracks(
-                    playlist_prov_item_id, provider.instance_id
+                await self._after_tracks_change(
+                    playlist, provider, playlist_prov_item_id, read_back=True
                 )
-                await self._request_metadata_refresh(playlist)
 
     async def match_providers(self, db_item: Playlist) -> None:
         """
@@ -2675,7 +2673,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
 
     async def _after_tracks_change(
-        self, playlist: Playlist, provider: MusicProvider, prov_playlist_id: str
+        self,
+        playlist: Playlist,
+        provider: MusicProvider,
+        prov_playlist_id: str,
+        read_back: bool = False,
     ) -> None:
         """
         Let the next look at a playlist see its tracks as they are after a change to them.
@@ -2683,7 +2685,35 @@ class PlaylistController(MediaControllerBase[Playlist]):
         :param playlist: The library playlist whose tracks were changed.
         :param provider: The provider the change was made on.
         :param prov_playlist_id: The id of the playlist on that provider.
+        :param read_back: Read the tracks from that provider right away, not at the next look.
         """
+        copies = [] if read_back else [(provider, prov_playlist_id)]
+        # another user can list the playlist through another account of the same media server
+        for mapping in playlist.provider_mappings:
+            if (mapping.provider_instance, mapping.item_id) == (
+                provider.instance_id,
+                prov_playlist_id,
+            ):
+                continue
+            # an account that is down right now keeps its copy as well
+            account = self.mass.get_provider(mapping.provider_instance, return_unavailable=True)
+            if (
+                isinstance(account, MusicProvider)
+                and account.instance_id == mapping.provider_instance
+            ):
+                copies.append((account, mapping.item_id))
+        try:
+            if read_back:
+                await self._refresh_provider_playlist_tracks(prov_playlist_id, provider.instance_id)
+            for account, item_id in copies:
+                await self._forget_playlist_tracks(playlist, account, item_id)
+        finally:
+            await self._request_metadata_refresh(playlist)
+
+    async def _forget_playlist_tracks(
+        self, playlist: Playlist, provider: MusicProvider, prov_playlist_id: str
+    ) -> None:
+        """Have a provider drop what it keeps of a playlist's tracks, logging when it fails to."""
         try:
             await provider.forget_playlist_tracks(prov_playlist_id)
         except Exception as err:  # noqa: BLE001 - provider code, the change itself already stands
@@ -2694,8 +2724,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
                 playlist.name,
                 err,
             )
-        finally:
-            await self._request_metadata_refresh(playlist)
 
     async def _request_metadata_refresh(self, playlist: Playlist) -> None:
         """Have the next metadata run refresh the playlist, and announce its changed items."""
