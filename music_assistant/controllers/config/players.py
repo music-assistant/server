@@ -1573,16 +1573,20 @@ class PlayerConfigMixin:
             else []
         )
         # only a protocol that can control the volume of the player glides it
-        smooth_volume_entries = (
-            [CONF_ENTRY_SMOOTH_VOLUME]
-            if any(
-                {PlayerFeature.VOLUME_SET, PlayerFeature.SMOOTH_VOLUME}
-                <= protocol.supported_features
-                for protocol in (player.own_protocol, *player.audio_protocols)
-                if protocol is not None
-            )
-            else []
-        )
+        glides = {PlayerFeature.VOLUME_SET, PlayerFeature.SMOOTH_VOLUME}
+        smooth_volume_entries: list[ConfigEntry] = []
+        if glides <= own_features:
+            smooth_volume_entries = [CONF_ENTRY_SMOOTH_VOLUME]
+        elif any(glides <= protocol.supported_features for protocol in player.audio_protocols):
+            # the protocol only gets the volume of the player with "follow protocol"
+            smooth_volume_entries = [
+                replace(
+                    CONF_ENTRY_SMOOTH_VOLUME,
+                    depends_on_value=PLAYER_CONTROL_PROTOCOL,
+                    depends_on_value_not=None,
+                    translation_key="smooth_volume_follow_protocol",
+                )
+            ]
         # return final config entries for all options
         return [
             power_entry,
