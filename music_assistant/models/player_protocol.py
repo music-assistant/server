@@ -1025,6 +1025,16 @@ class PlayerProtocol(ABC):
         return self._attr_volume_muted
 
     @property
+    def can_glide_volume(self) -> bool:
+        """
+        Return if the volume can glide to a new level right now.
+
+        Only consulted for a player that supports PlayerFeature.SMOOTH_VOLUME. Override this
+        for one that takes a quick series of levels only some of the time.
+        """
+        return True
+
+    @property
     def active_source(self) -> str | None:
         """
         Return the (id of) the active source of the player.

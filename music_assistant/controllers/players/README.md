@@ -651,12 +651,19 @@ when that changed because of a single member, whether by a command or on the dev
 
 A protocol that applies a volume command the moment it arrives declares `SMOOTH_VOLUME`. A player
 with such a protocol among the ones that can control its volume gets the "Smooth volume
-transitions" setting (`smooth_volume`, off by default). With it on, a volume command of a user
-(a level, a step up or down, or the group volume for each member by its own setting) glides to its
-level while the player plays and is not muted: the protocol in control gets a level every 50 ms for
-half a second, evenly on the 0-100 scale ([volume_glide.py](volume_glide.py)). The first level goes
-out at once and the command returns then; a level is only sent when the whole number changes. A
-new command takes over from the level sent last, so a dragged slider is followed smoothly.
+transitions" setting (`smooth_volume`, off by default). When its own protocol is none of these, as
+on a Sonos that plays over AirPlay, the setting can only be used with the volume control set to
+"Follow protocol": the own protocol controls the volume otherwise. With it on, a volume command of
+a user (a level, a step up or down, or the group volume for each member by its own setting) glides
+to its level while the player plays and is not muted: the protocol in control gets a level every 50
+ms for half a second, evenly on the 0-100 scale ([volume_glide.py](volume_glide.py)). The first
+level goes out at once and the command returns then; a level is only sent when the whole number
+changes. A new command takes over from the level sent last, so a dragged slider is followed
+smoothly.
+
+A protocol that takes such a series of levels only some of the time declares the feature all the
+same, so the setting does not come and go, and tells in `can_glide_volume` whether it does right
+now. While it does not, the volume jumps.
 
 The player shows the level it glides to at once. While the protocol reports levels the glide sent,
 until 2 seconds after its last step, the player keeps showing that level; any other level, such as

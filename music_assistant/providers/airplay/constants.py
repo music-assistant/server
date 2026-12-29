@@ -504,6 +504,7 @@ BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.MULTI_DEVICE_DSP,
     PlayerFeature.VOLUME_SET,
     PlayerFeature.VOLUME_MUTE,
+    PlayerFeature.SMOOTH_VOLUME,
 }
 
 

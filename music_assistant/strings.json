@@ -202,6 +202,10 @@
       "label": "Smooth volume transitions",
       "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it."
     },
+    "smooth_volume_follow_protocol": {
+      "label": "[%key:common::config_entries::smooth_volume::label%]",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it. This player only does that with \"Volume control\" set to \"Follow protocol\", while it plays over a protocol such as AirPlay."
+    },
     "output_channels": {
       "label": "Output channel mode",
       "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
