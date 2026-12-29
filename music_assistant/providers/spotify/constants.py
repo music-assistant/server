@@ -47,7 +47,7 @@ CONF_SPOTIFY_NORMALIZATION = "spotify_normalization"
 CONF_PLAYING_ELSEWHERE = "playing_elsewhere"
 PLAYING_ELSEWHERE_TAKE_OVER = "take_over"
 PLAYING_ELSEWHERE_LEAVE_PLAYING = "leave_playing"
-# seconds a playback start waits for Spotify to say where the account plays
+# seconds Spotify is given to say where the account plays
 PLAYING_ELSEWHERE_TIMEOUT = 2
 # The playback session registers under this name, so it shows up as a device in
 # the user's Spotify apps for as long as Music Assistant is playing. Deliberately
