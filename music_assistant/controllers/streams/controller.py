@@ -2921,7 +2921,11 @@ class StreamsController(CoreController):
         assert passthrough is not None
         hls = HlsStream(
             plan.pcm_format,
-            replace(plan.output_format, bit_rate=passthrough.audio_format.bit_rate),
+            replace(
+                plan.output_format,
+                bit_rate=passthrough.audio_format.bit_rate,
+                spatial_format=passthrough.audio_format.spatial_format,
+            ),
             (passthrough.frames - passthrough.frame_at(start_position)) * passthrough.frame_samples,
             FILE_HEAD_START[pacing_profile(queue_item.media_type)],
             # a copy that ends without an error has read its file to the end

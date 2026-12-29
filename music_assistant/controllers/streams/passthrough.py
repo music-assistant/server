@@ -24,6 +24,7 @@ from music_assistant.helpers.ffmpeg import (
     DOLBY_DIGITAL_CODECS,
     get_ffmpeg_stream,
     probe_audio_stream,
+    spatial_format_from_profile,
 )
 from music_assistant.models.music_provider import MusicProvider
 
@@ -246,6 +247,7 @@ class PassthroughFiles:
                     sample_rate=passthrough_format.sample_rate,
                     channels=passthrough_format.channels,
                     bit_rate=info.bit_rate or streamdetails.audio_format.bit_rate,
+                    spatial_format=spatial_format_from_profile(info.profile),
                 ),
                 # an encoder can start ahead of its audio, which the length of a file leaves out
                 frames=max(
