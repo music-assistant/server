@@ -2170,7 +2170,11 @@ def _create_output_channels_config_entry(
         options=[stereo, *(ConfigValueOption(layout) for layout in layouts), *single_channel],
         advanced=not offered,
         # the texts of the setting with these choices in it
-        translation_key="output_channels_multi_channel",
+        translation_key=(
+            "output_channels_multi_channel_items_only"
+            if _layouts_for_multi_channel_items_only(player)
+            else "output_channels_multi_channel"
+        ),
     )
 
 

@@ -120,6 +120,41 @@ async def test_a_player_that_plays_surround_for_surround_sources_only_has_no_set
     assert CONF_BASS_MANAGEMENT in entries
 
 
+@pytest.mark.parametrize(
+    ("flac_channels", "eac3_channels", "stored", "texts", "offered"),
+    [
+        ((2,), (2, 6), None, "output_channels_multi_channel_items_only", False),
+        ((2, 6), (2,), None, "output_channels_multi_channel", True),
+        ((2,), (2,), None, None, False),
+        # a client that is away lists stereo only
+        ((2,), (2,), "5.1", "output_channels_multi_channel", True),
+    ],
+)
+async def test_the_output_channels_name_the_setting_only_where_it_is_offered(
+    mass_minimal: MusicAssistant,
+    flac_channels: tuple[int, ...],
+    eac3_channels: tuple[int, ...],
+    stored: str | None,
+    texts: str | None,
+    offered: bool,
+) -> None:
+    """The help text of the output channel mode refers to this setting exactly when it is there."""
+    # a playback quality level picks FLAC, none picks E-AC-3
+    formats = [
+        *_formats(*flac_channels),
+        PlayableFormat(ContentType.EAC3, (48000,), (16,), channels=eac3_channels),
+    ]
+
+    _, entries = await _entries(mass_minimal, formats, stored)
+
+    assert entries[CONF_OUTPUT_CHANNELS].translation_key == texts
+    assert (CONF_STEREO_SOURCES in entries) == offered
+    strings = json.loads((Path(music_assistant.__file__).parent / "strings.json").read_text())
+    named = strings["config_entries"]
+    description = named[texts or CONF_OUTPUT_CHANNELS]["description"]
+    assert (named[CONF_STEREO_SOURCES]["label"] in description) == offered
+
+
 async def test_the_setting_stays_while_a_stored_layout_does(
     mass_minimal: MusicAssistant,
 ) -> None:
