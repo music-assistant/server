@@ -1081,6 +1081,12 @@
       "live_sources": {
         "name": "Live sources"
       },
+      "playlist_folders": {
+        "name": "Playlist folders"
+      },
+      "playlist_folders_unfiled": {
+        "name": "Unfiled"
+      },
       "recommendations": {
         "name": "Recommendations"
       },

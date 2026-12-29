@@ -102,6 +102,13 @@ RECOMMENDATIONS_BROWSE_SCHEME: Final[str] = "discover"
 
 # browse scheme of the folder that holds the live sources
 LIVE_SOURCES_BROWSE_SCHEME: Final[str] = "live_sources"
+
+# browse scheme of the folder that holds the playlist folders: one entry per
+# folder in use, opening on the playlists filed under it (plus unfiled ones)
+PLAYLIST_FOLDERS_BROWSE_SCHEME: Final[str] = "playlist_folders"
+# translation key naming that folder (and the unfiled entry inside it)
+PLAYLIST_FOLDERS_BROWSE_TRANSLATION_KEY: Final[str] = "playlist_folders"
+PLAYLIST_FOLDERS_UNFILED_TRANSLATION_KEY: Final[str] = "playlist_folders_unfiled"
 PROVIDER_GROUP_BROWSE_PREFIX: Final[str] = "browse_group--"
 
 # max items a library recommendation row returns when browsed in full,

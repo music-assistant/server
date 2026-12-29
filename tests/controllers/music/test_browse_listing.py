@@ -28,7 +28,10 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.controllers.music.constants import BROWSE_CACHE_EXPIRATION
+from music_assistant.controllers.music.constants import (
+    BROWSE_CACHE_EXPIRATION,
+    PLAYLIST_FOLDERS_BROWSE_SCHEME,
+)
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.models.provider import Provider
@@ -541,3 +544,71 @@ async def test_browse_group_can_contain_provider_folders(mass: MusicAssistant) -
 async def test_browse_accepts_a_user(mass: MusicAssistant) -> None:
     """Home Assistant can browse as one of its users, so it sees only their sources."""
     assert cast("Any", mass.music.browse).api_allow_impersonation
+
+
+async def test_browse_lists_playlist_folders_and_their_playlists(
+    mass: MusicAssistant,
+) -> None:
+    """The browse root gains a folders entry; each folder opens on its playlists."""
+    # file two playlists under a folder, leave one unfiled
+    filed = Playlist(
+        item_id="Filed One",
+        provider="builtin",
+        name="Filed One",
+        owner="Music Assistant",
+        is_editable=True,
+        folder="Dandelion",
+        provider_mappings={
+            ProviderMapping(
+                item_id="Filed One",
+                provider_domain="builtin",
+                provider_instance="builtin",
+                in_library=True,
+            )
+        },
+    )
+    unfiled = Playlist(
+        item_id="Unfiled One",
+        provider="builtin",
+        name="Unfiled One",
+        owner="Music Assistant",
+        is_editable=True,
+        provider_mappings={
+            ProviderMapping(
+                item_id="Unfiled One",
+                provider_domain="builtin",
+                provider_instance="builtin",
+                in_library=True,
+            )
+        },
+    )
+    await mass.music.playlists.add_item_to_library(filed)
+    await mass.music.playlists.add_item_to_library(unfiled)
+
+    # the root browse also probes live audio sources; this fixture has no players
+    with patch.object(mass, "players", MagicMock(), create=True) as players:
+        players.get_audio_source_providers.return_value = []
+        root = await mass.music.browse()
+        folder_root = next(
+            (
+                item
+                for item in root
+                if isinstance(item, BrowseFolder)
+                and item.provider == PLAYLIST_FOLDERS_BROWSE_SCHEME
+            ),
+            None,
+        )
+        assert folder_root is not None
+
+        folders = await mass.music.browse(folder_root.path)
+        folder_names = [item.name for item in folders if isinstance(item, BrowseFolder)]
+        assert "Dandelion" in folder_names
+        assert "__unfiled__" in [item.item_id for item in folders if isinstance(item, BrowseFolder)]
+
+        inside = await mass.music.browse(f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://Dandelion")
+        assert "Filed One" in _names(inside)
+        assert "Unfiled One" not in _names(inside)
+
+        unfiled_items = await mass.music.browse(f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://__unfiled__")
+        assert "Unfiled One" in _names(unfiled_items)
+        assert "Filed One" not in _names(unfiled_items)

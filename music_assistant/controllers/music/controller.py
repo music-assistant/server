@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from urllib.parse import unquote
 
 from music_assistant_models.auth import Scope
 from music_assistant_models.background_task import BackgroundTask, TaskMetadata, TaskSchedule
@@ -102,6 +103,9 @@ from music_assistant.controllers.music.constants import (
     LIVE_SOURCES_BROWSE_SCHEME,
     MUSIC_SYNC_COMPLETION_CHECK_TASK_ID,
     NON_LIBRARY_MEDIA_TYPES,
+    PLAYLIST_FOLDERS_BROWSE_SCHEME,
+    PLAYLIST_FOLDERS_BROWSE_TRANSLATION_KEY,
+    PLAYLIST_FOLDERS_UNFILED_TRANSLATION_KEY,
     PROVIDER_GROUP_BROWSE_PREFIX,
     PROVIDER_MAPPING_CORRECTION_TASK_ID,
     RECOMMENDATIONS_BROWSE_SCHEME,
@@ -1096,6 +1100,22 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
 
         if not path or path == "root":
             root_items = self._browse_provider_roots()
+            if await self._playlist_folder_names():
+                root_items.append(
+                    BrowseFolder(
+                        item_id="root",
+                        provider=PLAYLIST_FOLDERS_BROWSE_SCHEME,
+                        path=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://",
+                        uri=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://",
+                        name=(
+                            self.mass.translations.get_translation(
+                                f"media.folder.{PLAYLIST_FOLDERS_BROWSE_TRANSLATION_KEY}.name"
+                            )
+                            or "Playlist folders"
+                        ),
+                        translation_key=PLAYLIST_FOLDERS_BROWSE_TRANSLATION_KEY,
+                    )
+                )
             if await self._get_live_audio_sources(player_id):
                 root_items.append(
                     BrowseFolder(
@@ -1117,12 +1137,17 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             raise InsufficientPermissions(f"{browse_prov.name} is not a music source of this user")
         is_recommendations = provider_instance == RECOMMENDATIONS_BROWSE_SCHEME
         is_live_sources = provider_instance == LIVE_SOURCES_BROWSE_SCHEME
+        is_playlist_folders = provider_instance == PLAYLIST_FOLDERS_BROWSE_SCHEME
         is_provider_group = not sub_path and provider_instance.startswith(
             PROVIDER_GROUP_BROWSE_PREFIX
         )
         # handle regular provider listing, always add back folder first
         has_listing = (
-            browse_prov is not None or is_recommendations or is_live_sources or is_provider_group
+            browse_prov is not None
+            or is_recommendations
+            or is_live_sources
+            or is_playlist_folders
+            or is_provider_group
         )
         if not has_listing or not sub_path:
             back_path = "root"
@@ -1177,6 +1202,11 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     self._client_audio_source(source)
                     for source in await self._get_live_audio_sources(player_id)
                 ],
+            )
+        if is_playlist_folders:
+            return _listed(
+                prepend_items,
+                await self._browse_playlist_folders(sub_path),
             )
         # AudioSource providers don't implement browse(); list their initiable sources directly
         if (
@@ -3400,6 +3430,56 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                     )
                 )
         return items
+
+    async def _playlist_folder_names(self) -> list[str]:
+        """Return the folder names playlists are filed under, for the browse root."""
+        try:
+            return await self.playlists.folder_names()
+        except Exception:  # noqa: BLE001 - a folder root must never fail browsing itself
+            return []
+
+    async def _browse_playlist_folders(self, sub_path: str) -> list[MediaItemType | BrowseFolder]:
+        """
+        Return the playlist folders, or the playlists filed under one of them.
+
+        :param sub_path: Empty for the folders themselves, else the folder name
+            (URL-quoted by the client) whose playlists are listed; the reserved
+            "__unfiled__" segment lists the playlists filed nowhere.
+        """
+        playlists = self.playlists
+        if not sub_path:
+            folders: list[MediaItemType | BrowseFolder] = [
+                BrowseFolder(
+                    item_id=name,
+                    provider=PLAYLIST_FOLDERS_BROWSE_SCHEME,
+                    path=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://{name}",
+                    uri=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://{name}",
+                    name=name,
+                )
+                for name in await self._playlist_folder_names()
+            ]
+            folders.append(
+                BrowseFolder(
+                    item_id="__unfiled__",
+                    provider=PLAYLIST_FOLDERS_BROWSE_SCHEME,
+                    path=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://__unfiled__",
+                    uri=f"{PLAYLIST_FOLDERS_BROWSE_SCHEME}://__unfiled__",
+                    name=(
+                        self.mass.translations.get_translation(
+                            f"media.folder.{PLAYLIST_FOLDERS_UNFILED_TRANSLATION_KEY}.name"
+                        )
+                        or "Unfiled"
+                    ),
+                    translation_key=PLAYLIST_FOLDERS_UNFILED_TRANSLATION_KEY,
+                )
+            )
+            return folders
+        folder = unquote(sub_path)
+        if folder == "__unfiled__":
+            items = await playlists.library_items(folder="", summary=False)
+        else:
+            items = await playlists.library_items(folder=folder, summary=False)
+        return [item for item in items if playlists.visible_to_caller(item)]
 
     async def _get_live_audio_sources(self, player_id: str | None) -> list[AudioSource]:
         """
