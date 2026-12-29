@@ -1572,7 +1572,7 @@ class SendspinPlayer(SendspinBasePlayer):
             self._attr_replaces_enqueued_media = True
             if not self.protocol_id.startswith(BRIDGE_PREFIX):
                 # a client applies each volume command on arrival, with a short ramp of its
-                # own; a bridge passes it on to the protocol it carries
+                # own; a bridge passes it on, see supported_features
                 self._attr_supported_features.add(PlayerFeature.SMOOTH_VOLUME)
         self._metadata_generation = 0
         self._content_takeover_pending = False
@@ -1624,6 +1624,14 @@ class SendspinPlayer(SendspinBasePlayer):
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         features = super().supported_features
+        # A bridge passes each level on to the protocol it rides on, whatever clients the
+        # server allows, so the volume glides where that protocol takes it.
+        if (
+            (underlying_id := self.underlying_protocol_id) is not None
+            and (underlying := self.mass.players.get_protocol(underlying_id)) is not None
+            and underlying.supports_feature(PlayerFeature.SMOOTH_VOLUME)
+        ):
+            features = {*features, PlayerFeature.SMOOTH_VOLUME}
         # An announcement is mixed into the audio the player's session is sending, so
         # that is only offered while there is such audio. Without it, the players
         # controller plays the announcement its own way.
