@@ -1668,7 +1668,12 @@ def service_accounts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Callable[..., None]]:
     """Return a function that serves accounts of one streaming service, each shared with all."""
-    owners = {SERVICE_OF_OWNER: OWNER, SERVICE_OF_HOME: None, SERVICE_OF_MEMBER: MEMBER}
+    owners = {
+        "deezer": OWNER,
+        SERVICE_OF_OWNER: OWNER,
+        SERVICE_OF_HOME: None,
+        SERVICE_OF_MEMBER: MEMBER,
+    }
 
     def _serve(*instance_ids: str) -> None:
         for instance_id in instance_ids:
@@ -1729,6 +1734,9 @@ def service_accounts(
         pytest.param(
             [SERVICE_OF_OWNER, SERVICE_OF_MEMBER], SERVICE_OF_OWNER, MEMBER, None, id="exact-other"
         ),
+        pytest.param(
+            ["deezer", SERVICE_OF_MEMBER], "deezer", MEMBER, None, id="exact-other-by-domain-as-id"
+        ),
     ],
 )
 async def test_a_service_by_name_is_an_account_the_user_may_change(
@@ -1763,3 +1771,35 @@ async def test_a_service_by_name_is_an_account_the_user_may_change(
         with pytest.raises(InsufficientPermissions) as err:
             await _run()
     assert err.value.translation_key == "source_playlists_owner_only"
+
+
+async def test_a_media_server_by_name_is_not_the_hidden_account_loaded_first(
+    playlists: PlaylistController,
+    music_mass_module: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new playlist goes to the own account, also when the first one is private to another user."""
+    owners = {ACCOUNT_OF_OWNER: OWNER, ACCOUNT_OF_MEMBER: MEMBER}
+    accounts = {instance_id: _service_provider(instance_id) for instance_id in owners}
+    for account in accounts.values():
+        account.is_streaming_provider = False
+    monkeypatch.setattr(music_mass_module, "_providers", accounts)
+    set_music_source_access(
+        music_mass_module,
+        {
+            instance_id: ProviderAccess(owner=owner.user_id, sharing=ProviderSharing.PRIVATE)
+            for instance_id, owner in owners.items()
+        },
+    )
+    try:
+        with _as_user(MEMBER):
+            await playlists.create_playlist("New", provider_instance_or_domain="opensubsonic")
+        # without an account of their own there is nothing to fall back on
+        with _as_user(ADMIN), pytest.raises(InsufficientPermissions):
+            await playlists.create_playlist("New", provider_instance_or_domain="opensubsonic")
+    finally:
+        for instance_id in owners:
+            music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+
+    accounts[ACCOUNT_OF_MEMBER].create_playlist.assert_awaited_once()
+    accounts[ACCOUNT_OF_OWNER].create_playlist.assert_not_awaited()

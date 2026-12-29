@@ -443,9 +443,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
             write to.
         """
         # if provider is omitted, just pick builtin provider
-        provider = self.mass.music.resolve_visible_provider(
-            provider_instance_or_domain or "builtin", strict=strict_provider_instance
-        )
+        destination = provider_instance_or_domain or "builtin"
+        # the lookup by name may end at the account of another user, so try the own ones first
+        provider = (
+            None if strict_provider_instance else self._select_writable_account(destination)
+        ) or self.mass.music.resolve_visible_provider(destination, strict=strict_provider_instance)
 
         # Default is track for backwards compatibility.
         media_types_set = {MediaType.TRACK} if not media_types else set(media_types)
@@ -460,8 +462,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
 
         provider = cast("MusicProvider", provider)
-        if provider.instance_id != (provider_instance_or_domain or "builtin"):
-            provider = self._select_writable_account(provider)
 
         mix_allowed = ProviderFeature.PLAYLIST_CREATE_MIXED in provider.supported_features
         supported_types: set[MediaType] = set()
@@ -826,12 +826,16 @@ class PlaylistController(MediaControllerBase[Playlist]):
         # exclude unavailable providers: mass.music.providers only applies user filtering,
         # so an unavailable instance would otherwise be selected and fail once the task runs
         available_providers = [item for item in self.mass.music.providers if item.available]
-        provider = next(
-            (item for item in available_providers if item.instance_id == destination_provider),
-            None,
-        ) or next(
-            (item for item in available_providers if item.domain == destination_provider),
-            None,
+        provider = (
+            next(
+                (item for item in available_providers if item.instance_id == destination_provider),
+                None,
+            )
+            or self._select_writable_account(destination_provider)
+            or next(
+                (item for item in available_providers if item.domain == destination_provider),
+                None,
+            )
         )
         if provider is None and destination_provider == "builtin":
             provider = self.mass.get_provider(
@@ -840,8 +844,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
         if not provider or not isinstance(provider, MusicProvider):
             raise ProviderUnavailableError(f"Provider {destination_provider} is not available")
-        if provider.instance_id != destination_provider:
-            provider = self._select_writable_account(provider)
         if provider.domain != "builtin" and not provider.is_streaming_provider:
             raise InvalidDataError(
                 "Playlists can only be migrated to Music Assistant or a streaming provider"
@@ -2829,28 +2831,30 @@ class PlaylistController(MediaControllerBase[Playlist]):
             return self._select_edit_target(playlist)
         return self._select_provider_id(playlist)
 
-    def _select_writable_account(self, provider: MusicProvider) -> MusicProvider:
+    def _select_writable_account(self, domain: str) -> MusicProvider | None:
         """
-        Return the account of the same music service that the calling user may write to.
+        Return the account of a music service that the calling user may write to, if any.
 
-        The user's own account comes before one without an owner. The given account is returned
-        when there is none.
+        The user's own account comes before one without an owner. An internal caller has no
+        account of its own, so it gets None, and so does the name that is an account's exact id.
 
-        :param provider: The account that was found by the name of the service.
+        :param domain: The provider domain of the music service.
         """
         if (user := get_current_user()) is None:
-            return provider
+            return None
+        accounts = [x for x in self.mass.music.providers if x.available and x.domain == domain]
+        if any(account.instance_id == domain for account in accounts):
+            # the id of a single instance is the domain, so that exact account is meant
+            return None
         writable = [
             account
-            for account in self.mass.music.providers
-            if account.available
-            and account.domain == provider.domain
-            and may_write_to_source(self.mass, account.instance_id, user)
+            for account in accounts
+            if may_write_to_source(self.mass, account.instance_id, user)
         ]
         return min(
             writable,
             key=lambda account: source_owner(self.mass, account.instance_id) != user.user_id,
-            default=provider,
+            default=None,
         )
 
     def _check_may_write_to_source(self, instance_id: str) -> None:

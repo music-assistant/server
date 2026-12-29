@@ -4163,6 +4163,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         )
         sources: defaultdict[tuple[str, int], set[str]] = defaultdict(set)
         for row in await self.mass.music.database.get_rows_from_query(query, query_params, limit=0):
+            await asyncio.sleep(0)  # yield to eventloop
             sources[(row["media_type"], row["item_id"])].add(row["provider_instance"])
         return list(sources.values())
 
