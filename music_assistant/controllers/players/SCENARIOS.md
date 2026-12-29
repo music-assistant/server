@@ -2125,14 +2125,18 @@ that drops off, another member takes the lead, and takes Kitchen back once that 
 Kitchen plays the music on by itself then, as a Snapcast speaker does. When all of them drop off,
 as when the router restarts, Downstairs stops. It has all its members again once they are back.
 When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
-holds the others.
+holds the others. The members also keep their place when they drop off while Downstairs has a power
+control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline,
+it stays out.
 
-- End-to-end: **yes**. A dynamic sync group of three Squeezelite players; restart the container of
-  a member, of the leader, or of all three.
+- End-to-end: **yes**. A dynamic sync group of three AirPlay, Sendspin or Snapcast players; take a
+  member, the leader, or all three off the network for a while.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
   - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
   - `test_member_left_by_itself.py::test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back`
+  - `test_member_left_by_itself.py::test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on`
   - `test_member_left_by_itself.py::test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead`
 
 ### GROUP-80 · A member that leaves the leader of a fixed sync group by itself stays out until the group plays again

@@ -142,6 +142,8 @@ class SyncGroupPlayer(PlayerProtocol):
         self._left_member_ids: set[str] = set()
         # members a group with fixed members leaves out of its playback until it forms again
         self._kept_out_member_ids: set[str] = set()
+        # members that dropped off the network while this group held them, until they are back
+        self._away_member_ids: set[str] = set()
         self._update_attributes()
 
     @cached_property
@@ -819,16 +821,18 @@ class SyncGroupPlayer(PlayerProtocol):
             if member_id != sync_leader.player_id:
                 final_players_to_add.append(member_id)
 
-        # a member that dropped off the network only leaves the playback: it stays in the group
-        # until it is back
+        # a member that drops off the network only leaves the playback: it stays in the group
+        # until it is back. A second removal meanwhile is the user taking it out
         dropped_off = [
             x
             for x in player_ids_to_remove or []
             if x in members
-            and self.is_active_session
+            and x not in self._away_member_ids
+            and (self.is_active_session or self._attr_powered is True)
             and (member := self.mass.players.get_player(x))
             and not member.available
         ]
+        self._away_member_ids.update(dropped_off)
         # handle removals
         final_players_to_remove: list[str] = []
         leader_removed = False
@@ -1013,6 +1017,11 @@ class SyncGroupPlayer(PlayerProtocol):
         # A member can reconnect before we judge why it left the leader.
         if not _is_online(member_player):
             self._left_member_ids.discard(member_player.player_id)
+        self._away_member_ids = {
+            x
+            for x in self._away_member_ids
+            if (member := self.mass.players.get_player(x)) and not member.available
+        }
         self._update_attributes()
         super().on_group_member_updated(member_player, changed_values)
         if self.sync_leader is not None:

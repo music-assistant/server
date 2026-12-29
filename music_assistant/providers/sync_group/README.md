@@ -113,7 +113,7 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Flexible membership**: Members can be added/removed at any time
 - **Use case**: Ad-hoc grouping based on current needs
 - **Behavior**: Supports `SET_MEMBERS` feature for runtime changes
-- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. When the leader drops off, another member takes over and keeps the lead. When all members drop off the group stops, and has them all again once they are back. The same member leads then, as its device may still hold the others
+- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. When the leader drops off, another member takes over and keeps the lead. When all members drop off the group stops, and has them all again once they are back. The same member leads then, as its device may still hold the others. A group that Fake power control keeps on while it plays nothing holds on to its members the same way. A member the user takes out while it is away stays out
 - **Configuration**: Enable "Dynamic members" option when creating the group
 
 ## Protocol Compatibility
@@ -328,7 +328,7 @@ A member can leave the sync leader outside Music Assistant: a Sonos speaker that
 
 ### Removing Members
 
-1. Remove from the internal member list (static members cannot be removed). A member that dropped off the network while the group plays stays in it, and is only released by the leader (see Dynamic Groups)
+1. Remove from the internal member list (static members cannot be removed). A member that dropped off the network while the group plays or is on stays in it, and is only released by the leader (see Dynamic Groups)
 2. If removing the **sync leader** while playing:
    - If the protocol that carries the session can hand it over (`can_hand_over_session` on the protocol — currently AirPlay, Snapcast and Sendspin, and Sonos while the leader plays an item that is served to it in parts, as a file or an HLS stream with its length), perform a **seamless handoff** at the protocol level: pick a new leader from the live session, then call `set_members(player_ids_to_remove=[old_session_protocol_id])` on the protocol that carries the session and `set_members(player_ids_to_add=[remaining_protocol_ids])` on the new leader's protocol of the same domain. Remaining members keep playing.
      A provider may hand its session to another member than the one picked: Sonos chooses the member that coordinates the group itself. Once the old leader stepped out, the group follows the member whose protocol of the session lists the picked member in its group, and the second call goes to that member. Until then the group keeps reporting what it played: the member that was picked does not report for the session, and it gets the output back that it had.
