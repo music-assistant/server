@@ -201,9 +201,45 @@ class TestParseArtist:
         assert result.name == "No Image Artist"
         assert result.metadata.images is None or len(result.metadata.images) == 0
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("A review. &copy Test Writer /TiVo", "A review. © Test Writer /TiVo"),
+            ("A review of R&B music.", "A review of R&B music."),
+            (None, None),
+        ],
+    )
+    def test_parse_artist_biography_entities(
+        self, mock_provider: QobuzProvider, raw: str | None, expected: str | None
+    ) -> None:
+        """Test HTML entities in the artist biography are decoded."""
+        artist_obj = {**deepcopy(ARTIST_OBJ), "biography": {"content": raw, "language": "en"}}
+
+        result = mock_provider._parse_artist(artist_obj)
+
+        assert result.metadata.description == expected
+        assert result.metadata.description_language == "en"
+
 
 class TestParseAlbum:
     """Test _parse_album method."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("A review. &copy Test Writer /TiVo", "A review. © Test Writer /TiVo"),
+            ("A review of R&B music.", "A review of R&B music."),
+        ],
+    )
+    async def test_parse_album_description_entities(
+        self, mock_provider: QobuzProvider, raw: str, expected: str
+    ) -> None:
+        """Test HTML entities in the album description are decoded."""
+        album_obj = {**deepcopy(ALBUM_OBJ), "description": raw}
+
+        result = await mock_provider._parse_album(album_obj)
+
+        assert result.metadata.description == expected
 
     async def test_parse_album_basic(self, mock_provider: QobuzProvider) -> None:
         """Test parsing a basic album object including metadata fields."""
