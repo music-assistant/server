@@ -1591,11 +1591,6 @@ class AirPlayPlayer(PlayerProtocol):
             # remove this player from the stream session if it is running
             for endpoint in self.session_endpoints:
                 await session.remove_client(endpoint, reason="player unloaded")
-            # and from the group of its leader: once it is back, only a new join feeds it again
-            if (leader_id := self.synced_to) and (leader := self.provider.get_protocol(leader_id)):
-                members = [x for x in leader.group_members if x != self.protocol_id]
-                leader._attr_group_members = members if members != [leader_id] else []
-                leader.update_state()
         self.stream = None
         if (
             (membership := self.set_membership)

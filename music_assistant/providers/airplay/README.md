@@ -594,8 +594,10 @@ already, and a restart that fails leaves the player idle. Neither happens for a 
 cleanly or was superseded, nor after another sender or source took the receiver over
 (`[STATUS] receiver_closed`, `device-prevent-playback`).
 
-A member whose device disappears from the network while it plays leaves its group as it is
-unregistered. It gets no re-join of its own: a sync group adds it again once the device is back.
+A device that leaves the network while a group player plays on it is first taken out of what that
+plays, also when it plays through its Sendspin bridge: its leader lets it go, and a leader hands its
+group over in the same way as above. It gets no re-join of its own: a sync group adds it again once
+the device is back.
 
 ## DACP (Digital Audio Control Protocol)
 

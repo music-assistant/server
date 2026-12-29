@@ -2119,11 +2119,13 @@ again takes it back.
 
 Downstairs is a dynamic sync group and plays with Kitchen leading. Office drops off the network:
 Downstairs plays on without it, and once Office is back Kitchen takes it back, without a new play.
-That holds as well when Kitchen's device let Office go a moment before, and when the user takes
+That holds as well when Kitchen's device let Office go a moment before, when only the AirPlay
+receiver of Office is gone while its device can still be reached otherwise, and when the user takes
 Kitchen out meanwhile: Den leads then, and takes Office once it is back. When Kitchen is the one
 that drops off, another member takes the lead, and takes Kitchen back once that is back, also when
-Kitchen plays the music on by itself then, as a Snapcast speaker does. When all of them drop off,
-as when the router restarts, Downstairs stops. It has all its members again once they are back.
+Kitchen plays the music on by itself then, as a Snapcast speaker does. When Kitchen drops off while
+Downstairs is paused, or when all of them drop off, as when the router restarts, Downstairs stops.
+It has all its members again once they are back.
 When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
 holds the others. The members also keep their place when they drop off while Downstairs has a power
 control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline,
@@ -2135,6 +2137,8 @@ it stays out.
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
   - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_leader_that_left_the_network_plays_along_again_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_paused_group_whose_leader_left_the_network_plays_on_all_its_members_later`
   - `test_member_left_by_itself.py::test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back`
   - `test_member_left_by_itself.py::test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on`
   - `test_member_left_by_itself.py::test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead`

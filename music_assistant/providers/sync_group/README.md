@@ -340,7 +340,7 @@ A member can leave the sync leader outside Music Assistant: a Sonos speaker that
 
 ### Losing the Sync Leader
 
-A leader whose stream died is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
+A leader whose stream died, or whose AirPlay receiver left the network, is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
 
 1. While the group plays and the protocol can hand the session over, the session is handed over with the same seamless handoff as above, to the members it still feeds once the lost leader is out of it
 2. The lost leader stays in the internal member list, so it is part of the group again once it re-joins and the next time the group forms. It is last in line to lead a dynamic group; a static group goes by its configured order
