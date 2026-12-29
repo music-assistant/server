@@ -190,6 +190,11 @@ Manages individual WebSocket connections:
   finding the user a passkey signs in
   (see [Passkeys](#passkeys))
 
+**Sign-ins of devices ([device_sign_in.py](device_sign_in.py)):**
+- `DeviceSignInManager`, which the authentication manager holds as `device_sign_ins`: the sign-ins
+  that devices started, the user who decides on one and the outcome for the device
+  (see [Signing In a Device](#signing-in-a-device))
+
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**
 - Pending sign-ins (`PendingLoginStore`): 10 minutes each, single use, at most 100 at once.
   Each has a purpose: `login`, `link` or `test`
@@ -519,8 +524,9 @@ disabled or unlinked, or the External URL that its passkey works on changed, pas
 every user, and the log says so once. As soon as it holds again, they no longer do. This is
 evaluated when a sign-in or a client asks.
 
-The policy is about signing in with a password only. Sessions and tokens stay valid, join codes
-and Ingress work as always, and a password can still be set and changed.
+The policy is about signing in with a password only. Sessions and tokens stay valid, join codes,
+Ingress and [the sign-in of a device](#signing-in-a-device) work as always, and a password can still
+be set and changed.
 
 `auth/policy` returns the stored policy and whether passwords can be switched off, or, while they
 are, whether that is in force (`can_disable_password_login`, `users.read` scope).
@@ -627,6 +633,53 @@ passkeys, deleting the user removes them. A user who becomes a guest or service 
 as well, like its linked identities. An added or removed passkey sends
 `AUTH_SIGNIN_METHODS_UPDATED`, as it can change the methods on the login page and what the
 sign-in policy allows.
+
+### Signing In a Device
+
+A device on which typing is hard, such as a TV, signs in without a password: it shows a code, and a
+user who is signed in on another device approves it there. The flow has the shape of the OAuth
+device authorization grant (RFC 8628), with the server as the one that hands out the codes and with
+its own API commands.
+
+1. **Start**: The device calls `auth/device/start` with its name, without being signed in. It gets a
+   `device_code`, a secret that it keeps to itself, and a `user_code` of 8 characters to show, with
+   the `verification_url` for a QR code
+2. **Approve**: The user opens the link, or types the code in the web app. `auth/device/get` returns
+   what the user decides on: the code and the name of the device. Then the client calls
+   `auth/device/approve` or `auth/device/deny`
+3. **Poll**: Meanwhile the device calls `auth/device/poll` with its `device_code`, every `interval`
+   seconds. Once the user approved, the answer is that of `auth/login`
+
+**The link.** It opens the web app with the code in the query (`user_code`), on the address that a
+join link for guests has too: the External URL, else the remote app with the Remote ID while Remote
+Access is enabled, else the internal URL, which only works on the local network
+(`build_web_app_url` in [guest_access.py](../../helpers/guest_access.py)).
+
+**The life of a sign-in.** It is kept in memory only, for 10 minutes, and at most 100 are open at
+once; a new one is refused with `rate_limited` meanwhile. A restart of the server ends them all. A
+user decides once: from then on the code no longer works for any user. The device gets the outcome
+once, and the sign-in is gone:
+
+| `status` | Meaning |
+|---|---|
+| `pending` | The user has not decided yet |
+| `approved` | The device is signed in; the answer holds its token and the user |
+| `denied` | The user refused (`device_sign_in_denied`), or approved but may not sign in any more, like a user who was disabled meanwhile (`user_account_disabled`) |
+| `expired` | The time is up, the outcome was given already or the `device_code` is unknown (`sign_in_expired`) |
+
+**Who it signs in.** The device is signed in as the user who approved, with the role of that user.
+Its token is created when the device gets the outcome, is a short-lived one like that of any other
+sign-in, and carries the name of the device, so the user finds it back in the list of sessions.
+Guests and service accounts can not look up, approve or deny a sign-in, by the same rule as for
+passkeys and identities.
+
+**Wrong codes.** A user code that is wrong, expired or used already gets one and the same error
+(`device_sign_in_code_invalid`). Wrong user codes are throttled per user, whatever the connection,
+and a right one does not lift that. A user who has to wait gets `rate_limited`, which leaves the
+sign-in as it is.
+
+There is no setting for it. [The sign-in policy](#the-sign-in-policy) does not limit it, as the user
+who approves is signed in already.
 
 ### Ingress Authentication (Home Assistant Add-on)
 
@@ -952,6 +1005,8 @@ connection, and its Sendspin connection with it.
   that belongs to the connection, for the user who asked for it, and not from a page in a frame of
   another origin. A sign-in follows the same rules, and over Remote Access its answer counts for the
   server with the Remote ID that the client connected to only
+- **Devices**: A device is signed in by a user who is signed in already. The code a user types does
+  not give the device its token: that takes the secret that only the device has
 - **Token expiration**: Short-lived (30 days sliding, 90 days max), guest (1 day) and long-lived (1 year) tokens supported
 
 ### Authorization
@@ -1144,6 +1199,7 @@ webserver/
 ├── controller.py                       # Main webserver controller
 ├── auth.py                             # Authentication manager
 ├── identities.py                       # External identities of users and the user they sign in
+├── device_sign_in.py                   # Sign-ins of devices that a user approves elsewhere
 ├── passkeys.py                         # Passkeys of users and the browser prompts that add and use them
 ├── sign_in_policy.py                   # Who may use a password and which sign-in opens by itself
 ├── websocket_client.py                 # WebSocket client handler

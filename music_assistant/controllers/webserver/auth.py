@@ -20,6 +20,8 @@ from music_assistant_models.auth import (
     AuthPolicy,
     AuthProviderType,
     AuthToken,
+    DeviceSignIn,
+    DeviceSignInRequest,
     PasskeyInfo,
     Role,
     Scope,
@@ -46,6 +48,11 @@ from music_assistant.constants import (
     HOMEASSISTANT_SYSTEM_USER,
     MASS_LOGGER_NAME,
 )
+from music_assistant.controllers.webserver.device_sign_in import (
+    DeviceSignInFailure,
+    DeviceSignInManager,
+    DeviceSignInStatus,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     CUSTOM_ROLE_FORBIDDEN_SCOPES,
     ROLE_SCOPES,
@@ -69,6 +76,7 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
     PKCE_CHALLENGE_RE,
+    SHORT_CODE_CHARSET,
     AuthorizationCodeStore,
     AuthTransport,
     ExternalIdentity,
@@ -141,7 +149,6 @@ ROLE_NAME_MAX_LENGTH = 50
 
 # Join code constants (short codes for QR/link-based login)
 JOIN_CODE_LENGTH = 12
-JOIN_CODE_CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # No I/O/0/1 for readability
 JOIN_CODE_DEFAULT_EXPIRY_HOURS = 8
 # Failed exchanges are throttled per calling websocket connection, so one guest fumbling a
 # stale QR code cannot lock out every other guest at a party. Callers that reach the API
@@ -210,6 +217,7 @@ class AuthenticationManager:
         self.authorization_codes = AuthorizationCodeStore()
         self.identities = IdentityManager(self)
         self.passkeys = PasskeyManager(self)
+        self.device_sign_ins = DeviceSignInManager(self)
         self.policy = SignInPolicyManager(self)
         # The sign-ins that setup flows wait for, by state
         self._sign_in_tests: dict[
@@ -1747,6 +1755,101 @@ class AuthenticationManager:
         self.logger.info("User '%s' signed in with a passkey", user.username)
         return session
 
+    @api_command("auth/device/start", authenticated=False)
+    async def start_device_sign_in(self, device_name: str) -> DeviceSignIn:
+        """
+        Start signing in a device on which typing is hard, such as a TV.
+
+        The device shows the user_code and the verification_url as a QR code. A user who is
+        signed in on another device approves it there, and the device gets signed in as that
+        user. Meanwhile the device asks for the outcome with auth/device/poll.
+
+        :param device_name: The name of the device, 1 to 64 characters. The user who approves
+            the sign-in gets to see it, and it becomes the name of the token.
+        :return: The codes to go on with. They last for expires_in seconds.
+        :raises InvalidDataError: If the name is not valid.
+        :raises RateLimited: If too many sign-ins of devices are pending.
+        """
+        return self.device_sign_ins.start(device_name)
+
+    @api_command("auth/device/poll", authenticated=False)
+    async def poll_device_sign_in(self, device_code: str) -> dict[str, Any] | AuthFailure:
+        """
+        Get the outcome of a sign-in that was started with auth/device/start.
+
+        The status is "pending" for as long as the user has not decided: ask again after the
+        interval. Any other status is given once and ends the sign-in: "approved", "denied" or
+        "expired", which is also the status of an unknown device_code.
+
+        :param device_code: The device_code of auth/device/start.
+        :return: The status with, when it is "approved", the same result as auth/login. For any
+            other status success is False, and once the sign-in has ended there is an error and
+            its translation_key.
+        """
+        sign_in = self.device_sign_ins.poll(device_code)
+        if sign_in is None:
+            return DeviceSignInFailure(
+                "This sign-in is invalid or has expired",
+                "sign_in_expired",
+                status=DeviceSignInStatus.EXPIRED,
+            )
+        if sign_in.status is DeviceSignInStatus.PENDING:
+            return {"success": False, "status": sign_in.status}
+        if not sign_in.approved_by:
+            return DeviceSignInFailure("This sign-in was denied", "device_sign_in_denied")
+        try:
+            user = await self._get_verified_user(sign_in.approved_by)
+        except AuthenticationFailed as err:
+            return DeviceSignInFailure(str(err), err.translation_key)
+        session = await self._create_session(user, sign_in.device_name)
+        self.logger.info("Device '%s' signed in as user '%s'", sign_in.device_name, user.username)
+        return {**session, "status": sign_in.status}
+
+    @api_command("auth/device/get")
+    async def get_device_sign_in(self, user_code: str) -> DeviceSignInRequest:
+        """
+        Get the sign-in of a device that waits for approval, to show it to the current user.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.device_sign_ins.get_request(user, user_code)
+
+    @api_command("auth/device/approve")
+    async def approve_device_sign_in(self, user_code: str) -> None:
+        """
+        Sign in a device as the current user. This can not be taken back with auth/device/deny.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.approve(user, user_code)
+
+    @api_command("auth/device/deny")
+    async def deny_device_sign_in(self, user_code: str) -> None:
+        """
+        Refuse the sign-in of a device.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.deny(user, user_code)
+
     @api_command("auth/token/create")
     async def create_long_lived_token(self, name: str, user_id: str | None = None) -> str:
         """
@@ -2561,7 +2664,7 @@ class AuthenticationManager:
         expires_at = now + timedelta(hours=expires_in_hours)
 
         for _ in range(3):  # Try up to 3 times to avoid code collisions
-            code = "".join(secrets.choice(JOIN_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
+            code = "".join(secrets.choice(SHORT_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
             code_data = {
                 "code_id": secrets.token_urlsafe(32),
                 "code": code,

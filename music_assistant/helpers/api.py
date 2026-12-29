@@ -82,8 +82,8 @@ _SECRET_KEY_SUFFIXES = (
     "private_key",
 )
 # a config values map (its secure entries can have any key), a guest join code or sign-in
-# code, and a PKCE code verifier
-_SECRET_KEYS = ("values", "code", "code_verifier")
+# code, a PKCE code verifier, and the code a device signs in with
+_SECRET_KEYS = ("values", "code", "code_verifier", "device_code")
 _RE_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 # without \u escapes, every redaction needs one of these in the (lowercased) message text:
 # the end of a secret key, a whole secret key or a JWT
