@@ -35,6 +35,10 @@ changes — at the cost of a managed binary download and a per-user API key.
   setup takes over from another one, as the server counts as one Soloist user. The
   caller's own personal Spotify instances come first, then the shared setups; another
   user's personal key is never taken.
+- **`setup_steps.py`** — `ask_soloist_terms` and `ask_soloist_api_key`: the setup steps for
+  the download consent (with the backend choice) and the API key. The setup flows of this
+  provider and the Spotify music provider both show them; each provider keeps the texts in
+  its own `strings.json`.
 
 ## Binary management (`SoloistBinaryManager`)
 
