@@ -208,7 +208,7 @@
     },
     "output_channels": {
       "label": "Output channel mode",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
+      "description": "Which channels of the music this player plays. Left or right channel only plays one side, mono plays both sides mixed together.",
       "options": {
         "stereo": "Stereo (both channels)",
         "left": "Left channel only",
@@ -218,11 +218,23 @@
     },
     "output_channels_multi_channel": {
       "label": "[%key:common::config_entries::output_channels::label%]",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo upmix\".",
+      "description": "Which channels this player plays. Stereo suits two speakers: surround music is mixed down to it. Pick 5.1 or 7.1 for a player with surround speakers: surround music then plays on all of them, and a track that has a surround version plays that one. How stereo music plays on them is set in \"Stereo upmix\". Left or right channel only plays one side of the music, mono plays both sides mixed together.",
       "options": {
         "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
         "5.1": "5.1 surround",
         "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "output_channels_multi_channel_items_only": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "Which channels this player plays. With Stereo, surround music is mixed down to stereo. Pick a surround mode to play surround music in surround: a track that has a surround version then plays that one. Stereo music always plays in stereo, and the player decides how that sounds on its speakers. Left or right channel only plays one side of the music, mono plays both sides mixed together.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "[%key:common::config_entries::output_channels_multi_channel::options::5.1%]",
+        "7.1": "[%key:common::config_entries::output_channels_multi_channel::options::7.1%]",
         "left": "[%key:common::config_entries::output_channels::options::left%]",
         "right": "[%key:common::config_entries::output_channels::options::right%]",
         "mono": "[%key:common::config_entries::output_channels::options::mono%]"
