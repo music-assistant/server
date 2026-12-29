@@ -935,10 +935,13 @@ track is not double-counted on the end-of-queue idle transition.
 A play counts for the user of its queue item: the user whose request put it there, or the user a
 refill ran as. Every progress report goes to the music provider that streamed the item (never to
 another account of the same service). A report that counts as a play, while the item plays and
-once it ended, also goes to every scrobbler plugin and out as a `MEDIA_ITEM_PLAYED` event; a
-report after a stream error, of an item under 5 seconds that did not play to its end, or on
-resuming from idle or a pause does not. The controller also computes and applies resume positions
-for audiobooks and podcast episodes; a finished one starts over from the beginning.
+once it ended, also goes out as a `MEDIA_ITEM_PLAYED` event; a report after a stream error, of an
+item under 5 seconds that did not play to its end, or on resuming from idle or a pause does not.
+The scrobbler plugins also receive the reports that do not count as a play, so a track is
+announced as now playing on its start rather than at the completion threshold, and its playback
+ending is reported before that threshold. A report after a stream error is not sent to them. The
+controller also computes and applies resume positions for audiobooks and podcast episodes; a
+finished one starts over from the beginning.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.

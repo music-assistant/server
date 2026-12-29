@@ -1158,7 +1158,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         :param queue: The queue whose playback progressed.
         :param prev_state: The queue state before this update.
         :param new_state: The queue state after this update.
-        :param record_play: False to only report to the provider that streamed the item.
+        :param record_play: False when the item does not count as played: no play is recorded,
+            only the provider that streamed the item and the scrobblers hear about it.
         """
         queue_data = self._queue_data[queue.queue_id]
         # detect change in current index to report that a item has been played
@@ -1278,16 +1279,13 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         stopped_playing = (
             prev_state["state"] == PlaybackState.PLAYING
             and new_state["state"] != PlaybackState.PLAYING
-            and not is_playing
         )
         # A newly active, not-yet-fully-played item also needs an immediate report for
         # now-playing updates, and a transition out of playing needs one so displays can
         # clear it even before 5s elapsed. Keep fully-played reports on the existing
         # record_play path: short tracks can meet the completion threshold at position zero.
         if record_play or (
-            ((is_current_item and is_playing) or stopped_playing)
-            and not fully_played
-            and not has_stream_error
+            (is_playing or stopped_playing) and not fully_played and not has_stream_error
         ):
             self._report_to_scrobblers(report)
         state = (

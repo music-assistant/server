@@ -1,7 +1,8 @@
 """
 Tests for handing playback progress reports to the scrobbler plugins.
 
-The playback tracker sends current-track reports to scrobblers immediately, independently
+The playback tracker sends reports to the scrobblers on its own schedule: a report that counts
+as a play, and the now-playing updates for a track that starts or stops playing, independently
 from the MEDIA_ITEM_PLAYED event that external clients consume.
 """
 
@@ -151,12 +152,8 @@ async def test_nothing_is_reported_while_the_server_is_closing() -> None:
     tracker.mass.get_providers_supporting_feature.assert_not_called()
 
 
-def test_the_event_and_the_hook_receive_the_same_report() -> None:
-    """
-    A progress report reaches the event bus, the scrobbler plugins and the streaming provider.
-
-    The play counts for the user who enqueued the item, not for the queue's owner.
-    """
+def _item(duration: int = 200) -> SimpleNamespace:
+    """Build a queue item holding a track, with nothing loaded for it yet."""
     track = Track(
         item_id="1",
         provider="library",
@@ -169,16 +166,30 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
             )
         },
     )
-    item = SimpleNamespace(
+    return SimpleNamespace(
         queue_item_id="qi-1",
         media_item=track,
         streamdetails=None,
-        duration=200,
+        duration=duration,
         media_type=MediaType.TRACK,
         name="Track",
         extra_attributes={},
         userid="user-1",
     )
+
+
+def _report_tracker(
+    item: SimpleNamespace,
+    *,
+    started_session_id: str | None = None,
+    halted_by_command: bool = False,
+) -> SimpleNamespace:
+    """
+    Build a tracker stand-in that runs the steps of a progress report.
+
+    Recording a play and reporting to the scrobblers, the event bus and the provider that
+    streamed the item are mocked, so a test only sees what the report decided.
+    """
     logger = MagicMock()
     logger.isEnabledFor.return_value = False
     tracker = SimpleNamespace(
@@ -188,6 +199,8 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
                 enqueued_media_items=[],
                 credited_albums=set(),
                 served_item_ids={"qi-1": None},
+                started_session_id=started_session_id,
+                halted_by_command=halted_by_command,
             )
         },
         get_item=Mock(return_value=item),
@@ -208,23 +221,51 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
     # the progress report runs its steps as methods of the tracker
     for name in ("_pick_item_to_report", "_judge_play", "_record_play"):
         setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
-    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
-    state = CompareState(
+    return tracker
+
+
+def _state(item: SimpleNamespace, state: PlaybackState, elapsed: int = 60) -> CompareState:
+    """Build the queue state a progress report compares against, for the item at a position."""
+    return CompareState(
         queue_id=QUEUE_ID,
-        state=PlaybackState.PLAYING,
+        state=state,
         current_item_id="qi-1",
         current_item=cast("Any", item),
         next_item_id=None,
-        elapsed_time=60,
-        last_playing_elapsed_time=60,
+        elapsed_time=elapsed,
+        last_playing_elapsed_time=elapsed,
         stream_title=None,
         codec_type=None,
         output_player_ids=None,
     )
 
+
+def _run_report(
+    tracker: SimpleNamespace,
+    queue: SimpleNamespace,
+    prev_state: CompareState,
+    new_state: CompareState,
+    *,
+    record_play: bool = True,
+) -> None:
+    """Run a progress report of the tracker stand-in."""
     PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), state, state
+        cast("Any", tracker), cast("Any", queue), prev_state, new_state, record_play=record_play
     )
+
+
+def test_the_event_and_the_hook_receive_the_same_report() -> None:
+    """
+    A report that counts as a play reaches the event bus, the scrobbler plugins and the provider.
+
+    The play counts for the user who enqueued the item, not for the queue's owner.
+    """
+    item = _item()
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
+    state = _state(item, PlaybackState.PLAYING)
+
+    _run_report(tracker, queue, state, state)
 
     event_type, kwargs = (
         tracker.mass.signal_event.call_args.args[0],
@@ -242,112 +283,57 @@ def test_the_event_and_the_hook_receive_the_same_report() -> None:
         item, report, PlaybackState.PLAYING
     )
 
-    # A new current item is sent to scrobblers immediately without recording a play.
-    tracker.mass.signal_event.reset_mock()
-    tracker.mass.music.mark_item_played.reset_mock()
-    tracker._report_to_scrobblers.reset_mock()
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
-    )
+
+def test_a_new_current_item_is_announced_without_counting_a_play() -> None:
+    """A new current item reaches the scrobblers at once, recording no play and sending none."""
+    item = _item()
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
+    state = _state(item, PlaybackState.PLAYING)
+
+    _run_report(tracker, queue, state, state, record_play=False)
 
     tracker.mass.signal_event.assert_not_called()
     tracker.mass.music.mark_item_played.assert_not_called()
     tracker._report_to_scrobblers.assert_called_once()
     assert tracker._report_to_scrobblers.call_args.args[0].is_playing
 
-    # A track that failed to stream must not be announced as now playing.
-    tracker._report_to_scrobblers.reset_mock()
+
+def test_a_track_that_failed_to_stream_is_not_announced() -> None:
+    """An item with a stream error is not announced to the scrobblers as now playing."""
+    item = _item()
     item.streamdetails = SimpleNamespace(stream_error=True, duration=None)
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
-    )
-    tracker._report_to_scrobblers.assert_not_called()
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
+    state = _state(item, PlaybackState.PLAYING)
 
-    # A short track can meet the completion threshold at position zero; don't send
-    # that report through the early path where scrobbler plugins could scrobble it.
-    item.streamdetails = None
-    item.duration = 8
-    state["elapsed_time"] = 0
-    state["last_playing_elapsed_time"] = 0
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), state, state, record_play=False
-    )
+    _run_report(tracker, queue, state, state, record_play=False)
+
     tracker._report_to_scrobblers.assert_not_called()
 
 
-def test_stop_before_threshold_notifies_scrobblers() -> None:
-    """Stopping or clearing a queue before 5s still sends an is_playing=False report."""
-    track = Track(
-        item_id="1",
-        provider="library",
-        name="Track",
-        provider_mappings={
-            ProviderMapping(
-                item_id="1",
-                provider_domain="filesystem_local",
-                provider_instance="filesystem_local--abcd",
-            )
-        },
-    )
-    item = SimpleNamespace(
-        queue_item_id="qi-1",
-        media_item=track,
-        streamdetails=None,
-        duration=180,
-        media_type=MediaType.TRACK,
-        name="Track",
-        extra_attributes={},
-        userid="user-1",
-    )
-    logger = MagicMock()
-    logger.isEnabledFor.return_value = False
-    tracker = SimpleNamespace(
-        _queue_data={
-            QUEUE_ID: SimpleNamespace(
-                userid="owner-1",
-                enqueued_media_items=[],
-                credited_albums=set(),
-                served_item_ids={"qi-1": None},
-                started_session_id=None,
-                halted_by_command=True,
-            )
-        },
-        get_item=Mock(return_value=item),
-        _apply_probed_duration=Mock(),
-        _should_mark_played=Mock(return_value=True),
-        _is_user_initiated_play=Mock(return_value=True),
-        _report_to_scrobblers=Mock(),
-        _report_to_streaming_provider=Mock(),
-        logger=logger,
-        mass=SimpleNamespace(
-            signal_event=Mock(),
-            metadata=MagicMock(),
-            create_task=Mock(),
-            music=SimpleNamespace(mark_item_played=Mock()),
-        ),
-    )
-    use_queue_id_binding(tracker)
-    for name in ("_pick_item_to_report", "_judge_play", "_record_play"):
-        setattr(tracker, name, partial(getattr(PlaybackTrackerMixin, name), tracker))
+def test_a_short_track_is_not_announced_before_its_threshold() -> None:
+    """A short track that meets its completion threshold at position zero is not scrobbled."""
+    item = _item(duration=8)
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
+    state = _state(item, PlaybackState.PLAYING, elapsed=0)
+
+    _run_report(tracker, queue, state, state, record_play=False)
+
+    tracker._report_to_scrobblers.assert_not_called()
+
+
+def test_stopping_before_the_threshold_is_announced() -> None:
+    """Stopping before 5s elapsed still sends an is_playing=False report to the scrobblers."""
+    item = _item(duration=180)
+    tracker = _report_tracker(item, started_session_id=None, halted_by_command=True)
     queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.IDLE)
-    prev_playing = CompareState(
-        queue_id=QUEUE_ID,
-        state=PlaybackState.PLAYING,
-        current_item_id="qi-1",
-        current_item=cast("Any", item),
-        next_item_id=None,
-        elapsed_time=2,
-        last_playing_elapsed_time=2,
-        stream_title=None,
-        codec_type=None,
-        output_player_ids=None,
-    )
-    stopped_state = CompareState({**prev_playing, "state": PlaybackState.IDLE})
+    playing = _state(item, PlaybackState.PLAYING, elapsed=2)
+    stopped = CompareState({**playing, "state": PlaybackState.IDLE})
 
-    # Stopping before 5s elapsed notifies scrobblers without recording a play.
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), prev_playing, stopped_state
-    )
+    _run_report(tracker, queue, playing, stopped)
+
     tracker.mass.signal_event.assert_not_called()
     tracker.mass.music.mark_item_played.assert_not_called()
     tracker._report_to_scrobblers.assert_called_once()
@@ -355,19 +341,60 @@ def test_stop_before_threshold_notifies_scrobblers() -> None:
     assert not stop_report.is_playing
     assert not stop_report.fully_played
 
-    # Clearing the queue while playing (< 5s elapsed) also notifies scrobblers.
-    cleared_state = CompareState({**stopped_state, "current_item_id": None, "current_item": None})
-    tracker._report_to_scrobblers.reset_mock()
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), prev_playing, cleared_state
+
+def test_clearing_the_queue_is_announced_as_stopped() -> None:
+    """Clearing the queue while it plays sends an is_playing=False report to the scrobblers."""
+    item = _item(duration=180)
+    tracker = _report_tracker(item, started_session_id=None, halted_by_command=True)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.IDLE)
+    playing = _state(item, PlaybackState.PLAYING, elapsed=2)
+    cleared = CompareState(
+        {**playing, "state": PlaybackState.IDLE, "current_item_id": None, "current_item": None}
     )
+
+    _run_report(tracker, queue, playing, cleared)
+
     tracker._report_to_scrobblers.assert_called_once()
     assert not tracker._report_to_scrobblers.call_args.args[0].is_playing
 
-    # A stream error on stop must not emit a stop report either.
+
+def test_a_stream_error_is_not_announced_as_stopped() -> None:
+    """An item whose stream failed is not sent to the scrobblers when its playback ends."""
+    item = _item(duration=180)
     item.streamdetails = SimpleNamespace(stream_error=True, duration=None)
-    tracker._report_to_scrobblers.reset_mock()
-    PlaybackTrackerMixin._handle_playback_progress_report(
-        cast("Any", tracker), cast("Any", queue), prev_playing, stopped_state
-    )
+    tracker = _report_tracker(item, started_session_id=None, halted_by_command=True)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.IDLE)
+    playing = _state(item, PlaybackState.PLAYING, elapsed=2)
+    stopped = CompareState({**playing, "state": PlaybackState.IDLE})
+
+    _run_report(tracker, queue, playing, stopped)
+
     tracker._report_to_scrobblers.assert_not_called()
+
+
+def test_a_pause_is_announced_as_no_longer_playing() -> None:
+    """A pause sends an is_playing=False report, so a display stops showing it as playing."""
+    item = _item(duration=180)
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PAUSED)
+    playing = _state(item, PlaybackState.PLAYING, elapsed=2)
+    paused = CompareState({**playing, "state": PlaybackState.PAUSED})
+
+    _run_report(tracker, queue, playing, paused)
+
+    tracker._report_to_scrobblers.assert_called_once()
+    assert not tracker._report_to_scrobblers.call_args.args[0].is_playing
+
+
+def test_resuming_from_a_pause_is_announced_as_playing() -> None:
+    """Playing on from a pause sends an is_playing=True report for the current track."""
+    item = _item(duration=180)
+    tracker = _report_tracker(item)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=PlaybackState.PLAYING)
+    paused = _state(item, PlaybackState.PAUSED, elapsed=30)
+    playing = CompareState({**paused, "state": PlaybackState.PLAYING})
+
+    _run_report(tracker, queue, paused, playing)
+
+    tracker._report_to_scrobblers.assert_called_once()
+    assert tracker._report_to_scrobblers.call_args.args[0].is_playing
