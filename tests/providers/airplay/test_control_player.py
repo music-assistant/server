@@ -2073,7 +2073,7 @@ async def test_related_discovery_finds_differently_named_cached_service() -> Non
     """Control discovery can match a cached service by address instead of name."""
     provider = AirPlayProvider.__new__(AirPlayProvider)
     provider.mass = MagicMock()
-    provider.mass.discovery.aiozc.zeroconf.cache.cache = {
+    provider.mass.discovery.player_aiozc.zeroconf.cache.cache = {
         "_companion-link._tcp.local.": {},
         "uuid._companion-link._tcp.local.": {},
     }
