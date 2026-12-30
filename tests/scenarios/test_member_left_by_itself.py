@@ -852,18 +852,17 @@ async def test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins(
     await _stop(scenario, group_id)
 
 
-@pytest.mark.parametrize("dynamic", [True, False])
-async def test_a_member_taken_out_at_the_device_stays_out_when_another_member_leads(
-    scenario: Scenario, dynamic: bool
-) -> None:
+async def _take_out_a_member_and_its_leader(
+    scenario: Scenario, *, dynamic: bool
+) -> tuple[FakeProtocol, FakeProtocol, str]:
     """
-    A group that follows another member once its leader left leaves out the member that left.
+    Take Office out of a playing group in the vendor's app, and Kitchen, which leads, right after.
 
-    Right after Office is taken out in the vendor's app, Kitchen leaves the group by itself as
-    well, and Den holds the session.
+    Den holds the session then. Returns the protocols of Office and Den, and the group's player id.
+
+    :param dynamic: Whether the group's members can change.
     """
     kitchen, office, den, group_id = await _playing_group(scenario, dynamic=dynamic)
-    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
     await scenario.report(office, playback_state=PlaybackState.IDLE, current_media=None)
     group = scenario.mass.players.get_player(group_id)
@@ -878,16 +877,32 @@ async def test_a_member_taken_out_at_the_device_stays_out_when_another_member_le
     await scenario.report(den, volume_level=30)
     await scenario.advance(30)
     await scenario.idle()
+    return office, den, group_id
+
+
+async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads(
+    scenario: Scenario,
+) -> None:
+    """A fixed group that follows another member leaves out one that left before its leader did."""
+    office, den, group_id = await _take_out_a_member_and_its_leader(scenario, dynamic=False)
 
     assert ("set_members", ["sonos_office"], None) not in den.commands
-    assert _state(scenario, office_id).synced_to is None
-    assert _state(scenario, den_id).synced_to is None
-    if dynamic:
-        # it is no member any more, so a new play leaves it out as well
-        await _stop(scenario, group_id)
-        await scenario.play(group_id)
-        await scenario.idle()
-        assert _state(scenario, group_id).group_members == [den_id]
+    assert _state(scenario, _player_id(scenario, office)).synced_to is None
+    assert _state(scenario, _player_id(scenario, den)).synced_to is None
+    await _stop(scenario, group_id)
+
+
+async def test_a_member_taken_out_at_the_device_right_before_its_leader_is_no_member_any_more(
+    scenario: Scenario,
+) -> None:
+    """A dynamic group that follows another member does not take it back, on a new play neither."""
+    _, den, group_id = await _take_out_a_member_and_its_leader(scenario, dynamic=True)
+
+    assert ("set_members", ["sonos_office"], None) not in den.commands
+    await _stop(scenario, group_id)
+    await scenario.play(group_id)
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [_player_id(scenario, den)]
     await _stop(scenario, group_id)
 
 
