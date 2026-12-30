@@ -725,6 +725,11 @@ def generate_openapi_spec(
                                         "type": "string",
                                         "description": "URL the client returns to after the login",
                                     },
+                                    "return_url_confirmed": {
+                                        "type": "boolean",
+                                        "description": "Set once the user agreed to a return_url "
+                                        "that the server asked to confirm",
+                                    },
                                     "code_challenge": {
                                         "type": "string",
                                         "description": "PKCE code challenge, to get a one-time "
@@ -743,7 +748,8 @@ def generate_openapi_spec(
                 },
                 "responses": {
                     "200": {
-                        "description": "Login successful",
+                        "description": "Login successful, or the return_url has to be "
+                        "confirmed first",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -752,6 +758,14 @@ def generate_openapi_spec(
                                         "success": {"type": "boolean"},
                                         "token": {"type": "string"},
                                         "user": {"type": "object"},
+                                        "confirm_return_url": {
+                                            "type": "boolean",
+                                            "description": "True when the user has to agree to "
+                                            "the return_url first: the login is not completed "
+                                            "and no token, code or redirect_to is given. Repeat "
+                                            "the request with return_url_confirmed once the "
+                                            "user agreed",
+                                        },
                                         "redirect_to": {
                                             "type": "string",
                                             "description": "Where to send the browser, for a "
@@ -763,6 +777,7 @@ def generate_openapi_spec(
                         },
                     },
                     "400": {"description": "Invalid credentials"},
+                    "429": {"description": "Too many login attempts"},
                 },
             }
         },
