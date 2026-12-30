@@ -185,18 +185,7 @@ class HiddenTracksMixin(_StatisticsBase):
         if provider == "library":
             return provider, item_id
 
-        rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-            "WHERE media_type = :media_type AND provider_item_id = :item_id "
-            "AND (provider_instance = :provider OR provider_domain = :provider) "
-            "ORDER BY item_id",
-            {
-                "media_type": MediaType.TRACK.value,
-                "item_id": item_id,
-                "provider": provider,
-            },
-            limit=1,
-        )
-        if rows:
-            return "library", str(rows[0]["item_id"])
+        library_item = await self.mass.music.tracks.get_library_item_by_prov_id(item_id, provider)
+        if library_item is not None:
+            return "library", library_item.item_id
         return provider, item_id
