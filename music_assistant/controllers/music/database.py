@@ -372,6 +372,7 @@ class MusicDatabaseSetupMixin:
                 [item_id] TEXT NOT NULL,
                 [name] TEXT NOT NULL,
                 [image] json,
+                [hidden_at] DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(user_id, media_type, provider, item_id));"""
         )
         await self.database.execute(

@@ -1828,7 +1828,7 @@ async def test_hidden_track_excluded_from_top_items(mass: MusicAssistant) -> Non
     assert {e.item.item_id for e in before} == {"1", "2"}
     assert {e.item.item_id for e in after} == {"2"}
     assert len(hidden_list) == 1
-    assert hidden_list[0].item_id == "1"
+    assert hidden_list[0].item.item_id == "1"
 
 
 async def test_show_track_restores_it_to_statistics(mass: MusicAssistant) -> None:

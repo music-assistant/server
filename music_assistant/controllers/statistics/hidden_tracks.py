@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+from mashumaro.mixins.orjson import DataClassORJSONMixin
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AuthenticationRequired
@@ -16,6 +19,14 @@ from music_assistant.controllers.statistics.base import _StatisticsBase
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.json import json_dumps, json_loads
+
+
+@dataclass(kw_only=True)
+class HiddenTrack(DataClassORJSONMixin):
+    """A hidden-tracks list entry."""
+
+    item: ItemMapping
+    hidden_at: str  # ISO 8601 datetime string from the database
 
 
 class HiddenTracksMixin(_StatisticsBase):
@@ -100,7 +111,7 @@ class HiddenTracksMixin(_StatisticsBase):
             )
 
     @api_command("statistics/list_hidden_tracks", required_scope=Scope.LIBRARY_READ)
-    async def list_hidden_tracks(self) -> list[ItemMapping]:
+    async def list_hidden_tracks(self) -> list[HiddenTrack]:
         """
         List the tracks the current user has hidden from their statistics.
 
@@ -118,22 +129,26 @@ class HiddenTracksMixin(_StatisticsBase):
             },
             limit=0,
         )
-        result: list[ItemMapping] = []
+        items: list[ItemMapping] = []
+        hidden_at_map: dict[tuple[str, str], str] = {}
         for row in rows:
             image = None
             if row["image"] and (image_dict := json_loads(row["image"])):
                 image = MediaItemImage.from_dict(image_dict)
-            result.append(
-                ItemMapping(
-                    item_id=row["item_id"],
-                    provider=row["provider"],
-                    media_type=MediaType.TRACK,
-                    name=row["name"],
-                    image=image,
-                )
+            mapping = ItemMapping(
+                item_id=row["item_id"],
+                provider=row["provider"],
+                media_type=MediaType.TRACK,
+                name=row["name"],
+                image=image,
             )
-        await self._refresh_item_references(result)
-        return result
+            items.append(mapping)
+            hidden_at_map[(row["provider"], row["item_id"])] = row.get("hidden_at") or ""
+        await self._refresh_item_references(items)
+        return [
+            HiddenTrack(item=mapping, hidden_at=hidden_at_map[(mapping.provider, mapping.item_id)])
+            for mapping in items
+        ]
 
     async def _resolve_track_identity(self, item_id: str, provider: str) -> tuple[str, str]:
         """
