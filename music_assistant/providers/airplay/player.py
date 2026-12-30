@@ -1586,20 +1586,26 @@ class AirPlayPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        provider = cast("AirPlayProvider", self.provider)
         self.cancel_group_rejoin()
         if session := self.session:
             # remove this player from the stream session if it is running
             for endpoint in self.session_endpoints:
                 await session.remove_client(endpoint, reason="player unloaded")
         self.stream = None
+        leader = provider.get_player(self.synced_to) if self.synced_to else None
+        if leader and leader.player and leader.player.active_group:
+            # the group player adds it again once it is back, unless its leader still lists it
+            members = [x for x in leader.group_members if x != self.protocol_id]
+            leader._attr_group_members = members if len(members) > 1 else []
+            leader.update_state()
         if (
             (membership := self.set_membership)
             and membership.position == 0
             and not self.mass.players.wants_protocol(self.protocol_id)
         ):
             # the user disabled the player of a set: its speakers are players of their own again
-            prov = cast("AirPlayProvider", self.provider)
-            self.mass.create_task(prov.release_set_speakers(membership.set_id))
+            self.mass.create_task(provider.release_set_speakers(membership.set_id))
 
     async def on_remove(self) -> None:
         """Handle logic when the protocol is removed for good."""

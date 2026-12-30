@@ -7,7 +7,7 @@ import base64
 import json
 import logging
 import os
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import TYPE_CHECKING, ClassVar, Final, cast
@@ -464,7 +464,7 @@ class AirPlayProvider(PlayerProvider):
             if _player := self.get_player(protocol_id):
                 # the player has become unavailable
                 self.logger.debug("Player offline: %s", _player.display_name)
-                await self._leave_group_playback(_player)
+                await self._hand_over_group(_player)
                 # Remove the Sendspin bridge first
                 await self._bridge_manager.remove_bridge(protocol_id)
                 await self.mass.players.unregister(protocol_id)
@@ -584,44 +584,35 @@ class AirPlayProvider(PlayerProvider):
         else:
             logging.getLogger("pyatv").setLevel(max(self.logger.level + 10, logging.INFO))
 
-    async def _leave_group_playback(self, protocol: AirPlayPlayer) -> None:
+    async def _hand_over_group(self, protocol: AirPlayPlayer) -> None:
         """
-        Take a player out of what its group player plays, which plays on without it.
-
-        It stays a member of the group player, which adds it again once it is back.
+        Let another member lead what a group player plays, when this player led it.
 
         :param protocol: The protocol of the player, whose device left the network.
         """
         players = self.mass.players
         player = protocol.player
-        if player is None or not (group_id := player.active_group):
+        if player is None or player.synced_to or not (group_id := player.active_group):
             return
-        leader = players.get_player(player.synced_to) if player.synced_to else player
         output = player.resolve_output_protocol()
-        if (
-            leader is None
-            or output is None
-            # it can play over another protocol of its device, or over a bridge on this one
-            or protocol.protocol_id not in (output.protocol_id, output.underlying_protocol_id)
+        # it can play over another protocol of its device, or over a bridge on this one
+        if output is None or protocol.protocol_id not in (
+            output.protocol_id,
+            output.underlying_protocol_id,
         ):
             return
-        async with AsyncExitStack() as locks:
-            # never waits: a command that holds one can itself wait for a speaker to show up
-            for player_id in (group_id, leader.player_id):
-                if not await locks.enter_async_context(players.get_player_lock_if_free(player_id)):
-                    return
+        # never waits: a command that holds one can itself wait for a speaker to show up
+        async with (
+            players.get_player_lock_if_free(group_id) as group_free,
+            players.get_player_lock_if_free(player.player_id) as player_free,
+        ):
+            if not (group_free and player_free):
+                return
             try:
-                if leader is player:
-                    await players.handle_session_leader_loss(player, output)
-                else:
-                    await players._handle_set_members(
-                        leader, player_ids_to_remove=[player.player_id]
-                    )
+                await players.handle_session_leader_loss(player, output)
             except Exception as err:  # noqa: BLE001 - the device is gone, whatever its group does
                 self.logger.warning(
-                    "Could not take %s out of the playback of its group: %s",
-                    protocol.display_name,
-                    err,
+                    "Could not hand over the group led by %s: %s", protocol.display_name, err
                 )
 
     async def _setup_player(  # noqa: PLR0915

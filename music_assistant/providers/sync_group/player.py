@@ -1015,7 +1015,7 @@ class SyncGroupPlayer(PlayerProtocol):
             self._take_joined_members(*changed_values[ATTR_GROUP_MEMBERS])
             self._note_left_members(*changed_values[ATTR_GROUP_MEMBERS])
         # A member can reconnect before we judge why it left the leader.
-        if not _is_online(member_player):
+        if self._dropped_off(member_player):
             self._left_member_ids.discard(member_player.player_id)
         self._away_member_ids = {
             x
@@ -2426,11 +2426,23 @@ class SyncGroupPlayer(PlayerProtocol):
             and player_id != leader.player_id
             and player_id in self._attr_group_members
             and (member := self.mass.players.get_player(player_id)) is not None
-            and _is_online(member)
+            and not self._dropped_off(member)
         }
         if left:
             self._left_member_ids |= left
             self._schedule_drop_left_members(leader)
+
+    def _dropped_off(self, member: Player) -> bool:
+        """Return whether a member, or its protocol of the live session, is off the network."""
+        if not _is_online(member):
+            return True
+        if (session := self._active_session_protocol()) is None:
+            return False
+        domain = session.provider.domain
+        return (
+            self._resolve_session_target(member, domain) is None
+            and member.get_output_protocol_by_domain(domain) is not None
+        )
 
     def _schedule_drop_left_members(self, leader: Player) -> None:
         """Debounce judging the members that left the sync leader."""
@@ -2466,7 +2478,7 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 continue
             member = self.mass.players.get_player(member_id)
-            if member is None or not _is_online(member):
+            if member is None or self._dropped_off(member):
                 # a member that dropped off the network stays in the group until it is back
                 continue
             if member.synced_to == current_leader.player_id:

@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 # past the first attempt of a lost player to join its group again
 AFTER_REJOIN = 8
+# while that attempt runs, which is when the goodbye of a device that restarted is acted on
+DURING_REJOIN = 5.1
 # past the moment a group that stopped playing gives up its members
 AFTER_IDLE_GRACE = 15
 
@@ -822,6 +824,83 @@ async def test_a_leader_that_left_the_network_plays_along_again_once_it_is_back(
 
 @pytest.mark.parametrize("dynamic", [True, False])
 @pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("leader", [True, False], ids=["leader", "member"])
+@pytest.mark.parametrize(
+    ("gone_after", "away"), [(0, 1), (1, AFTER_IDLE_GRACE), (DURING_REJOIN, AFTER_IDLE_GRACE)]
+)
+async def test_a_player_that_restarts_plays_along_again_once_it_is_back(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    gone_after: float,
+    away: int,
+    leader: bool,
+    native: bool,
+    dynamic: bool,
+) -> None:
+    """
+    A device that restarts loses its stream first, and is taken back once it is found again.
+
+    :param gone_after: How many seconds after that it is taken off the network.
+    :param away: For how many seconds it is off the network.
+    :param leader: Whether its player leads the group.
+    :param native: Whether its player stays online on another protocol of the device.
+    :param dynamic: Whether the members of the group can change.
+    """
+    # the group can try to take a leader back before it knows that its device is gone
+    scenario.expect_log("is not available")
+    scenario.expect_log("Cannot group Player A with Player B")
+    a, b, c = await _receivers(scenario, provider, native=native)
+    group = await _play_group(scenario, [a, b, c], dynamic=dynamic)
+    lost, *remaining = (a, b, c) if leader else (c, a, b)
+
+    with _out_of_reach(lost):
+        _cli(lost).end()
+        await scenario.advance(gone_after)
+        await _announce(scenario, provider, _record(lost), ServiceStateChange.Removed)
+        await scenario.advance(away)
+    assert _members(scenario, group) == sorted(_player_of(x).name for x in remaining)
+    back = await _announce(scenario, provider, _record(lost))
+    await scenario.advance(AFTER_REJOIN)
+
+    assert remaining[0].session is not None
+    assert set(remaining[0].session.sync_clients) == {back, *remaining}
+    assert _members(scenario, group) == ["Player A", "Player B", "Player C"]
+    assert _state(group) == PlaybackState.PLAYING
+    await _stop(scenario, group)
+
+
+@pytest.mark.parametrize("leader", [True, False], ids=["leader", "member"])
+async def test_a_player_that_was_away_when_its_group_stopped_stays_idle(
+    scenario: Scenario, provider: AirPlayProvider, leader: bool
+) -> None:
+    """
+    A player that is back after its group ended is left out of what a member plays alone.
+
+    :param leader: Whether the player led the group.
+    """
+    a, b, c = await _receivers(scenario, provider)
+    group = await _play_group(scenario, [a, b, c])
+    lost, other = (a, b) if leader else (c, a)
+
+    with _out_of_reach(lost):
+        _cli(lost).end()
+        await scenario.advance(DURING_REJOIN)
+        await _announce(scenario, provider, _record(lost), ServiceStateChange.Removed)
+        await _stop(scenario, group)
+    back = await _announce(scenario, provider, _record(lost))
+    await scenario.play(_player_of(other).player_id)
+    await scenario.advance(AFTER_REJOIN)
+
+    assert other.session is not None
+    assert other.session.sync_clients == [other]
+    assert back is not None
+    assert back.playback_state == PlaybackState.IDLE
+    await scenario.command(scenario.mass.players.cmd_stop(_player_of(other).player_id))
+    await scenario.idle()
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize("native", [False, True])
 async def test_a_paused_group_whose_leader_left_the_network_plays_on_all_its_members_later(
     scenario: Scenario, provider: AirPlayProvider, native: bool, dynamic: bool
 ) -> None:
@@ -923,10 +1002,10 @@ async def test_a_group_that_plays_over_another_protocol_keeps_a_member_whose_rec
     await _stop(scenario, group)
 
 
-async def test_a_device_that_left_the_network_does_not_wait_for_a_command_on_its_group(
+async def test_a_member_that_left_the_network_during_a_command_on_its_group_is_taken_back(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:
-    """A command can wait for a device to show up, which waits for the one that left before it."""
+    """A command can wait for a device to show up, so one that leaves never waits for a command."""
     a, b = await _receivers(scenario, provider, "AB")
     group = await _play_group(scenario, [a, b])
     done = asyncio.Event()
@@ -943,22 +1022,55 @@ async def test_a_device_that_left_the_network_does_not_wait_for_a_command_on_its
     assert scenario.wall_time() == since
     done.set()
     await command
+    await scenario.advance(AFTER_IDLE_GRACE)
+    assert a.group_members == []
+    back = await _announce(scenario, provider, _record(b))
+    await scenario.advance(AFTER_REJOIN)
+    assert a.session is not None
+    assert set(a.session.sync_clients) == {a, back}
+    assert _members(scenario, group) == ["Player A", "Player B"]
     await _stop(scenario, group)
 
 
-async def test_a_device_that_left_the_network_goes_when_its_group_can_not_play_on(
+async def test_a_leader_that_left_the_network_goes_when_its_group_can_not_play_on(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:
-    """A device that is gone is no longer known, also when its group fails to let it go."""
+    """A device that is gone is no longer known, also when its group fails to go on without it."""
     a, b = await _receivers(scenario, provider, "AB")
     group = await _play_group(scenario, [a, b])
-    scenario.expect_log("Could not take Player B out of the playback of its group")
+    scenario.expect_log("Could not hand over the group led by Player A")
 
-    with patch.object(a, "set_members", AsyncMock(side_effect=RuntimeError)):
-        gone = await _announce(scenario, provider, _record(b), ServiceStateChange.Removed)
+    with patch.object(
+        scenario.mass.players, "handle_session_leader_loss", AsyncMock(side_effect=RuntimeError)
+    ):
+        gone = await _announce(scenario, provider, _record(a), ServiceStateChange.Removed)
 
     assert gone is None
     await _stop(scenario, group)
+
+
+async def test_a_player_of_an_ad_hoc_group_that_left_the_network_is_part_of_the_next_play(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """Players the user synced by hand stay together, so the leader keeps one that is away."""
+    a, b = await _receivers(scenario, provider, "AB")
+    leader = _player_of(a)
+    await scenario.mass.players.cmd_group(_player_of(b).player_id, leader.player_id)
+    await scenario.settle()
+    await scenario.play(leader.player_id)
+    await scenario.idle()
+
+    await _announce(scenario, provider, _record(b), ServiceStateChange.Removed)
+    await scenario.advance(AFTER_IDLE_GRACE)
+    back = await _announce(scenario, provider, _record(b))
+    await scenario.advance(AFTER_REJOIN)
+    await _play_again(scenario, leader)
+
+    assert a.session is not None
+    assert set(a.session.sync_clients) == {a, back}
+    assert _members(scenario, leader) == ["Player A", "Player B"]
+    await scenario.command(scenario.mass.players.cmd_stop(leader.player_id))
+    await scenario.idle()
 
 
 async def test_an_ad_hoc_group_moves_its_queue_to_a_member(

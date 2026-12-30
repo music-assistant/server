@@ -594,10 +594,12 @@ already, and a restart that fails leaves the player idle. Neither happens for a 
 cleanly or was superseded, nor after another sender or source took the receiver over
 (`[STATUS] receiver_closed`, `device-prevent-playback`).
 
-A device that leaves the network while a group player plays on it is first taken out of what that
-plays, also when it plays through its Sendspin bridge: its leader lets it go, and a leader hands its
-group over in the same way as above. It gets no re-join of its own: a sync group adds it again once
-the device is back.
+A device that leaves the network loses its re-join, also one that runs: its goodbye only counts once
+it stayed away for a few seconds, which for a device that restarts is about when the first attempt
+starts. A sync group adds it again once it is back. So while a group player plays on it, a player
+that is detached takes itself out of the group of its leader, and one that leads first hands over
+what the group plays in the same way as above, also when it plays through its Sendspin bridge.
+Players synced by hand stay together instead.
 
 ## DACP (Digital Audio Control Protocol)
 
