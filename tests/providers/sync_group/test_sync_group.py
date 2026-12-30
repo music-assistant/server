@@ -3813,7 +3813,8 @@ class TestIdleGraceOnFailedStart:
         mass = _make_mock_mass()
         mass.create_task = MagicMock()
         sgp = _make_sync_group(mass)
-        _make_member(mass, "leader", playback_state=PlaybackState.PLAYING)
+        leader = _make_member(mass, "leader", playback_state=PlaybackState.PLAYING)
+        _protocol(leader, "sonos")._attr_playback_state = PlaybackState.PLAYING
         sgp._attr_group_members = ["leader"]
 
         with patch.object(sgp, "update_state"):
