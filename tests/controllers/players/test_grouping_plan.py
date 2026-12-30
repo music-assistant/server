@@ -824,6 +824,15 @@ def test_a_group_that_forms_joins_one_protocol_whatever_the_order(
         assert _joined(world, order) == expected, order
 
 
+@pytest.mark.parametrize("order", [("k", "x"), ("x", "k")])
+def test_a_group_forms_alike_on_a_leader_that_kept_its_last_output(order: tuple[str, ...]) -> None:
+    """A leader that played on Sendspin by itself until its queue ended still forms the group."""
+    world = _World()
+    _forming(world, {"k": DUAL, "x": ("airplay",)})
+    world.players["s"] = replace(world.players["s"], active_output="sendspin_s")
+    assert _joined(world, order) == [("airplay_s", ["airplay_k", "airplay_x"])]
+
+
 @pytest.mark.parametrize("order", [("k", "o"), ("o", "k")])
 def test_a_leaders_preferred_output_a_member_lacks_does_not_split_the_group(
     order: tuple[str, str],

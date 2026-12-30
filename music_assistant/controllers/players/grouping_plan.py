@@ -997,7 +997,8 @@ class GroupRules:
         supports_native = (
             parent_own is not None and PlayerFeature.SET_MEMBERS in parent_own.features
         )
-        if protocol is None and (
+        # a leader keeps the output it played on by itself until it is stopped: it still forms
+        if (protocol is None or self.holds_idle_output(parent)) and (
             forming := self._translate_forming(parent, player_ids, supports_native)
         ):
             return forming
