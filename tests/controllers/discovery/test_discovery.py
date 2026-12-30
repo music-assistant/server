@@ -37,7 +37,6 @@ from zeroconf.const import (
 )
 
 from music_assistant.constants import CONF_SERVER_ID, VERBOSE_LOG_LEVEL
-from music_assistant.controllers.discovery.controller import UPNP_DISCOVERY_BROADCAST_TARGET
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     user_auth_context,
@@ -189,12 +188,10 @@ async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> 
     """Every player network is searched, one that fails included, and a device is reported once."""
     provider = StubUpnpProvider()
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
-    searches: list[tuple[Any, Any]] = []
+    searches: list[Any] = []
 
-    async def fake_async_search(
-        callback: Any, search_target: str, source: Any = None, target: Any = None
-    ) -> None:
-        searches.append((source, target))
+    async def fake_async_search(callback: Any, search_target: str, source: Any) -> None:
+        searches.append(source)
         if source == ("192.168.1.10", 0):
             raise OSError("network is down")
         await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp", "_host": "10.0.0.9"})
@@ -202,7 +199,6 @@ async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> 
     source_ips = ["192.168.1.10", "10.0.0.5", "10.8.0.5"]
     with (
         patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=source_ips)),
-        patch.object(mass.discovery.config, "get_value", return_value=True),
         patch(
             "music_assistant.controllers.discovery.controller.async_upnp_search",
             new=AsyncMock(side_effect=fake_async_search),
@@ -212,11 +208,7 @@ async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> 
     mass._providers.pop(provider.instance_id, None)
     mass.discovery.on_provider_unload(provider.instance_id)
 
-    assert searches == [
-        ((source_ip, 0), target)
-        for target in (None, UPNP_DISCOVERY_BROADCAST_TARGET)
-        for source_ip in source_ips
-    ]
+    assert searches == [(source_ip, 0) for source_ip in source_ips]
     provider.on_upnp_service_discovered.assert_awaited_once()
 
 

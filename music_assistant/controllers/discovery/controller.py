@@ -10,11 +10,9 @@ import os
 import re
 from collections import defaultdict
 from fnmatch import fnmatchcase
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any, Final
 
-from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, EventType
+from music_assistant_models.enums import EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
     DNSIncoming,
@@ -54,7 +52,7 @@ from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
     from async_upnp_client.utils import CaseInsensitiveDict
-    from music_assistant_models.config_entries import CoreConfig
+    from music_assistant_models.config_entries import ConfigEntry, CoreConfig
     from music_assistant_models.event import MassEvent
     from music_assistant_models.provider import ProviderManifest
 
@@ -64,9 +62,7 @@ if TYPE_CHECKING:
 # Cache keys are lowercased, so the hex is matched in lowercase.
 RAOP_MAC_PREFIX = re.compile(r"^[0-9a-f]{12}@")
 
-CONF_UPNP_NETWORK_SCAN = "upnp_network_scan"
 UPNP_DISCOVERY_INTERVAL = 300
-UPNP_DISCOVERY_BROADCAST_TARGET = (str(IPv4Address("255.255.255.255")), 1900)
 UPNP_DISCOVERY_TASK_ID = "discovery_upnp_cycle"
 UPNP_DISCOVERY_TIMER_ID = "discovery_upnp_timer"
 
@@ -156,15 +152,7 @@ class DiscoveryController(CoreController):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return config entries for the discovery controller."""
-        return (
-            CONF_ENTRY_ZEROCONF_INTERFACES,
-            ConfigEntry(
-                key=CONF_UPNP_NETWORK_SCAN,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-                requires_reload=False,
-            ),
-        )
+        return (CONF_ENTRY_ZEROCONF_INTERFACES,)
 
     async def close(self) -> None:
         """Handle logic on server stop."""
@@ -588,8 +576,7 @@ class DiscoveryController(CoreController):
 
     def _schedule_periodic_upnp_discovery(self) -> None:
         """Ensure the periodic SSDP discovery cycle matches active subscriptions."""
-        subscriptions, _ = self._get_upnp_subscriptions()
-        if not subscriptions:
+        if not self._get_upnp_subscriptions():
             self.mass.cancel_timer(UPNP_DISCOVERY_TIMER_ID)
             self.mass.cancel_task(UPNP_DISCOVERY_TASK_ID)
             return
@@ -606,34 +593,27 @@ class DiscoveryController(CoreController):
             task_id=UPNP_DISCOVERY_TIMER_ID,
         )
 
-    def _get_upnp_subscriptions(
-        self,
-    ) -> tuple[dict[str, list[ProviderInstanceType]], set[str]]:
+    def _get_upnp_subscriptions(self) -> dict[str, list[ProviderInstanceType]]:
         """Return active SSDP subscriptions keyed by search target."""
         subscriptions: dict[str, list[ProviderInstanceType]] = defaultdict(list)
-        broadcast_targets: set[str] = set()
-        allow_network_scan = bool(self.config.get_value(CONF_UPNP_NETWORK_SCAN))
         for provider in list(self.mass.providers):
             if not provider.available or not provider.manifest.upnp_discovery:
                 continue
             for search_target in provider.manifest.upnp_discovery:
                 subscriptions[search_target].append(provider)
-                if allow_network_scan:
-                    broadcast_targets.add(search_target)
-        return subscriptions, broadcast_targets
+        return subscriptions
 
     async def _run_upnp_discovery_cycle(self, search_targets: set[str] | None = None) -> None:
         """Run one SSDP discovery cycle for all active subscriptions."""
         try:
             async with self._upnp_run_lock:
-                subscriptions, broadcast_targets = self._get_upnp_subscriptions()
+                subscriptions = self._get_upnp_subscriptions()
                 if search_targets is not None:
                     subscriptions = {
                         search_target: providers
                         for search_target, providers in subscriptions.items()
                         if search_target in search_targets
                     }
-                    broadcast_targets.intersection_update(search_targets)
                 if not subscriptions:
                     return
 
@@ -641,18 +621,12 @@ class DiscoveryController(CoreController):
                 source_ips: list[str | None] = [*await self.mass.streams.get_source_ips()] or [None]
                 for search_target, providers in subscriptions.items():
                     seen_results: set[tuple[str | None, str | None, str | None]] = set()
-                    targets: list[tuple[str, int] | None] = [None]
-                    if search_target in broadcast_targets:
-                        targets.append(UPNP_DISCOVERY_BROADCAST_TARGET)
-                    for target in targets:
-                        await asyncio.gather(
-                            *(
-                                self._run_upnp_search(
-                                    search_target, providers, seen_results, source_ip, target
-                                )
-                                for source_ip in source_ips
-                            )
+                    await asyncio.gather(
+                        *(
+                            self._run_upnp_search(search_target, providers, seen_results, source_ip)
+                            for source_ip in source_ips
                         )
+                    )
         finally:
             self._schedule_periodic_upnp_discovery()
 
@@ -662,7 +636,6 @@ class DiscoveryController(CoreController):
         providers: list[ProviderInstanceType],
         seen_results: set[tuple[str | None, str | None, str | None]],
         source_ip: str | None,
-        target: tuple[str, int] | None,
     ) -> None:
         """
         Run one SSDP search and dispatch matching responses to subscribed providers.
@@ -671,7 +644,6 @@ class DiscoveryController(CoreController):
         :param providers: The providers to hand the responses to.
         :param seen_results: The responses handed over already, which this search adds to.
         :param source_ip: Address of this host on the network to search, None to let the OS pick.
-        :param target: Address to send the search to, None for the SSDP multicast group.
         """
 
         async def on_response(discovery_info: CaseInsensitiveDict) -> None:
@@ -693,14 +665,12 @@ class DiscoveryController(CoreController):
                 on_response,
                 search_target=search_target,
                 source=(source_ip, 0) if source_ip else None,
-                target=target,
             )
         except OSError as err:
             self.logger.warning(
-                "UPnP discovery for %s failed%s%s: %s",
+                "UPnP discovery for %s failed%s: %s",
                 search_target,
                 f" from {source_ip}" if source_ip else "",
-                f" via {target[0]}" if target else "",
                 err,
             )
 

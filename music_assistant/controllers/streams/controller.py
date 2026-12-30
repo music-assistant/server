@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from functools import partial, wraps
-from ipaddress import ip_address
+from ipaddress import IPv4Network, IPv6Network, ip_address
 from math import ceil
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
@@ -191,9 +191,9 @@ from music_assistant.helpers.throttle_retry import (
 from music_assistant.helpers.util import (
     format_ip_for_url,
     get_ip_addresses,
+    get_local_network,
     get_publish_ip_candidates,
     get_source_ip_for_target,
-    is_on_local_subnet,
     sanitize_http_header_value,
 )
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
@@ -404,17 +404,19 @@ class StreamsController(CoreController):
         multicast sender. There is one address per network, so a device on it is not reached
         twice, and only one when the user configured a bind IP.
 
-        Returns an empty list when no IPv4 address can be pinned (an IPv6 bind IP), which the
-        caller must read as "let the routing table decide".
+        Returns an empty list when there is no IPv4 address to pin (an IPv6 bind IP, or a host
+        without a network), which the caller must read as "let the routing table decide".
         """
         if self._bind_ip and self._bind_ip not in WILDCARD_BIND_IPS:
             return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
-        source_ips: list[str] = []
+        # a host can be on one network twice, e.g. over both ethernet and wifi: the candidates
+        # are ranked, so the first address of a network is the best one
+        ip_per_network: dict[IPv4Network | IPv6Network, str] = {}
         for ip in await get_publish_ip_candidates():
-            # a host can be on one network twice, e.g. over both ethernet and wifi
-            if not any([await is_on_local_subnet(other, ip) for other in source_ips]):
-                source_ips.append(ip)
-        return source_ips
+            network = await get_local_network(ip)
+            if network is not None and not network.is_loopback:
+                ip_per_network.setdefault(network, ip)
+        return list(ip_per_network.values())
 
     def get_publish_ip(self, target_ip: str) -> str | None:
         """
