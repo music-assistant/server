@@ -1952,11 +1952,14 @@ Living Room is a receiver with an AirPlay receiver and a Sendspin bridge on it, 
 the bridge as its output. Kitchen and Office are Sonos speakers with the same two, which can not
 group with Living Room on their own protocol. Downstairs, led by Living Room, plays them all over
 Living Room's Sendspin bridge, as it does when one of the Sonos speakers leads. Without that
-preference it plays over AirPlay, the first output by protocol priority.
+preference it plays over AirPlay, the first output by protocol priority. When Office has no bridge
+and is added after Kitchen joined over the bridge, the group moves to AirPlay and Kitchen follows.
 
 - End-to-end: **possible with** a receiver and two Sonos speakers, each with an AirPlay receiver
   and a Sendspin bridge.
-- Proven by: `test_grouping.py::test_a_sync_group_plays_over_the_output_its_leader_prefers`
+- Proven by:
+  - `test_grouping.py::test_a_sync_group_plays_over_the_output_its_leader_prefers`
+  - `test_grouping.py::test_a_group_on_its_leaders_preferred_output_moves_along_for_a_speaker_without_it`
 
 ### GROUP-114 · What players would group on is known without grouping them
 
