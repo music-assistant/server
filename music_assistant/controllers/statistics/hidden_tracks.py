@@ -58,6 +58,7 @@ class HiddenTracksMixin(_StatisticsBase):
         # Resolve to library id when available so the hidden entry covers all provider plays.
         resolved_provider, resolved_item_id = await self._resolve_track_identity(item_id, provider)
 
+        image_json = json_dumps(image.to_dict()) if image else None
         await self.mass.music.database.insert_or_replace(
             DB_TABLE_STATISTICS_HIDDEN_TRACKS,
             {
@@ -66,9 +67,30 @@ class HiddenTracksMixin(_StatisticsBase):
                 "provider": resolved_provider,
                 "item_id": resolved_item_id,
                 "name": name,
-                "image": json_dumps(image.to_dict()) if image else None,
+                "image": image_json,
             },
         )
+        # Also store a service-identity entry for every provider mapping so plays remain
+        # filtered even after the library item is deleted (which removes the mappings).
+        if resolved_provider == "library":
+            rows = await self.mass.music.database.get_rows_from_query(
+                f"SELECT provider_instance, provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "WHERE media_type = :media_type AND item_id = CAST(:library_id AS INTEGER)",
+                {"media_type": MediaType.TRACK.value, "library_id": resolved_item_id},
+                limit=0,
+            )
+            for row in rows:
+                await self.mass.music.database.insert_or_replace(
+                    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+                    {
+                        "user_id": current_user.user_id,
+                        "media_type": MediaType.TRACK.value,
+                        "provider": row["provider_instance"],
+                        "item_id": row["provider_item_id"],
+                        "name": name,
+                        "image": image_json,
+                    },
+                )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
 
     @api_command("statistics/show_track", required_scope=Scope.LIBRARY_WRITE)
