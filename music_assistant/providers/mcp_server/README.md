@@ -82,7 +82,7 @@ have a public address, which is checked for the address that is connected to. Re
 followed, and time and size are limited.
 
 Apps are public clients. PKCE ties a code to the app that asked for it, and what a document says
-about keys or secrets plays no part.
+or a token request says about keys or secrets plays no part.
 
 A redirect address uses https, or http on a loopback address. It has to be in the document exactly
 as it is in the request. Only the port of a loopback address may differ, as an app listens on any
@@ -93,8 +93,9 @@ free one. The token request compares with the address of the sign-in, port inclu
 A long-lived token (1 year, no refresh) with the name of the app. It holds the resource as a signed
 claim, which `/mcp` names when it checks a token; see Authorization in the
 [webserver README](../../controllers/webserver/README.md#authorization). It is in the list of
-tokens in the profile of the user, who ends the access by removing it. It also stops working when
-the External URL changes, as the resource is another one then.
+tokens in the profile of the user, who ends the access by removing it. It works on `/mcp` over
+every address of the server. When the External URL changes the resource is another one, so the
+token stops working. It stays in the list until the user removes it or it expires.
 
 There is one scope, `mcp`. It is what an app gets, whatever it asks for.
 

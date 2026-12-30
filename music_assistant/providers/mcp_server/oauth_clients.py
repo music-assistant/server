@@ -91,7 +91,7 @@ def is_valid_client_id(client_id: str) -> bool:
     if any(unquote(segment) in (".", "..") for segment in url.path.split("/")):
         return False
     try:
-        # an address is never looked up, so it would not be checked when connecting
+        # a host name is required, as the check of the address is made on the result of its lookup
         ip_address(url.hostname or "")
     except ValueError:
         return True
@@ -180,25 +180,30 @@ async def _read_document(url: str) -> bytes:
     """
     # a session of its own: no cookies, no proxy or credentials from the environment, and only
     # connections to public addresses
-    connector = TCPConnector(resolver=_PublicResolver(), ssl=ssl_util.client_context())
-    async with (
-        ClientSession(
-            connector=connector,
-            cookie_jar=DummyCookieJar(),
-            timeout=ClientTimeout(total=DOCUMENT_TIMEOUT),
-            headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-            auto_decompress=False,
-        ) as session,
-        session.get(URL(url, encoded=True), allow_redirects=False) as response,
-    ):
-        if response.status != 200:
-            raise InvalidDataError("The document that describes the app could not be read")
-        body = bytearray()
-        async for chunk in response.content.iter_any():
-            body += chunk
-            if len(body) > MAX_DOCUMENT_SIZE:
-                raise InvalidDataError("The document that describes the app is too large")
-        return bytes(body)
+    resolver = _PublicResolver()
+    try:
+        connector = TCPConnector(resolver=resolver, ssl=ssl_util.client_context())
+        async with (
+            ClientSession(
+                connector=connector,
+                cookie_jar=DummyCookieJar(),
+                timeout=ClientTimeout(total=DOCUMENT_TIMEOUT),
+                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                auto_decompress=False,
+            ) as session,
+            session.get(URL(url, encoded=True), allow_redirects=False) as response,
+        ):
+            if response.status != 200:
+                raise InvalidDataError("The document that describes the app could not be read")
+            body = bytearray()
+            async for chunk in response.content.iter_any():
+                body += chunk
+                if len(body) > MAX_DOCUMENT_SIZE:
+                    raise InvalidDataError("The document that describes the app is too large")
+            return bytes(body)
+    finally:
+        # the connector leaves a resolver it was given open
+        await resolver.close()
 
 
 def _is_public_address(address: str) -> bool:

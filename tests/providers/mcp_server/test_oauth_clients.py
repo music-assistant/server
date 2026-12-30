@@ -74,9 +74,11 @@ class DocumentHost:
 
     def __init__(self) -> None:
         """Initialize the host with a valid document."""
-        self.response = web.Response(body=json_dumps(DOCUMENT))
+        self.response = web.json_response(DOCUMENT)
         self.requests: list[web.Request] = []
         self.delay = 0.0
+        # what closes the resolver of the server
+        self.close_resolver = AsyncMock()
 
     async def handle(self, request: web.Request) -> web.Response:
         """
@@ -100,6 +102,7 @@ async def document_host() -> AsyncGenerator[DocumentHost]:
         lookup = AsyncMock(return_value=[_address("127.0.0.1", server.port or 0)])
         with (
             patch.object(DefaultResolver, "resolve", lookup),
+            patch.object(DefaultResolver, "close", host.close_resolver),
             patch.object(oauth_clients, "_is_public_address", return_value=True),
             patch.object(
                 oauth_clients,
@@ -297,14 +300,22 @@ async def test_a_document_is_read_from_its_own_address(document_host: DocumentHo
     assert request.path_qs == "/oauth/client.json"
     assert request.headers["Host"].partition(":")[0] == "app.example.com"
     assert not request.headers.keys() & {"Cookie", "Authorization", "Referer"}
+    document_host.close_resolver.assert_awaited_once_with()
+
+
+async def test_a_document_is_known_by_its_content(document_host: DocumentHost) -> None:
+    """A host may label the JSON as plain text."""
+    document_host.response = web.Response(text=json_dumps(DOCUMENT), content_type="text/plain")
+
+    assert (await fetch_client(CLIENT_ID)).name == "Example app"
 
 
 @pytest.mark.parametrize(
     "response",
     [
-        web.Response(status=404, body=json_dumps(DOCUMENT)),
-        web.Response(status=302, headers={"Location": "/other"}, body=json_dumps(DOCUMENT)),
-        web.Response(body=json_dumps({**DOCUMENT, "x": "x" * MAX_DOCUMENT_SIZE})),
+        web.json_response(DOCUMENT, status=404),
+        web.json_response(DOCUMENT, status=302, headers={"Location": "/other"}),
+        web.json_response({**DOCUMENT, "x": "x" * MAX_DOCUMENT_SIZE}),
     ],
     ids=["not_found", "redirect", "too_large"],
 )
@@ -322,6 +333,7 @@ async def test_an_answer_that_is_not_the_document_is_refused(
         await fetch_client(CLIENT_ID)
 
     assert len(document_host.requests) == 1
+    document_host.close_resolver.assert_awaited_once_with()
 
 
 async def test_a_host_that_does_not_answer_is_given_up_on(document_host: DocumentHost) -> None:
@@ -333,6 +345,8 @@ async def test_a_host_that_does_not_answer_is_given_up_on(document_host: Documen
         pytest.raises(InvalidDataError, match="could not be read"),
     ):
         await fetch_client(CLIENT_ID)
+
+    document_host.close_resolver.assert_awaited_once_with()
 
 
 @pytest.mark.parametrize(

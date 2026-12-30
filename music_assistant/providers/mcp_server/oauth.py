@@ -81,6 +81,7 @@ AUTHORIZE_PARAMETERS: Final = (
     "code_challenge",
     "code_challenge_method",
     "state",
+    "scope",
     "resource",
 )
 TOKEN_PARAMETERS: Final = (
@@ -339,13 +340,6 @@ class OAuthServer:
         """
         if not (issuer := get_request_issuer(self.mass, request)):
             return web.Response(status=404)
-        if "Authorization" in request.headers:
-            # apps are public clients, which have nothing to prove who they are with
-            return _json_response(
-                {"error": "invalid_client", "error_description": "Send only the client_id"},
-                status=401,
-                headers={"WWW-Authenticate": 'Basic realm="Music Assistant"'},
-            )
         form = await _read_form(request)
         try:
             params = _read_parameters(form, TOKEN_PARAMETERS)
@@ -435,6 +429,21 @@ class OAuthServer:
         return grant, user
 
 
+def get_challenge(mass: MusicAssistant, request: web.Request) -> str:
+    """
+    Return the WWW-Authenticate header for a request to the MCP endpoint that is not signed in.
+
+    :param mass: The Music Assistant instance.
+    :param request: The request.
+    """
+    challenge = 'Bearer realm="Music Assistant"'
+    if not (issuer := get_request_issuer(mass, request)):
+        return challenge
+    if request.headers.get("Authorization", "").lower().startswith("bearer "):
+        challenge += ', error="invalid_token"'
+    return f'{challenge}, resource_metadata="{issuer}{RESOURCE_METADATA_PATH}"'
+
+
 class _Expiring(Protocol):
     """Something that is of use until a moment on the monotonic clock."""
 
@@ -488,27 +497,12 @@ class _ExpiringStore[EntryT: _Expiring]:
         return entry
 
 
-def get_challenge(mass: MusicAssistant, request: web.Request) -> str:
-    """
-    Return the WWW-Authenticate header for a request to the MCP endpoint that is not signed in.
-
-    :param mass: The Music Assistant instance.
-    :param request: The request.
-    """
-    challenge = 'Bearer realm="Music Assistant"'
-    if not (issuer := get_request_issuer(mass, request)):
-        return challenge
-    if request.headers.get("Authorization", "").lower().startswith("bearer "):
-        challenge += ', error="invalid_token"'
-    return f'{challenge}, resource_metadata="{issuer}{RESOURCE_METADATA_PATH}"'
-
-
 def _read_parameters(source: MultiMapping[Any], names: tuple[str, ...]) -> dict[str, str]:
     """
     Return the parameters of a request that have a value.
 
     :param source: The query or form of the request.
-    :param names: The names of the parameters that are used.
+    :param names: The names of the parameters to read, which may each be given once.
     :raises OAuthError: If a parameter is given more than once.
     """
     params: dict[str, str] = {}
@@ -680,21 +674,18 @@ async def _error_page(
     )
 
 
-def _json_response(
-    data: dict[str, Any], status: int = 200, headers: dict[str, str] | None = None
-) -> web.Response:
+def _json_response(data: dict[str, Any], status: int = 200) -> web.Response:
     """
     Return a JSON response that is not kept by a cache.
 
     :param data: The data.
     :param status: The HTTP status.
-    :param headers: More headers, if any.
     """
     return web.Response(
         status=status,
         text=json_dumps(data),
         content_type="application/json",
-        headers={"Cache-Control": "no-store", "Pragma": "no-cache", **(headers or {})},
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
 
 

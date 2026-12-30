@@ -459,14 +459,15 @@ async def test_a_request_that_can_not_be_used_stays_on_the_server(
     assert _links(answer) == ["/"]
 
 
-@pytest.mark.parametrize("name", list(AUTHORIZE))
+@pytest.mark.parametrize("name", [*AUTHORIZE, "scope"])
 async def test_a_parameter_is_given_once(browser: Browser, name: str) -> None:
     """
     A repeated parameter is refused, also with the same value.
 
     :param name: The name of the parameter.
     """
-    query = urlencode([*AUTHORIZE.items(), (name, AUTHORIZE[name])])
+    params = {**AUTHORIZE, "scope": "mcp"}
+    query = urlencode([*params.items(), (name, params[name])])
 
     answer = await browser.get(f"/oauth/authorize?{query}")
 
@@ -497,8 +498,8 @@ async def test_the_page_says_who_gets_what(browser: Browser, fetch_client: Async
     page = await browser.open_consent_page()
 
     text = _text(page)
-    assert 'An app that calls itself <b>"App"</b> {USERNAME} and is published by' in text
-    assert "is published by app.example.com asks for access" in text
+    assert 'An app that calls itself <b>"App"</b> {USERNAME} asks for access.' in text
+    assert "Its description is published at app.example.com. It gets its answer at:" in text
     assert "It gets its answer at: https://app.example.com It can use" in text
     assert "the tools of the MCP server as your user alice" in text
     assert "for 1 year" in text
@@ -782,16 +783,25 @@ async def test_the_token_request_is_a_form(browser: Browser) -> None:
     ] * 2
 
 
-async def test_an_app_does_not_prove_who_it_is(browser: Browser) -> None:
-    """An app that signs in with a secret is told that this is not supported."""
-    code = await browser.get_code()
+@pytest.mark.parametrize("header", ["Basic eDp5", "Bearer x"])
+async def test_an_app_does_not_prove_who_it_is(browser: Browser, header: str) -> None:
+    """
+    A request with something to prove it is handled as one without.
 
-    refused = await browser.post("/oauth/token", {"code": code}, Authorization="Basic eDp5")
+    :param header: The Authorization header of the token request.
+    """
+    form = {
+        "grant_type": "authorization_code",
+        "code": await browser.get_code(),
+        "client_id": CLIENT_ID,
+        "client_secret": "y",
+        "code_verifier": VERIFIER,
+    }
 
-    assert refused.status == 401
-    assert refused.json["error"] == "invalid_client"
-    assert refused.headers["WWW-Authenticate"].startswith("Basic ")
-    assert (await browser.exchange(code)).status == 200
+    exchanged = await browser.post("/oauth/token", form, Authorization=header)
+
+    assert exchanged.status == 200
+    assert (await browser.list_tools(exchanged.json["access_token"])).status == 200
 
 
 @pytest.mark.parametrize("change", [{"enabled": 0}, {"role": "guest"}, None])
@@ -819,10 +829,12 @@ async def test_the_user_is_looked_at_again_for_the_token(
 async def test_the_external_url_changes_during_a_sign_in(
     browser: Browser, external_url: PropertyMock
 ) -> None:
-    """What was started at the old address ends there."""
+    """What was started at the old address ends there, also a token that worked on the LAN."""
     page = await browser.open_consent_page()
     code = await browser.get_code()
     token = (await browser.exchange(await browser.get_code())).json["access_token"]
+    browser.host = "192.168.1.50:8095"
+    assert (await browser.list_tools(token)).status == 200
     browser.host = "new.example.com"
     external_url.return_value = "https://new.example.com"
 
@@ -922,6 +934,25 @@ async def test_the_routes_go_with_the_provider(mass: MusicAssistant, browser: Br
 
     assert (await browser.get("/.well-known/oauth-authorization-server")).status == 404
     assert (await browser.authorize()).status == 404
+
+
+async def test_a_reload_of_the_provider_ends_what_is_open(
+    mass: MusicAssistant, browser: Browser
+) -> None:
+    """Nothing of a sign-in is kept, and the next one completes."""
+    page = await browser.open_consent_page()
+    code = await browser.get_code()
+    provider = mass.get_provider("mcp_server")
+    assert provider is not None
+
+    await mass.unload_provider(provider.instance_id)
+    await mass.load_provider(provider.instance_id)
+
+    assert mass.get_provider("mcp_server") not in (None, provider)
+    assert (await browser.decide(page)).status == 400
+    assert (await browser.exchange(code)).json["error"] == "invalid_grant"
+    token = (await browser.exchange(await browser.get_code())).json["access_token"]
+    assert (await browser.list_tools(token)).status == 200
 
 
 async def _create_user(mass: MusicAssistant, username: str, role: UserRole) -> User:
