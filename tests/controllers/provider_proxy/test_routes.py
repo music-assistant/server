@@ -127,15 +127,15 @@ WIKIDATA_LOOKUP = {
     "sitefilter": "enwiki|nowiki",
     "format": "json",
 }
-# the cookies Wikimedia sets on an answer of en.wikipedia.org, with shortened values
+# the cookies Wikimedia sets on an answer of en.wikipedia.org, with shortened values and
+# relative lifetimes, so that no cookie is ever expired when the test runs
 WIKIPEDIA_COOKIES = [
-    "WMF-Last-Access=30-Dec-2026;Path=/;HttpOnly;secure;Expires=Sun, 31 Jan 2027 12:00:00 GMT",
+    "WMF-Last-Access=30-Dec-2026;Path=/;HttpOnly;secure;Max-Age=2764800",
     "WMF-Last-Access-Global=30-Dec-2026;Path=/;Domain=.wikipedia.org;HttpOnly;secure;"
-    "Expires=Sun, 31 Jan 2027 12:00:00 GMT",
+    "Max-Age=2764800",
     "GeoIP=XX:YY:Town:0.00:0.00:v4; Path=/; secure; Domain=.wikipedia.org",
     "NetworkProbeLimit=0.001;Path=/;Secure;SameSite=None;Max-Age=3600",
-    "WMF-Uniq=a1;Domain=.wikipedia.org;Path=/;HttpOnly;secure;SameSite=None;"
-    "Expires=Thu, 30 Dec 2027 00:00:00 GMT",
+    "WMF-Uniq=a1;Domain=.wikipedia.org;Path=/;HttpOnly;secure;SameSite=None;Max-Age=31536000",
 ]
 
 
