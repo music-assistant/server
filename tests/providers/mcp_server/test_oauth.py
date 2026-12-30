@@ -336,7 +336,7 @@ async def test_an_app_gets_from_the_refusal_to_the_tools(
 
     set_current_user(user)
     (listed,) = await mass.webserver.auth.get_user_tokens(user.user_id)
-    assert (listed.name, listed.is_long_lived) == ("Example app", True)
+    assert (listed.name, listed.is_long_lived) == ("Example app (app.example.com)", True)
     await mass.webserver.auth.revoke_token(listed.token_id)
     revoked = await browser.list_tools(token)
     assert revoked.status == 401
@@ -499,7 +499,7 @@ async def test_the_page_says_who_gets_what(browser: Browser, fetch_client: Async
 
     text = _text(page)
     assert 'An app that calls itself <b>"App"</b> {USERNAME} asks for access.' in text
-    assert "Its description is published at app.example.com. It gets its answer at:" in text
+    assert f"Its description is published at {CLIENT_ID}. It gets its answer at:" in text
     assert "It gets its answer at: https://app.example.com It can use" in text
     assert "the tools of the MCP server as your user alice" in text
     assert "for 1 year" in text

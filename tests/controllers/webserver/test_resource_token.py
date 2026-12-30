@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from aiohttp import WSMsgType
@@ -17,6 +18,7 @@ from music_assistant.controllers.room_correction.constants import (
 )
 from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
+from music_assistant.helpers.datetime import utc
 from music_assistant.providers.milkdrop_visualizer.relay import RELAY_ROUTE, MilkdropRelay
 
 if TYPE_CHECKING:
@@ -52,6 +54,19 @@ async def test_the_token_works_with_its_resource_only(
     assert await auth.authenticate_with_token(token, "https://ma.example.com/other") is None
     # a refusal leaves the token as it is
     assert await auth.authenticate_with_token(token, RESOURCE) == admin
+
+
+async def test_the_token_is_accepted_by_its_claims_only(mass: MusicAssistant, admin: User) -> None:
+    """While the clock is before the issue time its claims do not count, and nothing else does."""
+    auth = mass.webserver.auth
+    with patch("music_assistant.helpers.jwt_auth.utc", return_value=utc() + timedelta(hours=1)):
+        token = await auth.create_token(admin, "App", is_long_lived=True, resource=RESOURCE)
+        general_token = await auth.create_token(admin, "Mine", is_long_lived=True)
+
+    assert await auth.authenticate_with_token(token) is None
+    assert await auth.authenticate_with_token(token, RESOURCE) is None
+    # a token for all of the server is also known by its hash
+    assert await auth.authenticate_with_token(general_token) == admin
 
 
 async def test_a_token_without_a_resource_works_everywhere(

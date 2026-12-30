@@ -886,8 +886,10 @@ class AuthenticationManager:
             resource=resource,
         )
 
-        # Store token hash in database for revocation checking
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        # Store token hash in database for revocation checking. A token for one resource is
+        # accepted by its claims only, so its row is not found by the hash of the token itself.
+        hash_input = token if resource is None else f"{resource} {token}"
+        token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
         token_data = {
             "token_id": token_id,
             "user_id": user.user_id,

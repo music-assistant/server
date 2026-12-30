@@ -59,7 +59,7 @@ The origin of the External URL is the issuer, and `<issuer>/mcp` the resource.
    one-time code, which the server redeems for the user. No token is made for this step.
 3. The server reads the document of the app and checks that the address in the request is one of
    its own. It keeps the user and the app with the request, so a reload shows the same page.
-4. The consent page shows the name the app gives itself, the hosts of its document and of the
+4. The consent page shows the name the app gives itself, its full client ID, the origin of the
    address its answer goes to, the user, and what the app gets. For an address on the computer of
    the user it asks whether the user started the app there.
 5. The decision ends the request. The browser goes back to the app with a code or with
@@ -78,8 +78,8 @@ An app is known by a client ID metadata document: its `client_id` is the https U
 document with its name and its redirect addresses. Nothing about an app is configured or stored.
 
 The document is read once per sign-in, after a user signed in who can give access. The host has to
-have a public address, which is checked for the address that is connected to. Redirects are not
-followed, and time and size are limited.
+be a name, not an address in any notation, that leads to a public address. That is checked for the
+address that is connected to. Redirects are not followed, and time and size are limited.
 
 Apps are public clients. PKCE ties a code to the app that asked for it, and what a document says
 or a token request says about keys or secrets plays no part.
@@ -90,12 +90,13 @@ free one. The token request compares with the address of the sign-in, port inclu
 
 ### The token
 
-A long-lived token (1 year, no refresh) with the name of the app. It holds the resource as a signed
-claim, which `/mcp` names when it checks a token; see Authorization in the
-[webserver README](../../controllers/webserver/README.md#authorization). It is in the list of
-tokens in the profile of the user, who ends the access by removing it. It works on `/mcp` over
-every address of the server. When the External URL changes the resource is another one, so the
-token stops working. It stays in the list until the user removes it or it expires.
+A long-lived token (1 year, no refresh). Its name is the one the app gives itself with the host of
+the client ID, `<name> (<host>)`, so that apps with the same name can be told apart. It holds the
+resource as a signed claim, which `/mcp` names when it checks a token; see Authorization in the
+[webserver README](../../controllers/webserver/README.md#authorization). It is in the list of tokens
+in the profile of the user, who ends the access by removing it. It works on `/mcp` over every
+address of the server. When the External URL changes the resource is another one, so the token stops
+working. It stays in the list until the user removes it or it expires.
 
 There is one scope, `mcp`. It is what an app gets, whatever it asks for.
 

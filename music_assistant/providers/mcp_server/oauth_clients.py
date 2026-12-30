@@ -90,12 +90,11 @@ def is_valid_client_id(client_id: str) -> bool:
         return False
     if any(unquote(segment) in (".", "..") for segment in url.path.split("/")):
         return False
-    try:
-        # a host name is required, as the check of the address is made on the result of its lookup
-        ip_address(url.hostname or "")
-    except ValueError:
-        return True
-    return False
+    # a host name is required, as the check of the address is made on the result of its lookup: an
+    # IPv6 address has a colon, and every notation of an IPv4 address ends with a number
+    host = (url.hostname or "").rstrip(".")
+    last_label = host.rpartition(".")[2]
+    return not (":" in host or last_label.isdigit() or last_label.startswith("0x"))
 
 
 def is_valid_redirect_uri(redirect_uri: str) -> bool:

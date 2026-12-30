@@ -1038,7 +1038,8 @@ connection, and its Sendspin connection with it.
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
 - **Tokens for one resource**: `create_token` can bind a token to the URL of one resource, which is
   a signed claim of the token (`resource`). `authenticate_with_token` accepts it only when its
-  caller names that resource, so every other API and WebSocket refuses it. The OAuth sign-in of the
+  caller names that resource, so every other API and WebSocket refuses it. It is accepted by its
+  claims only, never by its hash as a legacy token is. The OAuth sign-in of the
   [MCP server](../../providers/mcp_server/README.md) makes these
 
 ### Network Security

@@ -126,7 +126,7 @@ class Grant:
 
     issuer: str
     client_id: str
-    client_name: str
+    token_name: str  # what the user finds the access by in the list of tokens
     redirect_uri: str
     code_challenge: str
     user_id: str
@@ -318,7 +318,7 @@ class OAuthServer:
         grant = Grant(
             issuer=issuer,
             client_id=pending.client_id,
-            client_name=pending.client.name,
+            token_name=f"{pending.client.name} ({pending.client.host})",
             redirect_uri=pending.redirect_uri,
             code_challenge=pending.code_challenge,
             user_id=pending.user_id,
@@ -348,7 +348,7 @@ class OAuthServer:
         except OAuthError as err:
             return _json_response({"error": err.code, "error_description": str(err)}, status=400)
         token = await self.mass.webserver.auth.create_token(
-            user, grant.client_name, is_long_lived=True, resource=get_resource(issuer)
+            user, grant.token_name, is_long_lived=True, resource=get_resource(issuer)
         )
         LOGGER.info("User '%s' gave '%s' access to the MCP server", user.username, grant.client_id)
         return _json_response(
@@ -626,7 +626,7 @@ async def _consent_page(
         "oauth_consent.html",
         {
             "{CLIENT_NAME}": html.escape(client.name),
-            "{CLIENT_HOST}": html.escape(client.host),
+            "{CLIENT_ID}": html.escape(pending.client_id),
             "{RETURN_ADDRESS}": html.escape(str(URL(pending.redirect_uri, encoded=True).origin())),
             "{USERNAME}": html.escape(user.username),
             "{QUESTION}": LOOPBACK_QUESTION if is_loopback else REMOTE_QUESTION,
