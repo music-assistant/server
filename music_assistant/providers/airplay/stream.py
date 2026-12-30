@@ -2296,7 +2296,7 @@ class AirPlayStream:
     async def _send_current_volume(self) -> None:
         """Send the player's current volume level to the device, muted as zero."""
         volume = 0 if self.player.volume_muted else self.player.volume_level
-        await self.send_cli_command(f"VOLUME={volume}")
+        await self.send_cli_command(self.player.volume_command(volume or 0))
 
     async def _resend_native_start_volume(self, volume: float, level_at: float) -> None:
         """

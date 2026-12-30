@@ -72,7 +72,6 @@ from .helpers import (
     RemoteControls,
     SetKind,
     SetMembership,
-    convert_airplay_volume,
     get_model_info,
     get_protocol_id,
     is_airplay_record_of,
@@ -1465,7 +1464,7 @@ class AirPlayProvider(PlayerProvider):
                 # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 player.update_volume_from_device(
-                    convert_airplay_volume(airplay_volume), airplay_volume
+                    player.level_from_airplay_volume(airplay_volume), airplay_volume
                 )
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import platform
 import plistlib
@@ -49,6 +50,9 @@ _CLI_BINARY_CHECK_TIMEOUT = 15.0
 # Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
+# Samsung receivers read an AirPlay volume as linear amplitude: their level 0 is the
+# amplitude of -30 dB, the bottom of the AirPlay scale, and their level 100 that of 0 dB.
+_SAMSUNG_MIN_AMPLITUDE = 10 ** (-30 / 20)
 _PCM_SAMPLE_SIZES: dict[ContentType, int] = {
     ContentType.PCM_S16LE: 2,
     ContentType.PCM_S24LE: 3,
@@ -104,6 +108,26 @@ def convert_airplay_volume(value: float) -> int:
     value = max(airplay_min, min(airplay_max, value))
     portion = (value - airplay_min) * 100.0 / (airplay_max - airplay_min)
     return max(0, min(100, round(portion)))
+
+
+def samsung_level_to_airplay_volume(level: int) -> float:
+    """
+    Return the AirPlay volume (dB) that a Samsung receiver plays at the given level.
+
+    :param level: The level of the device, 0 to 100.
+    """
+    portion = max(0, min(100, level)) / 100
+    return 20 * math.log10(_SAMSUNG_MIN_AMPLITUDE + portion * (1 - _SAMSUNG_MIN_AMPLITUDE))
+
+
+def airplay_volume_to_samsung_level(value: float) -> int:
+    """
+    Return the level (0 to 100) a Samsung receiver is at for the given AirPlay volume.
+
+    :param value: The AirPlay volume in dB.
+    """
+    portion = (10 ** (value / 20) - _SAMSUNG_MIN_AMPLITUDE) / (1 - _SAMSUNG_MIN_AMPLITUDE)
+    return max(0, min(100, round(portion * 100)))
 
 
 def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911, C901
@@ -240,6 +264,11 @@ def is_homepod(manufacturer: str, model: str) -> bool:
 def is_homeview(manufacturer: str, model: str) -> bool:
     """Check if a device identifies as a HomeView."""
     return manufacturer.lower().startswith("apple") and "homeview" in model.lower()
+
+
+def is_samsung(manufacturer: str) -> bool:
+    """Check if a device identifies as a Samsung receiver."""
+    return manufacturer.lower().startswith("samsung")
 
 
 def default_hires_enabled(manufacturer: str, model: str) -> bool:

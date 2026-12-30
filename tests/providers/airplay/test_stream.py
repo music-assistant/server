@@ -8,6 +8,7 @@ import select
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -43,6 +44,7 @@ from music_assistant.providers.airplay.constants import (
     StreamingProtocol,
 )
 from music_assistant.providers.airplay.helpers import RemoteControls
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
 from tests.common import use_queue_id_binding
 
@@ -84,6 +86,7 @@ def _make_player() -> MagicMock:  # noqa: PLR0915
     player.protocol_override = None
     player.buffer_depth_ms = 0
     player.volume_level = 40
+    player.volume_command = partial(AirPlayPlayer.volume_command, player)
     player.native_start_volume = None
     player.refresh_native_start_volume = AsyncMock()
     player.commanded_start_volume = MagicMock(return_value=None)

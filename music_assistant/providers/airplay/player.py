@@ -102,6 +102,8 @@ from .constants import (
 )
 from .helpers import (
     SetKind,
+    airplay_volume_to_samsung_level,
+    convert_airplay_volume,
     default_buffer_depth,
     default_hires_enabled,
     get_decoded_property,
@@ -109,10 +111,12 @@ from .helpers import (
     get_sync_offset_ms,
     is_homepod,
     is_macos_device,
+    is_samsung,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
     probe_receiver_info,
+    samsung_level_to_airplay_volume,
     supports_airplay2,
 )
 from .stream_session import AirPlayStreamSession
@@ -997,7 +1001,7 @@ class AirPlayPlayer(PlayerProtocol):
         # Record before sending: the connect-time volume push reads this attribute,
         # so a send that suspends first would let that push send the stale level.
         self._attr_volume_level = volume_level
-        await self._send_volume_command(f"VOLUME={volume_level}")
+        await self._send_volume_command(self.volume_command(volume_level))
         self.update_state()
         self._sync_bridge_volume()
         # store last state in playerconfig
@@ -1007,7 +1011,7 @@ class AirPlayPlayer(PlayerProtocol):
         """Handle VOLUME_MUTE command on the player."""
         self._attr_volume_muted = muted
         volume = 0 if muted else (self.volume_level or 0)
-        await self._send_to_streams(f"VOLUME={volume}")
+        await self._send_to_streams(self.volume_command(volume))
         self.update_state()
         self._sync_bridge_volume()
 
@@ -1196,6 +1200,26 @@ class AirPlayPlayer(PlayerProtocol):
             self._volume_reports_ignored_until, time.time() + seconds
         )
 
+    def volume_command(self, level: int) -> str:
+        """
+        Return the cliairplay command that puts the device on the given level.
+
+        :param level: The level, 0 (silent) to 100.
+        """
+        if level > 0 and is_samsung(self.device_info.manufacturer or ""):
+            return f"VOLUME_DB={samsung_level_to_airplay_volume(level):.6f}"
+        return f"VOLUME={level}"
+
+    def level_from_airplay_volume(self, airplay_volume: float) -> int:
+        """
+        Return the level (0 to 100) the device is at for an AirPlay volume it reports.
+
+        :param airplay_volume: The reported AirPlay volume in dB.
+        """
+        if is_samsung(self.device_info.manufacturer or ""):
+            return airplay_volume_to_samsung_level(airplay_volume)
+        return convert_airplay_volume(airplay_volume)
+
     def update_volume_from_device(self, volume: int, airplay_volume: float | None = None) -> None:
         """
         Update volume and mute from device feedback.
@@ -1228,7 +1252,7 @@ class AirPlayPlayer(PlayerProtocol):
             # a step on its own scale (a WiiM reports its level 5 as -28.65 dB, 5% puts it on 6).
             self.mass.create_task(
                 self._adopt_device_volume(
-                    f"VOLUME={volume}"
+                    self.volume_command(volume)
                     if airplay_volume is None
                     else f"VOLUME_DB={airplay_volume:.6f}"
                 )
@@ -1742,7 +1766,7 @@ class AirPlayPlayer(PlayerProtocol):
         self._attr_volume_muted = True
         self.update_state()
         self._sync_bridge_volume()
-        self.mass.create_task(self._adopt_device_volume("VOLUME=0"))
+        self.mass.create_task(self._adopt_device_volume(self.volume_command(0)))
 
     async def _adopt_device_volume(self, command: str) -> None:
         """
