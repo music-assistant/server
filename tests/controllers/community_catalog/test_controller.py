@@ -110,6 +110,7 @@ async def test_install(tmp_path: Path, catalog: Path, registry: Registry, github
                 "failed_version": None,
                 "notice": None,
                 "prereleases": False,
+                "failed_prerelease": None,
             }
         }
         manifest = mass.get_provider_manifest(DOMAIN)

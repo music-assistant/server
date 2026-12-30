@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import quote
 
+from awesomeversion import AwesomeVersion
 from mashumaro import DataClassDictMixin
 from music_assistant_models.config_entries import (
     ProviderError,  # noqa: TC002 - mashumaro resolves field types at runtime
@@ -53,6 +54,7 @@ class IndexVersion(DataClassDictMixin):
     released: str
     # the tag of its release on GitHub
     tag: str | None = None
+    prerelease: bool = False
 
 
 @dataclass
@@ -114,12 +116,20 @@ class IndexProvider(DataClassDictMixin):
         :param installed: What is installed, None when the provider is not installed.
         """
         versions = [self.latest]
-        failed = None
         if installed is not None:
-            failed = installed.failed_version
             if installed.prereleases:
                 versions.insert(0, self.prerelease)
-        return next((v for v in versions if v != failed and self._may_install(v)), None)
+            versions = [version for version in versions if not installed.has_failed(version)]
+        return next((version for version in versions if self._may_install(version)), None)
+
+    def is_prerelease(self, version: str) -> bool:
+        """
+        Return whether the catalog has a version as a pre-release.
+
+        :param version: The version to look up.
+        """
+        release = self.versions.get(version)
+        return release is not None and release.prerelease
 
     def release_notes(self, version: str | None) -> str | None:
         """
@@ -177,6 +187,24 @@ class InstalledProvider(DataClassDictMixin):
     notice: str | None = None
     # whether the admin wants its pre-releases
     prereleases: bool = False
+    # like failed_version, for a pre-release: both can be on offer at the same time
+    failed_prerelease: str | None = None
+
+    def has_failed(self, version: str | None) -> bool:
+        """
+        Return whether this server went back from a version.
+
+        :param version: The version, None for one the catalog does not have.
+        """
+        return version is not None and version in (self.failed_version, self.failed_prerelease)
+
+    def is_newer_than(self, version: str) -> bool:
+        """
+        Return whether the installed version is newer than another one.
+
+        :param version: The other version.
+        """
+        return AwesomeVersion(self.version) > AwesomeVersion(version)
 
 
 @dataclass
@@ -232,3 +260,5 @@ class CommunityProvider(DataClassDictMixin):
     prereleases: bool = False
     # the pre-release the catalog has for this server, whether prereleases is on or not
     prerelease_version: str | None = None
+    # whether installed_version is a pre-release
+    installed_prerelease: bool = False

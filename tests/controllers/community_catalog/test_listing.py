@@ -184,6 +184,35 @@ def test_installed_provider_without_update_shows_the_newest_version() -> None:
 
 
 @pytest.mark.parametrize(
+    ("prereleases", "latest", "failed"),
+    [(True, "2.0.0", "2.0.0"), (False, "1.0.0", "1.0.0")],
+)
+def test_installed_provider_names_the_failed_version_to_try_again(
+    prereleases: bool, latest: str, failed: str
+) -> None:
+    """When the pre-release and the latest version both failed, the list names the one shown."""
+    provider = _installed(
+        _with_prerelease(),
+        update=None,
+        prereleases=prereleases,
+        failed_version="1.0.0",
+        failed_prerelease="2.0.0",
+    )
+
+    assert (provider.latest_version, provider.failed_version) == (latest, failed)
+
+
+def test_installed_prerelease_stays_known_after_a_newer_one() -> None:
+    """The list tells that the installed version is a pre-release, whatever is on offer now."""
+    entry = _with_prerelease()
+    newer = replace(entry.versions["2.0.0"], tag="v3.0.0")
+    entry = replace(entry, versions={**entry.versions, "3.0.0": newer}, prerelease="3.0.0")
+
+    assert _installed(entry, update="3.0.0", version="2.0.0").installed_prerelease is True
+    assert _installed(entry, update="3.0.0", version="1.0.0").installed_prerelease is False
+
+
+@pytest.mark.parametrize(
     ("changes", "prerelease_version"),
     [
         ({}, "2.0.0"),
@@ -210,7 +239,7 @@ def test_available_provider_offers_the_latest_version() -> None:
 
 def _with_prerelease() -> IndexProvider:
     entry = _entry()
-    prerelease = IndexVersion("commit", DOMAIN, "hash", [], "2026-12-01", "v2.0.0")
+    prerelease = IndexVersion("commit", DOMAIN, "hash", [], "2026-12-01", "v2.0.0", prerelease=True)
     return replace(
         entry,
         versions={**entry.versions, "2.0.0": prerelease},
@@ -232,10 +261,8 @@ def _entry(tag: str | None = "v1.0.0", notes: str | None = "Fixed things") -> In
 
 
 def _installed(
-    entry: IndexProvider, update: str | None, *, prereleases: bool = False
+    entry: IndexProvider, update: str | None, *, version: str = "0.9.0", **changes: Any
 ) -> CommunityProvider:
-    installed = InstalledProvider(
-        "0.9.0", entry.repository, "commit", "hash", prereleases=prereleases
-    )
+    installed = InstalledProvider(version, entry.repository, "commit", "hash", **changes)
     manifest = manifest_from_dict(entry.manifest)[0]
     return installed_provider(DOMAIN, installed, manifest, entry, entry, None, update, None)

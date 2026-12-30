@@ -371,7 +371,7 @@ class CommunityCatalogController(CoreController):
     @api_command("community_catalog/update", required_scope=Scope.SYSTEM_MANAGE)
     async def update_providers(self, domain: str | None = None) -> list[CommunityProvider]:
         """
-        Update an installed community provider now, or every one that has an update on offer.
+        Update an installed community provider now, or every one with a newer version on offer.
 
         An update that changes a Python package in use is finished by the next start of the
         server; until then the old version keeps running and the list says a restart is needed.
@@ -379,8 +379,8 @@ class CommunityCatalogController(CoreController):
         again when asked for by domain. Returns the providers as `community_catalog/providers`
         does.
 
-        :param domain: The domain of the provider, None for every provider with an update on
-            offer; one that cannot be updated is then skipped.
+        :param domain: The domain of the provider, None for every provider with a newer version
+            on offer; one that cannot be updated is then skipped.
         :raises ActionUnavailable: The provider is not installed or has no update on offer.
         :raises InstallError: The update could not be downloaded or is not what the catalog lists.
         :raises DependencyConflict: Its requirements clash with those of the server or of
@@ -398,6 +398,9 @@ class CommunityCatalogController(CoreController):
                 await self._versions.update(domain, targets[domain])
             else:
                 for target, version in targets.items():
+                    if self._store.state.installed[target].is_newer_than(version):
+                        # going back to an older version is a choice per provider
+                        continue
                     try:
                         await self._versions.update(target, version)
                     except (MusicAssistantError, OSError) as err:

@@ -279,7 +279,7 @@ class VersionChanger:
             folder_hash = self._folder_hashes.get(domain)
             decision = self._gate.evaluate(domain, installed, folder_hash)
             if decision.version is None and retry_failed:
-                retried = replace(installed, failed_version=None)
+                retried = replace(installed, failed_version=None, failed_prerelease=None)
                 decision = self._gate.evaluate(domain, retried, folder_hash)
             if (
                 decision.version is None
@@ -360,6 +360,9 @@ class VersionChanger:
                 failed_version=None
                 if version == installed.failed_version
                 else installed.failed_version,
+                failed_prerelease=None
+                if version == installed.failed_prerelease
+                else installed.failed_prerelease,
             ),
         )
         self._folder_hashes[domain] = release.content_hash
@@ -450,8 +453,11 @@ class VersionChanger:
             verified=True,
             previous_version=None,
             pending_version=None,
-            failed_version=failed if mark_failed else installed.failed_version,
         )
+        if mark_failed and entry is not None and entry.is_prerelease(failed):
+            restored.failed_prerelease = failed
+        elif mark_failed:
+            restored.failed_version = failed
         await self._store.save_installed(domain, restored)
         self._folder_hashes[domain] = folder_hash
         decision = self._gate.evaluate(domain, restored, folder_hash)

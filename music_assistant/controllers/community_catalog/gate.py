@@ -6,8 +6,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
-from awesomeversion import AwesomeVersion
-
 from music_assistant.controllers.community_catalog.index import catalog_channel
 from music_assistant.controllers.community_catalog.models import IndexStatus
 
@@ -169,7 +167,7 @@ def evaluate(
         return Decision(Verdict.REINSTALL)
     if not offered or offered == installed.version:
         return Decision(Verdict.LOAD)
-    if installed.prereleases and AwesomeVersion(offered) < AwesomeVersion(installed.version):
+    if installed.prereleases and installed.is_newer_than(offered):
         # a newer pre-release failed here: that is no reason to give up the one that runs
         return Decision(Verdict.LOAD)
     return Decision(Verdict.LOAD, version=offered)

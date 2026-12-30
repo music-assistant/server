@@ -100,6 +100,7 @@ async def test_update(tmp_path: Path, registry: Registry, github: GitHub) -> Non
             "failed_version": None,
             "notice": None,
             "prereleases": False,
+            "failed_prerelease": None,
         }
         assert sys.modules[f"{providers_package.__name__}.{OTHER}"] is other_module
         assert mass.get_provider(OTHER) is other_instance
@@ -1025,7 +1026,57 @@ async def test_failed_prerelease(tmp_path: Path, registry: Registry, github: Git
         await mass.community_catalog.update_providers(DOMAIN)
         _assert_runs(mass, DOMAIN, NEW)
         assert _installed(folder)["previous_version"] is None
-        assert _installed(folder)["failed_version"] == NEWER
+        assert _installed(folder)["failed_prerelease"] == NEWER
+
+
+async def test_failed_prerelease_and_latest_version(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """When both the pre-release and the latest version failed, neither is tried again by itself."""
+    entry = _entry(github, DOMAIN, {OLD: _files(DOMAIN, OLD)})
+    broken = 'raise TypeError("broken")'
+    _add_prerelease(github, entry, NEWER, _files(DOMAIN, NEWER, setup=broken))
+    await _install(tmp_path, registry, {DOMAIN: entry}, auto_update=True)
+
+    async with _server(tmp_path) as mass:
+        await mass.community_catalog.set_prereleases(DOMAIN, enabled=True)
+        await mass.community_catalog._apply_updates()
+        await _publish(mass, registry, github, {NEW: _files(DOMAIN, NEW, setup=broken)}, entry)
+        installed = _installed(_catalog(tmp_path))
+        assert (installed["failed_version"], installed["failed_prerelease"]) == (NEW, NEWER)
+
+        with patch.object(mass.community_catalog._versions, "update") as update:
+            await mass.community_catalog.refresh()
+
+        update.assert_not_called()
+        _assert_runs(mass, DOMAIN, OLD)
+        provider = _provider(await mass.community_catalog.get_providers())
+        # the app offers to try the version again that both name
+        assert (provider.latest_version, provider.failed_version) == (NEWER, NEWER)
+        assert provider.update_version is None
+
+
+async def test_update_all_does_not_go_back(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """Updating all installs what is newer, and leaves going back to an update of that provider."""
+    entry = _entry(github, DOMAIN, {OLD: _files(DOMAIN, OLD)})
+    _add_prerelease(github, entry, NEW, _files(DOMAIN, NEW))
+    other = _entry(github, OTHER)
+    await _install(tmp_path, registry, {DOMAIN: entry, OTHER: other})
+
+    async with _server(tmp_path) as mass:
+        await mass.community_catalog.set_prereleases(DOMAIN, enabled=True)
+        await mass.community_catalog.update_providers(DOMAIN)
+        await mass.community_catalog.set_prereleases(DOMAIN, enabled=False)
+        _add_version(github, other, NEW, _files(OTHER, NEW))
+        await _publish(mass, registry, github, {}, entry)
+
+        provider = _provider(await mass.community_catalog.update_providers())
+
+        _assert_runs(mass, OTHER, NEW)
+        _assert_runs(mass, DOMAIN, NEW)
+        assert provider.update_version == OLD
 
 
 async def test_failed_prerelease_keeps_the_one_before(
@@ -1261,6 +1312,7 @@ def _add_prerelease(
     """
     of_latest = {key: entry[key] for key in ("manifest", "latest")}
     _add_version(github, entry, version, files)
+    entry["versions"][version]["prerelease"] = True
     entry.update(of_latest, prerelease=version)
 
 

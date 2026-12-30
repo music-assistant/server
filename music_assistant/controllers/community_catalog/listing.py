@@ -89,7 +89,7 @@ def installed_provider(
         latest_version=latest,
         update_version=update,
         pending_version=installed.pending_version,
-        failed_version=installed.failed_version,
+        failed_version=latest if installed.has_failed(latest) else installed.failed_version,
         added=entry.added if entry is not None else None,
         released=release.released if release is not None else None,
         release_url=own_entry.release_url(latest) if own_entry is not None else None,
@@ -100,6 +100,7 @@ def installed_provider(
         notice=installed.notice,
         prereleases=installed.prereleases,
         prerelease_version=own_entry.offered_prerelease if own_entry is not None else None,
+        installed_prerelease=own_entry is not None and own_entry.is_prerelease(installed.version),
     )
 
 
