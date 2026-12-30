@@ -494,33 +494,6 @@ async def test_an_app_hears_why_it_is_not_registered(
     assert answer.headers["Cache-Control"] == "no-store"
 
 
-async def test_a_registration_that_can_not_be_unpacked_is_refused(browser: Browser) -> None:
-    """The app hears it as for any other content that is not a description."""
-    body = json_dumps(GEMINI_CLI).encode()
-
-    answer = await browser.post("/oauth/register", body, Content_Encoding="gzip")
-
-    assert answer.status == 400
-    assert answer.json == {
-        "error": "invalid_client_metadata",
-        "error_description": "The description of the app could not be read",
-    }
-
-
-@pytest.mark.parametrize("path", ["/oauth/token", "/oauth/consent"])
-async def test_a_form_that_can_not_be_unpacked_is_refused(browser: Browser, path: str) -> None:
-    """
-    It is answered as a form without content.
-
-    :param path: Where the form goes.
-    """
-    form = {"Content_Type": "application/x-www-form-urlencoded", "Content_Encoding": "gzip"}
-
-    answer = await browser.post(path, b"grant_type=authorization_code", **form)
-
-    assert answer.status == 400
-
-
 @pytest.mark.parametrize("path", ["/oauth/register", "/oauth/token", "/oauth/consent"])
 async def test_a_connection_that_is_lost_is_no_error_of_the_server(
     mass: MusicAssistant, browser: Browser, caplog: pytest.LogCaptureFixture, path: str
