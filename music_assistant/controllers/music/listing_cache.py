@@ -122,6 +122,7 @@ async def kept_listing[ItemT: MediaItem](
     *,
     item_type: Any,
     narrowed_to: Sequence[str] | None = None,
+    user_id: str | None = None,
 ) -> list[ItemT] | None:
     """
     Return a container's complete listing while the cache holds it, None when it does not.
@@ -132,8 +133,9 @@ async def kept_listing[ItemT: MediaItem](
     :param item_type: The type of the items, to rebuild them from the cache.
     :param narrowed_to: The provider instances the calling user's music sources narrow
         the assembly to, when they do.
+    :param user_id: The user the listing is composed for, when each user has their own.
     """
-    return await _read(mass, uri, _key(listing, narrowed_to), item_type)
+    return await _read(mass, uri, _key(listing, narrowed_to, user_id), item_type)
 
 
 async def extend_listing[ItemT: MediaItem](

@@ -344,10 +344,6 @@ class PlaylistController(MediaControllerBase[Playlist]):
             )
             items = await with_user_favorites(self.mass, get_current_user(), listing.items)
         else:
-            # a plugin (smart playlists) composes its playlists for the user asking as well, so
-            # each user has their own listing of one
-            is_composed = not isinstance(provider, MusicProvider)
-            user = get_current_user() if is_composed else None
             # a refresh assembles the listing anew and replaces the cached one; the fill is
             # pinned to the resolved account, so no other account answers for it dropping
             async with self.mass.cache.handle_refresh(True) if force_refresh else nullcontext():
@@ -364,11 +360,11 @@ class PlaylistController(MediaControllerBase[Playlist]):
                         library_item,
                     ),
                     item_type=PlaylistPlayableItem,
-                    user_id=user.user_id if user else None,
+                    user_id=self._composed_for(provider),
                     expiration=(
-                        PLUGIN_PLAYLIST_CACHE_EXPIRATION
-                        if is_composed
-                        else LISTING_CACHE_EXPIRATION
+                        LISTING_CACHE_EXPIRATION
+                        if isinstance(provider, MusicProvider)
+                        else PLUGIN_PLAYLIST_CACHE_EXPIRATION
                     ),
                 )
         if favorite is not None:
@@ -1929,6 +1925,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         )
         return provider if isinstance(provider, MediaCatalogMixin) else None
 
+    @staticmethod
+    def _composed_for(provider: MediaCatalogMixin) -> str | None:
+        """
+        Return the id of the calling user when each user has their own listing of a playlist.
+
+        :param provider: The provider that lists the playlist.
+        """
+        # a plugin (smart playlists) composes its playlists for the user asking
+        if isinstance(provider, MusicProvider) or (user := get_current_user()) is None:
+            return None
+        return user.user_id
+
     async def _iter_provider_playlist(
         self,
         item_id: str,
@@ -2438,6 +2446,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             ListingType.PLAYLIST_TRACKS,
             create_uri(MediaType.PLAYLIST, provider.instance_id, item_id),
             item_type=PlaylistPlayableItem,
+            user_id=self._composed_for(provider),
         )
 
     @classmethod
