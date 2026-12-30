@@ -1,4 +1,4 @@
-"""Tests for the daily scan collecting the metadata of items that never had theirs collected."""
+"""Tests for the hourly scan collecting the metadata of items that never had theirs collected."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from music_assistant_models.media_items import (
     Artist,
     MediaItemImage,
     MediaItemMetadata,
+    Playlist,
     ProviderMapping,
     UniqueList,
 )
@@ -76,6 +77,50 @@ async def test_scan_refreshes_albums_without_artwork_that_were_never_refreshed(
     assert update_album.await_args.args[0].item_id == bare.item_id
     assert update_album.await_args.kwargs == {"force_refresh": False}
     update_artist.assert_not_awaited()
+
+
+async def test_scan_takes_at_most_four_artists_and_four_albums_per_run(
+    mass: MusicAssistant,
+) -> None:
+    """One run refreshes a small batch of each kind, the next run takes the rest."""
+    for index in range(6):
+        await _add_album(mass, f"Bare {index}")
+        await mass.music.artists.add_item_to_library(
+            Artist(
+                item_id="0",
+                provider="library",
+                name=f"Artist {index}",
+                provider_mappings=_mapping(f"artist{index}"),
+            )
+        )
+
+    with (
+        patch.object(mass.metadata, "_update_album_metadata", AsyncMock()) as update_album,
+        patch.object(mass.metadata, "_update_artist_metadata", AsyncMock()) as update_artist,
+    ):
+        await mass.metadata._scan_missing_metadata()
+
+    assert update_album.await_count == 4
+    assert update_artist.await_count == 4
+
+
+async def test_playlist_refresh_takes_a_batch_of_25(mass: MusicAssistant) -> None:
+    """The daily playlist refresh keeps its larger batch."""
+    for index in range(26):
+        await mass.music.playlists.add_item_to_library(
+            Playlist(
+                item_id="0",
+                provider="library",
+                name=f"Playlist {index}",
+                owner="Test",
+                provider_mappings=_mapping(f"playlist{index}"),
+            )
+        )
+
+    with patch.object(mass.metadata, "_update_playlist_metadata", AsyncMock()) as update_playlist:
+        await mass.metadata._refresh_playlist_metadata_batch()
+
+    assert update_playlist.await_count == 25
 
 
 async def test_scan_still_refreshes_artists_without_metadata(mass: MusicAssistant) -> None:

@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
@@ -57,6 +58,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_local_files_file_names,
     _migrate_local_files_folder_names,
     _migrate_milkdrop_drop_color_tint,
+    _migrate_missing_metadata_scan_hourly,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
     _migrate_player_icons,
@@ -2047,6 +2049,134 @@ def test_migrate_apple_music_sync_schedule_survives_malformed_state() -> None:
     }
     assert _migrate_apple_music_sync_schedule(data) is True
     assert data["core"] == {"tasks": "broken"}
+
+
+def _missing_metadata_scan_data(state: Any) -> dict[str, Any]:
+    """Return settings holding the given stored state of the missing metadata scan."""
+    return {
+        "core": {
+            "tasks": {"scheduled_task_states": {"metadata_missing_artist_metadata_scan_v2": state}}
+        }
+    }
+
+
+def _daily_scan_state(*, enabled: bool = True, every: Any = 1) -> dict[str, Any]:
+    """Return the stored state of a missing metadata scan on a daily schedule."""
+    return {
+        "status": "success",
+        "last_run": "2026-12-29T03:12:00+00:00",
+        "failure_count": 1,
+        "report": "Processed 25 item(s)",
+        "schedule": {"type": "daily", "enabled": enabled, "every": every, "hour": 3, "minute": 12},
+        "schedule_enabled": enabled,
+    }
+
+
+def test_migrate_missing_metadata_scan_hourly_moves_daily_schedule() -> None:
+    """A daily missing metadata scan moves to hourly and keeps the rest of its state."""
+    data = _missing_metadata_scan_data(_daily_scan_state())
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {
+        "status": "success",
+        "last_run": "2026-12-29T03:12:00+00:00",
+        "failure_count": 1,
+        "report": "Processed 25 item(s)",
+        "schedule": {"type": "hourly", "enabled": True, "every": 1},
+        "schedule_enabled": True,
+    }
+    assert data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] is True
+
+
+def test_migrate_missing_metadata_scan_hourly_keeps_a_paused_scan_paused() -> None:
+    """A paused missing metadata scan moves to hourly and stays paused."""
+    data = _missing_metadata_scan_data(_daily_scan_state(enabled=False))
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state["schedule"] == {"type": "hourly", "enabled": False, "every": 1}
+    assert state["schedule_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {"type": "weekly", "enabled": True, "days_of_week": [0], "hour": 3, "minute": 0},
+        {"type": "hourly", "enabled": True, "every": 2},
+        {"type": "daily", "enabled": True, "every": 2, "hour": 3, "minute": 0},
+    ],
+)
+def test_migrate_missing_metadata_scan_hourly_leaves_other_schedules(
+    schedule: dict[str, Any],
+) -> None:
+    """A weekly, hourly or less than daily schedule is the user's choice and stays."""
+    data = _missing_metadata_scan_data({"schedule": deepcopy(schedule)})
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {"schedule": schedule}
+    assert data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] is True
+
+
+def test_migrate_missing_metadata_scan_hourly_fills_in_a_half_written_daily_schedule() -> None:
+    """A daily schedule without a valid interval counts as the former every-day default."""
+    data = _missing_metadata_scan_data({"schedule": {"type": "daily", "every": "1"}})
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {"schedule": {"type": "hourly", "every": 1}}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"tasks": "broken"}},
+        {"core": {"tasks": {"scheduled_task_states": ["broken"]}}},
+        _missing_metadata_scan_data("broken"),
+        _missing_metadata_scan_data({"schedule": "broken"}),
+        _missing_metadata_scan_data({"schedule": {"type": 3}}),
+        {"core": {"tasks": {"scheduled_task_states": {"other_task": _daily_scan_state()}}}},
+    ],
+)
+def test_migrate_missing_metadata_scan_hourly_survives_missing_and_malformed_state(
+    data: dict[str, Any],
+) -> None:
+    """Missing or malformed task state is left as is without raising, and the step is done."""
+    original = deepcopy(data)
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    assert data == {**original, CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: True}
+
+
+def test_migrate_missing_metadata_scan_hourly_runs_once() -> None:
+    """A daily schedule the user picks after the move is kept."""
+    data = _missing_metadata_scan_data(_daily_scan_state())
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+    migrated = deepcopy(data)
+
+    assert _migrate_missing_metadata_scan_hourly(data) is False
+    assert data == migrated
+
+    states = data["core"]["tasks"]["scheduled_task_states"]
+    states["metadata_missing_artist_metadata_scan_v2"] = _daily_scan_state()
+    assert _migrate_missing_metadata_scan_hourly(data) is False
+    assert states["metadata_missing_artist_metadata_scan_v2"] == _daily_scan_state()
 
 
 async def test_migrate_emby_album_artists_heal_marks_each_emby_instance() -> None:

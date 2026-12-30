@@ -151,6 +151,7 @@ CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
 CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
 CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
+CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: Final[str] = "missing_metadata_scan_hourly_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
