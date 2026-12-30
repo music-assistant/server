@@ -455,8 +455,8 @@ async def test_an_app_hears_what_it_is_registered_with(
         "token_endpoint_auth_method": "none",
     }
     for redirect_uri in redirect_uris:
-        started = await browser.authorize(client_id=client_id, redirect_uri=redirect_uri)
-        assert started.status == 302
+        page = await browser.open_consent_page(client_id=client_id, redirect_uri=redirect_uri)
+        assert page.status == 200, redirect_uri
 
 
 @pytest.mark.parametrize(
@@ -467,8 +467,13 @@ async def test_an_app_hears_what_it_is_registered_with(
         ({**CURSOR, "client_name": 1}, "invalid_client_metadata", "client_name is not a text"),
         ({"client_name": "App"}, "invalid_redirect_uri", "no address"),
         ({"redirect_uris": ["app://callback"]}, "invalid_redirect_uri", "no address"),
+        (
+            {"redirect_uris": ["https://app.example.com/".ljust(513, "a")]},
+            "invalid_redirect_uri",
+            "no address of at most 512 characters that uses https, or http on this computer",
+        ),
     ],
-    ids=["no_json", "no_object", "name", "no_addresses", "no_usable_address"],
+    ids=["no_json", "no_object", "name", "no_addresses", "no_usable_address", "long_address"],
 )
 async def test_an_app_hears_why_it_is_not_registered(
     browser: Browser, body: Any, error: str, reason: str
@@ -491,10 +496,55 @@ async def test_an_app_hears_why_it_is_not_registered(
 
 async def test_a_registration_that_can_not_be_unpacked_is_refused(browser: Browser) -> None:
     """The app hears it as for any other content that is not a description."""
-    answer = await browser.post("/oauth/register", b"no gzip", Content_Encoding="gzip")
+    body = json_dumps(GEMINI_CLI).encode()
+
+    answer = await browser.post("/oauth/register", body, Content_Encoding="gzip")
 
     assert answer.status == 400
-    assert answer.json["error"] == "invalid_client_metadata"
+    assert answer.json == {
+        "error": "invalid_client_metadata",
+        "error_description": "The description of the app could not be read",
+    }
+
+
+@pytest.mark.parametrize("path", ["/oauth/token", "/oauth/consent"])
+async def test_a_form_that_can_not_be_unpacked_is_refused(browser: Browser, path: str) -> None:
+    """
+    It is answered as a form without content.
+
+    :param path: Where the form goes.
+    """
+    form = {"Content_Type": "application/x-www-form-urlencoded", "Content_Encoding": "gzip"}
+
+    answer = await browser.post(path, b"grant_type=authorization_code", **form)
+
+    assert answer.status == 400
+
+
+@pytest.mark.parametrize("path", ["/oauth/register", "/oauth/token", "/oauth/consent"])
+async def test_a_connection_that_is_lost_is_no_error_of_the_server(
+    mass: MusicAssistant, browser: Browser, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    """
+    Nothing is logged about a request that does not arrive completely.
+
+    :param path: Where the request goes.
+    """
+    address = urlsplit(mass.webserver.internal_base_url)
+    _, writer = await asyncio.open_connection(address.hostname, address.port)
+    writer.write(
+        f"POST {path} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: 100\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n\r\n{".encode()
+    )
+    await writer.drain()
+    # the server is reading the rest by the time the connection is closed
+    await asyncio.sleep(0.05)
+    writer.close()
+    await writer.wait_closed()
+    await asyncio.sleep(0.05)
+
+    assert (await browser.register(GEMINI_CLI)).status == 201
+    assert [record.getMessage() for record in caplog.records if record.exc_info] == []
 
 
 async def test_a_registration_has_a_limited_size(browser: Browser) -> None:
@@ -522,30 +572,39 @@ async def test_a_registered_app_has_a_limited_number_of_addresses(browser: Brows
 
 
 async def test_the_client_id_of_a_registered_app_has_a_limited_length(browser: Browser) -> None:
-    """An app can sign in with a client ID that is almost as long as the limit."""
-    long = [f"https://app.example.com/{n}".ljust(480, "a") for n in range(4)]
+    """An app gets to the tools with the longest client ID there is."""
+    redirect_uris = [f"https://app.example.com/{n}".ljust(495, "a") for n in range(3)]
+    metadata = {"client_name": "App", "redirect_uris": redirect_uris}
 
-    accepted = await browser.register({"client_name": "App", "redirect_uris": long[:3]})
-    refused = await browser.register({"client_name": "App", "redirect_uris": long})
+    accepted = await browser.register(metadata)
+    refused = await browser.register(
+        {**metadata, "redirect_uris": [*redirect_uris[:2], f"{redirect_uris[2]}a"]}
+    )
 
-    app = {"client_id": accepted.json["client_id"], "redirect_uri": long[2]}
-    assert 0.95 * oauth.MAX_CLIENT_ID_LENGTH < len(app["client_id"]) <= oauth.MAX_CLIENT_ID_LENGTH
-    assert (await browser.exchange(await browser.get_code(**app), **app)).status == 200
+    app = {"client_id": accepted.json["client_id"], "redirect_uri": redirect_uris[2]}
+    assert len(app["client_id"]) == oauth.MAX_CLIENT_ID_LENGTH == 2048
+    exchanged = await browser.exchange(await browser.get_code(**app), **app)
+    assert (await browser.list_tools(exchanged.json["access_token"])).status == 200
     assert (refused.status, refused.json.get("error")) == (400, "invalid_redirect_uri")
     assert "too long together" in refused.json["error_description"]
 
 
 async def test_a_registered_app_gets_no_answer_at_another_address(
-    browser: Browser, fetch_client: AsyncMock
+    browser: Browser, fetch_client: AsyncMock, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The address in the request has to be one it is registered with."""
     client_id = (await browser.register(CURSOR)).json["client_id"]
 
-    for redirect_uri in (REDIRECT_URI, "http://127.0.0.1:8787/callback"):
+    for redirect_uri, host in (
+        (REDIRECT_URI, "app.example.com"),
+        ("http://127.0.0.1:8787/callback", "127.0.0.1:8787"),
+    ):
         page = await browser.open_consent_page(client_id=client_id, redirect_uri=redirect_uri)
         assert page.status == 400
         assert "an address that is not its own" in page.text
         assert "Location" not in page.headers
+        assert f"Refused the MCP client 'Cursor ({host})': The app asked for" in caplog.text
+    assert client_id not in caplog.text
     fetch_client.assert_not_awaited()
 
 
@@ -718,14 +777,21 @@ async def test_the_scope_an_app_asks_for_makes_no_difference(browser: Browser, s
 
 async def test_the_page_says_who_gets_what(browser: Browser, fetch_client: AsyncMock) -> None:
     """The name is a claim of the app, so the addresses and the user are there as well."""
-    fetch_client.return_value = replace(CLIENT, name='<b>"App"</b> {USERNAME}')
+    redirect_uri = f"{REDIRECT_URI}&lang='en'"
+    fetch_client.return_value = OAuthClient(
+        '<b>"App"</b> {USERNAME}', "app.example.com", (redirect_uri,)
+    )
 
-    page = await browser.open_consent_page()
+    page = await browser.open_consent_page(redirect_uri=redirect_uri)
 
     text = _text(page)
     assert 'An app that calls itself <b>"App"</b> {USERNAME} asks for access.' in text
     assert f"Its description is published at {CLIENT_ID}. It gets its answer at:" in text
-    assert "It gets its answer at: https://app.example.com It can use" in text
+    assert f"It gets its answer at: {redirect_uri} It can use" in text
+    assert (
+        "<span>https://</span>app.example.com"
+        "<span>/callback?tenant=a%2Bb&amp;lang=&#x27;en&#x27;</span>"
+    ) in page.text
     assert "the tools of the MCP server as your user alice" in text
     assert "for 1 year" in text
     assert "Allow it only if you started this yourself and trust this address." in text
@@ -735,16 +801,17 @@ async def test_the_page_says_who_gets_what(browser: Browser, fetch_client: Async
 
 async def test_the_page_of_a_registered_app_is_about_its_address(browser: Browser) -> None:
     """Nothing but the address tells who the app is."""
-    metadata = {**CURSOR, "client_name": '<b>"App"</b> {USERNAME}'}
+    # on a host that many people share, only the path tells whose address it is
+    redirect_uri = "https://script.google.com/macros/s/AKfycb-example/exec"
+    metadata = {"client_name": '<b>"App"</b> {USERNAME}', "redirect_uris": [redirect_uri]}
     client_id = (await browser.register(metadata)).json["client_id"]
 
-    page = await browser.open_consent_page(
-        client_id=client_id, redirect_uri="https://www.cursor.com/agents/mcp/oauth/callback"
-    )
+    page = await browser.open_consent_page(client_id=client_id, redirect_uri=redirect_uri)
 
     text = _text(page)
     assert 'An app that calls itself <b>"App"</b> {USERNAME} asks for access. Any app can' in text
-    assert "go by the address it gets its answer at: https://www.cursor.com It can use" in text
+    assert f"go by the address it gets its answer at: {redirect_uri} It can use" in text
+    assert "<span>https://</span>script.google.com<span>/macros/" in page.text
     assert "Allow it only if you started this yourself and trust this address." in text
     assert "description is published" not in text
     assert client_id not in page.text
@@ -758,7 +825,8 @@ async def test_the_page_asks_about_an_app_on_the_computer_of_the_user(browser: B
     page = await browser.open_consent_page(redirect_uri=redirect_uri)
     answer = await browser.decide(page)
 
-    assert "It gets its answer at: http://127.0.0.1:53211" in _text(page)
+    assert f"It gets its answer at: {redirect_uri} It can use" in _text(page)
+    assert "<span>http://</span>127.0.0.1:53211<span>/callback</span>" in page.text
     assert "This app runs on the computer you use now." in _text(page)
     assert answer.location.startswith(f"{redirect_uri}?code=")
     code = _query(answer.location)["code"]
@@ -915,7 +983,10 @@ async def test_a_sign_in_that_did_not_succeed_can_be_tried_again(
     ids=["no_document", "other_address"],
 )
 async def test_an_app_that_is_not_who_it_says_gets_no_answer(
-    browser: Browser, fetch_client: AsyncMock, lookup: dict[str, Any]
+    browser: Browser,
+    fetch_client: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    lookup: dict[str, Any],
 ) -> None:
     """
     The request ends there, without a second look at the app.
@@ -930,6 +1001,7 @@ async def test_an_app_that_is_not_who_it_says_gets_no_answer(
 
     assert page.status == 400
     assert "Access can not be given to it" in page.text
+    assert f"Refused the MCP client '{CLIENT_ID}': The " in caplog.text
     assert _links(page) == ["/"]
     assert (await browser.get(returned)).status == 400
     assert (await browser.get(await browser.sign_in(started.location))).status == 400

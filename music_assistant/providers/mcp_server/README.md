@@ -59,10 +59,11 @@ The origin of the External URL is the issuer, and `<issuer>/mcp` the resource.
 2. The user signs in with any method the server has. The browser returns to `/oauth/consent` with a
    one-time code, which the server redeems for the user. No token is made for this step.
 3. The server reads the description of the app, from its document or its client ID, and checks that
-   the address in the request is one of its own. It keeps the user and the app with the request, so a reload shows the same page.
+   the address in the request is one of its own. It keeps the user and the app with the request, so
+   a reload shows the same page.
 4. The consent page shows the name the app gives itself, the full address of its document if it has
-   one, the origin of the address its answer goes to, the user, and what the app gets. For an
-   address on the computer of the user it asks whether the user started the app there.
+   one, the full address its answer goes to with the host set apart, the user, and what the app
+   gets. For an address on the computer of the user it asks whether the user started the app there.
 5. The decision ends the request. The browser goes back to the app with a code or with
    `error=access_denied`, and with `state` and `iss` (RFC 9207).
 6. The app trades the code at `/oauth/token`.
@@ -79,9 +80,10 @@ An app is known by a client ID metadata document or by a registration. Nothing a
 configured or stored.
 
 With a document, the `client_id` is the https URL of a JSON document with the name and the redirect
-addresses of the app. The document is read once per sign-in, after a user signed in who can give access. The host has to
-be a name, not an address in any notation, that leads to a public address. That is checked for the
-address that is connected to. Redirects are not followed, and time and size are limited.
+addresses of the app. The document is read once per sign-in, after a user signed in who can give
+access. The host has to be a name, not an address in any notation, that leads to a public address.
+That is checked for the address that is connected to. Redirects are not followed, and time and size
+are limited.
 
 An app that has no document registers itself, and gets a `client_id` that holds its name and
 addresses: `<record>.<signature>`. The signature is made with a key that is derived from the secret
@@ -98,15 +100,16 @@ Apps are public clients. PKCE ties a code to the app that asked for it, and what
 registration or a token request says about keys or secrets plays no part.
 
 A redirect address uses https, or http on a loopback address. It has to be in the description of
-the app exactly as it is in the request. Only the port of a loopback address may differ, as an app listens on any
-free one. The token request compares with the address of the sign-in, port included.
+the app exactly as it is in the request. Only the port of an http address on loopback may differ, as
+an app listens on any free one. The token request compares with the address of the sign-in, port
+included.
 
 ### The token
 
 A long-lived token (1 year, no refresh). Its name is the one the app gives itself with a host,
 `<name> (<host>)`, so that apps with the same name can be told apart: the host of its document, or
-for a registered app the one its answer went to. It holds the
-resource as a signed claim, which `/mcp` names when it checks a token; see Authorization in the
+for a registered app the one its answer went to. It holds the resource as a signed claim, which
+`/mcp` names when it checks a token; see Authorization in the
 [webserver README](../../controllers/webserver/README.md#authorization). It is in the list of tokens
 in the profile of the user, who ends the access by removing it. It works on `/mcp` over every
 address of the server. When the External URL changes the resource is another one, so the token stops

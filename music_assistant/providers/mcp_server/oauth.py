@@ -43,6 +43,7 @@ from music_assistant.helpers.redirect_validation import build_query_redirect_url
 
 from .auth import MCP_PATH, get_request_issuer, get_resource
 from .oauth_clients import (
+    MAX_REDIRECT_URI_LENGTH,
     OAuthClient,
     create_client_id,
     fetch_client,
@@ -332,7 +333,9 @@ class OAuthServer:
             )
         except InvalidDataError as err:
             self._authorizations.pop(request_id)
-            LOGGER.info("Refused the MCP client %s: %s", pending.client_id, err)
+            registered = self._read_client_id(pending.client_id, pending.issuer)
+            app = _label(registered, pending.redirect_uri) if registered else pending.client_id
+            LOGGER.info("Refused the MCP client '%s': %s", app, err)
             return await _error_page(f"{err}. Access can not be given to it.")
         user = await self.mass.webserver.auth.get_user(pending.user_id or "")
         if user is None or pending.client is None:
@@ -362,11 +365,10 @@ class OAuthServer:
                 pending, {"error": "access_denied", "error_description": "The user said no"}
             )
         code = secrets.token_urlsafe(32)
-        host = pending.client.host or urlsplit(pending.redirect_uri).netloc
         grant = Grant(
             issuer=issuer,
             client_id=pending.client_id,
-            token_name=f"{pending.client.name} ({host})",
+            token_name=_label(pending.client, pending.redirect_uri),
             redirect_uri=pending.redirect_uri,
             code_challenge=pending.code_challenge,
             user_id=pending.user_id,
@@ -425,11 +427,14 @@ class OAuthServer:
             client = parse_registration(await read_limited(request.content, MAX_REGISTRATION_SIZE))
         except InvalidDataError as err:
             raise OAuthError("invalid_client_metadata", str(err)) from err
-        except web.RequestPayloadError as err:
+        except (ConnectionError, web.RequestPayloadError) as err:
             reason = "The description of the app could not be read"
             raise OAuthError("invalid_client_metadata", reason) from err
         if not client.redirect_uris:
-            reason = "redirect_uris has no address that uses https, or http on this computer"
+            reason = (
+                f"redirect_uris has no address of at most {MAX_REDIRECT_URI_LENGTH} characters "
+                "that uses https, or http on this computer"
+            )
             raise OAuthError("invalid_redirect_uri", reason)
         if len(client.redirect_uris) > MAX_REDIRECT_URIS:
             reason = f"redirect_uris has more than {MAX_REDIRECT_URIS} addresses"
@@ -623,8 +628,18 @@ async def _read_form(request: web.Request) -> MultiMapping[Any]:
         return MultiDict()
     try:
         return await request.post()
-    except ValueError, LookupError, ConnectionError:
+    except ValueError, LookupError, ConnectionError, web.RequestPayloadError:
         return MultiDict()
+
+
+def _label(client: OAuthClient, redirect_uri: str) -> str:
+    """
+    Return what the user and the log know an app by: its name, and a host that belongs to it.
+
+    :param client: The app.
+    :param redirect_uri: The address the app asks an answer at.
+    """
+    return f"{client.name} ({client.host or urlsplit(redirect_uri).netloc})"
 
 
 def _sign_in_url(pending: PendingAuthorization) -> str:
@@ -679,13 +694,27 @@ async def _consent_page(
         {
             "{CLIENT_NAME}": html.escape(client.name),
             "{INTRODUCTION}": introduction,
-            "{RETURN_ADDRESS}": html.escape(str(URL(pending.redirect_uri, encoded=True).origin())),
+            "{RETURN_ADDRESS}": _address_html(pending.redirect_uri),
             "{USERNAME}": html.escape(user.username),
             "{QUESTION}": LOOPBACK_QUESTION if is_loopback else REMOTE_QUESTION,
             "{REQUEST_ID}": html.escape(pending.request_id),
         },
     )
     return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
+
+
+def _address_html(url: str) -> str:
+    """
+    Return the HTML that shows an address in full, in which its host stands out.
+
+    :param url: The address.
+    """
+    host = urlsplit(url).netloc
+    scheme, _, rest = url.partition("//")
+    path = rest.removeprefix(host)
+    return (
+        f"<span>{html.escape(scheme)}//</span>{html.escape(host)}<span>{html.escape(path)}</span>"
+    )
 
 
 async def _expired_page() -> web.Response:

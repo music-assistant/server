@@ -393,6 +393,20 @@ input[type="text"]:disabled {
     font-weight: 600;
 }
 
+/* what surrounds the host in an address that is shown in full */
+.consent-card .consent-address span {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
+/* accents that are stacked on a letter stay within the name */
+.consent-card .consent-name {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    vertical-align: bottom;
+}
+
 .consent-card .btn {
     display: block;
     margin-top: 12px;
