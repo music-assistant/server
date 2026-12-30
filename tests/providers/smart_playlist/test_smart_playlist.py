@@ -1161,6 +1161,10 @@ async def test_tracks_from_seeds_pools_base_and_similar(lookup_error: Exception 
     assert first_call.kwargs["include_base_tracks"] is True
     assert first_call.kwargs["target_size"] == 10
 
+    # reading the seeds schedules no metadata updates
+    assert all(
+        lookup.kwargs == {"allow_update_metadata": False} for lookup in ctrl.get.await_args_list
+    )
     ids = [track.item_id for track in result]
     assert ids == ["base", "sim1", "sim2"]
     # the mock returns the same batch every call, so it stops after two batches add nothing new
