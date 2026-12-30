@@ -137,6 +137,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
+    MEDIA_PLAYLIST_NAME,
     PLAYLIST_NAME,
     ROUND_QUERY,
     SEGMENT_SUFFIX,
@@ -227,9 +228,10 @@ _HLS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# the parts of an HLS stream: its playlist, its init segment and its segments
+# the parts of an HLS stream: its playlists, its init segment and its segments
 _HLS_PART_PATTERN = (
-    f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
+    f"{re.escape(PLAYLIST_NAME)}|{re.escape(MEDIA_PLAYLIST_NAME)}"
+    f"|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
 
 # the most bytes of one field of an ICY metadata block: the title of a stream or the url of
@@ -2879,7 +2881,10 @@ class StreamsController(CoreController):
             "Content-Type": get_mime_type("mp4"),
             "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
         }
-        if part == PLAYLIST_NAME:
+        if part == PLAYLIST_NAME and hls.passthrough is not None:
+            headers["Content-Type"] = get_mime_type("m3u8")
+            body = hls.multivariant_playlist(request.query.get(ROUND_QUERY)).encode()
+        elif part in (PLAYLIST_NAME, MEDIA_PLAYLIST_NAME):
             headers["Content-Type"] = get_mime_type("m3u8")
             body = hls.playlist().encode()
         elif part == INIT_SEGMENT_NAME:
@@ -3324,6 +3329,8 @@ class StreamsController(CoreController):
         :raises web.HTTPNotFound: For a stream that is not there, or a part it does not have.
         """
         part = request.match_info["hls_part"]
+        if part == MEDIA_PLAYLIST_NAME:
+            raise web.HTTPNotFound(reason=f"A live HLS stream has no {part}")
         headers = {**_HLS_HEADERS, "Content-Type": get_mime_type("mp4")}
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
@@ -4572,10 +4579,11 @@ def _asks_from_first_byte(request: web.Request) -> bool:
 
 def _named_hls_start(request: web.Request) -> int | None:
     """
-    Return the start of the HLS stream a request for a part of it names, None for the playlist.
+    Return the start of the HLS stream a request for a part of it names, None for its playlist.
 
-    Every other part names the start of the stream its playlist listed it in, none for the start
-    of the item. A start that can not be read names no stream.
+    Every other part, the media playlist of a passed through item among them, names the start of
+    the stream its playlist listed it in, none for the start of the item. A start that can not be
+    read names no stream.
 
     :param request: The request for a part of the stream.
     """

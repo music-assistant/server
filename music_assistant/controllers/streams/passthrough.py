@@ -49,6 +49,10 @@ class PassthroughFormat:
     channels: int
     # of the files that can hold the format, in lower case: no other file is probed for it
     extensions: frozenset[str]
+    # how the multivariant playlist of an HLS stream names the format, its codec and its channels
+    name: str
+    hls_codec: str
+    hls_channels: str
 
 
 PASSTHROUGH_FORMATS: Final = (
@@ -59,6 +63,9 @@ PASSTHROUGH_FORMATS: Final = (
         sample_rate=48000,
         channels=6,
         extensions=frozenset({"m4a", "mp4", "mka", "ec3", "ac3", "ts", "m2ts", "mpg", "mpeg"}),
+        name="Dolby Atmos",
+        hls_codec="ec-3",
+        hls_channels="16/JOC",
     ),
 )
 
