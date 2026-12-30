@@ -1,11 +1,18 @@
-"""The OAuth clients of the builtin MCP server, each described by its client ID metadata document."""
+"""
+The OAuth clients of the builtin MCP server.
+
+A client is described by a client ID metadata document, or it registers itself. The client ID of a
+registered client holds its description, so the server does not keep it.
+"""
 
 from __future__ import annotations
 
+import base64
+import hmac
 import socket
 from dataclasses import dataclass
 from ipaddress import IPv4Address, ip_address
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import unquote, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector
@@ -15,21 +22,28 @@ from music_assistant_models.errors import InvalidDataError
 from yarl import URL
 
 from music_assistant.helpers import ssl as ssl_util
-from music_assistant.helpers.json import json_loads
+from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.util import is_public_url
+
+if TYPE_CHECKING:
+    from aiohttp import StreamReader
 
 DOCUMENT_TIMEOUT: Final = 5
 MAX_DOCUMENT_SIZE: Final = 64 * 1024
 MAX_CLIENT_NAME_LENGTH: Final = 64
+# The name of a registered app that did not give one
+UNNAMED_CLIENT: Final = "Unnamed app"
+# Characters of an address that a registered app can get its answer at
+MAX_REDIRECT_URI_LENGTH: Final = 512
 LOOPBACK_HOSTS: Final = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @dataclass(frozen=True)
 class OAuthClient:
-    """An app that asks a user for access, as its own document describes it."""
+    """An app that asks a user for access, as it describes itself."""
 
     name: str  # what the app calls itself
-    host: str  # where its document is published
+    host: str | None  # where its document is published, None for a registered app
     redirect_uris: tuple[str, ...]
 
 
@@ -40,7 +54,7 @@ async def fetch_client(client_id: str) -> OAuthClient:
     :param client_id: The client ID, which is the URL of the document.
     :raises InvalidDataError: If the client ID or its document is not valid.
     """
-    if not is_valid_client_id(client_id):
+    if not is_document_url(client_id):
         raise InvalidDataError("The client_id is not the address of a client document")
     try:
         body = await _read_document(client_id)
@@ -77,7 +91,67 @@ def parse_client_document(client_id: str, body: bytes) -> OAuthClient:
     )
 
 
-def is_valid_client_id(client_id: str) -> bool:
+def parse_registration(body: bytes) -> OAuthClient:
+    """
+    Return the client that a registration describes.
+
+    The client has only those of its addresses that an app can get its answer at, possibly none.
+
+    :param body: The content of the registration request.
+    :raises InvalidDataError: If it is not the description of an app.
+    """
+    try:
+        metadata = json_loads(body)
+    except ValueError as err:
+        raise InvalidDataError("The description of the app is not JSON") from err
+    if not isinstance(metadata, dict):
+        raise InvalidDataError("The description of the app is not a JSON object")
+    name = metadata.get("client_name", "")
+    redirect_uris = metadata.get("redirect_uris", [])
+    if not isinstance(name, str) or not isinstance(redirect_uris, list):
+        raise InvalidDataError("client_name is not a text or redirect_uris is not a list")
+    accepted = [
+        uri
+        for uri in redirect_uris
+        if isinstance(uri, str)
+        and len(uri) <= MAX_REDIRECT_URI_LENGTH
+        and is_valid_redirect_uri(uri)
+    ]
+    return OAuthClient(
+        name=_clean_name(name) or UNNAMED_CLIENT,
+        host=None,
+        redirect_uris=tuple(dict.fromkeys(accepted)),
+    )
+
+
+def create_client_id(client: OAuthClient, issuer: str, key: bytes) -> str:
+    """
+    Return the client ID of a registered client, which holds its name and addresses.
+
+    :param client: The client.
+    :param issuer: The issuer the client registers with.
+    :param key: The key to sign the client ID with.
+    """
+    record = _encode(json_dumps([client.name, client.redirect_uris]).encode())
+    return f"{record}.{_sign(record, issuer, key)}"
+
+
+def read_client_id(client_id: str, issuer: str, key: bytes) -> OAuthClient | None:
+    """
+    Return the registered client a client ID was made for, None if it was not made with this key.
+
+    :param client_id: The client ID as the client sent it.
+    :param issuer: The issuer the client sent it to.
+    :param key: The key to check the signature with.
+    """
+    record, _, signature = client_id.partition(".")
+    if not client_id.isascii() or not hmac.compare_digest(signature, _sign(record, issuer, key)):
+        return None
+    name, redirect_uris = json_loads(base64.urlsafe_b64decode(f"{record}=="))
+    return OAuthClient(name=name, host=None, redirect_uris=tuple(redirect_uris))
+
+
+def is_document_url(client_id: str) -> bool:
     """
     Return whether a client ID is the URL of a client ID metadata document on a public host.
 
@@ -140,6 +214,22 @@ def is_registered_redirect_uri(redirect_uri: str, client: OAuthClient) -> bool:
     )
 
 
+async def read_limited(content: StreamReader, max_size: int) -> bytes:
+    """
+    Return all of a description of an app that is being received.
+
+    :param content: Where the description is read from.
+    :param max_size: The number of bytes it may have.
+    :raises InvalidDataError: If it is larger.
+    """
+    body = bytearray()
+    async for chunk in content.iter_any():
+        body += chunk
+        if len(body) > max_size:
+            raise InvalidDataError("The description of the app is too large")
+    return bytes(body)
+
+
 class _PublicResolver(AbstractResolver):
     """Resolver that only returns addresses on the internet, which are the ones connected to."""
 
@@ -194,12 +284,7 @@ async def _read_document(url: str) -> bytes:
         ):
             if response.status != 200:
                 raise InvalidDataError("The document that describes the app could not be read")
-            body = bytearray()
-            async for chunk in response.content.iter_any():
-                body += chunk
-                if len(body) > MAX_DOCUMENT_SIZE:
-                    raise InvalidDataError("The document that describes the app is too large")
-            return bytes(body)
+            return await read_limited(response.content, MAX_DOCUMENT_SIZE)
     finally:
         # the connector leaves a resolver it was given open
         await resolver.close()
@@ -258,3 +343,23 @@ def _clean_name(name: Any) -> str:
         return ""
     printable = "".join(char if char.isprintable() else " " for char in name)
     return " ".join(printable.split())[:MAX_CLIENT_NAME_LENGTH].strip()
+
+
+def _sign(record: str, issuer: str, key: bytes) -> str:
+    """
+    Return the signature of the record in a client ID.
+
+    :param record: The record, which has no spaces.
+    :param issuer: The issuer the client ID is for.
+    :param key: The key to sign with.
+    """
+    return _encode(hmac.digest(key, f"{issuer} {record}".encode(), "sha256"))
+
+
+def _encode(data: bytes) -> str:
+    """
+    Return data as text that can be used in a URL as it is.
+
+    :param data: The data.
+    """
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
