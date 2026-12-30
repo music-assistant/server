@@ -2322,7 +2322,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         failure: tuple[str, datetime | None] | None = None
         try:
             await asyncio.wait_for(
-                provider.process_pcm_chunk(session_key, pcm_data),
+                provider.feed_pcm_chunk(session_key, pcm_data),
                 timeout=max_interval,
             )
             return

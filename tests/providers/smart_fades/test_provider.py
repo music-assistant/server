@@ -225,7 +225,7 @@ async def test_beat_analysis_pipeline(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     await deterministic_provider.finalize(session_id)
@@ -292,7 +292,7 @@ async def test_extended_analysis_fields(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     await deterministic_provider.finalize(session_id)
@@ -384,7 +384,7 @@ async def test_finalize_returns_audio_analysis_data(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await deterministic_provider.process_pcm_chunk(session_id, chunk)
+        await deterministic_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     result = await deterministic_provider._finalize(session_id)
@@ -419,7 +419,7 @@ async def test_finalize_raises_when_not_enough_beats(
     offset = 0
     while offset < len(pcm_data):
         chunk = pcm_data[offset : offset + chunk_size]
-        await feature_provider.process_pcm_chunk(session_id, chunk)
+        await feature_provider.feed_pcm_chunk(session_id, chunk)
         offset += chunk_size
 
     # Patch _infer_beat_timings to return fewer than 2 beats → deterministic skip
@@ -895,7 +895,7 @@ async def test_spectral_centroid_with_unloaded_models_is_retryable(
     session_id = "test:test:test_unloaded_centroid"
     await deterministic_provider.start_analysis(session_id, stream_details, audio_format)
     # Stay under the 10s block size so the buffered PCM is only flushed by _finalize.
-    await deterministic_provider.process_pcm_chunk(
+    await deterministic_provider.feed_pcm_chunk(
         session_id, FIXTURE_PCM.read_bytes()[: 44100 * 2 * 4]
     )
     # The models are freed while the (detached) finalize is still running.

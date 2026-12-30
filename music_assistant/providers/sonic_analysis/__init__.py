@@ -13,7 +13,7 @@ import numpy as np
 import pyloudnorm
 import soxr
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
-from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
+from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.errors import SetupFailedError, UnsupportedSystemError
 
 from music_assistant.helpers.datetime import utc
@@ -119,7 +119,7 @@ class SonicSessionData(AnalysisSessionData):
     clap_sum_similarities: np.ndarray | None = None
     clap_completed_count: int = 0
     # Timing accumulators for the finalize diagnostic breakdown. feature_seconds
-    # sums the inline librosa decode/extract/collapse work; clap_seconds sums each
+    # sums the inline librosa resample/extract/collapse work; clap_seconds sums each
     # per-window CLAP await-to-completion span (timer starts before the offload
     # hop, so it folds in scheduling/queue wait — and since windows run concurrently
     # it is cumulative and can exceed wall-clock). clap_preset records the configured
@@ -146,7 +146,7 @@ def compute_clap_target_starts(
 
     :param track_duration_s: Total track duration in seconds.
     :param preset_n: Configured window count (Fast/Balanced/Thorough → 1/3/8).
-    :param source_sr: Sample rate the live PCM stream is delivered at.
+    :param source_sr: Sample rate of the analysis audio.
     :returns: Sample-position offsets at source_sr; length is the effective N
         (capped at what the track length supports without near-duplicates).
     """
@@ -220,57 +220,18 @@ def _dispatch_clap_chunk(
     return completed
 
 
-def _pcm_bytes_to_audio(audio_format: AudioFormat, pcm_chunk: bytes) -> np.ndarray:
-    """
-    Decode a raw PCM chunk to a mono float32 numpy array.
-
-    :param audio_format: The audio format describing the PCM data.
-    :param pcm_chunk: Raw PCM audio data.
-    """
-    import torch  # noqa: PLC0415
-
-    content_type = audio_format.content_type
-    writable = bytearray(pcm_chunk)
-
-    if content_type == ContentType.PCM_F32LE:
-        audio = torch.frombuffer(writable, dtype=torch.float32).clone()
-    elif content_type == ContentType.PCM_F64LE:
-        audio = torch.frombuffer(writable, dtype=torch.float64).clone().to(torch.float32)
-    elif content_type == ContentType.PCM_S32LE:
-        audio = (
-            torch.frombuffer(writable, dtype=torch.int32).clone().to(torch.float32) / 2147483648.0
-        )
-    elif content_type == ContentType.PCM_S24LE:
-        raw = torch.frombuffer(writable, dtype=torch.uint8).clone()
-        raw = raw[: (raw.numel() // 3) * 3].reshape(-1, 3).to(torch.int32)
-        audio = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
-        audio = torch.where(audio & 0x800000 != 0, audio - 0x1000000, audio)
-        audio = audio.to(torch.float32) / 8388608.0
-    else:
-        audio = torch.frombuffer(writable, dtype=torch.int16).clone().to(torch.float32) / 32768.0
-
-    channels = audio_format.channels
-    if channels > 1:
-        frame_samples = (audio.numel() // channels) * channels
-        audio = audio[:frame_samples].reshape(-1, channels).mean(dim=1)
-
-    return np.asarray(audio.numpy(), dtype=np.float32)
-
-
-def _decode_resample_extract(
-    audio_format: AudioFormat,
-    block_bytes: bytes,
+def _resample_extract(
+    audio: np.ndarray,
     overlap: np.ndarray | None,
     sample_rate: int,
     resampler: soxr.ResampleStream | None,
     *,
     is_last: bool = False,
-) -> tuple[np.ndarray, np.ndarray, BlockFeatures | None]:
+) -> tuple[np.ndarray, BlockFeatures | None]:
     """
-    Decode PCM bytes, optionally resample, and extract block features in one offloaded call.
+    Optionally resample audio and extract block features in one offloaded call.
 
-    :param audio_format: AudioFormat describing the PCM encoding of block_bytes.
-    :param block_bytes: Raw PCM bytes for one analysis block (or the final tail).
+    :param audio: Mono float32 audio of one analysis block (or the final tail).
     :param overlap: Post-resample samples from the previous block to prepend before
         feature extraction, or None for the first block.
     :param sample_rate: Sample rate expected by extract_block_features
@@ -279,21 +240,19 @@ def _decode_resample_extract(
         ANALYSIS_SAMPLE_RATE.
     :param is_last: Pass True when processing the tail PCM in _finalize so the resampler
         flushes its internal delay buffer.
-    :returns: A 3-tuple of (pre_resample_audio, post_resample_audio, block_features).
-        pre_resample_audio is at the source sample rate (for CLAP dispatch and duration/peak
-        accounting). post_resample_audio is at ANALYSIS_SAMPLE_RATE (for overlap bookkeeping).
+    :returns: A 2-tuple of (post_resample_audio, block_features).
+        post_resample_audio is at ANALYSIS_SAMPLE_RATE (for overlap bookkeeping).
         block_features is None when the audio is too short for meaningful extraction.
     """
-    pre_resample = _pcm_bytes_to_audio(audio_format, block_bytes)
     if resampler is not None:
-        post_resample = resampler.resample_chunk(pre_resample, last=is_last)
+        post_resample = resampler.resample_chunk(audio, last=is_last)
     else:
-        post_resample = pre_resample
+        post_resample = audio
     audio_for_extract = (
         np.concatenate([overlap, post_resample]) if overlap is not None else post_resample
     )
     bf = extract_block_features(audio_for_extract, sample_rate)
-    return pre_resample, post_resample, bf
+    return post_resample, bf
 
 
 class SonicAnalysisProvider(AudioAnalysisProvider):
@@ -305,6 +264,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
     media_types = frozenset({MediaType.TRACK})
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
     has_unloadable_models = True
+    takes_analysis_audio = True
 
     def __init__(
         self,
@@ -409,21 +369,20 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         session.pcm_buffer.extend(pcm_chunk)
         af = session.audio_format
         if len(session.pcm_buffer) >= session.block_bytes:
-            block_bytes = bytes(session.pcm_buffer[: session.block_bytes])
+            audio = np.frombuffer(session.pcm_buffer[: session.block_bytes], dtype=np.float32)
             del session.pcm_buffer[: session.block_bytes]
             t0 = time.monotonic()
-            pre_audio, post_audio, bf = await self._run_offloaded(
-                _decode_resample_extract,
-                af,
-                block_bytes,
+            post_audio, bf = await self._run_offloaded(
+                _resample_extract,
+                audio,
                 session.overlap,
                 ANALYSIS_SAMPLE_RATE,
                 session.resampler,
             )
             session.feature_seconds += time.monotonic() - t0
-            session.total_samples += len(pre_audio)
-            session.peak_absolute = max(session.peak_absolute, float(np.max(np.abs(pre_audio))))
-            self._dispatch_clap_to_targets(session, pre_audio, af.sample_rate)
+            session.total_samples += len(audio)
+            session.peak_absolute = max(session.peak_absolute, float(np.max(np.abs(audio))))
+            self._dispatch_clap_to_targets(session, audio, af.sample_rate)
             session.overlap = post_audio[-OVERLAP_SAMPLES:].copy()
             if bf is not None:
                 merge_block_features(session.accumulated, bf)
@@ -667,19 +626,19 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
 
         if session.pcm_buffer:
             t0 = time.monotonic()
-            pre_audio, _post_audio, bf = await self._run_offloaded(
-                _decode_resample_extract,
-                af,
-                bytes(session.pcm_buffer),
+            audio = np.frombuffer(session.pcm_buffer[:], dtype=np.float32)
+            _post_audio, bf = await self._run_offloaded(
+                _resample_extract,
+                audio,
                 session.overlap,
                 ANALYSIS_SAMPLE_RATE,
                 session.resampler,
                 is_last=True,
             )
             session.feature_seconds += time.monotonic() - t0
-            session.total_samples += len(pre_audio)
-            session.peak_absolute = max(session.peak_absolute, float(np.max(np.abs(pre_audio))))
-            self._dispatch_clap_to_targets(session, pre_audio, af.sample_rate)
+            session.total_samples += len(audio)
+            session.peak_absolute = max(session.peak_absolute, float(np.max(np.abs(audio))))
+            self._dispatch_clap_to_targets(session, audio, af.sample_rate)
             if bf is not None:
                 merge_block_features(session.accumulated, bf)
             session.pcm_buffer.clear()
@@ -723,7 +682,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         Dispatch every planned CLAP window that buffered audio but never filled to 7 seconds.
 
         :param session: The analysis session; the buffers of flushed windows are consumed.
-        :param source_sr: Sample rate the buffered PCM was captured at.
+        :param source_sr: Sample rate of the buffered audio.
         """
         # The vendored wrapper repeat-pads short input, so anything below the floor would
         # blow a sliver of audio up into a full window and embed noise.

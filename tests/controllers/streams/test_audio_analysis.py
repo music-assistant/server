@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -598,6 +599,8 @@ def _make_aa_provider(
     provider.unloading = False
     provider.media_types = frozenset(MediaType)
     provider.process_pcm_chunk = process_pcm_chunk or AsyncMock(return_value=None)
+    provider.takes_analysis_audio = False
+    provider.feed_pcm_chunk = partial(AudioAnalysisProvider.feed_pcm_chunk, provider)
     provider.cancel = AsyncMock(return_value=None)
     provider.abort = AsyncMock(return_value=None)
     return provider
