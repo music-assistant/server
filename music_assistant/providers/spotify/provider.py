@@ -242,8 +242,9 @@ class SpotifyProvider(MusicProvider):
             app_var("spotify_client_id"),
             self.login,
             self._clear_auth_info_global,
-            rate_limit=1,
-            period=2,
+            rate_limit=10,
+            period=5,
+            low_priority_interval=4,
             shared_app=True,
         )
         self._dev_session = self._create_session(
@@ -2707,6 +2708,7 @@ class SpotifyProvider(MusicProvider):
         on_unauthorized: Callable[[], None],
         rate_limit: int,
         period: float,
+        low_priority_interval: float | None = None,
         has_fallback: bool = False,
         shared_app: bool = False,
     ) -> SpotifySession:
@@ -2720,6 +2722,8 @@ class SpotifyProvider(MusicProvider):
         :param on_unauthorized: Drops the cached access token of the session.
         :param rate_limit: Number of requests the session may make per period.
         :param period: Length of the period in seconds.
+        :param low_priority_interval: Seconds between two background requests of the session,
+            None to spread them evenly over the period.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
         :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
@@ -2734,9 +2738,12 @@ class SpotifyProvider(MusicProvider):
                 period=period,
                 # a request the other session serves meanwhile does not wait out a cooldown
                 foreground_waits_out_cooldown=not has_fallback,
+                low_priority_interval=low_priority_interval,
             ),
         )
-        throttler.set_rate_limit(rate_limit=rate_limit, period=period)
+        throttler.set_rate_limit(
+            rate_limit=rate_limit, period=period, low_priority_interval=low_priority_interval
+        )
         return SpotifySession(
             self.mass,
             self.logger,

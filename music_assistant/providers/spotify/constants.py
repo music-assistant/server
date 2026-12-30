@@ -80,7 +80,7 @@ CREDENTIALS_FILE = "credentials.json"
 GLOBAL_SEARCH_TIMEOUT = 4
 # results per media type a search goes deep on the global session (every search without a
 # custom Client ID, and the playlist search with one): each page of 10 is a request on the
-# budget all installs without their own Client ID share (1 per 2 seconds), and it keeps the
+# budget all installs without their own Client ID share (10 per 5 seconds), and it keeps the
 # playlist search within GLOBAL_SEARCH_TIMEOUT
 GLOBAL_SEARCH_LIMIT = 20
 # a podcast's episode list is kept until the podcast goes unused this long, and kept current

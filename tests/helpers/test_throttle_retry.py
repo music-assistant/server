@@ -1009,6 +1009,33 @@ class TestThrottlerPriorities:
             assert await throttler.acquire(RequestPriority.NORMAL) == 0
         assert fake_clock.sleeps == []
 
+    async def test_low_priority_interval_paces_low_requests(self, fake_clock: FakeClock) -> None:
+        """With a low priority interval set, low priority requests are that far apart."""
+        throttler = Throttler(rate_limit=10, period=5, low_priority_interval=4)
+        assert await throttler.acquire(RequestPriority.LOW) == 0
+        assert await throttler.acquire(RequestPriority.LOW) == pytest.approx(4)
+        # a normal request in between does not shorten the wait of the next low one
+        assert await throttler.acquire(RequestPriority.NORMAL) == 0
+        assert await throttler.acquire(RequestPriority.LOW) == pytest.approx(4)
+        assert fake_clock.now == pytest.approx(8)
+
+    async def test_low_priority_interval_leaves_normal_requests_alone(
+        self, fake_clock: FakeClock
+    ) -> None:
+        """With a low priority interval set, normal requests still get the full rate limit."""
+        throttler = Throttler(rate_limit=10, period=5, low_priority_interval=4)
+        assert await throttler.acquire(RequestPriority.LOW) == 0
+        for _ in range(9):
+            assert await throttler.acquire(RequestPriority.NORMAL) == 0
+        assert await throttler.acquire(RequestPriority.NORMAL) == pytest.approx(5)
+
+    async def test_low_priority_interval_keeps_the_headroom(self, fake_clock: FakeClock) -> None:
+        """With a low priority interval set, low priority still uses only its share."""
+        throttler = Throttler(rate_limit=10, period=5, low_priority_interval=4)
+        for _ in range(5):
+            await throttler.acquire(RequestPriority.NORMAL)
+        assert await throttler.acquire(RequestPriority.LOW) == pytest.approx(5)
+
     async def test_low_priority_gets_half_of_a_rate_limit_of_one(
         self, fake_clock: FakeClock
     ) -> None:
@@ -1152,6 +1179,21 @@ class TestThrottlerManagerPriority:
             async with throttler.acquire():
                 pytest.fail("a request went out during a cooldown")
         assert fake_clock.now == 0
+
+    async def test_set_rate_limit_changes_the_low_priority_interval(
+        self, fake_clock: FakeClock
+    ) -> None:
+        """A new rate limit sets the low priority interval, None spreads them over the period."""
+        throttler = ThrottlerManager(rate_limit=10, period=5)
+        throttler.set_rate_limit(rate_limit=10, period=5, low_priority_interval=4)
+        with request_priority(RequestPriority.LOW):
+            async with throttler.acquire():
+                pass
+            async with throttler.acquire() as delay:
+                assert delay == pytest.approx(4)
+            throttler.set_rate_limit(rate_limit=10, period=5)
+            async with throttler.acquire() as delay:
+                assert delay == pytest.approx(1)
 
     async def test_set_rate_limit_changes_the_low_limit(self, fake_clock: FakeClock) -> None:
         """A raised rate limit raises the share of low priority requests along with it."""

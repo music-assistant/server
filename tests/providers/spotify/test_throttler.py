@@ -68,6 +68,12 @@ def _throttlers(provider: SpotifyProvider) -> tuple[ThrottlerManager, ThrottlerM
     return provider._global_session.throttler, provider._dev_session.throttler
 
 
+def _pace(throttler: ThrottlerManager) -> tuple[int, float, float | None]:
+    """Return the rate limit, period and low priority interval of a throttler."""
+    inner = throttler.throttler
+    return inner.rate_limit, inner.period, inner.low_priority_interval
+
+
 @pytest.fixture(autouse=True)
 def clear_throttlers() -> Generator[None]:
     """Start and end every test without a stored throttler, on a known shared client id."""
@@ -128,14 +134,17 @@ async def test_reload_keeps_the_throttlers_and_their_cooldowns() -> None:
 
 
 async def test_default_rate_limit_without_custom_client_id() -> None:
-    """Without a custom Client ID the global throttler runs on 1 request per 2 seconds."""
+    """
+    Without a custom Client ID the global throttler runs on 10 requests per 5 seconds.
+
+    Background requests stay 4 seconds apart.
+    """
     _stored_throttler().set_rate_limit(rate_limit=30, period=30)
 
     provider = _make_provider()
     await provider.handle_async_init()
     global_throttler, _ = _throttlers(provider)
-    assert global_throttler.throttler.rate_limit == 1
-    assert global_throttler.throttler.period == 2
+    assert _pace(global_throttler) == (10, 5, 4)
     assert not provider.dev_session_active
 
 
@@ -146,11 +155,23 @@ async def test_loose_rate_limit_with_custom_client_id() -> None:
 
     await provider.handle_async_init()
     global_throttler, dev_throttler = _throttlers(provider)
-    assert dev_throttler.throttler.rate_limit == 30
-    assert dev_throttler.throttler.period == 30
-    assert global_throttler.throttler.rate_limit == 1
-    assert global_throttler.throttler.period == 2
+    assert _pace(dev_throttler) == (30, 30, None)
+    assert _pace(global_throttler) == (10, 5, 4)
     assert provider.dev_session_active
+
+
+async def test_reload_keeps_the_rate_limits() -> None:
+    """A reload on the stored throttlers ends with the same rate limits as the first load."""
+    setup_values = {CONF_CLIENT_ID: "client", CONF_REFRESH_TOKEN_DEV: "token"}
+    first = _make_provider(setup_values)
+    await first.handle_async_init()
+    first_paces = [_pace(throttler) for throttler in _throttlers(first)]
+
+    second = _make_provider(setup_values)
+    await second.handle_async_init()
+
+    assert [_pace(throttler) for throttler in _throttlers(second)] == first_paces
+    assert first_paces == [(10, 5, 4), (30, 30, None)]
 
 
 async def test_load_during_a_long_cooldown_uses_the_stored_audiobook_answer() -> None:
