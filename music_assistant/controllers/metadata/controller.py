@@ -55,7 +55,6 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import system
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.images import cleanup_thumb_cache
 from music_assistant.helpers.lyrics import extract_lrc_lyrics, normalize_lrc_lyrics
-from music_assistant.helpers.throttle_retry import Throttler
 from music_assistant.helpers.util import try_parse_int
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider
@@ -176,7 +175,6 @@ class MetaDataController(
             "Music Assistant's core controller which handles all metadata for music."
         )
         self.manifest.icon = "book-information-variant"
-        self._throttler = Throttler(1, 30)
         # image-id bookkeeping, all bounded by _IMAGE_ID_LRU_MAX and sharing the
         # same key/id string objects so the combined footprint stays small:
         # - _image_id_forward: (provider, path) -> image_id memo so serializing a
@@ -374,67 +372,66 @@ class MetaDataController(
         :param force_refresh: Refresh the metadata even if it was refreshed recently.
         :return: The item, or None when the item given by its uri is no longer in the library.
         """
-        async with self._throttler:
-            # the refresh fills the household's library item from all its sources
-            with system_auth_context():
-                # an item given by its uri is read once it is its turn, as it may change meanwhile
-                async with self.cache.handle_refresh(force_refresh):
-                    if isinstance(item, str):
-                        try:
-                            retrieved_item = await self.mass.music.get_item_by_uri(item)
-                        except MediaNotFoundError:
-                            # a library item can be removed, or merged into another, while its
-                            # update waits
-                            if not item.startswith("library://"):
-                                raise
-                            self.logger.debug("%s was removed from the library, skipping", item)
-                            return None
-                        if isinstance(retrieved_item, BrowseFolder):
-                            raise TypeError("Cannot update metadata on a BrowseFolder item.")
-                        item = retrieved_item
+        # the refresh fills the household's library item from all its sources
+        with system_auth_context():
+            # an item given by its uri is read once it is its turn, as it may change meanwhile
+            async with self.cache.handle_refresh(force_refresh):
+                if isinstance(item, str):
+                    try:
+                        retrieved_item = await self.mass.music.get_item_by_uri(item)
+                    except MediaNotFoundError:
+                        # a library item can be removed, or merged into another, while its
+                        # update waits
+                        if not item.startswith("library://"):
+                            raise
+                        self.logger.debug("%s was removed from the library, skipping", item)
+                        return None
+                    if isinstance(retrieved_item, BrowseFolder):
+                        raise TypeError("Cannot update metadata on a BrowseFolder item.")
+                    item = retrieved_item
 
-                if item.provider != "library":
-                    # this shouldn't happen but just in case.
-                    raise RuntimeError("Metadata can only be updated for library items")
+            if item.provider != "library":
+                # this shouldn't happen but just in case.
+                raise RuntimeError("Metadata can only be updated for library items")
 
-                try:
-                    if item.media_type == MediaType.ARTIST:
-                        await self._update_artist_metadata(
-                            cast("Artist", item), force_refresh=force_refresh
-                        )
-                        item = await self.mass.music.artists.get_merged_library_item(
-                            cast("Artist", item)
-                        )
-                    if item.media_type == MediaType.ALBUM:
-                        await self._update_album_metadata(
-                            cast("Album", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.TRACK:
-                        await self._update_track_metadata(
-                            cast("Track", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PLAYLIST:
-                        await self._update_playlist_metadata(
-                            cast("Playlist", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.AUDIOBOOK:
-                        await self._update_audiobook_metadata(
-                            cast("Audiobook", item), force_refresh=force_refresh
-                        )
-                    if item.media_type == MediaType.PODCAST:
-                        await self._update_podcast_metadata(
-                            cast("Podcast", item), force_refresh=force_refresh
-                        )
-                except MediaNotFoundError:
-                    # the item can be removed from the library, or merged into another, while its
-                    # update runs
-                    if await self._in_library(item):
-                        raise
-                    self.logger.debug(
-                        "%s %s was removed from the library, skipping",
-                        item.media_type.value,
-                        item.name,
+            try:
+                if item.media_type == MediaType.ARTIST:
+                    await self._update_artist_metadata(
+                        cast("Artist", item), force_refresh=force_refresh
                     )
+                    item = await self.mass.music.artists.get_merged_library_item(
+                        cast("Artist", item)
+                    )
+                if item.media_type == MediaType.ALBUM:
+                    await self._update_album_metadata(
+                        cast("Album", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.TRACK:
+                    await self._update_track_metadata(
+                        cast("Track", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PLAYLIST:
+                    await self._update_playlist_metadata(
+                        cast("Playlist", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.AUDIOBOOK:
+                    await self._update_audiobook_metadata(
+                        cast("Audiobook", item), force_refresh=force_refresh
+                    )
+                if item.media_type == MediaType.PODCAST:
+                    await self._update_podcast_metadata(
+                        cast("Podcast", item), force_refresh=force_refresh
+                    )
+            except MediaNotFoundError:
+                # the item can be removed from the library, or merged into another, while its
+                # update runs
+                if await self._in_library(item):
+                    raise
+                self.logger.debug(
+                    "%s %s was removed from the library, skipping",
+                    item.media_type.value,
+                    item.name,
+                )
         return item
 
     def schedule_update_metadata(self, item: MediaItemType) -> None:
@@ -472,6 +469,8 @@ class MetaDataController(
             translation_key="update_metadata",
             translation_args=[item.name],
             translation_owner=self.translation_owner,
+            # the user opened or played the item, so it goes ahead of other background work
+            priority=True,
             metadata={
                 "task_domain": "metadata_lookup",
                 "item_uri": uri,
@@ -1043,7 +1042,7 @@ class MetaDataController(
             translation_key="link_artist_to_music_services",
             translation_args=[artist.name],
             translation_owner=self.translation_owner,
-            # the user is looking at the artist, so it goes ahead of the metadata refreshes
+            # the user is looking at the artist, so it goes ahead of other background work
             priority=True,
             metadata={"task_domain": "metadata_musicbrainz_relink", "item_uri": uri},
         )
