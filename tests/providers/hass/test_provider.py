@@ -1421,6 +1421,39 @@ async def test_resolve_image_rejects_paths_outside_the_image_endpoints(path: str
         get.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("picture", "expected"),
+    [
+        ("/api/image/serve/0a1b2c/512x512", "/api/image/serve/0a1b2c/512x512"),
+        ("/local/alice.jpg", "/local/alice.jpg"),
+        ("https://example.com/alice.jpg", None),
+        ("/api/states", None),
+        (None, None),
+    ],
+)
+async def test_user_details_hold_the_picture_path_on_home_assistant(
+    picture: str | None, expected: str | None
+) -> None:
+    """
+    The picture of a user is its path on the connected Home Assistant, never another address.
+
+    :param picture: The picture of the person entity.
+    :param expected: The picture path that is returned.
+    """
+    answers: dict[str, Any] = {
+        "config/auth/list": [{"id": "ha_alice", "username": "alice", "name": "Alice"}],
+        "network/url": {"external": "https://ha.example.com", "internal": "http://ha.local:8123"},
+        "person/list": {
+            "storage": [{"user_id": "ha_alice", "name": "Alice", "picture": picture}],
+            "config": [],
+        },
+    }
+    async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):
+        hass.send_command = AsyncMock(side_effect=answers.get)
+
+        assert await provider.get_user_details("ha_alice") == ("alice", "Alice", expected)
+
+
 async def test_registry_update_refreshes_the_engines() -> None:
     """Pick up a feature entity that Home Assistant adds after startup."""
     async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):

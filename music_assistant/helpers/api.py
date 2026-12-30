@@ -58,6 +58,7 @@ PLAYER_ID_ARGUMENTS: Final[frozenset[str]] = frozenset(
 )
 
 _REDACTED = "<redacted>"
+_EMBEDDED_IMAGE_PREFIX = "data:image/"
 _SECRET_KEY_SUFFIXES = (
     "password",
     "passwd",
@@ -81,11 +82,12 @@ _SECRET_KEY_SUFFIXES = (
 _SECRET_KEYS = ("values", "code", "code_verifier")
 _RE_JWT = re.compile(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*")
 # without \u escapes, every redaction needs one of these in the (lowercased) message text:
-# the end of a secret key, a whole secret key or a JWT
+# the end of a secret key, a whole secret key, a JWT or an embedded image
 _SECRET_HINTS = (
     *(f'{suffix}"' for suffix in _SECRET_KEY_SUFFIXES),
     *(f'"{key}"' for key in _SECRET_KEYS),
     "eyj",
+    _EMBEDDED_IMAGE_PREFIX,
 )
 
 
@@ -416,7 +418,8 @@ def redact_secrets(data: Any) -> Any:
     Return a copy of API message data with its secrets replaced by a placeholder, for logging.
 
     Hides every string under a secret-looking key (passwords, tokens, keys, join codes) or a
-    config ``values`` map, and every JWT. The keys and all other values stay readable.
+    config ``values`` map, every JWT and every embedded image. The keys and all other values
+    stay readable.
 
     :param data: Decoded API message data (dicts, lists and scalars).
     """
@@ -849,7 +852,7 @@ def _redact_secrets(data: Any, secret: bool) -> Any:
     :param secret: Whether every string in the data is a secret.
     """
     if isinstance(data, str):
-        if secret and data:
+        if (secret and data) or data.startswith(_EMBEDDED_IMAGE_PREFIX):
             return _REDACTED
         return _RE_JWT.sub(_REDACTED, data) if "eyJ" in data else data
     if isinstance(data, list):

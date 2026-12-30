@@ -161,6 +161,9 @@ Manages individual WebSocket connections:
 - Base classes for authentication providers
 - Built-in username/password provider
 - Home Assistant OAuth provider
+- The picture of a Home Assistant user: read once from the connected Home Assistant, in the
+  background, and kept in `avatar_url` as the data URL of a small JPEG, so it loads wherever Music
+  Assistant does. A picture the user already has stays; clearing it reads the current one again
 - Rate limiting implementation
 
 **Sign-in flow ([helpers/login_flow.py](helpers/login_flow.py)):**

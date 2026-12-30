@@ -183,7 +183,7 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
     if not (ingress_user_id and ingress_username):
         return None
 
-    ha_username, ha_display_name, avatar_url = await get_ha_user_details(mass, ingress_user_id)
+    ha_username, ha_display_name, picture_path = await get_ha_user_details(mass, ingress_user_id)
     linked_user = await mass.webserver.auth.get_user_by_provider_link(
         AuthProviderType.HOME_ASSISTANT, ingress_user_id, include_disabled=True
     )
@@ -202,7 +202,7 @@ async def resolve_ingress_user(mass: MusicAssistant, headers: Mapping[str, str])
             ingress_user_id,
             ha_username or ingress_username,
             ha_display_name or ingress_display_name,
-            avatar_url,
+            picture_path,
             allow_create=True,
         )
     except HomeAssistantLinkRefused:

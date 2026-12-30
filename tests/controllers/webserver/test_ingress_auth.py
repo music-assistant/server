@@ -8,17 +8,19 @@ import hashlib
 import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
+from io import BytesIO
 from typing import TYPE_CHECKING
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from aiohttp import ClientConnectorError, web
+from aiohttp import ClientConnectionError, ClientConnectorError, web
 from aiohttp.client_reqrep import ConnectionKey
 from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import CommandMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.errors import RateLimited
+from PIL import Image
 
 from music_assistant.constants import (
     CONF_AUTH_ALLOW_SELF_REGISTRATION,
@@ -62,6 +64,7 @@ INTERNAL_HA_URL = "http://192.168.1.5:8123"
 EXTERNAL_HA_URL = "https://ha.example.com"
 BASE_MA_URL = "http://192.168.1.10:8095"
 EXTERNAL_MA_URL = "https://music.example.com"
+HA_PICTURE_PATH = "/api/image/serve/0a1b2c/512x512"
 
 
 @pytest.fixture
@@ -99,7 +102,7 @@ def _ready_hass_provider(
     :param mass: The server whose hass provider ready event is set.
     :param ha_user_id: The Home Assistant user id the provider knows about.
     :param admin: Whether that Home Assistant account is an admin.
-    :param details: The (username, display_name, avatar_url) the provider returns for the user.
+    :param details: The (username, display_name, picture_path) the provider returns for the user.
     """
     hass_provider = MagicMock()
     hass_provider.available = True
@@ -1483,3 +1486,254 @@ def _monotonic_after(seconds: float) -> Iterator[None]:
     clock = MagicMock(monotonic=MagicMock(return_value=now + seconds))
     with patch.object(login_flow, "time", clock):
         yield
+
+
+def _picture_provider(
+    mass: MusicAssistant, picture_path: str | None = HA_PICTURE_PATH, picture: bytes | None = None
+) -> MagicMock:
+    """
+    Return a mock Home Assistant provider that knows the user "ha_alice" and its picture.
+
+    :param mass: The server whose hass provider ready event is set.
+    :param picture_path: The picture path of the user in Home Assistant, if any.
+    :param picture: The image Home Assistant serves at that path, a transparent PNG by default.
+    """
+    if picture is None:
+        buffer = BytesIO()
+        Image.new("RGBA", (512, 256), (200, 30, 30, 128)).save(buffer, "PNG")
+        picture = buffer.getvalue()
+    hass_provider = _ready_hass_provider(
+        mass, "ha_alice", admin=False, details=("alice", "Alice", picture_path)
+    )
+    hass_provider.resolve_image = AsyncMock(return_value=picture)
+    return hass_provider
+
+
+async def _sign_in_alice(mass: MusicAssistant, hass_provider: MagicMock, times: int = 1) -> None:
+    """
+    Sign "ha_alice" in through Ingress and wait until its picture is dealt with.
+
+    :param mass: The minimal server serving the request.
+    :param hass_provider: The mock Home Assistant provider.
+    :param times: The number of requests sent at the same time.
+    """
+    headers = {"X-Remote-User-ID": "ha_alice", "X-Remote-User-Name": "alice"}
+    with _ingress_request(mass, headers, hass_provider=hass_provider):
+        users = await asyncio.gather(
+            *(auth_middleware.resolve_ingress_user(mass, headers) for _ in range(times))
+        )
+        assert all(users)
+        await asyncio.gather(
+            *(task for key, task in mass._tracked_tasks.items() if key.startswith("ha_picture"))
+        )
+
+
+async def _get_alice(auth_manager: AuthenticationManager) -> User:
+    """
+    Return the stored user that "ha_alice" signs in as.
+
+    :param auth_manager: The authentication manager the user is stored in.
+    """
+    user = await auth_manager.get_user_by_provider_link(AuthProviderType.HOME_ASSISTANT, "ha_alice")
+    assert user is not None
+    return user
+
+
+async def test_a_new_ha_user_gets_its_picture_stored_as_a_small_jpeg(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The picture of a new Home Assistant user is kept in Music Assistant itself."""
+    hass_provider = _picture_provider(auth_manager.mass)
+
+    await _sign_in_alice(auth_manager.mass, hass_provider)
+
+    avatar_url = (await _get_alice(auth_manager)).avatar_url
+    assert avatar_url is not None
+    assert avatar_url.startswith("data:image/jpeg;base64,")
+    with Image.open(BytesIO(base64.b64decode(avatar_url.partition(",")[2]))) as image:
+        assert image.format == "JPEG"
+        assert image.size == (128, 64)
+    hass_provider.resolve_image.assert_awaited_once_with(HA_PICTURE_PATH)
+
+
+@pytest.mark.parametrize(
+    ("avatar_url", "picture_path"),
+    [
+        ("https://ha.example.com/api/image/serve/previous/512x512", HA_PICTURE_PATH),
+        ("http://192.168.1.2:8123/local/alice.jpg", "/local/alice.jpg"),
+    ],
+    ids=["uploaded", "local_file"],
+)
+async def test_a_stored_ha_picture_url_is_replaced_by_the_picture(
+    auth_manager: AuthenticationManager, avatar_url: str, picture_path: str
+) -> None:
+    """
+    A user whose picture is an address on Home Assistant gets the picture itself.
+
+    :param avatar_url: The stored picture URL.
+    :param picture_path: The picture path of the user in Home Assistant.
+    """
+    user = await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+    await auth_manager.update_user(user, avatar_url=avatar_url)
+
+    await _sign_in_alice(auth_manager.mass, _picture_provider(auth_manager.mass, picture_path))
+
+    stored = (await _get_alice(auth_manager)).avatar_url
+    assert stored is not None
+    assert stored.startswith("data:image/jpeg;base64,")
+
+
+@pytest.mark.parametrize(
+    "avatar_url",
+    ["https://example.com/alice.jpg", "data:image/jpeg;base64,/9j/", "http://[not a url"],
+    ids=["typed_by_the_user", "already_read", "malformed"],
+)
+async def test_another_stored_picture_is_kept_without_a_read(
+    auth_manager: AuthenticationManager, avatar_url: str
+) -> None:
+    """
+    A picture that is no address on Home Assistant is left alone, the name still refreshes.
+
+    :param avatar_url: The stored picture.
+    """
+    user = await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+    await auth_manager.update_user(user, avatar_url=avatar_url)
+    hass_provider = _picture_provider(auth_manager.mass)
+
+    await _sign_in_alice(auth_manager.mass, hass_provider)
+
+    stored = await _get_alice(auth_manager)
+    assert stored.avatar_url == avatar_url
+    assert stored.display_name == "Alice"
+    hass_provider.resolve_image.assert_not_awaited()
+
+
+async def test_a_cleared_picture_is_read_from_home_assistant_again(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Clearing the picture picks up the current one, also when its path did not change."""
+    mass = auth_manager.mass
+    await _sign_in_alice(mass, _picture_provider(mass, "/local/alice.png"))
+    user = await _get_alice(auth_manager)
+    first = user.avatar_url
+    await auth_manager.update_user(user, avatar_url="")
+    buffer = BytesIO()
+    Image.new("RGB", (64, 64), (0, 200, 0)).save(buffer, "PNG")
+
+    await _sign_in_alice(mass, _picture_provider(mass, "/local/alice.png", buffer.getvalue()))
+
+    second = (await _get_alice(auth_manager)).avatar_url
+    assert first is not None
+    assert second is not None
+    assert second.startswith("data:image/jpeg;base64,")
+    assert second != first
+
+
+async def test_a_failed_picture_read_keeps_the_sign_in_and_waits_before_a_retry(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A failed read leaves the stored value alone and is only tried again after a while."""
+    mass = auth_manager.mass
+    old_url = f"https://ha.example.com{HA_PICTURE_PATH}"
+    user = await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+    await auth_manager.update_user(user, avatar_url=old_url)
+    hass_provider = _picture_provider(mass)
+    picture = hass_provider.resolve_image.return_value
+    hass_provider.resolve_image.side_effect = [ClientConnectionError("gone"), picture]
+
+    await _sign_in_alice(mass, hass_provider)
+    await _sign_in_alice(mass, hass_provider)
+
+    assert (await _get_alice(auth_manager)).avatar_url == old_url
+    hass_provider.resolve_image.assert_awaited_once()
+
+    auth_manager.ha_picture_retry_at[user.user_id] -= auth_providers.HA_PICTURE_RETRY_DELAY
+    await _sign_in_alice(mass, hass_provider)
+
+    stored = (await _get_alice(auth_manager)).avatar_url
+    assert stored is not None
+    assert stored.startswith("data:image/jpeg;base64,")
+
+
+async def test_no_picture_in_home_assistant_means_no_read(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A Home Assistant user without a picture signs in without one."""
+    hass_provider = _picture_provider(auth_manager.mass, picture_path=None)
+
+    await _sign_in_alice(auth_manager.mass, hass_provider)
+
+    assert (await _get_alice(auth_manager)).avatar_url is None
+    hass_provider.resolve_image.assert_not_awaited()
+
+
+async def test_an_oversized_picture_is_not_stored(auth_manager: AuthenticationManager) -> None:
+    """A picture that stays over the size limit is not stored."""
+    hass_provider = _picture_provider(auth_manager.mass)
+
+    with patch.object(auth_providers, "HA_PICTURE_MAX_LENGTH", 100):
+        await _sign_in_alice(auth_manager.mass, hass_provider)
+
+    assert (await _get_alice(auth_manager)).avatar_url is None
+    hass_provider.resolve_image.assert_awaited_once()
+
+
+async def test_a_picture_that_does_not_become_a_jpeg_is_not_stored(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An SVG, which is not converted, is not stored."""
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    hass_provider = _picture_provider(auth_manager.mass, picture=svg)
+
+    await _sign_in_alice(auth_manager.mass, hass_provider)
+
+    assert (await _get_alice(auth_manager)).avatar_url is None
+    hass_provider.resolve_image.assert_awaited_once()
+
+
+async def test_sign_ins_at_the_same_time_read_the_picture_once_without_waiting_for_it(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Parallel requests of one user are answered while a single read is still running."""
+    mass = auth_manager.mass
+    await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+    hass_provider = _picture_provider(mass)
+    picture: bytes = hass_provider.resolve_image.return_value
+    answer = asyncio.Event()
+
+    async def _slow_read(_path: str) -> bytes:
+        await answer.wait()
+        return picture
+
+    hass_provider.resolve_image.side_effect = _slow_read
+    headers = {"X-Remote-User-ID": "ha_alice", "X-Remote-User-Name": "alice"}
+    with _ingress_request(mass, headers, hass_provider=hass_provider):
+        async with asyncio.timeout(10):
+            users = await asyncio.gather(
+                *(auth_middleware.resolve_ingress_user(mass, headers) for _ in range(5))
+            )
+    assert all(user is not None and user.avatar_url is None for user in users)
+
+    answer.set()
+    await _sign_in_alice(mass, hass_provider)
+
+    hass_provider.resolve_image.assert_awaited_once()
+    assert (await _get_alice(auth_manager)).avatar_url is not None
+
+
+async def test_a_picture_set_during_the_read_is_kept(auth_manager: AuthenticationManager) -> None:
+    """A picture the user sets while the one of Home Assistant is read wins."""
+    mass = auth_manager.mass
+    user = await _create_user(auth_manager, "alice", ha_user_id="ha_alice")
+    hass_provider = _picture_provider(mass)
+    picture: bytes = hass_provider.resolve_image.return_value
+
+    async def _read_while_the_user_sets_one(_path: str) -> bytes:
+        await auth_manager.update_user(user, avatar_url="https://example.com/alice.jpg")
+        return picture
+
+    hass_provider.resolve_image.side_effect = _read_while_the_user_sets_one
+
+    await _sign_in_alice(mass, hass_provider)
+
+    assert (await _get_alice(auth_manager)).avatar_url == "https://example.com/alice.jpg"
