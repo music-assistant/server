@@ -343,6 +343,22 @@ async def test_catalog_loading_and_lazy_locale(
     assert ctrl.get_translation("common.settings.username.label", "nl") == "Gebruikersnaam"
 
 
+async def test_empty_translation_falls_back_to_english(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text that a locale file leaves empty reads in English."""
+    (tmp_path / "en.json").write_text('{"common.media.genre.blues.name": "Blues"}')
+    (tmp_path / "pt_PT.json").write_text('{"common.media.genre.blues.name": ""}')
+    monkeypatch.setattr(translations_module, "TRANSLATIONS_PATH", str(tmp_path))
+    monkeypatch.setattr(translations_module, "SOURCE_FILE", str(tmp_path / "en.json"))
+
+    ctrl = _make_controller()
+    await ctrl.setup(None)  # type: ignore[arg-type]
+    await ctrl.ensure_locale_loaded("pt_PT")
+
+    assert ctrl.get_translation("common.media.genre.blues.name", "pt_PT") == "Blues"
+
+
 def _nl_controller() -> TranslationController:
     """Build a controller pre-populated with English source + an nl translation bundle."""
     ctrl = _make_controller()
