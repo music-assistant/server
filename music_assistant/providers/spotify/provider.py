@@ -242,8 +242,10 @@ class SpotifyProvider(MusicProvider):
             app_var("spotify_client_id"),
             self.login,
             self._clear_auth_info_global,
-            rate_limit=10,
-            period=5,
+            # a short period: playback and search wait only a few seconds for an answer, so a
+            # long run of pages must not leave them without a slot for longer
+            rate_limit=2,
+            period=1,
             low_priority_interval=4,
             shared_app=True,
         )

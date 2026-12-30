@@ -1,5 +1,6 @@
 """Tests for the Spotify session throttlers across (re)loads of the provider."""
 
+import asyncio
 from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.errors import RateLimited
 
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.helpers.throttle_retry import RequestPriority, ThrottlerManager
 from music_assistant.providers.spotify import provider as provider_module
 from music_assistant.providers.spotify.constants import (
     CONF_ACCOUNT_ID,
@@ -15,6 +16,7 @@ from music_assistant.providers.spotify.constants import (
     CONF_AUDIOBOOKS_SUPPORTED,
     CONF_CLIENT_ID,
     CONF_REFRESH_TOKEN_DEV,
+    PLAYING_ELSEWHERE_TIMEOUT,
 )
 from music_assistant.providers.spotify.provider import SpotifyProvider
 
@@ -135,7 +137,7 @@ async def test_reload_keeps_the_throttlers_and_their_cooldowns() -> None:
 
 async def test_default_rate_limit_without_custom_client_id() -> None:
     """
-    Without a custom Client ID the global throttler runs on 10 requests per 5 seconds.
+    Without a custom Client ID the global throttler runs on 2 requests per second.
 
     Background requests stay 4 seconds apart.
     """
@@ -144,7 +146,7 @@ async def test_default_rate_limit_without_custom_client_id() -> None:
     provider = _make_provider()
     await provider.handle_async_init()
     global_throttler, _ = _throttlers(provider)
-    assert _pace(global_throttler) == (10, 5, 4)
+    assert _pace(global_throttler) == (2, 1, 4)
     assert not provider.dev_session_active
 
 
@@ -156,8 +158,22 @@ async def test_loose_rate_limit_with_custom_client_id() -> None:
     await provider.handle_async_init()
     global_throttler, dev_throttler = _throttlers(provider)
     assert _pace(dev_throttler) == (30, 30, None)
-    assert _pace(global_throttler) == (10, 5, 4)
+    assert _pace(global_throttler) == (2, 1, 4)
     assert provider.dev_session_active
+
+
+async def test_playback_gets_a_slot_in_time_after_a_long_run_of_pages() -> None:
+    """Reading a long playlist leaves a slot for the check where the account plays."""
+    provider = _make_provider()
+    await provider.handle_async_init()
+    throttler = _throttlers(provider)[0].throttler
+    for _ in range(throttler.rate_limit):
+        assert await throttler.acquire(RequestPriority.NORMAL) == 0
+
+    async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+        waited = await throttler.acquire(RequestPriority.HIGH)
+
+    assert waited > 0
 
 
 async def test_reload_keeps_the_rate_limits() -> None:
@@ -171,7 +187,7 @@ async def test_reload_keeps_the_rate_limits() -> None:
     await second.handle_async_init()
 
     assert [_pace(throttler) for throttler in _throttlers(second)] == first_paces
-    assert first_paces == [(10, 5, 4), (30, 30, None)]
+    assert first_paces == [(2, 1, 4), (30, 30, None)]
 
 
 async def test_load_during_a_long_cooldown_uses_the_stored_audiobook_answer() -> None:
