@@ -171,6 +171,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_pending,
 )
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
     get_mime_type,
@@ -208,6 +209,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
     from music_assistant_models.config_entries import CoreConfig
+    from music_assistant_models.media_items import Audiobook, PodcastEpisode, Track
     from music_assistant_models.player import PlayerMedia
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
@@ -1519,6 +1521,44 @@ class StreamsController(CoreController):
             not available.
         """
         return await self._live_sources.open_audio_source_stream(media, consumer_player_id)
+
+    def get_item_stream(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        pcm_format: AudioFormat,
+        seek_position: int = 0,
+        queue_id: str | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item as raw PCM, at playback speed after a head start.
+
+        For a provider that needs the audio of an item itself. It is the plain audio of the
+        item, without volume normalization, crossfade or DSP. It does not count as a play and
+        changes nothing in a queue. Close the stream when it is not read to its end: it keeps
+        a stream of the music source in use while it is open.
+
+        The provider mappings of the item decide where the audio can come from: pass a copy
+        with only one of them to get that exact copy of the item. The next one is tried when a
+        source has no stream to spare or does not deliver, until there is audio. Errors are
+        raised where the stream is read.
+
+        :param item: A track, audiobook or podcast episode, or its uri.
+        :param pcm_format: The PCM format to deliver the audio in.
+        :param seek_position: Position in seconds to start from.
+        :param queue_id: The queue the audio is for, which gets it from the music sources of
+            the user it plays for. Without one these are the sources of the user of the current
+            request, or the ones everyone may use when there is no such user.
+        :raises InvalidDataError: If the item has no end, like a radio station or a live source,
+            or the format is not PCM.
+        :raises MediaNotFoundError: If none of the music sources has the item.
+        :raises ProviderStreamLimitError: If the music source has no stream to spare.
+        :raises AudioError: If the music source does not deliver the audio, or not from the
+            requested position.
+        """
+        # the user is read here, as the stream may be read outside of the request
+        return self.audio.get_item_stream(
+            item, pcm_format, seek_position, queue_id, get_current_user()
+        )
 
     async def get_preview_stream(
         self,

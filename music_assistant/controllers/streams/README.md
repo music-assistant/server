@@ -23,6 +23,7 @@ This document provides an overview of the Music Assistant Streams Controller arc
   - [Audio Passthrough](#audio-passthrough)
   - [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)
   - [A Stream Asked for as a Part of a File](#a-stream-asked-for-as-a-part-of-a-file)
+  - [An Item outside a Queue](#an-item-outside-a-queue)
   - [Pacing](#pacing)
 - [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
@@ -307,6 +308,7 @@ A live source skips the buffer and the steps up to the encode: `get_audio_source
 | `GET /info` | `_handle_info_request` | The reachability probe (see [Network Architecture](#network-architecture)) |
 | `get_stream()` | | Raw PCM of the same media, for player providers that consume it directly (see [Players by Trait](#players-by-trait)) |
 | `open_audio_source_stream()` | | Selects a live source that plays on a player, so a raw PCM consumer can pick its format first |
+| `get_item_stream()` | | Raw PCM of one item, for a provider that needs its audio outside a queue (see [An Item outside a Queue](#an-item-outside-a-queue)) |
 
 The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`, and plus `/media.m3u8` for a track as HLS (see [Audio Passthrough](#audio-passthrough)).
 
@@ -587,6 +589,15 @@ Some renderers ask for every url as they ask for a file: with a `Range` request 
 - A player that reads up to the declared size has read a whole file and asks for no more, while the station or the source goes on. The queue of a station then restarts where it plays now, only while the player still plays the queue (`restart_lost_flow_stream()`, within its limits): not after a pause or another source chosen on the device. A live source ends there, and is not selected again by itself.
 - A part that ends before its last byte (the station or the source ended, a newer request took the source over, or the stream failed) closes the connection of its response: the player would wait for the bytes it was told of.
 
+### An Item outside a Queue
+
+`get_item_stream()` gives a provider the audio of one track, audiobook or podcast episode as raw PCM, for the rare case that it needs that audio itself. It is the plain audio of the item, without volume normalization, crossfade or DSP. It counts as no play and changes nothing in a queue.
+
+- **Source**: the provider mappings of the item decide where the audio can come from, so a caller that wants one exact copy passes the item with only that mapping. They are ranked as for a queue (see [Stream Source Selection](#stream-source-selection)): for the user of the queue the audio is for, else for the user of the request, else for anonymous playback. No other copy is searched for.
+- **Failover**: a source that has no free stream slot, plays on a device outside Music Assistant, can not start at the position asked for or delivers nothing gives way to the next one, until there is audio. After that an error ends the stream.
+- **Stream slot**: the stream holds a slot of its source until it ends or is closed. For a queue that is the slot the source keeps for it, if there is one.
+- **Pace**: playback speed after a head start, see [Pacing](#pacing).
+
 ### Pacing
 
 No stream of provider audio to a player leaves the server much faster than it plays. This is a guard of the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md): Music Assistant streams audio for listening, not for collecting, so pulling a catalogue takes as long as listening to it. The [rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/) say the same to provider authors. The pacing is deliberate and must stay: do not loosen it to fix slow buffering. Each way a stream goes out has a mechanism of its own, with its numbers in `constants.py`:
@@ -595,6 +606,7 @@ No stream of provider audio to a player leaves the server much faster than it pl
 - The head start is the cushion a player holds at a start, at a track boundary and through a stall. Past it a stream goes at playback speed: a player that never stops reading (the flow stream) must not run ever further ahead, which some receivers do not survive. A live HLS stream rounds its head start up to whole segments (see [A Stream without a Length as HLS](#a-stream-without-a-length-as-hls)). The universal group and the MSX bridge pace the streams they serve with the same arguments.
 - **A file** is paced by its allowance (`FileStream.burst`). Audio the file never sent goes out no further ahead than its head start (`FILE_HEAD_START`: 60 seconds, 12 for a source that hands its audio over just-in-time) plus `ALLOWANCE_RATE` (1.1) seconds for every second since its first request. Audio it sent before is free, so a player that seeks back, resumes or takes over a group gets it at once. Each encode hands over its burst and then runs at playback speed by the same readrate. See [A Track as a File](#a-track-as-a-file).
 - **An HLS stream with a length** holds each request for a segment (`HlsStream.hold_seconds`); its encode has no readrate of its own. A segment never sent counts against the same allowance as a file. A segment also waits until it starts within `LEAD_CAP_SECONDS` (30 seconds) of where the player is estimated to play, so a player that asks for every listed segment at once keeps its allowance for a seek. See [A Track as HLS](#a-track-as-hls).
+- **An item outside a queue** is raw PCM that the server paces itself (`realtime_pcm_pacer`): the head start of a file, then playback speed. A reader that fell behind catches up at twice that speed. See [An Item outside a Queue](#an-item-outside-a-queue).
 - **A live source** gets the readrate of its kind when its stream is encoded (above). A source that can deliver faster than it plays (librespot's pipe backend, a decoder) sets `needs_pacing` in its stream details, as it would otherwise fill every buffer behind it with audio, and a skip would lag. Raw PCM that the server reads from such a source itself (from its provider, or from its named pipe when the stream reads the format it delivers) is first handed on at its own sample rate, after half a second (`LIVE_SOURCE_INPUT_BURST`, `realtime_pcm_pacer`), to ffmpeg or straight to the stream: that is all the pacing a WAV gets that passes the PCM of the source through unchanged. Where ffmpeg decodes such a source, it reads it with `-readrate` and the same burst on its input as well, which alone holds to playback speed what the pacer does not pace: a named pipe that ffmpeg reads itself, and a compressed stream. A raw PCM consumer that keeps a reserve of its own (`PlayerProtocol.keeps_live_source_reserve`) gets no such half second, which it would keep as extra delay. A source that a sender pushes at playback pace (a receiver) leaves `needs_pacing` off: its sender holds it to playback speed already.
 
 The usage policy also limits how many sources run at once. Every source stream of a music provider holds one of its stream slots while it runs, also the probe of its format (`MusicProvider.acquire_stream_slot`). A streaming provider has five by default (`max_concurrent_streams`), lower where its service enforces less; a local source has no limit. A stream that finds no free slot waits for one, until a timeout when its caller sets one (`ProviderStreamLimitError`). The [player queues README](../player_queues/README.md) says which buffer gives its slot up, and when a slot stays reserved for a queue.
