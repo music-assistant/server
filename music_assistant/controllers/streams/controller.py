@@ -317,7 +317,9 @@ class StreamsController(CoreController):
         # the first of them and the network fingerprint watches the whole list for changes
         self._publish_addresses: list[str] = []
         # the network as it was at the previous setup, to spot a runtime change
-        self._network_fingerprint: tuple[str, bool, str, int, tuple[str, ...]] | None = None
+        self._network_fingerprint: (
+            tuple[str, bool, str, int, tuple[str, ...]] | tuple[()] | None
+        ) = None
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
@@ -4173,6 +4175,9 @@ class StreamsController(CoreController):
         if previous is None or previous == current:
             self._network_fingerprint = current
             return
+        # a second config change can cut this run short with only a part moved over, so the next
+        # one runs again whatever the network is by then, the previous one included
+        self._network_fingerprint = ()
         await self.mass.discovery.follow_player_network()
         # these providers bind or advertise the network while they load, so a plain
         # reload is what moves them over - they share no lighter rebind path
@@ -4196,8 +4201,6 @@ class StreamsController(CoreController):
                     str(err) or err.__class__.__name__,
                     exc_info=err,
                 )
-        # only mark the new network as applied once the loop completed, so a run cut short
-        # by a second config change runs again on the next reload
         self._network_fingerprint = current
 
     def _setup_derived_loggers(self, config: CoreConfig) -> None:

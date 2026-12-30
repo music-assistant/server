@@ -229,8 +229,8 @@ class DiscoveryController(CoreController):
         """Search for players on the network(s) the streams controller serves them on."""
         zc_args = get_zeroconf_args(self.mass.streams.use_all_networks)
         if zc_args != self._aiozc_args:
-            self._aiozc_args = zc_args
             await self.aiozc.async_update_interfaces(**zc_args)
+            self._aiozc_args = zc_args
         previous = None
         if (search_ip := await self._get_player_search_ip()) != self._player_search_ip:
             previous = self._player_aiozc
@@ -238,10 +238,12 @@ class DiscoveryController(CoreController):
             self._player_search_ip = search_ip
             if search_ip:
                 self.logger.info("Searching for players on the network of %s only", search_ip)
-        # a new browser asks for the services on every network it is on now
-        await self._setup_mdns_browser()
-        if previous is not None:
-            await previous.async_close()
+        try:
+            # a new browser asks for the services on every network it is on now
+            await self._setup_mdns_browser()
+        finally:
+            if previous is not None:
+                await previous.async_close()
         self.mass.create_task(self._run_upnp_discovery_cycle(), task_id=UPNP_DISCOVERY_TASK_ID)
 
     async def refresh_mdns_browser(self) -> None:
@@ -873,12 +875,17 @@ async def _create_player_aiozc(source_ip: str) -> AsyncZeroconf:
     :param source_ip: The IPv4 address of this host on that network.
     """
     aiozc = AsyncZeroconf(interfaces=[source_ip], ip_version=IPVersion.V4Only)
-    await aiozc.zeroconf.async_wait_for_start()
-    if sys.platform == "linux":
-        # Linux gives a multicast socket what arrives for a group on any network another socket
-        # of this host joined it on, so without this it hears the networks of aiozc as well
-        for reader in aiozc.zeroconf.engine.readers:
-            reader.sock.setsockopt(socket.IPPROTO_IP, _IP_MULTICAST_ALL, 0)
+    try:
+        await aiozc.zeroconf.async_wait_for_start()
+        if sys.platform == "linux":
+            # Linux gives a multicast socket what arrives for a group on any network another
+            # socket of this host joined it on, so without this it hears the networks of aiozc
+            # as well
+            for reader in aiozc.zeroconf.engine.readers:
+                reader.sock.setsockopt(socket.IPPROTO_IP, _IP_MULTICAST_ALL, 0)
+    except BaseException:
+        await aiozc.async_close()
+        raise
     return aiozc
 
 

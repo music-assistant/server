@@ -341,6 +341,13 @@ def _adapter(name: str, ip: str) -> ifaddr.Adapter:
     return ifaddr.Adapter(name, name, [ifaddr.IP(ip, 24, name)])
 
 
+def _zeroconf_instance(**_kwargs: object) -> MagicMock:
+    """Return a stand-in for an AsyncZeroconf instance of its own."""
+    aiozc = MagicMock(spec=AsyncZeroconf, zeroconf=MagicMock())
+    aiozc.zeroconf.async_wait_for_start = AsyncMock()
+    return aiozc
+
+
 @pytest.fixture
 def two_networks(mass_minimal: MusicAssistant) -> Iterator[MagicMock]:
     """
@@ -352,13 +359,8 @@ def two_networks(mass_minimal: MusicAssistant) -> Iterator[MagicMock]:
     mass_minimal._provider_manifests["cast"] = MagicMock(mdns_discovery=["_cast._tcp.local."])
     module = "music_assistant.controllers.discovery.controller"
 
-    def create(**_kwargs: object) -> MagicMock:
-        aiozc = MagicMock(spec=AsyncZeroconf, zeroconf=MagicMock())
-        aiozc.zeroconf.async_wait_for_start = AsyncMock()
-        return aiozc
-
     with (
-        patch(f"{module}.AsyncZeroconf", side_effect=create) as async_zeroconf,
+        patch(f"{module}.AsyncZeroconf", side_effect=_zeroconf_instance) as async_zeroconf,
         patch(f"{module}.AsyncServiceBrowser", side_effect=lambda *_a, **_k: AsyncMock()),
         patch(f"{module}.get_zeroconf_args", return_value={}),
         patch(
@@ -410,6 +412,27 @@ async def test_players_are_searched_on_the_picked_network_only(
     picked.async_close.assert_awaited_once()
     assert discovery.player_aiozc is shared
     shared.async_close.assert_not_called()
+
+
+async def test_an_interrupted_change_leaves_no_instance_behind(
+    mass_minimal: MusicAssistant, two_networks: MagicMock
+) -> None:
+    """An instance that is not taken in use is closed, and the next change makes a new one."""
+    discovery = mass_minimal.discovery
+    mass_minimal.streams = MagicMock(bind_ip="192.168.20.10", use_all_networks=False)
+    interrupted, picked = _zeroconf_instance(), _zeroconf_instance()
+    interrupted.zeroconf.async_wait_for_start.side_effect = asyncio.CancelledError
+    two_networks.side_effect = [interrupted, picked]
+
+    with pytest.raises(asyncio.CancelledError):
+        await discovery.follow_player_network()
+
+    interrupted.async_close.assert_awaited_once()
+    assert discovery.player_aiozc is discovery.aiozc
+
+    await discovery.follow_player_network()
+
+    assert discovery.player_aiozc is picked
 
 
 @pytest.mark.parametrize("bind_ip", ["0.0.0.0", "::", "127.0.0.1", "fd00::5"])

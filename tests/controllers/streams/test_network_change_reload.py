@@ -132,6 +132,26 @@ async def test_applied_network_is_not_reloaded_again() -> None:
 
 
 @pytest.mark.asyncio
+async def test_change_back_after_an_interrupted_run_is_applied() -> None:
+    """A run cut short moved a part over, so going back to the previous network runs as well."""
+    controller = _streams_controller(_provider("sendspin", follows_network=True))
+    mass = _mass(controller)
+    await controller._reload_network_dependent_providers()
+
+    controller._bind_ip = "192.168.1.9"
+    mass.load_provider_config.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await controller._reload_network_dependent_providers()
+
+    controller._bind_ip = BIND_IP
+    mass.load_provider_config.side_effect = None
+    await controller._reload_network_dependent_providers()
+
+    assert mass.discovery.follow_player_network.await_count == 2
+    assert _reloaded(controller) == ["sendspin", "sendspin"]
+
+
+@pytest.mark.asyncio
 async def test_interrupted_run_does_not_mark_the_network_applied() -> None:
     """A second config change cancels the run, so the next reload goes over them again."""
     controller = _streams_controller(_provider("sendspin", follows_network=True))

@@ -51,7 +51,7 @@
     },
     "bind_ip": {
       "label": "Network of your players and devices",
-      "description": "The network your speakers and other devices are on. Music Assistant looks for them there and sends them their music over it.\n\n- **Automatic**: every network this server is connected to. This fits almost everyone.\n- **One network**: only that network. Choose this if your server is on several networks and your speakers are on one of them.\n- **All networks**: the networks of Docker, virtual machines and VPNs as well.\n\nThis does not change on which network you can open Music Assistant.",
+      "description": "The network your speakers and other devices are on. Music Assistant looks for them there and sends them their music over it.\n\n- **Automatic**: every network this server is connected to, except those of Docker, virtual machines and VPNs. This fits almost everyone.\n- **One network**: only that network. Choose this if your server is on several networks and your speakers are on one of them.\n- **All networks**: every network, including those of Docker, virtual machines and VPNs.\n\nThis does not change on which network you can open Music Assistant.",
       "options": {
         "automatic": "Automatic",
         "all": "All networks, including Docker and VPN"
