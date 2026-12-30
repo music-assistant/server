@@ -57,6 +57,7 @@ every scenario test once and that every test it names exists.
 - [A pause, a stop and the end of a queue](#a-pause-a-stop-and-the-end-of-a-queue) (PAUSE)
 - [A pause on a player that can not pause](#a-pause-on-a-player-that-can-not-pause) (PAUSE)
 - [A live source that pauses](#a-live-source-that-pauses) (SOURCE)
+- [Moving music to another player](#moving-music-to-another-player) (MOVE)
 
 ## A device appears
 
@@ -2034,11 +2035,13 @@ stopped playing it, and holds them for 10 s more: a sync group once its music ha
 universal group while its stream still runs. When Downstairs or Office is stopped in that time, or
 Downstairs is ungrouped, Kitchen and Office are free at once. Music that is played on Office in
 that time starts at once when Downstairs is a sync group with a fixed member list: Downstairs lets
-Office go first.
+Office go first. A sync group that is stopped while it plays frees them as soon as Kitchen, its
+leader, reports that it let go of Office, also when Kitchen reports its own stop before that.
 
 - End-to-end: **yes**. Two virtual Squeezelite players.
 - Proven by:
   - `test_group_stop.py::test_a_group_that_is_stopped_after_its_music_ended_frees_its_members`
+  - `test_group_stop.py::test_a_stopped_sync_group_frees_its_members_when_its_leader_reports_late`
   - `test_group_stop.py::test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_at_once`
 
 ### GROUP-21 · A group comes back after a restart with its members
@@ -3275,3 +3278,20 @@ speakers are idle and free again; a stop also ends the session of Spotify.
   - `test_paused_live_source.py::test_a_paused_sync_group_lets_its_speakers_go_at_the_pause_timeout`
   - `test_paused_live_source.py::test_a_stop_of_a_paused_sync_group_lets_the_source_go`
   - `test_paused_live_source.py::test_a_sync_group_whose_source_ends_while_paused_goes_idle`
+
+## Moving music to another player
+
+A move of the music of one player to another hands the items, the position and the play
+settings of its queue to the queue of the other player, and leaves its own queue empty.
+
+### MOVE-18 · A move between sync groups that share speakers plays on every speaker of the target
+
+A sync group of Kitchen, Office and Den plays, and its music moves to another sync group that
+shares speakers with it: one that Kitchen leads as well, or one that Living leads and that has all
+three as members. The target plays on all of its speakers from the start, for a group with fixed
+members and for a dynamic one, also when Kitchen reports only after the command, one by one, that
+it let go of its members.
+
+- End-to-end: **possible with** three AirPlay receivers: the source plays on two of them, and the
+  third one leads the target.
+- Proven by: `test_queue_move.py::test_a_move_between_sync_groups_that_share_speakers_plays_on_all_of_the_target`
