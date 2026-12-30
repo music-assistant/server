@@ -46,6 +46,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_drop_upnp_network_scan,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -3833,6 +3834,41 @@ def test_migrate_self_registration_leaves_other_data_alone(data: dict[str, Any])
     before = deepcopy(data)
 
     assert _migrate_self_registration_to_hass_auth(data) is False
+
+    assert data == before
+
+
+async def test_migrate_drops_the_upnp_network_scan() -> None:
+    """The removed UPnP network scan is dropped from the discovery config, nothing else."""
+    values: dict[str, Any] = {"upnp_network_scan": True, "zeroconf_interfaces": "all"}
+    data: dict[str, Any] = {"core": {"discovery": {"values": values}}}
+
+    assert await migrate(data) is True
+
+    assert values == {"zeroconf_interfaces": "all"}
+    assert _migrate_drop_upnp_network_scan(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"discovery": "broken"}},
+        {"core": {"discovery": {"values": None}}},
+        {"core": {"discovery": {"values": ["upnp_network_scan"]}}},
+        {"core": {"discovery": {"values": {"zeroconf_interfaces": "all"}}}},
+    ],
+)
+def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed discovery config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_drop_upnp_network_scan(data) is False
 
     assert data == before
 
