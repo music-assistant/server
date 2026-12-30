@@ -192,12 +192,18 @@ def _make_member(
     synced_to: str | None = None,
     playback_state: PlaybackState = PlaybackState.IDLE,
     player_type: PlayerType = PlayerType.PLAYER,
+    protocol_class: type[MockProtocol] = MockProtocol,
 ) -> Player:
     """Create a member player with a native protocol that can power its device."""
     if not isinstance(provider := getattr(mass, "member_provider", None), MockProvider):
         provider = mass.member_provider = MockProvider("sonos", instance_id="sonos", mass=mass)
     player, protocol = attach_mock(
-        provider, f"sonos_{player_id}", player_id, player_id=player_id, player_type=player_type
+        provider,
+        f"sonos_{player_id}",
+        player_id,
+        player_id=player_id,
+        player_type=player_type,
+        protocol_class=protocol_class,
     )
     protocol._attr_supported_features = {PlayerFeature.PLAY_MEDIA, PlayerFeature.POWER}
     protocol._attr_available = available
@@ -308,6 +314,15 @@ async def _serve_member(
     return encoded[0], response.call_args.kwargs["headers"]
 
 
+class _LockedProtocol(MockProtocol):
+    """Protocol that refuses grouping (e.g. a station that only plays its own queue)."""
+
+    @property
+    def grouping_locked(self) -> bool:
+        """Return True to keep this player out of groups."""
+        return True
+
+
 async def test_config_members_exclude_groups_and_unknown_players() -> None:
     """Only known non-group player types should be offered as universal group members."""
     mass = _make_mock_mass()
@@ -331,6 +346,41 @@ async def test_config_members_exclude_groups_and_unknown_players() -> None:
         "visualizer",
         "display",
     }
+
+
+async def test_config_members_exclude_grouping_locked_players() -> None:
+    """Grouping-locked players and source players should not be offered as new members."""
+    mass = _make_mock_mass()
+    ugp = _make_ugp(mass)
+    players = [
+        _make_member(mass, "speaker"),
+        _make_member(mass, "source-only", player_type=PlayerType.SOURCE),
+        _make_member(mass, "locked-station", protocol_class=_LockedProtocol),
+    ]
+    assert ugp.player is not None
+    mass.players.all_players.return_value = [*players, ugp.player]
+
+    entries = await ugp.get_config_entries()
+    members_entry = next(entry for entry in entries if entry.key == CONF_GROUP_MEMBERS)
+
+    assert {option.value for option in members_entry.options} == {"speaker"}
+
+
+async def test_config_members_keep_saved_grouping_locked_player() -> None:
+    """Already saved members stay listed so users can see their names and remove them."""
+    mass = _make_mock_mass()
+    ugp = _make_ugp(mass, members=["locked-station"])
+    players = [
+        _make_member(mass, "speaker"),
+        _make_member(mass, "locked-station", protocol_class=_LockedProtocol),
+    ]
+    assert ugp.player is not None
+    mass.players.all_players.return_value = [*players, ugp.player]
+
+    entries = await ugp.get_config_entries()
+    members_entry = next(entry for entry in entries if entry.key == CONF_GROUP_MEMBERS)
+
+    assert {option.value for option in members_entry.options} == {"speaker", "locked-station"}
 
 
 class TestStreamRoutes:

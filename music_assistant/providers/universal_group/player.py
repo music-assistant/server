@@ -79,6 +79,13 @@ BASE_FEATURES = {
 }
 
 
+def is_eligible_member(player: Player) -> bool:
+    """Return whether a player can be added as a universal group member."""
+    if player.type in (PlayerType.GROUP, PlayerType.UNKNOWN, PlayerType.SOURCE):
+        return False
+    return not (player.own_protocol is not None and player.own_protocol.grouping_locked)
+
+
 class UniversalGroupPlayer(PlayerProtocol):
     """Universal Group Player implementation."""
 
@@ -217,6 +224,8 @@ class UniversalGroupPlayer(PlayerProtocol):
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""
+        # keep saved player ids so the UI can show their names and let users remove them
+        saved_ids = set(cast("list[str]", self.config.get_value(CONF_GROUP_MEMBERS, []) or []))
         return [
             # add universal group specific entries
             CONFIG_ENTRY_UGP_NOTE,
@@ -229,7 +238,7 @@ class UniversalGroupPlayer(PlayerProtocol):
                 options=[
                     ConfigValueOption(x.player_id, title=x.name)
                     for x in self.mass.players.all_players(True, False)
-                    if x.type not in (PlayerType.GROUP, PlayerType.UNKNOWN, PlayerType.SOURCE)
+                    if x.player_id in saved_ids or is_eligible_member(x)
                 ],
             ),
             ConfigEntry(
