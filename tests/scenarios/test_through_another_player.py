@@ -7,6 +7,7 @@ controller, as a provider does.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
@@ -16,6 +17,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import system
 
 from .harness import FakeProtocol, Scenario
 from .test_commands import _names
+from .test_group_power_on import _clips_play_out
 from .test_grouping import (
     GROUPING,
     _group,
@@ -167,6 +169,30 @@ async def test_a_room_whose_amplifier_is_switched_off_has_nothing_to_stop(
     await getattr(room, command)()
 
     assert (_names(amplifier), plug.commands) == ([], [])
+
+
+async def test_a_pause_of_a_room_is_ignored_while_its_amplifier_makes_an_announcement(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The track of the room plays on after the announcement, and the amplifier gets no pause."""
+    room, amplifier, _ = await _playing_room(scenario, monkeypatch)
+
+    with _clips_play_out(scenario, None, [amplifier]):
+        clip = await scenario.command(
+            scenario.mass.players.play_announcement(
+                room.amplifier_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+            )
+        )
+        await scenario.advance(0.5)
+        pause = await scenario.command(scenario.mass.players.cmd_pause(room.player_id))
+        assert (clip.done(), pause.done()) == (False, True)
+        await scenario.advance(20)
+        assert clip.done()
+        await asyncio.gather(clip, pause)
+
+    assert _names(amplifier) == ["play_media", "stop", "play_media", "stop", "play_media"]
+    assert _states(room) == (PlaybackState.PLAYING, PlaybackState.PLAYING)
+    await _stop(scenario, room.player_id)
 
 
 @pytest.mark.parametrize("group_type", [None, "sync_group", "universal_group"])

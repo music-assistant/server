@@ -3302,7 +3302,8 @@ told, with the functions the player controller has for that. A pause, a play and
 each reach the amplifier once, and both players show paused, playing and idle after them. An
 amplifier that can not pause is stopped once for a pause: both show idle, and a play of Patio
 starts its track on the amplifier again. A pause or a stop that is passed on to an amplifier that
-is switched off does nothing, and is no error.
+is switched off does nothing, and is no error. A pause of Patio during an announcement on the
+amplifier does nothing either: the track of Patio plays on after it.
 
 - End-to-end: **possible with** a community provider whose players play through another player,
   such as Audioflow, and its device.
@@ -3310,6 +3311,7 @@ is switched off does nothing, and is no error.
   - `test_through_another_player.py::test_a_room_pauses_and_stops_the_amplifier_it_plays_through`
   - `test_through_another_player.py::test_a_pause_of_a_room_stops_an_amplifier_that_can_not_pause`
   - `test_through_another_player.py::test_a_room_whose_amplifier_is_switched_off_has_nothing_to_stop`
+  - `test_through_another_player.py::test_a_pause_of_a_room_is_ignored_while_its_amplifier_makes_an_announcement`
 
 ### OUTPUT-5 · A player leaves the player it played through alone once that joined a group
 

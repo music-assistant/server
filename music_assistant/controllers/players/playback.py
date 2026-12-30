@@ -604,7 +604,9 @@ class PlaybackMixin(_PlayerControllerBase):
         await self._handle_enqueue_next_media(player_id, media)
 
     @handle_player_command(
-        lock=PlayerLockPurpose.PLAYBACK, switched_off=SwitchedOffAction.CANCEL_POWER_ON
+        lock=PlayerLockPurpose.PLAYBACK,
+        switched_off=SwitchedOffAction.CANCEL_POWER_ON,
+        ignored_while_announcing=True,
     )
     async def pause_media(self, player_id: str) -> None:
         """
@@ -615,8 +617,8 @@ class PlaybackMixin(_PlayerControllerBase):
         the command would come back to the provider.
 
         A player that can not pause what it plays is stopped. Nothing happens while the player
-        is switched off, or plays along with a group or sync leader, as its playback belongs to
-        that.
+        is switched off, makes an announcement, or plays along with a group or sync leader, as
+        its playback belongs to that.
 
         :param player_id: player_id of the player to pause.
         :raises PlayerUnavailableError: if the player is not available.
