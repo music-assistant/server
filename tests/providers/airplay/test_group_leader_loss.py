@@ -1384,20 +1384,33 @@ async def test_a_pair_that_is_back_on_one_speaker_first_comes_back_to_its_group(
         await _stop(scenario, group)
 
 
+async def _play_with_one_synced_by_hand(
+    scenario: Scenario, provider: AirPlayProvider, group_type: str
+) -> tuple[Player, AirPlayPlayer, AirPlayPlayer]:
+    """
+    Play on a new group player of players A and C, with player B synced by hand to A.
+
+    :param group_type: The provider of the group player.
+    """
+    a, b, c = await _receivers(scenario, provider)
+    await scenario.mass.players.cmd_group(_player_of(b).player_id, _player_of(a).player_id)
+    if scenario.mass.get_provider(group_type) is None:
+        await scenario.mass.config._create_provider_instance(group_type, {})
+    group = await scenario.mass.players.create_group_player(
+        group_type, "Group U", [_player_of(x).player_id for x in (a, c)], True
+    )
+    await scenario.settle()
+    await scenario.play(group.player_id)
+    return group, a, b
+
+
 async def test_a_player_synced_to_a_member_of_a_universal_group_comes_back_to_that_member(
     scenario: Scenario, provider: AirPlayProvider
 ) -> None:
     """A player synced by hand is no part of the group its leader plays for, and comes back."""
     scenario.expect_log("cliairplay did not connect")
     scenario.expect_log("did not produce a running stream")
-    a, b, c = await _receivers(scenario, provider)
-    await scenario.mass.players.cmd_group(_player_of(b).player_id, _player_of(a).player_id)
-    await scenario.mass.config._create_provider_instance("universal_group", {})
-    group = await scenario.mass.players.create_group_player(
-        "universal_group", "Group U", [_player_of(x).player_id for x in (a, c)], True
-    )
-    await scenario.settle()
-    await scenario.play(group.player_id)
+    group, a, b = await _play_with_one_synced_by_hand(scenario, provider, "universal_group")
     out_of_reach = {b.protocol_id}
 
     with _connections(out_of_reach, refused=True) as attempts:
@@ -1411,6 +1424,27 @@ async def test_a_player_synced_to_a_member_of_a_universal_group_comes_back_to_th
     assert a.session is not None
     assert set(a.session.sync_clients) == {a, b}
     assert _members(scenario, _player_of(a)) == ["Player A", "Player B"]
+    await scenario.command(scenario.mass.players.cmd_stop(group.player_id))
+    await scenario.advance(AFTER_IDLE_GRACE)
+
+
+@pytest.mark.parametrize("group_type", ["universal_group", "sync_group"])
+async def test_a_player_synced_by_hand_that_left_the_network_plays_with_its_leader_again(
+    scenario: Scenario, provider: AirPlayProvider, group_type: str
+) -> None:
+    """The group its leader plays for would not add it again, so it stays synced to that one."""
+    group, a, b = await _play_with_one_synced_by_hand(scenario, provider, group_type)
+
+    await _announce(scenario, provider, _record(b), ServiceStateChange.Removed)
+    await scenario.advance(AFTER_IDLE_GRACE)
+    back = await _announce(scenario, provider, _record(b))
+    await scenario.command(scenario.mass.players.cmd_stop(group.player_id))
+    await scenario.advance(AFTER_IDLE_GRACE)
+    await scenario.play(group.player_id)
+    await scenario.settle()
+
+    assert a.session is not None
+    assert {a, back} <= set(a.session.sync_clients)
     await scenario.command(scenario.mass.players.cmd_stop(group.player_id))
     await scenario.advance(AFTER_IDLE_GRACE)
 

@@ -598,11 +598,11 @@ cleanly or was superseded, nor after another sender or source took the receiver 
 
 A device that leaves the network loses its re-join, also one that runs: its goodbye only counts once
 it stayed away for a few seconds, which for a device that restarts is about when the first attempt
-starts. A sync group adds it again once it is back. So while a group player plays on it, a player
-that is detached takes itself out of the group of its leader, under the lock of the group player: to
-that one it is no member that left by itself then. One that leads first hands over what the group
-plays in the same way as above, also when it plays through its Sendspin bridge. Players synced by
-hand stay together instead.
+starts. A sync group adds it again once it is back. So a member of a group player that is detached
+takes itself out of the group of its leader, under the lock of the group player: to that one it is
+no member that left by itself then. One that leads first hands over what the group plays in the same
+way as above, also when it plays through its Sendspin bridge. A player synced by hand stays with its
+leader instead, as no group player adds it again.
 
 ## DACP (Digital Audio Control Protocol)
 

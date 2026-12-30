@@ -1588,8 +1588,17 @@ class AirPlayPlayer(PlayerProtocol):
         await super().on_detach()
         provider = cast("AirPlayProvider", self.provider)
         self.cancel_group_rejoin()
+        player_id = self.mass.players.get_player_id_of_protocol(self.protocol_id)
         leader = provider.get_player(self.synced_to) if self.synced_to else None
-        if leader and leader.player and (group_id := leader.player.active_group):
+        if (
+            player_id
+            and leader
+            and leader.player
+            and (group_id := leader.player.active_group)
+            and (group := self.mass.players.get_player(group_id))
+            and (own := group.own_protocol)
+            and own.counts_in(player_id)
+        ):
             # the group player adds it again once it is back, unless its leader still lists it.
             # Under the lock of the group, so it is not taken for one that left by itself
             async with self.mass.players.get_player_lock_if_free(group_id):
