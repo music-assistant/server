@@ -427,7 +427,7 @@ class OAuthServer:
             client = parse_registration(await read_limited(request.content, MAX_REGISTRATION_SIZE))
         except InvalidDataError as err:
             raise OAuthError("invalid_client_metadata", str(err)) from err
-        except (ConnectionError, web.RequestPayloadError) as err:
+        except ConnectionError as err:
             reason = "The description of the app could not be read"
             raise OAuthError("invalid_client_metadata", reason) from err
         if not client.redirect_uris:
@@ -628,7 +628,7 @@ async def _read_form(request: web.Request) -> MultiMapping[Any]:
         return MultiDict()
     try:
         return await request.post()
-    except ValueError, LookupError, ConnectionError, web.RequestPayloadError:
+    except ValueError, LookupError, ConnectionError:
         return MultiDict()
 
 
