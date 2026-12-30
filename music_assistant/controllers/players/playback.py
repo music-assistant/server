@@ -603,6 +603,52 @@ class PlaybackMixin(_PlayerControllerBase):
         # Delegate to internal handler for actual implementation
         await self._handle_enqueue_next_media(player_id, media)
 
+    @handle_player_command(
+        lock=PlayerLockPurpose.PLAYBACK, switched_off=SwitchedOffAction.CANCEL_POWER_ON
+    )
+    async def pause_media(self, player_id: str) -> None:
+        """
+        Pause what plays on the player itself, whatever queue it plays.
+
+        For a provider whose own player plays through this one. Use it instead of cmd_pause,
+        which pauses the queue that plays: that is the queue of the provider's own player, so
+        the command would come back to the provider.
+
+        A player that can not pause what it plays is stopped. Nothing happens while the player
+        is switched off, or plays along with a group or sync leader, as its playback belongs to
+        that.
+
+        :param player_id: player_id of the player to pause.
+        :raises PlayerUnavailableError: if the player is not available.
+        :raises PlayerCommandFailed: if the source that plays can not be paused, or the pause
+            fails on the player.
+        """
+        player = self._get_reachable_player(player_id)
+        if self.get_playback_owner(player) is player:
+            await self._handle_cmd_pause(player_id)
+
+    @handle_player_command(
+        lock=PlayerLockPurpose.PLAYBACK, switched_off=SwitchedOffAction.CANCEL_POWER_ON
+    )
+    async def stop_media(self, player_id: str) -> None:
+        """
+        Stop what plays on the player itself, whatever queue it plays.
+
+        For a provider whose own player plays through this one. Use it instead of cmd_stop,
+        which stops the queue that plays: that is the queue of the provider's own player, so
+        the command would come back to the provider.
+
+        Nothing happens while the player is switched off, or plays along with a group or sync
+        leader, as its playback belongs to that.
+
+        :param player_id: player_id of the player to stop.
+        :raises PlayerUnavailableError: if the player is not available.
+        :raises PlayerCommandFailed: if the stop fails on the player.
+        """
+        player = self._get_reachable_player(player_id)
+        if self.get_playback_owner(player) is player:
+            await self._stop_player_or_its_queue(player)
+
     @api_command("players/currently_playing_track", required_scope=Scope.LIBRARY_READ)
     async def get_currently_playing_track(
         self, player_id: str, library_only: bool = False

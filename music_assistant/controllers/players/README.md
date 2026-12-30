@@ -1174,7 +1174,8 @@ A command holds the lock of the player it works on, and of no player it only pas
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
   universal group plays each member in a task of its own, which takes that member's lock.
 - A command that works on the player alone holds the player's lock alone: a power on, enqueuing
-  the next item (also the queue's own hand-over of its next item), the end of a fake pause, the
+  the next item (also the queue's own hand-over of its next item), the pause and the stop of what
+  plays on the player itself (`pause_media`, `stop_media`), the end of a fake pause, the
   stop of the queue of a player switched off from outside, and a source that its provider gives
   up (`deselect_source`).
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
@@ -1337,6 +1338,10 @@ example.
    The controller ends the call after `POWER_RESTORE_TIMEOUT`, so leave a retry behind for a
    device that is not up yet. Either call can overlap a detach: after an `await`, check that the
    protocol is still attached before going on. The Sonos and Chromecast protocols do this.
+11. A protocol whose player plays through another player, such as a room behind an amplifier, passes
+   a pause and a stop on with `mass.players.pause_media()` and `mass.players.stop_media()`.
+   `cmd_pause` and `cmd_stop` go to the queue that plays on that other player, which is the queue
+   of the protocol's own player, so they would come back to the protocol.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them

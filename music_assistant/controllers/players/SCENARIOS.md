@@ -3295,6 +3295,32 @@ and mute of both go to their own protocol.
   - `test_outputs.py::test_a_stopped_leader_lets_go_of_its_output_once_its_group_ended`
   - `test_outputs.py::test_a_member_lets_go_of_the_output_it_played_its_group_on_once_it_left`
 
+### OUTPUT-4 · A player that plays through another player pauses and stops that player
+
+The room Patio plays through the player of an amplifier: its provider passes on what the room is
+told, with the functions the player controller has for that. A pause, a play and a stop of Patio
+each reach the amplifier once, and both players show paused, playing and idle after them. An
+amplifier that can not pause is stopped once for a pause: both show idle, and a play of Patio
+starts its track on the amplifier again. A pause or a stop that is passed on to an amplifier that
+is switched off does nothing, and is no error.
+
+- End-to-end: **possible with** a community provider whose players play through another player,
+  such as Audioflow, and its device.
+- Proven by:
+  - `test_through_another_player.py::test_a_room_pauses_and_stops_the_amplifier_it_plays_through`
+  - `test_through_another_player.py::test_a_pause_of_a_room_stops_an_amplifier_that_can_not_pause`
+  - `test_through_another_player.py::test_a_room_whose_amplifier_is_switched_off_has_nothing_to_stop`
+
+### OUTPUT-5 · A player leaves the player it played through alone once that joined a group
+
+Patio plays through the player of an amplifier, which then plays along with the Living speaker,
+or in a sync group or a universal group. A pause or a stop of Patio reaches neither the amplifier
+nor Living: the group plays on, and Patio shows idle.
+
+- End-to-end: **possible with** a community provider whose players play through another player,
+  such as Audioflow, and its device, and a speaker that can group with that other player.
+- Proven by: `test_through_another_player.py::test_a_room_leaves_an_amplifier_that_joined_a_group_alone`
+
 ## Volume
 
 The level and mute of a player are its own. By default its own protocol controls them while it can
