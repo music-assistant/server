@@ -11,7 +11,10 @@ from music_assistant_models.errors import AuthenticationRequired
 from music_assistant_models.media_items import ItemMapping
 from music_assistant_models.media_items.metadata import MediaItemImage
 
-from music_assistant.constants import DB_TABLE_STATISTICS_HIDDEN_TRACKS
+from music_assistant.constants import (
+    DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+)
 from music_assistant.controllers.cache import forget_cached
 from music_assistant.controllers.statistics.base import _StatisticsBase
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
@@ -108,6 +111,28 @@ class HiddenTracksMixin(_StatisticsBase):
                     "media_type": MediaType.TRACK.value,
                     "provider": provider,
                     "item_id": item_id,
+                },
+            )
+        # When called with a library ID, also purge any service-identity entries that were
+        # stored before the track was added to the library (i.e. hidden when it was a pure
+        # provider item). Those entries are linked via provider_mappings.
+        if provider == "library":
+            await self.mass.music.database.execute_write(
+                f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
+                "WHERE user_id = :user_id AND media_type = :media_type "
+                "AND provider != 'library' "
+                f"AND EXISTS ("
+                f"  SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+                f"  WHERE pm.media_type = :media_type "
+                f"  AND pm.item_id = CAST(:library_id AS INTEGER) "
+                f"  AND pm.provider_item_id = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.item_id "
+                f"  AND (pm.provider_instance = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider "
+                f"       OR pm.provider_domain = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider)"
+                ")",
+                {
+                    "user_id": current_user.user_id,
+                    "media_type": MediaType.TRACK.value,
+                    "library_id": item_id,
                 },
             )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]

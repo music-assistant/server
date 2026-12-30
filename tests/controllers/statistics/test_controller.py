@@ -1936,10 +1936,12 @@ async def test_hidden_track_excluded_from_provider_plays(mass: MusicAssistant) -
         await mass.statistics.hide_track(str(track_id), "library", "Mapped Track")
         after = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
         play_count = await mass.statistics.get_play_count(str(track_id), "library", MediaType.TRACK)
+        hidden_list = await mass.statistics.list_hidden_tracks()
 
     assert len(before) == 1
     assert after == []
     assert play_count == 0
+    assert len(hidden_list) == 1
 
 
 async def test_hidden_track_outside_library_filtered_by_provider_identity(
@@ -2136,6 +2138,71 @@ async def test_hide_via_one_service_excludes_plays_from_another(
 
         # Un-hide via service-A (the same identity used to hide).
         await mass.statistics.show_track("item-a", "service-a")
+
+        top_after_show = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert len(top_after_show) == 1
+
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
+    )
+    assert rows == []
+
+
+async def test_service_track_hidden_before_library_add_excludes_library_plays(
+    mass: MusicAssistant,
+) -> None:
+    """Hiding via service before library add still filters plays under the library identity."""
+    user = await mass.webserver.auth.create_user("hidden-pre-lib-add")
+
+    # Create the library row without a provider mapping yet.
+    track_id = await mass.music.database.insert(
+        DB_TABLE_TRACKS,
+        {
+            "name": "Pre-add Track",
+            "sort_name": "pre-add track",
+            "duration": 180,
+            "metadata": "{}",
+            "search_name": "pre-add track",
+            "search_sort_name": "pre-add track",
+        },
+    )
+    # Play was recorded under the library identity (e.g. from a previous library sync).
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": str(track_id),
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Pre-add Track",
+            "timestamp": 1_000.0,
+        },
+    )
+
+    with _as_user(user):
+        # Hide via service identity before the provider mapping exists.
+        await mass.statistics.hide_track("svc-pre-add", "svc-pre", "Pre-add Track")
+
+    # Now add the provider mapping (simulates the user later syncing the service).
+    await mass.music.database.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {
+            "media_type": MediaType.TRACK.value,
+            "item_id": track_id,
+            "provider_domain": "svc-pre",
+            "provider_instance": "svc-pre",
+            "provider_item_id": "svc-pre-add",
+            "audio_format": serialize_to_json(AudioFormat().to_dict()),
+        },
+    )
+
+    with _as_user(user):
+        # The library play must be excluded via the service entry → provider_mappings join.
+        top_while_hidden = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert top_while_hidden == []
+
+        # Un-hide via library ID: the EXISTS cleanup must find and remove the service entry.
+        await mass.statistics.show_track(str(track_id), "library")
 
         top_after_show = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
         assert len(top_after_show) == 1
