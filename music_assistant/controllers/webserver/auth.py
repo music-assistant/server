@@ -225,6 +225,9 @@ class AuthenticationManager:
         ] = {}
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
         self._passkey_rate_limiter = LoginRateLimiter(subject="client")
+        # When (monotonic) a Home Assistant picture that could not be stored may be read again,
+        # by user id
+        self.ha_picture_retry_at: dict[str, float] = {}
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
         # Holds the last-admin check and the write that takes admin access away together, so
