@@ -29,6 +29,7 @@ from music_assistant.constants import (
     ENCRYPT_SUFFIX,
     MIN_CROSSFADE_DURATION,
 )
+from music_assistant.controllers.config import migrations
 from music_assistant.controllers.config.migrations import (
     PROVIDER_SETUP_FLOW_DEFAULTS,
     PROVIDER_SETUP_FLOW_KEYS,
@@ -37,6 +38,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_airplay_sync_adjust_sign,
     _migrate_apple_music_sync_schedule,
     _migrate_artist_catalogue_selection,
+    _migrate_background_scan_concurrency_to_analysis_speed,
     _migrate_bluesound_http_profile,
     _migrate_cast_sendspin_static_delays,
     _migrate_crossfade_duration_minimum,
@@ -4132,3 +4134,67 @@ def _self_registration_config(*, allowed: Any) -> dict[str, Any]:
         "domain": "webserver",
         "values": {"bind_port": 8095, "auth_allow_self_registration": allowed},
     }
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ({"background_scan_concurrency": 3}, {"analysis_speed": "fast"}),
+        ({"background_scan_concurrency": 16}, {"analysis_speed": "fast"}),
+        ({"background_scan_concurrency": 1}, {"analysis_speed": "slow"}),
+        ({"background_scan_concurrency": 2}, {}),
+        ({"background_scan_concurrency": None}, {}),
+        ({"background_scan_concurrency": "8"}, {}),
+        ({"background_scan_concurrency": True}, {}),
+        ({"background_scan_concurrency": {"value": 8}}, {}),
+        (
+            {"background_scan_concurrency": 8, "analysis_speed": "balanced"},
+            {"analysis_speed": "balanced"},
+        ),
+        ({"background_scan_concurrency": 8, "analysis_speed": None}, {"analysis_speed": "fast"}),
+    ],
+)
+async def test_migrate_background_scan_concurrency_to_analysis_speed(
+    monkeypatch: pytest.MonkeyPatch, stored: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    """
+    A stored number of tracks at once becomes a speed when it differs from the default.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param stored: The stored settings of the streams controller.
+    :param expected: Those settings after the migration.
+    """
+    monkeypatch.setattr(migrations, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
+    values: dict[str, Any] = {"bind_port": 8097, **stored}
+    data: dict[str, Any] = {"core": {"streams": {"values": values}}}
+
+    assert await migrate(data) is True
+    assert values == {"bind_port": 8097, **expected}
+
+    assert _migrate_background_scan_concurrency_to_analysis_speed(data) is False
+    assert values == {"bind_port": 8097, **expected}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"streams": "broken"}},
+        {"core": {"streams": {"values": None}}},
+        {"core": {"streams": {"values": ["background_scan_concurrency"]}}},
+        {"core": {"streams": {"values": {"bind_port": 8097}}}},
+        {"core": {"streams": {"values": {"analysis_speed": "fast"}}}},
+    ],
+)
+def test_migrate_background_scan_concurrency_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed streams config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_background_scan_concurrency_to_analysis_speed(data) is False
+
+    assert data == before

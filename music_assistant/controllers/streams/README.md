@@ -125,6 +125,7 @@ controllers/streams/
 Supporting modules in `helpers/`:
 - `helpers/audio.py` - Generic audio utilities (PCM helpers, format conversions, silence stripping)
 - `helpers/ffmpeg.py` - FFmpeg process management
+- `helpers/processor_budget.py` - Holds the background analysis to an average number of processor cores
 
 ## AudioBuffer
 
@@ -610,6 +611,23 @@ A provider gets the PCM of the stream, or the analysis audio when it sets `takes
 The nightly background scan only reads tracks of the local filesystem providers (`FILESYSTEM_PROVIDER_DOMAINS` in `music_assistant/constants.py`). On a streaming service it would pull whole tracks that nobody listens to, which the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) rules out: a track of a streaming service is only analysed from the audio its play fetches anyway. This limit is deliberate and must stay.
 
 A scan run stops when its time budget is spent, so a large library takes several nights. A multi-channel file is decoded to the stereo mix a stereo player plays, so the scan measures what a play of the track measures. The scan walks its candidates once per run and starts with the tracks without a known artist (their only artist is `[unknown]`), as an AcoustID lookup can name them. A track a provider declines, such as one whose AcoustID lookup found no match and is still in its retry cooldown, is passed over without decoding it.
+
+How hard the scan works is up to the `analysis_speed` setting and to whether a player streams. Playback comes first at every speed:
+
+| | Nothing plays | A player streams |
+|---|---|---|
+| `slow` | Slowest pace | Slowest pace |
+| `balanced` (default) | Budget of half the cores | Slowest pace |
+| `fast` | No rests | Budget of a quarter of the cores |
+
+- **Slowest pace**: a track goes on `BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR` after its previous second of audio, about four times playback speed.
+- **Budget**: a track rests between its seconds of audio as long as the average processor use of the server is above the budget (`BACKGROUND_SCAN_CORE_SHARES`), but never longer than at the slowest pace. `ProcessorBudget` (`helpers/processor_budget.py`) measures what the server and all its child processes use. It has to: the loudness is measured in ffmpeg processes, which the limits on the Python analysis do not reach. At most a second of unused budget is kept, and a budget starts from zero when playback starts or stops, so a quiet stretch is never made up for with a burst.
+
+The speed and the playback are looked at before each second of audio (`_pace_background_scan()`), so a player that starts in the middle of a scan slows it down right away.
+
+The scan reads two tracks at once on a host with four or more cores, else one, and the Python analysis runs on at most half of the cores, one step at a time while a player streams. A step runs on a fixed number of threads, so at `fast` a scan raises both to what it takes to use every core (`_get_steps_to_fill_cores()`). That is decided when a scan starts.
+
+The ffmpeg processes of the scan run at the low priority of the analysis threads (`ANALYSIS_THREAD_NICE`) at every speed. The scan starts its decoder and its providers inside `lowered_process_priority()`, which only reaches the processes started there: the ffmpeg of a stream, and that of the analysis of a stream, keep the priority of the server.
 
 A live source (`MediaType.AUDIO_SOURCE`) has no buffer. `get_audio_source_stream()` hands its audio to `AudioAnalysisController.start_source_analysis()`, which offers it only to providers that declared `AUDIO_SOURCE`, and only when the source allows it (`AudioSource.allow_audio_analysis`, set by the plugin for a live input such as a line-in, unless the user disabled it in the settings of that input; off for what a streaming service delivers to a receiver). With no such provider nothing is started and the stream copies no audio. The session runs in realtime while the stream does and the source its session holds allows it (a plugin whose setting changes hands the session the rebuilt source with `AudioSourceSessions.refresh()`): audio is fed in one-second blocks without ever waiting, dropped beyond `LIVE_SOURCE_BACKLOG_SECONDS` while a provider falls behind, and a failure of the analysis switches it off for the rest of the stream instead of failing the stream. One worker owns the session from the providers' start to the end of the stream, and releases all of it at whatever stage it ends. Nothing of it is stored: no result, no failure, no place in the background scan.
 
@@ -1548,4 +1566,4 @@ The entries of the streams controller config (`StreamsController.get_config_entr
 | `bind_port` | Integer | `8097` | Port of the stream server |
 | `bind_ip` | String | `0.0.0.0` | Network of the players: every local network (`0.0.0.0`), the one of an address of this host, or `all` to include those of containers, VMs and VPNs. The stream server listens on that address, or on every interface |
 | `smart_fades_log_level` | String | `GLOBAL` | Log level of smart fades; `GLOBAL` follows the level of the controller |
-| `background_scan_concurrency` | Integer, 1 to 16 | 2 with 4 or more CPU cores, else 1 | Tracks analyzed at once by the nightly background scan |
+| `analysis_speed` | String | `balanced` | How fast the nightly background scan works: `slow`, `balanced` or `fast` (see [Audio Analysis](#audio-analysis)) |

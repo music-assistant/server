@@ -28,7 +28,7 @@ from music_assistant_models.media_items import AudioFormat, ProviderMapping, Tra
 
 import music_assistant.controllers.streams.audio_analysis as audio_analysis_mod
 from music_assistant.constants import (
-    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+    AnalysisSpeed,
     _default_background_scan_concurrency,
 )
 from music_assistant.controllers.streams.audio_analysis import (
@@ -297,27 +297,84 @@ async def test_distribute_chunk_records_no_failure_on_timeout() -> None:
     slow.cancel.assert_called_once_with(session_key)
 
 
-def test_get_scan_concurrency_returns_default_on_unset() -> None:
-    """When the config value is unset/None, fall back to DEFAULT_BACKGROUND_SCAN_CONCURRENCY."""
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ("slow", AnalysisSpeed.SLOW),
+        ("balanced", AnalysisSpeed.BALANCED),
+        ("fast", AnalysisSpeed.FAST),
+        (None, AnalysisSpeed.BALANCED),
+        ("warp", AnalysisSpeed.BALANCED),
+    ],
+)
+def test_get_analysis_speed(stored: str | None, expected: AnalysisSpeed) -> None:
+    """The stored analysis speed is used, and Balanced where it is missing or unknown."""
     controller = _make_controller()
-    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=None)  # type: ignore[method-assign]
-    assert controller._get_scan_concurrency() == DEFAULT_BACKGROUND_SCAN_CONCURRENCY
+    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=stored)  # type: ignore[method-assign]
+    assert controller._get_analysis_speed() == expected
 
 
-def test_get_scan_concurrency_clamps_to_max() -> None:
-    """Values above 16 are clamped to 16."""
+@pytest.mark.parametrize(
+    ("speed", "cpu_count", "thread_budget", "expected_tracks", "expected_steps"),
+    [
+        (AnalysisSpeed.SLOW, 4, 1, 2, 2),
+        (AnalysisSpeed.BALANCED, 4, 1, 2, 2),
+        (AnalysisSpeed.FAST, 4, 1, 4, 4),
+        # a step on more threads leaves room for fewer of them, never for fewer than at Balanced
+        (AnalysisSpeed.FAST, 4, 4, 2, 2),
+        (AnalysisSpeed.BALANCED, 16, 4, 2, 8),
+        (AnalysisSpeed.FAST, 16, 4, 4, 8),
+    ],
+)
+@pytest.mark.asyncio
+async def test_scan_capacity_follows_the_analysis_speed(
+    monkeypatch: pytest.MonkeyPatch,
+    speed: AnalysisSpeed,
+    cpu_count: int,
+    thread_budget: int,
+    expected_tracks: int,
+    expected_steps: int,
+) -> None:
+    """Only at Fast a scan works on enough tracks and analysis steps at once to use all cores."""
     controller = _make_controller()
-    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=99)  # type: ignore[method-assign]
-    assert controller._get_scan_concurrency() == 16
+    monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
+    monkeypatch.setattr(controller, "_cpu_count", lambda: cpu_count)
+    monkeypatch.setattr(controller, "_aa_thread_budget", lambda: thread_budget)
+    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=speed)  # type: ignore[method-assign]
+    controller.analysis_semaphore = InstrumentedSemaphore(3)
+    analyzer = _make_aa_provider("prov-1")
+    analyzer.domain = "p1"
+    monkeypatch.setattr(controller.__class__, "providers", property(lambda _self: [analyzer]))
+    monkeypatch.setattr(
+        controller,
+        "_find_candidates_missing_analysis",
+        AsyncMock(
+            return_value=[
+                {"item_id": f"{i}", "provider_instance": "fs", "missing_domains": ["p1"]}
+                for i in range(12)
+            ]
+        ),
+    )
+    streamdetails = _make_streamdetails(path="/music/track.flac")
+    streamdetails.stream_type = StreamType.LOCAL_FILE
+    music_prov = MagicMock(available=True)
+    music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
+    controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
+    in_flight = max_in_flight = 0
 
+    async def _track_streaming(*_args: object) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
 
-def test_get_scan_concurrency_clamps_to_min() -> None:
-    """Values below 1 are clamped to 1."""
-    controller = _make_controller()
-    # Use a truthy negative value so the controller's `value or DEFAULT` fallback
-    # doesn't swap us out for the default before the min-clamp runs.
-    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=-1)  # type: ignore[method-assign]
-    assert controller._get_scan_concurrency() == 1
+    monkeypatch.setattr(controller, "_run_background_streaming_for_track", _track_streaming)
+
+    await controller._run_background_scan()
+
+    assert max_in_flight == expected_tracks
+    assert controller.analysis_semaphore.capacity == expected_steps
 
 
 @pytest.mark.parametrize(
@@ -715,9 +772,9 @@ async def test_find_candidates_handles_sqlite_row_without_get(
 async def test_run_background_scan_caps_in_flight_tracks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """At most CONF_BACKGROUND_SCAN_CONCURRENCY tracks run concurrently."""
+    """At most DEFAULT_BACKGROUND_SCAN_CONCURRENCY tracks run concurrently."""
     controller = _make_controller()
-    monkeypatch.setattr(controller, "_get_scan_concurrency", lambda: 2)
+    monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
 
     p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"
@@ -778,7 +835,7 @@ async def test_run_background_scan_bounds_worker_task_count(
     """The scan fans out a fixed worker pool, so task count tracks concurrency not library size."""
     controller = _make_controller()
     concurrency = 3
-    monkeypatch.setattr(controller, "_get_scan_concurrency", lambda: concurrency)
+    monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", concurrency)
 
     p1 = _make_aa_provider("prov-1")
     p1.domain = "p1"

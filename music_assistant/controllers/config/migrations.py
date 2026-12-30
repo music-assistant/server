@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_AI,
     CONF_AI_DEFAULT_ENGINES_MIGRATED,
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
+    CONF_ANALYSIS_SPEED,
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
     CONF_BIND_IP,
@@ -74,9 +75,11 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
+    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
     WILDCARD_BIND_IPS,
+    AnalysisSpeed,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -180,6 +183,10 @@ LEGACY_UPNP_NETWORK_SCAN_KEY = "upnp_network_scan"
 
 # removed discovery setting for the interfaces mDNS runs on, only referenced by its migration
 LEGACY_ZEROCONF_INTERFACES_KEY = "zeroconf_interfaces"
+
+# removed setting for the number of tracks the background scan analyzes at once, only referenced
+# by its migration
+LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY = "background_scan_concurrency"
 
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
@@ -982,6 +989,12 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Drop the stored value of the removed bind address of the VBAN receiver.
     # TODO: remove after 2.13 release
     if _migrate_drop_vban_bind_ip(data):
+        changed = True
+
+    # Move a stored number of tracks the background scan analyzes at once to the analysis speed
+    # setting that took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_background_scan_concurrency_to_analysis_speed(data):
         changed = True
 
     return changed
@@ -3107,6 +3120,32 @@ def _migrate_drop_vban_bind_ip(data: dict[str, Any]) -> bool:
     if changed:
         LOGGER.info("Dropped the removed bind address setting from the VBAN receiver configuration")
     return changed
+
+
+def _migrate_background_scan_concurrency_to_analysis_speed(data: dict[str, Any]) -> bool:
+    """Move a stored number of tracks at once that differs from the default to an analysis speed."""
+    core_cfg = data.get(CONF_CORE)
+    streams_cfg = core_cfg.get("streams") if isinstance(core_cfg, dict) else None
+    values = streams_cfg.get("values") if isinstance(streams_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY not in values:
+        return False
+    concurrency = values.pop(LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY)
+    speed: AnalysisSpeed | None = None
+    if isinstance(concurrency, int | float) and not isinstance(concurrency, bool):
+        if concurrency > DEFAULT_BACKGROUND_SCAN_CONCURRENCY:
+            speed = AnalysisSpeed.FAST
+        elif concurrency < DEFAULT_BACKGROUND_SCAN_CONCURRENCY:
+            speed = AnalysisSpeed.SLOW
+    if speed is None or values.get(CONF_ANALYSIS_SPEED) is not None:
+        LOGGER.info("Dropped the removed background analysis concurrency setting")
+        return True
+    values[CONF_ANALYSIS_SPEED] = speed.value
+    LOGGER.info(
+        "Moved the background analysis concurrency of %s to the analysis speed %s",
+        concurrency,
+        speed.value,
+    )
+    return True
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:

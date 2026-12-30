@@ -49,7 +49,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
-    CONF_BACKGROUND_SCAN_CONCURRENCY,
+    CONF_ANALYSIS_SPEED,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_CROSSFADE_MODE,
@@ -63,7 +63,6 @@ from music_assistant.constants import (
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     DEFAULT_HOST,
     DEFAULT_STREAM_HEADERS,
     DLNA_CONTENT_FEATURES,
@@ -73,6 +72,7 @@ from music_assistant.constants import (
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
+    AnalysisSpeed,
     IcyMetadata,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
@@ -704,10 +704,10 @@ class StreamsController(CoreController):
                 advanced=True,
             ),
             ConfigEntry(
-                key=CONF_BACKGROUND_SCAN_CONCURRENCY,
-                type=ConfigEntryType.INTEGER,
-                range=(1, 16),
-                default_value=DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+                key=CONF_ANALYSIS_SPEED,
+                type=ConfigEntryType.STRING,
+                default_value=AnalysisSpeed.BALANCED,
+                options=[ConfigValueOption(speed) for speed in AnalysisSpeed],
                 category="audio_analysis",
             ),
         )

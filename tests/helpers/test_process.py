@@ -12,6 +12,7 @@ from pathlib import Path
 from signal import SIGKILL
 from unittest.mock import AsyncMock, MagicMock
 
+import psutil
 import pytest
 
 from music_assistant.helpers import process as process_module
@@ -20,6 +21,7 @@ from music_assistant.helpers.process import (
     check_output,
     collect_child_process_counts,
     get_subprocess_env,
+    lowered_process_priority,
     open_in_thread,
     parse_child_process_name,
 )
@@ -887,3 +889,44 @@ async def test_open_in_thread_closes_a_descriptor_opened_after_cancellation(
             except OSError:
                 break
             await asyncio.sleep(0.01)
+
+
+_PRINT_NICE = [sys.executable, "-c", "import os; print(os.nice(0))"]
+
+
+async def _nice_of_new_process() -> int:
+    """Return the OS nice value an AsyncProcess started here runs at."""
+    async with AsyncProcess(_PRINT_NICE, stdout=True) as process:
+        return int(await process.read(100))
+
+
+async def test_lowered_process_priority_reaches_only_the_processes_of_the_block() -> None:
+    """A process started in the block runs at a lower priority, one started elsewhere does not."""
+    server_nice = psutil.Process().nice()
+    lowered = asyncio.Event()
+
+    async def _elsewhere() -> int:
+        await lowered.wait()
+        return await _nice_of_new_process()
+
+    elsewhere = asyncio.create_task(_elsewhere())
+    with lowered_process_priority(5):
+        lowered.set()
+        assert await _nice_of_new_process() == server_nice + 5
+        assert await elsewhere == server_nice
+
+    assert await _nice_of_new_process() == server_nice
+
+
+async def test_lowered_process_priority_without_a_nice_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Where the OS has no command to lower a priority, the process starts all the same.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    monkeypatch.setattr(process_module, "_get_nice_path", lambda: None)
+
+    with lowered_process_priority(5):
+        assert await _nice_of_new_process() == psutil.Process().nice()
