@@ -15,6 +15,7 @@ from music_assistant.constants import (
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_STATISTICS_HIDDEN_TRACKS,
 )
+from music_assistant.controllers.cache import forget_cached
 from music_assistant.controllers.statistics.base import _StatisticsBase
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
@@ -68,6 +69,7 @@ class HiddenTracksMixin(_StatisticsBase):
                 "image": json_dumps(image.to_dict()) if image else None,
             },
         )
+        await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
 
     @api_command("statistics/show_track", required_scope=Scope.LIBRARY_WRITE)
     async def show_track(
@@ -109,8 +111,27 @@ class HiddenTracksMixin(_StatisticsBase):
                     "item_id": item_id,
                 },
             )
+        # When un-hiding a library track, also purge any service-specific entries that
+        # predate library resolution (hidden before the track was added to the library).
+        if resolved_provider == "library":
+            await self.mass.music.database.execute_write(
+                f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
+                "WHERE user_id = :user_id AND media_type = :media_type "
+                "AND provider != 'library' "
+                "AND item_id IN ("
+                f"  SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+                "   WHERE media_type = :media_type "
+                "   AND item_id = CAST(:library_id AS INTEGER)"
+                ")",
+                {
+                    "user_id": current_user.user_id,
+                    "media_type": MediaType.TRACK.value,
+                    "library_id": resolved_item_id,
+                },
+            )
+        await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
 
-    @api_command("statistics/list_hidden_tracks", required_scope=Scope.LIBRARY_READ)
+    @api_command("statistics/list_hidden_tracks", required_scope=Scope.LIBRARY_WRITE)
     async def list_hidden_tracks(self) -> list[HiddenTrack]:
         """
         List the tracks the current user has hidden from their statistics.

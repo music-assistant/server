@@ -28,8 +28,40 @@ PLAY_HISTORY_HIDDEN_FILTER = f"""
                     AND EXISTS (
                         SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} hidden_pm
                         WHERE hidden_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
+                            AND (
+                                hidden_pm.provider_instance = {DB_TABLE_PLAY_HISTORY}.provider
+                                OR hidden_pm.provider_domain = {DB_TABLE_PLAY_HISTORY}.provider
+                            )
                             AND hidden_pm.provider_item_id = {DB_TABLE_PLAY_HISTORY}.item_id
-                            AND CAST(hidden_pm.item_id AS TEXT) = h.item_id
+                            AND hidden_pm.item_id = CAST(h.item_id AS INTEGER)
+                    )
+                )
+                OR (
+                    h.provider != 'library'
+                    AND EXISTS (
+                        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} hidden_pm
+                        WHERE hidden_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
+                            AND (
+                                hidden_pm.provider_instance = h.provider
+                                OR hidden_pm.provider_domain = h.provider
+                            )
+                            AND hidden_pm.provider_item_id = h.item_id
+                            AND (
+                                (
+                                    {DB_TABLE_PLAY_HISTORY}.provider = 'library'
+                                    AND hidden_pm.item_id = CAST({DB_TABLE_PLAY_HISTORY}.item_id AS INTEGER)
+                                )
+                                OR EXISTS (
+                                    SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} play_pm
+                                    WHERE play_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
+                                        AND (
+                                            play_pm.provider_instance = {DB_TABLE_PLAY_HISTORY}.provider
+                                            OR play_pm.provider_domain = {DB_TABLE_PLAY_HISTORY}.provider
+                                        )
+                                        AND play_pm.provider_item_id = {DB_TABLE_PLAY_HISTORY}.item_id
+                                        AND play_pm.item_id = hidden_pm.item_id
+                                )
+                            )
                     )
                 )
             )

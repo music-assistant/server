@@ -5110,8 +5110,17 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             values,
         )
         # Keep the hidden list in sync: source library id → target library id.
+        # INSERT OR IGNORE first to avoid a UNIQUE violation when both items were hidden.
         await self.mass.music.database.execute_write(
-            f"UPDATE {DB_TABLE_STATISTICS_HIDDEN_TRACKS} SET item_id = :target_id "
+            f"INSERT OR IGNORE INTO {DB_TABLE_STATISTICS_HIDDEN_TRACKS}"
+            "(user_id, media_type, provider, item_id, name, image, hidden_at) "
+            f"SELECT user_id, media_type, provider, :target_id, name, image, hidden_at "
+            f"FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
+            "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+            values,
+        )
+        await self.mass.music.database.execute_write(
+            f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
             "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
             values,
         )

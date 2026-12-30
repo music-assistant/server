@@ -125,7 +125,7 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
             Scope.LIBRARY_WRITE,
         ),
         "statistics/show_track": (("item_id", "provider"), Scope.LIBRARY_WRITE),
-        "statistics/list_hidden_tracks": ((), Scope.LIBRARY_READ),
+        "statistics/list_hidden_tracks": ((), Scope.LIBRARY_WRITE),
     }
     commands = {
         command: handler
@@ -2036,3 +2036,114 @@ async def test_hidden_tracks_excluded_from_listening_activity(mass: MusicAssista
     total_after = sum(p.value for p in after)
     assert total_before == 2
     assert total_after == 1
+
+
+async def test_hidden_tracks_merge_keeps_target_when_both_were_hidden(
+    mass: MusicAssistant,
+) -> None:
+    """Merging two library tracks leaves one hidden entry when both were hidden by the same user."""
+    user = await mass.webserver.auth.create_user("hidden-merge-both")
+    for item_id in ("10", "20"):
+        await mass.music.database.insert(
+            DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+            {
+                "user_id": user.user_id,
+                "media_type": MediaType.TRACK.value,
+                "provider": "library",
+                "item_id": item_id,
+                "name": f"Track {item_id}",
+                "image": None,
+            },
+        )
+
+    # Reproduce the merge step from base.py for the hidden-tracks table.
+    values = {"target_id": "10", "source_id": "20", "media_type": MediaType.TRACK.value}
+    await mass.music.database.execute_write(
+        f"INSERT OR IGNORE INTO {DB_TABLE_STATISTICS_HIDDEN_TRACKS}"
+        "(user_id, media_type, provider, item_id, name, image, hidden_at) "
+        f"SELECT user_id, media_type, provider, :target_id, name, image, hidden_at "
+        f"FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
+        "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+        values,
+    )
+    await mass.music.database.execute_write(
+        f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
+        "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+        values,
+    )
+
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
+    )
+    assert len(rows) == 1
+    assert rows[0]["item_id"] == "10"
+
+
+async def test_show_track_removes_service_entry_hidden_before_library_add(
+    mass: MusicAssistant,
+) -> None:
+    """Un-hiding a library track removes service-identity entries that predate library add."""
+    user = await mass.webserver.auth.create_user("hidden-lib-add")
+
+    track_id = await mass.music.database.insert(
+        DB_TABLE_TRACKS,
+        {
+            "name": "Pre-library Track",
+            "sort_name": "pre-library track",
+            "duration": 200,
+            "metadata": "{}",
+            "search_name": "pre-library track",
+            "search_sort_name": "pre-library track",
+        },
+    )
+    await mass.music.database.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {
+            "media_type": MediaType.TRACK.value,
+            "item_id": track_id,
+            "provider_domain": "test",
+            "provider_instance": "test-provider",
+            "provider_item_id": "svc-track-99",
+            "audio_format": serialize_to_json(AudioFormat().to_dict()),
+        },
+    )
+    # Service-identity entry that was written before the library mapping existed.
+    await mass.music.database.insert(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS,
+        {
+            "user_id": user.user_id,
+            "media_type": MediaType.TRACK.value,
+            "provider": "test-provider",
+            "item_id": "svc-track-99",
+            "name": "Pre-library Track",
+            "image": None,
+        },
+    )
+
+    with _as_user(user):
+        await mass.statistics.show_track(str(track_id), "library")
+
+    rows = await mass.music.database.get_rows(
+        DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
+    )
+    assert rows == []
+
+
+async def test_hide_and_show_track_invalidate_seasonal_wrap_cache(
+    mass: MusicAssistant,
+) -> None:
+    """hide_track and show_track both call forget_cached to invalidate the wrap cache."""
+    user = await mass.webserver.auth.create_user("hidden-wrap-cache")
+
+    with (
+        _as_user(user),
+        patch(
+            "music_assistant.controllers.statistics.hidden_tracks.forget_cached",
+            new_callable=AsyncMock,
+        ) as mock_forget,
+    ):
+        await mass.statistics.hide_track("1", "library", "Track")
+        assert mock_forget.call_count == 1
+
+        await mass.statistics.show_track("1", "library")
+        assert mock_forget.call_count == 2
