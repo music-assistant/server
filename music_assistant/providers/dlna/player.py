@@ -366,9 +366,9 @@ class DLNAPlayer(PlayerProtocol):
             await self.stop()
         # a state read back from before the renderer plays would show it idle while it starts
         self._cancel_state_refresh()
-        # a renderer keeps the next track it was handed, also after a stop, and would go on
-        # into that one when this media ends
-        await self._clear_next_media()
+        # not for every renderer: a HiFi Rose refuses it and then plays nothing
+        if self._keeps_old_next_track():
+            await self._clear_next_media()
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
         serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
         didl_metadata = create_didl_metadata(media, url, serves_as_file)
@@ -723,6 +723,13 @@ class DLNAPlayer(PlayerProtocol):
         manufacturer = (self.device.manufacturer or "").lower()
         # WiiM and most other LinkPlay based devices report "Linkplay Technology Inc."
         return "linkplay" in manufacturer or "audio pro" in manufacturer
+
+    def _keeps_old_next_track(self) -> bool:
+        """Check if the renderer goes on into the next track of the play before."""
+        # gmrender-resurrect reports "Ivo Clarysse, Henner Zeller"
+        return (
+            self.device is not None and "ivo clarysse" in (self.device.manufacturer or "").lower()
+        )
 
     async def _is_sonos_passive_speaker(self) -> bool:
         """
