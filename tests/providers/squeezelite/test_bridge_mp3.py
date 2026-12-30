@@ -63,6 +63,17 @@ def split_mp3(stream: bytes) -> list[bytes]:
     return frames
 
 
+def tag_of(frame: bytes) -> bytes:
+    """
+    Return what a frame has at the place where a player looks for an info frame, to its end.
+
+    An encoder is free to fill the room a frame of audio has left, with its name for one.
+
+    :param frame: The frame of an MP3 stream.
+    """
+    return frame[4 + (17 if frame[3] >> 6 == 3 else 32) :]
+
+
 def decode_mp3(stream: bytes) -> np.ndarray:
     """
     Return the samples of the first channel a decoder makes of an MP3 stream.
@@ -98,7 +109,7 @@ def test_the_stream_opens_with_a_frame_that_names_the_delay(
     assert split_mp3(header) == [header]
     assert (header[3] >> 6 == 3) == (channels == 1)
     # the tag comes after the side info
-    tag = header[4 + (32 if channels == 2 else 17) :]
+    tag = tag_of(header)
     assert tag[:4] == b"Info"
     # it has the number of frames and nothing else
     assert int.from_bytes(tag[4:8], "big") == 1

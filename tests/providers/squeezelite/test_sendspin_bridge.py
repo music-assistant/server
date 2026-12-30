@@ -94,7 +94,7 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
 )
 from tests.common import use_real_bridge_holders, use_real_create_task
 from tests.providers.squeezelite.test_bridge_flac import decode_flac
-from tests.providers.squeezelite.test_bridge_mp3 import decode_mp3, place_of, split_mp3
+from tests.providers.squeezelite.test_bridge_mp3 import decode_mp3, place_of, split_mp3, tag_of
 
 if TYPE_CHECKING:
     from aiosendspin.models.core import ClientHelloPayload
@@ -1868,8 +1868,9 @@ async def test_an_mp3_stream_decodes_to_what_the_writer_made() -> None:
 
     body = bytes(response.body)
     # one stream: its info frame went out once, ahead of everything
-    assert body.count(b"LAME3.100") == 1
-    assert b"LAME3.100" in split_mp3(body)[0]
+    tags = [tag_of(frame)[:4] for frame in split_mp3(body)]
+    assert tags[0] == b"Info"
+    assert not {b"Info", b"Xing"} & set(tags[1:])
     made = np.frombuffer(produced, "<i2")[::2].astype(float)
     decoded = decode_mp3(body)
     assert len(decoded) >= len(made)
