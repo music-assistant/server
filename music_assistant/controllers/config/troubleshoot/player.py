@@ -356,7 +356,7 @@ async def _troubleshoot_described(
     :param engine: The AI engine to ask.
     """
     mass = session.mass
-    target = await _get_ai_target(mass, player, settings.protocol)
+    target = await _get_ai_target(mass, player, settings)
     if (outcome := await run_ai_troubleshooter(session, engine, target)) is None:
         return
     if outcome.changes:
@@ -751,18 +751,20 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
 
 
 async def _get_ai_target(
-    mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
+    mass: MusicAssistant, player: Player, playback_settings: _PlaybackSettings
 ) -> AITarget:
     """
     Return what an AI engine gets to see of a player: its device, state and settings.
 
-    The settings are its own and those of the protocol it plays through, by their bare key;
-    the errors are those of the provider of that protocol.
+    The settings are its own and those of the protocol it plays through, by their bare key, with
+    the playback quality settings that decide what that protocol is sent; the errors are those of
+    the provider of that protocol.
 
     :param mass: The MusicAssistant instance.
     :param player: The player.
-    :param protocol: The protocol the player plays through.
+    :param playback_settings: The playback settings of the player.
     """
+    protocol = playback_settings.protocol
     config = await mass.config.get_player_config(player.player_id)
     # the settings of the player and its own protocol have no prefix in its config, and those
     # of another protocol a prefix that holds the id of the device
@@ -779,6 +781,12 @@ async def _get_ai_target(
             for key, entry in config.values.items()
             if key.startswith(prefix)
         }
+    # a bridge can follow the quality of the protocol it rides on
+    settings |= {
+        key: entry
+        for key, entry in playback_settings.entries.items()
+        if key in QUALITY_SETTING_KEYS
+    }
     details = [
         "It is about a player.",
         *_get_device_lines(player, protocol),

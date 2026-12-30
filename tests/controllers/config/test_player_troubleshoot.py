@@ -1644,6 +1644,47 @@ async def test_describe_names_the_settings_of_another_protocol_by_their_key(
     assert key not in step.result["ai_analysis"]
 
 
+@pytest.mark.parametrize(
+    ("rides_on", "prefix"), [("own_1", ""), ("dlna_1", f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}")]
+)
+async def test_describe_shows_the_quality_a_bridge_follows(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, rides_on: str, prefix: str
+) -> None:
+    """The engine sees the quality of the protocol the bridge rides on, and its change goes there."""
+    ai_query = use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    await _attach_bridge(mass, player, rides_on)
+    key = f"{prefix}{CONF_PLAYBACK_QUALITY}"
+    # tells it apart from the quality of the bridge and of the other protocol
+    await mass.config.save_player_config(PLAYER_ID, {key: "lossless_compressed"})
+
+    step = await _describe(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_compressed"' in prompt
+    assert "Plays through: Mock Sendspin" in prompt
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    assert _setting_entries(step) == {key: "compressed"}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+    assert await _value(mass, PLAYER_ID, key) == "compressed"
+
+
+async def test_describe_shows_the_own_quality_of_a_bridge_that_follows_none(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protocol such a bridge rides on is left alone."""
+    use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1", _OwnQualityBridgeProtocol)
+
+    step = await _describe(mass)
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+    assert _setting_entries(step) == {key: "compressed"}
+
+
 async def _describe(mass: MusicAssistant) -> SetupFlowStep:
     """Start the troubleshooter of the player, describe the problem and await the answer."""
     step = await _pick(mass, "describe")
