@@ -2530,7 +2530,9 @@ class TracksController(MediaControllerBase[Track]):
             When provided, these are tried first among the track's own music providers.
         :raises MusicAssistantError: When no provider can complete the request.
         """
-        ref_item = await self.get(item_id, provider_instance_id_or_domain)
+        ref_item = await self.get(
+            item_id, provider_instance_id_or_domain, allow_update_metadata=False
+        )
 
         # Sort provider mappings to prefer user's provider instances
         def sort_key(mapping: ProviderMapping) -> tuple[int, int]:
