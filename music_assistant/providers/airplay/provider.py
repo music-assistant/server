@@ -72,13 +72,13 @@ from .helpers import (
     RemoteControls,
     SetKind,
     SetMembership,
-    convert_airplay_volume,
     get_model_info,
     get_protocol_id,
     is_airplay_record_of,
     is_apple_device,
     is_apple_tv,
     parse_set_membership,
+    stored_volume_to_level,
     supported_remote_commands,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
@@ -709,8 +709,11 @@ class AirPlayProvider(PlayerProvider):
             return
 
         # Get stored volume from playerconfig
-        volume = int(
-            self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME, FALLBACK_VOLUME)
+        stored_volume = self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME)
+        volume = (
+            FALLBACK_VOLUME
+            if stored_volume is None
+            else stored_volume_to_level(manufacturer, cast("float", stored_volume))
         )
 
         # Final check before registration to handle race conditions
@@ -1465,7 +1468,7 @@ class AirPlayProvider(PlayerProvider):
                 # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 player.update_volume_from_device(
-                    convert_airplay_volume(airplay_volume), airplay_volume
+                    player.level_from_airplay_volume(airplay_volume), airplay_volume
                 )
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)

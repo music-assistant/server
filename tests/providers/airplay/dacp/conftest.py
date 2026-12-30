@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import PlaybackState
 
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
 
 _PLAYER_CMDS = (
@@ -127,6 +129,7 @@ def make_player(  # noqa: PLR0913
     player.playback_state = state
     player.device_info.manufacturer = manufacturer
     player.ignore_volume_reports = manufacturer.lower() == "apple"
+    player.level_from_airplay_volume = partial(AirPlayPlayer.level_from_airplay_volume, player)
     player.volume_muted = False
     player.volume_level = 50
     if has_stream:
