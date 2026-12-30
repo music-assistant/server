@@ -671,8 +671,9 @@ Limits that are accepted:
   with the next chunk the session sends. A member with DSP has the same.
 - A member with a layout that joins a live input that was opened in stereo plays it in
   stereo, placed by its "Stereo upmix" setting, until the input starts again.
-- A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
-  twice: the first time in stereo, before its members are grouped.
+- A sync group that is not formed yet can open its first 5.1 or 7.1 item twice when the member
+  that is to lead it still follows a player outside the group: the first time in the channel
+  count of the group that member is still in.
 
 ## Multi-channel players
 
