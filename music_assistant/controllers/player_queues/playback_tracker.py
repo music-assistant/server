@@ -1285,7 +1285,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # clear it even before 5s elapsed. Keep fully-played reports on the existing
         # record_play path: short tracks can meet the completion threshold at position zero.
         if record_play or (
-            (is_playing or stopped_playing) and not fully_played and not has_stream_error
+            ((is_playing and not has_stream_error) or stopped_playing) and not fully_played
         ):
             self._report_to_scrobblers(report)
         state = (
