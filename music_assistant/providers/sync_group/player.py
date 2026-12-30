@@ -307,11 +307,8 @@ class SyncGroupPlayer(PlayerProtocol):
             return False
         if session.stops_on_pause:
             return True
-        # The group takes PAUSE from its leader, which can have it on another of its
-        # protocols than the one the session plays on (an AirPlay speaker that leads a
-        # Sendspin session through its bridge). The leader can not pause that session, so
-        # its pause would end in a stop of the leader, which dissolves the group. The group
-        # then pauses as one that can not pause: it holds its output and shows as paused.
+        # the leader can have PAUSE on another protocol than the one the session plays on,
+        # such as an AirPlay speaker that leads a Sendspin session through its bridge
         return (
             PlayerFeature.PAUSE in self.supported_features
             and PlayerFeature.PAUSE not in session.supported_features
