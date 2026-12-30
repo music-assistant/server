@@ -1597,6 +1597,16 @@ class SendspinPlayer(SendspinBasePlayer):
         return super().default_playback_quality
 
     @property
+    def playback_quality_protocol_id(self) -> str:
+        """Return the id of the protocol a bridge rides on when it follows its quality, else its own."""
+        if (underlying_id := self.underlying_protocol_id) is not None and any(
+            isinstance(role, BridgePlayerRole) and role.follows_underlying_quality
+            for role in self.api.roles_by_family("player")
+        ):
+            return underlying_id
+        return super().playback_quality_protocol_id
+
+    @property
     def declares_supported_sample_rates(self) -> bool:
         """Return True: the playable formats hold the Sendspin formats this player plays."""
         return True

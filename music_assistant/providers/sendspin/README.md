@@ -511,6 +511,7 @@ To bridge another protocol to Sendspin:
 2. Call `register_external_player()` with an `on_stream_start` callback
 3. Create a custom `Role` subclass to receive audio via `on_audio_chunk()`
 4. Register the id of the protocol it rides on with `register_bridge_underlying_protocol()` before the client is registered
+5. Set `follows_underlying_quality` on the role when the bridge sends its audio on in the playback quality of the protocol it rides on, as the AirPlay and squeezelite bridges do: the troubleshooter then offers the quality settings of that protocol
 
 See the [AirPlay Sendspin Bridge](../airplay/sendspin_bridge.py) for a complete implementation example.
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from aiosendspin.models.core import ServerStateMessage
 from aiosendspin.models.visualizer import BeatAvailability, StreamStartVisualizer
@@ -61,6 +61,9 @@ class BridgePlayerRole(Role):
     Created by the role factory registry. After creation, the bridge must
     call set_callbacks() to wire up audio/volume/stream callbacks.
     """
+
+    # whether the bridge sends its audio on in the playback quality of the protocol it rides on
+    follows_underlying_quality: ClassVar[bool] = False
 
     def __init__(self, client: SendspinClient) -> None:
         """

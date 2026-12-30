@@ -9,7 +9,7 @@ does for a Sendspin player that follows the sample rate of what it plays.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from aiosendspin.server.roles.registry import register_role
 
@@ -23,6 +23,8 @@ AIRPLAY_BRIDGE_ROLE_ID = "player@_airplay_bridge"
 
 class AirPlayBridgeRole(SelectableFormatBridgeRole):
     """Bridge player role that plays the format Sendspin prefers of those its player takes."""
+
+    follows_underlying_quality: ClassVar[bool] = True
 
     # returns the formats the player takes now, None until the bridge hands it over
     _player_formats: Callable[[], list[SupportedAudioFormat]] | None = None
