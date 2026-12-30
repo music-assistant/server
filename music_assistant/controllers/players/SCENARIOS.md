@@ -2130,8 +2130,8 @@ Downstairs is paused, when it can not hand the music over any more, or when all 
 when the router restarts, Downstairs stops. It has all its members again once they are back.
 When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
 holds the others. The members also keep their place when they drop off while Downstairs has a power
-control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline,
-it stays out.
+control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline
+then, it stays out.
 
 When Office restarts, Kitchen's device can let it go seconds before the old connection to Office
 ends, as with Sonos. Office itself still says that it follows Kitchen then, so it stays in
