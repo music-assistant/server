@@ -1,8 +1,11 @@
-"""Tests for the client ID metadata documents of the OAuth clients of the MCP server."""
+"""Tests for the documents and the registrations of the OAuth clients of the MCP server."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
+import re
 import socket
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
@@ -14,15 +17,20 @@ from aiohttp.test_utils import TestServer
 from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.helpers.json import json_dumps
+from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.providers.mcp_server import oauth_clients
 from music_assistant.providers.mcp_server.oauth_clients import (
     MAX_DOCUMENT_SIZE,
+    MAX_REDIRECT_URI_LENGTH,
     OAuthClient,
+    create_client_id,
     fetch_client,
+    is_document_url,
     is_registered_redirect_uri,
-    is_valid_client_id,
     is_valid_redirect_uri,
     parse_client_document,
+    parse_registration,
+    read_client_id,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +75,23 @@ VS_CODE = {
     "client_uri": "https://vscode.dev/product",
     "redirect_uris": ["http://127.0.0.1:33418/", "https://vscode.dev/redirect"],
 }
+
+ISSUER = "https://ma.example.com"
+SECRET = JWTHelper.generate_secret_key()
+KEY = JWTHelper(SECRET).derive_key("client IDs")
+REGISTERED = OAuthClient("Example app", None, ("https://app.example.com/callback",))
+REGISTERED_ID = create_client_id(REGISTERED, ISSUER, KEY)
+RECORD, SIGNATURE = REGISTERED_ID.split(".")
+
+
+def _record(*values: Any) -> str:
+    """Return the record of a client ID with other values."""
+    return base64.urlsafe_b64encode(json_dumps(values).encode()).rstrip(b"=").decode()
+
+
+def _signature(key: bytes, text: str) -> str:
+    """Return the signature that a key gives a text."""
+    return base64.urlsafe_b64encode(hmac.digest(key, text.encode(), "sha256")).rstrip(b"=").decode()
 
 
 class DocumentHost:
@@ -227,7 +252,7 @@ def test_a_client_id_is_the_address_of_a_public_document(client_id: str, expecte
     :param client_id: The client ID.
     :param expected: Whether it is accepted.
     """
-    assert is_valid_client_id(client_id) is expected
+    assert is_document_url(client_id) is expected
 
 
 @pytest.mark.parametrize(
@@ -298,6 +323,136 @@ def test_an_address_is_registered_as_it_is_written(redirect_uri: str, expected: 
     )
 
     assert is_registered_redirect_uri(redirect_uri, client) is expected
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        REGISTERED,
+        OAuthClient('Müsik 音楽 "a".b', None, ("http://localhost:8787/callback",)),
+        OAuthClient("a", None, tuple(f"https://app.example.com/{n}?a=b.c" for n in range(10))),
+    ],
+)
+def test_a_client_id_holds_the_registered_app(client: OAuthClient) -> None:
+    """The client is read back from it, and it is no address and fits in a URL as it is."""
+    client_id = create_client_id(client, ISSUER, KEY)
+
+    assert read_client_id(client_id, ISSUER, KEY) == client
+    assert re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", client_id)
+    assert not is_document_url(client_id)
+
+
+@pytest.mark.parametrize(
+    "client_id",
+    [
+        f"{_record('Another app', REGISTERED.redirect_uris)}.{SIGNATURE}",
+        f"{_record(REGISTERED.name, ['https://other.example.com/callback'])}.{SIGNATURE}",
+        f"{RECORD}.{_signature(SECRET.encode(), f'{ISSUER} {RECORD}')}",
+        f"{RECORD}.{_signature(KEY, RECORD)}",
+        f"{RECORD[:-1]}.{SIGNATURE}",
+        f"{RECORD}.{SIGNATURE[:-1]}",
+        f"{RECORD}.",
+        RECORD,
+        f".{SIGNATURE}",
+        "",
+        f"{RECORD}={'A' * 100_000}.{SIGNATURE}",
+        f"{REGISTERED_ID}.",
+        f"{REGISTERED_ID}{'A' * 100_000}",
+        f"{REGISTERED_ID}é",
+        f"é{REGISTERED_ID}",
+        f"{RECORD}.\udcff",
+    ],
+    ids=[
+        "name",
+        "address",
+        "token_key",
+        "no_issuer",
+        "record_cut",
+        "signature_cut",
+        "signature_empty",
+        "no_signature",
+        "no_record",
+        "empty",
+        "long_record",
+        "third_part",
+        "long_signature",
+        "signature_not_ascii",
+        "record_not_ascii",
+        "surrogate",
+    ],
+)
+def test_a_client_id_counts_as_it_was_made_only(client_id: str) -> None:
+    """
+    Any other text belongs to no app.
+
+    :param client_id: The text.
+    """
+    assert read_client_id(REGISTERED_ID, ISSUER, KEY) == REGISTERED
+    assert read_client_id(client_id, ISSUER, KEY) is None
+
+
+def test_a_client_id_belongs_to_one_server() -> None:
+    """It is of no use at another issuer or once the server has another secret."""
+    other_key = JWTHelper(JWTHelper.generate_secret_key()).derive_key("client IDs")
+
+    assert read_client_id(REGISTERED_ID, "https://new.example.com", KEY) is None
+    assert read_client_id(REGISTERED_ID, ISSUER, other_key) is None
+
+
+def test_a_registration_has_the_addresses_that_can_be_used() -> None:
+    """The other ones are left out, and each is there once in the order they were given."""
+    longest = "https://app.example.com/".ljust(MAX_REDIRECT_URI_LENGTH, "a")
+    redirect_uris = [
+        "app://callback",
+        "http://localhost:8787/callback",
+        "http://app.example.com/callback",
+        longest,
+        f"{longest}a",
+        "http://localhost:8787/callback",
+        None,
+        ["https://app.example.com/list"],
+        "https://app.example.com/callback#top",
+    ]
+
+    client = parse_registration(
+        json_dumps({"client_name": " Example\napp ", "redirect_uris": redirect_uris}).encode()
+    )
+
+    assert client == OAuthClient("Example app", None, ("http://localhost:8787/callback", longest))
+
+
+@pytest.mark.parametrize("metadata", [{}, {"client_name": ""}, {"client_name": " \n"}])
+def test_a_registration_needs_no_name(metadata: dict[str, Any]) -> None:
+    """
+    The app is called something either way.
+
+    :param metadata: The registration.
+    """
+    assert parse_registration(json_dumps(metadata).encode()) == OAuthClient("Unnamed app", None, ())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"{",
+        b"\xff",
+        b"[]",
+        b"null",
+        b'{"client_name": 1}',
+        b'{"client_name": null}',
+        b'{"redirect_uris": "https://app.example.com/callback"}',
+        b'{"redirect_uris": null}',
+    ],
+)
+def test_a_registration_that_describes_no_app_is_refused(body: bytes) -> None:
+    """
+    A registration is a JSON object with a text and a list.
+
+    :param body: The content of the registration.
+    """
+    with pytest.raises(InvalidDataError):
+        parse_registration(body)
 
 
 async def test_a_document_is_read_from_its_own_address(document_host: DocumentHost) -> None:

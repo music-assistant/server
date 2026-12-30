@@ -17,6 +17,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from multidict import MultiDict
@@ -42,12 +43,17 @@ from music_assistant.helpers.redirect_validation import build_query_redirect_url
 
 from .auth import MCP_PATH, get_request_issuer, get_resource
 from .oauth_clients import (
+    MAX_REDIRECT_URI_LENGTH,
     OAuthClient,
+    create_client_id,
     fetch_client,
+    is_document_url,
     is_loopback_uri,
     is_registered_redirect_uri,
-    is_valid_client_id,
     is_valid_redirect_uri,
+    parse_registration,
+    read_client_id,
+    read_limited,
 )
 
 if TYPE_CHECKING:
@@ -60,11 +66,20 @@ if TYPE_CHECKING:
 
 RESOURCE_METADATA_PATH: Final = f"/.well-known/oauth-protected-resource{MCP_PATH}"
 SERVER_METADATA_PATH: Final = "/.well-known/oauth-authorization-server"
+REGISTRATION_PATH: Final = "/oauth/register"
 AUTHORIZE_PATH: Final = "/oauth/authorize"
 CONSENT_PATH: Final = "/oauth/consent"
 TOKEN_PATH: Final = "/oauth/token"  # noqa: S105
 
 SCOPE: Final = "mcp"
+# What the key that signs the client IDs of registered apps is for
+CLIENT_ID_PURPOSE: Final = "MCP OAuth client ID, version 1"
+# Bytes of the request an app registers itself with
+MAX_REGISTRATION_SIZE: Final = 16 * 1024
+# Addresses a registered app can have
+MAX_REDIRECT_URIS: Final = 10
+# Characters of the client ID of a registered app, which has to fit in a URL
+MAX_CLIENT_ID_LENGTH: Final = 2048
 # Seconds a user has to sign in and decide, and how many may be doing so at once
 AUTHORIZATION_TTL: Final = 600
 MAX_AUTHORIZATIONS: Final = 100
@@ -94,6 +109,9 @@ TOKEN_PARAMETERS: Final = (
     "redirect_uri",
     "code_verifier",
     "resource",
+)
+REGISTERED_INTRODUCTION: Final = (
+    "Any app can use that name, so go by the address it gets its answer at:"
 )
 LOOPBACK_QUESTION: Final = (
     "This app runs on the computer you use now. Allow it only if you started it there yourself."
@@ -173,6 +191,7 @@ class OAuthServer:
         return (
             (RESOURCE_METADATA_PATH, self.handle_resource_metadata, "GET"),
             (SERVER_METADATA_PATH, self.handle_server_metadata, "GET"),
+            (REGISTRATION_PATH, self.handle_register, "POST"),
             (AUTHORIZE_PATH, self.handle_authorize, "GET"),
             (CONSENT_PATH, self.handle_consent_page, "GET"),
             (CONSENT_PATH, self.handle_decision, "POST"),
@@ -210,6 +229,7 @@ class OAuthServer:
                 "issuer": issuer,
                 "authorization_endpoint": f"{issuer}{AUTHORIZE_PATH}",
                 "token_endpoint": f"{issuer}{TOKEN_PATH}",
+                "registration_endpoint": f"{issuer}{REGISTRATION_PATH}",
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code"],
                 "code_challenge_methods_supported": ["S256"],
@@ -218,6 +238,30 @@ class OAuthServer:
                 "client_id_metadata_document_supported": True,
                 "authorization_response_iss_parameter_supported": True,
             }
+        )
+
+    async def handle_register(self, request: web.Request) -> web.Response:
+        """
+        Give an app that has no document of its own a client ID (RFC 7591).
+
+        :param request: The aiohttp request.
+        """
+        if not (issuer := get_request_issuer(self.mass, request)):
+            return web.Response(status=404)
+        try:
+            client_id, client = await self._register_client(request, issuer)
+        except OAuthError as err:
+            return _refusal(err)
+        return _json_response(
+            {
+                "client_id": client_id,
+                "client_name": client.name,
+                "redirect_uris": client.redirect_uris,
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+            status=201,
         )
 
     async def handle_authorize(self, request: web.Request) -> web.Response:
@@ -233,6 +277,7 @@ class OAuthServer:
         try:
             params = _read_parameters(request.query, AUTHORIZE_PARAMETERS)
             _check_authorize_parameters(params, get_resource(issuer))
+            self._check_client_id(params.get("client_id", ""), issuer)
         except OAuthError as err:
             # the address in the request is not known to be one of the app, so it is not used
             return await _error_page(f"The app sent a request that can not be used: {err}.")
@@ -288,7 +333,9 @@ class OAuthServer:
             )
         except InvalidDataError as err:
             self._authorizations.pop(request_id)
-            LOGGER.info("Refused the MCP client %s: %s", pending.client_id, err)
+            registered = self._read_client_id(pending.client_id, pending.issuer)
+            app = _label(registered, pending.redirect_uri) if registered else pending.client_id
+            LOGGER.info("Refused the MCP client '%s': %s", app, err)
             return await _error_page(f"{err}. Access can not be given to it.")
         user = await self.mass.webserver.auth.get_user(pending.user_id or "")
         if user is None or pending.client is None:
@@ -321,7 +368,7 @@ class OAuthServer:
         grant = Grant(
             issuer=issuer,
             client_id=pending.client_id,
-            token_name=f"{pending.client.name} ({pending.client.host})",
+            token_name=_label(pending.client, pending.redirect_uri),
             redirect_uri=pending.redirect_uri,
             code_challenge=pending.code_challenge,
             user_id=pending.user_id,
@@ -349,11 +396,11 @@ class OAuthServer:
             _check_token_parameters(params, get_resource(issuer))
             grant, user = await self._redeem_code(params, issuer)
         except OAuthError as err:
-            return _json_response({"error": err.code, "error_description": str(err)}, status=400)
+            return _refusal(err)
         token = await self.mass.webserver.auth.create_token(
             user, grant.token_name, is_long_lived=True, resource=get_resource(issuer)
         )
-        LOGGER.info("User '%s' gave '%s' access to the MCP server", user.username, grant.client_id)
+        LOGGER.info("User '%s' gave '%s' access to the MCP server", user.username, grant.token_name)
         return _json_response(
             {
                 "access_token": token,
@@ -362,6 +409,60 @@ class OAuthServer:
                 "scope": SCOPE,
             }
         )
+
+    @property
+    def _client_id_key(self) -> bytes:
+        """Return the key that signs the client IDs of registered apps."""
+        return self.mass.webserver.auth.jwt_helper.derive_key(CLIENT_ID_PURPOSE)
+
+    async def _register_client(self, request: web.Request, issuer: str) -> tuple[str, OAuthClient]:
+        """
+        Return the client ID for an app that registers itself, and the app as it is known by it.
+
+        :param request: The request that describes the app.
+        :param issuer: The issuer of the request.
+        :raises OAuthError: If the app can not be registered.
+        """
+        try:
+            client = parse_registration(await read_limited(request.content, MAX_REGISTRATION_SIZE))
+        except InvalidDataError as err:
+            raise OAuthError("invalid_client_metadata", str(err)) from err
+        except (ConnectionError, web.RequestPayloadError) as err:
+            reason = "The description of the app could not be read"
+            raise OAuthError("invalid_client_metadata", reason) from err
+        if not client.redirect_uris:
+            reason = (
+                f"redirect_uris has no address of at most {MAX_REDIRECT_URI_LENGTH} characters "
+                "that uses https, or http on this computer"
+            )
+            raise OAuthError("invalid_redirect_uri", reason)
+        if len(client.redirect_uris) > MAX_REDIRECT_URIS:
+            reason = f"redirect_uris has more than {MAX_REDIRECT_URIS} addresses"
+            raise OAuthError("invalid_redirect_uri", reason)
+        client_id = create_client_id(client, issuer, self._client_id_key)
+        if len(client_id) > MAX_CLIENT_ID_LENGTH:
+            raise OAuthError("invalid_redirect_uri", "the redirect_uris are too long together")
+        return client_id, client
+
+    def _check_client_id(self, client_id: str, issuer: str) -> None:
+        """
+        Check that an app is known by a document or registered with this server.
+
+        :param client_id: The client ID of the app.
+        :param issuer: The issuer of the request that holds it.
+        :raises OAuthError: If it is neither.
+        """
+        if not is_document_url(client_id) and self._read_client_id(client_id, issuer) is None:
+            raise OAuthError("invalid_request", "client_id is not known to this server")
+
+    def _read_client_id(self, client_id: str, issuer: str) -> OAuthClient | None:
+        """
+        Return the registered app a client ID belongs to, None if this server did not make it.
+
+        :param client_id: The client ID.
+        :param issuer: The issuer of the request that holds it.
+        """
+        return read_client_id(client_id, issuer, self._client_id_key)
 
     def _get_pending(
         self, request: web.Request, issuer: str, request_id: str
@@ -403,7 +504,9 @@ class OAuthServer:
         if not can_have_identities(user):
             raise AuthenticationFailed("This user can not give an app access")
         # only now, so that a visitor who can not sign in never makes the server send a request
-        client = await fetch_client(pending.client_id)
+        client = self._read_client_id(pending.client_id, pending.issuer) or await fetch_client(
+            pending.client_id
+        )
         if not is_registered_redirect_uri(pending.redirect_uri, client):
             raise InvalidDataError("The app asked for an answer at an address that is not its own")
         pending.user_id = user.user_id
@@ -468,7 +571,7 @@ def _read_parameters(source: MultiMapping[Any], names: tuple[str, ...]) -> dict[
 
 def _check_authorize_parameters(params: dict[str, str], resource: str) -> None:
     """
-    Check the request of an app for access.
+    Check the request of an app for access, except for who the app is.
 
     :param params: The parameters of the request.
     :param resource: The URL of the resource access can be given to.
@@ -476,8 +579,6 @@ def _check_authorize_parameters(params: dict[str, str], resource: str) -> None:
     """
     if params.get("response_type") != "code":
         raise OAuthError("unsupported_response_type", "response_type is not code")
-    if not is_valid_client_id(params.get("client_id", "")):
-        raise OAuthError("invalid_request", "client_id is not the address of a client document")
     if not is_valid_redirect_uri(params.get("redirect_uri", "")):
         raise OAuthError("invalid_request", "redirect_uri is missing or not supported")
     if not is_valid_code_challenge(
@@ -527,8 +628,18 @@ async def _read_form(request: web.Request) -> MultiMapping[Any]:
         return MultiDict()
     try:
         return await request.post()
-    except ValueError, LookupError, ConnectionError:
+    except ValueError, LookupError, ConnectionError, web.RequestPayloadError:
         return MultiDict()
+
+
+def _label(client: OAuthClient, redirect_uri: str) -> str:
+    """
+    Return what the user and the log know an app by: its name, and a host that belongs to it.
+
+    :param client: The app.
+    :param redirect_uri: The address the app asks an answer at.
+    """
+    return f"{client.name} ({client.host or urlsplit(redirect_uri).netloc})"
 
 
 def _sign_in_url(pending: PendingAuthorization) -> str:
@@ -572,18 +683,38 @@ async def _consent_page(
     :param user: The user who signed in.
     """
     is_loopback = is_loopback_uri(pending.redirect_uri)
+    introduction = REGISTERED_INTRODUCTION
+    if client.host:
+        introduction = (
+            f"Its description is published at <strong>{html.escape(pending.client_id)}</strong>. "
+            "It gets its answer at:"
+        )
     page = await render_template(
         "oauth_consent.html",
         {
             "{CLIENT_NAME}": html.escape(client.name),
-            "{CLIENT_ID}": html.escape(pending.client_id),
-            "{RETURN_ADDRESS}": html.escape(str(URL(pending.redirect_uri, encoded=True).origin())),
+            "{INTRODUCTION}": introduction,
+            "{RETURN_ADDRESS}": _address_html(pending.redirect_uri),
             "{USERNAME}": html.escape(user.username),
             "{QUESTION}": LOOPBACK_QUESTION if is_loopback else REMOTE_QUESTION,
             "{REQUEST_ID}": html.escape(pending.request_id),
         },
     )
     return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
+
+
+def _address_html(url: str) -> str:
+    """
+    Return the HTML that shows an address in full, in which its host stands out.
+
+    :param url: The address.
+    """
+    host = urlsplit(url).netloc
+    scheme, _, rest = url.partition("//")
+    path = rest.removeprefix(host)
+    return (
+        f"<span>{html.escape(scheme)}//</span>{html.escape(host)}<span>{html.escape(path)}</span>"
+    )
 
 
 async def _expired_page() -> web.Response:
@@ -622,6 +753,15 @@ async def _error_page(
     return web.Response(
         text=page, content_type="text/html", status=status, headers=SIGN_IN_CONSENT_HEADERS
     )
+
+
+def _refusal(error: OAuthError) -> web.Response:
+    """
+    Return the response that tells an app why its request is refused.
+
+    :param error: The error.
+    """
+    return _json_response({"error": error.code, "error_description": str(error)}, status=400)
 
 
 def _json_response(data: dict[str, Any], status: int = 200) -> web.Response:
