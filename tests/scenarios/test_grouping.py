@@ -2413,6 +2413,83 @@ async def test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_nee
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("prefers_bridge", [False, True])
+async def test_a_sync_group_plays_over_the_output_its_leader_prefers(
+    scenario: Scenario, prefers_bridge: bool
+) -> None:
+    """
+    A sync group led by a speaker that prefers its Sendspin bridge plays over Sendspin.
+
+    Living Room, Kitchen and Office all have an AirPlay receiver with a Sendspin bridge on it,
+    and Living Room can not group natively with the two Sonos speakers. Living Room leads
+    Downstairs: over its Sendspin bridge when that is its preferred output, else over AirPlay,
+    the first output by protocol priority.
+    """
+    _, (kitchen, office) = await _speakers(scenario, "Kitchen", "Office")
+    musiccast = await scenario.add_provider("musiccast")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    living_room = musiccast.protocol(
+        "musiccast_living_room", "Living Room", role="control", identifiers=_device(20)
+    )
+    names = (("Living Room", 20), ("Kitchen", 10), ("Office", 11))
+    receivers = [f"airplay_{name.lower().replace(' ', '_')}" for name, _ in names]
+    protocols: list[FakeProtocol] = [living_room]
+    for (name, number), protocol_id in zip(names, receivers, strict=True):
+        protocols.append(
+            airplay.protocol(
+                protocol_id,
+                name,
+                role="audio",
+                identifiers=_device(number),
+                supported_features=set(GROUPING),
+                can_group_with={other for other in receivers if other != protocol_id},
+            )
+        )
+        protocols.append(
+            sendspin.protocol(
+                protocol_id.replace("airplay_", "sendspin_bridge_"),
+                name,
+                role="audio",
+                underlying_protocol_id=protocol_id,
+                supported_features=set(GROUPING),
+                can_group_with={sendspin.instance_id},
+            )
+        )
+    for protocol in protocols:
+        await scenario.register(protocol)
+    await scenario.idle()
+    living_room_id = _player_id(scenario, living_room)
+    kitchen_id, office_id = _player_id(scenario, kitchen), _player_id(scenario, office)
+    if prefers_bridge:
+        await scenario.configure_player(
+            living_room_id, preferred_output_protocol="sendspin_bridge_living_room"
+        )
+    group_protocol, kitchen_output, office_output = (
+        ("sendspin_bridge_living_room", "sendspin_bridge_kitchen", "sendspin_bridge_office")
+        if prefers_bridge
+        else ("airplay_living_room", "airplay_kitchen", "airplay_office")
+    )
+    group_id = await _sync_group(scenario, living_room_id, kitchen_id, office_id)
+    assert _next_group(scenario, living_room_id, kitchen_id, office_id) == (
+        group_protocol,
+        [kitchen_output, office_output],
+    )
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert _grouping_commands(scenario.protocol(group_protocol)) == [
+        ("set_members", [kitchen_output, office_output], None)
+    ]
+    assert _state(scenario, kitchen_id).synced_to == living_room_id
+    assert _active_output(scenario, kitchen_id) == kitchen_output
+    assert _active_output(scenario, office_id) == office_output
+    assert _active_output(scenario, living_room_id) == group_protocol
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
 async def test_what_players_would_play_through_as_a_group_is_told_without_grouping_them(
     scenario: Scenario,
 ) -> None:

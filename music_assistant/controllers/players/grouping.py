@@ -291,7 +291,7 @@ async def _release_old_protocol(run: _GroupRun, rules: GroupRules, old: OldProto
 
 async def _regroup(run: _GroupRun, regroup: Regroup) -> None:
     """
-    Take a group off a protocol none of its members needs anymore, and join it afresh.
+    Take a group off a protocol it would not form on now, and join it afresh.
 
     :param run: The run of the change.
     :param regroup: The regroup.

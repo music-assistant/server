@@ -1946,6 +1946,18 @@ Sendspin the same way when it starts.
   - `test_grouping.py::test_members_that_all_group_natively_stay_on_the_leaders_own_protocol`
   - `test_grouping.py::test_a_sync_group_plays_its_speakers_over_the_protocol_one_of_them_needs`
 
+### GROUP-116 · A group plays over the output its leader prefers
+
+Living Room is a receiver with an AirPlay receiver and a Sendspin bridge on it, and the user prefers
+the bridge as its output. Kitchen and Office are Sonos speakers with the same two, which can not
+group with Living Room on their own protocol. Downstairs, led by Living Room, plays them all over
+Living Room's Sendspin bridge, as it does when one of the Sonos speakers leads. Without that
+preference it plays over AirPlay, the first output by protocol priority.
+
+- End-to-end: **possible with** a receiver and two Sonos speakers, each with an AirPlay receiver
+  and a Sendspin bridge.
+- Proven by: `test_grouping.py::test_a_sync_group_plays_over_the_output_its_leader_prefers`
+
 ### GROUP-114 · What players would group on is known without grouping them
 
 Kitchen and Office are Sonos speakers that are not grouped. A provider asks what the two would
