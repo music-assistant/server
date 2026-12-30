@@ -135,6 +135,23 @@ class TestGetSourceIps:
         ):
             assert await controller.get_source_ips() == source_ips
 
+    async def test_all_networks_include_those_of_docker_and_vpns(self) -> None:
+        """The user can opt in to the networks that are left out by default."""
+        controller = _streams_controller()
+        controller._use_all_networks = True
+        adapters = [
+            ifaddr.Adapter("eth0", "eth0", [ifaddr.IP("192.168.1.10", 24, "eth0")]),
+            ifaddr.Adapter("docker0", "docker0", [ifaddr.IP("172.17.0.1", 16, "docker0")]),
+        ]
+        with (
+            patch(
+                "music_assistant.controllers.streams.controller.get_ip_addresses",
+                new=AsyncMock(return_value=("192.168.1.10", "172.17.0.1")),
+            ),
+            patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        ):
+            assert await controller.get_source_ips() == ["192.168.1.10", "172.17.0.1"]
+
     @pytest.mark.parametrize(
         ("bind_ip", "source_ips"), [("192.168.20.10", ["192.168.20.10"]), ("fd00::5", [])]
     )

@@ -16,7 +16,7 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from functools import partial, wraps
-from ipaddress import IPv4Network, IPv6Network, ip_address
+from ipaddress import ip_address
 from math import ceil
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
@@ -191,8 +192,9 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import (
     format_ip_for_url,
+    get_interface_names,
     get_ip_addresses,
-    get_local_network,
+    get_ip_per_network,
     get_publish_ip_candidates,
     get_source_ip_for_target,
     sanitize_http_header_value,
@@ -305,6 +307,7 @@ class StreamsController(CoreController):
         self.announcement_renderer = AnnouncementRenderer()
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
+        self._use_all_networks = False
         self._base_url: str = ""
         # the address and port players are handed, set in setup
         self.publish_ip: str
@@ -314,7 +317,7 @@ class StreamsController(CoreController):
         # the first of them and the network fingerprint watches the whole list for changes
         self._publish_addresses: list[str] = []
         # the network as it was at the previous setup, to spot a runtime change
-        self._network_fingerprint: tuple[str, str, int, tuple[str, ...]] | None = None
+        self._network_fingerprint: tuple[str, bool, str, int, tuple[str, ...]] | None = None
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
@@ -369,6 +372,15 @@ class StreamsController(CoreController):
         """Return the IP address this streamserver is bound to."""
         return self._bind_ip
 
+    @property
+    def use_all_networks(self) -> bool:
+        """
+        Return whether the user has players on the networks of containers, VMs or VPNs as well.
+
+        Only set while no specific bind IP is; without it those networks are left out.
+        """
+        return self._use_all_networks
+
     @api_command("streams/info", required_scope=Scope.CONFIG_CORE_READ)
     def get_streamserver_info(self) -> StreamServerInfo:
         """Return the address the streamserver is currently reachable on for players."""
@@ -413,12 +425,10 @@ class StreamsController(CoreController):
             return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
         # a host can be on one network twice, e.g. over both ethernet and wifi: the candidates
         # are ranked, so the first address of a network is the best one
-        ip_per_network: dict[IPv4Network | IPv6Network, str] = {}
-        for ip in await get_publish_ip_candidates():
-            network = await get_local_network(ip)
-            if network is not None and not network.is_loopback:
-                ip_per_network.setdefault(network, ip)
-        return list(ip_per_network.values())
+        candidates = await (
+            get_ip_addresses() if self._use_all_networks else get_publish_ip_candidates()
+        )
+        return list((await get_ip_per_network(candidates)).values())
 
     def get_publish_ip(self, target_ip: str) -> str | None:
         """
@@ -566,7 +576,10 @@ class StreamsController(CoreController):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
-        ip_addresses = await get_ip_addresses(include_ipv6=True)
+        local_ips = await get_publish_ip_candidates(include_ipv6=True)
+        # the networks of the players are the likely choice, so those of containers and VPNs last
+        ip_addresses = dict.fromkeys((*local_ips, *await get_ip_addresses(include_ipv6=True)))
+        interface_names = await get_interface_names()
         return (
             ConfigEntry(
                 key=CONF_BUFFER_SIZE,
@@ -654,9 +667,19 @@ class StreamsController(CoreController):
                 key=CONF_BIND_IP,
                 type=ConfigEntryType.STRING,
                 default_value=DEFAULT_HOST,
-                options=[ConfigValueOption(x, title=x) for x in {DEFAULT_HOST, *ip_addresses}],
+                options=[
+                    ConfigValueOption(DEFAULT_HOST, translation_key="automatic"),
+                    *(
+                        ConfigValueOption(
+                            ip, title=f"{ip} ({name})" if (name := interface_names.get(ip)) else ip
+                        )
+                        for ip in ip_addresses
+                    ),
+                    ConfigValueOption(CONF_VALUE_ALL_NETWORKS),
+                ],
                 category="generic",
-                advanced=True,
+                # there is nothing to choose for most users, whose server is on one network
+                advanced=len(await get_ip_per_network(await get_publish_ip_candidates())) < 2,
                 required=False,
                 requires_reload=True,
             ),
@@ -705,6 +728,9 @@ class StreamsController(CoreController):
             )
         publish_candidates = await get_publish_ip_candidates(include_ipv6=True)
         bind_ip = str(config.get_value(CONF_BIND_IP))
+        self._use_all_networks = bind_ip == CONF_VALUE_ALL_NETWORKS
+        if self._use_all_networks:
+            bind_ip = DEFAULT_HOST
         self._resolve_publish_state(bind_ip, publish_candidates)
         await self._server.setup(
             bind_ip=bind_ip,
@@ -4139,6 +4165,7 @@ class StreamsController(CoreController):
         previous = self._network_fingerprint
         current = (
             self._bind_ip,
+            self._use_all_networks,
             self.publish_ip,
             self.publish_port,
             tuple(self._publish_addresses),
@@ -4146,6 +4173,7 @@ class StreamsController(CoreController):
         if previous is None or previous == current:
             self._network_fingerprint = current
             return
+        await self.mass.discovery.follow_player_network()
         # these providers bind or advertise the network while they load, so a plain
         # reload is what moves them over - they share no lighter rebind path
         instance_ids = [

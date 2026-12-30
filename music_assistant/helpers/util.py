@@ -1408,6 +1408,27 @@ async def get_local_network(local_ip: str) -> IPv4Network | IPv6Network | None:
     return await asyncio.to_thread(_get_local_network, local_ip)
 
 
+async def get_ip_per_network(
+    local_ips: Iterable[str],
+) -> dict[IPv4Network | IPv6Network, str]:
+    """
+    Return the first of the given addresses on each network, leaving out the loopback network.
+
+    :param local_ips: Addresses of this host, the preferred ones first.
+    """
+    ip_per_network: dict[IPv4Network | IPv6Network, str] = {}
+    for ip in local_ips:
+        network = await get_local_network(ip)
+        if network is not None and not network.is_loopback:
+            ip_per_network.setdefault(network, ip)
+    return ip_per_network
+
+
+async def get_interface_names() -> dict[str, str]:
+    """Return the name of the network interface (e.g. eth0) of each address of this host."""
+    return await asyncio.to_thread(_get_interface_names)
+
+
 async def get_ip_pton(ip_string: str) -> bytes:
     """Return socket pton for a local ip."""
     try:
@@ -2535,6 +2556,16 @@ def _get_local_network(local_ip: str) -> IPv4Network | IPv6Network | None:
             if ip_str == local_ip:
                 return ip_interface(f"{ip_str}/{ip.network_prefix}").network
     return None
+
+
+def _get_interface_names() -> dict[str, str]:
+    """Return the interface name of each address of this host (blocking)."""
+    return {
+        # ifaddr returns IPv6 addresses as (address, flowinfo, scope_id) tuples
+        ip.ip[0] if isinstance(ip.ip, tuple) else ip.ip: adapter.nice_name
+        for adapter in ifaddr.get_adapters()
+        for ip in adapter.ips
+    }
 
 
 def _get_source_ip(target_ip: str) -> str:

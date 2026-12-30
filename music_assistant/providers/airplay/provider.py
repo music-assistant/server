@@ -1221,12 +1221,12 @@ class AirPlayProvider(PlayerProvider):
     ) -> AsyncServiceInfo | None:
         """Find a cached mDNS service of the given type that the predicate accepts."""
         service_type_lower = service_type.lower()
-        for mdns_name in set(self.mass.discovery.aiozc.zeroconf.cache.cache):
+        for mdns_name in set(self.mass.discovery.player_aiozc.zeroconf.cache.cache):
             if service_type_lower not in mdns_name or mdns_name == service_type_lower:
                 continue
             discovery_info = AsyncServiceInfo(service_type, mdns_name)
             if not await discovery_info.async_request(
-                self.mass.discovery.aiozc.zeroconf,
+                self.mass.discovery.player_aiozc.zeroconf,
                 3000,
             ):
                 continue

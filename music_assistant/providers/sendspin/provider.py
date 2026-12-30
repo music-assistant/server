@@ -78,7 +78,6 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
-    CONF_ZEROCONF_INTERFACES,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -1771,14 +1770,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         zeroconf_interfaces: list[str] | None = None
         # a specific bind IP keeps the Sendspin mDNS on that address
         if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
-            use_all_interfaces = (
-                self.mass.config.get_raw_core_config_value(
-                    "discovery", CONF_ZEROCONF_INTERFACES, "default"
-                )
-                == "all"
-            )
             # looked up on each load, so a reload picks up the current addresses
-            interfaces = get_zeroconf_args(use_all_interfaces)["interfaces"]
+            interfaces = get_zeroconf_args(self.mass.streams.use_all_networks)["interfaces"]
             if isinstance(interfaces, list):
                 # the Sendspin server runs its mDNS on IPv4 only
                 zeroconf_interfaces = [
