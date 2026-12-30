@@ -196,30 +196,43 @@ def rate_limit_translation(wait: float) -> tuple[str, list[int]]:
     return "rate_limited_hours", [round(wait / 3600)]
 
 
+@dataclass(frozen=True)
+class Burst:
+    """Requests a throttler lets run ahead of its rate limit, low priority requests excepted."""
+
+    size: int  # number of requests that may run ahead
+    interval: float  # seconds between two requests of the burst
+
+
 class Throttler:
     """
     Rate limiter that grants at most rate_limit slots within any period.
 
     Requests are served by priority and, within the same priority, in order of arrival.
     Low priority requests may use only LOW_PRIORITY_SHARE of the rate limit and are
-    spread evenly over the period (or kept low_priority_interval apart), so user actions
-    and playback always find headroom.
+    spread evenly over the period, so user actions and playback always find headroom.
+    With a burst, the other requests may run ahead of the rate limit until it is used up.
+    It fills again at the rate limit, which stays the limit in the long run.
     """
 
     def __init__(
-        self, rate_limit: int, period: float = 1.0, low_priority_interval: float | None = None
+        self,
+        rate_limit: int,
+        period: float = 1.0,
+        burst: Burst | None = None,
     ) -> None:
         """
         Initialize the Throttler.
 
         :param rate_limit: Number of requests allowed per period.
         :param period: Length of the period in seconds.
-        :param low_priority_interval: Seconds between two low priority requests, None to
-            spread them evenly over the period.
+        :param burst: Requests that may run ahead of the rate limit, None for none.
         """
         self.rate_limit = rate_limit
         self.period = period
-        self.low_priority_interval = low_priority_interval
+        self.burst = burst
+        # when the requests granted so far would all have gone out at the rate limit
+        self._paid_until = 0.0
         self._task_logs: deque[float] = deque()
         self._last_low_grant: float | None = None
         self._waiters: list[_Waiter] = []
@@ -254,6 +267,7 @@ class Throttler:
             if self._waiters:
                 self._waiters[0].turn.set()
         self._task_logs.append(now)
+        self._paid_until = max(self._paid_until, now) + self.period / self.rate_limit
         if priority is RequestPriority.LOW:
             self._last_low_grant = now
         return now - start_time  # exactly 0 if not throttled
@@ -275,20 +289,18 @@ class Throttler:
         # a slot stops counting once a full period has passed since it was granted
         while self._task_logs and self._task_logs[0] + self.period - now <= _WAIT_EPSILON:
             self._task_logs.popleft()
+        if self.burst and priority is not RequestPriority.LOW:
+            ahead = self.burst.size * self.period / self.rate_limit
+            last_grant = self._task_logs[-1] if self._task_logs else -math.inf
+            return max(0.0, last_grant + self.burst.interval - now, self._paid_until - ahead - now)
         low_share = self.rate_limit * LOW_PRIORITY_SHARE
         limit = max(1, int(low_share)) if priority is RequestPriority.LOW else self.rate_limit
         delay = 0.0
         if (excess := len(self._task_logs) - limit) >= 0:
             delay = self._task_logs[excess] + self.period - now
         if priority is RequestPriority.LOW and self._last_low_grant is not None:
-            # the pacer spreads the low priority share evenly over the period,
-            # unless a fixed interval between low priority requests is set
-            interval = (
-                self.period / low_share
-                if self.low_priority_interval is None
-                else self.low_priority_interval
-            )
-            delay = max(delay, self._last_low_grant + interval - now)
+            # the pacer spreads the low priority share evenly over the period
+            delay = max(delay, self._last_low_grant + self.period / low_share - now)
         return delay
 
 
@@ -310,7 +322,7 @@ class ThrottlerManager:
         initial_backoff: int = 5,
         low_priority_retry_attempts: int | None = None,
         foreground_waits_out_cooldown: bool = True,
-        low_priority_interval: float | None = None,
+        burst: Burst | None = None,
     ):
         """
         Initialize the ThrottlerManager.
@@ -326,8 +338,7 @@ class ThrottlerManager:
         :param foreground_waits_out_cooldown: Whether a call that is not background work
             waits out a short cooldown. False when such a call can be served elsewhere
             meanwhile: it then fails on any cooldown instead of waiting.
-        :param low_priority_interval: Seconds between two low priority requests, None to
-            spread them evenly over the period.
+        :param burst: Requests that may run ahead of the rate limit, None for none.
         """
         self.retry_attempts = retry_attempts
         self.low_priority_retry_attempts = (
@@ -335,7 +346,7 @@ class ThrottlerManager:
         )
         self.initial_backoff = initial_backoff
         self._foreground_waits_out_cooldown = foreground_waits_out_cooldown
-        self.throttler = Throttler(rate_limit, period, low_priority_interval)
+        self.throttler = Throttler(rate_limit, period, burst)
         self._cooldown_until: float = 0.0
 
     @property
@@ -382,19 +393,21 @@ class ThrottlerManager:
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + seconds)
 
     def set_rate_limit(
-        self, rate_limit: int, period: float = 1, low_priority_interval: float | None = None
+        self,
+        rate_limit: int,
+        period: float = 1,
+        burst: Burst | None = None,
     ) -> None:
         """
         Change the rate limit of this throttler, an active cooldown stays in place.
 
         :param rate_limit: Number of requests allowed per period.
         :param period: Length of the period in seconds.
-        :param low_priority_interval: Seconds between two low priority requests, None to
-            spread them evenly over the period.
+        :param burst: Requests that may run ahead of the rate limit, None for none.
         """
         self.throttler.rate_limit = rate_limit
         self.throttler.period = period
-        self.throttler.low_priority_interval = low_priority_interval
+        self.throttler.burst = burst
 
     def _raise_on_cooldown(self, priority: RequestPriority) -> None:
         """
