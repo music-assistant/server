@@ -35,6 +35,7 @@ from music_assistant.constants import (
     DB_TABLE_BOOKMARKS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
+    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
     HOMEASSISTANT_SYSTEM_USER,
 )
 from music_assistant.controllers.config import ConfigController
@@ -1541,6 +1542,7 @@ async def test_delete_user_removes_dependent_rows(
         call(DB_TABLE_MEDIA_PROGRESS, {"userid": user.user_id}),
         call(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id}),
         call(DB_TABLE_BOOKMARKS, {"user_id": user.user_id}),
+        call(DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}),
     ]
 
 
