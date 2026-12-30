@@ -151,6 +151,12 @@ class BluesoundPlayer(PlayerProtocol):
         ]
 
     @property
+    def needs_short_hls_segments(self) -> bool:
+        """Return True: a BluOS player does not start a hi-res FLAC track from long segments."""
+        # a segment of 10 seconds of 24 bit FLAC is up to 5 MB at 96 kHz and 10 MB at 192 kHz
+        return True
+
+    @property
     def synced_to(self) -> str | None:
         """
         Return the id of the player this player is synced to (sync leader).

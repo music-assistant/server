@@ -24,3 +24,10 @@ def test_a_player_seeks_in_a_file_while_it_reports_it_can_seek(can_seek: bool) -
     player.status = MagicMock(can_seek=can_seek)
 
     assert player.can_seek_in_file is can_seek
+
+
+def test_a_player_needs_short_segments() -> None:
+    """A BluOS player asks for the short segments that it starts a hi-res track from."""
+    player = BluesoundPlayer.__new__(BluesoundPlayer)
+
+    assert player.needs_short_hls_segments is True

@@ -20,6 +20,7 @@ from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.hls_stream import SEGMENT_SUFFIX, HlsStream, encode_silence
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey
 from music_assistant.models.player_protocol import Delivery, PlayableFormat
+from music_assistant.providers.bluesound.player import BluesoundPlayer
 from tests.controllers.streams.route_rig import (
     BASE_URL,
     FLAC_16,
@@ -669,6 +670,31 @@ async def test_a_player_that_needs_short_segments_gets_them_of_every_source(
     assert _target_duration(playlist) == seconds
     second = rig.pcm_format.pcm_sample_size
     assert await decode_fmp4(init + segment) == rig.pcm[seconds * second : 2 * seconds * second]
+    await _release(rig.ctrl)
+
+
+@pytest.mark.parametrize("sample_rate", [44100, 96000, 192000])
+async def test_a_bluesound_player_gets_short_segments_in_every_sample_rate(
+    sample_rate: int,
+) -> None:
+    """A track goes out in short segments to a Bluesound player, whatever its sample rate."""
+    rig = SingleItemRig(
+        b"",
+        duration=25,
+        pcm_format=AudioFormat(
+            content_type=ContentType.PCM_S24LE, sample_rate=sample_rate, bit_depth=24
+        ),
+        output_format=AudioFormat(
+            content_type=ContentType.FLAC, sample_rate=sample_rate, bit_depth=24
+        ),
+    )
+    serve_flac_as_hls(rig.ctrl, rig.player)
+    bluesound = BluesoundPlayer.__new__(BluesoundPlayer)
+    rig.player.needs_short_hls_segments = bluesound.needs_short_hls_segments
+
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+
+    assert _target_duration(playlist) == 2
     await _release(rig.ctrl)
 
 
