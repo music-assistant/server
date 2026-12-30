@@ -128,6 +128,7 @@ from .constants import (
     CACHE_CATEGORY_ALBUM_INFO,
     CACHE_CATEGORY_ARTIST_INFO,
     CACHE_CATEGORY_AUDIOBOOK_CHAPTERS,
+    CACHE_CATEGORY_FILE_DURATIONS,
     CACHE_CATEGORY_FOLDER_IMAGES,
     CACHE_CATEGORY_LOOSE_CHAPTERS,
     CACHE_CATEGORY_LYRICS_FILES,
@@ -5256,6 +5257,10 @@ class LocalFileSystemProvider(MusicProvider):
 
         prov_mapping = next(x for x in library_item.provider_mappings if x.item_id == item_id)
         file_item = await self.resolve(item_id)
+        duration: float | None = library_item.duration
+        if len(library_item.provider_mappings) > 1:
+            # a merged track has the length of one of its sources, which can be another file
+            duration = await self._get_file_duration(file_item)
 
         return StreamDetails(
             provider=self.instance_id,
@@ -5263,13 +5268,35 @@ class LocalFileSystemProvider(MusicProvider):
             audio_format=prov_mapping.audio_format,
             media_type=MediaType.TRACK,
             stream_type=StreamType.LOCAL_FILE,
-            duration=library_item.duration,
+            duration=duration,
             size=file_item.file_size,
             data=file_item,
             path=file_item.absolute_path,
             can_seek=True,
             allow_seek=True,
         )
+
+    async def _get_file_duration(self, file_item: FileSystemItem) -> float | None:
+        """Return the (cached) length of an audio file, or None when it can't be read from it."""
+        cached_duration: float | None = await self.cache.get(
+            file_item.relative_path,
+            provider=self.instance_id,
+            checksum=file_item.checksum,
+            category=CACHE_CATEGORY_FILE_DURATIONS,
+        )
+        if cached_duration is not None:
+            return cached_duration
+        tags = await self._parse_tags(file_item)
+        if tags.duration is not None:
+            await self.cache.set(
+                file_item.relative_path,
+                tags.duration,
+                expiration=3600 * 24 * 365,  # File timestamp checksum handles invalidation
+                provider=self.instance_id,
+                checksum=file_item.checksum,
+                category=CACHE_CATEGORY_FILE_DURATIONS,
+            )
+        return tags.duration
 
     async def _get_stream_details_for_podcast_episode(self, item_id: str) -> StreamDetails:
         """Return the streamdetails for a podcast episode."""
