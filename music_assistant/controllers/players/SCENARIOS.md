@@ -2135,6 +2135,9 @@ holds the others. The members also keep their place when they drop off while Dow
 control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline
 then, it stays out.
 
+Downstairs does not switch Office on for this. When the user switches Office off after it dropped
+off, or it comes back switched off, it stays off, and joins Downstairs again once it is on.
+
 When Office restarts, Kitchen's device can let it go seconds before the old connection to Office
 ends, as with Sonos. Office itself still says that it follows Kitchen then, so it stays in
 Downstairs and plays along again once it is connected, also with a fixed member list. When Office
@@ -2142,17 +2145,22 @@ says that it follows no one any more, it was taken out in the vendor's app, and 
 (GROUP-78, GROUP-80). An AirPlay speaker that restarts loses its stream first, and is known to be
 off the network only seconds later, when Music Assistant already tries to get it back. It plays
 along again once it is back as well, whether it is Office or Kitchen, unless Downstairs stopped
-meanwhile.
+meanwhile. When it refuses the first connection, it is tried again: five times in about four
+minutes, and after that each time it announces itself on the network.
 
 - End-to-end: **yes**. A dynamic sync group of three AirPlay, Sendspin or Snapcast players; take a
   member, the leader, or all three off the network for a while. The restart needs two Sonos
   speakers, one of them on a socket the lab can switch.
 - Proven by:
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `test_member_left_by_itself.py::test_a_member_that_is_back_but_switched_off_joins_once_it_is_switched_on`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_lost_player_the_user_switches_off_stays_off`
   - `test_member_left_by_itself.py::test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_during_a_command_on_its_group_is_taken_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_restarts_plays_along_again_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_can_not_be_connected_once_it_is_back_is_tried_again`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_pair_that_is_back_on_one_speaker_first_comes_back_to_its_group`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_was_away_when_its_group_stopped_stays_idle`
   - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_leader_that_left_the_network_plays_along_again_once_it_is_back`

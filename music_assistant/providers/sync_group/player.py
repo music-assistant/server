@@ -2652,6 +2652,8 @@ class SyncGroupPlayer(PlayerProtocol):
                 # a snapclient that led the group plays its stream on by itself once it is back
                 and member.active_source != self._group_player.active_source
             )
+            # a member the user switched off stays off; a fixed group would have ended by that
+            and (member.powered is not False or member_id in self._attr_static_group_members)
             # its protocol in the session can bring it back by itself, or it left by itself
             and not (
                 (target := self._resolve_session_target(member, domain))

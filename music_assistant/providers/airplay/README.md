@@ -584,7 +584,9 @@ times the source plays as it arrives.
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
 stream that never connected leaves its group the same way but lines up no re-join of its own,
-so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A set
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A member of
+a group player that fails its first join of a session does line one up: the group keeps it as a
+member, and a device that is just back on the network can still refuse a connection. A set
 is back only once all of its speakers play in the group's session. A leader hands its group over
 through `players.handle_session_leader_loss`, to another member where it can; a leader whose
 receiver another sender took leaves its group directly. A solo player that played its

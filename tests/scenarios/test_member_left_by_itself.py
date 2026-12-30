@@ -426,6 +426,33 @@ async def test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back
     await _stop(scenario, group_id)
 
 
+async def test_a_member_that_is_back_but_switched_off_joins_once_it_is_switched_on(
+    scenario: Scenario,
+) -> None:
+    """A group does not switch a member on that was away, but takes it back once it is on."""
+    kitchen, office, _den, group_id = await _playing_group(scenario)
+    office_id = _player_id(scenario, office)
+    await scenario.report(office, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    kitchen.commands.clear()
+
+    await _come_back(
+        scenario, office, playback_state=PlaybackState.IDLE, current_media=None, powered=False
+    )
+    await scenario.report(kitchen, volume_level=20)
+    await scenario.advance(5)
+    assert kitchen.commands == []
+    assert _state(scenario, office_id).powered is False
+
+    await scenario.report(office, powered=True)
+    await scenario.report(kitchen, volume_level=21)
+    await scenario.advance(5)
+    assert kitchen.commands == [("set_members", ["sonos_office"], None)]
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
 @pytest.mark.parametrize("dynamic", [True, False])
 @pytest.mark.parametrize("restarted", [True, False])
 async def test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened(
