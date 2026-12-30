@@ -1583,7 +1583,7 @@ async def test_a_leader_that_was_taken_out_shows_what_its_device_plays_by_itself
 async def test_a_lost_player_the_user_plays_on_is_not_taken_back(
     scenario: Scenario, provider: AirPlayProvider, leader: bool
 ) -> None:
-    """A lost player that the user plays something else on keeps playing that."""
+    """A lost player that the user plays something else on joins its group once that ended."""
     a, b, c = await _receivers(scenario, provider, native=True)
     group = await _play_group(scenario, [a, b, c])
     lost = a if leader else c
@@ -1599,7 +1599,12 @@ async def test_a_lost_player_the_user_plays_on_is_not_taken_back(
     assert b.session is not None
     assert lost not in b.session.sync_clients
     assert _state(group) == PlaybackState.PLAYING
+
     await scenario.command(scenario.mass.players.cmd_stop(player.player_id))
+    # the group looks for members to take back each time its leader reports something
+    await scenario.command(scenario.mass.players.cmd_volume_set(_player_of(b).player_id, 33))
+    await scenario.advance(AFTER_REJOIN)
+    assert lost in b.session.sync_clients
     await _stop(scenario, group)
 
 

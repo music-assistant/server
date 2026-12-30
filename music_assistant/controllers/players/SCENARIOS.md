@@ -2136,7 +2136,9 @@ control of its own, is on and plays nothing. When the user takes Kitchen out whi
 then, it stays out.
 
 Downstairs does not switch Office on for this. When the user switches Office off after it dropped
-off, or it comes back switched off, it stays off, and joins Downstairs again once it is on.
+off, or it comes back switched off, it stays off, and joins Downstairs again once it is on. When
+the user plays something else on Office before Downstairs has it back, Office plays that, and joins
+Downstairs again once that ended, as in a group with a fixed member list (GROUP-72).
 
 When Office restarts, Kitchen's device can let it go seconds before the old connection to Office
 ends, as with Sonos. Office itself still says that it follows Kitchen then, so it stays in
@@ -2155,6 +2157,7 @@ minutes, and after that each time it announces itself on the network.
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
   - `test_member_left_by_itself.py::test_a_member_that_is_back_but_switched_off_joins_once_it_is_switched_on`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_lost_player_the_user_switches_off_stays_off`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_lost_player_the_user_plays_on_is_not_taken_back`
   - `test_member_left_by_itself.py::test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
   - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_during_a_command_on_its_group_is_taken_back`
