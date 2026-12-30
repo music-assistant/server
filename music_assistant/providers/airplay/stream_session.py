@@ -2127,7 +2127,7 @@ class AirPlayStreamSession:
         owner = airplay_player.owner or airplay_player
         # the group does not show the player yet, so this is the one its leader plays for
         leader = self.prov.get_player(owner.synced_to) if owner.synced_to else None
-        group_id = leader.player.active_group if leader and leader.player else None
+        group_id = owner.group_shared_with(leader) if leader else None
         # an attempt that fails leaves the next one to the series it belongs to
         rejoin = group_id is not None and not owner.rejoins_group(group_id)
         # a set plays on what is there, but a set that joins plays on all of its speakers

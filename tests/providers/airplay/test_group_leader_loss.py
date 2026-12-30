@@ -1428,6 +1428,31 @@ async def test_a_player_synced_to_a_member_of_a_universal_group_comes_back_to_th
     await scenario.advance(AFTER_IDLE_GRACE)
 
 
+async def test_a_player_synced_by_hand_that_the_user_played_on_is_not_taken_back(
+    scenario: Scenario, provider: AirPlayProvider
+) -> None:
+    """Something else played on a lost player ends its attempts to come back, also after one."""
+    scenario.expect_log("cliairplay did not connect")
+    scenario.expect_log("did not produce a running stream")
+    _, a, b = await _play_with_one_synced_by_hand(scenario, provider, "universal_group")
+    out_of_reach = {b.protocol_id}
+
+    with _connections(out_of_reach, refused=True) as attempts:
+        _cli(b).end()
+        await scenario.advance(AFTER_REJOIN)
+        assert attempts == [b.protocol_id]
+        out_of_reach.clear()
+        player_id = _player_of(b).player_id
+        await scenario.command(scenario.mass.player_queues.play_media(player_id, TEST_TRACK_URI))
+        await scenario.command(scenario.mass.players.cmd_stop(player_id))
+        # past the next attempt, which would come 15 s after the first
+        await scenario.advance(30)
+
+    assert a.session is not None
+    assert set(a.session.sync_clients) == {a}
+    assert _player_of(b).playback_state == PlaybackState.IDLE
+
+
 @pytest.mark.parametrize("group_type", ["universal_group", "sync_group"])
 async def test_a_player_synced_by_hand_that_left_the_network_plays_with_its_leader_again(
     scenario: Scenario, provider: AirPlayProvider, group_type: str

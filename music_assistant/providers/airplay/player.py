@@ -1588,17 +1588,8 @@ class AirPlayPlayer(PlayerProtocol):
         await super().on_detach()
         provider = cast("AirPlayProvider", self.provider)
         self.cancel_group_rejoin()
-        player_id = self.mass.players.get_player_id_of_protocol(self.protocol_id)
         leader = provider.get_player(self.synced_to) if self.synced_to else None
-        if (
-            player_id
-            and leader
-            and leader.player
-            and (group_id := leader.player.active_group)
-            and (group := self.mass.players.get_player(group_id))
-            and (own := group.own_protocol)
-            and own.counts_in(player_id)
-        ):
+        if leader and (group_id := self.group_shared_with(leader)):
             # the group player adds it again once it is back, unless its leader still lists it.
             # Under the lock of the group, so it is not taken for one that left by itself
             async with self.mass.players.get_player_lock_if_free(group_id):
@@ -1623,6 +1614,26 @@ class AirPlayPlayer(PlayerProtocol):
         await cast("AirPlayProvider", self.provider).bridge_manager.remove_bridge(
             self.protocol_id, permanent=True
         )
+
+    def group_shared_with(self, leader: AirPlayPlayer) -> str | None:
+        """
+        Return the id of the group player that holds both this player and the one it follows.
+
+        :param leader: The player it follows.
+        :return: None for a player that was synced by hand to a member of a group player.
+        """
+        # it can be detached from its player already
+        player_id = self.mass.players.get_player_id_of_protocol(self.protocol_id)
+        if (
+            player_id
+            and leader.player
+            and (group_id := leader.player.active_group)
+            and (group := self.mass.players.get_player(group_id))
+            and (own := group.own_protocol)
+            and own.counts_in(player_id)
+        ):
+            return group_id
+        return None
 
     def rejoins_group(self, group_id: str) -> bool:
         """

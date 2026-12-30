@@ -3902,13 +3902,21 @@ async def test_a_speaker_of_a_set_that_fails_its_late_join_takes_the_set_along(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_set", [True, False])
-@pytest.mark.parametrize("rejoins", [True, False])
+@pytest.mark.parametrize(
+    ("group_id", "rejoins"),
+    [
+        pytest.param("syncgroup1", False, id="member"),
+        pytest.param("syncgroup1", True, id="attempt_of_a_member"),
+        pytest.param(None, False, id="synced_by_hand"),
+    ],
+)
 async def test_a_member_of_a_group_player_that_fails_its_late_join_is_lined_up_to_try_again(
-    rejoins: bool, in_set: bool
+    group_id: str | None, rejoins: bool, in_set: bool
 ) -> None:
     """
     A late joiner of a group player gets its attempts to join again once.
 
+    :param group_id: The group player that holds it, None when it was synced by hand to a member.
     :param rejoins: Whether the join was one of those attempts.
     :param in_set: Whether it is a speaker of a set, which has to leave the group as a whole.
     """
@@ -3918,9 +3926,9 @@ async def test_a_member_of_a_group_player_that_fails_its_late_join_is_lined_up_t
     joiner.owner = apple_tv if in_set else joiner
     joiner.speakers = []
     joiner.owner.synced_to = "apspeaker"
+    joiner.owner.group_shared_with = MagicMock(return_value=group_id)
     joiner.owner.rejoins_group = MagicMock(return_value=rejoins)
     leader = MagicMock()
-    leader.player.active_group = "syncgroup1"
     session.prov.get_player = MagicMock(return_value=leader)  # type: ignore[method-assign]
     stream = _late_join_stream(session)
     stream.session = session
@@ -3929,11 +3937,12 @@ async def test_a_member_of_a_group_player_that_fails_its_late_join_is_lined_up_t
     with patch.object(session, "stop_client", new_callable=AsyncMock):
         await session.add_client(joiner)
 
-    joiner.owner.rejoins_group.assert_called_once_with("syncgroup1")
-    if rejoins and not in_set:
-        stream.handle_stream_loss.assert_not_called()
+    joiner.owner.group_shared_with.assert_called_once_with(leader)
+    lined_up = group_id is not None and not rejoins
+    if lined_up or in_set:
+        stream.handle_stream_loss.assert_called_once_with(rejoin=lined_up, group_id=group_id)
     else:
-        stream.handle_stream_loss.assert_called_once_with(rejoin=not rejoins, group_id="syncgroup1")
+        stream.handle_stream_loss.assert_not_called()
 
 
 @pytest.mark.asyncio
