@@ -5290,9 +5290,10 @@ class LocalFileSystemProvider(MusicProvider):
             return cached_duration
         try:
             tags = await self._parse_tags(file_item)
-        except InvalidDataError as err:
-            # ffmpeg can still play a file whose tags are refused, such as oversized ones
-            self.logger.debug("Could not read the length of %s: %s", file_item.relative_path, err)
+        except InvalidDataError:
+            # ffmpeg can still play a file whose tags are refused, such as oversized ones; the
+            # error is not logged, as it can hold the credentials of a network share
+            self.logger.debug("Could not read the length of %s", file_item.relative_path)
             return None
         if tags.duration is not None:
             await self.cache.set(
