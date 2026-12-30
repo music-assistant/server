@@ -250,7 +250,7 @@ async def test_a_password_sign_in_with_a_code_challenge_returns_a_one_time_code(
     assert query.keys() == {"flow", "code", "state"}
     assert query["flow"] == "abc"
     assert await _count_tokens(webserver) == 0
-    assert webserver.auth.pending_logins._pending == {}
+    assert webserver.auth.pending_logins._pending._entries == {}
 
     exchange = webserver.auth.exchange_authorization_code
     result = await exchange(query["state"], query["code"], VERIFIER, "Phone")
@@ -272,7 +272,7 @@ async def test_a_one_time_code_goes_to_another_address_once_the_user_agreed(
 
     assert response.status == 200
     assert _json(response) == {"success": True, "confirm_return_url": True}
-    assert webserver.auth.authorization_codes._codes == {}
+    assert webserver.auth.authorization_codes._codes._entries == {}
 
     response = await _post_login(webserver, return_url_confirmed=True, **fields)
 
@@ -324,7 +324,7 @@ async def test_a_wrong_password_or_a_blocked_address_gives_no_one_time_code(
     assert _json(wrong_password) == {"success": False, "error": "Invalid username or password"}
     assert blocked_address.status == 400
     assert blocked_address.text == "Invalid return_url"
-    assert webserver.auth.authorization_codes._codes == {}
+    assert webserver.auth.authorization_codes._codes._entries == {}
 
 
 @pytest.mark.parametrize("full", ["pending_logins", "authorization_codes"])

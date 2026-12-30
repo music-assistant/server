@@ -132,7 +132,7 @@ def test_an_expired_sign_in_is_not_returned() -> None:
 
     with _monotonic_after(PENDING_LOGIN_TTL):
         assert store.pop(pending.state) is None
-    assert pending.state not in store._pending
+    assert pending.state not in store._pending._entries
 
 
 def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
@@ -148,7 +148,7 @@ def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
             "homeassistant", AuthTransport.DIRECT, "http://ma.local/cb", "verifier"
         )
 
-    assert list(store._pending) == [pending.state]
+    assert list(store._pending._entries) == [pending.state]
 
 
 def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
@@ -158,7 +158,7 @@ def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
     code = store.issue(pending, identity)
 
     assert len(code) >= 43
-    assert list(store._codes) == [hashlib.sha256(code.encode()).hexdigest()]
+    assert list(store._codes._entries) == [hashlib.sha256(code.encode()).hexdigest()]
     entry = store.redeem(code, pending.state, RFC_7636_VERIFIER)
     assert entry is not None
     assert entry.pending is pending
@@ -219,7 +219,7 @@ def test_codes_beyond_the_limit_are_refused_until_some_expire() -> None:
         store.issue(pending, identity)
     with _monotonic_after(AUTHORIZATION_CODE_TTL):
         code = store.issue(pending, identity)
-        assert len(store._codes) == 1
+        assert len(store._codes._entries) == 1
         assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is not None
 
 

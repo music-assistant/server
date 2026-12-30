@@ -9,7 +9,6 @@ on the MCP endpoint only.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import html
 import logging
@@ -17,7 +16,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final
 
 from aiohttp import web
 from multidict import MultiDict
@@ -31,6 +30,8 @@ from music_assistant.controllers.webserver.controller import (
     render_template,
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
+    ExpiringStore,
+    hash_code,
     is_valid_code_challenge,
     verify_pkce,
 )
@@ -70,6 +71,8 @@ MAX_AUTHORIZATIONS: Final = 100
 # Seconds an app has to trade its code for a token, and how many codes may be open at once
 GRANT_TTL: Final = 300
 MAX_GRANTS: Final = 100
+# What an app hears when no more sign-ins can be open
+STORE_FULL_MESSAGE: Final = "Too many sign-ins are open"
 # The cookie that ties a sign-in to the browser that started it
 BROWSER_COOKIE: Final = "__Host-mcp_browser"
 BROWSER_ID_RE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -157,10 +160,10 @@ class OAuthServer:
         :param mass: The Music Assistant instance.
         """
         self.mass = mass
-        self._authorizations: _ExpiringStore[PendingAuthorization] = _ExpiringStore(
-            MAX_AUTHORIZATIONS
+        self._authorizations: ExpiringStore[PendingAuthorization] = ExpiringStore(
+            MAX_AUTHORIZATIONS, STORE_FULL_MESSAGE
         )
-        self._grants: _ExpiringStore[Grant] = _ExpiringStore(MAX_GRANTS)
+        self._grants: ExpiringStore[Grant] = ExpiringStore(MAX_GRANTS, STORE_FULL_MESSAGE)
 
     @property
     def routes(
@@ -325,7 +328,7 @@ class OAuthServer:
             expires_at=time.monotonic() + GRANT_TTL,
         )
         try:
-            self._grants.add(_hash_code(code), grant)
+            self._grants.add(hash_code(code), grant)
         except RateLimited as err:
             return _return_to_app(
                 pending, {"error": "temporarily_unavailable", "error_description": str(err)}
@@ -414,7 +417,7 @@ class OAuthServer:
         :param issuer: The issuer of the token request.
         :raises OAuthError: If the code is not valid for the request.
         """
-        grant = self._grants.pop(_hash_code(params["code"]))
+        grant = self._grants.pop(hash_code(params["code"]))
         if (
             grant is None
             or grant.issuer != issuer
@@ -442,59 +445,6 @@ def get_challenge(mass: MusicAssistant, request: web.Request) -> str:
     if request.headers.get("Authorization", "").lower().startswith("bearer "):
         challenge += ', error="invalid_token"'
     return f'{challenge}, resource_metadata="{issuer}{RESOURCE_METADATA_PATH}"'
-
-
-class _Expiring(Protocol):
-    """Something that is of use until a moment on the monotonic clock."""
-
-    expires_at: float
-
-
-class _ExpiringStore[EntryT: _Expiring]:
-    """In-memory store of a limited number of entries that expire."""
-
-    def __init__(self, max_entries: int) -> None:
-        """
-        Initialize an empty store.
-
-        :param max_entries: How many entries it holds at most.
-        """
-        self._entries: dict[str, EntryT] = {}
-        self._max_entries = max_entries
-
-    def add(self, key: str, entry: EntryT) -> None:
-        """
-        Store an entry.
-
-        :param key: The key of the entry.
-        :param entry: The entry.
-        :raises RateLimited: If the store is full.
-        """
-        now = time.monotonic()
-        for expired in [one for one, old in self._entries.items() if old.expires_at <= now]:
-            del self._entries[expired]
-        if len(self._entries) >= self._max_entries:
-            raise RateLimited("Too many sign-ins are open")
-        self._entries[key] = entry
-
-    def get(self, key: str) -> EntryT | None:
-        """
-        Return an entry and keep it, None when it is unknown or expired.
-
-        :param key: The key of the entry.
-        """
-        entry = self._entries.get(key)
-        return entry if entry and entry.expires_at > time.monotonic() else None
-
-    def pop(self, key: str) -> EntryT | None:
-        """
-        Remove an entry and return it, None when it is unknown or expired.
-
-        :param key: The key of the entry.
-        """
-        entry = self.get(key)
-        self._entries.pop(key, None)
-        return entry
 
 
 def _read_parameters(source: MultiMapping[Any], names: tuple[str, ...]) -> dict[str, str]:
@@ -687,12 +637,3 @@ def _json_response(data: dict[str, Any], status: int = 200) -> web.Response:
         content_type="application/json",
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
-
-
-def _hash_code(code: str) -> str:
-    """
-    Return the key a code is stored under, so the store never holds a usable code.
-
-    :param code: The code.
-    """
-    return hashlib.sha256(code.encode()).hexdigest()

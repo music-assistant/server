@@ -21,6 +21,7 @@ from music_assistant_models.errors import InvalidDataError, RateLimited
 
 from music_assistant.controllers.webserver import WebserverController
 from music_assistant.controllers.webserver.controller import SIGN_IN_CONSENT_HEADERS
+from music_assistant.controllers.webserver.helpers import login_flow
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.helpers.auth_providers import BuiltinLoginProvider
 from music_assistant.helpers.json import json_loads
@@ -887,7 +888,7 @@ async def test_the_app_hears_that_too_many_codes_are_open(browser: Browser) -> N
     """The app can ask again later."""
     page = await browser.open_consent_page()
 
-    with patch.object(oauth._ExpiringStore, "add", side_effect=RateLimited("Too many")):
+    with patch.object(login_flow.ExpiringStore, "add", side_effect=RateLimited("Too many")):
         answer = await browser.decide(page)
 
     returned = _query(answer.location)
@@ -982,7 +983,8 @@ def _later(seconds: float) -> Iterator[None]:
     :param seconds: How far.
     """
     now = time.monotonic()
-    with patch.object(oauth, "time", MagicMock(monotonic=lambda: now + seconds)):
+    clock = MagicMock(monotonic=lambda: now + seconds)
+    with patch.object(oauth, "time", clock), patch.object(login_flow, "time", clock):
         yield
 
 
