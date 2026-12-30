@@ -143,7 +143,7 @@ class HiddenTracksMixin(_StatisticsBase):
                 image=image,
             )
             items.append(mapping)
-            hidden_at_map[(row["provider"], row["item_id"])] = row.get("hidden_at") or ""
+            hidden_at_map[(row["provider"], row["item_id"])] = row["hidden_at"] or ""
         await self._refresh_item_references(items)
         return [
             HiddenTrack(item=mapping, hidden_at=hidden_at_map[(mapping.provider, mapping.item_id)])
