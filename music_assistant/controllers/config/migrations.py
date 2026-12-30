@@ -170,6 +170,9 @@ LEGACY_CLICK_ACTION_KEYS = (
 # its migration
 LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY = "auth_allow_self_registration"
 
+# removed discovery setting for a UPnP search by broadcast, only referenced by its migration
+LEGACY_UPNP_NETWORK_SCAN_KEY = "upnp_network_scan"
+
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
 # its migration
@@ -952,6 +955,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # of that sign-in method.
     # TODO: remove after 2.13 release
     if _migrate_self_registration_to_hass_auth(data):
+        changed = True
+
+    # Drop the stored value of the removed network scan of the UPnP discovery.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_upnp_network_scan(data):
         changed = True
 
     return changed
@@ -2989,6 +2997,18 @@ def _migrate_self_registration_to_hass_auth(data: dict[str, Any]) -> bool:
         values = hass_auth_cfg["values"] = {}
     values["create_users"] = False
     LOGGER.info("Moved the self-registration setting to the Home Assistant sign-in method")
+    return True
+
+
+def _migrate_drop_upnp_network_scan(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed UPnP network scan from the discovery config."""
+    core_cfg = data.get(CONF_CORE)
+    discovery_cfg = core_cfg.get("discovery") if isinstance(core_cfg, dict) else None
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_UPNP_NETWORK_SCAN_KEY not in values:
+        return False
+    del values[LEGACY_UPNP_NETWORK_SCAN_KEY]
+    LOGGER.info("Dropped the removed UPnP network scan setting from the discovery configuration")
     return True
 
 

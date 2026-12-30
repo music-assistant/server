@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import ifaddr
 import pytest
 
 from music_assistant.controllers.streams.controller import StreamsController
@@ -92,6 +93,66 @@ class TestGetSourceIp:
         """An operator pin still applies to a caller that serves every player."""
         controller = _streams_controller(bind_ip="192.168.1.5")
         assert await controller.get_source_ip() == "192.168.1.5"
+
+
+class TestGetSourceIps:
+    """get_source_ips returns the addresses that together reach every player-facing network."""
+
+    @pytest.mark.parametrize(
+        ("candidates", "source_ips"),
+        [
+            # wlan0 is on the network of eth0, and the network of eth1 only lies in its range
+            (
+                ("192.168.0.10", "192.168.20.10", "192.168.0.99"),
+                ["192.168.0.10", "192.168.20.10"],
+            ),
+            # what a host without a network falls back to
+            (("127.0.0.1",), []),
+        ],
+    )
+    async def test_one_address_per_network(
+        self, candidates: tuple[str, ...], source_ips: list[str]
+    ) -> None:
+        """
+        Every network is reached once, from the best address this host has on it.
+
+        :param candidates: Addresses of this host that players may reach, best one first.
+        :param source_ips: The addresses to search or send from.
+        """
+        controller = _streams_controller()
+        adapters = [
+            ifaddr.Adapter("lo", "lo", [ifaddr.IP("127.0.0.1", 8, "lo")]),
+            ifaddr.Adapter("eth0", "eth0", [ifaddr.IP("192.168.0.10", 16, "eth0")]),
+            ifaddr.Adapter("eth1", "eth1", [ifaddr.IP("192.168.20.10", 24, "eth1")]),
+            ifaddr.Adapter("wlan0", "wlan0", [ifaddr.IP("192.168.0.99", 16, "wlan0")]),
+        ]
+        with (
+            patch(
+                "music_assistant.controllers.streams.controller.get_publish_ip_candidates",
+                new=AsyncMock(return_value=candidates),
+            ),
+            patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        ):
+            assert await controller.get_source_ips() == source_ips
+
+    @pytest.mark.parametrize(
+        ("bind_ip", "source_ips"), [("192.168.20.10", ["192.168.20.10"]), ("fd00::5", [])]
+    )
+    async def test_concrete_bind_ip_is_the_only_network(
+        self, bind_ip: str, source_ips: list[str]
+    ) -> None:
+        """
+        An operator pin leaves out every other network, and pins nothing when it is IPv6.
+
+        :param bind_ip: Bind IP the streamserver is bound to.
+        :param source_ips: The addresses to search or send from.
+        """
+        controller = _streams_controller(bind_ip=bind_ip)
+        with patch(
+            "music_assistant.controllers.streams.controller.get_publish_ip_candidates",
+            new=AsyncMock(return_value=("192.168.1.10", "192.168.20.10")),
+        ):
+            assert await controller.get_source_ips() == source_ips
 
 
 class TestGetPublishIp:

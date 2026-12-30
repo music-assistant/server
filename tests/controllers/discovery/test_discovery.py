@@ -158,8 +158,7 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider = StubUpnpProvider()
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
 
-    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
-        del target
+    async def fake_async_search(callback: Any, search_target: str, **_kwargs: Any) -> None:
         await callback(
             {
                 "st": search_target,
@@ -168,10 +167,13 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
             }
         )
 
-    with patch(
-        "music_assistant.controllers.discovery.controller.async_upnp_search",
-        new=AsyncMock(side_effect=fake_async_search),
-    ) as mock_async_search:
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=["192.168.1.10"])),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ) as mock_async_search,
+    ):
         await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
 
     assert mock_async_search.await_count == 1
@@ -180,6 +182,54 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider.on_upnp_service_discovered.assert_awaited_once()
     mass._providers.pop(provider.instance_id, None)
     mass.discovery.on_provider_unload(provider.instance_id)
+
+
+async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> None:
+    """Every player network is searched, one that fails included, and a device is reported once."""
+    provider = StubUpnpProvider()
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+    searches: list[Any] = []
+
+    async def fake_async_search(callback: Any, search_target: str, source: Any) -> None:
+        searches.append(source)
+        if source == ("192.168.1.10", 0):
+            raise OSError("network is down")
+        await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp", "_host": "10.0.0.9"})
+
+    source_ips = ["192.168.1.10", "10.0.0.5", "10.8.0.5"]
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=source_ips)),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ),
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    assert searches == [(source_ip, 0) for source_ip in source_ips]
+    provider.on_upnp_service_discovered.assert_awaited_once()
+
+
+async def test_upnp_search_leaves_the_network_to_the_os(mass: MusicAssistant) -> None:
+    """Without an address to search from, the search runs once on the network the OS picks."""
+    provider = StubUpnpProvider()
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=[])),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search", new=AsyncMock()
+        ) as mock_async_search,
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    mock_async_search.assert_awaited_once()
+    assert mock_async_search.await_args is not None
+    assert mock_async_search.await_args.kwargs["source"] is None
 
 
 async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
@@ -191,8 +241,7 @@ async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssi
     )
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
 
-    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
-        del target
+    async def fake_async_search(callback: Any, search_target: str, **_kwargs: Any) -> None:
         await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp"})
 
     with (
