@@ -2954,6 +2954,7 @@ class TestSetMembersWithAMemberOffTheNetwork:
         :param refused: Whether the leader refuses to.
         """
         mass = _make_mock_mass()
+        mass.players.holds_player_lock.return_value = False
         sgp, leader = self._group(mass)
         sgp.sync_leader = leader
         if refused:
@@ -2970,15 +2971,24 @@ class TestSetMembersWithAMemberOffTheNetwork:
         )
         assert sgp._attr_group_members == ["leader", "member", "other"]
 
-    async def test_a_group_at_rest_lets_go_of_it(self) -> None:
-        """The user can take it out of a group that plays nothing."""
+    @pytest.mark.parametrize("playing", [False, True])
+    async def test_the_user_takes_it_out(self, playing: bool) -> None:
+        """
+        A command, which holds the lock of the group, takes it out of the group.
+
+        :param playing: Whether the group plays, or is at rest.
+        """
         mass = _make_mock_mass()
-        sgp, _leader = self._group(mass)
+        mass.players.holds_player_lock.return_value = True
+        sgp, leader = self._group(mass)
+        if playing:
+            sgp.sync_leader = leader
 
         with patch.object(sgp, "update_state"):
             await sgp.set_members(player_ids_to_remove=["member"])
 
         assert sgp._attr_group_members == ["leader", "other"]
+        mass.players.holds_player_lock.assert_called_with(sgp._group_player.player_id)
 
 
 class TestSetMembersWithABusyLeader:
@@ -4812,6 +4822,7 @@ class TestDebouncedReform:
     async def test_unavailable_leader_removal_still_reforms(self) -> None:
         """A leader that dropped off the network can't be stopped, yet the group re-forms."""
         mass = _make_mock_mass()
+        mass.players.holds_player_lock.return_value = False
         sgp = self._setup_group(mass, members=["leader", "m2", "m3"])
         mass.players.cmd_resume = AsyncMock()
         leader = self._member(mass, "leader")

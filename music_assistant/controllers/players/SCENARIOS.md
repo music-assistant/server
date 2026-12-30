@@ -2133,7 +2133,7 @@ when the router restarts, Downstairs stops. It has all its members again once th
 When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
 holds the others. The members also keep their place when they drop off while Downstairs has a power
 control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline
-then, it stays out.
+then, it stays out, also when it was offline before Downstairs was switched on.
 
 Downstairs does not switch Office on for this. When the user switches Office off after it dropped
 off, or it comes back switched off, it stays off, and joins Downstairs again once it is on. When

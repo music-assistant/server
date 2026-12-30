@@ -608,22 +608,36 @@ async def test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_a
     await (_switch_off if at_rest else _stop)(scenario, group_id)
 
 
+@pytest.mark.parametrize("away_before", [False, True])
 async def test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on(
-    scenario: Scenario,
+    scenario: Scenario, away_before: bool
 ) -> None:
-    """A speaker the user takes out while it is off the network stays out once it is back."""
+    """
+    A speaker the user takes out while it is off the network stays out once it is back.
+
+    :param away_before: Whether it was gone, as all speakers, before the group was switched on.
+    """
     kitchen, office, den, group_id = await _playing_group(scenario)
     kitchen_id = _player_id(scenario, kitchen)
-    await _switch_on_at_rest(scenario, group_id)
     scenario.expect_log("is not available")
-    await scenario.report(kitchen, available=False)
+    if away_before:
+        await _stop(scenario, group_id)
+        for speaker in (kitchen, office, den):
+            await scenario.report(speaker, available=False)
+        await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
+        await scenario.mass.players.cmd_power(group_id, True)
+    else:
+        await _switch_on_at_rest(scenario, group_id)
+        await scenario.report(kitchen, available=False)
     await scenario.advance(5)
     await scenario.idle()
     assert kitchen_id in _state(scenario, group_id).group_members
 
     await scenario.mass.players.cmd_set_members(group_id, player_ids_to_remove=[kitchen_id])
     await scenario.idle()
-    await _come_back(scenario, kitchen)
+    assert kitchen_id not in _state(scenario, group_id).group_members
+    for speaker in (kitchen, office, den):
+        await _come_back(scenario, speaker)
     await scenario.play(group_id)
     await scenario.idle()
 
