@@ -171,6 +171,22 @@ class TestGetSourceIps:
         ):
             assert await controller.get_source_ips() == source_ips
 
+    async def test_the_server_is_announced_on_every_network(self) -> None:
+        """The network picked for the players does not hide the server from its other clients."""
+        controller = _streams_controller(bind_ip="192.168.20.10")
+        adapters = [
+            ifaddr.Adapter("eth0", "eth0", [ifaddr.IP("192.168.1.10", 24, "eth0")]),
+            ifaddr.Adapter("eth1", "eth1", [ifaddr.IP("192.168.20.10", 24, "eth1")]),
+        ]
+        with (
+            patch(
+                "music_assistant.controllers.streams.controller.get_publish_ip_candidates",
+                new=AsyncMock(return_value=("192.168.1.10", "192.168.20.10")),
+            ),
+            patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        ):
+            assert await controller.get_announce_ips() == ["192.168.1.10", "192.168.20.10"]
+
 
 class TestGetPublishIp:
     """get_publish_ip only hands out an address the user actually configured."""

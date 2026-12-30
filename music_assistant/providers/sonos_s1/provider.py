@@ -118,6 +118,7 @@ class SonosPlayerProvider(PlayerProvider):
         allow_network_scan = self.config.get_value(CONF_NETWORK_SCAN)
         if not (household_id := self.config.get_value(CONF_HOUSEHOLD_ID)):
             household_id = "Sonos"
+        source_ips = await self.mass.streams.get_source_ips()
 
         def do_discover() -> None:
             """Run discovery and add players in executor thread."""
@@ -126,7 +127,11 @@ class SonosPlayerProvider(PlayerProvider):
                 self.logger.debug("Sonos discovery started...")
                 discovered_devices: set[SoCo] = (
                     discover(
-                        timeout=30, household_id=household_id, allow_network_scan=allow_network_scan
+                        timeout=30,
+                        # it searches either one network or all of them
+                        interface_addr=source_ips[0] if len(source_ips) == 1 else None,
+                        household_id=household_id,
+                        allow_network_scan=allow_network_scan,
                     )
                     or set()
                 )

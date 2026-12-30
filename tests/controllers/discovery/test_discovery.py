@@ -193,7 +193,9 @@ async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> 
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
     searches: list[Any] = []
 
-    async def fake_async_search(callback: Any, search_target: str, source: Any) -> None:
+    async def fake_async_search(
+        callback: Any, search_target: str, source: Any, **_kwargs: Any
+    ) -> None:
         searches.append(source)
         if source == ("192.168.1.10", 0):
             raise OSError("network is down")

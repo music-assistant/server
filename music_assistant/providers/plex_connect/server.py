@@ -88,7 +88,7 @@ class PlayerRemoteInstance:
             self.gdm = PlexGDMAdvertiser(
                 instance_id=self.client_id,
                 port=self.port,
-                publish_ip=str(self.plex_provider.mass.streams.publish_ip),
+                source_ips=await self.plex_provider.mass.streams.get_announce_ips(),
                 name=self.player_name,
                 product="Music Assistant",
                 version=build_version(self.plex_provider.mass.version),

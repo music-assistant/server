@@ -68,6 +68,7 @@ async def harness() -> AsyncGenerator[DiscoveryHarness]:
     mass._tracked_timers = {}
     mass._tracked_tasks = {}
     mass._state = CoreState.RUNNING
+    mass.streams = MagicMock(get_source_ips=AsyncMock(return_value=[]))
     scheduled: list[asyncio.TimerHandle] = []
     original_call_later = loop.call_later
 
@@ -101,6 +102,34 @@ async def test_repeated_discovery_arms_a_single_reschedule(harness: DiscoveryHar
         await provider.discover_players()
 
     assert len(harness.armed_reschedules) == 1
+
+
+@pytest.mark.parametrize(
+    ("source_ips", "interface_addr"),
+    [
+        (["192.168.20.5"], "192.168.20.5"),
+        # searches every network by itself
+        (["192.168.1.10", "192.168.20.5"], None),
+        ([], None),
+    ],
+)
+async def test_speakers_are_searched_on_the_network_of_the_players(
+    harness: DiscoveryHarness, source_ips: list[str], interface_addr: str | None
+) -> None:
+    """
+    The search stays on the network the players are on when there is only one.
+
+    :param harness: The bare MusicAssistant to run the discovery with.
+    :param source_ips: The address of this host on each network players can be on.
+    :param interface_addr: The address the search is limited to.
+    """
+    harness.mass.streams.get_source_ips.return_value = source_ips  # type: ignore[attr-defined]
+    provider = harness.make_provider()
+
+    with patch("music_assistant.providers.sonos_s1.provider.discover", return_value=None) as search:
+        await provider.discover_players()
+
+    assert search.call_args.kwargs["interface_addr"] == interface_addr
 
 
 async def test_unusable_manual_ip_is_logged(harness: DiscoveryHarness) -> None:
