@@ -94,6 +94,10 @@ async def test_get_recommendation_items_warm_cache_hit_serves_stored_items(
     # the backend was fetched exactly once: the warm call came from the cache
     assert mock_mass.music.recently_played.await_count == 1
     assert plugin._handle_similar.await_count == 1
+    # a row of suggestions schedules no metadata updates
+    assert call("r1", "spotify", allow_update_metadata=False) in (
+        mock_mass.music.tracks.get.await_args_list
+    )
     assert list(first) == [resolved]
     assert list(second) == [resolved]
 

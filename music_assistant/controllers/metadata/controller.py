@@ -8,6 +8,7 @@ import random
 import sqlite3
 import threading
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from time import time
@@ -90,6 +91,8 @@ from .images import ImageProxyMixin
 from .radio import RadioArtworkMixin
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.event import MassEvent
     from music_assistant_models.media_items import Audiobook, MediaItemType, Playlist, Podcast
@@ -191,6 +194,8 @@ class MetaDataController(
         self._image_id_lru: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._image_id_persisted: dict[str, float] = {}
         self._image_id_lock = threading.Lock()
+        # uris of the items the user refreshes right now
+        self._user_refreshes: set[str] = set()
         # corrupt metadata rows found by the last scan pass, per table, for diagnostics
         self._corrupt_metadata_rows: dict[str, list[dict[str, str | int]]] = {}
         # what the last MusicBrainz link run did, for diagnostics
@@ -440,9 +445,12 @@ class MetaDataController(
 
         Only an item in the library is updated. An artist whose metadata is up to date is
         linked to the music providers loaded since it was last looked up on MusicBrainz instead.
+        Nothing is scheduled while scheduled_update_held holds the item.
         """
         if item.provider != "library":
             # this shouldn't happen but just in case.
+            return
+        if item.uri in self._user_refreshes:
             return
         if not any(mapping.in_library for mapping in item.provider_mappings):
             # a row outside the library, such as an album stored for a lookup or kept for a
@@ -469,13 +477,31 @@ class MetaDataController(
             translation_key="update_metadata",
             translation_args=[item.name],
             translation_owner=self.translation_owner,
-            # the user opened or played the item, so it goes ahead of other background work
+            # the user opened the item, so it goes ahead of other background work
             priority=True,
             metadata={
                 "task_domain": "metadata_lookup",
                 "item_uri": uri,
             },
         )
+
+    @asynccontextmanager
+    async def scheduled_update_held(self, item: MediaItemType) -> AsyncGenerator[None]:
+        """
+        Stop the scheduled metadata update of an item and schedule none within the block.
+
+        :param item: The item the user refreshes.
+        """
+        uri = item.uri
+        assert uri is not None
+        self._user_refreshes.add(uri)
+        try:
+            await self.mass.tasks.unregister_scheduled_task_and_wait(
+                self._get_metadata_lookup_task_id(uri)
+            )
+            yield
+        finally:
+            self._user_refreshes.discard(uri)
 
     async def link_item_to_musicbrainz(self, item: Artist | Album | Track) -> None:
         """

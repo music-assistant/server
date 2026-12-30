@@ -2097,120 +2097,122 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         if media_type == MediaType.GENRE:
             return media_item
 
-        library_id = media_item.item_id if media_item.provider == "library" else None
+        # a scheduled update that read the item before the refresh would write its old data back
+        async with self.mass.metadata.scheduled_update_held(media_item):
+            library_id = media_item.item_id if media_item.provider == "library" else None
 
-        if media_type == MediaType.TRACK:
-            # a wrong measured volume is not kept, the track is measured again
-            await self.mass.streams.audio_analysis.delete_measured_loudness(
-                media_item.provider_mappings
-            )
-
-        if isinstance(media_item, Artist) and library_id is not None:
-            # done before a page is picked below, as a page of the wrong artist would bring
-            # its name, images and biography back
-            media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
-            library_id = media_item.item_id
-        elif isinstance(media_item, Album) and library_id is not None:
-            # done before a copy is picked below, as the clean copy may be the preferred one
-            media_item = await self.mass.metadata.unlink_clean_edition(media_item)
-
-        # cache in_library state before the provider fetch overwrites media_item
-        in_library_cache: dict[tuple[str, str], bool] = {}
-        for m in media_item.provider_mappings:
-            if m.in_library is not None:
-                in_library_cache[(m.provider_instance, m.item_id)] = m.in_library
-
-        available_providers = get_global_cache_value("available_providers")
-        if TYPE_CHECKING:
-            available_providers = cast("set[str]", available_providers)
-
-        # fetch the first (available) provider item
-        for prov_mapping in sorted(
-            media_item.provider_mappings, key=lambda x: x.priority, reverse=True
-        ):
-            if not (source := self._visible_provider_for(prov_mapping)):
-                # unavailable, or not one of the caller's music sources
-                continue
-            with suppress(MediaNotFoundError):
-                media_item = await ctrl.get_provider_item(
-                    prov_mapping.item_id,
-                    source.instance_id,
-                    force_refresh=True,
+            if media_type == MediaType.TRACK:
+                # a wrong measured volume is not kept, the track is measured again
+                await self.mass.streams.audio_analysis.delete_measured_loudness(
+                    media_item.provider_mappings
                 )
-                break
-        else:
-            # try to find a substitute using search
-            searchresult = await self.search(media_item.name, [media_item.media_type], 20)
-            result: Sequence[MediaItemType | ItemMapping]
-            if media_item.media_type == MediaType.ARTIST:
-                result = searchresult.artists
-            elif media_item.media_type == MediaType.ALBUM:
-                result = searchresult.albums
-            elif media_item.media_type == MediaType.TRACK:
-                result = searchresult.tracks
-            elif media_item.media_type == MediaType.PLAYLIST:
-                result = searchresult.playlists
-            elif media_item.media_type == MediaType.AUDIOBOOK:
-                result = searchresult.audiobooks
-            elif media_item.media_type == MediaType.PODCAST:
-                result = searchresult.podcasts
-            else:
-                result = searchresult.radio
-            for item in result:
-                if item == media_item or item.provider == "library":
+
+            if isinstance(media_item, Artist) and library_id is not None:
+                # done before a page is picked below, as a page of the wrong artist would bring
+                # its name, images and biography back
+                media_item = await self.mass.metadata.follow_musicbrainz_relink(media_item)
+                library_id = media_item.item_id
+            elif isinstance(media_item, Album) and library_id is not None:
+                # done before a copy is picked below, as the clean copy may be the preferred one
+                media_item = await self.mass.metadata.unlink_clean_edition(media_item)
+
+            # cache in_library state before the provider fetch overwrites media_item
+            in_library_cache: dict[tuple[str, str], bool] = {}
+            for m in media_item.provider_mappings:
+                if m.in_library is not None:
+                    in_library_cache[(m.provider_instance, m.item_id)] = m.in_library
+
+            available_providers = get_global_cache_value("available_providers")
+            if TYPE_CHECKING:
+                available_providers = cast("set[str]", available_providers)
+
+            # fetch the first (available) provider item
+            for prov_mapping in sorted(
+                media_item.provider_mappings, key=lambda x: x.priority, reverse=True
+            ):
+                if not (source := self._visible_provider_for(prov_mapping)):
+                    # unavailable, or not one of the caller's music sources
                     continue
-                if item.available:
-                    provider = item.provider
-                    item_id = item.item_id
+                with suppress(MediaNotFoundError):
+                    media_item = await ctrl.get_provider_item(
+                        prov_mapping.item_id,
+                        source.instance_id,
+                        force_refresh=True,
+                    )
                     break
             else:
-                # raise if we didn't find a substitute
-                raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
-            # fetch full (provider) item
-            media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
-        # update library item if needed (including refresh of the metadata etc.)
-        if library_id is None:
-            # the item's listings (album tracks, ...) are assembled anew from here on
-            await invalidate_listings(self.mass, media_item)
-            if isinstance(media_item, Podcast):
-                await self._refresh_podcast_episodes(media_item)
-            return media_item
-        # restore in_library state from before the refresh
-        for prov_mapping in media_item.provider_mappings:
-            key = (prov_mapping.provider_instance, prov_mapping.item_id)
-            if prov_mapping.in_library is None and key in in_library_cache:
-                prov_mapping.in_library = in_library_cache[key]
-        # ctrl is chosen by media_type, so it matches media_item's runtime type
-        library_item = await cast(
-            "MediaControllerBase[MediaItemType]", ctrl
-        ).update_item_in_library(library_id, media_item, overwrite=True)
-        if library_item.media_type == MediaType.ALBUM:
-            # update (local) album tracks
-            for album_track in await self.albums.tracks(
-                library_item.item_id, library_item.provider, True, limit=None
-            ):
-                for prov_mapping in album_track.provider_mappings:
-                    if not (prov := self._visible_provider_for(prov_mapping)):
+                # try to find a substitute using search
+                searchresult = await self.search(media_item.name, [media_item.media_type], 20)
+                result: Sequence[MediaItemType | ItemMapping]
+                if media_item.media_type == MediaType.ARTIST:
+                    result = searchresult.artists
+                elif media_item.media_type == MediaType.ALBUM:
+                    result = searchresult.albums
+                elif media_item.media_type == MediaType.TRACK:
+                    result = searchresult.tracks
+                elif media_item.media_type == MediaType.PLAYLIST:
+                    result = searchresult.playlists
+                elif media_item.media_type == MediaType.AUDIOBOOK:
+                    result = searchresult.audiobooks
+                elif media_item.media_type == MediaType.PODCAST:
+                    result = searchresult.podcasts
+                else:
+                    result = searchresult.radio
+                for item in result:
+                    if item == media_item or item.provider == "library":
                         continue
-                    if not isinstance(prov, MusicProvider):
-                        continue
-                    if prov.is_streaming_provider:
-                        continue
-                    with suppress(MediaNotFoundError):
-                        prov_track = await prov.get_track(prov_mapping.item_id)
-                        await self.mass.music.tracks.update_item_in_library(
-                            album_track.item_id, prov_track
-                        )
-        await cast("MediaControllerBase[MediaItemType]", ctrl).match_providers(library_item)
-        await self.mass.metadata.update_metadata(library_item, force_refresh=True)
-        if isinstance(library_item, Artist):
-            library_item = await self.artists.get_merged_library_item(library_item)
-        # the item's listings (album tracks, ...) are assembled anew from here on, after
-        # every change the refresh made
-        await invalidate_listings(self.mass, library_item)
-        if isinstance(library_item, Podcast):
-            await self._refresh_podcast_episodes(library_item)
-        return library_item
+                    if item.available:
+                        provider = item.provider
+                        item_id = item.item_id
+                        break
+                else:
+                    # raise if we didn't find a substitute
+                    raise MediaNotFoundError(f"Could not find a substitute for {media_item.name}")
+                # fetch full (provider) item
+                media_item = await ctrl.get_provider_item(item_id, provider, force_refresh=True)
+            # update library item if needed (including refresh of the metadata etc.)
+            if library_id is None:
+                # the item's listings (album tracks, ...) are assembled anew from here on
+                await invalidate_listings(self.mass, media_item)
+                if isinstance(media_item, Podcast):
+                    await self._refresh_podcast_episodes(media_item)
+                return media_item
+            # restore in_library state from before the refresh
+            for prov_mapping in media_item.provider_mappings:
+                key = (prov_mapping.provider_instance, prov_mapping.item_id)
+                if prov_mapping.in_library is None and key in in_library_cache:
+                    prov_mapping.in_library = in_library_cache[key]
+            # ctrl is chosen by media_type, so it matches media_item's runtime type
+            library_item = await cast(
+                "MediaControllerBase[MediaItemType]", ctrl
+            ).update_item_in_library(library_id, media_item, overwrite=True)
+            if library_item.media_type == MediaType.ALBUM:
+                # update (local) album tracks
+                for album_track in await self.albums.tracks(
+                    library_item.item_id, library_item.provider, True, limit=None
+                ):
+                    for prov_mapping in album_track.provider_mappings:
+                        if not (prov := self._visible_provider_for(prov_mapping)):
+                            continue
+                        if not isinstance(prov, MusicProvider):
+                            continue
+                        if prov.is_streaming_provider:
+                            continue
+                        with suppress(MediaNotFoundError):
+                            prov_track = await prov.get_track(prov_mapping.item_id)
+                            await self.mass.music.tracks.update_item_in_library(
+                                album_track.item_id, prov_track
+                            )
+            await cast("MediaControllerBase[MediaItemType]", ctrl).match_providers(library_item)
+            await self.mass.metadata.update_metadata(library_item, force_refresh=True)
+            if isinstance(library_item, Artist):
+                library_item = await self.artists.get_merged_library_item(library_item)
+            # the item's listings (album tracks, ...) are assembled anew from here on, after
+            # every change the refresh made
+            await invalidate_listings(self.mass, library_item)
+            if isinstance(library_item, Podcast):
+                await self._refresh_podcast_episodes(library_item)
+            return library_item
 
     @api_command("music/mark_played", required_scope=Scope.LIBRARY_WRITE)
     async def mark_item_played(  # noqa: PLR0913
