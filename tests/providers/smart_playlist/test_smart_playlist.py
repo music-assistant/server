@@ -10,7 +10,7 @@ import time
 from functools import partial
 from types import MethodType
 from typing import Any, cast
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
@@ -2441,6 +2441,7 @@ def _make_ai_plugin(
     mass = MagicMock()
     mass.storage_path = str(tmp_path)
     mass.cache.clear = AsyncMock()
+    mass.cache.delete = AsyncMock()
     mass.metadata.locale = "en_US"
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     providers = [ai_provider] if ai_provider is not None else []
@@ -3703,6 +3704,32 @@ async def test_listings_leave_out_a_smart_playlist_the_caller_may_not_see(
     assert [x["playlist_id"] for x in listed] == ["shown"]
     assert await plugin.get_smart_playlist_rules("shown") is not None
     assert await plugin.get_smart_playlist_rules("hidden") is None
+
+
+@pytest.mark.asyncio
+async def test_update_rules_drops_the_kept_listing(tmp_path: Any) -> None:
+    """The next look at a playlist lists the tracks of its new rules."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    mass.create_task = MagicMock(side_effect=_capture_scheduled([]))
+    mass.call_later = MagicMock()
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True, is_dynamic=False)
+    plugin._names_store["abc"] = "Name"
+    library_item = _make_library_item(plugin, "abc")
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=library_item)
+    cast("Any", plugin)._update_playlist_description = AsyncMock()
+    genres_when_dropped: list[list[int]] = []
+
+    async def _invalidate(_mass: Any, item: Any) -> None:
+        assert item is library_item
+        genres_when_dropped.append(list(plugin._rules_store["abc"].genre_ids))
+
+    with patch("music_assistant.providers.smart_playlist.invalidate_listings", _invalidate):
+        await plugin.update_smart_playlist_rules("abc", {"genre_ids": [1]})
+
+    # only once the new rules are in place, or a listing of the old ones could be kept again
+    assert genres_when_dropped == [[1]]
 
 
 @pytest.mark.asyncio
