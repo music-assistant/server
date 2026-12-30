@@ -194,6 +194,20 @@ class _FileProtocol(MockProtocol):
         return {PlaybackQuirk.FETCHES_FILES}
 
 
+class _KeepsNextTrackProtocol(MockProtocol):
+    """A protocol of a player that keeps its old next track, which its provider acts on."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the one quirk."""
+        return {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return every quirk."""
+        return set(PlaybackQuirk)
+
+
 class _FilePartProtocol(MockProtocol):
     """A protocol of a player that also asks for a stream as a part of a file."""
 
@@ -1104,7 +1118,13 @@ async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) ->
     options = step.entries[1]
     assert options.multi_value
     assert options.value == ["fetches_files"]
-    assert [option.value for option in options.options] == [quirk.value for quirk in PlaybackQuirk]
+    assert [option.value for option in options.options] == [
+        "fetches_files",
+        "requires_complete_files",
+        "requires_content_length",
+        "requires_zero_wav_data_size",
+        "requires_content_range",
+    ]
     finish = await mass.config.submit_setup_flow(
         step.flow_id, {CONF_DELIVERY_OPTIONS: ["fetches_files", "requires_zero_wav_data_size"]}
     )
@@ -1137,6 +1157,19 @@ async def test_a_stream_as_a_part_of_a_file_is_switched_on_and_off(
 
     assert finish.step_id == DELIVERY_TRIED_STEP_ID
     assert (PlaybackQuirk.REQUIRES_CONTENT_RANGE in protocol.playback_quirks) is gets_parts
+
+
+async def test_a_player_gets_the_delivery_option_that_only_its_provider_acts_on(
+    mass: MusicAssistant,
+) -> None:
+    """An option that does nothing for most players is offered where it does something."""
+    _attach_player(mass, _KeepsNextTrackProtocol)
+
+    step = await _pick_delivery(mass, DELIVERY_TRY)
+
+    options = step.entries[1]
+    assert options.value == ["keeps_old_next_track"]
+    assert [option.value for option in options.options] == [quirk.value for quirk in PlaybackQuirk]
 
 
 @pytest.mark.parametrize("emptied", [[], None])
