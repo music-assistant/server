@@ -921,18 +921,29 @@ class SyncGroupPlayer(PlayerProtocol):
                         session_protocol is not None and session_protocol.can_hand_over_session
                     )
 
-                    if was_playing and supports_handoff:
-                        # protocol supports dynamic leader switching: try to remove
-                        # only the departing leader and keep remaining members playing.
-                        # _dynamic_leader_switch will fall back to dissolve+reform
-                        # automatically if no remaining member is part of the live
-                        # session (e.g. only freshly-added players are left).
-                        released = await self._dynamic_leader_switch(
-                            old_leader_id, final_players_to_remove
-                        )
-                    else:
-                        # protocol doesn't support dynamic leader switching or not playing
-                        await self._dissolve_and_reform(old_leader_id, resume_playback=was_playing)
+                    try:
+                        if was_playing and supports_handoff:
+                            # protocol supports dynamic leader switching: try to remove
+                            # only the departing leader and keep remaining members playing.
+                            # _dynamic_leader_switch will fall back to dissolve+reform
+                            # automatically if no remaining member is part of the live
+                            # session (e.g. only freshly-added players are left).
+                            released = await self._dynamic_leader_switch(
+                                old_leader_id, final_players_to_remove
+                            )
+                        else:
+                            # protocol doesn't support dynamic leader switching or not playing
+                            await self._dissolve_and_reform(
+                                old_leader_id, resume_playback=was_playing
+                            )
+                    finally:
+                        if (
+                            old_leader_id in dropped_off
+                            and old_leader_id not in self._attr_group_members
+                        ):
+                            # it stays, behind the member that took over, if any
+                            position = 0 if self.sync_leader is None else 1
+                            self._attr_group_members.insert(position, old_leader_id)
                 elif leader_removed or not self._attr_group_members:
                     # we removed the current sync leader, and we have no members left in the
                     # group or we just removed the last member from the group, so we dissolve
@@ -954,10 +965,6 @@ class SyncGroupPlayer(PlayerProtocol):
         if released is not None:
             # not under the old leader's lock, as a member may take a moment to be back
             await self._join_released_members(*released)
-        for member_id in dropped_off:
-            if member_id not in self._attr_group_members:
-                # a leader keeps its place, behind the member that took over, if any
-                self._attr_group_members.insert(int(self.sync_leader is not None), member_id)
         # NOTE: If we weren't playing before, we don't need to do anything else,
         # since the syncing will be done once playback starts
         self.mass.players.trigger_player_update(group_player_id)

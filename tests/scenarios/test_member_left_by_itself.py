@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature
+from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.models.player_protocol import PlayerProtocol
@@ -507,6 +509,32 @@ async def test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back
     await _come_back(scenario, kitchen, **(playing if plays_on else {}))
 
     assert _state(scenario, _player_id(scenario, kitchen)).synced_to == office_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+async def test_a_leader_that_can_not_hand_over_any_more_keeps_its_place(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A leader whose protocol takes no command once it is off the network stays in the group."""
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    refused = AsyncMock(side_effect=PlayerUnavailableError("Kitchen is not available"))
+    scenario.expect_log("is not available")
+    with monkeypatch.context() as patch:
+        patch.setattr(kitchen, "set_members", refused)
+        await scenario.report(kitchen, available=False)
+        # past the end of what the group plays
+        await scenario.advance(30)
+    refused.assert_any_await(player_ids_to_remove=[kitchen.protocol_id])
+    await _come_back(scenario, kitchen)
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert set(_state(scenario, group_id).group_members) == {
+        _player_id(scenario, x) for x in (kitchen, office, den)
+    }
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
     await _stop(scenario, group_id)
 
