@@ -1771,7 +1771,8 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         # a specific bind IP keeps the Sendspin mDNS on that address
         if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
             # looked up on each load, so a reload picks up the current addresses
-            interfaces = get_zeroconf_args(self.mass.streams.use_all_networks)["interfaces"]
+            zc_args = await asyncio.to_thread(get_zeroconf_args, self.mass.streams.use_all_networks)
+            interfaces = zc_args["interfaces"]
             if isinstance(interfaces, list):
                 # the Sendspin server runs its mDNS on IPv4 only
                 zeroconf_interfaces = [

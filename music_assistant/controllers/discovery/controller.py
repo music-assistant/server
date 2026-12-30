@@ -227,7 +227,7 @@ class DiscoveryController(CoreController):
 
     async def follow_player_network(self) -> None:
         """Search for players on the network(s) the streams controller serves them on."""
-        zc_args = get_zeroconf_args(self.mass.streams.use_all_networks)
+        zc_args = await asyncio.to_thread(get_zeroconf_args, self.mass.streams.use_all_networks)
         if zc_args != self._aiozc_args:
             await self.aiozc.async_update_interfaces(**zc_args)
             self._aiozc_args = zc_args
