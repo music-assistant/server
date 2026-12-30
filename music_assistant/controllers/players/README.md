@@ -1168,9 +1168,7 @@ A command holds the lock of the player it works on, and of no player it only pas
   other group or sync leader that its members play with, and of each other player that plays through
   one of them (`get_playback_locks`), from before the clip until all of them play again, so a stop of
   one of those is not undone by the announcement. The lock of a member that plays something of its own
-  is taken under these, while it is stopped and while it is restored. That of a member that another
-  player plays through is held together with the lock of that player: a command on the member, such as
-  a stop, holds it while it waits for the other one.
+  is taken under these, while it is stopped and while it is restored.
 - An announcement that does not play in place, on a player that another player plays through (it plays
   the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
   resumes after the clip, and a stop of that other player comes after it.
@@ -1183,9 +1181,10 @@ A command holds the lock of the player it works on, and of no player it only pas
   stop of the queue of a player switched off from outside, and a source that its provider gives
   up (`deselect_source`).
 - The pause and the stop that a provider passes on to the player its own player plays through
-  (`pause_media`, `stop_media`) take no lock, like the stop a universal group gives its members. The
-  stop of the provider's own player holds the lock of that one, and a command on the other player,
-  such as a stop, waits for that lock while it holds its own.
+  (`pause_media`, `stop_media`) take no lock, like the stop a universal group gives its members.
+- A stop of a player that another one plays through is one of the queue of that other one. It lets go
+  of the player's lock before it waits for that of the other one, as a command on the other one, such
+  as a play, holds its own lock while it waits for the player's.
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player

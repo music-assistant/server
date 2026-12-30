@@ -84,14 +84,14 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        async with contextlib.AsyncExitStack() as stack:
+        async with contextlib.AsyncExitStack() as stack, contextlib.AsyncExitStack() as locks:
             if active_queue := self.get_active_queue(self._get_player_with_redirect(player_id)):
                 # a step (next, previous) that still starts its item ends here: the stop does not
                 # wait for that item to play
                 stack.enter_context(
                     self.mass.player_queues._in_place_of_step(active_queue.queue_id)
                 )
-            await stack.enter_async_context(
+            await locks.enter_async_context(
                 self._playback_owner_locks(player_id, hold_player=False)
             )
             player = self._get_player_with_redirect(player_id)
@@ -99,6 +99,10 @@ class PlaybackMixin(_PlayerControllerBase):
             self.check_player_access(self.get_playback_owner(player).player_id)
             # Redirect to queue controller if it is active
             if active_queue := self.get_active_queue(player):
+                if active_queue.queue_id != self.mass.player_queues.queue_id_for(player.player_id):
+                    # the queue of a player that plays through this one: a command on that one
+                    # holds its lock while it waits for that of this player
+                    await locks.aclose()
                 await self.mass.player_queues.stop(active_queue.queue_id)
                 return
             session = self.audio_sources.get(player.player_id)

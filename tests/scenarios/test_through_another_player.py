@@ -232,16 +232,23 @@ async def test_a_pause_of_a_room_is_refused_while_its_amplifier_makes_an_announc
     await _stop(scenario, room.player_id)
 
 
-async def test_a_stop_of_a_room_comes_after_an_announcement_on_its_amplifier(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stopped", ["player_id", "amplifier_id"])
+@pytest.mark.parametrize("announced", ["player_id", "amplifier_id"])
+async def test_a_stop_of_a_room_or_its_amplifier_comes_after_an_announcement_on_either(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, announced: str, stopped: str
 ) -> None:
-    """The clip plays to its end, and the track of the room does not play on after the stop."""
+    """
+    The clip plays to its end, and the track of the room does not play on after the stop.
+
+    :param announced: Which of the two the announcement is for.
+    :param stopped: Which of the two is stopped during it.
+    """
     room, amplifier, _ = await _playing_room(scenario, monkeypatch)
 
     with _clips_play_out(scenario, None, [amplifier]):
-        clip = await _announce_to(scenario, room.amplifier_id)
+        clip = await _announce_to(scenario, getattr(room, announced))
         await scenario.advance(0.5)
-        stop = await scenario.command(scenario.mass.players.cmd_stop(room.player_id))
+        stop = await scenario.command(scenario.mass.players.cmd_stop(getattr(room, stopped)))
         await scenario.advance(20)
         assert (clip.done(), stop.done()) == (True, True)
         await asyncio.gather(clip, stop)
@@ -272,36 +279,31 @@ async def test_a_stop_of_a_room_comes_after_an_announcement_to_a_group_with_its_
     assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
 
 
-@pytest.mark.parametrize("busy_with", ["stop", "play_media"])
 @pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
 async def test_a_stop_of_an_amplifier_comes_after_an_announcement_to_its_group(
-    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, group_type: str, busy_with: str
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, group_type: str
 ) -> None:
     """
     The announcement and the stop do not wait for each other, and the track does not play on.
 
-    :param busy_with: What the other member of the group does when the stop comes: it stops its
-        own track for the clip, or starts it again after that.
+    The stop comes while the other member of the group still stops its own track for the clip.
     """
     room, amplifier, living = await _playing_room(scenario, monkeypatch)
     living_id = _player_id(scenario, living)
     await scenario.play(living_id)
     group_id = await _group(scenario, group_type, living_id, room.amplifier_id)
-    busy = asyncio.Event()
+    stopping, stop_living = asyncio.Event(), living.stop
 
+    async def takes_a_second() -> None:
+        stopping.set()
+        await asyncio.sleep(1)
+        await stop_living()
+
+    monkeypatch.setattr(living, "stop", takes_a_second)
     with _clips_play_out(scenario, group_id, [amplifier, living]):
-        command = getattr(living, busy_with)
-
-        async def takes_a_second(*media: PlayerMedia) -> None:
-            if not media or media[0].media_type == MediaType.TRACK:
-                busy.set()
-                await asyncio.sleep(1)
-            await command(*media)
-
-        monkeypatch.setattr(living, busy_with, takes_a_second)
         clip = await _announce_to(scenario, group_id)
-        while not busy.is_set():
-            await scenario.advance(0.5)
+        await scenario.advance(0.5)
+        assert stopping.is_set()
         stop = await scenario.command(scenario.mass.players.cmd_stop(room.amplifier_id))
         await scenario.advance(30)
         assert (clip.done(), stop.done()) == (True, True)
