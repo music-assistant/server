@@ -1165,10 +1165,10 @@ A command holds the lock of the player it works on, and of no player it only pas
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
 - An announcement that a group plays as media holds, besides the lock of that group, the lock of each
-  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
-  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
-  of a member that plays something of its own is taken under these, while it is stopped and while it
-  is restored.
+  other group or sync leader that its members play with, and of each other player that plays through
+  one of them (`get_playback_locks`), from before the clip until all of them play again, so a stop of
+  one of those is not undone by the announcement. The lock of a member that plays something of its own
+  is taken under these, while it is stopped and while it is restored.
 - An announcement that does not play in place, on a player that another player plays through (it plays
   the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
   resumes after the clip, and a stop of that other player comes after it.
@@ -1349,6 +1349,8 @@ example.
    `cmd_pause` and `cmd_stop` go to the queue that plays on that other player, which is the queue
    of the protocol's own player, so they would come back to the protocol. `pause_media()` fails as
    busy during an announcement on the other player: let the error through, so the queue goes on.
+   Make both calls inside `system_auth_context()` (see the webserver README), as the user of the
+   protocol's own player may have no access to the other player.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them

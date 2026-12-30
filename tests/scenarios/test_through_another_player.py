@@ -250,6 +250,28 @@ async def test_a_stop_of_a_room_comes_after_an_announcement_on_its_amplifier(
     assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
 
 
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_stop_of_a_room_comes_after_an_announcement_to_a_group_with_its_amplifier(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, group_type: str
+) -> None:
+    """The group takes the amplifier for its clip, which the track of the room does not survive."""
+    room, amplifier, living = await _playing_room(scenario, monkeypatch)
+    group_id = await _group(scenario, group_type, room.amplifier_id, _player_id(scenario, living))
+
+    with _clips_play_out(scenario, group_id, [amplifier, living]):
+        clip = await _announce_to(scenario, group_id)
+        await scenario.advance(3)
+        assert not clip.done()
+        stop = await scenario.command(scenario.mass.players.cmd_stop(room.player_id))
+        await scenario.advance(30)
+        assert (clip.done(), stop.done()) == (True, True)
+        await asyncio.gather(clip, stop)
+
+    # the track, the clip and the track again
+    assert (len(_played(amplifier)), _names(amplifier)[-1]) == (3, "stop")
+    assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
+
+
 async def test_announcements_to_a_room_and_its_amplifier_play_after_each_other(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
