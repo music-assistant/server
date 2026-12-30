@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import socket
 from collections.abc import Iterator
 from ipaddress import ip_address
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import ifaddr
 import pytest
@@ -412,6 +413,38 @@ async def test_players_are_searched_on_the_picked_network_only(
     picked.async_close.assert_awaited_once()
     assert discovery.player_aiozc is shared
     shared.async_close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        # 49 is IP_MULTICAST_ALL, which only Linux has
+        ("linux", [call(socket.IPPROTO_IP, 49, 0)]),
+        ("darwin", []),
+    ],
+)
+async def test_the_picked_network_hears_no_other_network(
+    mass_minimal: MusicAssistant, two_networks: MagicMock, platform: str, expected: list[Any]
+) -> None:
+    """
+    Linux delivers what arrives on the networks of the shared instance too, unless told not to.
+
+    :param mass_minimal: Minimal MusicAssistant instance.
+    :param two_networks: The AsyncZeroconf class discovery uses.
+    :param platform: The operating system the server runs on.
+    :param expected: The options set on each receiving socket of the picked network.
+    """
+    mass_minimal.streams = MagicMock(bind_ip="192.168.20.10", use_all_networks=False)
+    picked = _zeroconf_instance()
+    picked.zeroconf.engine.readers = readers = [MagicMock(), MagicMock()]
+    two_networks.side_effect = [picked]
+
+    with patch("music_assistant.controllers.discovery.controller.sys.platform", platform):
+        await mass_minimal.discovery.follow_player_network()
+
+    assert mass_minimal.discovery.player_aiozc is picked
+    for reader in readers:
+        assert reader.sock.setsockopt.call_args_list == expected
 
 
 async def test_an_interrupted_change_leaves_no_instance_behind(
