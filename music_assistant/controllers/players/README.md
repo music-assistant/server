@@ -1168,7 +1168,9 @@ A command holds the lock of the player it works on, and of no player it only pas
   other group or sync leader that its members play with, and of each other player that plays through
   one of them (`get_playback_locks`), from before the clip until all of them play again, so a stop of
   one of those is not undone by the announcement. The lock of a member that plays something of its own
-  is taken under these, while it is stopped and while it is restored.
+  is taken under these, while it is stopped and while it is restored. That of a member that another
+  player plays through is held together with the lock of that player: a command on the member, such as
+  a stop, holds it while it waits for the other one.
 - An announcement that does not play in place, on a player that another player plays through (it plays
   the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
   resumes after the clip, and a stop of that other player comes after it.

@@ -430,8 +430,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # play with, or a player that plays through one of them, is held as well, so a stop of
             # that one during the clip comes after its music plays again, and is not undone by it
             async with (
-                self.get_playback_locks(player.player_id, *owner_ids)
-                if (owner_ids := self._other_owner_ids(player))
+                self.get_playback_locks(player.player_id, *held_ids)
+                if (held_ids := self._ids_to_hold_for_members(player))
                 else nullcontext()
             ):
                 await self._play_announcement(player, announcement, volume_level)
@@ -1140,19 +1140,27 @@ class AnnouncementsMixin(_PlayerControllerBase):
             return None
         return self.get_player(self.mass.player_queues.player_id_for(queue.queue_id))
 
-    def _other_owner_ids(self, player: Player) -> set[str]:
+    def _ids_to_hold_for_members(self, player: Player) -> set[str]:
         """
-        Return the players outside a group that own what its members play, or play through them.
+        Return the players to hold besides a group, for what its members play on their own.
+
+        Those are the other group or sync leader a member plays with, and a player outside the
+        group that plays through a member, together with that member.
 
         :param player: The group player or sync leader; a player without members has none.
         """
         members = list(self.iter_group_members(player))
-        owners = [self.get_playback_owner(member) for member in members]
-        queue_players = [x for member in members if (x := self._get_queue_player(member))]
-        return {x.player_id for x in (*owners, *queue_players)} - {
-            player.player_id,
-            *(member.player_id for member in members),
-        }
+        inside = {player.player_id, *(member.player_id for member in members)}
+        player_ids: set[str] = set()
+        for member in members:
+            owner = self.get_playback_owner(member)
+            queue_player = self._get_queue_player(member) or owner
+            involved = {owner.player_id, queue_player.player_id}
+            if not involved <= inside:
+                # both, as a command on the owner holds its lock while it waits for that of the
+                # player whose queue plays
+                player_ids |= involved
+        return player_ids
 
     def _playing_on_members(self, group_player: Player) -> list[Player]:
         """

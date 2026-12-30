@@ -3305,9 +3305,9 @@ starts its track on the amplifier again. A pause or a stop that is passed on to 
 is switched off does nothing, and is no error. The two can be stopped at the same time.
 
 During an announcement on the amplifier a pause of Patio is refused, and the track of Patio plays on
-after it. A stop of Patio comes after the announcement, and the track does not play on, also when the
-announcement is one to an idle group with the amplifier. Announcements to both at once play after each
-other, and the track plays on after them.
+after it. A stop of Patio comes after the announcement, and the track does not play on. A stop of
+either of the two does the same during an announcement to an idle group with the amplifier.
+Announcements to both at once play after each other, and the track plays on after them.
 
 - End-to-end: **possible with** a community provider whose players play through another player,
   such as Audioflow, and its device.
@@ -3319,6 +3319,7 @@ other, and the track plays on after them.
   - `test_through_another_player.py::test_a_pause_of_a_room_is_refused_while_its_amplifier_makes_an_announcement`
   - `test_through_another_player.py::test_a_stop_of_a_room_comes_after_an_announcement_on_its_amplifier`
   - `test_through_another_player.py::test_a_stop_of_a_room_comes_after_an_announcement_to_a_group_with_its_amplifier`
+  - `test_through_another_player.py::test_a_stop_of_an_amplifier_comes_after_an_announcement_to_its_group`
   - `test_through_another_player.py::test_announcements_to_a_room_and_its_amplifier_play_after_each_other`
 
 ### OUTPUT-5 · A player leaves the player it played through alone once that joined a group

@@ -272,6 +272,46 @@ async def test_a_stop_of_a_room_comes_after_an_announcement_to_a_group_with_its_
     assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
 
 
+@pytest.mark.parametrize("busy_with", ["stop", "play_media"])
+@pytest.mark.parametrize("group_type", ["sync_group", "universal_group"])
+async def test_a_stop_of_an_amplifier_comes_after_an_announcement_to_its_group(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, group_type: str, busy_with: str
+) -> None:
+    """
+    The announcement and the stop do not wait for each other, and the track does not play on.
+
+    :param busy_with: What the other member of the group does when the stop comes: it stops its
+        own track for the clip, or starts it again after that.
+    """
+    room, amplifier, living = await _playing_room(scenario, monkeypatch)
+    living_id = _player_id(scenario, living)
+    await scenario.play(living_id)
+    group_id = await _group(scenario, group_type, living_id, room.amplifier_id)
+    busy = asyncio.Event()
+
+    with _clips_play_out(scenario, group_id, [amplifier, living]):
+        command = getattr(living, busy_with)
+
+        async def takes_a_second(*media: PlayerMedia) -> None:
+            if not media or media[0].media_type == MediaType.TRACK:
+                busy.set()
+                await asyncio.sleep(1)
+            await command(*media)
+
+        monkeypatch.setattr(living, busy_with, takes_a_second)
+        clip = await _announce_to(scenario, group_id)
+        while not busy.is_set():
+            await scenario.advance(0.5)
+        stop = await scenario.command(scenario.mass.players.cmd_stop(room.amplifier_id))
+        await scenario.advance(30)
+        assert (clip.done(), stop.done()) == (True, True)
+        await asyncio.gather(clip, stop)
+
+    assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
+    assert _state(scenario, living_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, living_id)
+
+
 async def test_announcements_to_a_room_and_its_amplifier_play_after_each_other(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
