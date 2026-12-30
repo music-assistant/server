@@ -6,7 +6,7 @@ import html
 import json
 import re
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -174,6 +174,46 @@ async def test_a_sign_in_without_an_address_gets_its_token(
     assert response.status == 200
     assert _json(response).keys() == {"success", "token", "user"}
     assert await _count_tokens(webserver) == 1
+
+
+async def test_a_code_challenge_in_the_query_of_the_return_address_is_not_one_of_the_sign_in(
+    webserver: WebserverController,
+) -> None:
+    """Home Assistant opens the page with an address that has a query of its own."""
+    nested = f"state=abc%2B1&code_challenge={'c' * 43}&code_challenge_method=S256"
+    return_url = f"http://192.168.1.20:8123/auth/external/callback?{nested}"
+
+    page = await _get_login_page(webserver, return_url=return_url, device_name="Home Assistant")
+    response = await _post_login(
+        webserver, return_url=return_url, device_name="Home Assistant", return_url_confirmed=True
+    )
+
+    assert page.status == 200
+    assert ">http://192.168.1.20:8123</p>" in (page.text or "")
+    assert response.status == 200
+    answer = _json(response)
+    assert answer["redirect_to"] == f"{return_url}&code={answer['token']}"
+    (token,) = await webserver.auth.database.get_rows("auth_tokens")
+    assert token["name"] == "Home Assistant"
+    user = await webserver.auth.authenticate_with_token(answer["token"])
+    assert user is not None
+    assert user.username == CREDENTIALS["username"]
+
+    authorize = make_mocked_request(
+        "GET",
+        str(URL("/auth/authorize").with_query(provider_id="idp", return_url=return_url)),
+        headers={"Host": SERVER_HOST},
+        app=web.Application(),
+    )
+    with patch.object(
+        webserver.auth, "get_authorization_url", AsyncMock(return_value=None)
+    ) as get_authorization_url:
+        await webserver._handle_auth_authorize(authorize)
+
+    get_authorization_url.assert_awaited_once()
+    assert get_authorization_url.await_args is not None
+    assert get_authorization_url.await_args.args == ("idp", return_url)
+    assert get_authorization_url.await_args.kwargs["code_challenge"] is None
 
 
 @pytest.mark.parametrize("return_url", TRUSTED_RETURN_URLS, ids=["my_ha", "own", "mobile_app"])
