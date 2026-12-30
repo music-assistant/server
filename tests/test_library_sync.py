@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, patch
 
@@ -409,7 +409,6 @@ async def test_refresh_item_preserves_in_library_state() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
     mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
@@ -456,7 +455,6 @@ async def test_refresh_item_preserves_in_library_false() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
     mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
@@ -503,7 +501,6 @@ async def test_refresh_item_respects_provider_set_in_library() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.metadata = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
     mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
@@ -538,7 +535,6 @@ async def test_refresh_item_non_library_item_skips_update() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.cache.delete = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
 
     music_ctrl = MusicController.__new__(MusicController)
     music_ctrl.mass = mass
@@ -568,7 +564,6 @@ async def test_refresh_item_fetches_the_item_once_from_its_provider() -> None:
     mass = Mock()
     mass.get_provider.return_value = Mock(instance_id="spotify_1")
     mass.metadata = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
     mass.metadata.unlink_clean_edition = AsyncMock(side_effect=lambda album: album)
     mass.cache.delete = AsyncMock()
 
@@ -599,7 +594,6 @@ async def test_refresh_item_clears_the_measured_loudness_of_a_track(
     mass = Mock()
     mass.get_provider.return_value = Mock()
     mass.cache.delete = AsyncMock()
-    mass.metadata.scheduled_update_held = Mock(return_value=nullcontext())
     mass.streams.audio_analysis.delete_measured_loudness = AsyncMock()
 
     music_ctrl = MusicController.__new__(MusicController)

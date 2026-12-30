@@ -30,7 +30,6 @@ def _controller(language: str = "de", changed: int = CHANGED) -> MetaDataControl
     """Create a bare MetaDataController with the given language, changed at ``changed``."""
     ctrl = MetaDataController.__new__(MetaDataController)
     ctrl.mass = MagicMock()
-    ctrl._user_refreshes = set()
     values: dict[str, Any] = {CONF_LANGUAGE: f"{language}_DE", CONF_LANGUAGE_CHANGED: changed}
     ctrl.mass.config.get_raw_core_config_value = MagicMock(
         side_effect=lambda _domain, key, default=None: values.get(key, default)
