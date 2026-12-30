@@ -998,10 +998,27 @@ group provider or a protocol that changes the group of its leader itself.
 
 A member joins the leader's own protocol only when the group needs no audio protocol, or when it
 has no output of the one the group needs: once one member needs an audio protocol (AirPlay,
-Sendspin, ...), every member that has it joins on it, whatever the order the members were asked
-in, and the leader's native members move onto it when the leader switches to it. A leader whose
-native grouping works beside that protocol keeps the members without it natively grouped; one whose
-native grouping only works on its own stream lets them go.
+Sendspin, ...), every member that has it joins on it, and the leader's native members move onto it
+when the leader switches to it. A leader whose native grouping works beside that protocol keeps the
+members without it natively grouped; one whose native grouping only works on its own stream lets
+them go.
+
+A group that forms (its leader has no other members and does not play) picks that protocol for all
+its members together, so the order they were asked in does not matter. Of the leader's outputs that
+every member needing an audio protocol can play on now, it takes the one that leaves the fewest
+other members out, then the one the leader prefers, else the one most of those members prefer, else
+the first by protocol priority. A leader that prefers its native output counts as preferring none,
+as that is also the default. A regroup at a fresh start forms the group again the same way, so a
+group left on another protocol moves to the output its leader prefers once every member has it.
+
+A group that has members or plays already, one whose members can all group natively with the leader,
+and one whose members share no output with the leader, places its members one at a time, those that
+can not group natively first. The protocol the group is on wins when a member can join it, whatever
+output that member prefers. A group on none takes the protocol of the first member placed on one:
+the output it prefers, else the leader's first output it shares. A member that can neither join the
+group's protocol nor group natively moves the group onto one it shares with the leader. On an idle
+leader a member without that one is left out; while the leader plays or is paused, the addition is
+refused when a member on the audio protocol it plays through can not follow.
 
 A plan stops at a step whose outcome decides what follows, and the change is planned again on a new
 snapshot from where it got to (`GroupProgress`). That is the admission of the members to add: it
@@ -1023,7 +1040,7 @@ group's protocol runs first, and a failure later in the join aborts the takeover
   protocol they played on as their output, and a dissolved leader stops;
 - a leader that plays nothing drops the output it kept for a group it no longer has.
 
-A regroup at a fresh start takes the members off the protocol none of them needs anymore and runs
+A regroup at a fresh start takes the members off a protocol the group would not form on now and runs
 the same join. The join reads the players again after each device call and takes its next decision
 on that read. What it decided or read before such a call is carried and not read again: the members
 per protocol, whether the leader played and what it rendered on before its output moved, the

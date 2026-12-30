@@ -877,8 +877,8 @@ class PlaybackMixin(_PlayerControllerBase):
         # On a fresh start always (re)select: a leftover active protocol from a
         # previous session must not overrule user preference, a grouped protocol
         # or native playback (and it may point at a player that is gone by now).
-        # A group left on a protocol that none of its members need anymore is
-        # regrouped first, as it would otherwise keep that grouped protocol selected.
+        # A group left on a protocol it would not form on now is regrouped first,
+        # as it would otherwise keep that grouped protocol selected.
         target_player: PlayerProtocol | None = None
         output_protocol: OutputProtocol | None = None
         is_fresh_start = player.playback_state not in (
