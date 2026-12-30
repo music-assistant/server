@@ -606,12 +606,15 @@ async def test_a_failure_on_the_last_audio_clears_all_session_state(
 
     with patch.object(
         provider, "_compute_musical_key_features", side_effect=RuntimeError("features failed")
-    ):
+    ) as compute_features:
         await provider.finalize(session_id)
 
+    compute_features.assert_called_once()
     assert provider._data == {}
     assert provider._sessions == {}
     record_failure.assert_awaited_once()
+    assert record_failure.await_args is not None
+    assert record_failure.await_args.kwargs["reason"] == "audio processing failed (features failed)"
 
 
 async def test_finalize_error_clears_all_session_state(
