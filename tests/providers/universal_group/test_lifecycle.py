@@ -118,6 +118,33 @@ async def test_a_new_group_gets_a_player_of_its_own(scenario: Scenario) -> None:
     }
 
 
+async def test_create_group_filters_grouping_locked_members(scenario: Scenario) -> None:
+    """Creating a universal group drops members whose own protocol locks grouping."""
+    await scenario.mass.config._create_provider_instance("universal_group", {})
+    sonos = await scenario.add_provider("sonos")
+    normal = sonos.protocol("normal_speaker", "Normal Speaker")
+    locked = sonos.protocol("locked_station", "Locked Station")
+    await scenario.register(normal)
+    await scenario.register(locked)
+    normal_id = scenario.player_of(normal)
+    locked_id = scenario.player_of(locked)
+    assert normal_id is not None
+    assert locked_id is not None
+
+    with patch.object(
+        type(locked),
+        "grouping_locked",
+        new=property(lambda self: self is locked),
+    ):
+        group = await _create_group(scenario, [normal_id, locked_id])
+
+    protocol = _group_protocol(scenario, group.player_id)
+    assert scenario.mass.config.get_protocol_value(protocol.protocol_id, CONF_GROUP_MEMBERS) == [
+        normal_id
+    ]
+    assert group.static_group_members == [normal_id]
+
+
 async def test_a_new_group_is_announced_with_its_members(scenario: Scenario) -> None:
     """The player of a new group is announced with the members it was created with."""
     members = await _members(scenario)
