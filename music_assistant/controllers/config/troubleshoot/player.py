@@ -461,6 +461,8 @@ async def _offer_delivery_options(
     declared = protocol.declared_playback_quirks
     quirks = declared
     if action == DELIVERY_TRY:
+        applicable = protocol.applicable_playback_quirks
+        choices = [quirk for quirk in PlaybackQuirk if quirk in applicable]
         values = await session.form(
             [
                 ConfigEntry(key=CONF_DELIVERY_HINT, type=ConfigEntryType.LABEL),
@@ -471,11 +473,9 @@ async def _offer_delivery_options(
                     # a client puts the default back when the last option is taken out, so an
                     # empty one is what lets the user take out the only quirk of a player
                     default_value=[],
-                    value=[
-                        quirk.value for quirk in PlaybackQuirk if quirk in protocol.playback_quirks
-                    ],
+                    value=[quirk.value for quirk in choices if quirk in protocol.playback_quirks],
                     required=False,
-                    options=[ConfigValueOption(quirk.value) for quirk in PlaybackQuirk],
+                    options=[ConfigValueOption(quirk.value) for quirk in choices],
                 ),
             ],
             step_id=DELIVERY_OPTIONS_STEP_ID,
