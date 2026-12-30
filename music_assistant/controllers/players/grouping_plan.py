@@ -1346,11 +1346,11 @@ class GroupRules:
         self, parent: PlayerView, domain: str, member_ids: Sequence[str]
     ) -> list[str]:
         """
-        Translate natively grouped members onto a protocol domain, leaving out who lacks it.
+        Translate the members of a group onto a protocol domain, leaving out who lacks it.
 
         :param parent: The leader.
         :param domain: The domain of the group's protocol.
-        :param member_ids: The native member ids.
+        :param member_ids: The member ids, native or of another protocol.
         """
         translated: list[str] = []
         for member_id in member_ids:
