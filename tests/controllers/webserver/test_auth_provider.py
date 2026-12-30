@@ -338,7 +338,7 @@ async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvi
     callback = await auth.handle_oauth_callback("code", pending.state)
 
     assert callback == AuthResult(success=False, error="Invalid provider")
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider) -> None:
@@ -360,7 +360,7 @@ async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider)
     }
     assert response.status == 400
     assert response.text == "The identity provider is not available"
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 async def test_redirect_sign_in_dispatches_to_the_auth_provider(
@@ -454,7 +454,7 @@ async def test_unload_drops_a_sign_in_started_with_the_method_id(
     await mass.unload_provider(INSTANCE_ID)
 
     assert auth.pending_logins.pop(started[1].state) is None
-    assert not auth.authorization_codes._codes
+    assert not auth.authorization_codes._codes._entries
 
 
 @pytest.mark.parametrize(
@@ -858,7 +858,7 @@ async def test_a_sign_in_to_link_is_not_completed_by_a_browser(
     }
     assert not result.success
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("starter", [None, UserRole.GUEST, "unknown_purpose"])
@@ -887,7 +887,7 @@ async def test_a_sign_in_to_link_needs_a_user_who_can_link(
         if starter == "unknown_purpose"
         else "purpose link requires the connection of a user who can link a sign-in",
     }
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("linked_to", ["another_user", "the_same_user", "a_deleted_user"])
@@ -989,7 +989,7 @@ async def test_a_sign_in_test_hands_its_identity_to_the_one_who_started_it(
     create_token.assert_not_awaited()
     assert await auth.list_users() == []
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
     assert not auth._sign_in_tests
 
 
@@ -1022,7 +1022,7 @@ async def test_a_failed_sign_in_test_tells_the_one_who_started_it(
             await test.identity
         assert error.value.translation_key == "idp_refused"
     auth.end_sign_in_test(test)
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
     assert not auth._sign_in_tests
 
 
@@ -1283,8 +1283,8 @@ async def test_a_failed_callback_tells_the_client_why(
         assert page_text in page
         assert "Back to https://other.example.com:8443<" in page
         assert _get_links(page) == [EXTERNAL_RETURN_URL]
-    assert not idp.mass.webserver.auth.pending_logins._pending
-    assert not idp.mass.webserver.auth.authorization_codes._codes
+    assert not idp.mass.webserver.auth.pending_logins._pending._entries
+    assert not idp.mass.webserver.auth.authorization_codes._codes._entries
 
 
 async def test_the_client_is_told_when_too_many_codes_are_open(idp: IdentityAuthProvider) -> None:
@@ -1293,7 +1293,7 @@ async def test_the_client_is_told_when_too_many_codes_are_open(idp: IdentityAuth
     idp.identity = _identity("sub-1")
     for _ in range(MAX_AUTHORIZATION_CODES):
         auth.authorization_codes.issue(_start_pending(idp.mass, INSTANCE_ID), idp.identity)
-        auth.pending_logins._pending.clear()
+        auth.pending_logins._pending._entries.clear()
     state = await _start_direct_sign_in(idp)
 
     response = await _callback(idp, state, "code=idp_code")
@@ -1320,7 +1320,7 @@ async def test_a_one_time_code_that_does_not_match_fails_alike(
     state = await _start_direct_sign_in(idp)
     code = _returned_code(await _callback(idp, state, "code=idp_code"))
     if wrong == "expired":
-        next(iter(auth.authorization_codes._codes.values())).expires_at = 0
+        next(iter(auth.authorization_codes._codes._entries.values())).expires_at = 0
 
     failure = await auth.exchange_authorization_code(
         "w.other" if wrong == "state" else state,
@@ -1431,7 +1431,7 @@ async def test_a_one_time_code_links_only_for_the_user_who_started_it(
             "This sign-in was started by another user", "authentication_failed"
         )
         assert stored is None
-    assert not auth.authorization_codes._codes
+    assert not auth.authorization_codes._codes._entries
 
 
 @pytest.mark.parametrize(
@@ -1518,7 +1518,7 @@ async def test_a_refused_sign_in_without_a_one_time_code_gets_the_error_page(
     assert "Location" not in response.headers
     assert "The sign-in was cancelled or refused" in (response.text or "")
     assert _get_links(response.text or "") == [TRUSTED_RETURN_URL]
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize(
@@ -1779,7 +1779,7 @@ async def _callback(idp: IdentityAuthProvider, state: str, query: str) -> web.Re
     """
     webserver = idp.mass.webserver
     # the browser comes back on the callback address the sign-in was started with
-    pending = webserver.auth.pending_logins._pending.get(state)
+    pending = webserver.auth.pending_logins._pending._entries.get(state)
     callback_url = pending.redirect_uri if pending else webserver.base_url
     request = make_mocked_request(
         "GET",

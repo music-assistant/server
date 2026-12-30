@@ -356,7 +356,8 @@ identity provider.
    verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,
    so an account is found, linked or created only for the client that started the sign-in. The
    answer and the throttling are those of the remote app below. Code inside the server that started
-   the sign-in calls `redeem_sign_in_code` instead, which returns the user and makes no token
+   the sign-in calls `redeem_sign_in_code` instead, which returns the user and makes no token. The
+   [MCP server](../../providers/mcp_server/README.md) signs in the users of its OAuth clients this way
 
 The server adds its parameters to the query of the `return_url` as it was given, so a client
 keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as
@@ -1035,6 +1036,11 @@ connection, and its Sendspin connection with it.
   user may see is not set on the user: it follows from the owner and sharing on each source
   (`config/providers/set_access`)
 - **Token revocation**: Immediate WebSocket disconnect on token revocation
+- **Tokens for one resource**: `create_token` can bind a token to the URL of one resource, which is
+  a signed claim of the token (`resource`). `authenticate_with_token` accepts it only when its
+  caller names that resource, so every other API and WebSocket refuses it. It is accepted by its
+  claims only, never by its hash as a legacy token is. The OAuth sign-in of the
+  [MCP server](../../providers/mcp_server/README.md) makes these
 
 ### Network Security
 

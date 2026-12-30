@@ -1345,7 +1345,7 @@ class WebserverController(CoreController):
         :param back_label: The text of the button.
         :param root: The relative path from the page to the root of the server.
         """
-        page = await _render_template(
+        page = await render_template(
             "error.html",
             {
                 "{TITLE}": html.escape(title),
@@ -1410,7 +1410,7 @@ class WebserverController(CoreController):
         if category == "external":
             # Continue has no address of its own, the page signs in when it is clicked
             consent_card = await self._render_consent_card(return_url, None, "#")
-        page = await _render_template("login.html", {"{CONSENT_CARD}": consent_card})
+        page = await render_template("login.html", {"{CONSENT_CARD}": consent_card})
         return web.Response(
             text=page,
             content_type="text/html",
@@ -1754,7 +1754,7 @@ class WebserverController(CoreController):
             return await self._render_sign_in_error_page(SIGN_IN_EXPIRED_MESSAGE)
         origin = str(URL(pending.redirect_uri).origin())
         nonce = secrets.token_urlsafe(16)
-        page = await _render_template(
+        page = await render_template(
             "passkey_sign_in.html",
             {
                 "{PAGE_URL}": html.escape(
@@ -1824,7 +1824,7 @@ class WebserverController(CoreController):
                 )
         final_redirect_url = build_code_redirect_url(final_redirect_url, token)
 
-        success_html = await _render_template(
+        success_html = await render_template(
             "oauth_callback.html",
             {
                 "{CONSENT_CARD}": consent_card,
@@ -1868,7 +1868,7 @@ class WebserverController(CoreController):
         consent_card = await self._render_consent_card(
             return_url, state, redirect_url, is_link=is_link
         )
-        page = await _render_template("sign_in_consent.html", {"{CONSENT_CARD}": consent_card})
+        page = await render_template("sign_in_consent.html", {"{CONSENT_CARD}": consent_card})
         return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
 
     async def _render_consent_card(
@@ -1890,7 +1890,7 @@ class WebserverController(CoreController):
             cancel_query["state"] = state
         cancel_url = build_query_redirect_url(return_url, cancel_query)
         address = str(URL(return_url).origin())
-        return await _render_template(
+        return await render_template(
             "sign_in_consent_card.html",
             {
                 **SIGN_IN_CONSENT_TEXTS["link" if is_link else "login"],
@@ -2171,6 +2171,20 @@ class WebserverController(CoreController):
             self.mass.create_task(forwarded.forwarded_ws.close())
 
 
+async def render_template(name: str, values: dict[str, str]) -> str:
+    """
+    Return a HTML template of the server with its placeholders filled in.
+
+    :param name: The file name of the template.
+    :param values: The text of each placeholder, already escaped for the place it has.
+    """
+    async with aiofiles.open(str(RESOURCES_DIR.joinpath(name))) as f:
+        template = await f.read()
+    # in one pass, so that a placeholder inside a value stays as it is
+    pattern = "|".join(re.escape(placeholder) for placeholder in values)
+    return re.sub(pattern, lambda match: values[match.group()], template)
+
+
 def _error_status(error: MusicAssistantError) -> int:
     """
     Return the HTTP status that answers a command that raised the given error.
@@ -2215,20 +2229,6 @@ def _get_code_challenge_error(
     if not is_valid_code_challenge(code_challenge, code_challenge_method):
         return "Invalid code_challenge"
     return None if return_url else "code_challenge requires a return_url"
-
-
-async def _render_template(name: str, values: dict[str, str]) -> str:
-    """
-    Return a HTML template of the server with its placeholders filled in.
-
-    :param name: The file name of the template.
-    :param values: The text of each placeholder, already escaped for the place it has.
-    """
-    async with aiofiles.open(str(RESOURCES_DIR.joinpath(name))) as f:
-        template = await f.read()
-    # in one pass, so that a placeholder inside a value stays as it is
-    pattern = "|".join(re.escape(placeholder) for placeholder in values)
-    return re.sub(pattern, lambda match: values[match.group()], template)
 
 
 def _serialize_script_value(value: str) -> str:

@@ -296,13 +296,15 @@ class AuthenticationManager:
 
         return await provider.authenticate(credentials)
 
-    async def authenticate_with_token(self, token: str) -> User | None:
+    async def authenticate_with_token(self, token: str, resource: str | None = None) -> User | None:
         """
         Authenticate a user with an access token (JWT or legacy).
 
         Supports both JWT tokens and legacy hash-based tokens for backward compatibility.
 
         :param token: The access token (JWT or legacy hash token).
+        :param resource: The URL of the resource the token is used for. A token that was created for
+            one resource only works with that one, any other token works with or without it.
         """
         # Try to decode as JWT first
         try:
@@ -311,6 +313,9 @@ class AuthenticationManager:
             token_user_id = payload.get("sub")
 
             if not token_id or not token_user_id:
+                return None
+
+            if "resource" in payload and payload["resource"] != resource:
                 return None
 
             token_row = await self.database.get_row("auth_tokens", {"token_id": token_id})
@@ -836,7 +841,9 @@ class AuthenticationManager:
             # Create new link
             await self.link_user_to_provider(user, provider_type, provider_user_id)
 
-    async def create_token(self, user: User, name: str, is_long_lived: bool = False) -> str:
+    async def create_token(
+        self, user: User, name: str, is_long_lived: bool = False, resource: str | None = None
+    ) -> str:
         """
         Create a new JWT access token for a user.
 
@@ -847,6 +854,8 @@ class AuthenticationManager:
             capped at an absolute maximum lifetime from creation (see TOKEN_ABSOLUTE_MAX_EXPIRATION).
             Tokens for guest users get a short fixed lifetime instead and never renew.
             Long-lived tokens (True): No auto-renewal, expire after 1 year.
+        :param resource: The URL of the only resource the token works with, None for all of the
+            server (see authenticate_with_token).
         :return: JWT token string.
         """
         # Generate unique token ID
@@ -874,10 +883,13 @@ class AuthenticationManager:
             token_name=name,
             expires_at=jwt_expires_at,
             is_long_lived=is_long_lived,
+            resource=resource,
         )
 
-        # Store token hash in database for revocation checking
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        # Store token hash in database for revocation checking. A token for one resource is
+        # accepted by its claims only, so its row is not found by the hash of the token itself.
+        hash_input = token if resource is None else f"{resource} {token}"
+        token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
         token_data = {
             "token_id": token_id,
             "user_id": user.user_id,

@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Music Assistant - Give access</title>
+    <link rel="stylesheet" href="../resources/common.css">
+</head>
+<body class="consent-page">
+    <main class="consent-card">
+        <div class="logo">
+            <img src="../logo.png" alt="Music Assistant">
+        </div>
+        <h1>Give an app access to Music Assistant?</h1>
+        <p>An app that calls itself <strong>{CLIENT_NAME}</strong> asks for access. Its description
+            is published at <strong>{CLIENT_ID}</strong>. It gets its answer at:</p>
+        <p class="consent-address">{RETURN_ADDRESS}</p>
+        <p>It can use the tools of the MCP server as your user <strong>{USERNAME}</strong>: search
+            your music, change playlists and control your players. This lasts for 1 year. You can
+            end it earlier by removing its token in the security settings of your profile.</p>
+        <p><strong>{QUESTION}</strong></p>
+        <form method="post" action="consent">
+            <input type="hidden" name="request" value="{REQUEST_ID}">
+            <button class="btn btn-primary" name="decision" value="allow">Allow</button>
+            <button class="btn btn-secondary" name="decision" value="deny">Cancel</button>
+        </form>
+    </main>
+</body>
+</html>

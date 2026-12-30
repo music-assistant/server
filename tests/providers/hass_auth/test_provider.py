@@ -166,7 +166,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
         "translation_key": "idp_unreachable",
     }
     # the refused start leaves no sign-in behind
-    assert list(auth_manager.pending_logins._pending) == [pending.state]
+    assert list(auth_manager.pending_logins._pending._entries) == [pending.state]
     result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
     assert result == AuthResult(success=False, error="Home Assistant URL not configured")
 
@@ -490,7 +490,7 @@ async def test_ha_login_callback_refuses_an_expired_state(
 
     assert result == AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
     get_token.assert_not_awaited()
-    assert state not in auth_manager.pending_logins._pending
+    assert state not in auth_manager.pending_logins._pending._entries
 
 
 async def test_ha_login_callback_refuses_a_sign_in_that_returns_to_the_app(
@@ -538,8 +538,8 @@ async def test_starting_a_ha_login_drops_expired_ones(
     with _monotonic_after(PENDING_LOGIN_TTL):
         state = await _start_ha_login(auth_manager)
 
-    assert list(auth_manager.pending_logins._pending) == [state]
-    assert not set(abandoned) & set(auth_manager.pending_logins._pending)
+    assert list(auth_manager.pending_logins._pending._entries) == [state]
+    assert not set(abandoned) & set(auth_manager.pending_logins._pending._entries)
 
 
 @pytest.mark.usefixtures("provider")
@@ -551,7 +551,7 @@ async def test_pending_ha_logins_are_capped(
 
     with pytest.raises(RateLimited):
         await auth_manager.get_authorization_url("homeassistant")
-    assert list(auth_manager.pending_logins._pending) == states
+    assert list(auth_manager.pending_logins._pending._entries) == states
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
@@ -579,7 +579,7 @@ async def test_concurrent_ha_logins_stay_within_the_limit(
         ha_answers.set()
         results = await asyncio.gather(*starts, return_exceptions=True)
 
-    assert len(auth_manager.pending_logins._pending) == MAX_PENDING_LOGINS
+    assert len(auth_manager.pending_logins._pending._entries) == MAX_PENDING_LOGINS
     assert sum(isinstance(result, RateLimited) for result in results) == 10
 
 
