@@ -358,8 +358,13 @@ def test_clearing_the_queue_is_announced_as_stopped() -> None:
     assert not tracker._report_to_scrobblers.call_args.args[0].is_playing
 
 
-def test_a_stream_error_is_not_announced_as_stopped() -> None:
-    """An item whose stream failed is not sent to the scrobblers when its playback ends."""
+def test_a_stream_error_is_announced_as_stopped() -> None:
+    """
+    An item whose stream failed is sent as no longer playing when its playback ends.
+
+    The track is not announced as playing, but a display already showing it is still told
+    it stopped, so it does not keep showing a track that failed to stream.
+    """
     item = _item(duration=180)
     item.streamdetails = SimpleNamespace(stream_error=True, duration=None)
     tracker = _report_tracker(item, started_session_id=None, halted_by_command=True)
@@ -369,7 +374,12 @@ def test_a_stream_error_is_not_announced_as_stopped() -> None:
 
     _run_report(tracker, queue, playing, stopped)
 
-    tracker._report_to_scrobblers.assert_not_called()
+    tracker.mass.signal_event.assert_not_called()
+    tracker.mass.music.mark_item_played.assert_not_called()
+    tracker._report_to_scrobblers.assert_called_once()
+    stop_report = tracker._report_to_scrobblers.call_args.args[0]
+    assert not stop_report.is_playing
+    assert not stop_report.fully_played
 
 
 def test_a_pause_is_announced_as_no_longer_playing() -> None:

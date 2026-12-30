@@ -939,9 +939,11 @@ once it ended, also goes out as a `MEDIA_ITEM_PLAYED` event; a report after a st
 item under 5 seconds that did not play to its end, or on resuming from idle or a pause does not.
 The scrobbler plugins also receive the reports that do not count as a play, so a track is
 announced as now playing on its start rather than at the completion threshold, and its playback
-ending is reported before that threshold. A report after a stream error is not sent to them. The
-controller also computes and applies resume positions for audiobooks and podcast episodes; a
-finished one starts over from the beginning.
+ending is reported before that threshold. A track whose stream failed is never announced as
+playing, but the end of its playback is still reported: a display already showing it is told it
+stopped rather than left on the failed track until something else plays. The controller also
+computes and applies resume positions for audiobooks and podcast episodes; a finished one starts
+over from the beginning.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.
