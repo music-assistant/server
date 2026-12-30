@@ -339,6 +339,35 @@ class CommunityCatalogController(CoreController):
             await self._store.save_installed(domain, replace(installed, notice=None))
         self.mass.signal_event(EventType.COMMUNITY_CATALOG_UPDATED)
 
+    @api_command("community_catalog/set_prereleases", required_scope=Scope.SYSTEM_MANAGE)
+    async def set_prereleases(self, domain: str, enabled: bool) -> CommunityProvider:
+        """
+        Choose whether an installed community provider gets pre-releases.
+
+        On, a pre-release the catalog has is the version on offer; off, the latest version is,
+        also when that is older than the installed one. It is installed by an update, or by
+        itself soon after when automatic updates are on.
+
+        :param domain: The domain of the provider.
+        :param enabled: Whether it gets pre-releases.
+        :raises ActionUnavailable: The provider is not installed.
+        """
+        self._raise_in_safe_mode()
+        async with self._lock:
+            if domain not in self._store.state.installed:
+                raise _error("not_installed", domain)
+            await self._versions.set_prereleases(domain, enabled=enabled)
+            update = self._versions.targets(include_updates=True).get(domain)
+            provider = await self._installed_provider(
+                domain, self._store.state.installed[domain], update
+            )
+        self.mass.signal_event(EventType.COMMUNITY_CATALOG_UPDATED)
+        if self._auto_update():
+            self.mass.create_task(self._apply_updates(), task_id=_UPDATE_RETRY)
+        # the app only switches this for a provider it lists
+        assert provider is not None
+        return provider
+
     @api_command("community_catalog/update", required_scope=Scope.SYSTEM_MANAGE)
     async def update_providers(self, domain: str | None = None) -> list[CommunityProvider]:
         """

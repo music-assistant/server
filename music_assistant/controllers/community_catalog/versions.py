@@ -240,6 +240,24 @@ class VersionChanger:
         elif failed and installed.previous_version is not None:
             await self._go_back(domain, mark_failed=requirements_installed)
 
+    async def set_prereleases(self, domain: str, *, enabled: bool) -> None:
+        """
+        Record whether an installed provider gets pre-releases.
+
+        Switched off, a pending version other than the latest one is no longer pending.
+
+        :param domain: The domain of the provider.
+        :param enabled: Whether it gets pre-releases.
+        :raises OSError: The state cannot be written.
+        """
+        installed = replace(self._store.state.installed[domain], prereleases=enabled)
+        await self._store.save_installed(domain, installed)
+        entry = self._gate.own_entry(domain)
+        latest = entry.latest if entry is not None else None
+        if not enabled and installed.pending_version not in (None, latest):
+            # the next start would make a pre-release live that is no longer wanted
+            await self._discard_staged(domain)
+
     def targets(self, *, include_updates: bool, retry_failed: bool = False) -> dict[str, str]:
         """
         Return the version each installed provider is to change to, by domain.
@@ -248,7 +266,8 @@ class VersionChanger:
 
         :param include_updates: Whether to include the updates on offer, besides the switches
             from a version that is no longer listed.
-        :param retry_failed: Whether to include a version this server went back from.
+        :param retry_failed: Whether to include a version this server went back from, for a
+            provider that has no other version on offer.
         """
         builtin = {
             manifest.domain
@@ -257,8 +276,11 @@ class VersionChanger:
         }
         targets: dict[str, str] = {}
         for domain, installed in self._store.state.installed.items():
-            judged = replace(installed, failed_version=None) if retry_failed else installed
-            decision = self._gate.evaluate(domain, judged, self._folder_hashes.get(domain))
+            folder_hash = self._folder_hashes.get(domain)
+            decision = self._gate.evaluate(domain, installed, folder_hash)
+            if decision.version is None and retry_failed:
+                retried = replace(installed, failed_version=None)
+                decision = self._gate.evaluate(domain, retried, folder_hash)
             if (
                 decision.version is None
                 or decision.version == installed.pending_version

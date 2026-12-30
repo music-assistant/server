@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
@@ -21,6 +22,7 @@ from music_assistant.controllers.community_catalog.models import (
     IndexVersion,
     InstalledProvider,
 )
+from music_assistant.helpers.provider_manifest import manifest_from_dict
 from tests.controllers.community_catalog.conftest import ADDED, RELEASED
 
 if TYPE_CHECKING:
@@ -157,6 +159,66 @@ def test_installed_provider_without_tag_has_no_release_url() -> None:
     assert provider.release_url is None
 
 
+@pytest.mark.parametrize(
+    ("prereleases", "version", "released", "notes"),
+    [(True, "2.0.0", "2026-12-01", "Please test"), (False, "1.0.0", RELEASED, "Fixed things")],
+)
+def test_installed_provider_describes_the_version_on_offer(
+    prereleases: bool, version: str, released: str, notes: str
+) -> None:
+    """The version, date, link and notes are of the pre-release only while it is on offer."""
+    provider = _installed(_with_prerelease(), update=version, prereleases=prereleases)
+
+    assert provider.prereleases is prereleases
+    assert provider.prerelease_version == "2.0.0"
+    assert provider.latest_version == version
+    assert provider.released == released
+    assert provider.release_url == f"https://github.com/someone/frame/releases/tag/v{version}"
+    assert provider.release_notes == notes
+
+
+def test_installed_provider_without_update_shows_the_newest_version() -> None:
+    """Without an update, such as after it failed, the pre-release is what this server gets."""
+    assert _installed(_with_prerelease(), update=None, prereleases=True).latest_version == "2.0.0"
+    assert _installed(_with_prerelease(), update=None).latest_version == "1.0.0"
+
+
+@pytest.mark.parametrize(
+    ("changes", "prerelease_version"),
+    [
+        ({}, "2.0.0"),
+        ({"prerelease": None}, None),
+        ({"blocked_versions": {"2.0.0": "Leaks the password"}}, None),
+        ({"status": IndexStatus.WITHDRAWN}, None),
+    ],
+)
+def test_prerelease_version(changes: dict[str, Any], prerelease_version: str | None) -> None:
+    """The list names the pre-release only when the catalog lets it be installed."""
+    entry = replace(_with_prerelease(), **changes)
+
+    assert _installed(entry, update=None).prerelease_version == prerelease_version
+
+
+def test_available_provider_offers_the_latest_version() -> None:
+    """A provider that is not installed is offered in its latest version, not its pre-release."""
+    provider = available_provider(DOMAIN, _with_prerelease(), LOGGER)
+
+    assert provider is not None
+    assert provider.latest_version == "1.0.0"
+    assert provider.prerelease_version == "2.0.0"
+
+
+def _with_prerelease() -> IndexProvider:
+    entry = _entry()
+    prerelease = IndexVersion("commit", DOMAIN, "hash", [], "2026-12-01", "v2.0.0")
+    return replace(
+        entry,
+        versions={**entry.versions, "2.0.0": prerelease},
+        prerelease="2.0.0",
+        prerelease_notes="Please test",
+    )
+
+
 def _entry(tag: str | None = "v1.0.0", notes: str | None = "Fixed things") -> IndexProvider:
     return IndexProvider(
         status=IndexStatus.LISTED,
@@ -169,10 +231,11 @@ def _entry(tag: str | None = "v1.0.0", notes: str | None = "Fixed things") -> In
     )
 
 
-def _installed(entry: IndexProvider, update: str | None) -> CommunityProvider:
-    installed = InstalledProvider("0.9.0", entry.repository, "commit", "hash")
-    manifest = available_provider(DOMAIN, entry, LOGGER)
-    assert manifest is not None
-    return installed_provider(
-        DOMAIN, installed, manifest.manifest, entry, entry, None, update, None
+def _installed(
+    entry: IndexProvider, update: str | None, *, prereleases: bool = False
+) -> CommunityProvider:
+    installed = InstalledProvider(
+        "0.9.0", entry.repository, "commit", "hash", prereleases=prereleases
     )
+    manifest = manifest_from_dict(entry.manifest)[0]
+    return installed_provider(DOMAIN, installed, manifest, entry, entry, None, update, None)

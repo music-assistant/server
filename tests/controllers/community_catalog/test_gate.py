@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -22,6 +23,7 @@ INSTALLED = InstalledProvider(
 )
 URL = "https://example.org/why"
 NEWER = "2.0.0"
+PRERELEASE = "3.0.0"
 
 
 def _entry(
@@ -260,3 +262,84 @@ def test_evaluate_failed_version(entry: IndexProvider, expected: Decision) -> No
     installed = replace(INSTALLED, failed_version=NEWER)
 
     assert evaluate(installed, HASH, entry, has_index=True, own_channel=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("installed", "changes", "expected"),
+    # the installed version is VERSION, the latest one NEWER and the pre-release PRERELEASE
+    [
+        pytest.param({}, {}, Decision(Verdict.LOAD, version=PRERELEASE), id="on"),
+        pytest.param({"prereleases": False}, {}, Decision(Verdict.LOAD, version=NEWER), id="off"),
+        pytest.param(
+            {"version": PRERELEASE}, {}, Decision(Verdict.LOAD), id="pre-release installed, on"
+        ),
+        pytest.param(
+            {"version": PRERELEASE, "prereleases": False},
+            {},
+            Decision(Verdict.LOAD, version=NEWER),
+            id="pre-release installed, off",
+        ),
+        pytest.param(
+            {"version": "0.1.0"},
+            {},
+            Decision(Verdict.SWITCH, version=PRERELEASE),
+            id="version not listed",
+        ),
+        pytest.param(
+            {"failed_version": PRERELEASE},
+            {},
+            Decision(Verdict.LOAD, version=NEWER),
+            id="pre-release failed",
+        ),
+        pytest.param(
+            {"version": NEWER, "failed_version": PRERELEASE},
+            {"latest": VERSION},
+            Decision(Verdict.LOAD),
+            id="newer pre-release failed, on",
+        ),
+        pytest.param(
+            {"version": NEWER, "failed_version": PRERELEASE, "prereleases": False},
+            {"latest": VERSION},
+            Decision(Verdict.LOAD, version=VERSION),
+            id="newer pre-release failed, off",
+        ),
+        pytest.param(
+            {"version": NEWER, "failed_version": PRERELEASE},
+            {"latest": VERSION, "blocked_versions": {NEWER: "Leaks the password"}},
+            Decision(Verdict.BLOCKED, "Leaks the password", URL, VERSION),
+            id="newer pre-release failed, installed one blocked",
+        ),
+        pytest.param(
+            {},
+            {"blocked_versions": {PRERELEASE: "Leaks the password"}},
+            Decision(Verdict.LOAD, version=NEWER),
+            id="pre-release blocked",
+        ),
+        pytest.param(
+            {}, {"prerelease": None}, Decision(Verdict.LOAD, version=NEWER), id="no pre-release"
+        ),
+        pytest.param(
+            {},
+            {"latest": None},
+            Decision(Verdict.LOAD, version=PRERELEASE),
+            id="only a pre-release",
+        ),
+        pytest.param({}, {"status": IndexStatus.WITHDRAWN}, Decision(Verdict.LOAD), id="withdrawn"),
+    ],
+)
+def test_evaluate_prereleases(
+    installed: dict[str, Any], changes: dict[str, Any], expected: Decision
+) -> None:
+    """The pre-release is offered while the provider gets those, else the latest version."""
+    versions = dict.fromkeys((VERSION, NEWER, PRERELEASE), HASH)
+    entry = replace(_entry(versions=versions, latest=NEWER), prerelease=PRERELEASE)
+
+    decision = evaluate(
+        replace(INSTALLED, **{"prereleases": True, **installed}),
+        HASH,
+        replace(entry, **changes),
+        has_index=True,
+        own_channel=True,
+    )
+
+    assert decision == expected

@@ -52,7 +52,11 @@ def installed_provider(
     :param update: The version an update of it installs, None when there is no update.
     :param error: Why it does not load, as its settings entries show it.
     """
-    latest = own_entry.latest if own_entry is not None else None
+    latest = update
+    if latest is None and own_entry is not None:
+        # also when it failed here: the app then offers to try it again
+        prerelease = own_entry.offered_prerelease if installed.prereleases else None
+        latest = prerelease or own_entry.latest
     release = own_entry.versions.get(latest) if own_entry and latest else None
     state = CommunityProviderState.INSTALLED
     reason = reason_url = None
@@ -89,11 +93,13 @@ def installed_provider(
         added=entry.added if entry is not None else None,
         released=release.released if release is not None else None,
         release_url=own_entry.release_url(latest) if own_entry is not None else None,
-        release_notes=own_entry.notes if own_entry is not None and update == latest else None,
+        release_notes=own_entry.release_notes(update) if own_entry is not None else None,
         reason=reason,
         reason_url=reason_url,
         error=error,
         notice=installed.notice,
+        prereleases=installed.prereleases,
+        prerelease_version=own_entry.offered_prerelease if own_entry is not None else None,
     )
 
 
@@ -139,7 +145,7 @@ def available_provider(
     :param entry: The provider in the index.
     :param logger: The logger to report a provider that cannot be listed on.
     """
-    if (latest := entry.offered_version) is None:
+    if (latest := entry.offered_version()) is None:
         return None
     try:
         manifest = manifest_from_dict(entry.manifest)[0]
@@ -165,4 +171,5 @@ def available_provider(
         release_url=entry.release_url(latest),
         reason=entry.reason,
         reason_url=entry.reason_url,
+        prerelease_version=entry.offered_prerelease,
     )

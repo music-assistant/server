@@ -76,6 +76,10 @@ class IndexProvider(DataClassDictMixin):
     blocked_versions: dict[str, str] = field(default_factory=dict)
     # the release notes of the latest version, as Markdown
     notes: str | None = None
+    # a version newer than the latest one, only for a server that gets pre-releases
+    prerelease: str | None = None
+    # the release notes of the pre-release, as Markdown
+    prerelease_notes: str | None = None
 
     @property
     def icon(self) -> str | None:
@@ -96,15 +100,50 @@ class IndexProvider(DataClassDictMixin):
         return f"https://github.com/{self.repository}/releases/tag/{quote(release.tag)}"
 
     @property
-    def offered_version(self) -> str | None:
-        """Return the version the catalog offers to install, None when it offers none."""
-        if (
-            self.status != IndexStatus.LISTED
-            or self.latest not in self.versions
-            or self.latest in self.blocked_versions
-        ):
+    def offered_prerelease(self) -> str | None:
+        """Return the pre-release the catalog has, None when it has none that may be installed."""
+        return self.prerelease if self._may_install(self.prerelease) else None
+
+    def offered_version(self, installed: InstalledProvider | None = None) -> str | None:
+        """
+        Return the version the catalog offers to this server, None when it offers none.
+
+        A pre-release is only offered while the installed provider gets those, and a version
+        this server went back from is not offered.
+
+        :param installed: What is installed, None when the provider is not installed.
+        """
+        versions = [self.latest]
+        failed = None
+        if installed is not None:
+            failed = installed.failed_version
+            if installed.prereleases:
+                versions.insert(0, self.prerelease)
+        return next((v for v in versions if v != failed and self._may_install(v)), None)
+
+    def release_notes(self, version: str | None) -> str | None:
+        """
+        Return the release notes of a version as Markdown, None when the index has none for it.
+
+        :param version: The version to describe.
+        """
+        if version is None:
             return None
-        return self.latest
+        if version == self.prerelease:
+            return self.prerelease_notes
+        return self.notes if version == self.latest else None
+
+    def _may_install(self, version: str | None) -> bool:
+        """
+        Return whether the catalog lets a version be installed.
+
+        :param version: The version, None for one the catalog does not have.
+        """
+        return (
+            self.status == IndexStatus.LISTED
+            and version in self.versions
+            and version not in self.blocked_versions
+        )
 
 
 @dataclass
@@ -136,6 +175,8 @@ class InstalledProvider(DataClassDictMixin):
     failed_version: str | None = None
     # what the app tells the admin about this provider until it is dismissed: "moved"
     notice: str | None = None
+    # whether the admin wants its pre-releases
+    prereleases: bool = False
 
 
 @dataclass
@@ -164,6 +205,8 @@ class CommunityProvider(DataClassDictMixin):
     manifest: ProviderManifest
     state: CommunityProviderState
     installed_version: str | None = None
+    # the version an update installs, else the newest one this server gets: a pre-release only
+    # while prereleases is on
     latest_version: str | None = None
     # the version an update installs, whatever the state
     update_version: str | None = None
@@ -185,3 +228,7 @@ class CommunityProvider(DataClassDictMixin):
     # why an installed provider does not run, as its settings entries show it
     error: ProviderError | None = None
     notice: str | None = None
+    # whether this server gets the pre-releases of an installed provider
+    prereleases: bool = False
+    # the pre-release the catalog has for this server, whether prereleases is on or not
+    prerelease_version: str | None = None

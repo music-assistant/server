@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
+from awesomeversion import AwesomeVersion
+
 from music_assistant.controllers.community_catalog.index import catalog_channel
 from music_assistant.controllers.community_catalog.models import IndexStatus
 
@@ -140,10 +142,7 @@ def evaluate(
     """
     if not has_index:
         return Decision(Verdict.CATALOG_UNREACHABLE)
-    offered = entry.offered_version if entry is not None and own_channel else None
-    if offered == installed.failed_version:
-        # a version the server went back from is not tried again
-        offered = None
+    offered = entry.offered_version(installed) if entry is not None and own_channel else None
     if entry is not None and (
         entry.status == IndexStatus.BLOCKED or installed.version in entry.blocked_versions
     ):
@@ -168,9 +167,12 @@ def evaluate(
         return Decision(Verdict.NOT_FOR_THIS_VERSION)
     if folder_hash != installed.content_hash:
         return Decision(Verdict.REINSTALL)
-    if offered and offered != installed.version:
-        return Decision(Verdict.LOAD, version=offered)
-    return Decision(Verdict.LOAD)
+    if not offered or offered == installed.version:
+        return Decision(Verdict.LOAD)
+    if installed.prereleases and AwesomeVersion(offered) < AwesomeVersion(installed.version):
+        # a newer pre-release failed here: that is no reason to give up the one that runs
+        return Decision(Verdict.LOAD)
+    return Decision(Verdict.LOAD, version=offered)
 
 
 class Gate:
