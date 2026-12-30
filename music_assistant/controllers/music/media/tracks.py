@@ -698,7 +698,9 @@ class TracksController(MediaControllerBase[Track]):
         sort_field, sort_direction = resolve_listing_sort(
             ListingType.TRACK_ALBUMS, sort_field, sort_direction
         )
-        full_track = await self.get(item_id, provider_instance_id_or_domain)
+        full_track = await self.get(
+            item_id, provider_instance_id_or_domain, allow_update_metadata=False
+        )
         db_items = (
             await self.get_library_track_albums(full_track.item_id)
             if full_track.provider == "library"
@@ -2489,7 +2491,7 @@ class TracksController(MediaControllerBase[Track]):
         self, item_id: str, provider_instance_id_or_domain: str
     ) -> Listing[Track]:
         """Return all versions of a track we can find on all providers."""
-        track = await self.get(item_id, provider_instance_id_or_domain)
+        track = await self.get(item_id, provider_instance_id_or_domain, allow_update_metadata=False)
         search_query = f"{track.artist_str} - {track.name}"
 
         async def _find_versions(provider: MusicProvider) -> list[Track]:
