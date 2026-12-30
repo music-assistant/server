@@ -1588,17 +1588,19 @@ class AirPlayPlayer(PlayerProtocol):
         await super().on_detach()
         provider = cast("AirPlayProvider", self.provider)
         self.cancel_group_rejoin()
+        leader = provider.get_player(self.synced_to) if self.synced_to else None
+        if leader and leader.player and (group_id := leader.player.active_group):
+            # the group player adds it again once it is back, unless its leader still lists it.
+            # Under the lock of the group, so it is not taken for one that left by itself
+            async with self.mass.players.get_player_lock_if_free(group_id):
+                members = [x for x in leader.group_members if x != self.protocol_id]
+                leader._attr_group_members = members if len(members) > 1 else []
+                leader.update_state()
         if session := self.session:
             # remove this player from the stream session if it is running
             for endpoint in self.session_endpoints:
                 await session.remove_client(endpoint, reason="player unloaded")
         self.stream = None
-        leader = provider.get_player(self.synced_to) if self.synced_to else None
-        if leader and leader.player and leader.player.active_group:
-            # the group player adds it again once it is back, unless its leader still lists it
-            members = [x for x in leader.group_members if x != self.protocol_id]
-            leader._attr_group_members = members if len(members) > 1 else []
-            leader.update_state()
         if (
             (membership := self.set_membership)
             and membership.position == 0

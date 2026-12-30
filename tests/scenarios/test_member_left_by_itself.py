@@ -131,6 +131,14 @@ async def _switch_on_at_rest(scenario: Scenario, group_id: str) -> None:
     await _stop(scenario, group_id)
 
 
+async def _switch_off(scenario: Scenario, group_id: str) -> None:
+    """Switch a group off that was switched on, and let that run out."""
+    switch_off = await scenario.command(scenario.mass.players.cmd_power(group_id, False))
+    await scenario.advance(10)
+    await switch_off
+    await scenario.idle()
+
+
 async def _stop(scenario: Scenario, player_id: str) -> None:
     """Stop a player and let the stop run out."""
     stop = await scenario.command(scenario.mass.players.cmd_stop(player_id))
@@ -542,7 +550,7 @@ async def test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_a
         _player_id(scenario, x) for x in (kitchen, office, den)
     ]
     assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
-    await _stop(scenario, group_id)
+    await (_switch_off if at_rest else _stop)(scenario, group_id)
 
 
 async def test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on(
@@ -567,7 +575,7 @@ async def test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switche
     assert _state(scenario, group_id).group_members == [
         _player_id(scenario, x) for x in (office, den)
     ]
-    await _stop(scenario, group_id)
+    await _switch_off(scenario, group_id)
 
 
 async def test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead(

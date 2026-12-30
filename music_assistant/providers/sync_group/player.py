@@ -138,8 +138,9 @@ class SyncGroupPlayer(PlayerProtocol):
         self._playback_start_at: float = float("-inf")
         # set while the live session goes from its leader to one of its members
         self._session_changes_hands = False
-        # members that left the sync leader outside this group, judged once they stay out
-        self._left_member_ids: set[str] = set()
+        # members that left the sync leader outside this group, with their protocol of the live
+        # session, if any: judged once they stay out
+        self._left_members: dict[str, PlayerProtocol | None] = {}
         # members a group with fixed members leaves out of its playback until it forms again
         self._kept_out_member_ids: set[str] = set()
         # members that dropped off the network while this group held them, until they are back
@@ -1015,8 +1016,8 @@ class SyncGroupPlayer(PlayerProtocol):
             self._take_joined_members(*changed_values[ATTR_GROUP_MEMBERS])
             self._note_left_members(*changed_values[ATTR_GROUP_MEMBERS])
         # A member can reconnect before we judge why it left the leader.
-        if self._dropped_off(member_player):
-            self._left_member_ids.discard(member_player.player_id)
+        if not _is_online(member_player):
+            self._left_members.pop(member_player.player_id, None)
         self._away_member_ids = {
             x
             for x in self._away_member_ids
@@ -1196,7 +1197,7 @@ class SyncGroupPlayer(PlayerProtocol):
             leader_recorded = self.sync_leader is None
             if leader_recorded:
                 # a new session takes back the members that left the last one by themselves
-                self._left_member_ids.clear()
+                self._left_members.clear()
                 self._kept_out_member_ids.clear()
             previous_members = list(self._attr_group_members)
             self.sync_leader = leader
@@ -1284,7 +1285,7 @@ class SyncGroupPlayer(PlayerProtocol):
                 for x in self._attr_group_members
                 if x != leader.player_id
                 and x not in already_synced
-                and x not in self._left_member_ids
+                and x not in self._left_members
                 and x not in self._kept_out_member_ids
             ]
             if members_to_sync:
@@ -2419,30 +2420,20 @@ class SyncGroupPlayer(PlayerProtocol):
         # a command on the group changes what its leader holds itself
         if self.mass.players.is_player_locked(self._group_player.player_id):
             return
+        session = self._active_session_protocol()
+        domain = session.provider.domain if session else None
         left = {
-            player_id
+            player_id: self._resolve_session_target(member, domain)
             for player_id in previous or []
             if player_id not in (current or [])
             and player_id != leader.player_id
             and player_id in self._attr_group_members
             and (member := self.mass.players.get_player(player_id)) is not None
-            and not self._dropped_off(member)
+            and _is_online(member)
         }
         if left:
-            self._left_member_ids |= left
+            self._left_members |= left
             self._schedule_drop_left_members(leader)
-
-    def _dropped_off(self, member: Player) -> bool:
-        """Return whether a member, or its protocol of the live session, is off the network."""
-        if not _is_online(member):
-            return True
-        if (session := self._active_session_protocol()) is None:
-            return False
-        domain = session.provider.domain
-        return (
-            self._resolve_session_target(member, domain) is None
-            and member.get_output_protocol_by_domain(domain) is not None
-        )
 
     def _schedule_drop_left_members(self, leader: Player) -> None:
         """Debounce judging the members that left the sync leader."""
@@ -2456,7 +2447,7 @@ class SyncGroupPlayer(PlayerProtocol):
     def _drop_left_members(self, leader: Player) -> None:
         """Judge the noted members that are still out of the leader's group and do not rejoin it."""
         if self.is_dynamic and self.sync_leader is not leader:
-            self._left_member_ids.clear()
+            self._left_members.clear()
             return
         # a group with fixed members judges them by the leader it has by now
         if (current_leader := self.sync_leader) is None:
@@ -2468,9 +2459,9 @@ class SyncGroupPlayer(PlayerProtocol):
             return
         session = self._active_session_protocol()
         domain = session.provider.domain if session else None
-        left, self._left_member_ids = self._left_member_ids, set()
+        left, self._left_members = self._left_members, {}
         dropped = False
-        for member_id in left:
+        for member_id, protocol in left.items():
             if (
                 member_id not in self._attr_group_members
                 or member_id == current_leader.player_id
@@ -2478,12 +2469,16 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 continue
             member = self.mass.players.get_player(member_id)
-            if member is None or self._dropped_off(member):
+            if (
+                member is None
+                or not _is_online(member)
+                or (protocol and protocol.player is not member)
+            ):
                 # a member that dropped off the network stays in the group until it is back
                 continue
             if member.synced_to == current_leader.player_id:
                 # it did not say itself that it left, as a speaker that restarted: judge it later
-                self._left_member_ids.add(member_id)
+                self._left_members[member_id] = protocol
                 self._schedule_drop_left_members(current_leader)
                 continue
             target = self._resolve_session_target(member, domain)
@@ -2665,7 +2660,7 @@ class SyncGroupPlayer(PlayerProtocol):
     def _left_by_itself(self, member_id: str, target: PlayerProtocol | None) -> bool:
         """Return whether a member left the group by itself, to stay out until it forms again."""
         return (
-            member_id in self._left_member_ids
+            member_id in self._left_members
             or member_id in self._kept_out_member_ids
             or bool(target and target.left_group_by_itself)
         )

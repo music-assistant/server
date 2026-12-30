@@ -2089,7 +2089,8 @@ is taken out of Kitchen's group in the vendor's app, or leaves it by itself as a
 does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more. Playing
 Downstairs again leaves it where it is, and Den keeps playing its TV. Once the other members are
 ungrouped, Kitchen last, Downstairs ends without it; it does not lead the group, and ungrouping
-it then changes nothing on it. The user adds it to Downstairs to bring it back.
+it then changes nothing on it. The user adds it to Downstairs to bring it back. All of this holds
+as well when Office follows Kitchen natively while Kitchen plays over AirPlay for another member.
 
 - End-to-end: **possible with** a speaker the lab can take out of its group outside Music
   Assistant.
@@ -2099,6 +2100,7 @@ it then changes nothing on it. The user adds it to Downstairs to bring it back.
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_is_not_taken_back_on_a_new_play`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_does_not_lead_once_the_leader_leaves`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_joins_again_once_the_user_adds_it`
+  - `tests/providers/airplay/test_group_native_followers.py::test_a_follower_that_is_taken_out_at_the_device_stays_out`
 
 ### GROUP-79 · A member the group lets go of itself, or that comes back by itself, stays a member
 
