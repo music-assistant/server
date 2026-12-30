@@ -191,8 +191,10 @@ def build_query_redirect_url(return_url: str, query: dict[str, str]) -> str:
 
 
 def _append_query_params(base: str, params: str) -> str:
-    """Append query params to a URL part, reusing a trailing ? or & separator if present."""
-    if base.endswith(("?", "&")):
-        return f"{base}{params}"
-    separator = "&" if "?" in base else "?"
+    """Append query params to a URL part, reusing a trailing separator of its query if present."""
+    _, has_query, query = base.partition("?")
+    if not has_query:
+        return f"{base}?{params}"
+    # only the first ? starts the query, a later one belongs to the value it is in
+    separator = "" if not query or query.endswith("&") else "&"
     return f"{base}{separator}{params}"

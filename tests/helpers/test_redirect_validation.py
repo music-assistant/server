@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import pytest
 from aiohttp.test_utils import make_mocked_request
 
@@ -66,6 +68,29 @@ def test_build_code_redirect_url_trailing_separator() -> None:
         build_code_redirect_url("https://example.com/cb?foo=bar&", "tok")
         == "https://example.com/cb?foo=bar&code=tok"
     )
+
+
+@pytest.mark.parametrize(
+    ("return_url", "own_query"),
+    [
+        ("https://example.com/cb?next=https://example.com/page?", "next=https://example.com/page?"),
+        ("https://example.com/cb?a=1&next=/page?", "a=1&next=/page?"),
+        ("https://example.com/cb?next=/page?#/x", "next=/page?"),
+    ],
+    ids=["address_as_value", "after_another_parameter", "before_a_fragment"],
+)
+def test_build_code_redirect_url_keeps_a_value_that_ends_in_a_question_mark(
+    return_url: str, own_query: str
+) -> None:
+    """
+    A ? at the end of a parameter's value stays part of that value.
+
+    :param return_url: The URL, whose last parameter has a value that ends in a ?.
+    :param own_query: The query of that URL.
+    """
+    redirect_url = urlsplit(build_code_redirect_url(return_url, "tok"))
+
+    assert redirect_url.query == f"{own_query}&code=tok"
 
 
 def test_build_code_redirect_url_encodes_token() -> None:

@@ -165,6 +165,19 @@ async def test_a_trusted_address_needs_no_flag(
     assert await _count_tokens(webserver) == 1
 
 
+async def test_the_code_is_a_parameter_of_its_own(webserver: WebserverController) -> None:
+    """The code is added next to the parameters of the address, whatever their values end in."""
+    next_url = "https://other.example.com/page?"
+    response = await _post_login(webserver, return_url=f"http://{SERVER_HOST}/?next={next_url}")
+
+    assert response.status == 200
+    answer = _json(response)
+    assert parse_qs(urlsplit(answer["redirect_to"]).query) == {
+        "next": [next_url],
+        "code": [answer["token"]],
+    }
+
+
 async def test_a_sign_in_without_an_address_gets_its_token(
     webserver: WebserverController,
 ) -> None:
