@@ -3184,6 +3184,93 @@ async def test_a_protocol_switch_that_would_silence_a_member_is_refused(
     assert _state(scenario, lounge_id).playback_state == PlaybackState.PLAYING
 
 
+async def test_an_idle_group_that_moves_to_another_protocol_takes_its_members_along(
+    scenario: Scenario, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    A speaker that moves an idle group to another protocol takes the earlier members along.
+
+    Lounge plays nothing and groups Study and Den over AirPlay. Garage only has Sendspin, which
+    moves the group there: Study follows onto Sendspin, and Den, without it, leaves the group
+    with a warning. Lounge's AirPlay group is empty afterwards.
+    """
+    sonos = await scenario.add_provider("sonos")
+    wiim = await scenario.add_provider("wiim")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    lounge = sonos.protocol(
+        "sonos_lounge", "Lounge", identifiers=_device(63), supported_features=set(GROUPING)
+    )
+    study = wiim.protocol("wiim_study", "Study", identifiers=_device(64))
+    den = wiim.protocol("wiim_den", "Den", identifiers=_device(65))
+    garage = wiim.protocol("wiim_garage", "Garage", identifiers=_device(66))
+    lounge_airplay = airplay.protocol(
+        "airplay_lounge",
+        "Lounge",
+        role="audio",
+        identifiers=_device(63),
+        supported_features=set(GROUPING),
+        can_group_with={"airplay_study", "airplay_den"},
+    )
+    lounge_sendspin = sendspin.protocol(
+        "sendspin_lounge",
+        "Lounge",
+        role="audio",
+        identifiers=_device(63),
+        supported_features=set(GROUPING),
+        can_group_with={"sendspin_study", "sendspin_garage"},
+    )
+    for protocol in (
+        lounge,
+        lounge_airplay,
+        lounge_sendspin,
+        study,
+        airplay.protocol("airplay_study", "Study", role="audio", identifiers=_device(64)),
+        sendspin.protocol("sendspin_study", "Study", role="audio", identifiers=_device(64)),
+        den,
+        airplay.protocol("airplay_den", "Den", role="audio", identifiers=_device(65)),
+        garage,
+        sendspin.protocol("sendspin_garage", "Garage", role="audio", identifiers=_device(66)),
+    ):
+        await scenario.register(protocol)
+    await scenario.idle()
+    lounge_id, study_id = _player_id(scenario, lounge), _player_id(scenario, study)
+    den_id, garage_id = _player_id(scenario, den), _player_id(scenario, garage)
+    await scenario.mass.players.cmd_set_members(lounge_id, player_ids_to_add=[den_id])
+    await scenario.mass.players.cmd_set_members(lounge_id, player_ids_to_add=[study_id])
+    await scenario.idle()
+    assert _state(scenario, study_id).synced_to == lounge_id
+    assert _active_output(scenario, study_id) == "airplay_study"
+    scenario.expect_log("which Den does not support")
+
+    with caplog.at_level(logging.WARNING, logger="music_assistant"):
+        await scenario.mass.players.cmd_set_members(lounge_id, player_ids_to_add=[garage_id])
+        await scenario.idle()
+
+    assert _grouping_commands(lounge_sendspin) == [
+        ("set_members", ["sendspin_garage", "sendspin_study"], None)
+    ]
+    assert _grouping_commands(lounge_airplay)[-1] == (
+        "set_members",
+        None,
+        ["airplay_den", "airplay_study"],
+    )
+    assert lounge_airplay.group_members == []
+    assert _active_output(scenario, lounge_id) == "sendspin_lounge"
+    assert _state(scenario, study_id).synced_to == lounge_id
+    assert _active_output(scenario, study_id) == "sendspin_study"
+    assert _state(scenario, garage_id).synced_to == lounge_id
+    assert _state(scenario, den_id).synced_to is None
+    assert _active_output(scenario, den_id) is None
+    assert "the group plays through the sendspin protocol, which Den does not support" in (
+        caplog.text
+    )
+
+    await scenario.play(lounge_id)
+    assert _active_output(scenario, lounge_id) == "sendspin_lounge"
+    assert _state(scenario, lounge_id).group_members == [lounge_id, garage_id, study_id]
+
+
 async def test_ungrouping_a_member_of_a_fixed_group_ends_the_groups_session(
     scenario: Scenario,
 ) -> None:

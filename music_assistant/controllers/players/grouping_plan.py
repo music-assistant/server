@@ -379,12 +379,15 @@ class ProtocolLeg:
     :param remove: Protocol ids that leave it.
     :param stranded: Members of the leader's own protocol that move along, to release from it
         once the leader renders on the protocol.
+    :param left: The audio protocol an idle leader leaves, to release its members from once the
+        leader's output moved.
     """
 
     protocol_id: str
     add: tuple[str, ...]
     remove: tuple[str, ...]
     stranded: tuple[str, ...] = ()
+    left: OldProtocol | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -409,7 +412,7 @@ class Handover:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OldProtocol:
     """
-    The protocol a leader rendered on before its output was handed over.
+    The protocol a leader's output was on before it moved to another one.
 
     :param protocol_id: The protocol.
     :param members: Its members other than the leader, as (protocol id, player id).
@@ -764,6 +767,8 @@ class GroupRules:
 
         Members of another domain are left out. A join that switches protocols moves every
         member along, silencing those without it: it is refused while the leader renders.
+        On an idle leader the members of the old protocol join the protocol in the same call
+        and are released from the old one afterwards.
         A switch off the leader's own protocol moves its native members that can play on the
         protocol along (all of them, when they ride the leader's own stream): they join the
         protocol group in the same call and are released from the own protocol afterwards.
@@ -785,11 +790,13 @@ class GroupRules:
         if add and (refusal := self._stranding_refusal(leader, protocol, add)):
             return refusal
         stranded = self._migrate_stranded(leader, protocol, add, lists.native_remove) if add else []
+        left = self._migrate_old_protocol(leader, protocol, add, lists) if add else None
         return ProtocolLeg(
             protocol_id=protocol.protocol_id,
             add=tuple(add),
             remove=tuple(remove),
             stranded=tuple(stranded),
+            left=left,
         )
 
     def member_output(self, protocol_id: str) -> str | None:
@@ -1254,6 +1261,34 @@ class GroupRules:
             if protocol_id not in add:
                 add.append(protocol_id)
         return stranded
+
+    def _migrate_old_protocol(
+        self, parent: PlayerView, protocol: ProtocolView, add: list[str], lists: JoinLists
+    ) -> OldProtocol | None:
+        """
+        Move the members of the audio protocol an idle leader leaves onto the protocol.
+
+        :param parent: The leader.
+        :param protocol: The protocol the leader will render through.
+        :param add: The protocol members that join, extended with the moved ones.
+        :param lists: The members per protocol; those the same join removes do not move.
+        :return: The protocol the leader leaves, with the members to release from it.
+        """
+        if parent.playback_state in RENDERING:
+            return None
+        old = self._previous_protocol(parent, self.active_output(parent), protocol.protocol_id)
+        if old is None or not (members := self._protocol_group_members(parent, old)):
+            return None
+        leaving = {
+            player.player_id
+            for member_id in (*lists.protocol_remove, *lists.native_remove)
+            if (player := self.snapshot.player_of(member_id))
+        }
+        moving = [member_id for member_id, player_id in members if player_id not in leaving]
+        for protocol_id in self._move_to_domain(parent, protocol.domain, moving):
+            if protocol_id not in add:
+                add.append(protocol_id)
+        return OldProtocol(protocol_id=old.protocol_id, members=tuple(members))
 
     def _removal(self, protocol: ProtocolView, protocol_ids: Sequence[str]) -> list[str]:
         """

@@ -1015,6 +1015,8 @@ group's protocol runs first, and a failure later in the join aborts the takeover
 - the members that left drop their output, and the leader's output moves to the protocol;
 - the leader's native members that moved onto the protocol are released from its own protocol,
   which stops when the leader hands its output over;
+- the members of the audio protocol an idle leader left, which joined the protocol in that same
+  join call when they have it, are released from the old protocol;
 - on a hand-over the protocol the leader rendered on before stops and lets its members go, the
   leader resumes when it played, and those members join it again;
 - the members of the leader's own protocol join last, those that leave it drop the audio
