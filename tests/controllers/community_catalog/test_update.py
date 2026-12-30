@@ -1124,6 +1124,32 @@ async def test_pending_prerelease_is_dropped(
         _assert_runs(mass, DOMAIN, OLD)
 
 
+async def test_pending_step_back_is_dropped(
+    tmp_path: Path, registry: Registry, github: GitHub
+) -> None:
+    """A step back that waits for a restart is not taken once pre-releases are on again."""
+    entry = _entry(github, DOMAIN, {OLD: _files(DOMAIN, OLD, [f"{REQUIREMENT}==1.0"])})
+    _add_prerelease(github, entry, NEW, _files(DOMAIN, NEW, [f"{REQUIREMENT}==2.0"]))
+    await _install(tmp_path, registry, {DOMAIN: entry})
+
+    async with _server(tmp_path) as mass:
+        await mass.community_catalog.set_prereleases(DOMAIN, enabled=True)
+        await mass.community_catalog.update_providers(DOMAIN)
+    async with _server(tmp_path) as mass:
+        _assert_runs(mass, DOMAIN, NEW)
+        await mass.community_catalog.set_prereleases(DOMAIN, enabled=False)
+        provider = _provider(await mass.community_catalog.update_providers(DOMAIN))
+        assert provider.pending_version == OLD
+
+        provider = await mass.community_catalog.set_prereleases(DOMAIN, enabled=True)
+
+        assert provider.state == CommunityProviderState.INSTALLED
+        assert provider.pending_version is None
+
+    async with _server(tmp_path) as mass:
+        _assert_runs(mass, DOMAIN, NEW)
+
+
 async def test_pending_latest_version_is_kept(
     tmp_path: Path, registry: Registry, github: GitHub
 ) -> None:

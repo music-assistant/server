@@ -244,7 +244,7 @@ class VersionChanger:
         """
         Record whether an installed provider gets pre-releases.
 
-        Switched off, a pending version other than the latest one is no longer pending.
+        A pending version that is not on offer with that choice is no longer pending.
 
         :param domain: The domain of the provider.
         :param enabled: Whether it gets pre-releases.
@@ -252,10 +252,9 @@ class VersionChanger:
         """
         installed = replace(self._store.state.installed[domain], prereleases=enabled)
         await self._store.save_installed(domain, installed)
-        entry = self._gate.own_entry(domain)
-        latest = entry.latest if entry is not None else None
-        if not enabled and installed.pending_version not in (None, latest):
-            # the next start would make a pre-release live that is no longer wanted
+        decision = self._gate.evaluate(domain, installed, self._folder_hashes.get(domain))
+        if installed.pending_version not in (None, decision.version):
+            # the next start would make a version live that is no longer wanted
             await self._discard_staged(domain)
 
     def targets(self, *, include_updates: bool, retry_failed: bool = False) -> dict[str, str]:

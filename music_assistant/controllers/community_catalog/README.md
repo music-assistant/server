@@ -75,7 +75,7 @@ The index can name a pre-release of a provider next to its latest version. The r
 
 The admin chooses per installed provider whether it gets pre-releases, off by default. The version on offer is then the first of the pre-release and the latest version that is listed, not blocked and not one the server went back from; without pre-releases it is only the latest version. That version is updated to as described above, whichever of the two it is. A pre-release that failed is recorded apart from a latest version that failed, so when both did, neither is tried again by itself. When a newer pre-release fails on a server that runs a pre-release, the latest version is an older one: it is not on offer then, and the running pre-release stays. The list always names the pre-release the catalog has, so the app can offer the choice.
 
-Switched off while a pre-release is installed, the latest version is on offer, a step back the admin takes by updating that provider and automatic updates take by themselves. The pre-release keeps loading while the index lists it. A pending version other than the latest one is dropped, so a restart does not install a pre-release that is no longer wanted. Removing the provider forgets the choice.
+Switched off while a pre-release is installed, the latest version is on offer, a step back the admin takes by updating that provider and automatic updates take by themselves. The pre-release keeps loading while the index lists it. Switched off or on, a pending version that is then not on offer is dropped, so a restart does not install one that is no longer wanted. Removing the provider forgets the choice.
 
 ## Going Back
 
