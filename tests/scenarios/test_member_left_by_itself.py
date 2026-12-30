@@ -852,16 +852,18 @@ async def test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins(
     await _stop(scenario, group_id)
 
 
-async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads(
-    scenario: Scenario,
+@pytest.mark.parametrize("dynamic", [True, False])
+async def test_a_member_taken_out_at_the_device_stays_out_when_another_member_leads(
+    scenario: Scenario, dynamic: bool
 ) -> None:
     """
-    A fixed group that follows another member once its leader left leaves out the member that left.
+    A group that follows another member once its leader left leaves out the member that left.
 
     Right after Office is taken out in the vendor's app, Kitchen leaves the group by itself as
     well, and Den holds the session.
     """
-    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=False)
+    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=dynamic)
+    office_id, den_id = _player_id(scenario, office), _player_id(scenario, den)
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
     await scenario.report(office, playback_state=PlaybackState.IDLE, current_media=None)
     group = scenario.mass.players.get_player(group_id)
@@ -878,8 +880,14 @@ async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member
     await scenario.idle()
 
     assert ("set_members", ["sonos_office"], None) not in den.commands
-    assert _state(scenario, _player_id(scenario, office)).synced_to is None
-    assert _state(scenario, _player_id(scenario, den)).synced_to is None
+    assert _state(scenario, office_id).synced_to is None
+    assert _state(scenario, den_id).synced_to is None
+    if dynamic:
+        # it is no member any more, so a new play leaves it out as well
+        await _stop(scenario, group_id)
+        await scenario.play(group_id)
+        await scenario.idle()
+        assert _state(scenario, group_id).group_members == [den_id]
     await _stop(scenario, group_id)
 
 

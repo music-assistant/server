@@ -2440,29 +2440,25 @@ class SyncGroupPlayer(PlayerProtocol):
         }
         if left:
             self._left_members |= left
-            self._schedule_drop_left_members(leader)
+            self._schedule_drop_left_members()
 
-    def _schedule_drop_left_members(self, leader: Player) -> None:
+    def _schedule_drop_left_members(self) -> None:
         """Debounce judging the members that left the sync leader."""
         self.mass.call_later(
             REFORM_DEBOUNCE_SECONDS,
             self._drop_left_members,
-            leader,
             task_id=f"sync_group_drop_left_{self.protocol_id}",
         )
 
-    def _drop_left_members(self, leader: Player) -> None:
+    def _drop_left_members(self) -> None:
         """Judge the noted members that are still out of the leader's group and do not rejoin it."""
-        if self.is_dynamic and self.sync_leader is not leader:
-            self._left_members.clear()
-            return
-        # a group with fixed members judges them by the leader it has by now
-        if (current_leader := self.sync_leader) is None:
+        # by the leader the group has by now
+        if (leader := self.sync_leader) is None:
             return
         group_id = self._group_player.player_id
         if self.mass.players.is_player_locked(group_id):
             # a command works on the group: judge them once it is done
-            self._schedule_drop_left_members(current_leader)
+            self._schedule_drop_left_members()
             return
         session = self._active_session_protocol()
         domain = session.provider.domain if session else None
@@ -2471,8 +2467,8 @@ class SyncGroupPlayer(PlayerProtocol):
         for member_id, protocol in left.items():
             if (
                 member_id not in self._attr_group_members
-                or member_id == current_leader.player_id
-                or member_id in current_leader.group_members
+                or member_id == leader.player_id
+                or member_id in leader.group_members
             ):
                 continue
             member = self.mass.players.get_player(member_id)
@@ -2483,10 +2479,10 @@ class SyncGroupPlayer(PlayerProtocol):
             ):
                 # a member that dropped off the network stays in the group until it is back
                 continue
-            if member.synced_to == current_leader.player_id:
+            if member.synced_to == leader.player_id:
                 # it did not say itself that it left, as a speaker that restarted: judge it later
                 self._left_members[member_id] = protocol
-                self._schedule_drop_left_members(current_leader)
+                self._schedule_drop_left_members()
                 continue
             target = self._resolve_session_target(member, domain)
             if target and target.rejoins_group(group_id):

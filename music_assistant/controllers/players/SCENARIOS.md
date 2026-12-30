@@ -2086,11 +2086,12 @@ no member of Downstairs any more, and Downstairs keeps playing.
 Downstairs is a dynamic sync group of Kitchen, Office and Den, and plays with Kitchen leading. A
 member leaves Kitchen outside Music Assistant: Den, a soundbar, switches to its TV input, or Office
 is taken out of Kitchen's group in the vendor's app, or leaves it by itself as a Sendspin speaker
-does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more. Playing
-Downstairs again leaves it where it is, and Den keeps playing its TV. Once the other members are
-ungrouped, Kitchen last, Downstairs ends without it; it does not lead the group, and ungrouping
-it then changes nothing on it. The user adds it to Downstairs to bring it back. All of this holds
-as well when Office follows Kitchen natively while Kitchen plays over AirPlay for another member.
+does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more, also when
+Kitchen is taken out right after it and another member leads by then. Playing Downstairs again
+leaves it where it is, and Den keeps playing its TV. Once the other members are ungrouped, Kitchen
+last, Downstairs ends without it; it does not lead the group, and ungrouping it then changes
+nothing on it. The user adds it to Downstairs to bring it back. All of this holds as well when
+Office follows Kitchen natively while Kitchen plays over AirPlay for another member.
 
 - End-to-end: **possible with** a speaker the lab can take out of its group outside Music
   Assistant.
@@ -2099,6 +2100,7 @@ as well when Office follows Kitchen natively while Kitchen plays over AirPlay fo
   - `test_member_left_by_itself.py::test_a_group_whose_other_members_are_ungrouped_ends_without_the_soundbar`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_is_not_taken_back_on_a_new_play`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_does_not_lead_once_the_leader_leaves`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_stays_out_when_another_member_leads`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_joins_again_once_the_user_adds_it`
   - `tests/providers/airplay/test_group_native_followers.py::test_a_follower_that_is_taken_out_at_the_device_stays_out`
 
@@ -2182,7 +2184,7 @@ joins the playing group once it is back.
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_its_queue_plays_on_after_idle`
   - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_once_it_is_back_on_the_network`
   - `test_member_left_by_itself.py::test_a_soundbar_of_a_fixed_group_whose_tv_turns_off_stays_out_while_the_group_plays`
-  - `test_member_left_by_itself.py::test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_stays_out_when_another_member_leads`
   - `test_member_left_by_itself.py::test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_back_once_back`
   - `test_member_left_by_itself.py::test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins`
   - `test_member_left_by_itself.py::test_the_leader_that_leaves_a_fixed_group_by_itself_stays_out_until_it_plays_again`
