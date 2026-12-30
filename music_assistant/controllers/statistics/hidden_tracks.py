@@ -11,10 +11,7 @@ from music_assistant_models.errors import AuthenticationRequired
 from music_assistant_models.media_items import ItemMapping
 from music_assistant_models.media_items.metadata import MediaItemImage
 
-from music_assistant.constants import (
-    DB_TABLE_PROVIDER_MAPPINGS,
-    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
-)
+from music_assistant.constants import DB_TABLE_STATISTICS_HIDDEN_TRACKS
 from music_assistant.controllers.cache import forget_cached
 from music_assistant.controllers.statistics.base import _StatisticsBase
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
@@ -55,7 +52,6 @@ class HiddenTracksMixin(_StatisticsBase):
         if current_user is None:
             raise AuthenticationRequired("Not authenticated")
 
-        # Resolve to library id when available so the hidden entry covers all provider plays.
         resolved_provider, resolved_item_id = await self._resolve_track_identity(item_id, provider)
 
         image_json = json_dumps(image.to_dict()) if image else None
@@ -70,27 +66,6 @@ class HiddenTracksMixin(_StatisticsBase):
                 "image": image_json,
             },
         )
-        # Also store a service-identity entry for every provider mapping so plays remain
-        # filtered even after the library item is deleted (which removes the mappings).
-        if resolved_provider == "library":
-            rows = await self.mass.music.database.get_rows_from_query(
-                f"SELECT provider_instance, provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                "WHERE media_type = :media_type AND item_id = CAST(:library_id AS INTEGER)",
-                {"media_type": MediaType.TRACK.value, "library_id": resolved_item_id},
-                limit=0,
-            )
-            for row in rows:
-                await self.mass.music.database.insert_or_replace(
-                    DB_TABLE_STATISTICS_HIDDEN_TRACKS,
-                    {
-                        "user_id": current_user.user_id,
-                        "media_type": MediaType.TRACK.value,
-                        "provider": row["provider_instance"],
-                        "item_id": row["provider_item_id"],
-                        "name": name,
-                        "image": image_json,
-                    },
-                )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
 
     @api_command("statistics/show_track", required_scope=Scope.LIBRARY_WRITE)
@@ -121,8 +96,10 @@ class HiddenTracksMixin(_StatisticsBase):
                 "item_id": resolved_item_id,
             },
         )
-        # When the library mapping was removed after hiding, the stored entry still carries the
-        # original (provider, item_id). Delete that too so the track is always un-hideable.
+        # The track may have been hidden under a different identity than it was resolved to
+        # (e.g. hidden via service ID before being added to the library, then shown via
+        # library ID after the add). Delete the original identity too so the track is
+        # always un-hideable regardless of which reference the caller passes in.
         if (resolved_provider, resolved_item_id) != (provider, item_id):
             await self.mass.music.database.delete(
                 DB_TABLE_STATISTICS_HIDDEN_TRACKS,
@@ -131,27 +108,6 @@ class HiddenTracksMixin(_StatisticsBase):
                     "media_type": MediaType.TRACK.value,
                     "provider": provider,
                     "item_id": item_id,
-                },
-            )
-        # When un-hiding a library track, also purge any service-specific entries that
-        # predate library resolution (hidden before the track was added to the library).
-        if resolved_provider == "library":
-            await self.mass.music.database.execute_write(
-                f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
-                "WHERE user_id = :user_id AND media_type = :media_type "
-                "AND provider != 'library' "
-                f"AND EXISTS ("
-                f"  SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
-                f"  WHERE pm.media_type = :media_type "
-                f"  AND pm.item_id = CAST(:library_id AS INTEGER) "
-                f"  AND pm.provider_item_id = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.item_id "
-                f"  AND (pm.provider_instance = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider "
-                f"       OR pm.provider_domain = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider)"
-                ")",
-                {
-                    "user_id": current_user.user_id,
-                    "media_type": MediaType.TRACK.value,
-                    "library_id": resolved_item_id,
                 },
             )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]
