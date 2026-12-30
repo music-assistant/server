@@ -692,19 +692,17 @@ class MetaDataController(
         return f"{METADATA_LOOKUP_TASK_ID_PREFIX}_{uuid5(NAMESPACE_URL, uri).hex}"
 
     async def _scan_missing_metadata(self) -> None:
-        """Collect the metadata of a batch of artists and albums that never had theirs collected."""
-        update_current_task_progress_text("Searching for artists and albums with missing metadata")
+        """Collect the metadata of a batch of artists and albums without images, never refreshed."""
+        update_current_task_progress_text("Searching for artists and albums without images")
         artists = await self._get_scan_batch(
-            self.mass.music.artists,
-            DB_TABLE_ARTISTS,
-            _missing_metadata_query(DB_TABLE_ARTISTS, description=True),
+            self.mass.music.artists, DB_TABLE_ARTISTS, _missing_images_query(DB_TABLE_ARTISTS)
         )
         albums = await self._get_scan_batch(
-            self.mass.music.albums, DB_TABLE_ALBUMS, _missing_metadata_query(DB_TABLE_ALBUMS)
+            self.mass.music.albums, DB_TABLE_ALBUMS, _missing_images_query(DB_TABLE_ALBUMS)
         )
         items: list[Artist | Album] = [*artists, *albums]
         if not items:
-            update_current_task_progress_text("No artists or albums with missing metadata found")
+            update_current_task_progress_text("No artists or albums without images found")
             return
         skipped = 0
         for index, item in enumerate(items, 1):
@@ -1177,19 +1175,15 @@ class MetaDataController(
         return bool(lrc_lyrics), (lyrics, lrc_lyrics)
 
 
-def _missing_metadata_query(table: str, *, description: bool = False) -> str:
+def _missing_images_query(table: str) -> str:
     """
-    Return a query part selecting never-refreshed items that lack images (or a description).
+    Return a query part selecting never-refreshed items without any image.
 
     :param table: The library table to select from.
-    :param description: Whether a missing description also selects the item.
     """
     images = f"json_extract({table}.metadata,'$.images')"
-    missing = [f"({images} ISNULL OR {images} = '[]')"]
-    if description:
-        missing.append(f"json_extract({table}.metadata,'$.description') ISNULL")
     never_refreshed = f"json_extract({table}.metadata,'$.last_refresh') ISNULL"
-    return f"({' OR '.join(missing)}) AND {never_refreshed}"
+    return f"({images} ISNULL OR {images} = '[]') AND {never_refreshed}"
 
 
 def _musicbrainz_lookup_marker(table: str) -> str:

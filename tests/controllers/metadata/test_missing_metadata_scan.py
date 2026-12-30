@@ -79,7 +79,7 @@ async def test_scan_refreshes_albums_without_artwork_that_were_never_refreshed(
 
 
 async def test_scan_still_refreshes_artists_without_metadata(mass: MusicAssistant) -> None:
-    """An artist without images or a description goes through the artist refresh."""
+    """An artist without images goes through the artist refresh."""
     artist = await mass.music.artists.add_item_to_library(
         Artist(item_id="0", provider="library", name="Radiohead", provider_mappings=_mapping("rh"))
     )
@@ -156,3 +156,27 @@ async def test_scan_skips_artists_and_albums_outside_the_library(mass: MusicAssi
 
     assert [call.args[0].item_id for call in update_album.await_args_list] == [album.item_id]
     assert [call.args[0].item_id for call in update_artist.await_args_list] == [artist.item_id]
+
+
+async def test_scan_leaves_an_artist_with_an_image_but_no_description_alone(
+    mass: MusicAssistant,
+) -> None:
+    """The scan only fills in missing images, a missing description waits for the item's refresh."""
+    await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Radiohead",
+            provider_mappings=_mapping("rh"),
+            metadata=MediaItemMetadata(
+                images=UniqueList(
+                    [MediaItemImage(type=ImageType.THUMB, path="http://img/rh", provider="qobuz_1")]
+                )
+            ),
+        )
+    )
+
+    with patch.object(mass.metadata, "_update_artist_metadata", AsyncMock()) as update_artist:
+        await mass.metadata._scan_missing_metadata()
+
+    update_artist.assert_not_awaited()
