@@ -1554,6 +1554,63 @@ async def test_a_sign_in_started_on_the_sign_in_page_leads_back_there_when_it_fa
     assert _get_sign_in_page_return_url(page) == return_url
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["signed_in", "refused"])
+@pytest.mark.parametrize(
+    "return_url", [TRUSTED_RETURN_URL, EXTERNAL_RETURN_URL], ids=["trusted", "asked_about"]
+)
+async def test_a_client_with_a_challenge_on_the_sign_in_page_gets_the_outcome(
+    idp: IdentityAuthProvider, return_url: str, fails: bool
+) -> None:
+    """
+    The code or the reason goes to the client, by the rules of auth/authorization_url.
+
+    :param return_url: The URL the client that opened the sign-in page returns to.
+    :param fails: Whether the identity provider refuses the sign-in.
+    """
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user(username="alice")
+    idp.identity = _identity("sub-1")
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    query = urlencode(
+        {
+            "provider_id": "idp",
+            "return_url": return_url,
+            "code_challenge": pkce_challenge(CLIENT_VERIFIER),
+            "code_challenge_method": "S256",
+        }
+    )
+    request = make_mocked_request("GET", f"/auth/authorize?{query}", app=web.Application())
+    started = await idp.mass.webserver._handle_auth_authorize(request)
+    authorization_url = json.loads(started.text or "")["authorization_url"]
+    (state,) = parse_qs(urlsplit(authorization_url).query)["state"]
+
+    with patch.object(auth, "create_token", AsyncMock(return_value="token")) as create_token:
+        response = await _callback(idp, state, "error=access_denied" if fails else "code=idp_code")
+
+    create_token.assert_not_awaited()
+    page = response.text or ""
+    if fails and return_url == EXTERNAL_RETURN_URL:
+        assert response.status == 400
+        assert "Back to https://other.example.com:8443<" in page
+        assert _get_links(page) == [EXTERNAL_RETURN_URL]
+        return
+    if return_url == TRUSTED_RETURN_URL:
+        assert response.status == 302
+        location = response.headers["Location"]
+    else:
+        assert response.status == 200
+        assert 'id="consentCard"' in page
+        location = _get_links(page)[0]
+    returned = parse_qs(urlsplit(location).query)
+    assert returned["state"] == [state]
+    if fails:
+        assert "error" in returned
+        assert "code" not in returned
+    else:
+        redeemed = await auth.redeem_sign_in_code(state, returned["code"][0], CLIENT_VERIFIER)
+        assert redeemed.user_id == user.user_id
+
+
 @pytest.mark.parametrize("with_challenge", [True, False], ids=["one_time_code", "token"])
 @pytest.mark.parametrize(
     ("return_url", "has_hint"),

@@ -261,6 +261,15 @@ the `return_url` along with the credentials. Once these are verified, the addres
   A page that can ask this is never shown in a frame
 - **Invalid**: the login is refused (HTTP 400) and no token is made
 
+A client that adds a PKCE `code_challenge` with `code_challenge_method=S256` to the address of the
+page gets a [one-time code](#login-flow-redirect-sign-in-with-a-one-time-code) at its `return_url`
+instead of a token, whichever sign-in method the user picks. The page passes both on to
+`/auth/login` and `/auth/authorize`, which refuse any other challenge and one without a
+`return_url` (HTTP 400). The rules above decide about the address in the same way, but `redirect_to`
+then holds the code and the `state` of the sign-in, and the answer holds no `token` or `user`. While
+the server has no user yet, `/login` leads to the setup without the `return_url` of such a client,
+as the setup hands back a token.
+
 Without a `return_url` no client waits for the sign-in, so `/login` sends the browser on to the web
 app with its query kept: the web app has its own sign-in page and reads a join code itself.
 
@@ -309,9 +318,9 @@ app with its query kept: the web app has its own sign-in page and reads a join c
    from the `code` parameter
 8. **Failure**: The callback answers with [error.html](../../helpers/resources/error.html), which
    gives the reason and a way back: to the sign-in page (`/login`) with the same `return_url` when
-   the sign-in was started there (its `return_url` is then the callback of a client), else to the
-   `return_url`, or to the start page of the server when the sign-in is not known (any more) or
-   has no valid `return_url`
+   the sign-in was started there without a `code_challenge` (its `return_url` is then the callback
+   of a client), else to the `return_url`, or to the start page of the server when the sign-in is
+   not known (any more) or has no valid `return_url`
 
 ### Login Flow (redirect sign-in with a one-time code)
 
@@ -323,7 +332,10 @@ identity provider.
 
 1. **Start**: The client calls `auth/authorization_url` with a `return_url`, a `code_challenge` and
    `code_challenge_method: "S256"`, and keeps the `state` of the answer with its code verifier. The
-   return URL is required, as that is where the code goes
+   return URL is required, as that is where the code goes. A client can also open the
+   [sign-in page of the server](#login-flow-standard) with the same `return_url` and challenge; it
+   learns the `state` when the browser returns. With a password there is no callback: the server
+   verified the user itself, so the code holds that user
 2. **Callback**: `/auth/callback` lets the provider verify who signed in and keeps that identity
    with the sign-in under a one-time code (`AuthorizationCodeStore`). No user is looked up, created
    or linked and no token is made. The browser goes to the `return_url` with `code` and `state`
@@ -343,7 +355,8 @@ identity provider.
    is not throttled uses the code up. An unknown or expired code, another state and a wrong
    verifier all fail with `sign_in_expired`. The provider then resolves the user of the identity,
    so an account is found, linked or created only for the client that started the sign-in. The
-   answer and the throttling are those of the remote app below
+   answer and the throttling are those of the remote app below. Code inside the server that started
+   the sign-in calls `redeem_sign_in_code` instead, which returns the user and makes no token
 
 The server adds its parameters to the query of the `return_url` as it was given, so a client
 keeps `code`, `state` and `error` out of it. A client that sends no challenge gets the token as

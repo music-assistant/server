@@ -308,6 +308,20 @@ class AuthorizationCodeStore:
             del self._codes[code]
 
 
+def is_valid_code_challenge(code_challenge: Any, code_challenge_method: Any) -> bool:
+    """
+    Return whether a client sent a PKCE code challenge that a sign-in can be started with.
+
+    :param code_challenge: The code challenge as the client sent it.
+    :param code_challenge_method: The method of the code challenge, only "S256" is supported.
+    """
+    return (
+        code_challenge_method == "S256"
+        and isinstance(code_challenge, str)
+        and PKCE_CHALLENGE_RE.fullmatch(code_challenge) is not None
+    )
+
+
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
     """
     Return whether a code verifier matches a PKCE S256 code challenge.
