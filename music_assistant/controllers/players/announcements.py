@@ -214,7 +214,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # requested.
             async with (
                 self._announcement_locks(player),
-                self.get_group_and_player_lock(player.player_id),
+                self._announcement_playback_locks(player),
             ):
                 if announce_data is None:
                     announce_data = await build_announce_data()
@@ -427,8 +427,8 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 else:
                     return True
             # use fallback/default implementation. The other group or leader that its members
-            # play with is held as well, so a stop of that one during the clip comes after its
-            # music plays again, and is not undone by it
+            # play with, or a player that plays through one of them, is held as well, so a stop of
+            # that one during the clip comes after its music plays again, and is not undone by it
             async with (
                 self.get_playback_locks(player.player_id, *owner_ids)
                 if (owner_ids := self._other_owner_ids(player))
@@ -1113,14 +1113,43 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 )
             yield
 
+    @asynccontextmanager
+    async def _announcement_playback_locks(self, player: Player) -> AsyncIterator[None]:
+        """
+        Hold the playback locks for an announcement that does not play in place.
+
+        Those are the locks of the player and of the group holding it, and that of another player
+        that plays through it. The queue of that one resumes after the clip, so a stop of it comes
+        after its music plays again, and is not undone by it.
+
+        :param player: The player the announcement is played on.
+        """
+        async with self.get_group_and_player_lock(player.player_id):
+            queue_player = self._get_queue_player(player)
+            if queue_player in (None, player, self.get_playback_owner(player)):
+                yield
+                return
+        # let go of the player first: a command on the other one holds its own lock and may wait
+        # for that of the player
+        async with self.get_playback_locks(player.player_id, queue_player.player_id):
+            yield
+
+    def _get_queue_player(self, player: Player) -> Player | None:
+        """Return the player whose queue a player plays, None when it plays no queue."""
+        if (queue := self.get_active_queue(player)) is None:
+            return None
+        return self.get_player(self.mass.player_queues.player_id_for(queue.queue_id))
+
     def _other_owner_ids(self, player: Player) -> set[str]:
         """
-        Return the players outside a group that own what its members play.
+        Return the players outside a group that own what its members play, or play through them.
 
         :param player: The group player or sync leader; a player without members has none.
         """
         members = list(self.iter_group_members(player))
-        return {self.get_playback_owner(member).player_id for member in members} - {
+        owners = [self.get_playback_owner(member) for member in members]
+        queue_players = [x for member in members if (x := self._get_queue_player(member))]
+        return {x.player_id for x in (*owners, *queue_players)} - {
             player.player_id,
             *(member.player_id for member in members),
         }

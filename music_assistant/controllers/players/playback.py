@@ -30,6 +30,7 @@ from music_assistant_models.errors import (
     MusicAssistantError,
     PlayerCommandFailed,
     PlayerUnavailableError,
+    ResourceBusyError,
     UnsupportedFeaturedException,
 )
 from music_assistant_models.media_items import Track
@@ -83,14 +84,14 @@ class PlaybackMixin(_PlayerControllerBase):
 
         :param player_id: player_id of the player to handle the command.
         """
-        async with contextlib.AsyncExitStack() as stack:
+        async with contextlib.AsyncExitStack() as stack, contextlib.AsyncExitStack() as locks:
             if active_queue := self.get_active_queue(self._get_player_with_redirect(player_id)):
                 # a step (next, previous) that still starts its item ends here: the stop does not
                 # wait for that item to play
                 stack.enter_context(
                     self.mass.player_queues._in_place_of_step(active_queue.queue_id)
                 )
-            await stack.enter_async_context(
+            await locks.enter_async_context(
                 self._playback_owner_locks(player_id, hold_player=False)
             )
             player = self._get_player_with_redirect(player_id)
@@ -98,6 +99,10 @@ class PlaybackMixin(_PlayerControllerBase):
             self.check_player_access(self.get_playback_owner(player).player_id)
             # Redirect to queue controller if it is active
             if active_queue := self.get_active_queue(player):
+                if active_queue.queue_id != self.mass.player_queues.queue_id_for(player.player_id):
+                    # the queue of a player that plays through this one: a command on that one
+                    # holds its lock while it waits for that of this player
+                    await locks.aclose()
                 await self.mass.player_queues.stop(active_queue.queue_id)
                 return
             session = self.audio_sources.get(player.player_id)
@@ -602,6 +607,61 @@ class PlaybackMixin(_PlayerControllerBase):
         # Note: No group redirect needed here as enqueue doesn't use _get_player_with_redirect
         # Delegate to internal handler for actual implementation
         await self._handle_enqueue_next_media(player_id, media)
+
+    # pause_media and stop_media take no lock: the command on the provider's own player holds
+    # the lock of that player, which a command on this player waits for once it holds its own
+
+    @handle_player_command(switched_off=SwitchedOffAction.CANCEL_POWER_ON)
+    async def pause_media(self, player_id: str) -> None:
+        """
+        Pause what plays on the player itself, whatever queue it plays.
+
+        For a provider whose own player plays through this one, to pass on the pause of that
+        player. Use it instead of cmd_pause, which pauses the queue that plays: that is the
+        queue of the provider's own player, so the command would come back to the provider.
+
+        A player that can not pause what it plays is stopped. Nothing happens while the player
+        is switched off, or plays along with a group or sync leader, as its playback belongs to
+        that.
+
+        :param player_id: player_id of the player to pause.
+        :raises PlayerUnavailableError: if the player is not available.
+        :raises ResourceBusyError: if the player makes an announcement, after which it plays on.
+        :raises PlayerCommandFailed: if the source that plays can not be paused, or the pause
+            fails on the player.
+        """
+        player = self._get_reachable_player(player_id)
+        if self.get_playback_owner(player) is not player:
+            return
+        if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
+            msg = f"Player {player.name} makes an announcement"
+            raise ResourceBusyError(
+                msg,
+                translation_key="player_busy",
+                translation_owner=self.translation_owner,
+                translation_args=[player.name],
+            )
+        await self._handle_cmd_pause(player_id)
+
+    @handle_player_command(switched_off=SwitchedOffAction.CANCEL_POWER_ON)
+    async def stop_media(self, player_id: str) -> None:
+        """
+        Stop what plays on the player itself, whatever queue it plays.
+
+        For a provider whose own player plays through this one, to pass on the stop of that
+        player. Use it instead of cmd_stop, which stops the queue that plays: that is the queue
+        of the provider's own player, so the command would come back to the provider.
+
+        Nothing happens while the player is switched off, or plays along with a group or sync
+        leader, as its playback belongs to that.
+
+        :param player_id: player_id of the player to stop.
+        :raises PlayerUnavailableError: if the player is not available.
+        :raises PlayerCommandFailed: if the stop fails on the player.
+        """
+        player = self._get_reachable_player(player_id)
+        if self.get_playback_owner(player) is player:
+            await self._stop_player_or_its_queue(player)
 
     @api_command("players/currently_playing_track", required_scope=Scope.LIBRARY_READ)
     async def get_currently_playing_track(

@@ -1165,10 +1165,13 @@ A command holds the lock of the player it works on, and of no player it only pas
   alone. When the player has lost that route by the time the audio is ready, the announcement lets
   go of that lock first and then takes the group's and the player's as above.
 - An announcement that a group plays as media holds, besides the lock of that group, the lock of each
-  other group or sync leader that its members play with (`get_playback_locks`), from before the clip
-  until all of them play again, so a stop of one of those is not undone by the announcement. The lock
-  of a member that plays something of its own is taken under these, while it is stopped and while it
-  is restored.
+  other group or sync leader that its members play with, and of each other player that plays through
+  one of them (`get_playback_locks`), from before the clip until all of them play again, so a stop of
+  one of those is not undone by the announcement. The lock of a member that plays something of its own
+  is taken under these, while it is stopped and while it is restored.
+- An announcement that does not play in place, on a player that another player plays through (it plays
+  the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
+  resumes after the clip, and a stop of that other player comes after it.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
@@ -1177,6 +1180,11 @@ A command holds the lock of the player it works on, and of no player it only pas
   the next item (also the queue's own hand-over of its next item), the end of a fake pause, the
   stop of the queue of a player switched off from outside, and a source that its provider gives
   up (`deselect_source`).
+- The pause and the stop that a provider passes on to the player its own player plays through
+  (`pause_media`, `stop_media`) take no lock, like the stop a universal group gives its members.
+- A stop of a player that another one plays through is one of the queue of that other one. It lets go
+  of the player's lock before it waits for that of the other one, as a command on the other one, such
+  as a play, holds its own lock while it waits for the player's.
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player
@@ -1337,6 +1345,13 @@ example.
    The controller ends the call after `POWER_RESTORE_TIMEOUT`, so leave a retry behind for a
    device that is not up yet. Either call can overlap a detach: after an `await`, check that the
    protocol is still attached before going on. The Sonos and Chromecast protocols do this.
+11. A protocol whose player plays through another player, such as a room behind an amplifier, passes
+   a pause and a stop on with `mass.players.pause_media()` and `mass.players.stop_media()`.
+   `cmd_pause` and `cmd_stop` go to the queue that plays on that other player, which is the queue
+   of the protocol's own player, so they would come back to the protocol. `pause_media()` fails as
+   busy during an announcement on the other player: let the error through, so the queue goes on.
+   Make both calls inside `system_auth_context()` (see the webserver README), as the user of the
+   protocol's own player may have no access to the other player.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them
