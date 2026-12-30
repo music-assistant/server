@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Final, NamedTuple, NoReturn
 
-from music_assistant_models.enums import ChannelLayout, ContentType
+from music_assistant_models.enums import ChannelLayout, ContentType, SpatialFormat
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import set_global_cache_values
 
@@ -46,6 +46,11 @@ DEFAULT_MP3_BIT_RATE: Final[int] = 320
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
 # Maximum seconds the music waits for the next audio of a live overlay.
 LIVE_OVERLAY_TIMEOUT: Final[int] = 5
+# The profiles of a codec, by their ffmpeg name, that carry spatial audio on top of the channels
+_SPATIAL_PROFILES: Final[dict[str, SpatialFormat]] = {
+    "Dolby Digital Plus + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+    "Dolby TrueHD + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+}
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 # Options whose value can hold a secret, with the placeholder logged in its place
@@ -645,6 +650,15 @@ async def probe_audio_stream(
         LOGGER.debug("ffprobe exited with code %s", proc.returncode)
         return None
     return _parse_ffprobe_stream_info(stdout)
+
+
+def spatial_format_from_profile(profile: str | None) -> SpatialFormat | None:
+    """
+    Return the spatial audio an audio stream carries on top of its channels, None for none.
+
+    :param profile: The profile ffprobe reports for the audio stream, None when it reports none.
+    """
+    return _SPATIAL_PROFILES.get(profile) if profile else None
 
 
 def parse_ffmpeg_duration(line: str) -> float | None:

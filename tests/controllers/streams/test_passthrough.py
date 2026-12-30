@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     RepeatMode,
+    SpatialFormat,
     StreamType,
     VolumeNormalizationMode,
 )
@@ -685,6 +686,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert details is not None
     assert details.audio_format.codec_type == ContentType.EAC3
     assert details.audio_format.channels == 6
+    assert details.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert details.volume_normalization_mode == VolumeNormalizationMode.DISABLED
     chain = details.audio_processing
     assert chain is not None
@@ -699,6 +701,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert output.output_format.content_type == ContentType.EAC3
     assert (output.output_format.sample_rate, output.output_format.channels) == (RATE, 6)
     assert output.output_format.bit_rate == BIT_RATE
+    assert output.output_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert output.fidelity.bit_perfect
 
 
