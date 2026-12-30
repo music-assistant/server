@@ -193,6 +193,7 @@ from music_assistant.helpers.util import (
     get_ip_addresses,
     get_publish_ip_candidates,
     get_source_ip_for_target,
+    is_on_local_subnet,
     sanitize_http_header_value,
 )
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
@@ -394,6 +395,26 @@ class StreamsController(CoreController):
         if not target_ip:
             return None
         return await get_source_ip_for_target(target_ip) or None
+
+    async def get_source_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every player-facing network.
+
+        For callers that have no single device to aim at, such as a network search or a
+        multicast sender. There is one address per network, so a device on it is not reached
+        twice, and only one when the user configured a bind IP.
+
+        Returns an empty list when no IPv4 address can be pinned (an IPv6 bind IP), which the
+        caller must read as "let the routing table decide".
+        """
+        if self._bind_ip and self._bind_ip not in WILDCARD_BIND_IPS:
+            return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
+        source_ips: list[str] = []
+        for ip in await get_publish_ip_candidates():
+            # a host can be on one network twice, e.g. over both ethernet and wifi
+            if not any([await is_on_local_subnet(other, ip) for other in source_ips]):
+                source_ips.append(ip)
+        return source_ips
 
     def get_publish_ip(self, target_ip: str) -> str | None:
         """

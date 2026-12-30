@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import ifaddr
 import pytest
 
 from music_assistant.controllers.streams.controller import StreamsController
@@ -92,6 +93,46 @@ class TestGetSourceIp:
         """An operator pin still applies to a caller that serves every player."""
         controller = _streams_controller(bind_ip="192.168.1.5")
         assert await controller.get_source_ip() == "192.168.1.5"
+
+
+class TestGetSourceIps:
+    """get_source_ips returns the addresses that together reach every player-facing network."""
+
+    async def test_one_address_per_network(self) -> None:
+        """A host that is on one network twice reaches it from its best address only."""
+        controller = _streams_controller()
+        adapters = [
+            ifaddr.Adapter("eth0", "eth0", [ifaddr.IP("192.168.1.10", 24, "eth0")]),
+            ifaddr.Adapter("eth1", "eth1", [ifaddr.IP("192.168.20.10", 24, "eth1")]),
+            ifaddr.Adapter("wlan0", "wlan0", [ifaddr.IP("192.168.1.99", 24, "wlan0")]),
+        ]
+        with (
+            patch(
+                "music_assistant.controllers.streams.controller.get_publish_ip_candidates",
+                new=AsyncMock(return_value=("192.168.1.10", "192.168.20.10", "192.168.1.99")),
+            ),
+            patch("music_assistant.helpers.util.ifaddr.get_adapters", return_value=adapters),
+        ):
+            assert await controller.get_source_ips() == ["192.168.1.10", "192.168.20.10"]
+
+    @pytest.mark.parametrize(
+        ("bind_ip", "source_ips"), [("192.168.20.10", ["192.168.20.10"]), ("fd00::5", [])]
+    )
+    async def test_concrete_bind_ip_is_the_only_network(
+        self, bind_ip: str, source_ips: list[str]
+    ) -> None:
+        """
+        An operator pin leaves out every other network, and pins nothing when it is IPv6.
+
+        :param bind_ip: Bind IP the streamserver is bound to.
+        :param source_ips: The addresses to search or send from.
+        """
+        controller = _streams_controller(bind_ip=bind_ip)
+        with patch(
+            "music_assistant.controllers.streams.controller.get_publish_ip_candidates",
+            new=AsyncMock(return_value=("192.168.1.10", "192.168.20.10")),
+        ):
+            assert await controller.get_source_ips() == source_ips
 
 
 class TestGetPublishIp:
