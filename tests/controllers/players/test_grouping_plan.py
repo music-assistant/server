@@ -1007,12 +1007,90 @@ def test_a_switch_that_would_silence_a_member_is_refused() -> None:
     assert refusal.message == (
         "Cannot add Player y to Player l: Player x cannot play over Sendspin provider"
     )
-    # idle, nobody is silenced: the join goes on
+    # idle, the join goes on: x is released from the protocol the group leaves
     world.players["l"] = replace(leader, playback_state=PlaybackState.IDLE)
     rules = _rules(world)
     leader = world.players["l"]
     assert rules.protocol_leg(leader, rules.translate(leader, ("y",), ())) == ProtocolLeg(
-        protocol_id="sendspin_l", add=("sendspin_y",), remove=()
+        protocol_id="sendspin_l",
+        add=("sendspin_y",),
+        remove=(),
+        left=OldProtocol(protocol_id="airplay_l", members=(("airplay_x", "x"),)),
+    )
+
+
+def _grouped_on(world: _World, old: str, new: str, state: PlaybackState) -> None:
+    """Add leader s on ``old`` with k (both protocols) and m (``old`` only), and x on ``new``."""
+    world.protocol("sonos_s", "s", "sonos", role=ProtocolRole.NATIVE)
+    world.protocol(f"{old}_s", "s", old, members=(f"{old}_s", f"{old}_k", f"{old}_m"))
+    world.protocol(f"{new}_s", "s", new)
+    world.player(
+        "s",
+        "sonos_s",
+        f"{old}_s",
+        f"{new}_s",
+        can_group_with=frozenset({"k", "m", "x"}),
+        playback_state=state,
+        active_output=f"{old}_s",
+        group_members=("s", "k", "m"),
+    )
+    world.protocol(f"{old}_k", "k", old)
+    world.protocol(f"{new}_k", "k", new)
+    world.player("k", f"{old}_k", f"{new}_k", synced_to="s", active_output=f"{old}_k")
+    world.protocol(f"{old}_m", "m", old)
+    world.player("m", f"{old}_m", synced_to="s", active_output=f"{old}_m")
+    world.protocol(f"{new}_x", "x", new)
+    world.player("x", f"{new}_x")
+
+
+@pytest.mark.parametrize(("old", "new"), [("airplay", "sendspin"), ("sendspin", "airplay")])
+def test_an_idle_switch_moves_the_members_of_the_old_protocol_along(old: str, new: str) -> None:
+    """
+    A later member that moves an idle group to another protocol takes the earlier ones along.
+
+    k joins the new protocol in the same call; m, without it, drops with a warning. Both are
+    released from the old protocol.
+    """
+    world = _World()
+    _grouped_on(world, old, new, PlaybackState.IDLE)
+    notes: list[GroupStep] = []
+    rules = GroupRules(world.snapshot(), notes.append)
+    leader = world.players["s"]
+    assert rules.protocol_leg(leader, rules.translate(leader, ("x",), ())) == ProtocolLeg(
+        protocol_id=f"{new}_s",
+        add=(f"{new}_x", f"{new}_k"),
+        remove=(),
+        left=OldProtocol(protocol_id=f"{old}_s", members=((f"{old}_k", "k"), (f"{old}_m", "m"))),
+    )
+    assert _notes(notes, logging.WARNING) == [
+        f"Cannot group Player m with Player s: the group plays through the {new} protocol, "
+        "which Player m does not support"
+    ]
+
+
+def test_a_member_the_same_join_removes_does_not_move_along_an_idle_switch() -> None:
+    """A member that leaves in the call that adds x is released from the old protocol only."""
+    world = _World()
+    _grouped_on(world, "airplay", "sendspin", PlaybackState.IDLE)
+    rules = _rules(world)
+    leader = world.players["s"]
+    leg = rules.protocol_leg(leader, rules.translate(leader, ("x",), ("k",)))
+    assert isinstance(leg, ProtocolLeg)
+    assert leg.add == ("sendspin_x",)
+    assert leg.left is not None
+    assert leg.left.members == (("airplay_k", "k"), ("airplay_m", "m"))
+
+
+def test_a_rendering_switch_leaves_the_old_members_to_the_hand_over() -> None:
+    """While the leader renders, the join call adds the newcomer only."""
+    world = _World()
+    _grouped_on(world, "airplay", "sendspin", PLAYING)
+    world.protocol("sendspin_m", "m", "sendspin")
+    world.player("m", "airplay_m", "sendspin_m", synced_to="s", active_output="airplay_m")
+    rules = _rules(world)
+    leader = world.players["s"]
+    assert rules.protocol_leg(leader, rules.translate(leader, ("x",), ())) == ProtocolLeg(
+        protocol_id="sendspin_s", add=("sendspin_x",), remove=()
     )
 
 

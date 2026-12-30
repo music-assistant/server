@@ -2003,6 +2003,17 @@ synced to Lounge and Garage to nothing, and Lounge plays on through its AirPlay 
   plus a player that only has Sendspin.
 - Proven by: `test_grouping.py::test_a_protocol_switch_that_would_silence_a_member_is_refused`
 
+### GROUP-117 · A speaker that moves an idle group to another protocol takes its members along
+
+Lounge plays nothing and is grouped with Study and Den over AirPlay. The user adds Garage, which
+can only follow over Sendspin, so the group moves there. Study has a Sendspin receiver too and
+follows onto it; Den has none and leaves the group, with a warning in the log. Lounge's AirPlay
+group is empty afterwards, and a play starts Lounge, Garage and Study over Sendspin.
+
+- End-to-end: **possible with** the setup of GROUP-11, plus a player with both an AirPlay and a
+  Sendspin receiver.
+- Proven by: `test_grouping.py::test_an_idle_group_that_moves_to_another_protocol_takes_its_members_along`
+
 ### GROUP-12 · An AirPlay speaker lets its own members go before it joins another
 
 Attic leads Porch over AirPlay, where a member plays from its leader's own stream. The user adds
