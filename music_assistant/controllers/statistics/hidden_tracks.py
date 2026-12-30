@@ -118,10 +118,13 @@ class HiddenTracksMixin(_StatisticsBase):
                 f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
                 "WHERE user_id = :user_id AND media_type = :media_type "
                 "AND provider != 'library' "
-                "AND item_id IN ("
-                f"  SELECT provider_item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
-                "   WHERE media_type = :media_type "
-                "   AND item_id = CAST(:library_id AS INTEGER)"
+                f"AND EXISTS ("
+                f"  SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} pm "
+                f"  WHERE pm.media_type = :media_type "
+                f"  AND pm.item_id = CAST(:library_id AS INTEGER) "
+                f"  AND pm.provider_item_id = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.item_id "
+                f"  AND (pm.provider_instance = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider "
+                f"       OR pm.provider_domain = {DB_TABLE_STATISTICS_HIDDEN_TRACKS}.provider)"
                 ")",
                 {
                     "user_id": current_user.user_id,

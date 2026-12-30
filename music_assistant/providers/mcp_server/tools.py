@@ -277,6 +277,8 @@ async def hide_from_statistics(mass: MusicAssistant, uri: str) -> dict[str, Any]
     :param uri: The URI of the track to hide (must be a track).
     """
     item = await mass.music.get_item_by_uri(uri)
+    if item.media_type != MediaType.TRACK:
+        raise ToolError("Only tracks can be hidden from statistics")
     await mass.statistics.hide_track(item.item_id, item.provider, item.name)
     return {"hidden": True, "uri": uri}
 
@@ -286,9 +288,11 @@ async def show_in_statistics(mass: MusicAssistant, uri: str) -> dict[str, Any]:
     """
     Restore a track to the current user's statistics (undo a hide).
 
-    :param uri: The URI of the track to restore.
+    :param uri: The URI of the track to restore (must be a track).
     """
     item = await mass.music.get_item_by_uri(uri)
+    if item.media_type != MediaType.TRACK:
+        raise ToolError("Only tracks can be shown in statistics")
     await mass.statistics.show_track(item.item_id, item.provider)
     return {"hidden": False, "uri": uri}
 

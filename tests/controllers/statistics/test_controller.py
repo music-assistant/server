@@ -2043,40 +2043,47 @@ async def test_hidden_tracks_merge_keeps_target_when_both_were_hidden(
 ) -> None:
     """Merging two library tracks leaves one hidden entry when both were hidden by the same user."""
     user = await mass.webserver.auth.create_user("hidden-merge-both")
-    for item_id in ("10", "20"):
-        await mass.music.database.insert(
-            DB_TABLE_STATISTICS_HIDDEN_TRACKS,
-            {
-                "user_id": user.user_id,
-                "media_type": MediaType.TRACK.value,
-                "provider": "library",
-                "item_id": item_id,
-                "name": f"Track {item_id}",
-                "image": None,
-            },
-        )
 
-    # Reproduce the merge step from base.py for the hidden-tracks table.
-    values = {"target_id": "10", "source_id": "20", "media_type": MediaType.TRACK.value}
-    await mass.music.database.execute_write(
-        f"INSERT OR IGNORE INTO {DB_TABLE_STATISTICS_HIDDEN_TRACKS}"
-        "(user_id, media_type, provider, item_id, name, image, hidden_at) "
-        f"SELECT user_id, media_type, provider, :target_id, name, image, hidden_at "
-        f"FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
-        "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
-        values,
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Merge Artist",
+            provider_mappings={_provider_mapping("merge-artist")},
+        )
     )
-    await mass.music.database.execute_write(
-        f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
-        "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
-        values,
+    track_a = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track A",
+            duration=180,
+            provider_mappings={_provider_mapping("merge-track-a")},
+            artists=UniqueList([artist]),
+        )
     )
+    track_b = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track B",
+            duration=180,
+            provider_mappings={_provider_mapping("merge-track-b")},
+            artists=UniqueList([artist]),
+        )
+    )
+
+    with _as_user(user):
+        await mass.statistics.hide_track(str(track_a.item_id), "library", "Track A")
+        await mass.statistics.hide_track(str(track_b.item_id), "library", "Track B")
+
+    await mass.music.tracks.merge_library_items(track_a.item_id, track_b.item_id)
 
     rows = await mass.music.database.get_rows(
         DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
     )
     assert len(rows) == 1
-    assert rows[0]["item_id"] == "10"
+    assert rows[0]["item_id"] == str(track_a.item_id)
 
 
 async def test_show_track_removes_service_entry_hidden_before_library_add(
@@ -2107,6 +2114,9 @@ async def test_show_track_removes_service_entry_hidden_before_library_add(
             "audio_format": serialize_to_json(AudioFormat().to_dict()),
         },
     )
+    # Play was recorded under the service identity before the track was added to the library.
+    await _insert_provider_track_play(mass, user, "svc-track-99", "test-provider")
+
     # Service-identity entry that was written before the library mapping existed.
     await mass.music.database.insert(
         DB_TABLE_STATISTICS_HIDDEN_TRACKS,
@@ -2121,7 +2131,15 @@ async def test_show_track_removes_service_entry_hidden_before_library_add(
     )
 
     with _as_user(user):
+        # Plays should be excluded while the track is hidden (the library mapping now resolves it).
+        top_while_hidden = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert top_while_hidden == []
+
         await mass.statistics.show_track(str(track_id), "library")
+
+        # After un-hiding, the play is visible again.
+        top_after_show = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert len(top_after_show) == 1
 
     rows = await mass.music.database.get_rows(
         DB_TABLE_STATISTICS_HIDDEN_TRACKS, {"user_id": user.user_id}, limit=0
@@ -2132,18 +2150,58 @@ async def test_show_track_removes_service_entry_hidden_before_library_add(
 async def test_hide_and_show_track_invalidate_seasonal_wrap_cache(
     mass: MusicAssistant,
 ) -> None:
-    """hide_track and show_track both call forget_cached to invalidate the wrap cache."""
+    """Hiding and restoring a track changes an already-generated seasonal wrap."""
     user = await mass.webserver.auth.create_user("hidden-wrap-cache")
 
+    # Need 55+ plays per track so the wrap survives hiding one of them (MIN_WRAP_PLAYS=50).
+    dec_2026 = datetime(2026, 12, 15, 12, 0, 0, tzinfo=UTC).timestamp()
+    for i in range(55):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": "wrap-track-hide",
+                "provider": "test-provider",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": "Wrap Hide Track",
+                "timestamp": dec_2026 + i,
+            },
+        )
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": "wrap-track-keep",
+                "provider": "test-provider",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": "Wrap Keep Track",
+                "timestamp": dec_2026 + 10000 + i,
+            },
+        )
+
+    # Advance time to March 2027 so the December 2026 season is finished.
     with (
         _as_user(user),
         patch(
-            "music_assistant.controllers.statistics.hidden_tracks.forget_cached",
-            new_callable=AsyncMock,
-        ) as mock_forget,
+            "music_assistant.controllers.statistics.wrap.utc",
+            return_value=datetime(2027, 3, 15, 12, 0, 0, tzinfo=UTC),
+        ),
     ):
-        await mass.statistics.hide_track("1", "library", "Track")
-        assert mock_forget.call_count == 1
+        wrap_before = await mass.statistics.get_seasonal_wrap()
+        assert wrap_before is not None
+        track_ids_before = {t.item.item_id for t in wrap_before.top_tracks}
+        assert "wrap-track-hide" in track_ids_before
 
-        await mass.statistics.show_track("1", "library")
-        assert mock_forget.call_count == 2
+        await mass.statistics.hide_track("wrap-track-hide", "test-provider", "Wrap Hide Track")
+
+        wrap_after_hide = await mass.statistics.get_seasonal_wrap()
+        assert wrap_after_hide is not None
+        track_ids_after_hide = {t.item.item_id for t in wrap_after_hide.top_tracks}
+        assert "wrap-track-hide" not in track_ids_after_hide
+
+        await mass.statistics.show_track("wrap-track-hide", "test-provider")
+
+        wrap_after_show = await mass.statistics.get_seasonal_wrap()
+        assert wrap_after_show is not None
+        track_ids_after_show = {t.item.item_id for t in wrap_after_show.top_tracks}
+        assert "wrap-track-hide" in track_ids_after_show
