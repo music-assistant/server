@@ -27,6 +27,7 @@ from .constants import (
     AIRPLAY_AAC_FORMAT,
     AIRPLAY_BUFFER_DEPTH_DEFAULTS,
     AIRPLAY_DISCOVERY_TYPE,
+    AIRPLAY_VOLUME_DB_PER_POINT,
     AirPlayRemoteCommand,
 )
 
@@ -269,6 +270,31 @@ def is_homeview(manufacturer: str, model: str) -> bool:
 def is_samsung(manufacturer: str) -> bool:
     """Check if a device identifies as a Samsung receiver."""
     return manufacturer.lower().startswith("samsung")
+
+
+def level_to_stored_volume(manufacturer: str, level: int) -> float:
+    """
+    Return the value to store for a level of a receiver, on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param level: The level of the receiver, 0 to 100.
+    """
+    if is_samsung(manufacturer):
+        # two decimals, as whole points are too coarse to give every level back
+        return round(100 + samsung_level_to_airplay_volume(level) / AIRPLAY_VOLUME_DB_PER_POINT, 2)
+    return level
+
+
+def stored_volume_to_level(manufacturer: str, stored_volume: float) -> int:
+    """
+    Return the level (0 to 100) of a receiver for a value stored on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param stored_volume: The stored value.
+    """
+    if is_samsung(manufacturer):
+        return airplay_volume_to_samsung_level((stored_volume - 100) * AIRPLAY_VOLUME_DB_PER_POINT)
+    return int(stored_volume)
 
 
 def default_hires_enabled(manufacturer: str, model: str) -> bool:

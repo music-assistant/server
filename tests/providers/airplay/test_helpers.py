@@ -38,10 +38,12 @@ from music_assistant.providers.airplay.helpers import (
     is_homepod,
     is_homeview,
     is_samsung,
+    level_to_stored_volume,
     parse_set_membership,
     probe_receiver_info,
     samsung_level_to_airplay_volume,
     serialize_txt_records,
+    stored_volume_to_level,
     supported_remote_commands,
     supports_airplay2,
     supports_companion_pairing,
@@ -152,6 +154,23 @@ def test_airplay_volume_to_samsung_level_stays_on_the_scale(
 def test_is_samsung(manufacturer: str, expected: bool) -> None:
     """A Samsung receiver is recognised by its manufacturer, in any case."""
     assert is_samsung(manufacturer) is expected
+
+
+@pytest.mark.parametrize("manufacturer", ["Samsung", "Acme"])
+def test_every_level_comes_back_from_the_stored_volume(manufacturer: str) -> None:
+    """A stored level is read back as the same level, also from a scale of its own."""
+    for level in range(101):
+        stored_volume = level_to_stored_volume(manufacturer, level)
+        assert 0 <= stored_volume <= 100
+        assert stored_volume_to_level(manufacturer, stored_volume) == level
+
+
+def test_a_receiver_on_the_even_scale_stores_the_level_itself() -> None:
+    """The stored volume of a receiver without a scale of its own is its whole level."""
+    stored_volume = level_to_stored_volume("Acme", 57)
+
+    assert stored_volume == 57
+    assert isinstance(stored_volume, int)
 
 
 def test_get_decoded_property_matches_case_insensitively() -> None:

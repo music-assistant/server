@@ -112,6 +112,7 @@ from .helpers import (
     is_homepod,
     is_macos_device,
     is_samsung,
+    level_to_stored_volume,
     parse_airplay_features,
     parse_set_membership,
     player_id_to_mac_address,
@@ -1005,7 +1006,7 @@ class AirPlayPlayer(PlayerProtocol):
         self.update_state()
         self._sync_bridge_volume()
         # store last state in playerconfig
-        self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume_level)
+        self._store_volume(volume_level)
 
     async def volume_mute(self, muted: bool) -> None:
         """Handle VOLUME_MUTE command on the player."""
@@ -1244,7 +1245,7 @@ class AirPlayPlayer(PlayerProtocol):
             unmuted or volume != self.volume_level or (time.time() - self.last_command_sent) > 3
         )
         self._attr_volume_level = volume
-        self.mass.config.set_protocol_value(self.protocol_id, CONF_STORED_VOLUME, volume)
+        self._store_volume(volume)
         self.update_state()
         self._sync_bridge_volume()
         if write_back and not self._attr_volume_muted:
@@ -1757,6 +1758,14 @@ class AirPlayPlayer(PlayerProtocol):
             self.stream = None
         self._attr_current_media = None
         self.update_state()
+
+    def _store_volume(self, level: int) -> None:
+        """Store the level the player starts at when it comes back."""
+        self.mass.config.set_protocol_value(
+            self.protocol_id,
+            CONF_STORED_VOLUME,
+            level_to_stored_volume(self.device_info.manufacturer or "", level),
+        )
 
     def _mute_from_device(self) -> None:
         """Take over a mute the device reports."""

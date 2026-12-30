@@ -665,7 +665,7 @@ A WiiM, a Bose SoundTouch or a generic LinkPlay speaker such as an Edifier MS50A
 
 ### Volume Scale
 
-An AirPlay volume is a dB value from -30 to 0. A level of 0 to 100 is spread evenly over it (0.3 dB per point), and level 0 is sent as a mute. A Samsung receiver reads the value as linear amplitude instead, both when it is sent a volume and when it reports one: -24 dB, which is 20 on the even scale, puts it on its level 3. Its levels are therefore converted, so the level in Music Assistant is the one the device itself shows. A level goes out through `volume_command` of the AirPlay player and a report comes in through its `level_from_airplay_volume`.
+An AirPlay volume is a dB value from -30 to 0. A level of 0 to 100 is spread evenly over it (0.3 dB per point), and level 0 is sent as a mute. A Samsung receiver reads the value as linear amplitude instead, both when it is sent a volume and when it reports one: -24 dB, which is 20 on the even scale, puts it on its level 3. Its levels are therefore converted, so the level in Music Assistant is the one the device itself shows. A level goes out through `volume_command` of the AirPlay player and a report comes in through its `level_from_airplay_volume`. The last level of every receiver is stored on the even scale (`stored_volume`), so for a Samsung it is converted when it is stored and when it is read.
 
 ### Smooth Volume Transitions
 

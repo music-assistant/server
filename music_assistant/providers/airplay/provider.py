@@ -78,6 +78,7 @@ from .helpers import (
     is_apple_device,
     is_apple_tv,
     parse_set_membership,
+    stored_volume_to_level,
     supported_remote_commands,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
@@ -708,8 +709,11 @@ class AirPlayProvider(PlayerProvider):
             return
 
         # Get stored volume from playerconfig
-        volume = int(
-            self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME, FALLBACK_VOLUME)
+        stored_volume = self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME)
+        volume = (
+            FALLBACK_VOLUME
+            if stored_volume is None
+            else stored_volume_to_level(manufacturer, cast("float", stored_volume))
         )
 
         # Final check before registration to handle race conditions
