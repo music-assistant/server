@@ -113,6 +113,7 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Flexible membership**: Members can be added/removed at any time
 - **Use case**: Ad-hoc grouping based on current needs
 - **Behavior**: Supports `SET_MEMBERS` feature for runtime changes
+- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. One that plays something of its own by then is added once that ended, and one that is switched off once it is on, as the group does not switch it on for this. When the leader drops off, another member takes over and keeps the lead. When all members drop off the group stops, and has them all again once they are back. The same member leads then, as its device may still hold the others. A group that Fake power control keeps on while it plays nothing holds on to its members the same way. While the group has no leader it lists a member that is away, and one the user takes out then stays out. While it has a leader the member is not listed, so it can only be taken out once it is back
 - **Configuration**: Enable "Dynamic members" option when creating the group
 
 ## Protocol Compatibility
@@ -239,7 +240,7 @@ Leaves Outside Music Assistant). A static group leaves it out until the group fo
 once it stopped playing that input.
 
 A group that forms with the leader of another group's session as a member (or as its own
-leader) takes those players from the other group. A dynamic group that still has players left
+leader) takes those players from the other group. A dynamic group that still has players online
 removes the taken ones and plays on with a new leader, as when a user removes them. Any other
 group goes idle, and stopping it leaves this group be.
 
@@ -322,12 +323,12 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
 A member can leave the sync leader outside Music Assistant: a Sonos speaker that is taken out of the group in the Sonos app or switches to its TV input, a Sendspin speaker that sends `client/leave`, a Cast device that another app takes over.
 
 1. A dynamic group drops the member once its leader has not held it for the debounce. It stays out as a member taken out in Music Assistant does: the next playback and a change of leader leave it out
-2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream or a Squeezelite player that connected again), nor one that dropped off the network: it stays until it is back
+2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream or a Squeezelite player that connected again), nor one that dropped off the network, also when only the protocol it played over did: it stays until it is back. A member that itself still reports to follow the leader is judged later: a Sonos leader lets go of a speaker that restarted before its lost connection is noticed
 3. A static group keeps it as a member, but leaves it out of its playback until the group forms again, as at a play after a stop. Neither the re-add of members that dropped out nor a change of leader takes it back, and neither does a next item the group plays meanwhile, also not one its queue starts while the group waits idle for a moment
 
 ### Removing Members
 
-1. Remove from the internal member list (static members cannot be removed)
+1. Remove from the internal member list (static members cannot be removed). A member that dropped off the network while the group plays or is on stays in it, and is only released by the leader (see Dynamic Groups)
 2. If removing the **sync leader** while playing:
    - If the protocol that carries the session can hand it over (`can_hand_over_session` on the protocol — currently AirPlay, Snapcast and Sendspin, and Sonos while the leader plays an item that is served to it in parts, as a file or an HLS stream with its length), perform a **seamless handoff** at the protocol level: pick a new leader from the live session, then call `set_members(player_ids_to_remove=[old_session_protocol_id])` on the protocol that carries the session and `set_members(player_ids_to_add=[remaining_protocol_ids])` on the new leader's protocol of the same domain. Remaining members keep playing.
      A provider may hand its session to another member than the one picked: Sonos chooses the member that coordinates the group itself. Once the old leader stepped out, the group follows the member whose protocol of the session lists the picked member in its group, and the second call goes to that member. Until then the group keeps reporting what it played: the member that was picked does not report for the session, and it gets the output back that it had.
@@ -339,7 +340,7 @@ A member can leave the sync leader outside Music Assistant: a Sonos speaker that
 
 ### Losing the Sync Leader
 
-A leader whose stream died is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
+A leader whose stream died, or whose AirPlay receiver left the network, is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
 
 1. While the group plays and the protocol can hand the session over, the session is handed over with the same seamless handoff as above, to the members it still feeds once the lost leader is out of it
 2. The lost leader stays in the internal member list, so it is part of the group again once it re-joins and the next time the group forms. It is last in line to lead a dynamic group; a static group goes by its configured order

@@ -2914,6 +2914,10 @@ async def test_ungrouping_a_member_of_a_playing_sync_group_takes_only_that_membe
 
     await scenario.mass.players.cmd_ungroup(den_id)
     await scenario.idle()
+    # the leader reports on, as at a change of volume
+    await scenario.report(kitchen, volume_level=30)
+    await scenario.advance(5)
+    await scenario.idle()
 
     assert _grouping_commands(kitchen)[-1] == ("set_members", None, ["sonos_den"])
     assert den_id not in _state(scenario, group_id).group_members

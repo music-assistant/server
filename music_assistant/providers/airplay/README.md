@@ -584,7 +584,9 @@ times the source plays as it arrives.
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
 stream that never connected leaves its group the same way but lines up no re-join of its own,
-so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A set
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A member of
+a group player that fails its first join of a session does line one up: the group keeps it as a
+member, and a device that is just back on the network can still refuse a connection. A set
 is back only once all of its speakers play in the group's session. A leader hands its group over
 through `players.handle_session_leader_loss`, to another member where it can; a leader whose
 receiver another sender took leaves its group directly. A solo player that played its
@@ -593,6 +595,14 @@ the queue skips that once a command halted or moved it on, or when it restarted 
 already, and a restart that fails leaves the player idle. Neither happens for a stream that ended
 cleanly or was superseded, nor after another sender or source took the receiver over
 (`[STATUS] receiver_closed`, `device-prevent-playback`).
+
+A device that leaves the network loses its re-join, also one that runs: its goodbye only counts once
+it stayed away for a few seconds, which for a device that restarts is about when the first attempt
+starts. A sync group adds it again once it is back. So a member of a group player that is detached
+takes itself out of the group of its leader, under the lock of the group player: to that one it is
+no member that left by itself then. One that leads first hands over what the group plays in the same
+way as above, also when it plays through its Sendspin bridge. A player synced by hand stays with its
+leader instead, as no group player adds it again.
 
 ## DACP (Digital Audio Control Protocol)
 

@@ -1586,7 +1586,16 @@ class AirPlayPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        provider = cast("AirPlayProvider", self.provider)
         self.cancel_group_rejoin()
+        leader = provider.get_player(self.synced_to) if self.synced_to else None
+        if leader and (group_id := self.group_shared_with(leader)):
+            # the group player adds it again once it is back, unless its leader still lists it.
+            # Under the lock of the group, so it is not taken for one that left by itself
+            async with self.mass.players.get_player_lock_if_free(group_id):
+                members = [x for x in leader.group_members if x != self.protocol_id]
+                leader._attr_group_members = members if len(members) > 1 else []
+                leader.update_state()
         if session := self.session:
             # remove this player from the stream session if it is running
             for endpoint in self.session_endpoints:
@@ -1598,14 +1607,33 @@ class AirPlayPlayer(PlayerProtocol):
             and not self.mass.players.wants_protocol(self.protocol_id)
         ):
             # the user disabled the player of a set: its speakers are players of their own again
-            prov = cast("AirPlayProvider", self.provider)
-            self.mass.create_task(prov.release_set_speakers(membership.set_id))
+            self.mass.create_task(provider.release_set_speakers(membership.set_id))
 
     async def on_remove(self) -> None:
         """Handle logic when the protocol is removed for good."""
         await cast("AirPlayProvider", self.provider).bridge_manager.remove_bridge(
             self.protocol_id, permanent=True
         )
+
+    def group_shared_with(self, leader: AirPlayPlayer) -> str | None:
+        """
+        Return the id of the group player that holds both this player and the one it follows.
+
+        :param leader: The player it follows.
+        :return: None for a player that was synced by hand to a member of a group player.
+        """
+        # it can be detached from its player already
+        player_id = self.mass.players.get_player_id_of_protocol(self.protocol_id)
+        if (
+            player_id
+            and leader.player
+            and (group_id := leader.player.active_group)
+            and (group := self.mass.players.get_player(group_id))
+            and (own := group.own_protocol)
+            and own.counts_in(player_id)
+        ):
+            return group_id
+        return None
 
     def rejoins_group(self, group_id: str) -> bool:
         """

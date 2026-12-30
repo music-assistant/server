@@ -461,9 +461,10 @@ class AirPlayProvider(PlayerProvider):
             return
         # handle removed player
         if state_change == ServiceStateChange.Removed:
-            if _player := self.get_protocol(protocol_id):
+            if _player := self.get_player(protocol_id):
                 # the player has become unavailable
                 self.logger.debug("Player offline: %s", _player.display_name)
+                await self._hand_over_group(_player)
                 # Remove the Sendspin bridge first
                 await self._bridge_manager.remove_bridge(protocol_id)
                 await self.mass.players.unregister(protocol_id)
@@ -582,6 +583,37 @@ class AirPlayProvider(PlayerProvider):
             logging.getLogger("pyatv").setLevel(logging.DEBUG)
         else:
             logging.getLogger("pyatv").setLevel(max(self.logger.level + 10, logging.INFO))
+
+    async def _hand_over_group(self, protocol: AirPlayPlayer) -> None:
+        """
+        Let another member lead what a group player plays, when this player led it.
+
+        :param protocol: The protocol of the player, whose device left the network.
+        """
+        players = self.mass.players
+        player = protocol.player
+        if player is None or player.synced_to or not (group_id := player.active_group):
+            return
+        output = player.resolve_output_protocol()
+        # it can play over another protocol of its device, or over a bridge on this one
+        if output is None or protocol.protocol_id not in (
+            output.protocol_id,
+            output.underlying_protocol_id,
+        ):
+            return
+        # never waits: a command that holds one can itself wait for a speaker to show up
+        async with (
+            players.get_player_lock_if_free(group_id) as group_free,
+            players.get_player_lock_if_free(player.player_id) as player_free,
+        ):
+            if not (group_free and player_free):
+                return
+            try:
+                await players.handle_session_leader_loss(player, output)
+            except Exception as err:  # noqa: BLE001 - the device is gone, whatever its group does
+                self.logger.warning(
+                    "Could not hand over the group led by %s: %s", protocol.display_name, err
+                )
 
     async def _setup_player(  # noqa: PLR0915
         self, protocol_id: str, display_name: str, discovery_info: AsyncServiceInfo

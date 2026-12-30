@@ -1739,9 +1739,10 @@ Den. A member that can no longer be reached is let go by its leader the same way
 Office drops off the network while it is a member of a group, and the user takes it out, as the
 group editor does. Office is no longer listed, and nothing is sent to it. When Kitchen leads
 Office and Kitchen's device still lists it, Kitchen's own protocol is asked to let Office go.
-Downstairs, a sync group or a universal group, idle or playing, lists Kitchen and Den from then
-on. When Downstairs has a fixed member list, the removal of Office is refused with the same error
-as that of Den, which is online.
+Downstairs, a sync group or a universal group, lists Kitchen and Den from then on. One that plays
+stopped listing Office when that dropped off, so there is nothing to take out, and it has Office
+again once that is back (GROUP-110, GROUP-115). When Downstairs has a fixed member list, the
+removal of Office is refused with the same error as that of Den, which is online.
 
 - End-to-end: **yes**. A universal group of two Squeezelite players: stop the container of one,
   then remove it from the group.
@@ -2085,10 +2086,12 @@ no member of Downstairs any more, and Downstairs keeps playing.
 Downstairs is a dynamic sync group of Kitchen, Office and Den, and plays with Kitchen leading. A
 member leaves Kitchen outside Music Assistant: Den, a soundbar, switches to its TV input, or Office
 is taken out of Kitchen's group in the vendor's app, or leaves it by itself as a Sendspin speaker
-does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more. Playing
-Downstairs again leaves it where it is, and Den keeps playing its TV. Once the other members are
-ungrouped, Kitchen last, Downstairs ends without it; it does not lead the group, and ungrouping
-it then changes nothing on it. The user adds it to Downstairs to bring it back.
+does. Once Kitchen has let it go for a moment, it is no member of Downstairs any more, also when
+Kitchen is taken out right after it and another member leads by then. Playing Downstairs again
+leaves it where it is, and Den keeps playing its TV. Once the other members are ungrouped, Kitchen
+last, Downstairs ends without it; it does not lead the group, and ungrouping it then changes
+nothing on it. The user adds it to Downstairs to bring it back. All of this holds as well when
+Office follows Kitchen natively while Kitchen plays over AirPlay for another member.
 
 - End-to-end: **possible with** a speaker the lab can take out of its group outside Music
   Assistant.
@@ -2097,7 +2100,9 @@ it then changes nothing on it. The user adds it to Downstairs to bring it back.
   - `test_member_left_by_itself.py::test_a_group_whose_other_members_are_ungrouped_ends_without_the_soundbar`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_is_not_taken_back_on_a_new_play`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_does_not_lead_once_the_leader_leaves`
+  - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_right_before_its_leader_is_no_member_any_more`
   - `test_member_left_by_itself.py::test_a_member_taken_out_at_the_device_joins_again_once_the_user_adds_it`
+  - `tests/providers/airplay/test_group_native_followers.py::test_a_follower_that_is_taken_out_at_the_device_stays_out`
 
 ### GROUP-79 · A member the group lets go of itself, or that comes back by itself, stays a member
 
@@ -2106,15 +2111,67 @@ the group itself works on them, and that costs them nothing. The user takes Kitc
 Downstairs plays on with Office leading and Den following Office. A member that only has AirPlay
 joins: Kitchen moves its members from its own group to AirPlay, and they stay members. An AirPlay
 member that lost its stream and is on its way back stays a member as well, and playing Downstairs
-again takes it back. So does a member that drops off the network right after Kitchen let it go,
-once it is back.
+again takes it back.
 
 - End-to-end: **possible with** three speakers of one kind and a fourth with AirPlay only.
 - Proven by:
   - `test_member_left_by_itself.py::test_the_members_follow_the_member_that_leads_once_the_leader_is_taken_out`
   - `test_member_left_by_itself.py::test_a_member_that_follows_its_leader_onto_airplay_stays_in_the_group`
   - `test_member_left_by_itself.py::test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play`
+
+### GROUP-115 · A member of a dynamic sync group that drops off the network joins it again once it is back
+
+Downstairs is a dynamic sync group and plays with Kitchen leading. Office drops off the network:
+Downstairs plays on without it, and once Office is back Kitchen takes it back, without a new play.
+That holds as well when Kitchen's device let Office go a moment before, when only the AirPlay
+receiver of Office is gone while its device can still be reached otherwise, and when the user takes
+Kitchen out meanwhile: Den leads then, and takes Office once it is back. When Kitchen is the one
+that drops off, another member takes the lead, and takes Kitchen back once that is back, also when
+Kitchen plays the music on by itself then, as a Snapcast speaker does. When Kitchen drops off while
+Downstairs is paused, when it can not hand the music over any more, or when all of them drop off, as
+when the router restarts, Downstairs stops. It has all its members again once they are back.
+When the user plays it, it plays on them with Kitchen leading, also when Kitchen's device still
+holds the others. The members also keep their place when they drop off while Downstairs has a power
+control of its own, is on and plays nothing. When the user takes Kitchen out while it is offline
+then, it stays out, also when it was offline before Downstairs was switched on.
+
+Downstairs does not switch Office on for this. When the user switches Office off after it dropped
+off, or it comes back switched off, it stays off, and joins Downstairs again once it is on. When
+the user plays something else on Office before Downstairs has it back, Office plays that, and joins
+Downstairs again once that ended, as in a group with a fixed member list (GROUP-72).
+
+When Office restarts, Kitchen's device can let it go seconds before the old connection to Office
+ends, as with Sonos. Office itself still says that it follows Kitchen then, so it stays in
+Downstairs and plays along again once it is connected, also with a fixed member list. When Office
+says that it follows no one any more, it was taken out in the vendor's app, and it stays out
+(GROUP-78, GROUP-80). An AirPlay speaker that restarts loses its stream first, and is known to be
+off the network only seconds later, when Music Assistant already tries to get it back. It plays
+along again once it is back as well, whether it is Office or Kitchen, unless Downstairs stopped
+meanwhile. When it refuses the first connection, it is tried again: five times in about four
+minutes, and after that each time it announces itself on the network.
+
+- End-to-end: **yes**. A dynamic sync group of three AirPlay, Sendspin or Snapcast players; take a
+  member, the leader, or all three off the network for a while. The restart needs two Sonos
+  speakers, one of them on a socket the lab can switch.
+- Proven by:
   - `test_member_left_by_itself.py::test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `test_member_left_by_itself.py::test_a_member_that_is_back_but_switched_off_joins_once_it_is_switched_on`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_lost_player_the_user_switches_off_stays_off`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_lost_player_the_user_plays_on_is_not_taken_back`
+  - `test_member_left_by_itself.py::test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_plays_along_again_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_member_that_left_the_network_during_a_command_on_its_group_is_taken_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_restarts_plays_along_again_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_can_not_be_connected_once_it_is_back_is_tried_again`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_pair_that_is_back_on_one_speaker_first_comes_back_to_its_group`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_player_that_was_away_when_its_group_stopped_stays_idle`
+  - `test_member_left_by_itself.py::test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_leader_that_left_the_network_plays_along_again_once_it_is_back`
+  - `tests/providers/airplay/test_group_leader_loss.py::test_a_paused_group_whose_leader_left_the_network_plays_on_all_its_members_later`
+  - `test_member_left_by_itself.py::test_a_leader_that_can_not_hand_over_any_more_keeps_its_place`
+  - `test_member_left_by_itself.py::test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back`
+  - `test_member_left_by_itself.py::test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on`
+  - `test_member_left_by_itself.py::test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead`
 
 ### GROUP-80 · A member that leaves the leader of a fixed sync group by itself stays out until the group plays again
 

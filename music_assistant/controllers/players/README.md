@@ -1205,7 +1205,12 @@ Group changes nobody issued as a command:
   out; the leader's next report tries again.
 - A provider whose player lost the stream of the session it leads calls
   `handle_session_leader_loss` under that player's `get_group_and_player_lock`. The group
-  player's `on_session_leader_lost` runs inside it.
+  player's `on_session_leader_lost` runs inside it. AirPlay does so too for a player that left the
+  network, but takes both locks only when they are free (`get_player_lock_if_free`): a command that
+  holds one can itself wait for a speaker to show up. When one is busy the lead is not handed over.
+- An AirPlay member of a group player that left the network and follows another one goes from that
+  one's group under the group's lock when that is free. A sync group does not take a loss under its
+  lock for a member that left by itself, whoever holds it.
 - A change that comes from a device itself (speakers grouped in the vendor's app) holds no lock of
   ours. A command notices the new owner at its next check; a wait for that owner's lock ends in a
   busy error at the timeout, never in running without the lock.

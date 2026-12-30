@@ -7,7 +7,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import Any, cast
@@ -2910,6 +2910,86 @@ class TestAnotherGroupTakesTheLeader:
         assert dog._attr_group_members == (["rear"] if dynamic else ["front", "middle", "rear"])
         assert everywhere.sync_leader is front
 
+    async def test_a_dynamic_group_left_with_players_off_the_network_is_released(self) -> None:
+        """A dynamic group whose only other player is gone does not play on, and keeps them all."""
+        mass = _make_mock_mass()
+        front = _make_member(mass, "front", playback_state=PlaybackState.PLAYING)
+        _make_member(mass, "rear", available=False)
+        _make_member(mass, "back")
+        dog = _make_sync_group(mass, "syncgroup_dog", members=["front", "rear"])
+        everywhere = _make_sync_group(mass, "syncgroup_everywhere", members=["front", "back"])
+        dog._attr_group_members = ["front", "rear"]
+        everywhere._attr_group_members = ["front", "back"]
+        dog.sync_leader = front
+        dog._update_attributes()
+
+        with (
+            patch.object(SyncGroupPlayer, "update_state"),
+            patch.object(everywhere, "_select_sync_leader", return_value=front),
+        ):
+            await everywhere._form_syncgroup()
+
+        assert not dog.is_active_session
+        assert dog._attr_group_members == ["front", "rear"]
+
+
+class TestSetMembersWithAMemberOffTheNetwork:
+    """A member that is off the network is taken out of the playback of the group, or the group."""
+
+    @staticmethod
+    def _group(mass: MagicMock) -> tuple[SyncGroupPlayer, Player]:
+        """Return a dynamic group at rest and its first member; its second one is gone."""
+        sgp = _make_sync_group(mass, members=["leader", "member", "other"])
+        leader = _make_member(mass, "leader")
+        _make_member(mass, "member", available=False)
+        _make_member(mass, "other")
+        sgp._attr_group_members = ["leader", "member", "other"]
+        return sgp, leader
+
+    @pytest.mark.parametrize("refused", [False, True])
+    async def test_a_playing_group_keeps_it(self, refused: bool) -> None:
+        """
+        A playing group keeps it in its place, once its leader was told to let it go.
+
+        :param refused: Whether the leader refuses to.
+        """
+        mass = _make_mock_mass()
+        mass.players.holds_player_lock.return_value = False
+        sgp, leader = self._group(mass)
+        sgp.sync_leader = leader
+        if refused:
+            mass.players._handle_set_members.side_effect = PlayerCommandFailed("busy")
+
+        with (
+            patch.object(sgp, "update_state"),
+            pytest.raises(PlayerCommandFailed) if refused else nullcontext(),
+        ):
+            await sgp.set_members(player_ids_to_remove=["member"])
+
+        mass.players._handle_set_members.assert_awaited_once_with(
+            leader, player_ids_to_add=[], player_ids_to_remove=["member"]
+        )
+        assert sgp._attr_group_members == ["leader", "member", "other"]
+
+    @pytest.mark.parametrize("playing", [False, True])
+    async def test_the_user_takes_it_out(self, playing: bool) -> None:
+        """
+        A command, which holds the lock of the group, takes it out of the group.
+
+        :param playing: Whether the group plays, or is at rest.
+        """
+        mass = _make_mock_mass()
+        mass.players.holds_player_lock.return_value = True
+        sgp, leader = self._group(mass)
+        if playing:
+            sgp.sync_leader = leader
+
+        with patch.object(sgp, "update_state"):
+            await sgp.set_members(player_ids_to_remove=["member"])
+
+        assert sgp._attr_group_members == ["leader", "other"]
+        mass.players.holds_player_lock.assert_called_with(sgp._group_player.player_id)
+
 
 class TestSetMembersWithABusyLeader:
     """A member change that cannot get the leader's lock leaves the recorded members as they were."""
@@ -4742,6 +4822,7 @@ class TestDebouncedReform:
     async def test_unavailable_leader_removal_still_reforms(self) -> None:
         """A leader that dropped off the network can't be stopped, yet the group re-forms."""
         mass = _make_mock_mass()
+        mass.players.holds_player_lock.return_value = False
         sgp = self._setup_group(mass, members=["leader", "m2", "m3"])
         mass.players.cmd_resume = AsyncMock()
         leader = self._member(mass, "leader")
@@ -4767,7 +4848,8 @@ class TestDebouncedReform:
 
             mass.players._handle_cmd_stop.assert_any_await("leader")
             assert sgp.sync_leader is None
-            assert sgp._attr_group_members == ["m2", "m3"]
+            # it stays in the group until it is back
+            assert sgp._attr_group_members == ["leader", "m2", "m3"]
             task = sgp._reform_task
             assert task is not None
 
@@ -4777,7 +4859,7 @@ class TestDebouncedReform:
         new_leader = getattr(sgp, "sync_leader")  # noqa: B009
         assert new_leader is self._member(mass, "m2")
         mass.players._handle_set_members.assert_any_await(
-            new_leader, player_ids_to_add=["m3"], new_content=False
+            new_leader, player_ids_to_add=["leader", "m3"], new_content=False
         )
         mass.players.cmd_resume.assert_awaited_once()
         assert sgp._reform_task is None
@@ -5509,8 +5591,8 @@ def _static_group_with_a_member_away(
     return sgp, leader, display
 
 
-class TestStaticMemberRejoin:
-    """Test re-adding the configured members that return while a static group plays."""
+class TestMemberRejoin:
+    """Test re-adding the members that return while the group plays."""
 
     def test_a_returning_member_is_rejoined_after_a_debounce(self) -> None:
         """A configured member the leader can group with but does not hold is re-added."""
@@ -5641,6 +5723,7 @@ class TestStaticMemberRejoin:
         mass = _make_mock_mass()
         sgp, _leader, display = _static_group_with_a_member_away(mass)
         display.state.playback_state = PlaybackState.PLAYING
+        display.state.active_source = display.player_id
         await sgp._rejoin_members()
         mass.players._handle_set_members.assert_not_awaited()
 
@@ -5663,20 +5746,29 @@ class TestStaticMemberRejoin:
 
         mass.players._handle_set_members.assert_awaited_once()
 
-    def test_a_dynamic_or_leaderless_group_does_not_rejoin(self) -> None:
-        """Only a static group with a live leader has configured members to recover."""
+    def test_a_leaderless_group_does_not_rejoin(self) -> None:
+        """Only a group with a live leader has members to recover."""
         mass = _make_mock_mass()
         sgp, leader, _display = _static_group_with_a_member_away(mass)
         sgp.sync_leader = None
+
         sgp.on_group_member_updated(leader, {"volume_level": (10, 20)})
+
         mass.call_later.assert_not_called()
 
-        dynamic = _make_sync_group(mass, "syncgroup_dynamic")
-        dynamic._attr_static_group_members = ["leader", "display"]
-        dynamic._attr_group_members = ["leader", "display"]
+    def test_a_dynamic_group_rejoins_the_members_it_has(self) -> None:
+        """A dynamic group recovers a member it still has, not one that was taken out."""
+        mass = _make_mock_mass()
+        _sgp, leader, _display = _static_group_with_a_member_away(mass)
+        dynamic = _make_sync_group(mass, "syncgroup_dynamic", members=["leader", "display"])
+        dynamic._attr_group_members = ["leader"]
         dynamic.sync_leader = leader
         dynamic.on_group_member_updated(leader, {"volume_level": (10, 20)})
         mass.call_later.assert_not_called()
+
+        dynamic._attr_group_members = ["leader", "display"]
+        dynamic.on_group_member_updated(leader, {"volume_level": (10, 20)})
+        mass.call_later.assert_called_once()
 
     async def test_rejoin_is_dropped_once_the_leader_is_gone(self) -> None:
         """A re-add scheduled for a leader that changed or left meanwhile is not sent."""
