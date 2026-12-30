@@ -1650,10 +1650,10 @@ async def test_the_output_codec_and_the_session_decide_what_a_player_is_sent(
         await rig.close()
 
 
-async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_pcm(
-    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
+async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_flac(
+    flac_rig: _Rig,
 ) -> None:
-    """A player whose FLAC stream does not get to play is sent PCM, for as long as its bridge lasts."""
+    """The playback quality of the player decides what it is sent, however often its stream fails."""
     rig = flac_rig
     client = rig.grouped()
     first = await rig.start_playing()
@@ -1663,36 +1663,24 @@ async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_pcm(
 
     restarted = rig.session
     assert restarted is not first
-    assert (restarted.mime_type, restarted.audio_format.bit_depth) == (MIME_TYPE, 16)
-    assert rig.client.play_url.await_args.kwargs["mime_type"] == MIME_TYPE
-    # with the audio the player had not played of its FLAC stream
+    assert (restarted.mime_type, restarted.audio_format.bit_depth) == ("audio/flac", 16)
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == "audio/flac"
+    # with the audio the player had not played of the stream that failed
     assert [chunk.timestamp_us for chunk in restarted.chunks] == [rig.origin_us]
-    (told,) = [record for record in caplog.records if "instead of FLAC" in record.getMessage()]
-    assert told.levelno == logging.WARNING
-    assert told.getMessage() == (
-        "Kitchen is sent PCM instead of FLAC from now on: its FLAC stream failed before it "
-        "played 10 s"
-    )
-    # the failure counts as any other: two more in a row take the player out
+    # two more failures in a row take the player out
     await rig.run_dry()
     assert rig.owns_stream()
-    assert rig.session.mime_type == MIME_TYPE
+    assert rig.session.mime_type == "audio/flac"
     client.quiesce_to_solo_stopped.assert_not_called()
     await rig.run_dry()
     assert not rig.owns_stream()
     client.quiesce_to_solo_stopped.assert_awaited_once()
-    # the streams after it are PCM too, and nothing more is said about it
-    assert (await rig.start_playing()).mime_type == MIME_TYPE
-    assert len([record for record in caplog.records if "of FLAC" in record.getMessage()]) == 1
-    # until the player has a new bridge
-    bridge = SendspinSqueezeliteBridge(rig.provider, rig.protocol, rig.server)
-    assert bridge._role_format().content_type == ContentType.FLAC
+    # its next session is FLAC too
+    assert (await rig.start_playing()).mime_type == "audio/flac"
 
 
-async def test_a_flac_stream_that_fails_after_it_played_stays_flac(
-    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A player that played its FLAC stream for 10 seconds decodes it: its restart is FLAC."""
+async def test_a_flac_stream_that_fails_after_it_played_stays_flac(flac_rig: _Rig) -> None:
+    """A FLAC stream that played for 10 seconds is restarted as FLAC, as is the stream after it."""
     rig = flac_rig
     first = await rig.start_playing()
 
@@ -1701,14 +1689,16 @@ async def test_a_flac_stream_that_fails_after_it_played_stays_flac(
     assert rig.session is not first
     assert rig.session.mime_type == "audio/flac"
     assert (await rig.start_playing()).mime_type == "audio/flac"
-    assert "instead of FLAC" not in caplog.text
 
 
-@pytest.mark.parametrize(("output_codec", "codecs"), [("wav", FLAC_PLAYER), ("flac", PLAIN_PLAYER)])
+@pytest.mark.parametrize(
+    ("output_codec", "codecs"),
+    [("wav", FLAC_PLAYER), ("mp3", FLAC_PLAYER), ("flac", PLAIN_PLAYER)],
+)
 async def test_a_pcm_stream_that_fails_before_it_played_is_restarted_as_it_was(
-    output_codec: str, codecs: list[str], caplog: pytest.LogCaptureFixture
+    output_codec: str, codecs: list[str]
 ) -> None:
-    """A player that is sent PCM has no other stream to go to, and its next bridge none to avoid."""
+    """A player that is set to another codec, or that does not play FLAC, stays on PCM."""
     rig = _Rig(output_codec=output_codec)
     try:
         rig.client.supported_codecs = codecs
@@ -1718,7 +1708,6 @@ async def test_a_pcm_stream_that_fails_before_it_played_is_restarted_as_it_was(
 
         assert rig.session is not first
         assert rig.session.mime_type == first.mime_type == MIME_TYPE
-        assert "instead of FLAC" not in caplog.text
         # a FLAC stream is still what it gets once it is set to it and plays it
         rig.output_codec = "flac"
         rig.client.supported_codecs = FLAC_PLAYER
@@ -4130,7 +4119,6 @@ async def test_a_player_whose_output_holds_seconds_is_restarted_once(
     assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(2_000_000, abs=1000)
     assert rig.role.get_required_lead_time_us() == pytest.approx(3_750_000, abs=1000)
     assert rig.role.get_min_buffer_us() == pytest.approx(3_750_000, abs=1000)
-    # its decoder had no part in it
     assert restarted.mime_type == "audio/flac"
     assert "it started 2000 ms off its timeline" in caplog.text
 
@@ -4219,9 +4207,9 @@ async def test_a_start_is_early_by_no_more_than_the_player_was_told(
     await _settle()
 
     assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(learned_us, abs=1000)
-    # one that is too far off is restarted, as PCM when its decoder may be what is wrong
+    # one that is too far off is restarted, as the FLAC the player is set to
     assert (rig.session is session) == (late_ms == -1000)
-    assert (rig.session.mime_type == "audio/flac") == (late_ms != -5368)
+    assert rig.session.mime_type == "audio/flac"
 
 
 @pytest.mark.parametrize(("late_ms", "longer_ms"), [(40, 1750), (-60, 1750), (500, 2250)])
@@ -5168,17 +5156,12 @@ async def test_an_underrun_tells_what_the_bridge_knew(
 async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
     sync_adjust: int, output_codec: str, plays_s: int
 ) -> None:
-    """
-    A stall longer than the lead ends in an underrun: the new stream neither skips nor repeats audio.
-
-    A FLAC stream that ran dry within 10 seconds is restarted as PCM, a later one as FLAC.
-    """
+    """A stall longer than the lead ends in an underrun: the new stream neither skips nor repeats audio."""
     rig = _Rig(sync_adjust=sync_adjust, output_codec=output_codec)
     # a FLAC player decodes whole blocks, and the silence a new stream opens with takes
     # 0.2 seconds more to get through its decoder
     block = BLOCK_FRAMES if output_codec == "flac" else 0
-    restarted_as = "flac" if output_codec == "flac" and plays_s == 9 else "wav"
-    resumes_s = 8.6 if restarted_as == "flac" else 8.4
+    resumes_s = 8.6 if output_codec == "flac" else 8.4
     # what it plays longer before the stall, in whole chunks, comes on top of every position
     later = (plays_s - 3) * SECOND
     try:
@@ -5208,7 +5191,7 @@ async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
 
         second = rig.session
         assert second is not first
-        assert second.mime_type == ("audio/flac" if restarted_as == "flac" else MIME_TYPE)
+        assert second.mime_type == ("audio/flac" if output_codec == "flac" else MIME_TYPE)
         assert len(second.chunks) == 8 - (plays_s - 3) // 3
         restarted = _BufferedPlayer(rig, second)
         rig.serve(second, restarted)
@@ -5224,7 +5207,7 @@ async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
         assert played[-1] < audio[0] < 9 * SECOND + later
         assert audio[0] == pytest.approx(resumes_s * SECOND + later, abs=SECOND // 10)
         assert audio == list(range(audio[0], audio[0] + len(audio)))
-        if restarted_as == "wav":
+        if output_codec == "wav":
             assert rig.lead_frames(second) == START_LEAD_FRAMES
         else:
             assert abs(restarted.held_us - START_LEAD_US) < _frame_us(BLOCK_FRAMES)
@@ -5272,6 +5255,28 @@ async def test_an_underrun_of_a_flac_stream_tells_what_its_player_could_not_deco
     # 6 seconds ahead in what the player can decode, when it stopped taking its stream
     told = f"it ran out of audio (prepared 4990 ms ahead with {held_ms} ms it can not decode yet, "
     assert told in caplog.text
+
+
+@pytest.mark.parametrize("stays_off", [False, True])
+async def test_a_player_off_its_timeline_has_its_supply_logged(
+    rig: _Rig, caplog: pytest.LogCaptureFixture, stays_off: bool
+) -> None:
+    """The log tells how much audio a player had that started late, or that stays behind."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 4_000_000)
+    if stays_off:
+        rig.play(session, 10)
+    rig.play(session, 4.5, late_ms=3000)
+    await _settle()
+
+    assert rig.session is not session
+    (restart,) = [
+        record.getMessage() for record in caplog.records if "is restarted" in record.getMessage()
+    ]
+    reason = "it stays 3000 ms" if stays_off else "it started 3000 ms"
+    assert f": {reason} off its timeline (prepared " in restart
+    assert " bytes written, " in restart
+    assert restart.endswith(" ms ago)")
 
 
 async def test_an_underrun_is_answered_before_the_stream_is_restarted(rig: _Rig) -> None:
