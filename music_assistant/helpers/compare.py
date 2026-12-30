@@ -1116,18 +1116,20 @@ def compare_strings(str1: str, str2: str, strict: bool = True) -> bool:
     return SequenceMatcher(a=str1_lower, b=str2_lower).ratio() > required_accuracy
 
 
-def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMapping]) -> bool:
+def compare_artist_credit(
+    artist_name: str, artists: Sequence[Artist | ItemMapping], *, allow_primary_only: bool = True
+) -> bool:
     """
     Return whether an artist credit names the artists of a track.
 
     A station may credit several artists as one name ("FISHER & LAUREL",
     "Calvin Harris feat. Rihanna") where a provider lists them as separate
-    artists. The first artist is the primary one: a track that lists only it
-    still matches, while a track that credits several artists must name them
-    all.
+    artists. By default, a track that lists only the primary artist can
+    still match a combined credit.
 
     :param artist_name: The artist credit, as one string.
     :param artists: The artists of the track, as a track lists them.
+    :param allow_primary_only: Whether a track listing only the primary artist can match.
     """
     credited = _credit_artist_parts(artist_name)
     # a provider's artist name is one credit, so only a comma-separated list splits it:
@@ -1135,9 +1137,7 @@ def compare_artist_credit(artist_name: str, artists: Sequence[Artist | ItemMappi
     named = {part for artist in artists for part in _artist_credit_list_group(artist.name)}
     if not credited or not named or credited[0] not in named:
         return False
-    # a track that credits several artists must name all of them; one that lists only the
-    # primary artist is not refused over a featured credit it omits
-    return len(named) == 1 or set(credited) <= named
+    return (allow_primary_only and len(named) == 1) or set(credited) <= named
 
 
 def compare_version(base_version: str, compare_version: str) -> bool:

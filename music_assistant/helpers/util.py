@@ -763,12 +763,36 @@ def _is_with_artist_credit(value: str) -> bool:
     return bool(first_word) and first_word not in WITH_TITLE_WORDS
 
 
+def _title_segments_without_bare_artist_credits(title: str) -> Iterator[str]:
+    """Yield the title segments separated by unbracketed featured credits."""
+    cursor = 0
+    for match in _TITLE_FEATURED_CREDIT_PATTERN.finditer(title):
+        start, end = match.span()
+        prefix = title[:start]
+        credit = match[0]
+        if (
+            not prefix.strip()
+            or credit.startswith(("(", "["))
+            or any(
+                text.count(opening) != text.count(closing)
+                for text in (prefix, credit)
+                for opening, closing in ("()", "[]")
+            )
+        ):
+            continue
+        yield title[cursor:start].rstrip().removesuffix(" -")
+        cursor = end
+    yield title[cursor:]
+
+
 @functools.lru_cache(maxsize=2048)
 def parse_title_and_version(
     title: str,
     track_version: str | None = None,
     strip_for_search: bool = False,
     strip_for_display: bool = False,
+    *,
+    strip_bare_artist_credits: bool = False,
 ) -> tuple[str, str]:
     """
     Parse version from the title and optionally clean for search or display.
@@ -777,6 +801,7 @@ def parse_title_and_version(
     :param track_version: Optional existing version string.
     :param strip_for_search: Aggressively strip for search matching.
     :param strip_for_display: Strip superfluous suffixes for display.
+    :param strip_bare_artist_credits: Remove unbracketed featured credits in standard parsing.
     """
     version_parts = [track_version] if track_version else []
     version_keys = {track_version.casefold()} if track_version else set()
@@ -804,7 +829,23 @@ def parse_title_and_version(
         title = _DISPLAY_STRIP_PATTERN.sub("", title).strip()
         return title, track_version or ""
 
-    # Standard version parsing
+    # Parse each side of a bare credit separately so a version after it cannot absorb
+    # a meaningful earlier suffix, as in "Track - 2020 feat. Alice - Live".
+    segments = (
+        _title_segments_without_bare_artist_credits(title)
+        if strip_bare_artist_credits
+        else (title,)
+    )
+    title = " ".join(
+        _extract_title_version_parts(part, version_parts, version_keys) for part in segments
+    )
+    return re.sub(r"\s{2,}", " ", title).strip(), " ".join(version_parts)
+
+
+def _extract_title_version_parts(
+    title: str, version_parts: list[str], version_keys: set[str]
+) -> str:
+    """Collect version suffixes and return the remaining title segment."""
     # each pass extracts from the current title so removals from
     # earlier passes are taken into account
     for extract_parts in (
@@ -846,8 +887,7 @@ def parse_title_and_version(
                         version_keys.add(version_part.casefold())
                     title = title.replace(title_part, "").strip()
                     break
-    title = re.sub(r"\s{2,}", " ", title).strip()
-    return title, " ".join(version_parts)
+    return title
 
 
 def _balanced_bracket_groups(text: str, open_char: str, close_char: str) -> list[str]:

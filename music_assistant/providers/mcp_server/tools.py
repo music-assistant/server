@@ -229,6 +229,107 @@ async def get_recently_played(mass: MusicAssistant, limit: int = 20) -> dict[str
     return {"items": [_compact_item(item) for item in items]}
 
 
+@mcp_tool("get_play_history_events", Scope.LIBRARY_READ)
+async def get_play_history_events(
+    mass: MusicAssistant,
+    limit: int = 20,
+    offset: int = 0,
+    played_after_timestamp: int | None = None,
+) -> dict[str, Any]:
+    """
+    List completed plays with their event IDs and timestamps for the current user.
+
+    :param limit: The maximum number of items to return, at most 50.
+    :param offset: Number of matching plays to skip.
+    :param played_after_timestamp: Earliest play time in Unix seconds.
+    """
+    items = await mass.statistics.get_play_history_events(
+        limit=_clamp_limit(limit), offset=offset, played_after_timestamp=played_after_timestamp
+    )
+    return {"items": [item.to_dict() for item in items]}
+
+
+@mcp_tool("search_history_candidates", Scope.LIBRARY_READ)
+async def search_history_candidates(
+    mass: MusicAssistant,
+    titles: list[str],
+    artists: list[str],
+    albums: list[str],
+    recording_mbids: list[str],
+    providers: list[str] | None = None,
+    search_by_title: bool = False,
+) -> dict[str, Any]:
+    """
+    Find historical track candidates using bounded searches on selected providers.
+
+    Results follow the input order. Each result contains compact tracks, or is null when no
+    candidate was found in incomplete results, for example when a default source fails or
+    is unavailable.
+    Candidate lists may be incomplete, and a single candidate is not proof of identity.
+    For imports, use the provider_instance from a mapping whose item_id matches the
+    track's item_id, not the track's provider field, which may be a service domain.
+    Candidates are temporary; search again if one is unavailable.
+    Unmatched tracks may be searched by artist and title when an artist search may be truncated.
+    By default, at most one visible account per streaming service is searched.
+
+    :param titles: Track titles.
+    :param artists: Corresponding artists; at most five distinct artists.
+    :param albums: Corresponding albums; use an empty string when unknown.
+    :param recording_mbids: Corresponding recording MBIDs; use an empty string when unknown.
+    :param providers: Provider instance IDs, or None for the default selection.
+    :param search_by_title: Search for one selected track by artist and title.
+    """
+    results = await mass.statistics.search_history_candidates(
+        titles, artists, albums, recording_mbids, providers, search_by_title
+    )
+    return {
+        "results": [
+            {"tracks": [_compact_history_candidate(track) for track in result.tracks]}
+            if result is not None
+            else None
+            for result in results
+        ]
+    }
+
+
+@mcp_tool("import_track_play", Scope.LIBRARY_WRITE)
+async def import_track_play(
+    mass: MusicAssistant,
+    track_id: str,
+    played_at: float,
+    dry_run: bool = True,
+    allow_duplicate: bool = False,
+    provider: str = "library",
+) -> dict[str, str]:
+    """
+    Preview or import one historical play of a library or provider track.
+
+    A matching track at the same timestamp or less than one track duration apart is reported
+    as a possible duplicate. Without a known duration or matching track IDs (including library
+    mappings and shared catalogue IDs across accounts), only exact timestamps are checked.
+    Review possible duplicates before importing; nearby plays can be distinct repeats.
+    Imports count the track's known duration as listening time, not the actual time heard.
+    If the candidate has no duration, use the matching library track's duration when known.
+    Provider tracks must come from a recent candidate search; search again if unavailable.
+
+    :param track_id: Track ID on the selected provider.
+    :param played_at: The play time in Unix seconds.
+    :param dry_run: Preview without changing history; defaults to True.
+    :param allow_duplicate: Import a possible duplicate after explicit user approval.
+    :param provider: Exact provider instance ID from the matching provider mapping, or
+        ``library`` for a library track.
+    """
+    return {
+        "status": await mass.statistics.import_track_play(
+            track_id=track_id,
+            played_at=played_at,
+            dry_run=dry_run,
+            allow_duplicate=allow_duplicate,
+            provider=provider,
+        )
+    }
+
+
 @mcp_tool("get_favorites", Scope.LIBRARY_READ)
 async def get_favorites(
     mass: MusicAssistant, media_type: SearchMediaType = "any", limit: int = 50
@@ -491,6 +592,22 @@ def _compact_item(item: MediaItemType | ItemMapping) -> dict[str, Any]:
         "artists": [artist.name for artist in getattr(item, "artists", None) or []],
         "album": album.name if album else None,
         "duration": getattr(item, "duration", None) or None,
+    }
+
+
+def _compact_history_candidate(item: MediaItemType | ItemMapping) -> dict[str, Any]:
+    """Return matching and import details for a historical track candidate."""
+    return {
+        **_compact_item(item),
+        "item_id": item.item_id,
+        "provider": item.provider,
+        "version": item.version,
+        "recording_mbid": item.mbid,
+        "provider_mappings": [
+            {"item_id": mapping.item_id, "provider_instance": mapping.provider_instance}
+            for mapping in getattr(item, "provider_mappings", ())
+            if mapping.item_id == item.item_id
+        ],
     }
 
 

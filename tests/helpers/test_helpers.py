@@ -314,6 +314,22 @@ def test_hyphen_version_suffix_stripped_for_search(title: str, expected: str) ->
     assert util.parse_title_and_version(title, strip_for_search=True) == (expected, "")
 
 
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Great Song feat:Alice [Live]", ("Great Song", "Live")),
+        ("Great Song (Part feat. Alice)", ("Great Song (Part feat. Alice)", "")),
+        ("Great Song feat. (G)I-DLE - Live", ("Great Song feat. (G)I-DLE", "Live")),
+        (" Featuring Alice ", ("Featuring Alice", "")),
+    ],
+)
+def test_strip_bare_artist_credits_preserves_other_title_parts(
+    title: str, expected: tuple[str, str]
+) -> None:
+    """Only unbracketed credits after the title are removed during version parsing."""
+    assert util.parse_title_and_version(title, strip_bare_artist_credits=True) == expected
+
+
 async def test_uri_parsing() -> None:
     """Test parsing of URI."""
     # test regular uri

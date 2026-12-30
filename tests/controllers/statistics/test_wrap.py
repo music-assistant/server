@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
+from sqlite3 import OperationalError
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -480,6 +481,90 @@ async def test_wrap_is_cached_per_user(mass: MusicAssistant) -> None:
     assert cached is not None
     assert cached.summary.total_plays == first.summary.total_plays == 50
     assert other is None
+
+
+@pytest.mark.parametrize("eviction_fails", [False, True], ids=["normal", "cache-unavailable"])
+async def test_import_refreshes_cached_wraps_for_the_importing_user(
+    mass: MusicAssistant, eviction_fails: bool
+) -> None:
+    """An import refreshes the user's cached misses in all time zones without affecting others."""
+    alice = await mass.webserver.auth.create_user("wrap-import-alice")
+    bob = await mass.webserver.auth.create_user("wrap-import-bob")
+    track_id = await _add_library_track(mass, "import-track", 200, 1995, "Pop")
+    await _insert_plays(mass, alice, "existing-track", "2027-01-15T12:00:00", 49)
+    await _insert_plays(mass, bob, "existing-track", "2027-01-15T12:00:00", 50)
+    timezones = ("UTC", "Europe/Berlin")
+
+    with (
+        _frozen_now("2027-03-10T12:00:00"),
+        patch(
+            "music_assistant.controllers.statistics.history.time.time",
+            return_value=_utc("2027-03-10T12:00:00"),
+        ),
+    ):
+        with _as_user(bob):
+            wrap = await mass.statistics.get_seasonal_wrap()
+            assert wrap is not None
+            assert wrap.summary.total_plays == 50
+        await _wait_for_cached(mass, f"_get_seasonal_wrap.{bob.user_id}.2026-12-01.UTC")
+        await _insert_plays(mass, bob, "existing-track", "2027-01-16T12:00:00")
+        with _as_user(alice):
+            for timezone in timezones:
+                assert await mass.statistics.get_seasonal_wrap(timezone=timezone) is None
+                await _wait_for_cached(
+                    mass, f"_get_seasonal_wrap.{alice.user_id}.2026-12-01.{timezone}"
+                )
+            with patch.object(
+                mass.cache, "delete_prefix", wraps=mass.cache.delete_prefix
+            ) as delete_prefix:
+                if eviction_fails:
+                    delete_prefix.side_effect = OperationalError("Cache is busy")
+                assert (
+                    await mass.statistics.import_track_play(
+                        str(track_id), _utc("2027-01-20T12:00:00"), dry_run=False
+                    )
+                    == "imported"
+                )
+            for timezone in timezones:
+                wrap = await mass.statistics.get_seasonal_wrap(timezone=timezone)
+                assert wrap is not None
+                assert wrap.summary.total_plays == 50
+        with _as_user(bob):
+            wrap = await mass.statistics.get_seasonal_wrap()
+            assert wrap is not None
+            assert wrap.summary.total_plays == 50
+
+
+async def test_cancelled_history_import_finishes_wrap_invalidation(mass: MusicAssistant) -> None:
+    """Dropping the request does not interrupt the cache update for a committed play."""
+    user = await mass.webserver.auth.create_user("cancelled-wrap-import")
+    track_id = await _add_library_track(mass, "import-track", 200, 1995, "Pop")
+    delete_prefix = mass.cache.delete_prefix
+    deleting = asyncio.Event()
+    resume = asyncio.Event()
+    deleted = asyncio.Event()
+
+    async def pause_delete(prefix: str, provider: str, category: int = 0) -> None:
+        deleting.set()
+        await resume.wait()
+        await delete_prefix(prefix, provider, category)
+        deleted.set()
+
+    with _as_user(user), patch.object(mass.cache, "delete_prefix", side_effect=pause_delete):
+        async with asyncio.timeout(5):
+            request = asyncio.create_task(
+                mass.statistics.import_track_play(str(track_id), 1_000, dry_run=False)
+            )
+            try:
+                await deleting.wait()
+                request.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+            finally:
+                resume.set()
+            await deleted.wait()
+    plays = await mass.music.database.get_rows(DB_TABLE_PLAY_HISTORY, {"userid": user.user_id})
+    assert len(plays) == 1
 
 
 async def test_cached_wrap_shows_current_availability(mass: MusicAssistant) -> None:
