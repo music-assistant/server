@@ -11,9 +11,11 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from music_assistant_models.enums import PlaybackState, PlayerFeature
+from music_assistant_models.enums import MediaType, PlaybackState, PlayerFeature
+from music_assistant_models.errors import ResourceBusyError
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+from music_assistant.models.player_protocol import AnnouncementFeature
 
 from .harness import FakeProtocol, Scenario
 from .test_commands import _names
@@ -108,6 +110,31 @@ async def _playing_room(
     return room, amplifier, living
 
 
+async def _announce_to(scenario: Scenario, player_id: str) -> asyncio.Task[None]:
+    """Start an announcement to a player."""
+    return await scenario.command(
+        scenario.mass.players.play_announcement(
+            player_id, url="http://clip.invalid/announcement.wav", pre_announce=False
+        )
+    )
+
+
+def _announce_in_place(monkeypatch: pytest.MonkeyPatch, speaker: FakeProtocol) -> None:
+    """Let a speaker play an announcement of a second over what it plays."""
+    features = {AnnouncementFeature.COORDINATES_START, AnnouncementFeature.SUPPORTS_VOLUME}
+
+    async def play_announcement(_announcement: PlayerMedia, _volume: int | None = None) -> None:
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(type(speaker), "announcement_features", features)
+    monkeypatch.setattr(speaker, "play_announcement", play_announcement)
+
+
+def _played(speaker: FakeProtocol) -> list[MediaType]:
+    """Return what a speaker was told to play, by type."""
+    return [command[1].media_type for command in speaker.commands if command[0] == "play_media"]
+
+
 def _states(room: Room) -> tuple[PlaybackState, PlaybackState]:
     """Return the playback state of the room and that of its amplifier."""
     return (
@@ -171,28 +198,102 @@ async def test_a_room_whose_amplifier_is_switched_off_has_nothing_to_stop(
     assert (_names(amplifier), plug.commands) == ([], [])
 
 
-async def test_a_pause_of_a_room_is_ignored_while_its_amplifier_makes_an_announcement(
+@pytest.mark.parametrize("in_place", [False, True])
+async def test_a_pause_of_a_room_is_refused_while_its_amplifier_makes_an_announcement(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, in_place: bool
+) -> None:
+    """
+    The track of the room plays on after the announcement, and its queue is not left paused.
+
+    :param in_place: The amplifier plays the clip over the track; else the track stops for it.
+    """
+    room, amplifier, _ = await _playing_room(scenario, monkeypatch)
+    amplifier.commands.clear()
+    if in_place:
+        _announce_in_place(monkeypatch, amplifier)
+        await scenario.report(
+            amplifier, supported_features={*GROUPING, PlayerFeature.PLAY_ANNOUNCEMENT}
+        )
+
+    with _clips_play_out(scenario, None, [amplifier]):
+        clip = await _announce_to(scenario, room.amplifier_id)
+        await scenario.advance(0.5)
+        assert not clip.done()
+        with pytest.raises(ResourceBusyError, match="makes an announcement"):
+            await scenario.mass.players.cmd_pause(room.player_id)
+        await scenario.advance(20)
+        assert clip.done()
+        await clip
+
+    assert _names(amplifier) == ([] if in_place else ["stop", "play_media", "stop", "play_media"])
+    assert _states(room) == (PlaybackState.PLAYING, PlaybackState.PLAYING)
+    queues = scenario.mass.player_queues
+    assert not queues.queue_data(queues.queue_id_for(room.player_id)).halted_by_command
+    await _stop(scenario, room.player_id)
+
+
+async def test_a_stop_of_a_room_comes_after_an_announcement_on_its_amplifier(
     scenario: Scenario, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The track of the room plays on after the announcement, and the amplifier gets no pause."""
+    """The clip plays to its end, and the track of the room does not play on after the stop."""
     room, amplifier, _ = await _playing_room(scenario, monkeypatch)
 
     with _clips_play_out(scenario, None, [amplifier]):
-        clip = await scenario.command(
-            scenario.mass.players.play_announcement(
-                room.amplifier_id, url="http://clip.invalid/announcement.wav", pre_announce=False
-            )
-        )
+        clip = await _announce_to(scenario, room.amplifier_id)
         await scenario.advance(0.5)
-        pause = await scenario.command(scenario.mass.players.cmd_pause(room.player_id))
-        assert (clip.done(), pause.done()) == (False, True)
+        stop = await scenario.command(scenario.mass.players.cmd_stop(room.player_id))
         await scenario.advance(20)
-        assert clip.done()
-        await asyncio.gather(clip, pause)
+        assert (clip.done(), stop.done()) == (True, True)
+        await asyncio.gather(clip, stop)
 
-    assert _names(amplifier) == ["play_media", "stop", "play_media", "stop", "play_media"]
+    assert _names(amplifier) == ["play_media", "stop", "play_media", "stop", "play_media", "stop"]
+    assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
+
+
+async def test_announcements_to_a_room_and_its_amplifier_play_after_each_other(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clip for every player at once plays twice, and the track of the room plays on after it."""
+    room, amplifier, _ = await _playing_room(scenario, monkeypatch)
+    amplifier.commands.clear()
+
+    with _clips_play_out(scenario, None, [amplifier]):
+        clips = [await _announce_to(scenario, x) for x in (room.amplifier_id, room.player_id)]
+        await scenario.advance(40)
+        assert all(clip.done() for clip in clips)
+        await asyncio.gather(*clips)
+
+    assert _played(amplifier) == [
+        MediaType.ANNOUNCEMENT,
+        MediaType.TRACK,
+        MediaType.ANNOUNCEMENT,
+        MediaType.TRACK,
+    ]
     assert _states(room) == (PlaybackState.PLAYING, PlaybackState.PLAYING)
     await _stop(scenario, room.player_id)
+
+
+async def test_a_room_and_its_amplifier_can_be_stopped_at_the_same_time(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop of the amplifier, which is one of the room, does not hold up that of the room."""
+    room, _, _ = await _playing_room(scenario, monkeypatch)
+
+    async def switch_off_and_stop() -> None:
+        # the provider first switches the speakers of the room off
+        await asyncio.sleep(0.5)
+        await room.stop()
+
+    monkeypatch.setattr(room.protocol, "stop", switch_off_and_stop)
+    stops = [
+        await scenario.command(scenario.mass.players.cmd_stop(player_id))
+        for player_id in (room.player_id, room.amplifier_id)
+    ]
+    await scenario.advance(2)
+
+    assert all(stop.done() for stop in stops)
+    await asyncio.gather(*stops)
+    assert _states(room) == (PlaybackState.IDLE, PlaybackState.IDLE)
 
 
 @pytest.mark.parametrize("group_type", [None, "sync_group", "universal_group"])

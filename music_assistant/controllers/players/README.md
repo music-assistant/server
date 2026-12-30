@@ -1169,15 +1169,21 @@ A command holds the lock of the player it works on, and of no player it only pas
   until all of them play again, so a stop of one of those is not undone by the announcement. The lock
   of a member that plays something of its own is taken under these, while it is stopped and while it
   is restored.
+- An announcement that does not play in place, on a player that another player plays through (it plays
+  the queue of that one), holds the lock of that other player as well (`get_playback_locks`). The queue
+  resumes after the clip, and a stop of that other player comes after it.
 - A playback command that is redirected to the owner (stop, play, resume, play media with the
   override off, and the pause of an audio source, `pause_audio_source`) works on the owner and
   holds the owner's lock alone. The owner's handler locks each member it works on itself; a
   universal group plays each member in a task of its own, which takes that member's lock.
 - A command that works on the player alone holds the player's lock alone: a power on, enqueuing
-  the next item (also the queue's own hand-over of its next item), the pause and the stop of what
-  plays on the player itself (`pause_media`, `stop_media`), the end of a fake pause, the
+  the next item (also the queue's own hand-over of its next item), the end of a fake pause, the
   stop of the queue of a player switched off from outside, and a source that its provider gives
   up (`deselect_source`).
+- The pause and the stop that a provider passes on to the player its own player plays through
+  (`pause_media`, `stop_media`) take no lock, like the stop a universal group gives its members. The
+  stop of the provider's own player holds the lock of that one, and a command on the other player,
+  such as a stop, waits for that lock while it holds its own.
 - A queue transfer works on two players and uses `get_playback_locks`, which holds each of them
   the way `get_group_and_player_lock` does. It holds the source's and the target's player from
   before it reads either queue until the target plays. A queue play action on either player
@@ -1341,7 +1347,8 @@ example.
 11. A protocol whose player plays through another player, such as a room behind an amplifier, passes
    a pause and a stop on with `mass.players.pause_media()` and `mass.players.stop_media()`.
    `cmd_pause` and `cmd_stop` go to the queue that plays on that other player, which is the queue
-   of the protocol's own player, so they would come back to the protocol.
+   of the protocol's own player, so they would come back to the protocol. `pause_media()` fails as
+   busy during an announcement on the other player: let the error through, so the queue goes on.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them

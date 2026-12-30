@@ -214,7 +214,7 @@ class AnnouncementsMixin(_PlayerControllerBase):
             # requested.
             async with (
                 self._announcement_locks(player),
-                self.get_group_and_player_lock(player.player_id),
+                self._announcement_playback_locks(player),
             ):
                 if announce_data is None:
                     announce_data = await build_announce_data()
@@ -1111,6 +1111,32 @@ class AnnouncementsMixin(_PlayerControllerBase):
                 await stack.enter_async_context(
                     self.get_player_lock(player_id, PlayerLockPurpose.ANNOUNCEMENT)
                 )
+            yield
+
+    @asynccontextmanager
+    async def _announcement_playback_locks(self, player: Player) -> AsyncIterator[None]:
+        """
+        Hold the playback locks for an announcement that does not play in place.
+
+        Those are the locks of the player and of the group holding it, and that of another player
+        that plays through it. The queue of that one resumes after the clip, so a stop of it comes
+        after its music plays again, and is not undone by it.
+
+        :param player: The player the announcement is played on.
+        """
+        async with self.get_group_and_player_lock(player.player_id):
+            queue = self.get_active_queue(player)
+            queue_player = (
+                self.get_player(self.mass.player_queues.player_id_for(queue.queue_id))
+                if queue
+                else None
+            )
+            if queue_player in (None, player, self.get_playback_owner(player)):
+                yield
+                return
+        # let go of the player first: a command on the other one holds its own lock and may wait
+        # for that of the player
+        async with self.get_playback_locks(player.player_id, queue_player.player_id):
             yield
 
     def _other_owner_ids(self, player: Player) -> set[str]:
