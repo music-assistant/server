@@ -5257,10 +5257,12 @@ class LocalFileSystemProvider(MusicProvider):
 
         prov_mapping = next(x for x in library_item.provider_mappings if x.item_id == item_id)
         file_item = await self.resolve(item_id)
-        duration: float | None = library_item.duration
+        duration = library_item.duration
         if len(library_item.provider_mappings) > 1:
             # a merged track has the length of one of its sources, which can be another file
-            duration = await self._get_file_duration(file_item)
+            file_duration = await self._get_file_duration(file_item)
+            if file_duration is not None:
+                duration = file_duration
 
         return StreamDetails(
             provider=self.instance_id,
@@ -5286,7 +5288,12 @@ class LocalFileSystemProvider(MusicProvider):
         )
         if cached_duration is not None:
             return cached_duration
-        tags = await self._parse_tags(file_item)
+        try:
+            tags = await self._parse_tags(file_item)
+        except InvalidDataError as err:
+            # ffmpeg can still play a file whose tags are refused, such as oversized ones
+            self.logger.debug("Could not read the length of %s: %s", file_item.relative_path, err)
+            return None
         if tags.duration is not None:
             await self.cache.set(
                 file_item.relative_path,
