@@ -340,14 +340,15 @@ def _attach_dlna(mass: MusicAssistant, player: Player) -> MockProtocol:
 async def _attach_bridge(
     mass: MusicAssistant,
     player: Player,
-    underlying_protocol_id: str,
+    underlying_protocol_id: str | None,
     protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
-) -> None:
+    protocol_id: str = "bridge_1",
+) -> MockProtocol:
     """Attach a bridge that rides on a protocol of a player, which plays through it."""
     _, bridge = attach_on_config(
         mass,
         "sendspin",
-        "bridge_1",
+        protocol_id,
         PLAYER_NAME,
         role=ProtocolRole.AUDIO,
         player=player,
@@ -356,14 +357,35 @@ async def _attach_bridge(
     )
     bridge._attr_underlying_protocol_id = underlying_protocol_id
     mass.config.create_protocol_record(
-        "bridge_1",
+        protocol_id,
         provider="sendspin",
-        player_id=PLAYER_ID,
+        player_id=player.player_id,
         role=ProtocolRole.AUDIO,
         default_name=None,
     )
     player.refresh_state(signal_event=False)
-    await mass.config.save_player_config(PLAYER_ID, {CONF_PREFERRED_OUTPUT_PROTOCOL: "bridge_1"})
+    await mass.config.save_player_config(
+        player.player_id, {CONF_PREFERRED_OUTPUT_PROTOCOL: protocol_id}
+    )
+    return bridge
+
+
+async def _attach_bridged_group(
+    mass: MusicAssistant,
+    underlying_protocol_id: str | None = "own_1",
+    protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
+) -> None:
+    """Attach the player synced to a leader on a bridge that follows its underlying quality."""
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    player, _ = _attach_player(mass)
+    leader_bridge = await _attach_bridge(mass, leader, "leader_1", protocol_id="bridge_leader")
+    await _attach_bridge(mass, player, underlying_protocol_id, protocol_class)
+    leader_bridge._attr_group_members = ["bridge_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
 
 
 async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueType:
@@ -816,6 +838,80 @@ async def test_a_bridge_with_a_quality_of_its_own_is_offered_that(mass: MusicAss
 
     key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
     assert _setting_entries(step) == {key: "compressed"}
+
+
+@pytest.mark.parametrize(
+    ("rides_on", "protocol_class", "key", "problem", "level"),
+    [
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "no_sound", "lossless_compressed"),
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "dropouts", "compressed"),
+        # no bridge, but a client with a quality of its own
+        (
+            None,
+            _OwnQualityBridgeProtocol,
+            f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}",
+            "dropouts",
+            "compressed",
+        ),
+    ],
+)
+async def test_a_bridged_leader_keeps_its_own_quality(
+    mass: MusicAssistant,
+    rides_on: str | None,
+    protocol_class: type[_BridgeProtocol],
+    key: str,
+    problem: str,
+    level: str,
+) -> None:
+    """Each speaker of the group is sent its own quality, so only that of the player changes."""
+    await _attach_bridged_group(mass, rides_on, protocol_class)
+
+    step = await _pick(mass, problem)
+    assert _setting_entries(step) == {key: level}
+    noted = CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, key) == level
+    assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
+    assert not noted
+
+
+async def test_a_bridged_member_leaves_the_quality_of_another_leader_alone(
+    mass: MusicAssistant,
+) -> None:
+    """The quality of a leader that follows no other protocol does not reach the bridge."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1")
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    leader_client = await _attach_bridge(
+        mass, leader, None, _OwnQualityBridgeProtocol, protocol_id="client_leader"
+    )
+    leader_client._attr_group_members = ["client_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+    values = await player_troubleshoot.get_group_leader_values(
+        mass, player, {CONF_PLAYBACK_QUALITY: "compressed"}
+    )
+
+    assert values is None
+
+
+async def test_a_bridged_leader_gets_the_playback_method_of_its_member(
+    mass: MusicAssistant,
+) -> None:
+    """The playback method of the group is that of its leader, on a bridge too."""
+    await _attach_bridged_group(mass)
+
+    step = await _pick(mass, "pause_between_tracks")
+    assert CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    key = f"bridge_leader{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_METHOD}"
+    assert await _value(mass, LEADER_ID, key) == "continuous"
 
 
 @pytest.mark.parametrize("already_compressed", [False, True])

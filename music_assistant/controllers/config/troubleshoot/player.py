@@ -323,7 +323,8 @@ async def get_group_leader_values(
     Return the group leader of a player, with the given playback settings keyed for the leader.
 
     A player that is synced to a group leader plays the audio the leader fetches for the group,
-    so a playback setting of the player takes effect with the leader set the same.
+    so a playback setting of the player takes effect with the leader set the same. The playback
+    quality is left out for a player or leader on a bridge that follows another protocol's.
 
     :param mass: The MusicAssistant instance.
     :param player: The player the settings are for.
@@ -333,12 +334,19 @@ async def get_group_leader_values(
     """
     if not player.synced_to or (leader := mass.players.get_player(player.synced_to)) is None:
         return None
-    leader_settings = await _get_playback_settings(
-        mass, leader, mass.players.get_playback_protocol(leader)
+    leader_protocol = mass.players.get_playback_protocol(leader)
+    leader_settings = await _get_playback_settings(mass, leader, leader_protocol)
+    # each member of such a group is sent its audio in the quality of its own settings
+    own_quality = any(
+        protocol is not None and protocol.playback_quality_protocol_id != protocol.protocol_id
+        for protocol in (mass.players.get_playback_protocol(player), leader_protocol)
     )
     leader_values: dict[str, ConfigValueType] = {}
     for key, value in values.items():
-        entry = leader_settings.entries.get(key.rsplit(CONF_PROTOCOL_KEY_SPLITTER, 1)[-1])
+        bare_key = key.rsplit(CONF_PROTOCOL_KEY_SPLITTER, 1)[-1]
+        if own_quality and bare_key in QUALITY_SETTING_KEYS:
+            continue
+        entry = leader_settings.entries.get(bare_key)
         if entry is not None and offers(entry, value):
             leader_values[entry.key] = value
     return (leader, leader_values) if leader_values else None
