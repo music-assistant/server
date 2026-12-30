@@ -1011,14 +1011,14 @@ the first by protocol priority. A leader that prefers its native output counts a
 as that is also the default. A regroup at a fresh start forms the group again the same way, so a
 group left on another protocol moves to the output its leader prefers once every member has it.
 
-A group that has members or plays already, and one whose members share no output with the leader,
-places its members one at a time, those that can not group natively first. The protocol the group is
-on wins when a member can join it, whatever output that member prefers. A group on none takes the
-protocol of the first member placed on one: the output it prefers, else the leader's first output it
-shares. A member that can neither join the group's protocol nor group natively moves the group onto
-one it shares with the leader. On an idle leader a member without that one is left out; while the
-leader plays or is paused, the addition is refused when a member on the audio protocol it plays
-through can not follow.
+A group that has members or plays already, one whose members can all group natively with the leader,
+and one whose members share no output with the leader, places its members one at a time, those that
+can not group natively first. The protocol the group is on wins when a member can join it, whatever
+output that member prefers. A group on none takes the protocol of the first member placed on one:
+the output it prefers, else the leader's first output it shares. A member that can neither join the
+group's protocol nor group natively moves the group onto one it shares with the leader. On an idle
+leader a member without that one is left out; while the leader plays or is paused, the addition is
+refused when a member on the audio protocol it plays through can not follow.
 
 A plan stops at a step whose outcome decides what follows, and the change is planned again on a new
 snapshot from where it got to (`GroupProgress`). That is the admission of the members to add: it
