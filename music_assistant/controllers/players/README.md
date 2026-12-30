@@ -1007,11 +1007,8 @@ A group that forms (its leader has no other members and does not play) picks tha
 its members together, so the order they were asked in does not matter. Of the leader's outputs that
 every member needing an audio protocol can play on now, it takes the one that leaves the fewest
 other members out, then the one the leader prefers, else the one most of those members prefer, else
-the first by protocol priority. Each member joins on the output it prefers when that is of this
-protocol, else on its first available one: a speaker with a Sendspin client of its own and a
-Sendspin bridge joins on the one that can play. A regroup at a fresh start forms the group again the
-same way, so a group left on another protocol moves to the output its leader prefers once every
-member has it.
+the first by protocol priority. A regroup at a fresh start forms the group again the same way, so a
+group left on another protocol moves to the output its leader prefers once every member has it.
 
 A group that has members or plays already, and one whose members share no output with the leader,
 places its members one at a time, those that can not group natively first. The protocol the group is

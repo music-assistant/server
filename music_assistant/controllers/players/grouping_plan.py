@@ -1056,15 +1056,18 @@ class GroupRules:
             if self._groups_natively(child, parent, supports_native)
         }
         needing = [child for child in children if child.player_id not in native_ids]
+        if not needing:
+            return None
         shared = [
             protocol
             for output in parent.outputs
             if output.available
             and (protocol := self.snapshot.output_protocol(parent, output.output_id))
-            and PlayerFeature.SET_MEMBERS in protocol.features
-            and all(self._playable_output(child, protocol.domain) for child in needing)
+            and all(
+                self._group_protocol_output(child, protocol, protocol.domain) for child in needing
+            )
         ]
-        if not needing or not shared:
+        if not shared:
             return None
         votes = Counter(
             output.domain
@@ -1085,7 +1088,7 @@ class GroupRules:
                 1
                 for child in children
                 if child.player_id in native_ids
-                and not self._playable_output(child, protocol.domain)
+                and not self._group_protocol_output(child, protocol, protocol.domain)
             )
 
         # of equals the first one wins: the leader's outputs are in protocol priority order
@@ -1100,7 +1103,7 @@ class GroupRules:
         protocol_members: list[str] = []
         native_members: list[str] = []
         for child in sorted(children, key=lambda child: child.player_id in native_ids):
-            if output := self._playable_output(child, protocol.domain):
+            if output := self._group_protocol_output(child, protocol, protocol.domain):
                 protocol_members.append(self._member_protocol_id(child, output))
             else:
                 native_members.append(self._native_member_id(parent, child))
@@ -1535,23 +1538,6 @@ class GroupRules:
             for member_id in protocol.group_members
         ]
         return any(player_id not in batch for player_id in (*parent.group_members, *held))
-
-    def _playable_output(self, player: PlayerView, domain: str) -> OutputView | None:
-        """
-        Return the output of a protocol domain a player can play on now.
-
-        That is the output it prefers when that is one of them, else its first one.
-
-        :param player: The player.
-        :param domain: The protocol domain.
-        """
-        outputs = [
-            output for output in player.outputs if output.domain == domain and output.available
-        ]
-        return next(
-            (output for output in outputs if output.output_id == player.preferred_output),
-            outputs[0] if outputs else None,
-        )
 
     def _live_native_session(self, parent: PlayerView) -> bool:
         """

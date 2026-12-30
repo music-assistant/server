@@ -871,25 +871,6 @@ def test_a_leaders_preferred_output_does_not_drop_a_native_member_of_its_own_str
     assert _notes(notes, logging.WARNING) == []
 
 
-@pytest.mark.parametrize("order", [("k", "o"), ("o", "k")])
-def test_a_member_joins_on_its_output_of_the_protocol_that_can_play(
-    order: tuple[str, str],
-) -> None:
-    """
-    A speaker whose own Sendspin client is away joins on its Sendspin bridge.
-
-    k only has Sendspin: a client of its own that is away, and a bridge. So the group forms on
-    Sendspin, with k on its bridge.
-    """
-    world = _World()
-    _forming(world, {"o": DUAL})
-    world.protocol("sendspin_k", "k", "sendspin", available=False)
-    world.protocol("sendspin_bridge_k", "k", "sendspin")
-    world.player("k", "sendspin_k", "sendspin_bridge_k")
-    world.players["s"] = replace(world.players["s"], can_group_with=frozenset({"k", "o"}))
-    assert _joined(world, order) == [("sendspin_s", ["sendspin_bridge_k", "sendspin_o"])]
-
-
 @pytest.mark.parametrize("order", [("w", "b"), ("b", "w")])
 def test_a_live_native_session_keeps_a_mixed_batch_on_one_protocol(
     order: tuple[str, str],
