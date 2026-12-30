@@ -357,9 +357,12 @@ class AudioAnalysisProvider(Provider):
         try:
             analysis: AudioAnalysisData | None = None
             session = self._sessions.get(session_id)
+            if session is not None:
+                await self._feed_held_back_audio(session_id, session)
+                if self._sessions.get(session_id) is not session:
+                    # the session ended on the held back audio: finalized, failed or cancelled
+                    return
             try:
-                if session is not None:
-                    await self._feed_held_back_audio(session_id, session)
                 analysis = await self._finalize(session_id)
             except AudioAnalysisError as err:
                 if session is not None:
@@ -562,14 +565,27 @@ class AudioAnalysisProvider(Provider):
         """
 
     async def _feed_held_back_audio(self, session_id: str, session: AnalysisSessionData) -> None:
-        """Hand the provider the analysis audio that was held back while the stream ran."""
+        """Hand the provider the held back analysis audio, or abort the session if that fails."""
         analysis_audio = session.analysis_audio
         # taken first: a provider that finalizes from process_pcm_chunk gets here again
         session.analysis_audio = None
         if analysis_audio is None or not analysis_audio.is_resampled:
             return
-        for chunk in await self._run_offloaded(analysis_audio.flush):
-            await self.process_pcm_chunk(session_id, chunk)
+        try:
+            for chunk in await self._run_offloaded(analysis_audio.flush):
+                if self._sessions.get(session_id) is not session:
+                    return
+                await self.process_pcm_chunk(session_id, chunk)
+            return
+        except AudioAnalysisError as err:
+            reason, retry_at = err.reason, err.retry_at
+        except Exception as err:  # noqa: BLE001 - process_pcm_chunk is provider-implemented
+            reason = f"audio processing failed ({str(err) or type(err).__name__})"
+            retry_at = None
+        self.logger.warning("Error processing the last audio of %s: %s", session_id, reason)
+        # a session that ended meanwhile is not a failure, and its id may be in use again
+        if self._sessions.get(session_id) is session:
+            await self.abort(session_id, reason, retry_at)
 
     async def _load_models(self) -> None:
         """Load heavy models into memory. Override when has_unloadable_models is True."""

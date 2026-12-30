@@ -1043,10 +1043,97 @@ async def test_a_provider_that_finalizes_itself_gets_the_held_back_audio_first()
 
     # finalized during the second chunk of the stream: all of its two seconds arrived
     assert sum(len(chunk) for chunk in provider.chunks) == 2 * 48000 * 4
-    assert set(provider.chunks_at_finalize) == {2}
+    assert provider.chunks_at_finalize == [2]
     audio_analysis = provider.mass.streams.audio_analysis
     cast("AsyncMock", audio_analysis.set_audio_analysis).assert_awaited_once()
     cast("AsyncMock", audio_analysis.record_analysis_failure).assert_not_awaited()
+
+
+async def _start_with_a_held_back_second(provider: _RecordingProvider) -> None:
+    """Start a session of 1.001 s at 96 kHz: a whole second and a short tail are held back."""
+    await provider.start_analysis("s", MagicMock(), _stream_format(96000))
+    await provider.feed_pcm_chunk("s", b"\x00" * 96000 * 4)
+    await provider.feed_pcm_chunk("s", b"\x00" * 96 * 4)
+    assert provider.chunks == []
+
+
+async def test_a_provider_that_finalizes_itself_on_held_back_audio_finalizes_once() -> None:
+    """The end of the stream does not finalize again what the provider finalized itself."""
+    provider = _RecordingProvider(*_provider_arguments())
+    provider.on_chunk = provider.finalize
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert [len(chunk) for chunk in provider.chunks] == [48000 * 4]
+    assert provider.chunks_at_finalize == [1]
+    audio_analysis = provider.mass.streams.audio_analysis
+    cast("AsyncMock", audio_analysis.set_audio_analysis).assert_awaited_once()
+    cast("AsyncMock", audio_analysis.record_analysis_failure).assert_not_awaited()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_an_ending_session_leaves_a_new_one_under_its_id_alone(fails: bool) -> None:
+    """A session started under the id of an ending one gets none of its audio or failures."""
+    provider = _RecordingProvider(*_provider_arguments())
+
+    async def _replace_session(session_id: str) -> None:
+        await provider.cancel(session_id)
+        await provider.start_analysis(session_id, MagicMock(), _stream_format(96000))
+        if fails:
+            raise RuntimeError("boom")
+
+    provider.on_chunk = _replace_session
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert [len(chunk) for chunk in provider.chunks] == [48000 * 4]
+    assert provider.chunks_at_finalize == []
+    assert "s" in provider._sessions
+    record_failure = provider.mass.streams.audio_analysis.record_analysis_failure
+    cast("AsyncMock", record_failure).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "retry_at"),
+    [
+        (
+            AudioAnalysisError("no beat", retry_at=datetime(2030, 1, 1, tzinfo=UTC)),
+            "no beat",
+            datetime(2030, 1, 1, tzinfo=UTC),
+        ),
+        (RuntimeError("boom"), "audio processing failed (boom)", None),
+    ],
+)
+async def test_a_failure_on_held_back_audio_aborts_the_session(
+    error: Exception, reason: str, retry_at: datetime | None
+) -> None:
+    """The provider cleans up its own state and the failure is recorded once."""
+    own_state = {"s"}
+
+    class _StatefulProvider(_RecordingProvider):
+        async def cancel(self, session_id: str) -> None:
+            own_state.discard(session_id)
+            await super().cancel(session_id)
+
+    provider = _StatefulProvider(*_provider_arguments())
+    provider.on_chunk = AsyncMock(side_effect=error)
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert own_state == set()
+    assert provider._sessions == {}
+    assert len(provider.chunks) == 1
+    assert provider.chunks_at_finalize == []
+    audio_analysis = provider.mass.streams.audio_analysis
+    record_failure = cast("AsyncMock", audio_analysis.record_analysis_failure)
+    record_failure.assert_awaited_once()
+    assert record_failure.await_args is not None
+    assert record_failure.await_args.kwargs["reason"] == reason
+    assert record_failure.await_args.kwargs["retry_at"] == retry_at
+    cast("AsyncMock", audio_analysis.set_audio_analysis).assert_not_awaited()
 
 
 async def test_analysis_audio_is_made_off_the_event_loop() -> None:

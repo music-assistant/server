@@ -587,6 +587,33 @@ async def test_cancel_clears_all_session_state(provider: SmartFadesProvider) -> 
     assert data.vocal_fbank is None
 
 
+async def test_a_failure_on_the_last_audio_clears_all_session_state(
+    provider: SmartFadesProvider,
+) -> None:
+    """A failure on the audio held back until the end of a 96 kHz stream releases the session."""
+    audio_format = AudioFormat(
+        content_type=ContentType.PCM_S16LE, bit_depth=16, sample_rate=96000, channels=2
+    )
+    stream_details = Mock(
+        item_id="last_audio", provider="test", media_type=MediaType.TRACK, duration=120
+    )
+    record_failure = AsyncMock()
+    provider.mass.streams.audio_analysis.record_analysis_failure = record_failure  # type: ignore[method-assign]
+    session_id = "test:test:last_audio"
+    await provider.start_analysis(session_id, stream_details, audio_format)
+    await provider.feed_pcm_chunk(session_id, bytes(96000 * 4))
+    await provider.feed_pcm_chunk(session_id, bytes(96 * 4))
+
+    with patch.object(
+        provider, "_compute_musical_key_features", side_effect=RuntimeError("features failed")
+    ):
+        await provider.finalize(session_id)
+
+    assert provider._data == {}
+    assert provider._sessions == {}
+    record_failure.assert_awaited_once()
+
+
 async def test_finalize_error_clears_all_session_state(
     provider: SmartFadesProvider,
 ) -> None:
