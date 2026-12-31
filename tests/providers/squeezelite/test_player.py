@@ -970,9 +970,9 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
         metadata={
             "item_id": "library://track/1",
             "title": "Track",
-            "album": None,
-            "artist": None,
-            "image_url": None,
+            "album": "",
+            "artist": "",
+            "image_url": "",
             "duration": 198,
             "source_id": "queue_1",
             "queue_item_id": "q2",
