@@ -98,7 +98,7 @@ class Audibleprovider(MusicProvider):
 
     async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:
         """Get full audiobook details by id."""
-        return await self.helper.get_audiobook(asin=prov_audiobook_id)
+        return await self.helper.get_audiobook(asin=prov_audiobook_id, use_cache=False)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -310,7 +310,7 @@ class Audibleprovider(MusicProvider):
     def _library_item_needs_update(
         self, library_item: MediaItemType | LibraryItemSyncDetails, prov_item: MediaItemType
     ) -> bool:
-        """Fill missing book details on the next sync of an existing library."""
+        """Return True if the item changed or can fill in details the library item lacks."""
         if (
             isinstance(library_item, AudiobookSyncDetails)
             and isinstance(prov_item, Audiobook)

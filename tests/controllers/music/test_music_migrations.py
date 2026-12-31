@@ -50,45 +50,6 @@ MEDIA_TABLES = (
 )
 
 
-async def test_clear_empty_audible_descriptions(database: DatabaseConnection) -> None:
-    """Only placeholder descriptions on Audible audiobooks need a fresh lookup."""
-    await database.execute("ALTER TABLE audiobooks ADD COLUMN metadata TEXT")
-    await database.execute(
-        "CREATE TABLE provider_mappings (item_id INTEGER, media_type TEXT, provider_domain TEXT)"
-    )
-    await database.execute(
-        """INSERT INTO audiobooks (item_id, metadata) VALUES
-            (1, '{"description":"","chapters":[1]}'),
-            (2, '{"description":"None"}'),
-            (3, '{"description":"A voyage."}'),
-            (4, '{"description":"None"}'),
-            (5, '{"description":""}'),
-            (6, '{broken'),
-            (7, NULL)"""
-    )
-    await database.execute(
-        """INSERT INTO provider_mappings VALUES
-            (1, 'audiobook', 'audible'), (2, 'audiobook', 'audible'),
-            (3, 'audiobook', 'audible'), (4, 'audiobook', 'other'),
-            (5, 'podcast', 'audible'), (6, 'audiobook', 'audible'),
-            (7, 'audiobook', 'audible')"""
-    )
-    for _ in range(2):
-        await migrate_database(
-            MagicMock(), database, MagicMock(), prev_version=76, create_tables=AsyncMock()
-        )
-    rows = await database.get_rows_from_query("SELECT metadata FROM audiobooks ORDER BY item_id")
-    assert [row["metadata"] for row in rows] == [
-        '{"chapters":[1]}',
-        "{}",
-        '{"description":"A voyage."}',
-        '{"description":"None"}',
-        '{"description":""}',
-        "{broken",
-        None,
-    ]
-
-
 async def test_migration_adds_disc_subtitle_column_to_album_tracks(
     database: DatabaseConnection,
 ) -> None:
@@ -1575,6 +1536,54 @@ async def test_migration_of_the_length_of_plays_survives_missing_tables(
 
     columns = await _table_columns(database, DB_TABLE_PLAY_HISTORY)
     assert ("duration" in columns) is has_play_history
+
+
+@pytest.mark.parametrize(
+    ("domain", "metadata", "expected"),
+    [
+        ("audible", '{"description":"","label":"x"}', '{"label":"x"}'),
+        ("audible", '{"description":"None","label":"x"}', '{"label":"x"}'),
+        ("audible", '{"description":"A voyage."}', '{"description":"A voyage."}'),
+        ("other", '{"description":"None"}', '{"description":"None"}'),
+        ("audible", "{broken", "{broken"),
+        ("audible", None, None),
+    ],
+)
+async def test_migration_clears_placeholder_descriptions_of_audible_books(
+    database: DatabaseConnection, domain: str, metadata: str | None, expected: str | None
+) -> None:
+    """Only a placeholder description of an Audible book is cleared, also on a second run."""
+    await database.execute("ALTER TABLE audiobooks ADD COLUMN metadata json")
+    await database.execute(
+        f"CREATE TABLE {DB_TABLE_PROVIDER_MAPPINGS} "
+        "(media_type TEXT, item_id INTEGER, provider_domain TEXT)"
+    )
+    await database.insert("audiobooks", {"item_id": 1, "metadata": metadata})
+    await database.insert(
+        DB_TABLE_PROVIDER_MAPPINGS,
+        {"media_type": "audiobook", "item_id": 1, "provider_domain": domain},
+    )
+    logger = MagicMock()
+
+    for _ in range(2):
+        await migrate_database(
+            MagicMock(), database, logger, prev_version=77, create_tables=AsyncMock()
+        )
+        row = await database.get_row("audiobooks", {"item_id": 1})
+        assert row is not None
+        assert row["metadata"] == expected
+    logger.warning.assert_not_called()
+
+
+async def test_migration_of_audible_descriptions_survives_missing_columns(
+    database: DatabaseConnection,
+) -> None:
+    """The step for the Audible descriptions does not fail without the columns it reads."""
+    logger = MagicMock()
+    await migrate_database(
+        MagicMock(), database, logger, prev_version=77, create_tables=AsyncMock()
+    )
+    logger.warning.assert_called_once()
 
 
 async def test_migration_drops_the_token_from_audiobookshelf_image_urls(

@@ -1125,6 +1125,9 @@ class AudibleHelper:
         image_path = (audiobook_data.get("product_images") or {}).get("500")
         book.metadata.images = UniqueList(self._create_images(image_path))
 
+        # Chapters are not fetched during parsing - they are fetched lazily when streaming
+        # This avoids N+1 API calls during library sync
+
         return book
 
     async def _process_podcast_item(self, podcast_data: dict[str, Any]) -> Podcast | None:

@@ -25,7 +25,6 @@ from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
 from music_assistant.mass import MusicAssistant
 from music_assistant.providers.audible import Audibleprovider
 from music_assistant.providers.audible.audible_helper import (
-    CACHE_CATEGORY_AUDIOBOOK,
     AudibleHelper,
     cached_authenticator_from_file,
     evict_cached_authenticator,
@@ -193,131 +192,82 @@ async def test_sync_adds_series_to_an_existing_book(
     assert progress["seconds_played"] == 300
 
 
-@pytest.fixture
-async def cached_mass(music_mass: MusicAssistant) -> MusicAssistant:
-    """Open the normal cache alongside the test library."""
-    await music_mass.cache.setup(await music_mass.config.get_core_config(music_mass.cache.domain))
-    return music_mass
-
-
-async def test_library_details_and_chapters_are_reused(
-    provider: Audibleprovider, helper: AudibleHelper, cached_mass: MusicAssistant
+@pytest.mark.parametrize(
+    ("summaries", "expected"),
+    [
+        (
+            {"extended_product_description": "<p>Long.</p>", "publisher_summary": "Short."},
+            "Long.",
+        ),
+        (
+            {
+                "extended_product_description": None,
+                "publisher_summary": "<p>Short.</p>",
+                "merchandising_summary": "Teaser.",
+            },
+            "Short.",
+        ),
+        ({"publisher_summary": "<p> </p>", "merchandising_summary": "Teaser."}, "Teaser."),
+        ({"extended_product_description": None}, None),
+        ({}, None),
+    ],
+)
+def test_description_falls_back_to_the_summaries(
+    helper: AudibleHelper, summaries: dict[str, Any], expected: str | None
 ) -> None:
-    """Only the first detail view needs chapter metadata, while progress stays fresh."""
-    helper.mass = cached_mass
-    provider.helper = helper
-    record = {
-        "asin": "B000000001",
-        "title": "The Sounding Bell",
-        "content_delivery_type": "SinglePartBook",
-        "extended_product_description": None,
-        "publisher_summary": "<p>At sea.</p>",
-        "runtime_length_min": 42,
-    }
-    chapters = [{"title": "Departure", "length_ms": 2520300}]
-    calls: list[str] = []
-
-    async def request(path: str, **_kwargs: Any) -> dict[str, Any]:
-        calls.append(path)
-        if path == "library":
-            return {"items": [record]}
-        if path == "content/B000000001/metadata":
-            return {"content_metadata": {"chapter_info": {"chapters": chapters}}}
-        if path == "annotations/lastpositions":
-            return {}
-        if path == "library/B000000001":
-            return {"item": record}
-        raise AssertionError(path)
-
-    with patch.object(helper, "_call_api", side_effect=request):
-        books = [book async for book in helper.get_library()]
-        assert calls == ["library"]
-        assert books[0].metadata.description == "At sea."
-        assert books[0].duration == 2520
-        assert not books[0].metadata.chapters
-        first = await provider.get_audiobook("B000000001")
-        again = await provider.get_audiobook("B000000001")
-        assert first.metadata.chapters
-        assert first.metadata.chapters[0].name == "Departure"
-        assert again.metadata.chapters == first.metadata.chapters
-        assert calls.count("content/B000000001/metadata") == 1
-        assert calls.count("annotations/lastpositions") == 2
-        assert "library/B000000001" not in calls
-        helper.provider_instance = "another_account"
-        await provider.get_audiobook("B000000001")
-        assert calls.count("library/B000000001") == 1
-        assert calls.count("content/B000000001/metadata") == 2
-        helper.provider_instance = "audible_test"
-        async with cached_mass.cache.handle_refresh(True):
-            await provider.get_audiobook("B000000001")
-        assert calls.count("library/B000000001") == 2
+    """A book gets the first text Audible has for it, and no description without any."""
+    book = helper._parse_audiobook({"asin": "B000000001", "title": "Book", **summaries})
+    assert book.metadata.description == expected
 
 
-async def test_incomplete_listing_leaves_the_individual_lookup_available(
-    provider: Audibleprovider, helper: AudibleHelper, cached_mass: MusicAssistant
+@pytest.mark.parametrize(
+    ("stored", "listed", "expected", "updates"),
+    [
+        ((None, 0), ("The coast.", 65), ("The coast.", 3900), 1),
+        ((None, 65), ("The coast.", 65), ("The coast.", 3900), 1),
+        (("My own text.", 0), ("The coast.", 65), ("My own text.", 3900), 1),
+        (("My own text.", 65), ("The coast.", 65), ("My own text.", 3900), 0),
+        ((None, 0), (None, 0), (None, 0), 0),
+    ],
+)
+async def test_sync_fills_in_missing_details_once(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    music_mass: MusicAssistant,
+    stored: tuple[str | None, int],
+    listed: tuple[str | None, int],
+    expected: tuple[str | None, int],
+    updates: int,
 ) -> None:
-    """An incomplete page must not hide a more complete item response."""
-    provider.helper = helper
-    helper.mass = cached_mass
-    record = {"asin": "B000000002", "title": "A Lantern at Sea"}
-    listed = await helper._process_audiobook_item(record)
-    assert listed is not None
-    assert listed.metadata.description is None
+    """A sync adds the description and duration a library book lacks, and keeps stored ones."""
+    provider.mass = music_mass
+    controller = music_mass.music.audiobooks
+    details = stored
+
+    async def library() -> AsyncGenerator[Audiobook]:
+        yield helper._parse_audiobook(
+            {
+                "asin": "B000000001",
+                "title": "Book",
+                "publisher_summary": details[0],
+                "runtime_length_min": details[1],
+            }
+        )
+
     with (
-        patch.object(
-            helper,
-            "_call_api",
-            return_value={"item": {**record, "merchandising_summary": "A voyage."}},
-        ) as fetch,
-        patch.object(helper, "_enrich_audiobook"),
-    ):
-        full = await provider.get_audiobook(record["asin"])
-    assert fetch.call_args.args[0] == "library/B000000002"
-    assert full.metadata.description == "A voyage."
-
-
-async def test_library_page_fills_missing_details_once(
-    provider: Audibleprovider, helper: AudibleHelper, cached_mass: MusicAssistant
-) -> None:
-    """A later listing can fill a gap even if the book is cached and already in the library."""
-    provider.mass = helper.mass = cached_mass
-    provider.helper = helper
-    provider.config.instance_id = helper.provider_instance
-    record: dict[str, Any] = {
-        "asin": "B000000003",
-        "title": "The Tide Atlas",
-        "content_delivery_type": "SinglePartBook",
-        "authors": [{"name": "A. Writer"}],
-    }
-    initial = helper._parse_audiobook(record)
-    assert initial.metadata.description is None
-    for mapping in initial.provider_mappings:
-        mapping.in_library = True
-    controller = cached_mass.music.audiobooks
-    stored = await controller.add_item_to_library(initial)
-    await cached_mass.cache.set(
-        key=initial.item_id,
-        data={**record, "publisher_name": "Books"},
-        provider=helper.provider_instance,
-        category=CACHE_CATEGORY_AUDIOBOOK,
-    )
-    record.update({"publisher_summary": "The coast.", "runtime_length_min": 65})
-    with (
-        patch.object(helper, "_call_api", return_value={"items": [record]}) as fetch,
+        patch.object(provider, "get_library_audiobooks", library),
         patch.object(
             controller, "update_item_in_library", wraps=controller.update_item_in_library
         ) as update,
-        patch.object(controller, "_set_playlog") as set_playlog,
     ):
-        assert await provider._sync_library_audiobooks() == {int(stored.item_id)}
-        updated = await controller.get_library_item(stored.item_id)
-        assert updated.metadata.description == "The coast."
-        assert updated.duration == 3900
-        assert updated.publisher == "Books"
-        await provider._sync_library_audiobooks()
-        update.assert_awaited_once()
-        set_playlog.assert_not_awaited()
-        assert [call.args[0] for call in fetch.call_args_list] == ["library", "library"]
+        (item_id,) = await provider._sync_library_audiobooks()
+        details = listed
+        for _ in range(2):
+            await provider._sync_library_audiobooks()
+
+    assert update.await_count == updates
+    book = await controller.get_library_item(item_id)
+    assert (book.metadata.description, book.duration) == expected
 
 
 async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:

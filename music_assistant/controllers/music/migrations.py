@@ -1479,7 +1479,10 @@ async def migrate_database(  # noqa: C901, PLR0912, PLR0915
     if prev_version <= 76:
         # the length of each play, so listening time covers tracks outside the library too
         await _add_play_history_duration(database, logger)
-        await _clear_empty_audible_descriptions(database)
+
+    if prev_version <= 77:
+        # placeholders the Audible provider stored for books without a long description
+        await _clear_empty_audible_descriptions(database, logger)
 
     # (re)build the FTS search tables so they are in sync with the content tables;
     # this both populates them on first migration to the FTS-enabled schema and
@@ -2243,25 +2246,6 @@ def _station_radio_metadata(metadata: Any) -> Any:
     return serialize_to_json(value) if changed else metadata
 
 
-async def _clear_empty_audible_descriptions(database: DatabaseConnection) -> None:
-    """Let the next sync fill descriptions that earlier Audible imports stored as placeholders."""
-    if not (
-        {"item_id", "metadata"} <= await _table_columns(database, DB_TABLE_AUDIOBOOKS)
-        and {"item_id", "media_type", "provider_domain"}
-        <= await _table_columns(database, DB_TABLE_PROVIDER_MAPPINGS)
-    ):
-        return
-    await database.execute(
-        f"""UPDATE {DB_TABLE_AUDIOBOOKS}
-            SET metadata = json_remove(metadata, '$.description')
-            WHERE item_id IN (
-                SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS}
-                WHERE media_type = 'audiobook' AND provider_domain = 'audible'
-            ) AND CASE WHEN json_valid(metadata)
-                THEN json_extract(metadata, '$.description') END IN ('', 'None')"""
-    )
-
-
 async def _table_columns(database: DatabaseConnection, table: str) -> set[str]:
     """Return the column names of a table, empty when the table does not exist."""
     return {
@@ -2345,3 +2329,19 @@ async def _add_play_history_duration(database: DatabaseConnection, logger: loggi
         )
     except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
         logger.warning("Could not fill in the length of earlier plays: %s", err)
+
+
+async def _clear_empty_audible_descriptions(
+    database: DatabaseConnection, logger: logging.Logger
+) -> None:
+    """Clear the placeholder descriptions of Audible audiobooks, so the next sync can fill them."""
+    try:
+        await database.execute(
+            f"UPDATE {DB_TABLE_AUDIOBOOKS} SET metadata = json_remove(metadata, '$.description') "
+            f"WHERE item_id IN (SELECT item_id FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            "WHERE media_type = 'audiobook' AND provider_domain = 'audible') "
+            "AND CASE WHEN json_valid(metadata) "
+            "THEN json_extract(metadata, '$.description') END IN ('', 'None')"
+        )
+    except Exception as err:  # noqa: BLE001 - must not fail the migration, which resets the library
+        logger.warning("Could not clear the empty descriptions of Audible audiobooks: %s", err)
