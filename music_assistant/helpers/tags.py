@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 from uuid import UUID
 
-from music_assistant_models.enums import AlbumType
+from music_assistant_models.enums import AlbumType, SpatialFormat
 from music_assistant_models.errors import InvalidDataError
 
 # mutagen is only needed when actually reading/writing tags of local files, so it is
@@ -25,16 +25,27 @@ from music_assistant_models.errors import InvalidDataError
 if TYPE_CHECKING:
     from mutagen._vorbis import VCommentDict
     from mutagen.apev2 import APEv2
+    from mutagen.asf import ASFTags
     from mutagen.id3 import ID3Tags
     from mutagen.mp4 import MP4Tags
 
 from music_assistant.constants import MASS_LOGGER_NAME, UNKNOWN_ARTIST
-from music_assistant.helpers.ffmpeg import tls_verify_args, user_agent_args
+from music_assistant.helpers.ffmpeg import (
+    spatial_format_from_profile,
+    tls_verify_args,
+    user_agent_args,
+)
 from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.process import (
     AsyncProcess,
     descriptor_path,
     open_in_thread,
+)
+from music_assistant.helpers.rating import (
+    stars_from_fraction,
+    stars_from_number,
+    stars_from_popm,
+    stars_from_wma,
 )
 from music_assistant.helpers.security import has_control_chars
 from music_assistant.helpers.util import infer_album_type, try_parse_int
@@ -69,6 +80,29 @@ _ALBUM_DATE_TAGS = ("date", "originaldate", "tdor", "originalyear", "tory")
 _NARRATOR_TAGS = ("narrator", "narratedby")
 _WRITER_TAGS = ("writers", "writer")
 
+# ASF attributes ffprobe leaves under their raw name or cuts down to their first value:
+# (attribute, result key)
+_ASF_SINGLE_ATTRIBUTES = (
+    ("WM/Year", "date"),
+    ("WM/OriginalReleaseTime", "originaldate"),
+    ("WM/OriginalReleaseYear", "originalyear"),
+    ("WM/Lyrics", "lyrics"),
+    ("WM/TitleSortOrder", "titlesort"),
+    ("WM/AlbumSortOrder", "albumsort"),
+    ("WM/SetSubTitle", "discsubtitle"),
+)
+_ASF_LIST_ATTRIBUTES = (
+    ("WM/ARTISTS", "artists"),
+    ("WM/ALBUMARTISTS", "albumartists"),
+    ("WM/Genre", "genre"),
+    ("MusicBrainz/Artist Id", "musicbrainzartistid"),
+    ("MusicBrainz/Album Artist Id", "musicbrainzalbumartistid"),
+    ("WM/Barcode", "barcode"),
+    ("WM/ISRC", "isrc"),
+    ("WM/ArtistSortOrder", "artistsort"),
+    ("WM/AlbumArtistSortOrder", "albumartistsort"),
+)
+
 # MP4 atoms copied straight into the result: (atom, result key)
 _MP4_SINGLE_ATOMS = (
     ("©nam", "title"),
@@ -95,6 +129,7 @@ _MP4_FREEFORM_SINGLE_TAGS = (
     ("MusicBrainz Track Id", "musicbrainztrackid"),
     ("MusicBrainz Recording Id", "musicbrainzrecordingid"),
     ("MusicBrainz Release Track Id", "musicbrainzreleasetrackid"),
+    ("Acoustid Id", "acoustidid"),
     ("REPLAYGAIN_TRACK_GAIN", "replaygaintrackgain"),
     ("REPLAYGAIN_ALBUM_GAIN", "replaygainalbumgain"),
 )
@@ -107,6 +142,11 @@ _MP4_FREEFORM_LIST_TAGS = (
     ("BARCODE", "barcode"),
     ("ISRC", "tsrc"),
 )
+# _parse_mp4_tags reports cover art under this key, which _parse_tags_output takes out again
+_MP4_COVER_KEY = "covr"
+# the rating in stars. The underscore keeps it apart from the tags ffprobe reports, whose names
+# are normalized: those hold a "rating" that is the explicit flag (rtng) of an MP4 file
+_RATING_KEY = "rating_stars"
 
 
 def clean_tuple(values: Iterable[str]) -> tuple[str, ...]:
@@ -385,6 +425,8 @@ class AudioTags:
     tags: dict[str, Any]
     has_cover_image: bool
     filename: str
+    # the spatial audio of the audio stream, None for plain channels
+    spatial_format: SpatialFormat | None = None
 
     @property
     def title(self) -> str:
@@ -398,6 +440,11 @@ class AudioTags:
             if len(title_parts) >= 2:
                 return title_parts[1].strip()
         return title
+
+    @property
+    def rating(self) -> float | None:
+        """Return the rating in stars (0.5-5.0 in half-star steps), or None when not rated."""
+        return self.tags.get(_RATING_KEY)
 
     @property
     def version(self) -> str:
@@ -680,6 +727,11 @@ class AudioTags:
         return ()
 
     @property
+    def acoustid(self) -> str | None:
+        """Return the AcoustID tag if present (never the AcoustID fingerprint)."""
+        return self.tags.get("acoustidid")
+
+    @property
     def barcode(self) -> str | None:
         """Return barcode (upc/ean) tag(s)."""
         for tag_name in ("barcode", "upc", "ean"):
@@ -810,6 +862,7 @@ class AudioTags:
             tags=tags,
             has_cover_image=has_cover_image,
             filename=filename,
+            spatial_format=spatial_format_from_profile(audio_stream.get("profile")),
         )
 
     def get(self, key: str, default: Any | None = None) -> Any:
@@ -971,6 +1024,9 @@ def _parse_tags_output(
         # but we also try to extract some extra tags for local files using mutagen
         if not input_file.startswith("http") and Path(source).is_file():
             extra_tags = parse_tags_mutagen(input_file, fd)
+            # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+            if extra_tags.pop(_MP4_COVER_KEY, False):
+                tags.has_cover_image = True
             if extra_tags:
                 tags.tags.update(extra_tags)
             # APEv2 cover art is not exposed as video streams by FFmpeg
@@ -1140,6 +1196,19 @@ def _store_series_tags(result: dict[str, Any], values_by_key: dict[str, list[str
             result[key] = values[0]
 
 
+def _store_rating(result: dict[str, Any], *ratings: float | None) -> None:
+    """Store the first rating that is set, of those the tags of a file give."""
+    # callers put FMPS_RATING first: its scale is defined, while the others hold what the
+    # program that wrote them made of it
+    if rating := next((x for x in ratings if x is not None), None):
+        result[_RATING_KEY] = rating
+
+
+def _first_value(values: list[str] | None) -> str | None:
+    """Return the first value of a tag, None when it has none."""
+    return values[0] if values else None
+
+
 def _first_present(
     get_values: Callable[[str], list[str] | None], keys: Iterable[str]
 ) -> list[str] | None:
@@ -1212,6 +1281,15 @@ def _parse_mp4_tags(tags: MP4Tags) -> dict[str, Any]:
         list(tags["©wrt"]) if "©wrt" in tags else None,
     )
     _store_series_tags(result, freeform)
+    _store_rating(
+        result,
+        stars_from_fraction(_first_value(freeform.get("fmpsrating"))),
+        stars_from_number(_first_value(freeform.get("rating"))),
+        stars_from_number(_first_value(tags.get("rate"))),  # type: ignore[no-untyped-call]
+    )
+
+    if tags.get("covr"):  # type: ignore[no-untyped-call]
+        result[_MP4_COVER_KEY] = True
 
     return result
 
@@ -1339,7 +1417,7 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
     # Additional tags
     if barcode := _id3_get_tag_text(tags, "TXXX:BARCODE"):
         result["barcode"] = barcode
-    if tsrc := _id3_get_tag_text(tags, "TXXX:TSRC"):
+    if tsrc := _id3_get_tag_text(tags, "TSRC"):
         result["tsrc"] = tsrc
 
     # Sort tags (multi-value to support multiple artists)
@@ -1375,6 +1453,10 @@ def _parse_id3_tags(tags: ID3Tags) -> dict[str, Any]:
         list(composer) if (composer := _id3_get_tag_text(tags, "TCOM")) else None,
     )
     _store_series_tags(result, user_frames)
+
+    # a file can carry one POPM frame per rater, so take the highest
+    if popm_ratings := [frame.rating for frame in tags.getall("POPM")]:  # type: ignore[no-untyped-call]
+        _store_rating(result, stars_from_popm(max(popm_ratings)))
 
     return result
 
@@ -1441,7 +1523,7 @@ def _parse_vorbis_artist_tags(tags: VCommentDict, result: dict[str, Any]) -> Non
         result["albumartists"] = albumartists
 
 
-def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
+def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:  # noqa: PLR0915
     """
     Parse Vorbis comment tags (FLAC, OGG Vorbis, OGG Opus, etc.).
 
@@ -1534,6 +1616,23 @@ def _parse_vorbis_tags(tags: VCommentDict) -> dict[str, Any]:
         audiobook_tags.get("composer"),
     )
     _store_series_tags(result, audiobook_tags)
+    _store_rating(
+        result,
+        stars_from_fraction(_vorbis_get_single(tags, "FMPS_RATING")),
+        stars_from_number(_vorbis_get_single(tags, "RATING")),
+        # Picard and Quod Libet write one field per rater, as RATING:<email>: take the highest
+        max(
+            filter(
+                None,
+                (
+                    stars_from_fraction(values[0])
+                    for key, values in audiobook_tags.items()
+                    if key.startswith("rating:")
+                ),
+            ),
+            default=None,
+        ),
+    )
 
     return result
 
@@ -1716,6 +1815,62 @@ def _parse_apev2_tags(tags: APEv2) -> dict[str, Any]:
         audiobook_tags.get("composer"),
     )
     _store_series_tags(result, audiobook_tags)
+    _store_rating(
+        result,
+        stars_from_fraction(_apev2_get_single(tags, "FMPS_RATING")),
+        stars_from_number(_apev2_get_single(tags, "RATING")),
+    )
+
+    return result
+
+
+def _asf_get_values(tags: ASFTags, name: str) -> list[str]:
+    """
+    Get the values of an ASF attribute as text.
+
+    :param tags: ASFTags from mutagen.
+    :param name: Attribute name (case sensitive).
+    """
+    values = tags.get(name, [])  # type: ignore[no-untyped-call]
+    return [text for value in values if (text := str(value))]
+
+
+def _parse_asf_tags(tags: ASFTags) -> dict[str, Any]:
+    """
+    Parse ASF tags (WMA files) from mutagen ASFTags object.
+
+    Only the tags ffprobe does not read in full are parsed here.
+    See: https://picard-docs.musicbrainz.org/en/appendices/tag_mapping.html
+
+    :param tags: The ASFTags object from mutagen.
+    """
+    result: dict[str, Any] = {}
+
+    # Author and WM/AlbumArtist may hold one value per artist, of which ffprobe keeps the first
+    if len(artists := _asf_get_values(tags, "Author")) > 1:
+        result["artists"] = artists
+    if len(albumartists := _asf_get_values(tags, "WM/AlbumArtist")) > 1:
+        result["albumartists"] = albumartists
+
+    # the explicit WM/ARTISTS and WM/ALBUMARTISTS take precedence over these
+    for name, key in _ASF_LIST_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values
+    for name, key in _ASF_SINGLE_ATTRIBUTES:
+        if values := _asf_get_values(tags, name):
+            result[key] = values[0]
+
+    # Compilation flag, which Picard writes as text instead of a bool
+    if compilation := _asf_get_values(tags, "WM/IsCompilation"):
+        result["compilation"] = "1" if compilation[0] in ("1", "True") else "0"
+
+    # album type may be multi-value; join them
+    if albumtypes := _asf_get_values(tags, "MusicBrainz/Album Type"):
+        result["musicbrainzalbumtype"] = ";".join(albumtypes)
+
+    _store_rating(
+        result, stars_from_wma(_first_value(_asf_get_values(tags, "WM/SharedUserRating")))
+    )
 
     return result
 
@@ -1725,7 +1880,7 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
     Parse tags from an audio file using Mutagen.
 
     Supports Vorbis comments (FLAC, OGG), ID3 tags (MP3), MP4 tags (AAC/M4A/ALAC),
-    and APEv2 tags (WavPack, Musepack, Monkey's Audio).
+    APEv2 tags (WavPack, Musepack, Monkey's Audio) and ASF tags (WMA).
 
     :param input_file: Path to the audio file.
     :param fd: An open descriptor of the audio file to read it through instead of its path.
@@ -1733,6 +1888,7 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
     import mutagen  # noqa: PLC0415
     from mutagen._vorbis import VCommentDict  # noqa: PLC0415
     from mutagen.apev2 import APEv2  # noqa: PLC0415
+    from mutagen.asf import ASFTags  # noqa: PLC0415
     from mutagen.id3 import ID3Tags  # noqa: PLC0415
     from mutagen.mp4 import MP4Tags  # noqa: PLC0415
 
@@ -1759,6 +1915,9 @@ def parse_tags_mutagen(input_file: str, fd: int | None = None) -> dict[str, Any]
         # Check if ID3 tags (MP3, AIFF, WAV, etc.)
         elif isinstance(audio.tags, ID3Tags):
             result = _parse_id3_tags(audio.tags)
+        # Check if ASF tags (WMA)
+        elif isinstance(audio.tags, ASFTags):
+            result = _parse_asf_tags(audio.tags)
 
         return result
     except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
@@ -1827,7 +1986,9 @@ def get_apev2_image(input_file: str) -> bytes | None:
 
 
 async def get_embedded_image(
-    input_file: str, opener: Callable[[str, int], int] | None = None
+    input_file: str,
+    opener: Callable[[str, int], int] | None = None,
+    verify_ssl: bool = True,
 ) -> bytes | None:
     """
     Return embedded image data.
@@ -1838,20 +1999,23 @@ async def get_embedded_image(
     :param input_file: The local file or http(s) URL holding the image.
     :param opener: Opens input_file like the opener of open(), with the os.open flags, and
         returns its descriptor; the file is then only read through that descriptor.
+    :param verify_ssl: Whether the certificate of an https source must be verified.
     """
     if has_control_chars(input_file):
         return None
     if opener is None:
-        return await _get_embedded_image(input_file, input_file)
+        return await _get_embedded_image(input_file, input_file, verify_ssl=verify_ssl)
     fd = await open_in_thread(opener, input_file, os.O_RDONLY)
     try:
-        return await _get_embedded_image(input_file, descriptor_path(fd), (fd,))
+        return await _get_embedded_image(
+            input_file, descriptor_path(fd), (fd,), verify_ssl=verify_ssl
+        )
     finally:
         os.close(fd)
 
 
 async def _get_embedded_image(
-    input_file: str, source: str, pass_fds: tuple[int, ...] = ()
+    input_file: str, source: str, pass_fds: tuple[int, ...] = (), verify_ssl: bool = True
 ) -> bytes | None:
     """Return the image embedded in input_file, read from source (opened with pass_fds)."""
     is_url = input_file.startswith(("http://", "https://"))
@@ -1866,6 +2030,11 @@ async def _get_embedded_image(
         if _format_uses_apev2(ext):
             if img_data := await asyncio.to_thread(get_apev2_image, source):
                 return img_data
+        # FFmpeg skips MP4 cover art that has no image type, as Chapter and Verse writes it
+        if ext in ("m4a", "m4b", "mp4") and (
+            img_data := await asyncio.to_thread(_get_mp4_image, source)
+        ):
+            return img_data
 
     # Use FFmpeg for all other cases (URLs, ID3 tags, Vorbis comments, etc.)
     args = [
@@ -1877,6 +2046,7 @@ async def _get_embedded_image(
         # URL may not open local files, whatever either of them references
         "-protocol_whitelist",
         "http,https,tcp,tls" if is_url else "file",
+        *tls_verify_args(source, verify_ssl),
         *user_agent_args(source),
         "-i",
         source,
@@ -2212,3 +2382,16 @@ def _parse_release_date(value: str) -> datetime | None:
         with suppress(ValueError):
             return datetime(year, 1, 1, tzinfo=UTC)
     return None
+
+
+def _get_mp4_image(path: str) -> bytes | None:
+    """Return the first cover image of an MP4 file, or None when it has none or cannot be read."""
+    from mutagen.mp4 import MP4  # noqa: PLC0415
+
+    try:
+        audio = MP4(path)  # type: ignore[no-untyped-call]
+    except Exception as err:  # noqa: BLE001 - mutagen raises undocumented errors
+        LOGGER.debug("Error reading cover art from %s: %s", path, err)
+        return None
+    covers = audio.tags.get("covr") if audio.tags else None
+    return bytes(covers[0]) if covers else None

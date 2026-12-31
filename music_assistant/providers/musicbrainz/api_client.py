@@ -163,6 +163,17 @@ class MusicBrainzAPIClient:
         """
         return await self._fetch(endpoint, kwargs)
 
+    async def fetch_data(self, /, endpoint: str, **kwargs: str) -> Any:
+        """
+        Fetch data from the MusicBrainz API without caching it.
+
+        For a caller that caches what it derives from the answer instead.
+
+        :param endpoint: API endpoint path (e.g. ``release``).
+        :param kwargs: Additional query parameters forwarded as URL params.
+        """
+        return await self._fetch(endpoint, kwargs)
+
     @asynccontextmanager
     async def aggregate_scope(
         self,

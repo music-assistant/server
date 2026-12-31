@@ -28,9 +28,9 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import PlaybackMethod
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import TRACK_BY_TRACK_ADVANCE_DELAY
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from tests.common import bare_queue_controller
 from tests.controllers.player_queues import player_kinds
 
 if TYPE_CHECKING:
@@ -92,7 +92,7 @@ class _Rig:
             played_session_id=SESSION_ID,
         )
         self.tasks: list[CoroutineType[Any, Any, None]] = []
-        ctrl = self.ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+        ctrl = self.ctrl = bare_queue_controller()
         ctrl._queue_data = {QUEUE_ID: self.queue_data}
         self.logger = ctrl.logger = MagicMock()
         ctrl.play_index = AsyncMock()  # type: ignore[method-assign]

@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import PodcastEpisode, Track
 
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.spotify.provider import (
     _PLAYLIST_PAGINATION_STATE_LIMIT,
     SpotifyProvider,
@@ -103,10 +104,18 @@ def _use_real_page_cache(
     ) -> None:
         page_cache[(key, checksum)] = data
 
+    async def cache_delete_prefix(prefix: str, **_kwargs: Any) -> None:
+        for entry in [entry for entry in page_cache if entry[0].startswith(prefix)]:
+            del page_cache[entry]
+
     cache_get_mock = AsyncMock(side_effect=cache_get)
     cache_set_mock = AsyncMock(side_effect=cache_set)
     harness.provider.mass.cache.get = cache_get_mock  # type: ignore[method-assign]
     harness.provider.mass.cache.set = cache_set_mock  # type: ignore[method-assign]
+    harness.provider.mass.cache.delete = AsyncMock()  # type: ignore[method-assign]
+    harness.provider.mass.cache.delete_prefix = AsyncMock(  # type: ignore[method-assign]
+        side_effect=cache_delete_prefix
+    )
     get_data_mock = AsyncMock(side_effect=get_data)
     harness.provider._get_data = get_data_mock  # type: ignore[method-assign]
     return get_data_mock, cache_get_mock, cache_set_mock
@@ -248,12 +257,12 @@ async def test_changed_snapshot_refetches_cached_pages() -> None:
 
 
 @pytest.mark.parametrize(
-    ("dev_session_active", "use_global_session", "playlist"),
+    ("dev_session_active", "use_global_session", "playlist", "checksum"),
     [
-        (True, False, {"snapshot_id": "snapshot-1", "items": {"total": 51}}),
-        (True, True, {"snapshot_id": "snapshot-1"}),
-        (True, True, {"snapshot_id": "snapshot-1", "items": None}),
-        (False, False, {"snapshot_id": "snapshot-1"}),
+        (True, False, {"snapshot_id": "snapshot-1", "items": {"total": 51}}, "snapshot-1.51"),
+        (True, True, {"snapshot_id": "snapshot-1"}, "snapshot-1.0"),
+        (True, True, {"snapshot_id": "snapshot-1", "items": None}, "snapshot-1.0"),
+        (False, False, {"snapshot_id": "snapshot-1"}, "snapshot-1.0"),
     ],
     ids=[
         "developer-session",
@@ -263,7 +272,7 @@ async def test_changed_snapshot_refetches_cached_pages() -> None:
     ],
 )
 async def test_playlist_snapshot_request(
-    dev_session_active: bool, use_global_session: bool, playlist: dict[str, Any]
+    dev_session_active: bool, use_global_session: bool, playlist: dict[str, Any], checksum: str
 ) -> None:
     """
     The snapshot is read from the playlist itself, and a missing item total does not block pages.
@@ -287,7 +296,7 @@ async def test_playlist_snapshot_request(
     )
     harness.get_page.assert_awaited_once_with(
         f"playlists/{PLAYLIST_ID}/items",
-        "snapshot-1",
+        checksum,
         limit=50,
         offset=50,
         additional_types="track,episode",
@@ -331,7 +340,7 @@ async def test_playlist_items_hidden_from_developer_session_are_read_globally() 
 
     harness.get_page.assert_awaited_once_with(
         f"playlists/{PLAYLIST_ID}/items",
-        "s1",
+        "s1.100",
         limit=50,
         offset=50,
         additional_types="track,episode",
@@ -522,7 +531,7 @@ async def test_playlist_identities_do_not_share_pagination_metadata() -> None:
         "private-b-snapshot",
         "liked-etag",
     ]
-    assert harness.get_playlist.await_count == 2
+    harness.get_playlist.assert_not_awaited()
     assert harness.requires_global.await_count == 2
 
 
@@ -594,6 +603,60 @@ async def test_restricted_playlist_page_retries_with_global_session() -> None:
     ] == [("snapshot-1", False), ("snapshot-1", True)]
     harness.set_global.assert_awaited_once_with(PLAYLIST_ID)
     assert tracks[0].item_id == "global-track"
+
+
+@pytest.mark.parametrize("needs_global_session", [False, True])
+async def test_refresh_of_an_unchanged_playlist_takes_one_request(
+    mass_minimal: MusicAssistant, needs_global_session: bool
+) -> None:
+    """A refresh only asks for the snapshot, on the session that may read the playlist."""
+    await mass_minimal.cache._setup_database()
+    harness = _make_provider()
+    provider = harness.provider
+    provider.mass = mass_minimal
+    for method in (
+        "get_playlist",
+        "_playlist_requires_global_token",
+        "_set_playlist_requires_global_token",
+        "_get_playlist_snapshot",
+        "_get_data_with_caching",
+    ):
+        provider.__dict__.pop(method)
+
+    async def get_data(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        if needs_global_session and not kwargs.get("use_global_session"):
+            raise MediaNotFoundError("developer session forbidden")
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {
+                "id": PLAYLIST_ID,
+                "name": "Playlist",
+                "owner": {"id": "owner", "display_name": "Owner"},
+                "collaborative": False,
+                "external_urls": {"spotify": f"https://open.spotify.com/playlist/{PLAYLIST_ID}"},
+                "images": [],
+                "snapshot_id": "s1",
+                "items": {"total": 120},
+            }
+        return _playlist_page(120, f"track-{kwargs['offset']}")
+
+    async def list_playlist() -> list[str]:
+        pages = [await provider.get_playlist_tracks(PLAYLIST_ID, page=page) for page in range(4)]
+        return [track.item_id for page in pages for track in page]
+
+    get_data_mock = AsyncMock(side_effect=get_data)
+    provider._get_data = get_data_mock  # type: ignore[method-assign]
+    listed = await list_playlist()
+    get_data_mock.reset_mock()
+
+    async with mass_minimal.cache.handle_refresh(True):
+        refreshed = await list_playlist()
+
+    get_data_mock.assert_awaited_once_with(
+        f"playlists/{PLAYLIST_ID}",
+        fields="snapshot_id,items(total)",
+        use_global_session=needs_global_session,
+    )
+    assert refreshed == listed == ["track-0", "track-50", "track-100"]
 
 
 async def test_playlist_entries_withheld_from_developer_session_are_read_globally() -> None:
@@ -765,13 +828,12 @@ async def test_playlist_episodes_are_parsed_as_episodes() -> None:
 async def test_remove_playlist_items_uses_episode_uri_for_episodes() -> None:
     """Removing an episode from a playlist sends an episode URI, not a track URI."""
     harness = _make_provider()
-    pages = {
-        0: {"items": [{"item": _spotify_episode("episode-1")}]},
-        1: {"items": [{"track": _spotify_track("track-1")}]},
-    }
+    items = [{"item": _spotify_episode("episode-1")}, {"track": _spotify_track("track-1")}]
 
-    async def get_data(_endpoint: str, *, offset: int, **_kwargs: Any) -> dict[str, Any]:
-        return pages[offset]
+    async def get_data(
+        _endpoint: str, *, limit: int, offset: int, **_kwargs: Any
+    ) -> dict[str, Any]:
+        return {"items": items[offset : offset + limit]}
 
     get_data_mock = AsyncMock(side_effect=get_data)
     delete_data_mock = AsyncMock()
@@ -793,3 +855,87 @@ async def test_remove_playlist_items_uses_episode_uri_for_episodes() -> None:
             ]
         },
     )
+
+
+@pytest.mark.parametrize("edit", ["remove", "move"])
+async def test_an_edit_shows_while_spotify_returns_the_old_snapshot_id(edit: str) -> None:
+    """The tracks after an edit are listed at once, also when the snapshot id lags behind it."""
+    harness = _make_provider()
+    playlist = ["a", "b", "c"]
+
+    async def get_data(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        offset = kwargs["offset"]
+        items = [
+            {"item": _spotify_track(track_id)}
+            for track_id in playlist[offset : offset + kwargs["limit"]]
+        ]
+        return {"total": len(playlist), "items": items}
+
+    async def put_data(_endpoint: str, data: dict[str, int]) -> None:
+        playlist.insert(data["insert_before"] - 1, playlist.pop(data["range_start"]))
+
+    _use_real_page_cache(harness, get_data)
+    harness.provider._put_data = AsyncMock(side_effect=put_data)  # type: ignore[method-assign]
+
+    async def listed() -> list[str]:
+        tracks = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+        return [track.item_id for track in tracks]
+
+    assert await listed() == ["a", "b", "c"]
+    if edit == "remove":
+        playlist.remove("a")
+        await harness.provider.forget_playlist_tracks(PLAYLIST_ID)
+        assert await listed() == ["b", "c"]
+    else:
+        await harness.provider.move_playlist_track(PLAYLIST_ID, 1, 3)
+        assert await listed() == ["b", "c", "a"]
+
+
+@pytest.mark.parametrize("now", [["new", "a", "b"], ["b"]], ids=["added", "removed"])
+async def test_an_edit_made_elsewhere_shows_while_the_snapshot_id_is_old(now: list[str]) -> None:
+    """The pages kept of a playlist are not used once Spotify counts another number of tracks."""
+    harness = _make_provider()
+    playlist = ["a", "b"]
+
+    async def get_data(endpoint: str, **_kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        items = [{"item": _spotify_track(track_id)} for track_id in playlist]
+        return {"total": len(playlist), "items": items}
+
+    _use_real_page_cache(harness, get_data)
+    await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    playlist[:] = now
+    tracks = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    assert [track.item_id for track in tracks] == now
+
+
+async def test_a_page_from_before_an_edit_is_not_listed_after_it() -> None:
+    """A page requested before an edit is not kept for the listings after it."""
+    harness = _make_provider()
+    playlist = ["a", "b", "c"]
+    requested, resume = asyncio.Event(), asyncio.Event()
+
+    async def get_data(endpoint: str, **_kwargs: Any) -> dict[str, Any]:
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            # the snapshot id lags behind the edit
+            return {"snapshot_id": "before-the-edit", "items": {"total": len(playlist)}}
+        page = {
+            "total": len(playlist),
+            "items": [{"item": _spotify_track(track_id)} for track_id in playlist],
+        }
+        requested.set()
+        await resume.wait()
+        return page
+
+    _use_real_page_cache(harness, get_data)
+    before = asyncio.create_task(harness.provider.get_playlist_tracks(PLAYLIST_ID))
+    await requested.wait()
+    playlist.remove("a")
+    await harness.provider.forget_playlist_tracks(PLAYLIST_ID)
+    resume.set()
+    assert [track.item_id for track in await before] == ["a", "b", "c"]
+    after = await harness.provider.get_playlist_tracks(PLAYLIST_ID)
+    assert [track.item_id for track in after] == ["b", "c"]

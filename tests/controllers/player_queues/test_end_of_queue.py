@@ -23,6 +23,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 if TYPE_CHECKING:
     from music_assistant.controllers.player_queues.helpers import CompareState
@@ -37,7 +38,7 @@ def _controller(*, player_available: bool = True) -> tuple[PlayerQueuesControlle
     :param player_available: Whether the queue's player can be resolved, so a caller can exercise
         a playback start that fails before anything is loaded.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=0)
     items = [
         QueueItem(queue_id=QUEUE_ID, queue_item_id="first", name="first", duration=100),

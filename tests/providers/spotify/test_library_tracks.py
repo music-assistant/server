@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from music_assistant.providers.spotify.provider import SpotifyProvider
 
@@ -14,6 +14,7 @@ def _make_provider(instance_id: str = "spotify--test") -> SpotifyProvider:
     provider.manifest = MagicMock(domain="spotify")
     provider.logger = MagicMock()
     provider.mass = MagicMock()
+    provider.mass.cache = AsyncMock()
     return provider
 
 

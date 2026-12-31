@@ -8,11 +8,13 @@ import sqlite3
 import time
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.helpers.audio import pcm_to_float
 from music_assistant.helpers.util import join_task
 from music_assistant.models.audio_analysis import AudioAnalysisError
 
@@ -23,9 +25,11 @@ if TYPE_CHECKING:
     from datetime import datetime
     from typing import Any, Literal
 
+    import numpy as np
+    import numpy.typing as npt
+    import soxr
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import ProviderFeature
-    from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
@@ -43,6 +47,10 @@ _PERMIT_WAIT_DEBUG_THRESHOLD = 0.5
 # feature state and tie up the scan for hours, and smart crossfade/similarity carry no meaning
 # at that length. Providers opt in by setting max_analysis_duration.
 ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS = 1800.0
+
+# The sample rate of a stream is halved until it is no higher than this for the analysis audio
+# (see AudioAnalysisProvider.takes_analysis_audio).
+ANALYSIS_AUDIO_MAX_SAMPLE_RATE = 48000
 
 
 # Subclass rather than wrap so existing isinstance(..., asyncio.Semaphore) checks keep
@@ -74,12 +82,97 @@ class InstrumentedSemaphore(asyncio.Semaphore):
         super().release()
 
 
+class AnalysisAudio:
+    """The analysis audio of one session: mono 32-bit float PCM, made from the PCM of its stream."""
+
+    def __init__(self, stream_format: AudioFormat) -> None:
+        """
+        Initialize the analysis audio of a session.
+
+        :param stream_format: PCM format of the stream.
+        """
+        self._stream_format = stream_format
+        self._stream_frame_size = stream_format.bit_depth // 8 * stream_format.channels
+        sample_rate = stream_format.sample_rate
+        while sample_rate > ANALYSIS_AUDIO_MAX_SAMPLE_RATE:
+            sample_rate //= 2
+        self.audio_format = AudioFormat(
+            content_type=ContentType.PCM_F32LE, sample_rate=sample_rate, bit_depth=32, channels=1
+        )
+        self._resampler: soxr.ResampleStream | None = None
+        # halved audio that does not fill a second yet
+        self._pending = bytearray()
+
+    @property
+    def is_resampled(self) -> bool:
+        """Return whether the sample rate of the stream is halved."""
+        return self.audio_format.sample_rate != self._stream_format.sample_rate
+
+    def convert(self, pcm_chunk: bytes) -> list[bytes]:
+        """
+        Return the analysis audio that is ready after the next chunk of the stream.
+
+        One chunk in gives one chunk out, unless the audio is resampled: that comes in chunks of
+        exactly one second, up to a second late. This is blocking work for a thread.
+
+        :param pcm_chunk: PCM of the stream. A partial frame at its end is dropped.
+        """
+        if stray := len(pcm_chunk) % self._stream_frame_size:
+            pcm_chunk = pcm_chunk[:-stray]
+        samples = pcm_to_float(pcm_chunk, self._stream_format.content_type)
+        if (channels := self._stream_format.channels) > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        if not self.is_resampled:
+            return [samples.tobytes()]
+        return self._resample(samples)
+
+    def flush(self) -> list[bytes]:
+        """
+        Return the analysis audio still held back at the end of the stream.
+
+        This is blocking work for a thread.
+        """
+        if self._resampler is None:
+            return []
+        # numpy is imported here to keep it off the server startup path
+        import numpy as np  # noqa: PLC0415
+
+        chunks = self._resample(np.empty(0, dtype=np.float32), last=True)
+        if self._pending:
+            chunks.append(bytes(self._pending))
+            self._pending.clear()
+        return chunks
+
+    def _resample(self, samples: npt.NDArray[np.float32], last: bool = False) -> list[bytes]:
+        """Resample mono samples and return the whole seconds that are complete."""
+        if self._resampler is None:
+            # soxr is imported here to keep it off the server startup path
+            import soxr  # noqa: PLC0415
+
+            self._resampler = soxr.ResampleStream(
+                in_rate=self._stream_format.sample_rate,
+                out_rate=self.audio_format.sample_rate,
+                num_channels=1,
+                dtype="float32",
+            )
+        # the resampler returns its audio in uneven pieces, so whole seconds are cut from it
+        self._pending += self._resampler.resample_chunk(samples, last=last).tobytes()
+        second = self.audio_format.pcm_sample_size
+        whole = len(self._pending) // second * second
+        chunks = [bytes(self._pending[start : start + second]) for start in range(0, whole, second)]
+        del self._pending[:whole]
+        return chunks
+
+
 @dataclass
 class AnalysisSessionData:
     """Base session data stored per analysis session."""
 
     streamdetails: StreamDetails
+    # the format of the PCM the provider receives
     audio_format: AudioFormat
+    # set by the base class for a provider that takes the analysis audio
+    analysis_audio: AnalysisAudio | None = field(default=None, init=False, repr=False)
 
     @property
     def stored(self) -> bool:
@@ -108,6 +201,11 @@ class AudioAnalysisProvider(Provider):
     # Maximum track duration (seconds) this provider will analyze; longer tracks are skipped by
     # start_analysis. None means no limit. Providers that accumulate whole-track state set it.
     max_analysis_duration: float | None = None
+
+    # Whether this provider takes the analysis audio instead of the PCM of the stream: mono
+    # 32-bit float PCM at the sample rate of the stream, halved until it is no higher than
+    # 48 kHz. _start_analysis is handed that format. False gives the PCM of the stream as is.
+    takes_analysis_audio: bool = False
 
     # Whether this provider holds heavy ML models that can be unloaded while idle and reloaded
     # on demand. Providers that load such models set this True (see _load_models/_free_models).
@@ -172,6 +270,10 @@ class AudioAnalysisProvider(Provider):
                 return False
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
+        analysis_audio: AnalysisAudio | None = None
+        if self.takes_analysis_audio:
+            analysis_audio = AnalysisAudio(audio_format)
+            audio_format = analysis_audio.audio_format
         self._sessions[session_id] = AnalysisSessionData(
             streamdetails=streamdetails,
             audio_format=audio_format,
@@ -199,7 +301,26 @@ class AudioAnalysisProvider(Provider):
         if not accepted:
             self._sessions.pop(session_id, None)
             return False
+        # looked up again, as a provider may have put session data of its own in its place
+        if analysis_audio is not None and (started := self._sessions.get(session_id)) is not None:
+            started.analysis_audio = analysis_audio
         return True
+
+    async def feed_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        """
+        Hand the next chunk of the stream to the provider, in the format it takes.
+
+        :param session_id: The analysis session ID.
+        :param pcm_chunk: PCM of the stream, in the format given to start_analysis.
+        """
+        if not self.takes_analysis_audio:
+            await self.process_pcm_chunk(session_id, pcm_chunk)
+            return
+        session = self._sessions.get(session_id)
+        if session is None or session.analysis_audio is None:
+            return
+        for chunk in await self._run_offloaded(session.analysis_audio.convert, pcm_chunk):
+            await self.process_pcm_chunk(session_id, chunk)
 
     @abstractmethod
     async def process_pcm_chunk(
@@ -236,6 +357,11 @@ class AudioAnalysisProvider(Provider):
         try:
             analysis: AudioAnalysisData | None = None
             session = self._sessions.get(session_id)
+            if session is not None:
+                await self._feed_held_back_audio(session_id, session)
+                if self._sessions.get(session_id) is not session:
+                    # the session ended on the held back audio: finalized, failed or cancelled
+                    return
             try:
                 analysis = await self._finalize(session_id)
             except AudioAnalysisError as err:
@@ -437,6 +563,29 @@ class AudioAnalysisProvider(Provider):
 
         :param session_id: The analysis session ID.
         """
+
+    async def _feed_held_back_audio(self, session_id: str, session: AnalysisSessionData) -> None:
+        """Hand the provider the held back analysis audio, or abort the session if that fails."""
+        analysis_audio = session.analysis_audio
+        # taken first: a provider that finalizes from process_pcm_chunk gets here again
+        session.analysis_audio = None
+        if analysis_audio is None or not analysis_audio.is_resampled:
+            return
+        try:
+            for chunk in await self._run_offloaded(analysis_audio.flush):
+                if self._sessions.get(session_id) is not session:
+                    return
+                await self.process_pcm_chunk(session_id, chunk)
+            return
+        except AudioAnalysisError as err:
+            reason, retry_at = err.reason, err.retry_at
+        except Exception as err:  # noqa: BLE001 - process_pcm_chunk is provider-implemented
+            reason = f"audio processing failed ({str(err) or type(err).__name__})"
+            retry_at = None
+        self.logger.warning("Error processing the last audio of %s: %s", session_id, reason)
+        # a session that ended meanwhile is not a failure, and its id may be in use again
+        if self._sessions.get(session_id) is session:
+            await self.abort(session_id, reason, retry_at)
 
     async def _load_models(self) -> None:
         """Load heavy models into memory. Override when has_unloadable_models is True."""

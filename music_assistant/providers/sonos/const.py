@@ -34,6 +34,8 @@ SOURCE_LINE_IN_OF = f"{SOURCE_LINE_IN}@"
 SOURCE_AIRPLAY = "airplay"
 SOURCE_SPOTIFY = "spotify"
 SOURCE_UNKNOWN = "unknown"
+# playback another controller loaded over UPnP, for which the speaker names no source
+SOURCE_EXTERNAL = "external"
 SOURCE_TV = "tv"
 SOURCE_RADIO = "radio"
 # a Music Assistant session this server did not start, such as another server's
@@ -101,6 +103,10 @@ NON_HIRES_MODELS = (
     "Connect:Amp",
     "Table lamp",
 )
+# The soundbars that play 5.1 in Dolby Digital Plus. The Beam (Gen 2) goes by its model number:
+# both generations of the Beam have the same model name.
+SURROUND_SOUNDBAR_MODELS = ("Arc", "Arc SL", "Arc Ultra", "Beam Ultra")
+SURROUND_SOUNDBAR_MODEL_IDS = ("S31",)  # Beam (Gen 2)
 
 # model lists as known to soco (used by the Home Assistant Sonos integration)
 AMP_MODEL = "Amp"  # always drives a (RCA) subwoofer and has a subwoofer crossover

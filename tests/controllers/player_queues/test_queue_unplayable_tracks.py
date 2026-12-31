@@ -12,7 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import ImageType, ProviderType, QueueOption
+from music_assistant_models.enums import ImageType, PlayerType, ProviderType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     MediaItemImage,
@@ -30,6 +30,7 @@ from music_assistant.controllers.player_queues.media_resolver import ResolvedIte
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.helpers.provider_access import PlaybackSources
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "queue-1"
 IHEART = "iheartradio--abc"
@@ -107,11 +108,11 @@ def _play_controller(resolved: list[ResolvedItem]) -> Any:
 
     :param resolved: The items the media resolver resolves any requested item to.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
@@ -143,7 +144,7 @@ def _load_controller(
     :param library_item: The library track the item's own copy is linked to, if any.
     :param library_match: The library copy of the same song, if any.
     """
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.logger = MagicMock()
     controller._queue_data = {
         QUEUE_ID: PlayerQueueData(

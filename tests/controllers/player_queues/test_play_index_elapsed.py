@@ -12,9 +12,14 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from music_assistant.controllers.player_queues.state import (
+    PlayerQueueData,
+    QueueStep,
+    SleepTimerTarget,
+)
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 STALE_ELAPSED = 43_217.7
@@ -24,7 +29,7 @@ def _controller_with_stale_queue() -> tuple[
     PlayerQueuesController, PlayerQueue, list[tuple[str | None, float]]
 ]:
     """Build a bare controller mid-way through item "old", recording signal_update states."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=2)
     items = [
         QueueItem(queue_id=QUEUE_ID, queue_item_id="old", name="old", duration=50_000),
@@ -100,6 +105,7 @@ async def test_play_index_moves_the_sleep_timer_stop_to_the_new_item() -> None:
 async def test_play_index_drops_a_step_that_has_not_played_yet() -> None:
     """An item that starts to play takes the place of a next or a previous that still waits."""
     ctrl, _queue, _signals = _controller_with_stale_queue()
+    ctrl._queue_data[QUEUE_ID].step = QueueStep.WAITING
 
     await ctrl._play_index(QUEUE_ID, 1, None, fade_in=False)
 

@@ -321,17 +321,32 @@ async def test_an_unexpected_response_is_logged(caplog: pytest.LogCaptureFixture
     )
 
 
-async def test_a_trailing_slash_in_the_base_url_is_normalized() -> None:
-    """A configured base URL keeps a single slash before the validate-token path."""
+@pytest.mark.parametrize(
+    ("configured_url", "api_root"),
+    [
+        ("https://lb.example.com/", "https://lb.example.com"),
+        ("https://lb.example.com/1/", "https://lb.example.com"),
+        ("https://lb.example.com/1/submit-listens", "https://lb.example.com"),
+        ("https://lb.example.com/apis/listenbrainz", "https://lb.example.com/apis/listenbrainz"),
+        ("https://lb.example.com/apis/listenbrainz/1", "https://lb.example.com/apis/listenbrainz"),
+    ],
+    ids=["trailing-slash", "api-version", "submit-endpoint", "path-prefix", "prefix-and-version"],
+)
+async def test_the_base_url_is_reduced_to_the_api_root(configured_url: str, api_root: str) -> None:
+    """A base URL that holds the API version or submit endpoint still reaches the API."""
     session = _FakeSession(payload={"valid": True})
     provider = _provider(
-        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: "https://lb.example.com/"},
+        {CONF_USER_TOKEN: "token", CONF_API_BASE_URL: configured_url},
         http_session=session,
     )
 
     await provider.handle_async_init()
+    await provider.loaded_in_mass()
+    assert provider._handler is not None
+    await provider._handler._update_now_playing(_playing_report())
 
-    assert session.requested_url == "https://lb.example.com/1/validate-token"
+    assert session.requested_url == f"{api_root}/1/validate-token"
+    assert session.posted_url == f"{api_root}/1/submit-listens"
 
 
 async def test_now_playing_is_submitted_with_a_bounded_request() -> None:

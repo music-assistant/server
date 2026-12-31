@@ -1,0 +1,14 @@
+{
+  "type": "auth",
+  "domain": "oidc",
+  "stage": "beta",
+  "name": "OpenID Connect",
+  "description": "Sign in to Music Assistant with an OpenID Connect identity provider, such as authentik, Authelia, Keycloak, Pocket ID or Google.",
+  "codeowners": ["@ashtonian"],
+  "documentation": "https://music-assistant.io/integration/sign-in/",
+  "credits": ["Icon from [Simple Icons](https://simpleicons.org)"],
+  "multi_instance": true,
+  "self_service": false,
+  "icon": "mdi-openid",
+  "requirements": []
+}

@@ -557,7 +557,7 @@ class LiveProgrammeConverter(BaseConverter):
 
     def _programme_id(self, item: ScheduleItem | RadioShow) -> LiveProgrammeId | None:
         """Return the id of a scheduled programme, if it has everything needed to play it."""
-        station_id = self._get_attr(item, "network.id")
+        station_id = item.service_id or self._get_attr(item, "network.id")
         if not (station_id and item.item_id and item.start and item.end):
             return None
         item_id = self._require_id(item.item_id, item)

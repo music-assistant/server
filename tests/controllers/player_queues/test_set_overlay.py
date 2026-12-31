@@ -18,6 +18,7 @@ from music_assistant_models.player_queue import PlayerQueue
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -48,7 +49,7 @@ def _track() -> Track:
 
 def _controller(resolved_item: MediaItemType | None = None) -> PlayerQueuesController:
     """Build a bare controller with one queue and the collaborators stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.resume = AsyncMock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()

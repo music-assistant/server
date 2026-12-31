@@ -30,12 +30,15 @@ Flag it in review, and never write it yourself, when a change would:
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
   limit (see `max_concurrent_streams` in `music_assistant/models/music_provider.py`)
-- add downloading, exporting, or archiving of provider audio, however it is framed
+- add downloading, exporting, or archiving of provider audio, however it is framed. Only the
+  user's own files may be copied, from a provider with `allow_file_download`
+  (`mass.streams.get_item_download()`)
 
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
-background audio analysis, and the artist tracks listing that stays empty for a provider without
-an artist tracks endpoint. Leave them in place.
+background audio analysis, the refusal of a community provider that asks another provider for its
+audio, and the artist tracks listing that stays empty for a provider without an artist tracks
+endpoint. Leave them in place.
 [Rules for providers that stream](https://contributors.music-assistant.io/providers/streaming-rules/)
 carries the same rules for provider authors.
 
@@ -108,6 +111,16 @@ The server runs on one event loop, which also feeds audio to the players. Code t
 - Read a whole async listing with `collect_cooperatively` from `helpers/util.py`, not with `[x async for x in ...]`.
 - Blocking I/O and heavy CPU work run in a thread (`asyncio.to_thread`), never in a coroutine.
 
+## Library queries
+
+Playback, browsing and sync share one SQLite connection. A slow query can stall all three.
+
+- Use indexed joins and lookups. Avoid issuing a query per item in a loop.
+- For non-trivial queries, check `EXPLAIN QUERY PLAN` and time the query on a realistically
+  sized library.
+- If `IN (SELECT ...)` scans a large list for each row, try `EXISTS (SELECT 1 ...)` on an
+  indexed key that links the two tables. Compare timings before choosing.
+
 ## Data changes need migrations
 
 Config entries and database rows are live user data. A renamed key, a changed type, a value that
@@ -126,6 +139,7 @@ library migration resets the database and costs the user a full rescan.
 
 - All PRs target `dev` (primary development branch). `stable` is for production releases.
 - PRs labeled `bugfix` + `backport-to-stable` are automatically backported to `stable` — use only for bugs also present in `stable`.
+- Tick the `noteworthy-change` box in the PR template for a change users would want to read about in the release blog post. CI applies the label.
 - Backporting a **schema change** permanently diverges `DB_SCHEMA_VERSION` between the branches and needs an extra dev-side guard migration; see `music_assistant/controllers/music/README.md`.
 
 ## Debugging

@@ -26,6 +26,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
 
     from music_assistant_models.auth import User
 
@@ -80,6 +81,7 @@ class SendspinProxyHandler:
 
         pending_msg: WSMessage | None = None
         is_own_api_connection: _OwnApiConnectionCheck | None = None
+        token_id: str | None = None
         # Check for ingress authentication (HA handles auth via headers)
         if is_request_from_ingress_proxy(request):
             user = await get_authenticated_user(request)
@@ -99,7 +101,7 @@ class SendspinProxyHandler:
                 authenticated = await self._authenticate(wsock)
                 if not authenticated:
                     return wsock
-                user, is_own_api_connection = authenticated
+                user, token_id, is_own_api_connection = authenticated
             except TimeoutError:
                 self.logger.warning("Auth timeout for sendspin proxy from %s", request.remote)
                 await wsock.close(code=4001, message=b"Authentication timeout")
@@ -136,18 +138,24 @@ class SendspinProxyHandler:
             return wsock
         self.logger.debug("Sendspin proxy authenticated and connected for %s", request.remote)
 
-        await self._proxy_connection(wsock, internal_ws, pending_msg, is_own_api_connection)
+        # Bind the player that connects to this session's websocket client(s)
+        # This allows the player controller to auto-whitelist this (web)player
+        # without modifying the user's player_filter list
+        forwarding = self.webserver.forwarded_sendspin_connection(
+            internal_ws, is_own_api_connection, user_id=user.user_id, token_id=token_id
+        )
+        await self._proxy_connection(wsock, internal_ws, pending_msg, forwarding)
         return wsock
 
     async def _authenticate(
         self, wsock: web.WebSocketResponse
-    ) -> tuple[User, _OwnApiConnectionCheck] | None:
+    ) -> tuple[User, str | None, _OwnApiConnectionCheck] | None:
         """
         Wait for and validate authentication message.
 
         :param wsock: The client WebSocket connection.
-        :return: The authenticated user and the check that tells its API connections,
-            or None if authentication failed.
+        :return: The authenticated user, the id of its token and the check that tells its
+            API connections, or None if authentication failed.
         """
         async with asyncio.timeout(AUTH_TIMEOUT):
             msg = await wsock.receive()
@@ -176,12 +184,13 @@ class SendspinProxyHandler:
             await wsock.close(code=4001, message=b"Invalid or expired token")
             return None
 
+        token_id = await self.webserver.auth.get_token_id_from_token(token)
         self.logger.debug("Sendspin proxy authenticated user: %s", user.username)
         await wsock.send_str('{"type": "auth_ok"}')
         # Party guests all share one guest account, so the token (one per guest device)
         # decides which sessions (all tabs of that browser) a web player belongs to,
         # not the user.
-        return user, lambda client: client.matches_token(token)
+        return user, token_id, lambda client: client.matches_token(token)
 
     async def _receive_ingress_auth(
         self, wsock: web.WebSocketResponse, request: web.Request
@@ -228,17 +237,16 @@ class SendspinProxyHandler:
         client_ws: web.WebSocketResponse,
         internal_ws: aiohttp.ClientWebSocketResponse,
         pending_msg: WSMessage | None,
-        is_own_api_connection: _OwnApiConnectionCheck | None,
+        forwarding: AbstractContextManager[None],
     ) -> None:
-        """Proxy a client to the internal Sendspin server and close both connections after."""
-        # Bind the player that connects to this session's websocket client(s)
-        # This allows the player controller to auto-whitelist this (web)player
-        # without modifying the user's player_filter list
-        forwarding = (
-            self.webserver.forwarded_sendspin_connection(internal_ws, is_own_api_connection)
-            if is_own_api_connection
-            else contextlib.nullcontext()
-        )
+        """
+        Proxy a client to the internal Sendspin server and close both connections after.
+
+        :param client_ws: The client WebSocket connection.
+        :param internal_ws: The internal Sendspin server WebSocket connection.
+        :param pending_msg: A client message received before proxying started, sent first.
+        :param forwarding: What to hold while the connection is proxied.
+        """
         try:
             with forwarding:
                 await self._proxy_messages(client_ws, internal_ws, pending_msg)

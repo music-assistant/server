@@ -187,6 +187,22 @@ async def test_catalog_track_still_licenses_under_its_own_id() -> None:
     assert get_content_key.await_args.args[2]["adamId"] == "1193701326"
 
 
+@pytest.mark.parametrize(
+    ("item_id", "is_library"), [("i.RBrMkdLF1QrMdE2", True), ("1719868224", False)]
+)
+async def test_the_license_request_says_whether_the_song_is_a_library_song(
+    item_id: str, is_library: bool
+) -> None:
+    """Apple refuses a library song whose catalog version was replaced unless isLibrary is set."""
+    # webPlayback answers the library song with the catalog ID Apple withdrew as songId
+    manager, get_content_key = _stream_manager(_metadata(key_server=True, song_id="1719868224"))
+
+    await manager.get_stream_details(item_id)
+
+    assert get_content_key.await_args is not None
+    assert get_content_key.await_args.args[2]["isLibrary"] is is_library
+
+
 async def test_library_track_without_key_server_is_served_clear() -> None:
     """Uploads and iTunes Match carry no key server and play without decryption."""
     manager, get_content_key = _stream_manager(_metadata(key_server=False))

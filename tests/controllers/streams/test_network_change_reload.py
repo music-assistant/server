@@ -40,6 +40,7 @@ def _streams_controller(*providers: MagicMock) -> StreamsController:
     mass.providers = list(providers)
     mass.config.get_provider_config = AsyncMock(side_effect=_provider_config)
     mass.load_provider_config = AsyncMock()
+    mass.discovery.follow_player_network = AsyncMock()
     controller = StreamsController(mass)
     controller._bind_ip = BIND_IP
     controller.publish_ip = PUBLISH_IP
@@ -80,6 +81,7 @@ async def test_reload_without_network_change_reloads_nothing() -> None:
     ("attribute", "new_value"),
     [
         ("_bind_ip", "192.168.1.9"),
+        ("_use_all_networks", True),
         ("publish_ip", "10.45.0.20"),
         ("publish_port", 8098),
         # narrowing "auto" to one literal address leaves publish_ip itself untouched
@@ -87,7 +89,7 @@ async def test_reload_without_network_change_reloads_nothing() -> None:
     ],
 )
 async def test_changed_network_reloads_only_dependent_providers(
-    attribute: str, new_value: str | int | list[str]
+    attribute: str, new_value: str | bool | int | list[str]
 ) -> None:
     """Every part of the network is captured while a provider loads, so each must count."""
     controller = _streams_controller(
@@ -101,6 +103,24 @@ async def test_changed_network_reloads_only_dependent_providers(
 
 
 @pytest.mark.asyncio
+async def test_discovery_follows_the_network_before_the_providers() -> None:
+    """The providers look for their players again while they load, so discovery goes first."""
+    controller = _streams_controller(_provider("chromecast", follows_network=True))
+    mass = _mass(controller)
+    await controller._reload_network_dependent_providers()
+    mass.discovery.follow_player_network.assert_not_awaited()
+
+    controller._bind_ip = "192.168.1.9"
+    mass.discovery.follow_player_network.side_effect = lambda: (
+        mass.load_provider_config.assert_not_awaited()
+    )
+    await controller._reload_network_dependent_providers()
+
+    mass.discovery.follow_player_network.assert_awaited_once_with()
+    assert _reloaded(controller) == ["chromecast"]
+
+
+@pytest.mark.asyncio
 async def test_applied_network_is_not_reloaded_again() -> None:
     """A later reload compares against the applied network, not the one seen at startup."""
     controller = _streams_controller(_provider("sendspin", follows_network=True))
@@ -109,6 +129,26 @@ async def test_applied_network_is_not_reloaded_again() -> None:
     await controller._reload_network_dependent_providers()
     await controller._reload_network_dependent_providers()
     assert _reloaded(controller) == ["sendspin"]
+
+
+@pytest.mark.asyncio
+async def test_change_back_after_an_interrupted_run_is_applied() -> None:
+    """A run cut short moved a part over, so going back to the previous network runs as well."""
+    controller = _streams_controller(_provider("sendspin", follows_network=True))
+    mass = _mass(controller)
+    await controller._reload_network_dependent_providers()
+
+    controller._bind_ip = "192.168.1.9"
+    mass.load_provider_config.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await controller._reload_network_dependent_providers()
+
+    controller._bind_ip = BIND_IP
+    mass.load_provider_config.side_effect = None
+    await controller._reload_network_dependent_providers()
+
+    assert mass.discovery.follow_player_network.await_count == 2
+    assert _reloaded(controller) == ["sendspin", "sendspin"]
 
 
 @pytest.mark.asyncio

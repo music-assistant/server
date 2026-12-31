@@ -127,7 +127,11 @@ async def test_setup_publishes_dialable_addresses_after_fallback(
 ) -> None:
     """Setting up on an un-bindable address leaves the webserver advertising what answers."""
     port = unused_port()
-    config = await mass_minimal.config.get_core_config(booted_controller.domain)
+    with patch(
+        "music_assistant.controllers.webserver.controller.get_ip_addresses",
+        AsyncMock(return_value={UNBINDABLE_IP}),
+    ):
+        config = await mass_minimal.config.get_core_config(booted_controller.domain)
     config.update({CONF_BIND_IP: UNBINDABLE_IP, CONF_BIND_PORT: port})
 
     with patch(

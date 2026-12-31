@@ -16,6 +16,7 @@ import logging
 import math
 import random
 import struct
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import replace
@@ -25,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import av
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -47,6 +49,7 @@ from music_assistant.constants import CONF_SYNC_ADJUST, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.providers.sendspin.bridge_role import BRIDGE_SAMPLE_RATE
 from music_assistant.providers.squeezelite.bridge_flac import BLOCK_FRAMES, HELD_BACK_BYTES
+from music_assistant.providers.squeezelite.bridge_mp3 import Mp3Encoder
 from music_assistant.providers.squeezelite.bridge_role import (
     SLIMPROTO_BRIDGE_ROLE_ID,
     SlimprotoBridgeRole,
@@ -91,6 +94,7 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
 )
 from tests.common import use_real_bridge_holders, use_real_create_task
 from tests.providers.squeezelite.test_bridge_flac import decode_flac
+from tests.providers.squeezelite.test_bridge_mp3 import decode_mp3, place_of, split_mp3, tag_of
 
 if TYPE_CHECKING:
     from aiosendspin.models.core import ClientHelloPayload
@@ -141,6 +145,29 @@ async def _wait_for(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+def _play_from_output(rig: _Rig, session: BridgeSession, *, held_ms: int, seconds: float) -> None:
+    """
+    Let a player whose output holds audio play from the instant it is told to start.
+
+    It reports the time since then until it played more than its output holds, and what is
+    heard from there on. It stops with the session.
+
+    :param rig: The bridge of the player.
+    :param session: The session it plays.
+    :param held_ms: How much its output holds.
+    :param seconds: How long it plays.
+    """
+    rig.clock.advance_us(max(0, session.command_us - rig.now_us))
+    for _ in range(round(seconds * 20)):
+        if session.ended:
+            return
+        rig.drain(session)
+        rig.clock.advance_us(50_000)
+        played_ms = (rig.now_us - session.command_us) // 1000
+        elapsed_ms = played_ms if played_ms <= held_ms else played_ms - held_ms
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
 
 
 def _frame_us(frames: int) -> int:
@@ -1069,6 +1096,7 @@ async def test_registration_hands_sendspin_what_it_needs_in_order(rig: _Rig) -> 
         "register().add_event_listener",
         "register().roles_by_family",
         "role.set_callbacks",
+        "role.follow_formats",
         "role.limit_bit_depth",
         "role.set_preferred_format",
         "role.set_timing",
@@ -1145,6 +1173,21 @@ async def test_the_role_is_set_up_for_the_player(rig: _Rig) -> None:
     assert rig.role.get_min_buffer_us() == BRIDGE_MIN_BUFFER_MS * 1000
     assert rig.role.get_player_volume() == 35
     assert rig.role.get_player_muted() is False
+
+
+@pytest.mark.parametrize(
+    ("offset_us", "longer_ms"), [(0, 0), (250_000, 0), (420_000, 170), (2_000_000, 1750)]
+)
+async def test_a_player_that_starts_late_gets_its_audio_earlier(
+    rig: _Rig, offset_us: int, longer_ms: int
+) -> None:
+    """Both the lead of a buffered source and the buffer of a live one cover its start offset."""
+    rig.mass.cache.get.return_value = offset_us
+
+    await rig.manager.evaluate_bridge(rig.protocol)
+
+    assert rig.role.get_required_lead_time_us() == (BRIDGE_REQUIRED_LEAD_MS + longer_ms) * 1000
+    assert rig.role.get_min_buffer_us() == (BRIDGE_MIN_BUFFER_MS + longer_ms) * 1000
 
 
 async def test_no_bridge_on_another_clock_than_that_of_sendspin(rig: _Rig) -> None:
@@ -1522,9 +1565,12 @@ async def test_a_stream_is_in_the_format_sendspin_prefers(rig: _Rig) -> None:
 FLAC_PLAYER = ["flc", "pcm", "mp3"]
 # what a player plays that sends no capabilities
 PLAIN_PLAYER = ["pcm", "mp3"]
+# a player that says it plays no MP3
+LOSSLESS_PLAYER = ["flc", "pcm"]
 PCM_16 = "audio/pcm;rate=44100;bitrate=16;channels=2"
 PCM_24 = "audio/pcm;rate=44100;bitrate=24;channels=2"
 FLAC = "audio/flac"
+MP3 = "audio/mpeg"
 
 # The codec of the playback quality of a player, the codecs it says it plays, the bit depth
 # of the audio of the playback session and the bit depths the player plays, with what the
@@ -1549,13 +1595,17 @@ SENT = [
     ("wav", PLAIN_PLAYER, 24, (16, 24), PCM_24, 24),
     ("wav", PLAIN_PLAYER, 16, (16,), PCM_16, 16),
     ("wav", PLAIN_PLAYER, 24, (16,), PCM_16, 16),
-    # never FLAC for a lossy setting: PCM in 16 bits, whatever the session and the player
-    ("mp3", FLAC_PLAYER, 16, (16, 24), PCM_16, 16),
-    ("mp3", FLAC_PLAYER, 24, (16, 24), PCM_16, 16),
-    ("mp3", FLAC_PLAYER, 32, (16, 24), PCM_16, 16),
-    ("mp3", FLAC_PLAYER, 24, (16,), PCM_16, 16),
-    ("mp3", PLAIN_PLAYER, 16, (16, 24), PCM_16, 16),
-    ("mp3", PLAIN_PLAYER, 24, (16, 24), PCM_16, 16),
+    # MP3 for the setting that asks for it, in 16 bits whatever the session and the player
+    ("mp3", FLAC_PLAYER, 16, (16, 24), MP3, 16),
+    ("mp3", FLAC_PLAYER, 24, (16, 24), MP3, 16),
+    ("mp3", FLAC_PLAYER, 32, (16, 24), MP3, 16),
+    ("mp3", FLAC_PLAYER, 24, (16,), MP3, 16),
+    ("mp3", PLAIN_PLAYER, 16, (16, 24), MP3, 16),
+    ("mp3", PLAIN_PLAYER, 24, (16, 24), MP3, 16),
+    # never FLAC for a lossy setting: PCM in 16 bits for what the player is not sent
+    ("mp3", LOSSLESS_PLAYER, 16, (16, 24), PCM_16, 16),
+    ("mp3", LOSSLESS_PLAYER, 24, (16, 24), PCM_16, 16),
+    ("mp3", LOSSLESS_PLAYER, 32, (16,), PCM_16, 16),
     ("aac", FLAC_PLAYER, 16, (16, 24), PCM_16, 16),
     ("aac", FLAC_PLAYER, 24, (16, 24), PCM_16, 16),
     ("aac", PLAIN_PLAYER, 32, (16, 24), PCM_16, 16),
@@ -1567,7 +1617,8 @@ SENT = [
     # a session without a first item plays in all the bits of the player
     ("flac", FLAC_PLAYER, None, (16, 24), FLAC, 24),
     ("wav", PLAIN_PLAYER, None, (16, 24), PCM_24, 24),
-    ("mp3", FLAC_PLAYER, None, (16, 24), PCM_16, 16),
+    ("mp3", FLAC_PLAYER, None, (16, 24), MP3, 16),
+    ("mp3", LOSSLESS_PLAYER, None, (16, 24), PCM_16, 16),
     ("aac", PLAIN_PLAYER, None, (16, 24), PCM_16, 16),
     ("flac", FLAC_PLAYER, None, (16,), FLAC, 16),
 ]
@@ -1576,7 +1627,8 @@ SENT = [
 def _sent_id(case: tuple[str, list[str], int | None, tuple[int, ...], str, int]) -> str:
     """Return the name of a case: its setting, its player and the bit depth of its session."""
     output_codec, codecs, session_bit_depth, depths, _mime_type, _bit_depth = case
-    player = f"{'flac' if 'flc' in codecs else 'plain'} player of {max(depths)} bits"
+    name = "flac" if codecs == FLAC_PLAYER else "plain" if codecs == PLAIN_PLAYER else "lossless"
+    player = f"{name} player of {max(depths)} bits"
     session = f"session of {session_bit_depth} bits" if session_bit_depth else "no first item"
     return f"{output_codec}, {player}, {session}"
 
@@ -1594,7 +1646,7 @@ async def test_the_output_codec_and_the_session_decide_what_a_player_is_sent(
     mime_type: str,
     bit_depth: int,
 ) -> None:
-    """The setting of the player picks FLAC or PCM, and the playback session the bit depth."""
+    """The setting of the player picks MP3, FLAC or PCM, and the playback session the bit depth."""
     rig = _Rig(output_codec=output_codec)
     try:
         rig.client.supported_codecs = codecs
@@ -1612,10 +1664,10 @@ async def test_the_output_codec_and_the_session_decide_what_a_player_is_sent(
         await rig.close()
 
 
-async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_pcm(
-    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
+async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_flac(
+    flac_rig: _Rig,
 ) -> None:
-    """A player whose FLAC stream does not get to play is sent PCM, for as long as its bridge lasts."""
+    """The playback quality of the player decides what it is sent, however often its stream fails."""
     rig = flac_rig
     client = rig.grouped()
     first = await rig.start_playing()
@@ -1625,36 +1677,24 @@ async def test_a_flac_stream_that_fails_before_it_played_is_restarted_as_pcm(
 
     restarted = rig.session
     assert restarted is not first
-    assert (restarted.mime_type, restarted.audio_format.bit_depth) == (MIME_TYPE, 16)
-    assert rig.client.play_url.await_args.kwargs["mime_type"] == MIME_TYPE
-    # with the audio the player had not played of its FLAC stream
+    assert (restarted.mime_type, restarted.audio_format.bit_depth) == ("audio/flac", 16)
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == "audio/flac"
+    # with the audio the player had not played of the stream that failed
     assert [chunk.timestamp_us for chunk in restarted.chunks] == [rig.origin_us]
-    (told,) = [record for record in caplog.records if "instead of FLAC" in record.getMessage()]
-    assert told.levelno == logging.WARNING
-    assert told.getMessage() == (
-        "Kitchen is sent PCM instead of FLAC from now on: its FLAC stream failed before it "
-        "played 10 s"
-    )
-    # the failure counts as any other: two more in a row take the player out
+    # two more failures in a row take the player out
     await rig.run_dry()
     assert rig.owns_stream()
-    assert rig.session.mime_type == MIME_TYPE
+    assert rig.session.mime_type == "audio/flac"
     client.quiesce_to_solo_stopped.assert_not_called()
     await rig.run_dry()
     assert not rig.owns_stream()
     client.quiesce_to_solo_stopped.assert_awaited_once()
-    # the streams after it are PCM too, and nothing more is said about it
-    assert (await rig.start_playing()).mime_type == MIME_TYPE
-    assert len([record for record in caplog.records if "of FLAC" in record.getMessage()]) == 1
-    # until the player has a new bridge
-    bridge = SendspinSqueezeliteBridge(rig.provider, rig.protocol, rig.server)
-    assert bridge._role_format().content_type == ContentType.FLAC
+    # its next session is FLAC too
+    assert (await rig.start_playing()).mime_type == "audio/flac"
 
 
-async def test_a_flac_stream_that_fails_after_it_played_stays_flac(
-    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A player that played its FLAC stream for 10 seconds decodes it: its restart is FLAC."""
+async def test_a_flac_stream_that_fails_after_it_played_stays_flac(flac_rig: _Rig) -> None:
+    """A FLAC stream that played for 10 seconds is restarted as FLAC, as is the stream after it."""
     rig = flac_rig
     first = await rig.start_playing()
 
@@ -1663,14 +1703,16 @@ async def test_a_flac_stream_that_fails_after_it_played_stays_flac(
     assert rig.session is not first
     assert rig.session.mime_type == "audio/flac"
     assert (await rig.start_playing()).mime_type == "audio/flac"
-    assert "instead of FLAC" not in caplog.text
 
 
-@pytest.mark.parametrize(("output_codec", "codecs"), [("wav", FLAC_PLAYER), ("flac", PLAIN_PLAYER)])
+@pytest.mark.parametrize(
+    ("output_codec", "codecs"),
+    [("wav", FLAC_PLAYER), ("mp3", LOSSLESS_PLAYER), ("flac", PLAIN_PLAYER)],
+)
 async def test_a_pcm_stream_that_fails_before_it_played_is_restarted_as_it_was(
-    output_codec: str, codecs: list[str], caplog: pytest.LogCaptureFixture
+    output_codec: str, codecs: list[str]
 ) -> None:
-    """A player that is sent PCM has no other stream to go to, and its next bridge none to avoid."""
+    """A player that is set to PCM, or that does not play the codec it is set to, stays on PCM."""
     rig = _Rig(output_codec=output_codec)
     try:
         rig.client.supported_codecs = codecs
@@ -1680,13 +1722,221 @@ async def test_a_pcm_stream_that_fails_before_it_played_is_restarted_as_it_was(
 
         assert rig.session is not first
         assert rig.session.mime_type == first.mime_type == MIME_TYPE
-        assert "instead of FLAC" not in caplog.text
         # a FLAC stream is still what it gets once it is set to it and plays it
         rig.output_codec = "flac"
         rig.client.supported_codecs = FLAC_PLAYER
         assert (await rig.start_playing()).mime_type == "audio/flac"
     finally:
         await rig.close()
+
+
+async def test_an_mp3_stream_that_fails_is_restarted_as_mp3() -> None:
+    """The playback quality of the player decides what it is sent, however often its stream fails."""
+    rig = _Rig(output_codec="mp3")
+    try:
+        rig.grouped()
+        first = await rig.start_playing()
+        assert first.mime_type == MP3
+
+        for _ in range(MAX_QUICK_FAILURES - 1):
+            await rig.run_dry()
+            assert rig.session is not first
+            assert rig.session.mime_type == MP3
+            assert rig.client.play_url.await_args.kwargs["mime_type"] == MP3
+        await rig.run_dry()
+
+        assert not rig.owns_stream()
+        assert (await rig.start_playing()).mime_type == MP3
+    finally:
+        await rig.close()
+
+
+async def test_a_player_that_is_sent_mp3_is_offered_the_sample_rates_of_mp3() -> None:
+    """Sendspin resamples what is over 48 kHz, for as long as the player is set to MP3."""
+    rig = _Rig(output_codec="mp3")
+
+    def _rates() -> list[int]:
+        """Return the sample rates Sendspin can pick from."""
+        return sorted({fmt.sample_rate for fmt in rig.role.get_supported_formats() or []})
+
+    rates = [44100, 48000, 96000, 192000]
+    hires = SendspinAudioFormat(sample_rate=96000, bit_depth=24, channels=2)
+    try:
+        rig.protocol.get_supported_sample_rates.return_value = [
+            (rate, depth) for rate in rates for depth in (16, 24)
+        ]
+        await rig.bridge.start()
+        assert _rates() == [44100, 48000]
+        assert not rig.role.set_preferred_format(hires, AudioCodec.PCM)
+
+        # the setting changes: the bridge stays, and what it takes follows
+        rig.output_codec = "flac"
+        assert _rates() == rates
+        assert rig.role.set_preferred_format(hires, AudioCodec.PCM)
+        assert (await rig.start_stream()).audio_format.sample_rate == 96000
+
+        # a stream that begins before Sendspin picks a format again is no MP3
+        rig.output_codec = "mp3"
+        assert _rates() == [44100, 48000]
+        session = await rig.start_stream()
+        assert session.mime_type == "audio/pcm;rate=96000;bitrate=24;channels=2"
+        assert rig.role.set_preferred_format(None)
+        assert (await rig.start_stream()).mime_type == MP3
+
+        # nothing is resampled for a player that is not sent MP3
+        rig.client.supported_codecs = LOSSLESS_PLAYER
+        assert _rates() == rates
+        # and MP3 has none of the sample rates of this one
+        rig.client.supported_codecs = PLAIN_PLAYER
+        rig.protocol.get_supported_sample_rates.return_value = [(22050, 16), (24000, 16)]
+        assert _rates() == [22050, 24000]
+        assert rig.role.set_preferred_format(None)
+        assert (await rig.start_stream()).mime_type.startswith("audio/pcm;rate=22050")
+    finally:
+        await rig.close()
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize("sample_rate", [32000, 44100, 48000])
+def test_an_mp3_stream_opens_with_more_than_its_player_waits_for(
+    sample_rate: int, channels: int
+) -> None:
+    """The preroll makes the player report its buffer ready, with enough of it to play."""
+    session = BridgeSession(
+        AudioFormat(
+            content_type=ContentType.MP3, sample_rate=sample_rate, bit_depth=16, channels=channels
+        ),
+        0,
+    )
+
+    stream = session.encode(session.preroll)
+
+    assert session.frame_size == 2 * channels
+    assert not any(session.preroll)
+    assert len(stream) > STREAM_THRESHOLD_KB * 1024
+    decodable = len(session.preroll) // session.frame_size - session.frames_held
+    assert decodable >= session.frames(PREROLL_US)
+    # not much more than that: a late joiner hears nothing for as long as it lasts
+    assert decodable < session.frames(PREROLL_US) + sample_rate // 10
+
+
+async def test_an_mp3_stream_decodes_to_what_the_writer_made() -> None:
+    """The audio of a stream is at the frame the sync loop put it at, to its last sample."""
+    rig = _Rig(output_codec="mp3")
+    produced = bytearray()
+    rounds = 0
+    encode = BridgeSession.encode
+    next_block = rig.bridge._next_block
+
+    def _encode(session: BridgeSession, pcm: bytes) -> bytes:
+        """Keep the PCM the writer has encoded."""
+        produced.extend(pcm)
+        return encode(session, pcm)
+
+    def _next_block(session: BridgeSession) -> bytes:
+        """Count the rounds of the writer."""
+        nonlocal rounds
+        rounds += 1
+        return next_block(session)
+
+    async def _answered() -> None:
+        """Wait until the writer has written what it had for the player."""
+        before = rounds
+        await _wait_for(lambda: rounds >= before + 2)
+
+    try:
+        with (
+            patch.object(BridgeSession, "encode", _encode),
+            patch.object(rig.bridge, "_next_block", _next_block),
+        ):
+            # enough noise that no period of the tone looks like another
+            session = await rig.start_playing(frames=3 * SECOND, chunk=_music(3, noise=4000))
+            session.claimed = session.preroll_sent = False
+            response = _Response()
+            serving = rig.serve(session, response)
+            await _wait_for(lambda: session.preroll_sent)
+            rig.clock.advance_us(session.start_us - rig.now_us)
+            # it plays all of the source, and the writer answers every report
+            for _ in range(70):
+                rig.play(session, 0.05, every_us=50_000)
+                await _answered()
+            assert rig.session is session
+            rig.bridge._on_stream_end()
+            await serving
+    finally:
+        await rig.close()
+
+    body = bytes(response.body)
+    # one stream: its info frame went out once, ahead of everything
+    tags = [tag_of(frame)[:4] for frame in split_mp3(body)]
+    assert tags[0] == b"Info"
+    assert not {b"Info", b"Xing"} & set(tags[1:])
+    made = np.frombuffer(produced, "<i2")[::2].astype(float)
+    decoded = decode_mp3(body)
+    assert len(decoded) >= len(made)
+    # a stretch from the middle of the source, and its last tenth of a second
+    first, last = np.flatnonzero(made)[[0, -1]]
+    middle = (first + last) // 2
+    for start, end in ((middle, middle + SECOND // 2), (last + 1 - SECOND // 10, last + 1)):
+        window = slice(max(0, start - 3000), end + 3000)
+        assert window.start + place_of(made[start:end], decoded[window]) == start
+        assert np.corrcoef(made[start:end], decoded[start:end])[0, 1] > 0.98
+
+
+async def test_an_mp3_stream_is_encoded_off_the_event_loop() -> None:
+    """The event loop runs on while a block is encoded, and the next one waits for it."""
+    rig = _Rig(output_codec="mp3")
+    release = threading.Event()
+    entered: list[int] = []
+    running = [0, 0]
+
+    def _held(work: Callable[..., bytes]) -> Callable[..., bytes]:
+        """Return the work of an encoder, which takes until it is let go."""
+
+        def _work(encoder: Mp3Encoder, *args: bytes) -> bytes:
+            entered.append(threading.get_ident())
+            running[0] += 1
+            running[1] = max(running)
+            # bounded, so the test fails instead of hanging when the event loop runs this
+            release.wait(10)
+            running[0] -= 1
+            return work(encoder, *args)
+
+        return _work
+
+    try:
+        with (
+            patch.object(Mp3Encoder, "encode", _held(Mp3Encoder.encode)),
+            patch.object(Mp3Encoder, "flush", _held(Mp3Encoder.flush)),
+        ):
+            session = await rig.start_playing()
+            session.claimed = session.preroll_sent = False
+            response = _Response()
+            serving = rig.serve(session, response)
+            await _wait_for(lambda: bool(entered))
+            # the encoder is at work, and all of this runs meanwhile
+            assert running[0] == 1
+            await _settle()
+            assert session.frames_held > 0
+            assert (len(entered), len(response.body)) == (1, 0)
+
+            # the stream ends while a block is in there: its writer waits for that one, then
+            # takes what is left out of the encoder
+            rig.bridge._on_stream_end()
+            await _settle()
+            assert not serving.done()
+            release.set()
+            await serving
+    finally:
+        release.set()
+        await rig.close()
+
+    assert threading.get_ident() not in entered
+    assert running == [0, 1]
+    # the preroll and the end of the stream, each frame once and nothing after them
+    assert len(entered) == 2
+    frames = split_mp3(bytes(response.body))
+    assert len(frames) - 1 >= len(session.preroll) // FRAME_SIZE // BLOCK_FRAMES
 
 
 @pytest.mark.parametrize(
@@ -2318,6 +2568,20 @@ async def test_a_player_set_to_one_channel_is_sent_one(
     assert requirements.channels == 2
 
 
+@pytest.mark.parametrize("output_channels", ["5.1", "7.1"])
+async def test_a_player_set_to_5_1_or_7_1_is_sent_stereo(rig: _Rig, output_channels: str) -> None:
+    """A bridge plays two channels, so a 5.1 or 7.1 choice gives a stereo stream, not mono."""
+    rig.output_channels = output_channels
+    await rig.bridge.start()
+
+    session = await rig.start_stream()
+
+    assert session.audio_format.channels == 2
+    assert rig.client.play_url.await_args.kwargs["mime_type"] == (
+        "audio/pcm;rate=44100;bitrate=16;channels=2"
+    )
+
+
 @pytest.mark.parametrize(
     ("content_type", "bit_depth", "frame_size"),
     [
@@ -2536,6 +2800,33 @@ async def test_a_player_is_kept_a_short_lead_of_silence_from_when_it_is_told_to_
         assert rig.drain(session) == bytes(SECOND // 20 * FRAME_SIZE)
     assert session.aligning
     assert session.loop.frames_sent == round(0.51 * SECOND) + ALIGN_LEAD_FRAMES
+
+
+async def test_a_player_whose_output_holds_seconds_is_kept_the_lead_from_when_it_is_told(
+    rig: _Rig,
+) -> None:
+    """Its output takes the stream from that instant on, long before any of it is heard."""
+    rig.knows_start_offset(2_000_000)
+    session = await rig.start_playing(first_chunk_ahead_us=3_750_000, frames=5 * SECOND)
+    loop = session.loop
+    assert loop is not None
+    assert session.command_us == session.start_us - 2_000_000
+
+    # its audio follows the lead-in at once: too little time is left to correct it in there
+    sent = _frames(rig.drain(session))
+    assert loop.frames_sent == START_LEAD_FRAMES
+    assert sent == [
+        *[-1] * (LEAD_IN_FRAMES - PREROLL_FRAMES),
+        *range(START_LEAD_FRAMES - LEAD_IN_FRAMES),
+    ]
+    rig.clock.advance_us(session.command_us - rig.now_us + 1_000_000)
+    rig.drain(session)
+    assert loop.frames_sent == SECOND + START_LEAD_FRAMES
+
+    # and so does the silence it is sent when there is no audio left
+    rig.clock.advance_us(6_000_000)
+    rig.drain(session)
+    assert loop.frames_sent == 7 * SECOND + STARVED_LEAD_FRAMES
 
 
 async def test_after_its_start_the_player_is_kept_the_lead_ahead(rig: _Rig) -> None:
@@ -3993,12 +4284,19 @@ async def test_a_start_that_is_corrected_in_a_jump_is_no_reason_to_restart(rig: 
     assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
 
 
+@pytest.mark.parametrize(
+    ("offset_ms", "first_error_ms", "start_error_ms"), [(163, -130.5, 103.5), (0, 32.5, 266.5)]
+)
 async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_without_a_restart(
-    rig: _Rig, caplog: pytest.LogCaptureFixture
+    rig: _Rig,
+    caplog: pytest.LogCaptureFixture,
+    offset_ms: int,
+    first_error_ms: float,
+    start_error_ms: float,
 ) -> None:
     """As logged on a WiiM Amp: it counts 234 ms too much until a second after its start instant."""
     caplog.set_level(logging.DEBUG, logger="test.squeezelite")
-    rig.knows_start_offset(163_000)
+    rig.knows_start_offset(offset_ms * 1000)
     session = await rig.start_playing()
     loop = session.loop
     assert loop is not None
@@ -4007,19 +4305,172 @@ async def test_a_player_that_steps_after_its_start_was_measured_is_corrected_wit
     # from here on it is 103.5 ms late, for six seconds
     reports += [(at_ms - 104, at_ms) for at_ms in range(946, 7000, 250)]
 
+    # it does the same from when it is told, however much earlier that is
     for elapsed_ms, at_ms in reports:
-        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.clock.advance_us(session.start_us + (at_ms + 163 - offset_ms) * 1000 - rig.now_us)
         rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
         rig.drain(session)
     await _settle()
 
     assert rig.session is session
     assert rig.client.play_url.await_count == 1
-    assert loop.start_error_ms == pytest.approx(103.5)
+    assert loop.start_error_ms == pytest.approx(start_error_ms)
     assert loop.error_ms == pytest.approx(0.0, abs=0.5)
     # learned from where it plays, not from the start it showed first
-    assert rig.manager.get_start_offset_us(PLAYER_ID) == 163_000 + 103_500 // 8
-    assert "Kitchen moved its start from -130.5 ms to +103.5 ms off its timeline" in caplog.text
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == (
+        offset_ms * 1000 + round(start_error_ms * 1000) // 8
+    )
+    moved = f"from {first_error_ms:+.1f} ms to {start_error_ms:+.1f} ms off its timeline"
+    assert f"Kitchen moved its start {moved}" in caplog.text
+
+
+async def test_a_player_whose_output_holds_seconds_is_restarted_once(
+    flac_rig: _Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It is told that much earlier from then on, with audio that is there by that time."""
+    caplog.set_level(logging.DEBUG, logger="test.squeezelite")
+    rig = flac_rig
+    client = rig.grouped()
+    await rig.bridge.start()
+    session = await rig.start_playing(frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=2000, seconds=3)
+    await _settle()
+
+    restarted = rig.session
+    assert restarted is not session
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(2_000_000, abs=1000)
+    assert rig.role.get_required_lead_time_us() == pytest.approx(3_750_000, abs=1000)
+    assert rig.role.get_min_buffer_us() == pytest.approx(3_750_000, abs=1000)
+    assert restarted.mime_type == "audio/flac"
+    assert "it started 2000 ms off its timeline" in caplog.text
+
+    await rig.await_start()
+    assert restarted.command_us == restarted.start_us - rig.manager.get_start_offset_us(PLAYER_ID)
+    rig.clock.advance_us(restarted.command_us - rig.now_us)
+    _play_from_output(rig, restarted, held_ms=2000, seconds=12)
+    await _settle()
+
+    assert rig.session is restarted
+    assert rig.client.play_url.await_count == 2
+    assert restarted.loop is not None
+    assert restarted.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    client.quiesce_to_solo_stopped.assert_not_called()
+
+
+async def test_a_player_whose_output_holds_a_little_is_corrected_without_a_restart(
+    rig: _Rig,
+) -> None:
+    """It has audio left to correct its start in, and is told all of it earlier the next time."""
+    await rig.bridge.start()
+    session = await rig.start_playing(frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=400, seconds=8)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(400_000, abs=1000)
+    assert rig.role.get_required_lead_time_us() == pytest.approx(2_150_000, abs=1000)
+
+
+async def test_a_correction_is_waited_for_until_it_went_through_the_output(rig: _Rig) -> None:
+    """What an output holds differs a little per sample rate: that is no reason for a restart."""
+    rig.knows_start_offset(4_000_000)
+    session = await rig.start_playing(first_chunk_ahead_us=5_750_000, frames=30 * SECOND)
+
+    _play_from_output(rig, session, held_ms=4350, seconds=15)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(4_350_000, abs=1000)
+
+
+async def test_an_output_that_holds_seconds_is_learned_from_reports_that_scatter(
+    flac_rig: _Rig,
+) -> None:
+    """As recorded on a busy PulseAudio: no three of its reports agree, but all are far off."""
+    rig = flac_rig
+    session = await rig.start_playing(frames=20 * SECOND)
+    reports = [(245, 257), (295, 307), (346, 358), (397, 409), (647, 659), (898, 910)]
+    reports += [(1149, 1161), (53, 1411), (335, 1662), (620, 1915), (742, 2165), (758, 2415)]
+    reports += [(997, 2666), (1266, 2917), (1533, 3167), (1803, 3418), (1916, 3668)]
+    reports += [(1951, 3703), (2085, 3919), (2345, 4170), (2606, 4420), (2864, 4671)]
+    reports += [(3126, 4923), (3255, 5174), (3512, 5426)]
+
+    for elapsed_ms, at_ms in reports:
+        if session.ended:
+            break
+        rig.clock.advance_us(session.start_us + at_ms * 1000 - rig.now_us)
+        rig.bridge.handle_slim_event(rig.status(elapsed_ms=elapsed_ms))
+        rig.drain(session)
+    await _settle()
+
+    assert rig.session is not session
+    assert rig.session.mime_type == "audio/flac"
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(1_900_000, abs=20_000)
+
+
+@pytest.mark.parametrize(
+    ("late_ms", "learned_us"), [(-2177, 0), (-1000, 1_177_000), (-5368, 2_177_000)]
+)
+async def test_a_start_is_early_by_no_more_than_the_player_was_told(
+    flac_rig: _Rig, late_ms: int, learned_us: int
+) -> None:
+    """A player that counts from an earlier stream says nothing about its start."""
+    rig = flac_rig
+    rig.knows_start_offset(2_177_000)
+    session = await rig.start_playing(first_chunk_ahead_us=3_900_000, frames=20 * SECOND)
+    rig.clock.advance_us(session.start_us - rig.now_us + ALIGN_TIMEOUT_US)
+
+    rig.play(session, 1, late_ms=late_ms)
+    await _settle()
+
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(learned_us, abs=1000)
+    # one that is too far off is restarted, as the FLAC the player is set to
+    assert (rig.session is session) == (late_ms == -1000)
+    assert rig.session.mime_type == "audio/flac"
+
+
+@pytest.mark.parametrize(("late_ms", "longer_ms"), [(40, 1750), (-60, 1750), (500, 2250)])
+async def test_a_start_that_differs_a_little_leaves_the_group_its_lead(
+    rig: _Rig, late_ms: int, longer_ms: int
+) -> None:
+    """Every raise of it is a gap at all players of a live source."""
+    rig.knows_start_offset(2_000_000)
+    await rig.bridge.start()
+    session = await rig.start_playing(first_chunk_ahead_us=3_750_000, frames=20 * SECOND)
+
+    _play_from_output(rig, session, held_ms=2000 + late_ms, seconds=5)
+
+    offset_us = rig.manager.get_start_offset_us(PLAYER_ID)
+    assert offset_us == pytest.approx((2000 + late_ms) * 1000, abs=1000)
+    lead_us = (BRIDGE_MIN_BUFFER_MS + longer_ms) * 1000
+    assert rig.role.get_min_buffer_us() == pytest.approx(lead_us, abs=1000)
+
+
+@pytest.mark.parametrize("held_ms", [0, 330])
+async def test_a_player_that_moved_to_another_output_is_told_later_again(
+    rig: _Rig, held_ms: int
+) -> None:
+    """It starts early by what its output holds less, which silence makes up for."""
+    rig.knows_start_offset(1_900_000)
+    await rig.bridge.start()
+    session = await rig.start_playing(first_chunk_ahead_us=3_650_000, frames=30 * SECOND)
+
+    rig.clock.advance_us(session.command_us - rig.now_us)
+    _play_from_output(rig, session, held_ms=held_ms, seconds=12)
+    await _settle()
+
+    assert rig.session is session
+    assert session.loop is not None
+    assert session.loop.error_ms == pytest.approx(0.0, abs=1.0)
+    assert rig.manager.get_start_offset_us(PLAYER_ID) == pytest.approx(held_ms * 1000, abs=1000)
+    longer_us = max(0, held_ms - 250) * 1000
+    assert rig.role.get_min_buffer_us() == pytest.approx(2_000_000 + longer_us, abs=1000)
 
 
 async def test_reports_that_are_off_now_and_then_are_no_reason_to_restart(rig: _Rig) -> None:
@@ -4928,17 +5379,12 @@ async def test_an_underrun_tells_what_the_bridge_knew(
 async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
     sync_adjust: int, output_codec: str, plays_s: int
 ) -> None:
-    """
-    A stall longer than the lead ends in an underrun: the new stream neither skips nor repeats audio.
-
-    A FLAC stream that ran dry within 10 seconds is restarted as PCM, a later one as FLAC.
-    """
+    """A stall longer than the lead ends in an underrun: the new stream neither skips nor repeats audio."""
     rig = _Rig(sync_adjust=sync_adjust, output_codec=output_codec)
     # a FLAC player decodes whole blocks, and the silence a new stream opens with takes
     # 0.2 seconds more to get through its decoder
     block = BLOCK_FRAMES if output_codec == "flac" else 0
-    restarted_as = "flac" if output_codec == "flac" and plays_s == 9 else "wav"
-    resumes_s = 8.6 if restarted_as == "flac" else 8.4
+    resumes_s = 8.6 if output_codec == "flac" else 8.4
     # what it plays longer before the stall, in whole chunks, comes on top of every position
     later = (plays_s - 3) * SECOND
     try:
@@ -4968,7 +5414,7 @@ async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
 
         second = rig.session
         assert second is not first
-        assert second.mime_type == ("audio/flac" if restarted_as == "flac" else MIME_TYPE)
+        assert second.mime_type == ("audio/flac" if output_codec == "flac" else MIME_TYPE)
         assert len(second.chunks) == 8 - (plays_s - 3) // 3
         restarted = _BufferedPlayer(rig, second)
         rig.serve(second, restarted)
@@ -4984,7 +5430,7 @@ async def test_a_player_that_ran_dry_carries_on_with_what_it_did_not_play(
         assert played[-1] < audio[0] < 9 * SECOND + later
         assert audio[0] == pytest.approx(resumes_s * SECOND + later, abs=SECOND // 10)
         assert audio == list(range(audio[0], audio[0] + len(audio)))
-        if restarted_as == "wav":
+        if output_codec == "wav":
             assert rig.lead_frames(second) == START_LEAD_FRAMES
         else:
             assert abs(restarted.held_us - START_LEAD_US) < _frame_us(BLOCK_FRAMES)
@@ -5032,6 +5478,28 @@ async def test_an_underrun_of_a_flac_stream_tells_what_its_player_could_not_deco
     # 6 seconds ahead in what the player can decode, when it stopped taking its stream
     told = f"it ran out of audio (prepared 4990 ms ahead with {held_ms} ms it can not decode yet, "
     assert told in caplog.text
+
+
+@pytest.mark.parametrize("stays_off", [False, True])
+async def test_a_player_off_its_timeline_has_its_supply_logged(
+    rig: _Rig, caplog: pytest.LogCaptureFixture, stays_off: bool
+) -> None:
+    """The log tells how much audio a player had that started late, or that stays behind."""
+    session = await rig.start_playing()
+    rig.clock.advance_us(session.start_us - rig.now_us + 4_000_000)
+    if stays_off:
+        rig.play(session, 10)
+    rig.play(session, 4.5, late_ms=3000)
+    await _settle()
+
+    assert rig.session is not session
+    (restart,) = [
+        record.getMessage() for record in caplog.records if "is restarted" in record.getMessage()
+    ]
+    reason = "it stays 3000 ms" if stays_off else "it started 3000 ms"
+    assert f": {reason} off its timeline (prepared " in restart
+    assert " bytes written, " in restart
+    assert restart.endswith(" ms ago)")
 
 
 async def test_an_underrun_is_answered_before_the_stream_is_restarted(rig: _Rig) -> None:
@@ -5474,6 +5942,32 @@ async def test_the_return_waits_for_the_sendspin_protocol_of_the_bridge(rig: _Ri
     # on the third attempt, the first one that found the protocol attached
     assert rig.mass.players.get_protocol.call_count == 3
     assert rig.bridge._rejoined
+
+
+async def test_a_group_player_knows_of_the_pending_return_to_it(rig: _Rig) -> None:
+    """Until it is back, the bridge is about to return to the group player of its group only."""
+    rig.manager._bridges[PLAYER_ID] = rig.bridge
+    rig.bridge._sendspin_client = client = _grouped_client()
+    rig.bridge._bridge_client_id = CLIENT_ID
+    group = client.group
+    group.clients = [MagicMock(client_id="gone"), MagicMock(client_id="leader")]
+    protocols = {
+        "leader": MagicMock(player=MagicMock(active_group="group_player")),
+        CLIENT_ID: MagicMock(player=MagicMock(active_group=None)),
+    }
+    rig.mass.players.get_protocol.side_effect = protocols.get
+    await client.quiesce_to_solo_stopped()
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
+
+    with patch(f"{MODULE}.RECONNECT_REJOIN_DELAYS", (0,)):
+        rig.bridge.return_to_group(group)
+        assert rig.manager.returns_to_group(PLAYER_ID, "group_player")
+        assert not rig.manager.returns_to_group(PLAYER_ID, "other_group_player")
+        assert not rig.manager.returns_to_group("other_player", "group_player")
+        await _settle()
+
+    group.add_client.assert_awaited_once_with(client)
+    assert not rig.manager.returns_to_group(PLAYER_ID, "group_player")
 
 
 async def test_a_stream_start_cancels_a_pending_return(rig: _Rig) -> None:

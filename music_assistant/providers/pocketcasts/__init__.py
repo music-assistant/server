@@ -791,6 +791,7 @@ class PocketCastsProvider(MusicProvider):
                 provider=self.instance_id,
                 path=f"{self.instance_id}://{folder_id}",
                 name=name,
+                is_playable=True,
                 image=MediaItemImage(
                     type=ImageType.THUMB,
                     path=BROWSE_FOLDER_ICONS[folder_id],

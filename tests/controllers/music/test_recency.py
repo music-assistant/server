@@ -292,6 +292,9 @@ async def test_track_recent_fuzzy_matches_other_version(mass: MusicAssistant) ->
     # a bracketed version suffix on the candidate title is stripped before matching
     remaster = _named_track("amber-3", "Amber (Remastered 2019)", ["The Thrillseekers"])
     assert snapshot.track_recent(remaster, 3600) is True
+    # and so is a hyphen version suffix that holds a hyphenated word
+    single = _named_track("amber-5", "Amber - Non-Album Single", ["The Thrillseekers"])
+    assert snapshot.track_recent(single, 3600) is True
     # same title by an unrelated artist is NOT matched
     unrelated = _named_track("amber-4", "Amber", ["Someone Else"])
     assert snapshot.track_recent(unrelated, 3600) is False

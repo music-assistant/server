@@ -139,7 +139,7 @@ def _summary(artist: str, has_album_artist: bool = False) -> TrackSummary:
         ("Hits", ("ABBA & Blondie", "ABBA & Blondie"), (), None),
         ("Hits", ("ABBA", ("Blondie", True)), (), None),
         ("Hits", ("ABBA",), (0,), None),
-        ("Hits/CD1", ("ABBA", "Blondie"), (0,), None),
+        ("CD1", ("ABBA", "Blondie"), (0,), None),
         ("Hits (Disc 2)", ("ABBA", "Blondie"), (0,), None),
         ("Hits Vol. 2", ("ABBA", "Blondie"), (), ("Hits", None)),
         ("", ("ABBA", "Blondie"), (0,), None),
@@ -151,7 +151,7 @@ def _summary(artist: str, has_album_artist: bool = False) -> TrackSummary:
         "an artist tag that names two artists",
         "an album artist tag",
         "one file",
-        "disc folder",
+        "disc folder under the root",
         "a disc in the folder name",
         "a volume in the folder name",
         "root",
@@ -325,18 +325,68 @@ async def test_each_album_of_a_folder_is_asked_on_its_own(
     ) == [("Jazz", 3), ("News of the World", 2)]
 
 
-async def test_an_album_in_a_disc_folder_is_not_asked(
+async def test_an_album_in_a_disc_folder_is_asked_as_its_album_folder(
     mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
 ) -> None:
-    """A disc folder holds part of an album at most, so it is no question."""
-    release_by_tracks.side_effect = _musicbrainz_knows(_release())
+    """A disc folder is asked with its album folder; one directly under the root is no question."""
+    release_by_tracks.side_effect = _musicbrainz_knows(
+        _release(), _release(NEWS_TITLES, title="News of the World")
+    )
     _add_jazz(library, "Queen/Jazz/CD1")
+    for title in NEWS_TITLES:
+        library.add(f"CD1/{title}.mp3", title=title, artist="Queen", album="News of the World")
     provider = await _load_provider(mass, library)
 
     await _sync(provider, library)
 
-    release_by_tracks.assert_not_awaited()
-    assert (await _track(mass, "Queen/Jazz/CD1/Mustapha.mp3"))["track"] == 0
+    release_by_tracks.assert_awaited_once()
+    assert release_by_tracks.await_args_list[0].args[0] == "Jazz"
+    assert (await _track(mass, "Queen/Jazz/CD1/Mustapha.mp3"))["track"] == 1
+    assert (await _track(mass, "Queen/Jazz/CD1/Mustapha.mp3"))["disc"] == 1
+    assert (await _track(mass, "CD1/We Will Rock You.mp3"))["track"] == 0
+    stored = await provider.cache.get(
+        '["Queen/Jazz","jazz"]',
+        provider=INSTANCE_ID,
+        category=CACHE_CATEGORY_ALBUM_RELEASES,
+    )
+    assert sorted(stored["release"]["files"]) == sorted(f"CD1/{title}.mp3" for title in JAZZ_TITLES)
+
+
+async def test_an_album_of_several_artists_in_disc_folders_gets_the_artists_of_its_release(
+    mass: MusicAssistant, library: Library, release_by_tracks: AsyncMock
+) -> None:
+    """The disc folders of an album without album artist tags are asked as one album."""
+    discs = (DUET_TITLES[:2], (DUET_TITLES[2], "Qu'ran"))
+    release_by_tracks.side_effect = _musicbrainz_knows(
+        _release(
+            *discs,
+            title="My Life in the Bush of Ghosts",
+            artists=(("Brian Eno", ENO_MBID), ("David Byrne", BYRNE_MBID)),
+        )
+    )
+    for disc, titles in enumerate(discs, start=1):
+        for number, (title, artist) in enumerate(
+            zip(titles, ("Brian Eno", "David Byrne"), strict=True), start=1
+        ):
+            library.add(
+                f"Bush of Ghosts/CD{disc}/{title}.mp3",
+                title=title,
+                artist=artist,
+                album="My Life in the Bush of Ghosts",
+                track=str(number),
+            )
+    provider = await _load_provider(mass, library)
+
+    await _sync(provider, library)
+
+    assert await _album_artists(mass) == {
+        "My Life in the Bush of Ghosts": ["Brian Eno", "David Byrne"]
+    }
+    assert (await _track(mass, "Bush of Ghosts/CD2/Qu'ran.mp3"))["disc"] == 2
+    release_by_tracks.assert_awaited_once()
+    album, artist, tracks = release_by_tracks.await_args_list[0].args
+    assert (album, artist) == ("My Life in the Bush of Ghosts", None)
+    assert [track.disc_number for track in tracks] == [1, 1, 2, 2]
 
 
 async def test_no_release_is_asked_again_only_when_all_files_are_read_again(

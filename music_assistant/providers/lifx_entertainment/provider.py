@@ -14,7 +14,6 @@ from lifx_entertainment import (
     LifxLanAPI,
     LifxTransport,
     build_areas,
-    discover_devices,
 )
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
@@ -26,7 +25,6 @@ from .bridge import LifxEntertainmentBridgeManager
 from .constants import (
     COLOR_MODES,
     CONF_BRIGHTNESS,
-    CONF_BROADCAST,
     CONF_COLOR_MODE,
     CONF_DEVICES,
     CONF_EXTRA_HOSTS,
@@ -35,16 +33,15 @@ from .constants import (
     CONF_POWER_ON,
     CONF_TRANSITION_MS,
     DEFAULT_BRIGHTNESS,
-    DEFAULT_BROADCAST,
     DEFAULT_COLOR_MODE,
     DEFAULT_GROUPING,
     DEFAULT_LIGHT_LATENCY_MS,
     DEFAULT_POWER_ON,
     DEFAULT_TRANSITION_MS,
-    DISCOVERY_TIMEOUT_S,
     GROUPINGS,
     REDISCOVERY_INTERVAL_S,
 )
+from .discovery import discover_lights
 from .settings import (
     get_brightness,
     get_color_mode,
@@ -221,15 +218,10 @@ class LifxEntertainmentProvider(PluginProvider):
 
     async def _rediscover(self) -> None:
         """Update the configured devices in place, so running sessions follow IP changes."""
-        if self._transport is None:
-            return
-        broadcast = str(self.get_setup_value(CONF_BROADCAST) or DEFAULT_BROADCAST)
         hosts = parse_hosts(self.get_setup_value(CONF_EXTRA_HOSTS))
         # Probe the last known addresses too, in case broadcasts don't reach this host.
         hosts += [d.host for d in self._devices.values() if d.host not in hosts]
-        found = await discover_devices(
-            self._transport, timeout=DISCOVERY_TIMEOUT_S, broadcast=broadcast, hosts=hosts
-        )
+        found = await discover_lights(self.mass, hosts)
         changed = False
         for device in found:
             current = self._devices.get(device.serial)

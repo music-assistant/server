@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, StreamType
@@ -122,6 +122,7 @@ class TestGetStreamDetails:
         """Test stream details for a regular track."""
         fake_url = f"{STREAM_BASE}/{PARTNER_ID}/TOKEN123.mp4"
         provider._get_stream_url = AsyncMock(return_value=fake_url)  # type: ignore[method-assign]
+        provider.get_track = AsyncMock(return_value=Mock(available=True))  # type: ignore[method-assign]
 
         details = await provider.get_stream_details("5034644330297-01_01", MediaType.TRACK)
 

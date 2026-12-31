@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from music_assistant_models.enums import ImageType, LinkType, MediaType
 from music_assistant_models.media_items import (
@@ -134,6 +135,20 @@ def split_track_item_id(item_id: str) -> tuple[str, str, str] | None:
     if len(parts) == 3 and parts[0] in TRACK_QUEUE_TYPES and all(parts):
         return parts[0], parts[1], parts[2]
     return None
+
+
+def is_legacy_channel_id(item_id: str) -> bool:
+    """Return True for a channel id saved by the provider before it moved to aiosxm."""
+    try:
+        UUID(item_id)
+    except ValueError:
+        return True
+    return False
+
+
+def normalize_channel_name(name: str) -> str:
+    """Reduce a channel name to its letters and digits, for matching across catalogs."""
+    return "".join(char for char in name.casefold() if char.isalnum())
 
 
 def parse_station(station: ArtistStation, instance_id: str, provider_domain: str) -> Playlist:

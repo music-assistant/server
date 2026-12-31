@@ -7,6 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType
 from music_assistant_models.media_items import BrowseFolder
 from music_assistant_models.player_queue import PlayerQueue
@@ -105,6 +106,22 @@ async def test_browse_root_library_folders_play_only_tracks() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("provider_cls", "every"),
+    [(_StreamingProvider, 24), (_NonStreamingProvider, 12)],
+    ids=["streaming", "local"],
+)
+def test_default_library_sync_schedule_follows_provider_kind(
+    provider_cls: type[MusicProvider], every: int
+) -> None:
+    """A streaming provider syncs its library daily by default, a local library twice a day."""
+    provider = _make_provider(provider_cls)
+
+    assert provider.get_default_library_sync_schedule(MediaType.TRACK) == TaskSchedule.hourly(
+        every=every
+    )
+
+
 def test_streaming_provider_has_conservative_default() -> None:
     """Unknown streaming providers default to five concurrent sources."""
     provider = _make_provider(_StreamingProvider)
@@ -143,10 +160,10 @@ def test_a_held_stream_slot_names_the_player_and_stays_a_capacity_error() -> Non
     """The refusal tells the user and the client which player holds the slot."""
     provider = _make_provider(_SingleStreamProvider)
     holder = PlayerQueue(
-        queue_id="kitchen", active=True, display_name="Kitchen", available=True, items=1
+        queue_id="queue_of_kitchen", active=True, display_name="Kitchen", available=True, items=1
     )
 
-    err = ProviderStreamHeldError(provider, holder)
+    err = ProviderStreamHeldError(provider, holder, "kitchen")
 
     assert isinstance(err, ProviderStreamLimitError)
     assert err.error_code == 29

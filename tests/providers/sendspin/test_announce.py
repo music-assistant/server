@@ -104,7 +104,7 @@ def _render(key: str = "doorbell") -> MagicMock:
 
 def _mass(render: MagicMock) -> MagicMock:
     mass = MagicMock()
-    mass.players.cmd_volume_set = AsyncMock()
+    mass.players.set_volume_instantly = AsyncMock()
     mass.players.scale_volume_to_device = MagicMock(side_effect=lambda _player_id, level: level)
     mass.create_task = MagicMock(
         side_effect=lambda coro, *_a, **_k: asyncio.get_running_loop().create_task(coro)
@@ -178,8 +178,7 @@ def _make_player(
     player.player.volume_level = volume_level
     player.player.volume_control = "native"
     # the volume of the player is that of its Sendspin client
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = player
+    player.player.output_owns_volume = MagicMock(return_value=True)
     player.player.attached_protocols = {name: player}
     player.player.logger = player.logger
     player.session_players = MagicMock(return_value=[player])
@@ -239,7 +238,7 @@ def _record_timeline(
 
     monkeypatch.setattr(AnnouncementOverlay, "wait_until", wait_until)
     monkeypatch.setattr(AnnouncementOverlay, "wait_ended", AsyncMock())
-    mass.players.cmd_volume_set = AsyncMock(
+    mass.players.set_volume_instantly = AsyncMock(
         side_effect=lambda player_id, level: events.append(("volume", player_id, level))
     )
     return events
@@ -610,7 +609,7 @@ async def test_group_is_mixed_into_all_of_its_sessions_or_none() -> None:
 
     assert quick.overlays == []
     assert slow.overlays == []
-    mass.players.cmd_volume_set.assert_not_awaited()
+    mass.players.set_volume_instantly.assert_not_awaited()
 
 
 async def test_group_is_not_mixed_into_a_session_that_plays_for_a_player_outside_it() -> None:
@@ -693,14 +692,14 @@ async def test_playback_that_stops_ends_the_announcement_and_restores_the_volume
     # past the lead-in: the volume is up and the clip plays
     now_us = START_US + 1_000_000
     await asyncio.sleep(0.25)
-    mass.players.cmd_volume_set.assert_awaited_once_with("pl_solo", 50)
+    mass.players.set_volume_instantly.assert_awaited_once_with("pl_solo", 50)
 
     session.overlays[0].cancel()
     await asyncio.wait_for(call, 1)
     for _ in range(5):
         await asyncio.sleep(0)
 
-    assert mass.players.cmd_volume_set.await_args_list[-1].args == ("pl_solo", 20)
+    assert mass.players.set_volume_instantly.await_args_list[-1].args == ("pl_solo", 20)
 
 
 async def test_player_without_a_volume_to_set_mixes_without_volume_commands(
@@ -730,7 +729,7 @@ async def test_mix_that_cannot_start_when_asked_is_handed_back() -> None:
         await announce.play_announcement(player, _announcement(), 50)
 
     assert session.overlays == []
-    mass.players.cmd_volume_set.assert_not_awaited()
+    mass.players.set_volume_instantly.assert_not_awaited()
 
 
 async def test_playback_that_changes_while_the_clip_is_rendered_hands_it_back() -> None:
@@ -752,7 +751,7 @@ async def test_playback_that_changes_while_the_clip_is_rendered_hands_it_back() 
         await asyncio.wait_for(announce.play_announcement(player, _announcement(), 50), 1)
 
     assert session.overlays == []
-    mass.players.cmd_volume_set.assert_not_awaited()
+    mass.players.set_volume_instantly.assert_not_awaited()
 
 
 async def test_cut_the_players_refuse_hands_the_announcement_back() -> None:
@@ -765,7 +764,7 @@ async def test_cut_the_players_refuse_hands_the_announcement_back() -> None:
     with pytest.raises(NativeAnnouncementUnavailable, match="cannot be replaced"):
         await announce.play_announcement(player, _announcement(), 50)
 
-    mass.players.cmd_volume_set.assert_not_awaited()
+    mass.players.set_volume_instantly.assert_not_awaited()
 
 
 async def test_playback_that_stops_before_the_clip_was_sent_hands_it_back() -> None:
@@ -783,7 +782,7 @@ async def test_playback_that_stops_before_the_clip_was_sent_hands_it_back() -> N
 
     with pytest.raises(NativeAnnouncementUnavailable, match="before the announcement started"):
         await asyncio.wait_for(call, 1)
-    mass.players.cmd_volume_set.assert_not_awaited()
+    mass.players.set_volume_instantly.assert_not_awaited()
 
 
 async def test_member_whose_call_comes_after_the_mix_failed_is_handed_back_too() -> None:
@@ -946,7 +945,7 @@ async def test_call_that_comes_while_the_clip_plays_joins_it() -> None:
     await asyncio.sleep(0.25)
 
     (overlay,) = session.overlays
-    assert sorted(call.args for call in mass.players.cmd_volume_set.await_args_list) == [
+    assert sorted(call.args for call in mass.players.set_volume_instantly.await_args_list) == [
         ("pl_late", 50),
         ("pl_one", 50),
     ]
@@ -1019,7 +1018,7 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     player = _make_player(
         "solo", session, mass, _provider(), volume_level=20, output_delay_us=5_000_000
     )
-    player.player.volume_control_for_output = MagicMock(return_value="media_player.amplifier")
+    player.player.output_owns_volume = MagicMock(return_value=False)
     events = _record_timeline(monkeypatch, mass)
 
     await announce.play_announcement(player, _announcement(), 50)
@@ -1039,7 +1038,3 @@ async def test_volume_through_another_control_is_not_made_up_for_or_sent_early(
     music = np.full(48000 * 2, 0.5, dtype=np.float32).tobytes()
     mixed = np.frombuffer(overlay.mix(music, 500_000, PCM_FORMAT), dtype="<f4")
     assert mixed[0] == pytest.approx(0.5 * 10 ** (ANNOUNCEMENT_DUCK_DB / 20) + 0.25, abs=1e-6)
-    # neither does the native volume of a device this client is only an output of
-    player.player.volume_control_for_output = MagicMock(return_value="native")
-    player.player.own_protocol = MagicMock()
-    assert announce._volume_gain(player, 50) == 1.0

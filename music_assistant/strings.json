@@ -1,16 +1,17 @@
 {
   "config_entries": {
     "username": {
-      "label": "Username",
-      "description": "The username to authenticate to the remote server."
+      "label": "Username"
     },
     "password": {
-      "label": "Password",
-      "description": "The password to authenticate to the remote server."
+      "label": "Password"
+    },
+    "password_saved": {
+      "label": "[%key:common::config_entries::password::label%]",
+      "description": "Leave this empty to keep the password you entered before."
     },
     "email": {
-      "label": "Email",
-      "description": "The email address to authenticate to the remote server."
+      "label": "Email"
     },
     "max_num_episodes": {
       "label": "Maximum number of episodes (0 for unlimited)",
@@ -30,19 +31,19 @@
     },
     "announce_volume": {
       "label": "Volume for announcements",
-      "description": "The percentual, relative or absolute volume level, used with the strategy for announcements."
+      "description": "Depending on the strategy above: the fixed volume, the amount to add to the current volume, or the percentage to raise it by."
     },
     "announce_volume_max": {
       "label": "Maximum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go above this level."
+      "description": "When the volume changes for an announcement, it never goes above this level."
     },
     "announce_volume_min": {
       "label": "Minimum volume level for announcements",
-      "description": "The volume (adjustment) of announcements should not go below this level."
+      "description": "When the volume changes for an announcement, it never goes below this level."
     },
     "announce_volume_strategy": {
       "label": "Volume strategy for announcements",
-      "description": "When an announcement is being broadcast to this player, how should the volume be adjusted temporarily (use in combination with the volume value below)?",
+      "description": "How the volume of this player changes while an announcement plays.",
       "options": {
         "absolute": "Absolute volume",
         "relative": "Relative volume increase",
@@ -77,17 +78,17 @@
       "description": "Enable this option to allow crossfades between tracks that have different sample rates (e.g. 44.1kHz to 48kHz). \n\n Disable this option if you experience audio glitches during transitions between tracks."
     },
     "enable_icy_metadata": {
-      "label": "Try to inject metadata into stream (ICY)",
-      "description": "Try to inject metadata into the stream (ICY) to show track info on the player while it plays the queue as a continuous stream.\n\nThis is called ICY metadata and is what is used by online radio stations to show you what is playing. \n\nBe aware that not all players support this correctly. If you experience issues with playback, try disabling this setting.",
+      "label": "Send track info in the stream (ICY)",
+      "description": "Send track info along with the audio, so the player itself can show what is playing. This applies to the continuous stream, radio stations and live sources, such as Spotify Connect and AirPlay Receiver. Not every player shows it, and some handle it badly: if playback has problems, switch to Basic or turn it off.",
       "options": {
-        "disabled": "Disabled - do not send ICY metadata",
-        "basic": "Profile 1 - basic info",
-        "full": "Profile 2 - full info (including image)"
+        "disabled": "Off",
+        "basic": "Basic: title and artist",
+        "full": "Full: title, artist and cover art"
       },
       "option_descriptions": {
-        "disabled": "Don't inject metadata; the player won't show track info during a continuous stream.",
-        "basic": "Send title and artist only. Lightweight and widely compatible.",
-        "full": "Also send album name and cover art. Richer, but some players mishandle it — use Basic if you see playback issues."
+        "disabled": "Send no track info. The player may then not show which track is playing.",
+        "basic": "Send the title and artist only. Works with most players.",
+        "full": "Also send the cover art. Not every player handles this well: if playback has problems, switch to Basic."
       }
     },
     "playback_method": {
@@ -114,7 +115,7 @@
     },
     "ignore_album_playlists": {
       "label": "Ignore playlists with album tracks within album folders",
-      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library, is not very practical so it's better to just ignore them.\n\nIf this option is enabled, all playlists will be ignored which are more than 1 level deep anywhere in the folder structure. E.g. /music/artistname/albumname/playlist.m3u"
+      "description": "A digital album often comes with a playlist file (.m3u) that contains the tracks of the album. \nAdding all these playlists to the library is not very practical, so it's better to just ignore them.\n\nIf this option is enabled, a playlist is ignored when it sits next to the tracks in an album folder (e.g. albumname/playlist.m3u), and so is every playlist two or more folders deep (e.g. artistname/albumname/playlist.m3u). Playlists in the top folder, or in a folder without tracks such as Playlists/, are kept."
     },
     "propagate_track_genres": {
       "label": "Propagate track genres to albums and artists",
@@ -124,6 +125,10 @@
       "label": "Read all files again",
       "description": "Read every file in this folder again in the next sync, instead of only the new and changed ones. Use this when your library does not match your files. On a large library, this can take a long time.",
       "action_label": "Read all files again"
+    },
+    "take_over_playback": {
+      "label": "Take over from another player",
+      "description": "When this account already plays on another player, starting playback on a player stops that other player. With this off, the Music Assistant apps ask first, and other ways to start playback (Home Assistant, voice, the buttons of a player) are refused. A player you may not control is never stopped."
     },
     "library_sync_album_tracks": {
       "label": "Import album tracks",
@@ -143,7 +148,7 @@
     },
     "library_sync_back": {
       "label": "Sync back library additions/removals (2-way sync)",
-      "description": "Specify the behavior if an item is manually added to (or removed from) the Music Assistant Library. \nShould we synchronise that action back to the source?\n\nPlease note that if you you don't sync back to the source and you have enabled automatic sync/import for this source, a removed item may reappear in the library the next time a sync is performed."
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in the library of this source. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     },
     "library_sync_deletions": {
       "label": "Sync library deletions",
@@ -193,15 +198,71 @@
       "label": "Minimum volume",
       "description": "Minimum device volume. The volume slider (0-100) will be scaled to this as the lower bound."
     },
+    "smooth_volume": {
+      "label": "Smooth volume transitions",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it."
+    },
+    "smooth_volume_follow_protocol": {
+      "label": "[%key:common::config_entries::smooth_volume::label%]",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it. This player only does that with \"Volume control\" set to \"Follow protocol\", while it plays over a protocol such as AirPlay."
+    },
     "output_channels": {
       "label": "Output channel mode",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
+      "description": "Which channels of the music this player plays. Left or right channel only plays one side, mono plays both sides mixed together.",
       "options": {
         "stereo": "Stereo (both channels)",
         "left": "Left channel only",
         "right": "Right channel only",
         "mono": "Mono (both channels)"
       }
+    },
+    "output_channels_multi_channel": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "Which channels this player plays. Stereo suits two speakers: surround music is mixed down to it. Pick 5.1 or 7.1 for a player with surround speakers: surround music then plays on all of them, and a track that has a surround version plays that one. How stereo music plays on them is set in \"Stereo upmix\". Left or right channel only plays one side of the music, mono plays both sides mixed together.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "5.1 surround",
+        "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "output_channels_multi_channel_items_only": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "Which channels this player plays. With Stereo, surround music is mixed down to stereo. Pick a surround mode to play surround music in surround: a track that has a surround version then plays that one. Stereo music always plays in stereo, and the player decides how that sounds on its speakers. Left or right channel only plays one side of the music, mono plays both sides mixed together.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "[%key:common::config_entries::output_channels_multi_channel::options::5.1%]",
+        "7.1": "[%key:common::config_entries::output_channels_multi_channel::options::7.1%]",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "stereo_sources": {
+      "label": "Stereo upmix",
+      "description": "How stereo and mono music plays while the output channel mode is 5.1 or 7.1. Off plays it on the front left and right speakers only. All channel stereo also plays the left channel on every left speaker and the right channel on every right speaker. Surround upmix spreads it over all speakers. Both sound about as loud as Off, with similar bass: the deep bass stays on the front speakers, or comes from the subwoofer when \"Bass management\" is on. Without \"Bass management\" the subwoofer (LFE) channel stays silent with stereo music. Music that plays in 5.1 or 7.1 is not changed by this setting.",
+      "options": {
+        "front_speakers": "Off (front speakers only)",
+        "all_speakers": "All channel stereo",
+        "upmix": "Surround upmix"
+      }
+    },
+    "passthrough_formats": {
+      "label": "Audio passthrough",
+      "description": "Passes local music files in the selected formats on to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
+      "options": {
+        "dolby_atmos": "Dolby Atmos"
+      }
+    },
+    "bass_management": {
+      "label": "Bass management",
+      "description": "Plays the bass of every speaker on the subwoofer while the output channel mode is 5.1 or 7.1, for a player with small speakers. The sound below the crossover frequency then comes from the subwoofer (LFE) channel instead of from the other speakers, also with stereo music. Leave this off when the amplifier or receiver already does this itself. The subwoofer channel gets louder with it, so very loud bass is turned down a little to keep it from distorting."
+    },
+    "bass_management_frequency": {
+      "label": "Crossover frequency",
+      "description": "The bass of the speakers below this frequency plays on the subwoofer. 80 Hz suits most speakers, pick a higher value for very small ones."
     },
     "playback_quality": {
       "label": "Playback quality",
@@ -269,7 +330,7 @@
     },
     "play_media_overrides_group": {
       "label": "Play media overrides active group",
-      "description": "When this player is currently captured by an active group or sync session, an explicit Play Media command (e.g. starting a new playlist or track from Home Assistant) will release this player from the group/sync and play the new media directly on this player. Disable this to keep the legacy behavior where Play Media is redirected to the group leader. Other commands (next/prev/pause/resume) are always forwarded to the group leader as they act on the existing playback."
+      "description": "When this player is part of a group, playing something new on it takes it out of the group and plays it on this player alone. Turn this off to play it on the whole group instead."
     },
     "preview_note": {
       "label": "Please note that this feature/provider is still in early stages. \n\nFunctionality may still be limited and/or bugs may occur!"
@@ -311,14 +372,6 @@
       "label": "Target level for volume normalization (LUFS)",
       "description": "Adjust average (perceived) loudness to this target level, default is -14 LUFS\n\n**WARNING:** Setting the level too high may result in clipping!"
     },
-    "zeroconf_interfaces": {
-      "label": "mDNS/Zeroconf discovery interface(s)",
-      "description": "In normal circumstances, Music Assistant will automatically discover all players on the network using multicast discovery on the (L2) local network, such as mDNS or UPNP.\n\nBy default, Music Assistant uses mDNS on the network interfaces of your local network(s) and leaves out the virtual interfaces of Docker, virtual machines, VPNs and Thread. Change this setting to 'All interfaces' to use mDNS on those as well.\n\nA change takes effect after restarting Music Assistant.",
-      "options": {
-        "default": "Local network interfaces",
-        "all": "All interfaces"
-      }
-    },
     "plugin_enable": {
       "label": "Enable {0} on this player",
       "description": "Make this player available in {0}. This is the same setting as the 'Connected players' list in the {0} configuration."
@@ -345,7 +398,7 @@
     },
     "hide_in_ui": {
       "label": "Hide this player in the user interface",
-      "description": "Hide this player from the main players list and dashboard selection menus. The player remains fully controllable and still appears in any sync group it currently belongs to and in the settings. Disable the player to exclude it everywhere."
+      "description": "Hide this player from the main players list, the dashboard selection menus and the list of players to add to a group. The player remains fully controllable and still appears in any sync group it currently belongs to and in the settings. Disable the player to exclude it everywhere."
     },
     "expose_player_to_ha": {
       "label": "Expose this player to Home Assistant",
@@ -353,7 +406,7 @@
     },
     "power_control": {
       "label": "Power control",
-      "description": "A Home Assistant entity chosen here, such as a smart plug, is used to turn this player on and off. If it cuts the power of the player itself, turn on the setting below.",
+      "description": "How Music Assistant turns this player on and off. Native power control uses the player's own control, a Home Assistant entity (such as a smart plug) switches it from outside, and Fake power control only keeps track of on and off within Music Assistant. If a Home Assistant entity cuts the power of the player itself, turn on the setting that then appears below.",
       "options": {
         "native": "Native power control",
         "none": "None",
@@ -365,7 +418,7 @@
     },
     "volume_control": {
       "label": "Volume control",
-      "description": "Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets the volume through the protocol that plays, which may use a different scale.",
+      "description": "How Music Assistant sets the volume of this player. Native volume control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol sets it through the protocol that is playing, which may use a different scale, and a Home Assistant entity (such as an amplifier) sets it from outside.",
       "options": {
         "native": "Native volume control",
         "follow_protocol": "Follow protocol",
@@ -377,7 +430,7 @@
     },
     "mute_control": {
       "label": "Mute control",
-      "description": "Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that plays.",
+      "description": "How Music Assistant mutes this player. Native mute control uses the player's own control, also while it plays over another protocol such as AirPlay. Follow protocol mutes through the protocol that is playing, a Home Assistant entity (such as an amplifier) mutes it from outside, and Fake mute control sets the volume to 0 and puts it back when you unmute.",
       "options": {
         "native": "Native mute control",
         "follow_protocol": "Follow protocol",
@@ -418,6 +471,15 @@
         "sound_effects": "Sound effects"
       }
     },
+    "setup_content_type": {
+      "label": "What do you want to add?",
+      "options": {
+        "audiobooks": "[%key:common::config_entries::content_type::options::audiobooks%]",
+        "music": "[%key:common::config_entries::content_type::options::music%]",
+        "podcasts": "[%key:common::config_entries::content_type::options::podcasts%]",
+        "sound_effects": "[%key:common::config_entries::content_type::options::sound_effects%]"
+      }
+    },
     "mass_player_id": {
       "label": "Connected Music Assistant player"
     },
@@ -450,8 +512,7 @@
       "action_label": "Login with cookies"
     },
     "client_id": {
-      "label": "Client ID",
-      "description": "The OAuth application Client ID used for authentication"
+      "label": "Client ID"
     },
     "remember_session": {
       "label": "Remember session (auto-refresh token)",
@@ -468,7 +529,7 @@
     },
     "verify_ssl": {
       "label": "Verify SSL",
-      "description": "Whether or not to verify the certificate of SSL/TLS connections."
+      "description": "Check the certificate of the server. Only turn this off when the server uses a certificate that is not trusted, such as a self-signed one."
     },
     "child": {
       "label": "Device to set up",
@@ -510,9 +571,12 @@
     "troubleshoot_problem": {
       "label": "What do you notice?",
       "options": {
+        "no_sound": "Nothing plays, or only noise",
         "dropouts": "Playback stutters, drops out or stops after a few seconds",
         "pause_between_tracks": "A pause or stop between tracks",
         "out_of_sync": "Out of sync with other players or the TV",
+        "output_protocol": "Plays badly here, but fine another way",
+        "not_updating": "Volume, track info or controls do not follow the player",
         "provider_error": "It shows an error or does not work",
         "library_missing": "Something is missing from my library",
         "player_not_found": "My player is not found",
@@ -520,9 +584,12 @@
         "not_listed": "My problem is not listed, or nothing helped"
       },
       "option_descriptions": {
+        "no_sound": "A track does not start, or you hear silence, static or noise instead of music.",
         "dropouts": "The music skips, has gaps or stops by itself while a track plays.",
         "pause_between_tracks": "There is silence between tracks, or the player stops after a track and does not continue right away.",
         "out_of_sync": "It plays a bit ahead of or behind the other players in its group, or the picture on the TV.",
+        "output_protocol": "It keeps dropping out or acting up, while the speaker plays fine through another app or protocol, such as AirPlay or Chromecast.",
+        "not_updating": "The volume jumps back, or the track, progress or controls do not update while it plays.",
         "provider_error": "It reports a problem, or it does not start.",
         "library_missing": "Artists, albums, tracks or other items you expect do not show up in your library.",
         "describe": "Describe the problem in your own words, and your AI engine looks into it.",
@@ -572,8 +639,7 @@
     "discover": "Discover",
     "debug": "Debug",
     "server": "Server",
-    "recommendations": "Recommendations",
-    "account_access": "Account access"
+    "recommendations": "Recommendations"
   },
   "media": {
     "genre": {
@@ -1218,6 +1284,9 @@
     "audio_delay": {
       "name": "Audio delay"
     },
+    "audio_input_format": {
+      "name": "Audio input format"
+    },
     "balance": {
       "name": "Balance"
     },
@@ -1302,6 +1371,9 @@
     "speaker_b": {
       "name": "Speaker B"
     },
+    "speaker_pattern": {
+      "name": "Speaker pattern"
+    },
     "speech_enhancement": {
       "name": "Speech enhancement"
     },
@@ -1319,6 +1391,9 @@
     },
     "surround_3d": {
       "name": "Surround 3D"
+    },
+    "surround_ai": {
+      "name": "Surround AI"
     },
     "surround_decoder_type": {
       "name": "Surround decoder type"
@@ -1385,10 +1460,44 @@
     "system_user_protected": "The Home Assistant system account can not be deleted, disabled, renamed or given another role or password.",
     "last_admin": "This is the last administrator. Make another user an administrator first.",
     "username_taken": "This username is already in use.",
+    "email_invalid": "This is not an email address.",
+    "email_taken": "This email address is already in use by another user.",
+    "email_or_password_required": "Enter an email address or a password. A user without a password needs an email address to sign in for the first time.",
+    "role_requires_password": "A user with this role needs a password or a linked sign-in. Set a password or choose another role.",
+    "current_password_required": "Enter your current password to change your password.",
+    "current_password_incorrect": "Your current password is not correct.",
     "username_too_short": "Username must be at least {0} characters.",
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
+    "idp_unreachable": "The identity provider is not available right now. Please try again later.",
+    "https_external_url_required": "This sign-in only returns to an https address. An administrator has to set an External URL that starts with https in the web server settings.",
+    "idp_misconfigured": "The identity provider can no longer be used the way it is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_iss_mismatch": "The sign-in came back from another identity provider than it was started with. Please sign in again.",
+    "token_exchange_failed": "The identity provider did not accept the sign-in of Music Assistant. An administrator finds the reason in the Music Assistant log.",
+    "id_token_invalid": "The answer of the identity provider could not be verified. An administrator finds the reason in the Music Assistant log.",
+    "userinfo_failed": "The identity provider did not give the profile of the user. An administrator finds the reason in the Music Assistant log.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
+    "password_login_disabled": "Signing in with a password is disabled. Use another way to sign in.",
+    "policy_no_admin_identity": "Link a sign-in to an administrator account or add a passkey to it first. An administrator has to be able to sign in without a password.",
+    "policy_auto_launch_invalid": "This sign-in can not be opened automatically. Choose one that is set up and signs in through the browser.",
+    "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator. To use another account, sign out at the identity provider first.",
+    "login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password, and link this sign-in in your profile or in the settings of this sign-in method.",
+    "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign out there and sign in with that one, or ask an administrator.",
+    "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
+    "identity_not_found": "This sign-in is not linked to this user.",
+    "last_sign_in_method": "This is your only way to sign in. Set up another way to sign in first, then remove this one.",
+    "passkey_requires_public_url": "Passkeys need an External URL that starts with https and has a domain name, or the remote app.",
+    "passkey_registration_failed": "The passkey could not be added. Please try again.",
+    "passkey_sign_in_failed": "This passkey does not belong to an account on this server, or it could not be verified. Choose another one, or sign in another way.",
+    "passkey_not_found": "This passkey does not belong to this user.",
+    "passkey_name_invalid": "A passkey name must be between 1 and {0} characters long.",
+    "device_name_invalid": "A device name must be between 1 and {0} characters long.",
+    "device_sign_in_code_invalid": "This code is not correct, has expired or was already used. Check the code on your device, or start its sign-in again.",
+    "device_sign_in_denied": "This sign-in was denied.",
+    "own_sign_in_unlink_refused": "You can not remove your own password or sign-in this way. Unlink a sign-in or change your password in your profile.",
+    "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
+    "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
+    "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
     "join_code_invalid": "This code is invalid or has expired.",
     "builtin_role_readonly": "A builtin role can not be changed or removed.",
     "role_not_found": "This role does not exist.",
@@ -1399,6 +1508,9 @@
     "playlist_not_owned": "Only the owner of this playlist may change it.",
     "playlist_changed": "The playlist changed in the meantime. Please try again.",
     "playlist_follows_source": "This playlist follows the sharing of its music source.",
+    "source_playlists_owner_only": "Only the owner of this music source can change its playlists.",
+    "library_item_of_other_user": "This item is in the library of another user's music source. Only its owner can remove it.",
+    "library_removal_affects_other_user": "Removing this would also remove items that are in the library of another user's music source. Only its owner can remove them.",
     "playlist_owner_must_be_member": "Only a member can own a playlist",
     "source_available_to_everyone": "{0} is always available to everyone",
     "provider_can_not_be_disabled": "{0} cannot be disabled",
@@ -1412,6 +1524,7 @@
     "already_registered": "This item is already registered.",
     "setup_failed": "Setup failed. Please check the configuration and try again.",
     "login_failed": "Login failed. Please check your credentials and try again.",
+    "login_needs_https": "The login was not sent, because the site that asks for it does not use https.",
     "provider_account_changed": "This is a different account than the one this provider was set up with. To use another account, remove this provider and add it again.",
     "audio_error": "An error occurred while processing audio.",
     "provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",
@@ -1446,6 +1559,10 @@
     "host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
     "connection_timeout": "Connection timed out: {0}.",
     "connect_failed": "Failed to connect to {0}.",
+    "server_address_invalid": "Enter the full address, starting with http:// or https://.",
+    "server_not_responding": "Your server did not respond. Check the address and port you entered, and make sure the server is running.",
+    "server_secure_connection_failed": "Could not open a secure connection to your server. If it only serves plain http, use an http:// address.",
+    "server_unexpected_answer": "Your server gave an unexpected answer. Check the address and port you entered.",
     "mount_failed": "Unable to connect to the remote location: {0}",
     "unmount_failed": "The previous connection to the remote location could not be closed: {0}",
     "user_not_found": "The user {0} could not be found."
@@ -1460,6 +1577,11 @@
     },
     "finish_silent": {
       "title": "Done"
+    },
+    "abort": {
+      "timed_out": "This step took too long. Start the setup again to retry.",
+      "replaced": "The setup was started again somewhere else.",
+      "internal_error": "Something went wrong. Start the setup again. If it keeps failing, the log of Music Assistant shows why."
     }
   },
   "page": {

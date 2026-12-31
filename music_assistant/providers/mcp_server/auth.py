@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, Final
 
-from music_assistant_models.auth import AuthProviderType
+from music_assistant_models.auth import AuthProviderType, Scope
+from yarl import URL
 
-from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, MASS_LOGGER_NAME
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     get_authenticated_user,
-    is_request_from_ingress,
+    has_scope,
     resolve_impersonated_user,
     set_current_token,
     set_current_user,
     set_impersonated_user,
 )
-from music_assistant.helpers.util import get_ip_addresses, normalize_ip_address
 
 from .registry import ToolError
 
@@ -27,68 +25,64 @@ if TYPE_CHECKING:
 
     from music_assistant.mass import MusicAssistant
 
+# The path of the MCP endpoint on the webserver
+MCP_PATH: Final = "/mcp"
 # The key in the _meta of a tools/call request that holds the id of the Home Assistant user
 # the call is made for, as Home Assistant sends it (reverse-DNS prefix, as the MCP spec asks)
 META_HA_USER_ID: Final = "io.home-assistant/user_id"
 
-LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.mcp_server")
 
-
-async def is_request_from_home_assistant(request: web.Request) -> bool:
+def get_issuer(mass: MusicAssistant) -> str | None:
     """
-    Return whether the request comes from Home Assistant on the internal (ingress) site.
+    Return the address OAuth clients know this server by, None when they can not sign in to it.
 
-    Home Assistant runs on the host network, as this server does, so it connects from one of
-    this server's own addresses and such a request needs no token.
+    That is the External URL, when it uses https and has no path.
 
-    :param request: The aiohttp request.
+    :param mass: The Music Assistant instance.
     """
-    # stands in for the bearer token Home Assistant older than 2026.12 does not send,
-    # see handle_async_init
-    if not is_request_from_ingress(request) or request.transport is None:
-        return False
-    peername = request.transport.get_extra_info("peername")
-    sockname = request.transport.get_extra_info("sockname")
-    if not peername or not sockname:
-        return False
-    # the host may connect from its LAN address rather than the bridge address the
-    # internal site is bound to, so any address of this host counts
-    local_addresses = {sockname[0], "127.0.0.1", "::1", *await get_ip_addresses(include_ipv6=True)}
-    return normalize_ip_address(peername[0]) in local_addresses
+    url = URL(mass.webserver.external_url or "")
+    if url.scheme != "https" or not url.host or url.raw_path not in ("", "/"):
+        return None
+    return str(url.origin())
 
 
-async def authenticate_request(
-    mass: MusicAssistant, request: web.Request, from_home_assistant: bool
-) -> User | None:
+def get_request_issuer(mass: MusicAssistant, request: web.Request) -> str | None:
     """
-    Authenticate the request and set the user and token of the request context.
+    Return the issuer when the request came in on its address, else None.
 
     :param mass: The Music Assistant instance.
     :param request: The aiohttp request.
-    :param from_home_assistant: Whether the request comes from Home Assistant on the
-        internal site, which runs as the Home Assistant system user without a token.
+    """
+    issuer = get_issuer(mass)
+    host = request.headers.get("X-Forwarded-Host") or request.host
+    try:
+        return issuer if issuer == str(URL(f"https://{host}").origin()) else None
+    except ValueError:
+        return None
+
+
+def get_resource(issuer: str) -> str:
+    """
+    Return the URL that names the MCP endpoint in the access token of an OAuth client.
+
+    :param issuer: The address OAuth clients know this server by.
+    """
+    return f"{issuer}{MCP_PATH}"
+
+
+async def authenticate_request(request: web.Request) -> User | None:
+    """
+    Authenticate the request and set the user and token of the request context.
+
+    :param request: The aiohttp request.
     :return: The authenticated user, None when the request is not authenticated.
     """
     token: str | None = None
-    if from_home_assistant:
-        user: User | None = await mass.webserver.auth.get_homeassistant_system_user()
-        if request.transport:
-            LOGGER.debug(
-                "Accepted Home Assistant request without a token from %s (local address %s)",
-                request.transport.get_extra_info("peername"),
-                request.transport.get_extra_info("sockname"),
-            )
-    else:
-        user = await get_authenticated_user(request)
-        auth_header = request.headers.get("Authorization", "")
-        if user and auth_header.lower().startswith("bearer "):
-            token = auth_header[7:]
-        if user is None and is_request_from_ingress(request) and request.transport:
-            LOGGER.debug(
-                "Refused unauthenticated request on the internal site from %s (local address %s)",
-                request.transport.get_extra_info("peername"),
-                request.transport.get_extra_info("sockname"),
-            )
+    issuer = get_issuer(request.app["mass"])
+    user = await get_authenticated_user(request, get_resource(issuer) if issuer else None)
+    auth_header = request.headers.get("Authorization", "")
+    if user and auth_header.lower().startswith("bearer "):
+        token = auth_header[7:]
     set_current_user(user)
     set_current_token(token)
     set_impersonated_user(None)
@@ -99,17 +93,16 @@ async def impersonate_home_assistant_user(mass: MusicAssistant, params: dict[str
     """
     Act as the Home Assistant user named in the _meta of a tools/call request, if linked.
 
-    Only applies to a request authenticated as the Home Assistant system user. A Home
-    Assistant user that is not linked to a Music Assistant user leaves the request running
-    as the Home Assistant system user.
+    Only applies to a request of a user that may act for another user (the users.impersonate
+    scope), such as the Home Assistant system user. A Home Assistant user that is not linked
+    to a Music Assistant user leaves the request running as the authenticated user.
 
     :param mass: The Music Assistant instance.
     :param params: The params of the tools/call request.
     :raises ToolError: When the linked Music Assistant account is disabled.
-    :raises InsufficientPermissions: When the current user may not impersonate another user.
     """
     authenticated_user = current_user.get()
-    if authenticated_user is None or authenticated_user.username != HOMEASSISTANT_SYSTEM_USER:
+    if authenticated_user is None or not has_scope(authenticated_user, Scope.USERS_IMPERSONATE):
         return
     meta = params.get("_meta")
     ha_user_id = meta.get(META_HA_USER_ID) if isinstance(meta, dict) else None

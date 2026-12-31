@@ -7,6 +7,7 @@ import functools
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import ExitStack, asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Concatenate, Protocol, TypedDict, TypeGuard, overload
 
 from music_assistant_models.enums import MediaType, PlaybackState, PlayerType, SleepTimerMode
@@ -17,10 +18,11 @@ from music_assistant_models.media_items import (
     Playlist,
     Radio,
     Track,
+    UniqueList,
 )
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
-from music_assistant.constants import EXTERNAL_ID_PROVIDER
+from music_assistant.constants import ATTR_MIXED_IN, EXTERNAL_ID_PROVIDER
 from music_assistant.controllers.player_queues.constants import (
     PLAY_REQUEST_RESOLVE_TIMEOUT,
     RUNNING_LOW_ITEMS,
@@ -78,13 +80,17 @@ class _PlayActionHost(Protocol):
     mass: MusicAssistant
     _queue_data: dict[str, PlayerQueueData]
 
+    def queue_id_for(self, player_id: str) -> str: ...
+
+    def player_id_for(self, queue_id: str) -> str: ...
+
     def signal_update(self, queue_id: str, items_changed: bool = False) -> None: ...
 
     def on_player_update(
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None: ...
 
-    def _drop_pending_step(self, queue_id: str) -> None: ...
+    def _in_place_of_step(self, queue_id: str) -> AbstractContextManager[None]: ...
 
     def _show_play_action(
         self, queue_id: str, *, while_playing: bool = False
@@ -130,6 +136,8 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
     for players to start up. The action waits for a running one to finish and fails
     with ResourceBusyError when that takes too long, rather than run alongside it.
     Uses an internal refcount so nested actions don't clear the flag prematurely.
+    The action belongs to the queue's player: it runs on the queue that player holds once
+    the locks are held.
 
     :param func: The function to wrap (when used without parentheses).
     :param switched_off: What the action does with a queue whose player is switched off at
@@ -149,27 +157,27 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
         @functools.wraps(fn)
         async def wrapper(self: PlayActionHostT, /, *args: P.args, **kwargs: P.kwargs) -> R | None:
             """Execute function with playback lock and play action flag set."""
-            queue_id = kwargs.get("queue_id") or args[0]
-            assert isinstance(queue_id, str)  # for type checking
+            requested_queue_id = kwargs.get("queue_id") or args[0]
+            assert isinstance(requested_queue_id, str)  # for type checking
+            queue_id = requested_queue_id
             queue_data = self._queue_data.get(queue_id)
             if queue_data is None:
                 # a legacy id of the queue's player: the action works on the queue's own id
-                queue_id = self.mass.players.resolve_player_id(queue_id)
+                queue_id = self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
                 if (queue_data := self._queue_data.get(queue_id)) is None:
                     return await fn(self, *args, **kwargs)
-                if "queue_id" in kwargs:
-                    kwargs["queue_id"] = queue_id
-                else:
-                    args = (queue_id, *args[1:])  # type: ignore[assignment]
-            if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
-                # the action takes the place of a step (next, previous) that has not played
-                # yet, from the moment it arrives
-                self._drop_pending_step(queue_id)
+            # the action waits on the queue's player (power on, locks) and then runs on the
+            # queue that player holds
+            player_id = self.player_id_for(queue_id)
             # the action shows on a queue that does not play from the start of its wait for
             # players to start up; once it holds the locks it shows by itself
-            with ExitStack() as waiting:
+            with ExitStack() as in_place_of_step, ExitStack() as waiting:
+                if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
+                    # the action takes the place of a step (next, previous) that has not played
+                    # yet, from the moment it arrives
+                    in_place_of_step.enter_context(self._in_place_of_step(queue_id))
                 if (
-                    player := self.mass.players.get_player(queue_id)
+                    player := self.mass.players.get_player(player_id)
                 ) is not None and player.offline_by_power_control:
                     if switched_off == SwitchedOffAction.REFUSE:
                         msg = f"Player {player.name} is switched off"
@@ -183,7 +191,7 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                         return None
                     if switched_off == SwitchedOffAction.POWER_ON:
                         waiting.enter_context(self._show_play_action(queue_id))
-                        await self.mass.players._power_on_switched_off_player(queue_id)
+                        await self.mass.players._power_on_switched_off_player(player_id)
                 elif player is not None and (
                     switched_off == SwitchedOffAction.POWER_ON
                     or (
@@ -201,7 +209,12 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
                 # a play action on the queue of a player captured by a (sync)group releases the
                 # player from it first, which takes the group's lock - so that one is taken
                 # before the player's own (see PlayerController.get_group_and_player_lock)
-                async with self.mass.players.get_group_and_player_lock(queue_id):
+                async with self.mass.players.get_group_and_player_lock(player_id):
+                    if (queue_id := self.queue_id_for(player_id)) != requested_queue_id:
+                        if "queue_id" in kwargs:
+                            kwargs["queue_id"] = queue_id
+                        else:
+                            args = (queue_id, *args[1:])  # type: ignore[assignment]
                     # the queue can register anew while its player starts up: the action
                     # shows on the queue that is registered by now
                     with self._show_play_action(queue_id, while_playing=True):
@@ -303,6 +316,20 @@ def build_queue_item(
     return queue_item
 
 
+def media_item_with_image(queue_item: QueueItem) -> PlayableMediaItemType | None:
+    """
+    Return the media item of a queue item, with the image the queue shows for it.
+
+    :param queue_item: The queue item to return the media item of.
+    """
+    media_item = queue_item.media_item
+    if isinstance(media_item, Track) and queue_item.image and not media_item.image:
+        return replace(
+            media_item, metadata=MediaItemMetadata(images=UniqueList([queue_item.image]))
+        )
+    return media_item
+
+
 def can_be_enqueued(media_item: MediaItemType) -> bool:
     """
     Return whether a media item can go onto a queue.
@@ -385,6 +412,20 @@ def played_from_album(queue_item: QueueItem) -> ItemMapping | None:
     if container is None or container.media_type != MediaType.ALBUM:
         return None
     return container
+
+
+def played_as_part_of_album(queue_item: QueueItem) -> ItemMapping | None:
+    """
+    Return the album a queue item plays as part of, if it plays as part of one.
+
+    That is the album it was played from, unless a mix (a dynamic queue) picked it from that
+    album: the mix spreads the songs it picks among its other songs, so those play on their own.
+
+    :param queue_item: The queue item to check.
+    """
+    if queue_item.extra_attributes.get(ATTR_MIXED_IN):
+        return None
+    return played_from_album(queue_item)
 
 
 def album_release_order(album: Album) -> tuple[bool, int, str, str]:

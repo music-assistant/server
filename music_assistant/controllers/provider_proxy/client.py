@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, hdrs
@@ -17,6 +18,8 @@ from .constants import (
     DEFAULT_RETRY_AFTER,
     DOMAIN,
     IDENTITY_CONFIG_KEY,
+    NEW_KEY_PRICE_EXEMPT_BEFORE,
+    NEW_KEY_PRICE_STEPS,
     PROXY_TIMEOUT,
     REGISTRATION_RETRY,
     REGISTRATION_RETRY_SPREAD,
@@ -51,6 +54,20 @@ class ProxyUnavailableError(Exception):
         self.shared = shared
 
 
+def new_key_price_multiplier(registered_at: float | None, now: float) -> int:
+    """
+    Return how many times its miss cost the proxy charges a key, at its price for a new key.
+
+    :param registered_at: When the proxy registered the key, in Unix seconds; None when unknown,
+        which counts as a key registered before the end of the proxy's rollout.
+    :param now: The current time, in Unix seconds.
+    """
+    if registered_at is None or registered_at < NEW_KEY_PRICE_EXEMPT_BEFORE:
+        return 1
+    age = now - registered_at
+    return next((multiplier for until, multiplier in NEW_KEY_PRICE_STEPS if age < until), 1)
+
+
 @dataclass(slots=True)
 class _Identity:
     """The install's key, and what the proxy knows of it."""
@@ -60,6 +77,8 @@ class _Identity:
     registered_with: str | None = None
     # the base URL of a proxy that revoked the key
     revoked_by: str | None = None
+    # when the proxy registered the key, in Unix seconds, as the proxy answered its registration
+    registered_at: float | None = None
 
 
 class ProxyClient:
@@ -103,6 +122,12 @@ class ProxyClient:
         return identity is not None and identity.revoked_by == self._base_url
 
     @property
+    def price_multiplier(self) -> int:
+        """Return how many times its miss cost the proxy charges this install's key now."""
+        identity = self._load_identity()
+        return new_key_price_multiplier(identity.registered_at if identity else None, time())
+
+    @property
     def token_valid(self) -> bool:
         """Return whether a token is held that is not about to expire."""
         return self._token is not None and monotonic() < self._token_expires_at - TOKEN_RENEW_MARGIN
@@ -137,7 +162,7 @@ class ProxyClient:
         if monotonic() < self._token_wait_until:
             raise ProxyUnavailableError("unauthorized")
         status, answer, retry_after = await self._post_token(identity.key)
-        if status == 401 and "not registered" in str(answer.get("error_description")):
+        if status == 401 and answer.get("reason") == "not_registered":
             identity.registered_with = None
             self._save_identity(identity)
             if not await self._register(identity):
@@ -149,7 +174,7 @@ class ProxyClient:
             self._token_expires_at = monotonic() + expires_in
             self._token_refusal_logged = False
             return token
-        if status == 401 and "not allowed" in str(answer.get("error_description")):
+        if status == 401 and answer.get("reason") == "revoked":
             identity.revoked_by = self._base_url
             self._save_identity(identity)
             self._logger.warning(
@@ -197,11 +222,12 @@ class ProxyClient:
             "software_version": self._mass.version,
         }
         try:
-            status, _, retry_after = await self._post("/register", json=registration)
+            status, answer, retry_after = await self._post("/register", json=registration)
         except ProxyUnavailableError:
-            status, retry_after = 0, 0
+            status, answer, retry_after = 0, {}, 0
         if status in (200, 201):
             identity.registered_with = self._base_url
+            identity.registered_at = _unix_time(answer.get("client_id_issued_at"))
             self._save_identity(identity)
             self._logger.info("Registered this server with the provider proxy")
             return True
@@ -289,6 +315,7 @@ class ProxyClient:
             key,
             registered_with if isinstance(registered_with, str) else None,
             revoked_by if isinstance(revoked_by, str) else None,
+            _unix_time(stored.get("registered_at")),
         )
 
     def _create_identity(self) -> _Identity:
@@ -308,8 +335,16 @@ class ProxyClient:
                 "private_key": self._mass.config.encrypt_string(key_to_text(identity.key)),
                 "registered_with": identity.registered_with,
                 "revoked_by": identity.revoked_by,
+                "registered_at": identity.registered_at,
             },
         )
+
+
+def _unix_time(value: Any) -> float | None:
+    """Return a time in Unix seconds, or None for a value that is no such time."""
+    if isinstance(value, int | float) and not isinstance(value, bool) and 0 < value < math.inf:
+        return value
+    return None
 
 
 def _jitter(spread: float) -> float:

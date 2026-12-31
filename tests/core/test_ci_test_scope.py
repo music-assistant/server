@@ -58,6 +58,7 @@ def test_multiple_providers_sorted(repo: Path) -> None:
         "tests/providers/__init__.py",
         "music_assistant/translations/en.json",
         "pyproject.toml",
+        "Dockerfile",
         ".github/workflows/test.yml",
         ".github/workflows/release.yml",
         "scripts/ci_test_scope.py",

@@ -25,6 +25,7 @@ from music_assistant_models.streamdetails import StreamMetadata
 
 from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
 from music_assistant.helpers.datetime import from_utc_timestamp
+from music_assistant.helpers.util import parse_title_and_version
 
 from .constants import (
     ARTIST_IMAGE_URL,
@@ -146,11 +147,15 @@ def parse_track(
     if catalog:
         track_id = catalog_track_item_id(track_id)
         available = False
+    # a version can also come inside the title, e.g. "Have You Ever Seen The Rain (John's Version)"
+    name, version = parse_title_and_version(
+        str(track.get("title") or track_id), str(track.get("version") or "")
+    )
     mass_track = Track(
         item_id=track_id,
         provider=instance_id,
-        name=str(track.get("title") or track_id),
-        version=str(track.get("version") or ""),
+        name=name,
+        version=version,
         duration=int(track.get("duration") or 0),
         track_number=int(track.get("trackNumber") or 0),
         # the catalog calls the disc number volume
@@ -168,10 +173,12 @@ def parse_track(
     if artist := _artist_mapping(track, instance_id):
         mass_track.artists = UniqueList([artist])
     if album_id := _as_id(track.get("albumId")):
+        album_name, album_version = parse_title_and_version(str(track.get("albumName") or album_id))
         mass_track.album = ItemMapping(
             item_id=album_id,
             provider=instance_id,
-            name=str(track.get("albumName") or album_id),
+            name=album_name,
+            version=album_version,
             media_type=MediaType.ALBUM,
         )
     # iHeartRadio sends false for any track it has no label for, so only true is kept
@@ -223,10 +230,12 @@ def parse_album(album: Mapping[str, Any], instance_id: str, domain: str) -> Albu
     """
     if not (album_id := _as_id(album.get("albumId"))):
         return None
+    name, version = parse_title_and_version(str(album.get("title") or album_id))
     mass_album = Album(
         item_id=album_id,
         provider=instance_id,
-        name=str(album.get("title") or album_id),
+        name=name,
+        version=version,
         provider_mappings={
             ProviderMapping(
                 item_id=album_id,
