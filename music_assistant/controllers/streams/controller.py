@@ -98,6 +98,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DEFAULT_ITEM_AUDIO_FORMAT,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -1535,12 +1536,12 @@ class StreamsController(CoreController):
     def get_item_stream(
         self,
         item: Track | Audiobook | PodcastEpisode | str,
-        pcm_format: AudioFormat,
+        audio_format: AudioFormat | None = None,
         seek_position: int = 0,
         queue_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
         """
-        Get the audio of one media item as raw PCM, at playback speed after a head start.
+        Get the audio of one media item, at playback speed after a head start.
 
         For a provider that needs the audio of an item itself. It is the plain audio of the
         item, without volume normalization, crossfade or DSP. It does not count as a play and
@@ -1553,13 +1554,15 @@ class StreamsController(CoreController):
         raised where the stream is read.
 
         :param item: A track, audiobook or podcast episode, or its uri.
-        :param pcm_format: The PCM format to deliver the audio in.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
         :param seek_position: Position in seconds to start from.
         :param queue_id: The queue the audio is for, which gets it from the music sources of
             the user it plays for. Without one these are the sources of the user of the current
             request, or the ones everyone may use when there is no such user.
         :raises InvalidDataError: If the item has no end, like a radio station or a live source,
-            or the format is not PCM.
+            or is not delivered in the format.
         :raises MediaNotFoundError: If none of the music sources has the item.
         :raises ProviderStreamLimitError: If the music source has no stream to spare.
         :raises AudioError: If the music source does not deliver the audio, or not from the
@@ -1567,7 +1570,39 @@ class StreamsController(CoreController):
         """
         # the user is read here, as the stream may be read outside of the request
         return self.audio.get_item_stream(
-            item, pcm_format, seek_position, queue_id, get_current_user()
+            item,
+            audio_format or DEFAULT_ITEM_AUDIO_FORMAT,
+            seek_position,
+            queue_id,
+            get_current_user(),
+        )
+
+    def get_item_download(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        audio_format: AudioFormat | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item from the user's own files, as fast as it can be read.
+
+        For a provider that copies the audio, to a device that plays it offline for example.
+        Only the user's own files may be copied, so an item that only a music service has is not
+        found. It is the plain audio of the item, as `get_item_stream()` gives it. Errors are
+        raised where the audio is read.
+
+        :param item: A track, audiobook or podcast episode, or its uri.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
+        :raises InvalidDataError: If the item has no end, like a radio station or a live source,
+            or is not delivered in the format.
+        :raises MediaNotFoundError: If the item is not in the files the user of the current
+            request may use, or everyone when there is no such user.
+        :raises AudioError: If the file can not be read.
+        """
+        # the user is read here, as the audio may be read outside of the request
+        return self.audio.get_item_download(
+            item, audio_format or DEFAULT_ITEM_AUDIO_FORMAT, get_current_user()
         )
 
     async def get_preview_stream(

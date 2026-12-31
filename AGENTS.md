@@ -32,6 +32,7 @@ Flag it in review, and never write it yourself, when a change would:
   limit (see `max_concurrent_streams` in `music_assistant/models/music_provider.py`)
 - add downloading, exporting, or archiving of provider audio, however it is framed. Only the
   user's own files may be copied, from a provider with `allow_file_download`
+  (`mass.streams.get_item_download()`)
 
 Some guards in the codebase exist only for this reason and read as removable if you do not know
 that — the readrate pacing on the stream endpoints, the filesystem-only restriction on
