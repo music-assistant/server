@@ -258,6 +258,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     get_fold_scale,
+    get_stereo_mix_offset,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -775,6 +776,13 @@ async def _incoming_overlap_stream(
         overshoot.extend(next_chunk[remaining:])
         taken += len(part)
         yield part
+
+
+class _StartGain(NamedTuple):
+    """The gain in dB an item starts at, and the estimate for its album that it follows from."""
+
+    gain: float
+    album_estimate: float | None = None
 
 
 class _FlowLog(list[PlayLogEntry]):
@@ -4676,12 +4684,14 @@ class StreamsAudio:
         gain_stage: GainStage | None = None
         if streamdetails.volume_normalization_mode == VolumeNormalizationMode.DYNAMIC:
             if (item_gain := self.item_gains.get(streamdetails)) is None:
-                if (start_gain := self._get_album_run_gain(queue_item)) is None:
-                    start_gain = await self._estimate_start_gain(
+                if (start := self._get_album_run_gain(queue_item)) is None:
+                    start = await self._estimate_start_gain(
                         queue_item, streamdetails, loudness_estimate, deadline
                     )
-                item_gain = self.item_gains.get_or_create(streamdetails, start_gain)
-            # an album keeps one gain for all of its tracks, so theirs is never corrected
+                item_gain = self.item_gains.get_or_create(
+                    streamdetails, start.gain, start.album_estimate
+                )
+            # an album keeps one estimate for all of its tracks, so their gain is never corrected
             if not streamdetails.prefer_album_loudness and GainStage.supports(
                 audio_buffer.pcm_format
             ):
@@ -4808,8 +4818,8 @@ class StreamsAudio:
             self.logger.debug("Loudness lookup of album %s failed: %s", album.uri, err)
             return None
 
-    def _get_album_run_gain(self, queue_item: QueueItem) -> float | None:
-        """Return the gain in dB that the album run of an item plays at on an estimate, if any."""
+    def _get_album_run_gain(self, queue_item: QueueItem) -> _StartGain | None:
+        """Return the gain an item starts at when its album run plays on an estimate, if it does."""
         if (
             queue_item.streamdetails is None
             or not queue_item.streamdetails.prefer_album_loudness
@@ -4828,7 +4838,12 @@ class StreamsAudio:
                 # a target changed since then needs a new gain
                 and item_gain.target_loudness == queue_item.streamdetails.target_loudness
             ):
-                return item_gain.start_gain
+                if item_gain.album_estimate is None:
+                    # the run plays at the fixed gain
+                    return _StartGain(item_gain.start_gain)
+                return self._limit_album_estimate(
+                    queue_item.streamdetails, item_gain.album_estimate
+                )
         return None
 
     def _get_album_run_items(
@@ -4906,7 +4921,7 @@ class StreamsAudio:
         streamdetails: StreamDetails,
         loudness_estimate: tuple[StreamDetails, asyncio.Task[RelatedLoudness | None]] | None,
         deadline: float,
-    ) -> float:
+    ) -> _StartGain:
         """
         Return the gain an item starts at when no measurement sets it.
 
@@ -4948,21 +4963,30 @@ class StreamsAudio:
                 streamdetails.uri,
                 gain,
             )
-            return gain
-        gain = round(streamdetails.target_loudness - related.loudness, 2)
+            return _StartGain(gain)
+        estimate = round(streamdetails.target_loudness - related.loudness, 2)
         if streamdetails.prefer_album_loudness:
-            # the whole album plays at this gain and nothing corrects it: turned up on a guess,
-            # a loud album with a quiet intro would end up far too loud
-            gain = min(gain, 0.0)
+            # the whole album plays on this estimate and nothing corrects it: turned up on a
+            # guess, a loud album with a quiet intro would end up far too loud
+            start = self._limit_album_estimate(streamdetails, estimate)
+        else:
+            start = _StartGain(estimate)
         self.logger.debug(
             "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
             streamdetails.uri,
             related.loudness,
             related.basis,
             related.sample_count,
-            gain,
+            start.gain,
         )
-        return gain
+        return start
+
+    def _limit_album_estimate(self, streamdetails: StreamDetails, estimate: float) -> _StartGain:
+        """Return the gain a track starts at on the gain in dB estimated for its album."""
+        # a gain applies to the stereo mix, whose fold turned every channel of a multi-channel
+        # track down: with that much gain the track plays as mastered, not louder
+        limit = abs(get_stereo_mix_offset(arriving_audio_format(streamdetails).channels))
+        return _StartGain(min(estimate, limit), estimate)
 
     async def _get_related_loudness(
         self, streamdetails: StreamDetails, media_item: PlayableMediaItemType | None
