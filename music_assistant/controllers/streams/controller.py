@@ -425,6 +425,16 @@ class StreamsController(CoreController):
         """
         if self._bind_ip and self._bind_ip not in WILDCARD_BIND_IPS:
             return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
+        return await self.get_announce_ips()
+
+    async def get_announce_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every local network.
+
+        For announcing this server to its clients, which are not necessarily on the network the
+        user picked for the players. There is one address per network, and none on a host
+        without a network, which the caller must read as "let the routing table decide".
+        """
         # a host can be on one network twice, e.g. over both ethernet and wifi: the candidates
         # are ranked, so the first address of a network is the best one
         candidates = await (

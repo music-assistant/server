@@ -48,6 +48,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
     _migrate_drop_upnp_network_scan,
+    _migrate_drop_vban_bind_ip,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -1361,7 +1362,6 @@ def test_migrate_receiver_and_connect_setup_values() -> None:
             "vban_receiver--1": {
                 "domain": "vban_receiver",
                 "values": {
-                    "bind_ip": "192.0.2.2",
                     "bind_port": 6981,
                     "sender_host": "192.0.2.10",
                     "vban_stream_name": "Studio",
@@ -1401,7 +1401,6 @@ def test_migrate_receiver_and_connect_setup_values() -> None:
     }
     assert providers["vban_receiver--1"]["values"] == {"vban_queue_size": 100}
     assert providers["vban_receiver--1"]["setup_data"] == {
-        "bind_ip": ENCRYPT_SUFFIX + "192.0.2.2",
         "bind_port": 6981,
         "sender_host": ENCRYPT_SUFFIX + "192.0.2.10",
         "vban_stream_name": ENCRYPT_SUFFIX + "Studio",
@@ -4000,6 +3999,53 @@ def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, 
     before = deepcopy(data)
 
     assert _migrate_drop_upnp_network_scan(data) is False
+
+    assert data == before
+
+
+@pytest.mark.parametrize("section", ["values", "setup_data"])
+async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
+    """
+    The removed bind address is dropped from the VBAN receivers, not from another provider.
+
+    :param section: Where the receiver keeps what its setup collected.
+    """
+    stored: dict[str, Any] = {"bind_ip": "192.0.2.2", "bind_port": 6981}
+    other: dict[str, Any] = {"domain": "other", section: {"bind_ip": "192.0.2.2"}}
+    data: dict[str, Any] = {
+        "providers": {
+            "vban_receiver--1": {"domain": "vban_receiver", section: stored},
+            "other--1": deepcopy(other),
+        }
+    }
+
+    assert await migrate(data) is True
+
+    assert stored == {"bind_port": 6981}
+    assert data["providers"]["other--1"] == other
+    assert _migrate_drop_vban_bind_ip(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"providers": "broken"},
+        {"providers": {"vban_receiver--1": "broken"}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver"}}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "setup_data": "broken"}}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "values": {"a": 1}}}},
+    ],
+)
+def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed provider config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_drop_vban_bind_ip(data) is False
 
     assert data == before
 

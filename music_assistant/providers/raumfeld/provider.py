@@ -502,11 +502,7 @@ class RaumfeldPlayerProvider(PlayerProvider):
         if time.time() - self._host_searched_at < HOST_SEARCH_INTERVAL:
             return False
         self._host_searched_at = time.time()
-        try:
-            found = [host for host in await discover_hosts() if host != self._host_address]
-        except OSError as err:
-            self.logger.debug("Searching the network for the Raumfeld host failed: %r", err)
-            return False
+        found = [host for host in await discover_hosts(self.mass) if host != self._host_address]
         if len(found) > 1:
             # another Raumfeld system on the same network: which one is ours cannot be told
             self.logger.debug(

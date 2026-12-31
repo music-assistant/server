@@ -59,6 +59,8 @@ from music_assistant.helpers.util import (
 from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Coroutine
+
     from async_upnp_client.utils import CaseInsensitiveDict
     from music_assistant_models.config_entries import CoreConfig
     from music_assistant_models.event import MassEvent
@@ -74,6 +76,7 @@ RAOP_MAC_PREFIX = re.compile(r"^[0-9a-f]{12}@")
 _IP_MULTICAST_ALL: Final = 49
 
 UPNP_DISCOVERY_INTERVAL = 300
+UPNP_SEARCH_TIMEOUT: Final = 4  # seconds
 UPNP_DISCOVERY_TASK_ID = "discovery_upnp_cycle"
 UPNP_DISCOVERY_TIMER_ID = "discovery_upnp_timer"
 
@@ -249,6 +252,28 @@ class DiscoveryController(CoreController):
     async def refresh_mdns_browser(self) -> None:
         """Make the mDNS browser follow the service types of the registered manifests."""
         await self._setup_mdns_browser()
+
+    async def search_upnp_devices(
+        self,
+        on_response: Callable[[CaseInsensitiveDict], Coroutine[Any, Any, None]],
+        search_target: str,
+        timeout: int = UPNP_SEARCH_TIMEOUT,
+    ) -> None:
+        """
+        Search for UPnP devices on every network players can be on.
+
+        :param on_response: Called for every answer, which can be more than one per device.
+        :param search_target: The SSDP search target to look for.
+        :param timeout: How long to wait for answers in seconds.
+        """
+        # None leaves the choice of the network to the OS
+        source_ips: list[str | None] = [*await self.mass.streams.get_source_ips()] or [None]
+        await asyncio.gather(
+            *(
+                self._search_upnp_network(on_response, search_target, timeout, source_ip)
+                for source_ip in source_ips
+            )
+        )
 
     async def announce_mcp_server(self, path: str) -> None:
         """
@@ -674,16 +699,8 @@ class DiscoveryController(CoreController):
                 if not subscriptions:
                     return
 
-                # None leaves the choice of the network to the OS
-                source_ips: list[str | None] = [*await self.mass.streams.get_source_ips()] or [None]
                 for search_target, providers in subscriptions.items():
-                    seen_results: set[tuple[str | None, str | None, str | None]] = set()
-                    await asyncio.gather(
-                        *(
-                            self._run_upnp_search(search_target, providers, seen_results, source_ip)
-                            for source_ip in source_ips
-                        )
-                    )
+                    await self._run_upnp_search(search_target, providers)
         finally:
             self._schedule_periodic_upnp_discovery()
 
@@ -691,17 +708,9 @@ class DiscoveryController(CoreController):
         self,
         search_target: str,
         providers: list[ProviderInstanceType],
-        seen_results: set[tuple[str | None, str | None, str | None]],
-        source_ip: str | None,
     ) -> None:
-        """
-        Run one SSDP search and dispatch matching responses to subscribed providers.
-
-        :param search_target: The SSDP search target to look for.
-        :param providers: The providers to hand the responses to.
-        :param seen_results: The responses handed over already, which this search adds to.
-        :param source_ip: Address of this host on the network to search, None to let the OS pick.
-        """
+        """Run one SSDP search and dispatch matching responses to subscribed providers."""
+        seen_results: set[tuple[str | None, str | None, str | None]] = set()
 
         async def on_response(discovery_info: CaseInsensitiveDict) -> None:
             dedupe_key = (
@@ -717,9 +726,27 @@ class DiscoveryController(CoreController):
                     continue
                 await self._dispatch_upnp_discovery(provider, search_target, discovery_info)
 
+        await self.search_upnp_devices(on_response, search_target)
+
+    async def _search_upnp_network(
+        self,
+        on_response: Callable[[CaseInsensitiveDict], Coroutine[Any, Any, None]],
+        search_target: str,
+        timeout: int,
+        source_ip: str | None,
+    ) -> None:
+        """
+        Search one network for UPnP devices.
+
+        :param on_response: Called for every answer.
+        :param search_target: The SSDP search target to look for.
+        :param timeout: How long to wait for answers in seconds.
+        :param source_ip: Address of this host on the network to search, None to let the OS pick.
+        """
         try:
             await async_upnp_search(
                 on_response,
+                timeout=timeout,
                 search_target=search_target,
                 source=(source_ip, 0) if source_ip else None,
             )
