@@ -258,7 +258,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
-        """Get a list of all tracks for the given artist."""
+        """Get a list of tracks for the given artist."""
         return await self.media.get_artist_tracks(prov_artist_id)
 
     @use_cache(3600 * 24 * 7, allow_expired_cache=True)

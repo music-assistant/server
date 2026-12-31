@@ -20,7 +20,7 @@ from music_assistant.helpers.external_ids import (
     is_valid_isrc,
     normalize_external_id,
 )
-from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT
+from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT, ARTIST_TRACKS_LIMIT
 
 from .constants import FAVORITE_TRACKS_PLAYLIST_ID, PAGES_MIX, PLAYLISTS, SKIPPABLE_ITEM_ERRORS
 from .parsers import (
@@ -284,18 +284,20 @@ class TidalMediaManager:
         return await _parse_groups(parse_album_v2, self.provider, groups[:ARTIST_ALBUMS_LIMIT])
 
     async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
-        """Get all artist tracks."""
-        pages = [
-            doc
-            async for doc in self.api.paginate_jsonapi(
-                f"artists/{prov_artist_id}/relationships/tracks",
-                params={"collapseBy": "FINGERPRINT"},
-                include=["tracks.artists", "tracks.albums.coverArt"],
-                replace_media="tracks",
-            )
-        ]
-        groups = group_quality_variants(pages, track_variant_key)
-        return await _parse_groups(parse_track_v2, self.provider, groups)
+        """Get artist tracks."""
+        pages: list[JsonApiDocument] = []
+        groups: list[list[Variant]] = []
+        async for doc in self.api.paginate_jsonapi(
+            f"artists/{prov_artist_id}/relationships/tracks",
+            params={"collapseBy": "FINGERPRINT"},
+            include=["tracks.artists", "tracks.albums.coverArt"],
+            replace_media="tracks",
+        ):
+            pages.append(doc)
+            groups = group_quality_variants(pages, track_variant_key)
+            if len(groups) >= ARTIST_TRACKS_LIMIT:
+                break
+        return await _parse_groups(parse_track_v2, self.provider, groups[:ARTIST_TRACKS_LIMIT])
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
         """Get artist top tracks."""

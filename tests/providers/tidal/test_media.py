@@ -986,6 +986,27 @@ async def test_get_artist_tracks(media_manager: TidalMediaManager, provider_mock
     ]
 
 
+async def test_get_artist_tracks_stops_at_the_limit(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """A long track list ends at the limit, without the pages beyond it being requested."""
+    resources = [_listed_track(f"Track {number}", f"USAAA{number:07d}") for number in range(150)]
+    pages_served = 0
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        nonlocal pages_served
+        for page in itertools.batched(resources, 20, strict=False):
+            pages_served += 1
+            yield _listing_doc(list(page))
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    tracks = await media_manager.get_artist_tracks("4184211")
+
+    assert [track.name for track in tracks] == [f"Track {number}" for number in range(100)]
+    assert pages_served == 5
+
+
 async def test_get_artist_albums_skips_unparsable_album(
     media_manager: TidalMediaManager, provider_mock: Mock
 ) -> None:
