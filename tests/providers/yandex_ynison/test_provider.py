@@ -6515,6 +6515,38 @@ class TestAuditHardening:
 
         provider._invalidate_stream_cache.assert_awaited_once_with("t1", "yandex_music--1")
 
+    async def test_failed_format_prefetch_allows_next_track(self) -> None:
+        """A failed selection after best-effort prefetch must allow the next track."""
+        provider = _make_provider()
+        provider.mass.players.get_player.return_value = MagicMock(player_id="player1")
+        provider.mass.create_task = lambda coro, **_kw: asyncio.create_task(coro)
+        play_media = AsyncMock(side_effect=[PlayerCommandFailed("offline"), None])
+        provider.mass.player_queues.play_media = play_media
+        provider._yandex_provider = MagicMock()
+        details = AsyncMock(
+            side_effect=[
+                LoginFailed("expired"),
+                MagicMock(audio_format=AudioFormat(content_type=ContentType.FLAC)),
+            ]
+        )
+        _stub_attr(provider, "_get_stream_details_with_retry", details)
+        bad = _make_ynison_state(playable_list=[{"playable_id": "bad"}])
+        await provider._handle_ynison_state(bad)
+        await provider._handle_ynison_state(bad)
+        details.assert_awaited_once_with("bad")
+        await asyncio.sleep(0)
+        play_media.assert_awaited_once()
+        assert provider._playback.consumer_player_id is None
+
+        await provider._handle_ynison_state(
+            _make_ynison_state(playable_list=[{"playable_id": "good"}])
+        )
+        await asyncio.sleep(0)
+        details.assert_awaited_with("good")
+        assert play_media.await_count == 2
+        play_media.assert_awaited_with("player1", str(provider._audio_source.uri))
+        assert provider._playback.consumer_player_id == "player1"
+
     async def test_activate_playback_clears_consumer_on_play_media_failure(self) -> None:
         """A failed play_media task rolls back consumer_player_id when unclaimed."""
         provider = _make_provider()
