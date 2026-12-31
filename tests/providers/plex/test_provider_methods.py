@@ -776,6 +776,25 @@ class TestAlbumProgress:
         assert result == (False, 0)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("offset", "expected"), [(0, 30000), (5000, 5000)])
+    async def test_resume_after_played_chapters(
+        self, audiobook_provider: Any, offset: int, expected: int
+    ) -> None:
+        """Use the last played chapter's end only when no track has a saved offset."""
+        tracks = _make_tracks(
+            {"duration": 10000, "view_offset": offset},
+            {"duration": 20000},
+            {"duration": 15000},
+        )
+        tracks[0].viewCount = tracks[1].viewCount = 1
+        album = _make_album(tracks, view_count=2, album_duration=45000)
+
+        assert await audiobook_provider._get_album_progress(album, MediaType.AUDIOBOOK) == (
+            False,
+            expected,
+        )
+
+    @pytest.mark.asyncio
     async def test_last_offset_determines_position(self, audiobook_provider: Any) -> None:
         """The last track with a non-zero viewOffset sets the resume point."""
         tracks = _make_tracks(

@@ -2353,11 +2353,10 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
 
         # Per-track durations and viewOffset are in milliseconds (Plex native).
         resume_position_ms = 0
+        last_played_end_ms = 0
         cumulative_ms = 0
         for plex_track in plex_tracks:
             await asyncio.sleep(0)
-            if check_chapters and not plex_track.viewCount:
-                fully_played = False
             track_offset = getattr(plex_track, "viewOffset", 0) or 0
             if track_offset > 0:
                 # Use the last non-zero offset — for sequential listening this
@@ -2365,10 +2364,17 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # skipping better than first-match.
                 resume_position_ms = cumulative_ms + track_offset
             cumulative_ms += getattr(plex_track, "duration", 0) or 0
+            if check_chapters:
+                if plex_track.viewCount:
+                    last_played_end_ms = cumulative_ms
+                else:
+                    fully_played = False
 
-        if resume_position_ms == 0 and fully_played:
-            album_duration = getattr(plex_album, "duration", 0) or 0
-            resume_position_ms = int(album_duration)
+        if resume_position_ms == 0:
+            if fully_played:
+                resume_position_ms = int(getattr(plex_album, "duration", 0) or 0)
+            else:
+                resume_position_ms = last_played_end_ms
 
         return fully_played, resume_position_ms
 
