@@ -48,15 +48,23 @@ class GainCorrection:
 class ItemGain:
     """The volume normalization gain of an item, as a function of the position in it."""
 
-    def __init__(self, start_gain: float, target_loudness: float | None = None) -> None:
+    def __init__(
+        self,
+        start_gain: float,
+        target_loudness: float | None = None,
+        album_estimate: float | None = None,
+    ) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
         :param target_loudness: The target loudness in LUFS the gain was chosen for.
+        :param album_estimate: Gain in dB estimated for the album the item plays as part of,
+            if its start gain follows from one.
         """
         self.start_gain = start_gain
         self.target_loudness = target_loudness
+        self.album_estimate = album_estimate
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -221,16 +229,22 @@ class ItemGains:
         """
         return self._gains.get(id(streamdetails))
 
-    def get_or_create(self, streamdetails: StreamDetails, start_gain: float) -> ItemGain:
+    def get_or_create(
+        self, streamdetails: StreamDetails, start_gain: float, album_estimate: float | None = None
+    ) -> ItemGain:
         """
         Return the gain of an item, giving it one that starts at the given gain when it has none.
 
         :param streamdetails: The stream details of the item.
         :param start_gain: Gain in dB the item plays at from its first sample, if it has no gain.
+        :param album_estimate: Gain in dB estimated for the album the item plays as part of,
+            if that start gain follows from one.
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(start_gain, streamdetails.target_loudness)
+            gain = self._gains[key] = ItemGain(
+                start_gain, streamdetails.target_loudness, album_estimate
+            )
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 

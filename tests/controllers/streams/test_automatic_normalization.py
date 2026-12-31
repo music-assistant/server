@@ -1212,18 +1212,42 @@ async def test_an_album_never_plays_louder_than_mastered_on_an_estimate(
 
 
 @pytest.mark.asyncio
-async def test_a_stereo_track_keeps_its_own_limit_after_a_multi_channel_one(
-    harness: _Harness,
+@pytest.mark.parametrize("channels", [(6, 2), (2, 6), (6, 2, 6), (2, 6, 2, 8)])
+async def test_each_track_of_an_album_keeps_its_own_limit(
+    harness: _Harness, channels: tuple[int, ...]
 ) -> None:
-    """A stereo track is not turned up by the gain a 5.1 track of its album started at."""
+    """Stereo and multi-channel tracks of one album each get their own limit, in any order."""
     harness.album_loudness.return_value = None
     harness.related.return_value = RelatedLoudness(-29.2, RelatedLoudnessBasis.ALBUM, 1)
+    harness.queue = [harness.album_item() for _ in channels]
+    for queue_item, count in zip(harness.queue, channels, strict=True):
+        queue_item.streamdetails.audio_format = replace(PCM_FORMAT, channels=count)
+
+    applied = [await harness.stream_filters(queue_item) for queue_item in harness.queue]
+
+    limited = {
+        2: ["volume=0.0dB"],
+        6: ["volume=7.66dB", LIMITER],
+        8: ["volume=9.89dB", LIMITER],
+    }
+    assert applied == [limited[count] for count in channels]
+    harness.related.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_album_on_the_fixed_gain_plays_all_of_its_tracks_at_it(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without an estimate every track of an album plays at the fixed gain, which has no limit."""
+    monkeypatch.setitem(globals(), "FIXED_GAIN_TRACKS", 3.0)
+    harness.album_loudness.return_value = None
+    harness.related.return_value = None
     harness.queue = [harness.album_item(), harness.album_item()]
     harness.queue[0].streamdetails.audio_format = replace(PCM_FORMAT, channels=6)
 
     applied = [await harness.stream_filters(queue_item) for queue_item in harness.queue]
 
-    assert applied == [["volume=7.66dB", LIMITER], ["volume=0.0dB"]]
+    assert applied == [["volume=3.0dB", LIMITER]] * 2
     harness.related.assert_awaited_once()
 
 
