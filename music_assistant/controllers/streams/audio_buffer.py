@@ -433,6 +433,14 @@ class AudioBuffer:
         return self._discarded_chunks - len(self._last_handed_out)
 
     @property
+    def retain_seconds(self) -> int:
+        """Return how many seconds of played audio a full window keeps for a skip back."""
+        if self.mode == BufferMode.ROLLING:
+            return 0
+        # a fraction of the window, so most of it stays available for audio ahead
+        return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
+
+    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name
@@ -1205,12 +1213,6 @@ class AudioBuffer:
             raise AudioError(msg)
         return self._chunks[buffer_index]
 
-    @property
-    def _retain_seconds(self) -> int:
-        """Return how many seconds of played audio a full window keeps for a skip back."""
-        # a fraction of the window, so most of it stays available for audio ahead
-        return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
-
     async def _wait_for_space(self) -> None:
         """
         Wait until buffer has space. Must be called while holding _lock.
@@ -1234,10 +1236,10 @@ class AudioBuffer:
         keep_from = read
         if self.playback_position and (position := self.playback_position(self)) is not None:
             keep_from = min(read, int(position))
-        min_ahead = max(self._retain_seconds, self.max_size_seconds - 2 * self._retain_seconds, 1)
+        min_ahead = max(self.retain_seconds, self.max_size_seconds - 2 * self.retain_seconds, 1)
         # the second term keeps room ahead of the reader however far it runs ahead of
         # playback, so a reader waiting on the producer is never deadlocked
-        return max(keep_from - self._retain_seconds, read - self.max_size_seconds + min_ahead)
+        return max(keep_from - self.retain_seconds, read - self.max_size_seconds + min_ahead)
 
     def _attach_producer_task(self, task: asyncio.Task[Any]) -> None:
         """Attach a background task that fills the buffer."""

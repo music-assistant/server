@@ -104,7 +104,7 @@ def _bare_buffer(**attributes: Any) -> SimpleNamespace:
 
     :param attributes: What the test reads from or sets on the buffer.
     """
-    return SimpleNamespace(release_if_unneeded=lambda: None, **attributes)
+    return SimpleNamespace(release_if_unneeded=lambda: None, retain_seconds=60, **attributes)
 
 
 @pytest.mark.parametrize(

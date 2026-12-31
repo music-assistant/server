@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -10,7 +11,12 @@ import pytest
 from music_assistant_models.enums import CrossfadeMode
 from music_assistant_models.errors import QueueEmpty
 
-from music_assistant.constants import CONF_CROSSFADE_MODE, CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
+from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_CROSSFADE_MODE,
+    CONF_PLAYER_QUEUES,
+    CONF_VALUE_GLOBAL,
+)
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import CONF_BUFFER_SIZE, BufferSize
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH
@@ -20,6 +26,15 @@ from tests.controllers.streams.route_rig import (
     WAV_16,
     CrossfadeQueueRig,
     make_mixed_pair,
+)
+from tests.controllers.streams.stream_slot_rig import (
+    PCM_FORMAT,
+    SESSION_ID,
+    SlotRig,
+    UnlimitedProvider,
+    drain,
+    install_mixer,
+    source,
 )
 from tests.controllers.streams.transition_rig import (
     TEST_PCM_FORMAT,
@@ -147,6 +162,60 @@ async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
         assert size <= exhausted_at["item-1"]["item-2"] < size + TEST_PCM_FORMAT.pcm_sample_size
     else:
         await audio._crossfade_handover.pop(QUEUE_ID).close()
+
+
+@pytest.mark.parametrize("rig", [UnlimitedProvider], indirect=True)
+@pytest.mark.parametrize(
+    ("mode", "standard_duration", "held_back", "seekable"),
+    [
+        (SMART, 8, 25, True),
+        (STANDARD, 15, 15, True),
+        (STANDARD, 8, 8, True),
+        (STANDARD, 8, 8, False),
+    ],
+)
+async def test_the_smallest_buffer_has_room_for_a_fade_in_a_flow_stream(
+    rig: SlotRig,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: CrossfadeMode,
+    standard_duration: int,
+    held_back: int,
+    seekable: bool,
+) -> None:
+    """Reading the next track ahead leaves the start of it in its buffer, for the fade."""
+    outgoing, incoming = rig.play("track 0", "track 1", realtime=False)
+    for item in (outgoing, incoming):
+        rig.sources[item.name] = partial(source, 120)
+        assert item.streamdetails is not None
+        item.duration = item.streamdetails.duration = 120
+    install_mixer(rig, monkeypatch)
+    rig.mass.streams.get_crossfade_mode.return_value = mode
+    rig.mass.streams.smart_fades_use_analysis = False
+    settings = {CONF_BUFFER_SIZE: BufferSize.MINIMAL, CONF_CROSSFADE_DURATION: standard_duration}
+    rig.mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default=None: (
+        settings.get(key, default)
+    )
+    queue = rig.queues._queue_data[outgoing.queue_id].queue
+    assert incoming.streamdetails is not None
+    incoming.streamdetails.allow_seek = seekable
+    # the next track is prepared long before the one that plays ends
+    prepared = await rig.capture(incoming)
+    await prepared.filled_up.wait()
+
+    emitted = await drain(rig.audio.get_queue_flow_stream(queue, outgoing, PCM_FORMAT, SESSION_ID))
+
+    # the fade is made of the audio that was prepared, not of a second capture of the track
+    assert rig.buffer(incoming) is prepared
+    assert rig.opened[incoming.name] == 1
+    build = cast("AsyncMock", rig.audio.smart_fades_mixer.build)
+    build.assert_awaited_once()
+    assert build.await_args is not None
+    assert build.await_args.kwargs["mode"] == mode
+    # less than a second of the tail can play out while the fade is prepared
+    tail = len(build.await_args.kwargs["fade_out_data"])
+    assert held_back - 1 < tail / PCM_FORMAT.pcm_sample_size <= held_back
+    assert build.await_args.kwargs["fade_in_bytes_len"] == tail
+    assert emitted == 240 * PCM_FORMAT.pcm_sample_size
 
 
 @pytest.mark.parametrize(

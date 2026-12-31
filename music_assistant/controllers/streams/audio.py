@@ -158,6 +158,7 @@ from music_assistant.controllers.streams.constants import (
     NEXT_ITEM_LEAD_SECONDS,
     NORMALIZATION_LIMITER_CEILING_DB,
     OUTCOME_ONLY_NORMALIZATION_MODES,
+    READ_AHEAD_MARGIN,
     STREAM_HEAD_START,
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
@@ -935,6 +936,9 @@ class _IncomingFadePrefetcher:
         # also what is left of the stream.
         seek_position = int(streamdetails.seek_position)
         overlap = min(overlap, (streamdetails.duration - seek_position) / 2)
+        # the fade needs the start of the track to be in its buffer still, and the rest of
+        # the overlap can arrive while the fade plays
+        overlap = min(overlap, audio_buffer.retain_seconds - READ_AHEAD_MARGIN)
         if overlap <= 0:
             return
         self._target = int(self._pcm_format.pcm_sample_size * overlap)
