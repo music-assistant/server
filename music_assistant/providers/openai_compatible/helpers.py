@@ -238,6 +238,10 @@ def _parse_response(model: str, payload: dict[str, Any]) -> tuple[str, list[Any]
     searches = [item.get("status") for item in items if item.get("type") == "web_search_call"]
     texts: list[str] = []
     for item in items:
+        if item.get("type") == "web_search_call":
+            # what was said ahead of a search announces it, the answer follows the last search
+            texts.clear()
+            continue
         # the other items are records of the reasoning and the tools
         if item.get("type") != "message" or item.get("role") != "assistant":
             continue

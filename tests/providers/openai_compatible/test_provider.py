@@ -1224,7 +1224,9 @@ async def test_a_web_search_is_asked_of_the_responses_api(
     reasoning = {"type": "reasoning", "content": [{"type": "output_text", "text": "Hmm."}]}
     commentary = {**_message("Let me check. "), "phase": "commentary"}
     answer = [_message("<think>So.</think>Claims "), {**_message("fell."), "phase": "final_answer"}]
-    reply = {"status": "completed", "output": [reasoning, commentary, _search(), *answer]}
+    announcement = _message("Let me look this up.")
+    output = [reasoning, announcement, _search(), commentary, *answer]
+    reply = {"status": "completed", "output": output}
     provider = await _provider_replying(mass, reply=reply)
 
     assert await provider.ai_query_with_web_search("news", "m", web_search=web_search) == (
