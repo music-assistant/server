@@ -87,6 +87,9 @@ DECRYPT_KEY_ERROR = (
 
 # -- Track download --
 
+# seconds a download may stay silent before it is resumed,
+# must stay well below STREAM_STALL_TIMEOUT so the resume can deliver audio in time
+DOWNLOAD_READ_TIMEOUT = 10
 # seconds to wait before each try to resume a dropped download
 DOWNLOAD_RESUME_DELAYS = (0.5, 1.0, 2.0)
 

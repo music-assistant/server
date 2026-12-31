@@ -44,6 +44,7 @@ from .constants import (
     CONF_SYNC_QUEUE,
     DECRYPT_KEY_ERROR,
     DECRYPT_KEY_LENGTH,
+    DOWNLOAD_READ_TIMEOUT,
     DOWNLOAD_RESUME_DELAYS,
     LISTEN_CONTEXT_TYPES,
     QUEUE_SYNC_CONFIGURATION,
@@ -466,7 +467,7 @@ class DeezerStreamingManager:
 
     async def _download_track(self, streamdetails: StreamDetails) -> AsyncGenerator[bytes]:
         """Yield the encrypted bytes of a track, resuming the download when it is dropped."""
-        timeout = ClientTimeout(total=None, connect=30, sock_read=600)
+        timeout = ClientTimeout(total=None, connect=30, sock_read=DOWNLOAD_READ_TIMEOUT)
         received = 0
         drops = 0
         while True:
