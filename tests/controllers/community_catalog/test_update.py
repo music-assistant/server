@@ -1220,7 +1220,7 @@ async def _move(
     providers: dict[str, Any],
 ) -> None:
     """
-    Boot a server that installs providers by itself because they moved, the switch off; stop.
+    Boot a server that installs providers by itself because they moved, switch off and stop.
 
     :param tmp_path: The folder of the server.
     :param registry: The fixture registry.
@@ -1230,8 +1230,8 @@ async def _move(
     monkeypatch.setattr(controller_module, "MOVED_PROVIDER_DOMAINS", frozenset(providers))
     registry.document = _index(providers)
     _seed_instance(tmp_path, *providers)
-    async with _server(tmp_path):
-        pass
+    async with _server(tmp_path) as mass:
+        await _switch(mass, enabled=False)
 
 
 def _require_on_server(monkeypatch: pytest.MonkeyPatch, pin: str) -> None:

@@ -624,7 +624,9 @@ class CommunityCatalogController(CoreController):
 
     async def _install_moved(self, *, load: bool) -> None:
         """
-        Install each moved provider that waits; one that cannot be installed now keeps waiting.
+        Install each moved provider that waits, and enable the community catalog for them.
+
+        One that cannot be installed now keeps waiting.
 
         :param load: Whether to load what was installed; False at start, where it loads with
             the other installed providers.
@@ -642,6 +644,20 @@ class CommunityCatalogController(CoreController):
                 continue
             if load:
                 await self._load_installed(domain)
+        self._enable_for_moved()
+
+    def _enable_for_moved(self) -> None:
+        """Enable the community catalog while a moved provider is installed, unless the admin chose."""
+        state = self._store.state
+        if (
+            state.installed.keys() & set(state.moved)
+            # a choice that was saved is kept, also the one to have it disabled
+            and self.mass.config.get_raw_core_config_value(self.domain, CONF_ENABLED) is None
+        ):
+            self.logger.info("Enabling the community catalog, as a provider in use moved to it")
+            self.mass.config.set_raw_core_config_value(self.domain, CONF_ENABLED, True)
+            # what the list offers depends on the switch
+            self.mass.signal_event(EventType.COMMUNITY_CATALOG_UPDATED)
 
     async def _load_installed(self, domain: str) -> None:
         """

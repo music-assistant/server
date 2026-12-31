@@ -1,6 +1,6 @@
 # Community Catalog Controller
 
-Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on; nothing of it runs in safe mode.
+Installs and loads providers that community members build and maintain in their own repositories. The Music Assistant project curates a registry that publishes an index per channel (`nightly`, `beta`, `<major>.<minor>`). A server installs only what the index of its own channel offers, and stops loading whatever the index blocks. The community catalog is off until an admin switches it on, or until the server installs a provider that moved to it (see Moved Providers); nothing of it runs in safe mode.
 
 ## Package Layout
 
@@ -86,6 +86,8 @@ At a start where the requirements could not be installed, a version that fails m
 ## Moved Providers
 
 A provider that moves from the server to the community catalog is listed in `MOVED_PROVIDER_DOMAINS`. It waits while it has a settings entry, is not installed, the server has no provider of its own by that name and the server did not install it by itself before. While one waits the index is needed, also with the switch off, and its settings entries carry a reason of their own. At start, before the installed providers are gated, and at every check of the index (the daily check or a refresh), the server installs it the way an admin's install does, without the switch. When the catalog does not offer it or the install fails, a warning is logged, its settings entries say why, and it keeps waiting.
+
+A server that runs such a provider also gets the community catalog switched on, so the provider gets its updates like anything else from it. This happens only while the admin never saved the switch: a server where it was switched off stays that way.
 
 The state records the move, so a provider the admin removes afterwards is never installed by itself again. The installed provider carries the notice `moved` in the list until the admin dismisses it; otherwise it is an ordinary installed community provider.
 
