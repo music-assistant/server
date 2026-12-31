@@ -2123,7 +2123,7 @@ class MusicProvider(MediaCatalogMixin, RecommendationsMixin, AudioStreamMixin, P
             media_type, library_item_id, set(genre_names)
         ):
             return
-        # the genre scan keeps only links whose name is stored on the item, and an item with
+        # the genre scan keeps only links whose name is stored on the item, and an artist with
         # stored genres no longer inherits genres from its tracks, so store every name
         controller = self.mass.music.get_controller(media_type)
         library_item = await controller.get_library_item(library_item_id)

@@ -358,10 +358,13 @@ class MetadataEnrichmentMixin:
                 merge_mbid = artist.mbid
 
         # don't merge online genres on top of source-supplied ones; propagation-derived
-        # genres also count as a local source so they survive metadata refreshes
+        # genres (and local track genres awaiting propagation) also count as a local source
         prefer_local_genres = self.config.get_value(CONF_PREFER_LOCAL_GENRES) and (
             bool(artist.metadata.genres)
             or await self.mass.music.genres.has_derived_genre_mappings(
+                MediaType.ARTIST, artist.item_id
+            )
+            or await self.mass.music.genres.has_propagatable_track_genres(
                 MediaType.ARTIST, artist.item_id
             )
         )
@@ -641,10 +644,13 @@ class MetadataEnrichmentMixin:
         retry_soon = await self._link_album_to_musicbrainz(album, force_refresh=force_refresh)
 
         # don't merge online genres on top of source-supplied ones; propagation-derived
-        # genres also count as a local source so they survive metadata refreshes
+        # genres (and local track genres awaiting propagation) also count as a local source
         prefer_local_genres = self.config.get_value(CONF_PREFER_LOCAL_GENRES) and (
             bool(album.metadata.genres)
             or await self.mass.music.genres.has_derived_genre_mappings(
+                MediaType.ALBUM, album.item_id
+            )
+            or await self.mass.music.genres.has_propagatable_track_genres(
                 MediaType.ALBUM, album.item_id
             )
         )

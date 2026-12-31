@@ -677,6 +677,156 @@ class GenreController(MediaControllerBase[Genre]):
         )
         return row is not None
 
+    async def has_propagatable_track_genres(
+        self, media_type: MediaType, media_id: str | int
+    ) -> bool:
+        """
+        Return True if local tracks of this album or artist can propagate genres to it.
+
+        Used by metadata enrichment before the post-sync genre scan has run, so online
+        genres do not preempt track genres when ``prefer_local_genres`` is enabled.
+
+        :param media_type: Album or artist media type.
+        :param media_id: The database ID of the media item.
+        """
+        if media_type not in (MediaType.ALBUM, MediaType.ARTIST):
+            return False
+        try:
+            media_id_int = int(media_id)
+        except ValueError, TypeError:
+            return False
+        enabled_instance_ids = self._propagation_enabled_instance_ids()
+        if not enabled_instance_ids:
+            return False
+        db = self.mass.music.database
+        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+        excl = DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION
+        pm = DB_TABLE_PROVIDER_MAPPINGS
+        params: dict[str, Any] = {
+            "media_id": media_id_int,
+            **{f"inst_{idx}": inst for idx, inst in enumerate(enabled_instance_ids)},
+        }
+        inst_placeholders = ", ".join(f":inst_{idx}" for idx in range(len(enabled_instance_ids)))
+        if media_type == MediaType.ALBUM:
+            count_rows = await db.get_rows_from_query(
+                f"SELECT COUNT(*) AS total_tracks "
+                f"FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
+                f"WHERE at.album_id = :media_id",
+                {"media_id": media_id_int},
+                limit=1,
+            )
+            total_tracks = int(count_rows[0]["total_tracks"]) if count_rows else 0
+            if not total_tracks:
+                return False
+            params["total_tracks"] = total_tracks
+            # Match the album propagation rule: a single non-excluded genre on at least half
+            # of the album's tracks (checking already-mapped tracks first, then unmapped raw tags).
+            mapped_hit = await db.get_rows_from_query(
+                f"SELECT 1 "
+                f"FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {gm} m ON m.media_id = at.track_id AND m.media_type = 'track' "
+                f"JOIN {DB_TABLE_GENRES} g ON g.item_id = m.genre_id AND g.is_excluded = 0 "
+                f"WHERE at.album_id = :media_id "
+                f"AND EXISTS ("
+                f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
+                f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
+                f"    AND p.provider_instance IN ({inst_placeholders})"
+                f") "
+                f"AND NOT EXISTS ("
+                f"  SELECT 1 FROM {excl} e "
+                f"  WHERE e.genre_id = m.genre_id "
+                f"    AND e.media_id = at.album_id "
+                f"    AND e.media_type = 'album'"
+                f") "
+                f"GROUP BY m.genre_id "
+                f"HAVING COUNT(DISTINCT at.track_id) * 2 >= :total_tracks",
+                params,
+                limit=1,
+            )
+            if mapped_hit:
+                return True
+            raw_hit = await db.get_rows_from_query(
+                f"SELECT 1 "
+                f"FROM {DB_TABLE_ALBUM_TRACKS} at "
+                f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
+                f"JOIN json_each("
+                f"  CASE WHEN json_valid(t.metadata) "
+                f"  THEN json_extract(t.metadata, '$.genres') END"
+                f") AS g "
+                f"WHERE at.album_id = :media_id "
+                f"AND TRIM(g.value) != '' "
+                f"AND EXISTS ("
+                f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
+                f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
+                f"    AND p.provider_instance IN ({inst_placeholders})"
+                f") "
+                f"AND NOT EXISTS ("
+                f"  SELECT 1 FROM {gm} m "
+                f"  WHERE m.media_id = at.track_id AND m.media_type = 'track'"
+                f") "
+                f"AND NOT EXISTS ("
+                f"  SELECT 1 FROM {DB_TABLE_GENRES} eg "
+                f"  WHERE eg.is_excluded = 1 AND eg.content_type IS NULL "
+                f"    AND LOWER(eg.name) = LOWER(TRIM(g.value))"
+                f") "
+                f"GROUP BY LOWER(TRIM(g.value)) "
+                f"HAVING COUNT(DISTINCT at.track_id) * 2 >= :total_tracks",
+                params,
+                limit=1,
+            )
+            return bool(raw_hit)
+        mapped_artist_hit = await db.get_rows_from_query(
+            f"SELECT 1 "
+            f"FROM {DB_TABLE_TRACK_ARTISTS} ta "
+            f"JOIN {gm} m ON m.media_id = ta.track_id AND m.media_type = 'track' "
+            f"JOIN {DB_TABLE_GENRES} g ON g.item_id = m.genre_id AND g.is_excluded = 0 "
+            f"WHERE ta.artist_id = :media_id "
+            f"AND EXISTS ("
+            f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
+            f"  WHERE p.item_id = ta.track_id AND p.media_type = 'track' "
+            f"    AND p.provider_instance IN ({inst_placeholders})"
+            f") "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM {excl} e "
+            f"  WHERE e.genre_id = m.genre_id "
+            f"    AND e.media_id = ta.artist_id "
+            f"    AND e.media_type = 'artist'"
+            f")",
+            params,
+            limit=1,
+        )
+        if mapped_artist_hit:
+            return True
+        raw_artist_hit = await db.get_rows_from_query(
+            f"SELECT 1 "
+            f"FROM {DB_TABLE_TRACK_ARTISTS} ta "
+            f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id "
+            f"JOIN json_each("
+            f"  CASE WHEN json_valid(t.metadata) "
+            f"  THEN json_extract(t.metadata, '$.genres') END"
+            f") AS g "
+            f"WHERE ta.artist_id = :media_id "
+            f"AND TRIM(g.value) != '' "
+            f"AND EXISTS ("
+            f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
+            f"  WHERE p.item_id = ta.track_id AND p.media_type = 'track' "
+            f"    AND p.provider_instance IN ({inst_placeholders})"
+            f") "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM {gm} m "
+            f"  WHERE m.media_id = ta.track_id AND m.media_type = 'track'"
+            f") "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM {DB_TABLE_GENRES} eg "
+            f"  WHERE eg.is_excluded = 1 AND eg.content_type IS NULL "
+            f"    AND LOWER(eg.name) = LOWER(TRIM(g.value))"
+            f")",
+            params,
+            limit=1,
+        )
+        return bool(raw_artist_hit)
+
     async def get_overview(
         self,
         item_id: str,
@@ -2011,26 +2161,29 @@ class GenreController(MediaControllerBase[Genre]):
 
         return count_after - count_before
 
+    def _propagation_enabled_instance_ids(self) -> list[str]:
+        """Return instance ids of Local files providers with track-genre propagation enabled."""
+        return [
+            provider.instance_id
+            for provider in self.mass.music.providers
+            if provider.domain == "filesystem_local"
+            and self.mass.config.get_raw_provider_config_value(
+                provider.instance_id, "propagate_track_genres", False
+            )
+        ]
+
     async def _propagate_genre_mappings_to_parents(self) -> None:
         """
         Propagate track genre mappings to albums and artists for filesystem provider instances.
 
         Only runs when at least one Local files provider instance has the
-        'propagate_track_genres' config option enabled. Albums and artists that already
-        have their own genre metadata (e.g. from an NFO file) are skipped.
+        'propagate_track_genres' config option enabled. Albums inherit genres carried by at
+        least half of their tracks alongside any existing album genres; artists that already
+        have their own genre metadata are skipped.
 
-        Derived mappings are stored with is_derived=1 and rebuilt from scratch on each
-        call, so stale derived mappings are never left behind.
-        The genre_media_item_exclusion table is respected — excluded pairs are never derived.
+        Derived mappings are rebuilt from scratch on each call and respect exclusions.
         """
-        enabled_instance_ids: list[str] = []
-        for p in self.mass.music.providers:
-            if p.domain == "filesystem_local":
-                enabled = await self.mass.config.get_provider_config_value(
-                    p.instance_id, "propagate_track_genres", default=False
-                )
-                if enabled:
-                    enabled_instance_ids.append(p.instance_id)
+        enabled_instance_ids = self._propagation_enabled_instance_ids()
 
         db = self.mass.music.database
         gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
@@ -2047,29 +2200,35 @@ class GenreController(MediaControllerBase[Genre]):
 
         excl = DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION
         pm = DB_TABLE_PROVIDER_MAPPINGS
-        ids_sql = ", ".join(f"'{x}'" for x in enabled_instance_ids)
+        params = {f"inst_{idx}": inst for idx, inst in enumerate(enabled_instance_ids)}
+        inst_placeholders = ", ".join(f":inst_{idx}" for idx in range(len(enabled_instance_ids)))
 
-        # Derive album genres: inherit each track genre mapping onto the track's album,
-        # provided the album has no own genre metadata and the pair is not excluded.
+        # Drive from provider_mappings so SQLite stays O(local tracks) even before ANALYZE.
+        # JOIN albums guards against orphaned album_tracks rows, and INSERT OR IGNORE keeps
+        # any existing direct/manual album mappings (is_derived=0) intact.
         await db.execute(
             f"INSERT OR IGNORE INTO {gm} (genre_id, media_id, media_type, alias, is_derived) "
-            f"SELECT DISTINCT m.genre_id, at.album_id, 'album', NULL, 1 "
-            f"FROM {gm} m "
-            f"JOIN {DB_TABLE_ALBUM_TRACKS} at "
-            f"  ON m.media_id = at.track_id AND m.media_type = 'track' "
-            f"JOIN {pm} p ON p.item_id = at.track_id AND p.media_type = 'track' "
-            f"  AND p.provider_instance IN ({ids_sql}) "
+            f"SELECT m.genre_id, at.album_id, 'album', NULL, 1 "
+            f"FROM {pm} p INDEXED BY {pm}_media_type_provider_instance_idx "
+            f"JOIN {DB_TABLE_ALBUM_TRACKS} at ON at.track_id = p.item_id "
             f"JOIN {DB_TABLE_ALBUMS} alb ON alb.item_id = at.album_id "
-            f"WHERE ("
-            f"  json_extract(alb.metadata, '$.genres') IS NULL "
-            f"  OR json_extract(alb.metadata, '$.genres') = '[]'"
-            f") "
+            f"JOIN {gm} m ON m.media_id = at.track_id AND m.media_type = 'track' "
+            f"WHERE p.media_type = 'track' "
+            f"AND p.provider_instance IN ({inst_placeholders}) "
             f"AND NOT EXISTS ("
             f"  SELECT 1 FROM {excl} e "
             f"  WHERE e.genre_id = m.genre_id "
             f"    AND e.media_id = at.album_id "
             f"    AND e.media_type = 'album'"
-            f")"
+            f") "
+            f"GROUP BY m.genre_id, at.album_id "
+            f"HAVING COUNT(DISTINCT at.track_id) * 2 >= ("
+            f"  SELECT COUNT(*) "
+            f"  FROM {DB_TABLE_ALBUM_TRACKS} at2 "
+            f"  JOIN {DB_TABLE_TRACKS} t2 ON t2.item_id = at2.track_id "
+            f"  WHERE at2.album_id = at.album_id"
+            f")",
+            params,
         )
 
         # Derive artist genres: inherit each track genre mapping onto the track's artist,
@@ -2077,13 +2236,13 @@ class GenreController(MediaControllerBase[Genre]):
         await db.execute(
             f"INSERT OR IGNORE INTO {gm} (genre_id, media_id, media_type, alias, is_derived) "
             f"SELECT DISTINCT m.genre_id, ta.artist_id, 'artist', NULL, 1 "
-            f"FROM {gm} m "
-            f"JOIN {DB_TABLE_TRACK_ARTISTS} ta "
-            f"  ON m.media_id = ta.track_id AND m.media_type = 'track' "
-            f"JOIN {pm} p ON p.item_id = ta.track_id AND p.media_type = 'track' "
-            f"  AND p.provider_instance IN ({ids_sql}) "
+            f"FROM {pm} p INDEXED BY {pm}_media_type_provider_instance_idx "
+            f"JOIN {DB_TABLE_TRACK_ARTISTS} ta ON ta.track_id = p.item_id "
+            f"JOIN {gm} m ON m.media_id = ta.track_id AND m.media_type = 'track' "
             f"JOIN {DB_TABLE_ARTISTS} art ON art.item_id = ta.artist_id "
-            f"WHERE ("
+            f"WHERE p.media_type = 'track' "
+            f"AND p.provider_instance IN ({inst_placeholders}) "
+            f"AND ("
             f"  json_extract(art.metadata, '$.genres') IS NULL "
             f"  OR json_extract(art.metadata, '$.genres') = '[]'"
             f") "
@@ -2092,7 +2251,8 @@ class GenreController(MediaControllerBase[Genre]):
             f"  WHERE e.genre_id = m.genre_id "
             f"    AND e.media_id = ta.artist_id "
             f"    AND e.media_type = 'artist'"
-            f")"
+            f")",
+            params,
         )
 
         await db.commit()
@@ -2298,20 +2458,25 @@ class GenreController(MediaControllerBase[Genre]):
     async def _get_synced_genre_ids(
         self, media_type: MediaType, media_id: int
     ) -> tuple[set[int], set[int], set[int]]:
-        """Return an item's mapped genre ids, the ones a sync may remove and the excluded ones."""
+        """Return an item's direct genre ids, the ones a sync may remove and the excluded ones."""
         rows = await self.mass.music.database.get_rows_from_query(
-            f"SELECT genre_id, is_manual, 0 AS is_excluded FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
+            f"SELECT genre_id, is_manual, is_derived, 0 AS is_excluded "
+            f"FROM {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} "
             "WHERE media_type = :media_type AND media_id = :media_id "
-            f"UNION ALL SELECT genre_id, 1, 1 FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} "
+            f"UNION ALL SELECT genre_id, 1, 0, 1 FROM {DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION} "
             "WHERE media_type = :media_type AND media_id = :media_id",
             {"media_type": media_type.value, "media_id": media_id},
             limit=0,
         )
         mapped = [row for row in rows if not row["is_excluded"]]
-        all_ids = {int(row["genre_id"]) for row in mapped}
-        removable_ids = {int(row["genre_id"]) for row in mapped if not row["is_manual"]}
+        # Derived mappings are neither removed by a provider sync nor treated as direct links,
+        # so an incoming direct genre upgrades a derived row while extra derived genres stay.
+        direct_ids = {int(row["genre_id"]) for row in mapped if not row["is_derived"]}
+        removable_ids = {
+            int(row["genre_id"]) for row in mapped if not row["is_manual"] and not row["is_derived"]
+        }
         excluded_ids = {int(row["genre_id"]) for row in rows if row["is_excluded"]}
-        return all_ids, removable_ids, excluded_ids
+        return direct_ids, removable_ids, excluded_ids
 
     async def _ensure_aliases(self, genre_id: int, aliases: list[str]) -> None:
         """

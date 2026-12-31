@@ -237,7 +237,7 @@
   "common.config_entries.preferred_output_protocol.label": "Preferred output protocol",
   "common.config_entries.preferred_output_protocol.options.auto": "Auto-select",
   "common.config_entries.preview_note.label": "Please note that this feature/provider is still in early stages. \n\nFunctionality may still be limited and/or bugs may occur!",
-  "common.config_entries.propagate_track_genres.description": "Derive album and artist genres from their tracks when the album/artist has no genre metadata of its own. Useful when your files only have genres tagged at track level.",
+  "common.config_entries.propagate_track_genres.description": "Derive album genres from genres shared by at least half of their tracks, and derive artist genres from their tracks when the artist has no genre metadata of its own. Useful when your files only have genres tagged at track level.",
   "common.config_entries.propagate_track_genres.label": "Propagate track genres to albums and artists",
   "common.config_entries.protocol_enable.description": "Enable or disable this output protocol for the player.",
   "common.config_entries.protocol_enable.label": "Enable this protocol on this player",
