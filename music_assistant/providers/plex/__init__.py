@@ -103,6 +103,7 @@ from music_assistant.providers.plex.constants import (
     CONF_PLEX_FAVORITE_THRESHOLD,
     CONF_PLEX_LIKE_RATING,
     CONF_PLEX_UNLIKE_RATING,
+    CONF_SERVER_ID,
     CONF_STREAM_QUALITY,
     CONF_SYNC_ON_LIBRARY_CHANGE,
     ERR_ARTIST_INVALID_ID,
@@ -138,6 +139,7 @@ from music_assistant.providers.plex.helpers import (
     SUPPORTED_FEATURES,
     PlexServerAccessError,
     configure_plex_identity,
+    connect_account_server,
     disable_plexapi_auto_reload,
     extract_library_name,
     get_explicit,
@@ -371,15 +373,26 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         logging.getLogger("plexapi").setLevel(self.logger.level + 10)
 
         library_name = extract_library_name(str(self.get_setup_value(CONF_LIBRARY_ID)))
-        # an http local server has nothing to verify
+        server_id = self.get_setup_value(CONF_SERVER_ID)
+        # an http local server has nothing to verify, and the https addresses plex.tv lists
+        # for a server have a valid certificate
         self._verify_ssl = (
             bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
-            if self.get_setup_value(CONF_LOCAL_SERVER_SSL)
+            if self.get_setup_value(CONF_LOCAL_SERVER_SSL) and not server_id
             else True
         )
 
         def connect() -> PlexServer:
             try:
+                if server_id:
+                    plex_server = connect_account_server(
+                        str(self.get_setup_value(CONF_AUTH_TOKEN)),
+                        str(server_id),
+                        myplex_account=self._myplex_account,
+                        logger=self.logger,
+                    )
+                    self._baseurl = plex_server._baseurl
+                    return plex_server
                 session = requests.Session()
                 session.verify = (
                     bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT))
@@ -1445,7 +1458,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 async with self.mass.http_session.ws_connect(
                     url,
                     headers=self._plex_server._headers(),
-                    ssl=bool(self.get_setup_value(CONF_LOCAL_SERVER_VERIFY_CERT)),
+                    ssl=self._verify_ssl,
                     heartbeat=30,
                 ) as socket:
                     async for message in socket:
