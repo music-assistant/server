@@ -22,6 +22,7 @@ from music_assistant.controllers.streams.audio_analysis import (
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo
 from music_assistant.helpers.ffmpeg import get_ffmpeg_stream
+from music_assistant.models.audio_analysis_provider import AnalysisAudio
 from tests.controllers.streams.test_audio_analysis_controller import (
     _await_tasks,
     _create_mock_provider,
@@ -215,6 +216,36 @@ async def test_a_stereo_buffer_reaches_the_providers_as_it_is(
     fold.assert_not_called()
     assert _chunks_given_to(provider) == [chunk]
     assert provider.start_analysis.call_args.kwargs["audio_format"] == stereo
+
+
+async def test_a_wide_buffer_gives_analysis_audio_of_its_stereo_mix(
+    controller: AudioAnalysisController, mass: MagicMock, stream_details: MagicMock
+) -> None:
+    """A provider that takes the analysis audio gets the mean of the stereo mix, in mono float."""
+    (provider,) = _providers(mass, "only")
+    provider.takes_analysis_audio = True
+    provider._run_offloaded = AsyncMock(side_effect=lambda func, *args: func(*args))
+    wide = _pcm_format(6)
+    levels = np.array([0.6, 0.2, 0.1, 0.0, 0.3, 0.1])
+    chunk = _encode(np.tile(levels, (RATE, 1)), ContentType.PCM_S16LE, 16)
+    provider._sessions = {}
+
+    async def _start(session_id: str, audio_format: AudioFormat, **_: object) -> bool:
+        session = MagicMock(analysis_audio=AnalysisAudio(audio_format))
+        provider._sessions[session_id] = session
+        return True
+
+    provider.start_analysis = AsyncMock(side_effect=_start)
+    buffer = AudioBuffer(wide)
+    await controller.start_analysis(buffer, stream_details)
+    await buffer._put(chunk)
+    await buffer._set_eof()
+    await _await_tasks(mass)
+
+    stereo = np.frombuffer(fold_pcm_to_stereo(chunk, wide), "<i2").reshape(-1, 2)
+    (given,) = _chunks_given_to(provider)
+    expected = (stereo.sum(axis=1) / 65536).astype("<f4")
+    np.testing.assert_array_equal(np.frombuffer(given, "<f4"), expected)
 
 
 async def test_a_live_source_is_analysed_on_its_stereo_mix(
