@@ -165,6 +165,7 @@ class OpenAICompatibleProvider(PluginProvider):
             timeout=CHAT_REQUEST_TIMEOUT,
             force=web_search == "force",
             no_search_models=self._no_search_models,
+            logger=self.logger,
         )
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:

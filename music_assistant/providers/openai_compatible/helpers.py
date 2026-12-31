@@ -20,6 +20,8 @@ from yarl import URL
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 if TYPE_CHECKING:
+    from logging import Logger
+
     from music_assistant.mass import MusicAssistant
 
 # a reasoning model may narrate its thinking inline ahead of the answer, while the
@@ -125,6 +127,7 @@ async def web_search_completion(
     *,
     force: bool,
     no_search_models: set[str],
+    logger: Logger,
 ) -> str:
     """
     Return the reply of a model that searches the web, without the citations of its sources.
@@ -141,9 +144,11 @@ async def web_search_completion(
         was started but did not complete raises.
     :param no_search_models: The models known to be unable to search the web. A model that
         turns out to be unable to is added, so it is asked without a search from then on.
+    :param logger: Logger that is told of a model that turns out to be unable to search.
     """
     if model in no_search_models:
         return await chat_completion(mass, base_url, api_key, model, prompt, timeout)
+    reason = "the endpoint has no Responses API"
     try:
         payload = await _request(
             mass,
@@ -159,18 +164,18 @@ async def web_search_completion(
                 "tool_choice": "required" if force else "auto",
             },
         )
-    except RequestRefusedError:
-        payload = {}
+    # an API key can be allowed to use chat completions only, which is refused as a login
+    except (RequestRefusedError, LoginFailed) as err:
+        payload, reason = {}, str(err)
     # some servers answer a path they do not have with a success status and an error object
     if not isinstance(payload.get("output"), list):
         answer = await chat_completion(mass, base_url, api_key, model, prompt, timeout)
         # the plain request works, so it is the search that this model lacks
-        no_search_models.add(model)
+        _remember_no_search(model, no_search_models, logger, reason)
         return answer
     answer, searches = _parse_response(model, payload)
     if force and not searches:
-        # the endpoint ignored the tool
-        no_search_models.add(model)
+        _remember_no_search(model, no_search_models, logger, "the endpoint ignored the search tool")
     elif force and "completed" not in searches:
         msg = f"Model {model} did not complete the required web search"
         raise InvalidDataError(msg)
@@ -508,3 +513,11 @@ def _error_detail(body: bytes) -> str:
         if isinstance(message := error.get("message"), str) and message.strip():
             text = message.strip()
     return text[:MAX_ERROR_DETAIL_CHARS] or "no details provided"
+
+
+def _remember_no_search(
+    model: str, no_search_models: set[str], logger: Logger, reason: str
+) -> None:
+    """Have a model asked without a web search from now on, and log why."""
+    no_search_models.add(model)
+    logger.warning("Model %s answers without a web search from now on: %s", model, reason)

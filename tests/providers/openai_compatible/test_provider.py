@@ -1279,12 +1279,21 @@ async def test_the_citations_of_a_web_search_are_cut(
 
 @pytest.mark.parametrize(
     ("status", "reply"),
-    [(400, {}), (404, {}), (200, {"error": "Unexpected endpoint. (POST /v1/responses)"})],
+    [
+        (400, {}),
+        (404, {}),
+        (401, {}),
+        (200, {"error": "Unexpected endpoint. (POST /v1/responses)"}),
+    ],
 )
 async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
-    mass: AsyncMock, status: int, reply: dict[str, Any]
+    mass: AsyncMock, caplog: pytest.LogCaptureFixture, status: int, reply: dict[str, Any]
 ) -> None:
-    """Later queries of a model that can not search go to chat completions directly."""
+    """
+    Later queries of a model that can not search go to chat completions directly.
+
+    That includes an API key that may only use chat completions, and the log says so once.
+    """
     provider = await _provider_replying(mass, status, reply)
 
     for model in ("m", "m", "another"):
@@ -1292,12 +1301,13 @@ async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
 
     refused = ["/responses", "/chat/completions"]
     assert _asked_paths(mass) == [*refused, "/chat/completions", *refused]
+    assert caplog.text.count("answers without a web search") == 2
 
 
 @pytest.mark.parametrize(
     ("status", "chat_status", "error", "paths"),
     [
-        (401, 200, LoginFailed, ["/responses"]),
+        (401, 401, LoginFailed, ["/responses", "/chat/completions"]),
         (429, 200, RateLimited, ["/responses"]),
         (500, 200, ProviderUnavailableError, ["/responses"]),
         (400, 429, RateLimited, ["/responses", "/chat/completions"]),
@@ -1317,7 +1327,7 @@ async def test_a_failure_not_about_the_search_is_raised_and_not_remembered(
 
 
 async def test_a_model_ignoring_a_forced_search_is_asked_without_one_from_then_on(
-    mass: AsyncMock,
+    mass: AsyncMock, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An unsearched answer is used, and only says that a model can not search if it had to."""
     reply = {"status": "completed", "output": [_message("From memory.")]}
@@ -1330,6 +1340,7 @@ async def test_a_model_ignoring_a_forced_search_is_asked_without_one_from_then_o
 
     assert answers == ["From memory.", "From memory.", "42"]
     assert _asked_paths(mass) == ["/responses", "/responses", "/chat/completions"]
+    assert caplog.text.count("answers without a web search") == 1
 
 
 @pytest.mark.parametrize(
