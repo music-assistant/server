@@ -842,8 +842,7 @@ async def _read_feed_with_login(
     session: aiohttp.ClientSession, feed_url: str, headers: dict[str, str], authorization: str
 ) -> bytes:
     """Return the body of a feed behind a login, raising LoginFailed when the login is rejected."""
-    # aiohttp refuses a login in both the url and the header, so the header replaces it
-    request_url = URL(feed_url, encoded="%" in feed_url).with_user(None)
+    request_url = URL(feed_url, encoded="%" in feed_url)
     request_headers = {**headers, hdrs.AUTHORIZATION: authorization}
     try:
         async with session.get(
