@@ -100,4 +100,5 @@ def _state_of(pool: AnalysisWorkerPool, worker: PairedWorker) -> str:
 
 def _as_markdown(text: str) -> str:
     """Return a text that a label, which is read as Markdown, shows as it is."""
-    return _MARKDOWN_SYNTAX.sub(r"\\\g<0>", text)
+    # a character reference, as the app reads a backslash after a space as a line break
+    return _MARKDOWN_SYNTAX.sub(lambda char: f"&#{ord(char.group())};", text)

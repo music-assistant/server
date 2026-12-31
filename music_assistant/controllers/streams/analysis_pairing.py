@@ -78,10 +78,10 @@ class PairRequests:
 
     async def approve(self, worker_id: str) -> None:
         """
-        Pair the worker of a pending request and hand it its key, which ends the request.
+        Pair the worker of a pending request and send it its key, which ends the request.
 
         :param worker_id: The id of the worker.
-        :raises ActionUnavailable: When the request is gone or the worker did not get its key.
+        :raises ActionUnavailable: When the request is gone or the key could not be sent.
         """
         pair_request = self._take(worker_id)
         worker = self._pool.add_worker(worker_id, pair_request.name)
@@ -96,7 +96,7 @@ class PairRequests:
                 translation_owner=_TRANSLATION_OWNER,
             ) from err
         finally:
-            # a worker that never got its key is not paired
+            # a worker whose key could not be sent is not paired
             if not delivered and worker in self._pool.workers:
                 self._pool.remove_worker(worker_id)
             self.mass.create_task(pair_request.close())

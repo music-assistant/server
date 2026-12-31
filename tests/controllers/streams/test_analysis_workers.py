@@ -1056,23 +1056,31 @@ async def test_handshake_has_one_deadline_that_a_ping_does_not_move(rig: _Rig, s
 
 async def test_worker_gives_up_on_a_server_that_says_nothing() -> None:
     """A worker does not wait on a server that opens the WebSocket and never answers."""
+    started = asyncio.Event()
 
     async def _silent(request: web.Request) -> web.WebSocketResponse:
         websocket = web.WebSocketResponse()
         await websocket.prepare(request)
         async for _ in websocket:
-            pass
+            # the worker sent its id
+            started.set()
         return websocket
 
     app = web.Application()
     app.router.add_get(LINK_PATH, _silent)
+    deadlines = _Deadlines()
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
         url = str(server.make_url(""))
-        with (
-            patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0),
-            pytest.raises(AnalysisLinkError, match="not completed in time"),
-        ):
-            await AnalysisLink.connect(http_session, url, WORKER_ID, bytes(32), VERSIONS)
+        with patch.object(analysis_link, "asyncio", deadlines):
+            opening = asyncio.ensure_future(
+                AnalysisLink.connect(http_session, url, WORKER_ID, bytes(32), VERSIONS)
+            )
+            await started.wait()
+            # the WebSocket is open, so what runs is the deadline of the handshake
+            assert len(deadlines.taken) == 2
+            deadlines.taken[1].reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(AnalysisLinkError, match="not completed in time"):
+                await opening
 
 
 async def test_paired_workers_are_stored_with_their_key_encrypted(rig: _Rig) -> None:

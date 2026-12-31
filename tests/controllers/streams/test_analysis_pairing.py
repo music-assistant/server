@@ -26,6 +26,7 @@ from music_assistant.controllers.streams.analysis_link import (
     LINK_PROTOCOL,
     PAIR_PATH,
     PAIR_REQUEST_SECONDS,
+    AnalysisLink,
     AnalysisLinkError,
     PairRequest,
 )
@@ -52,7 +53,7 @@ from tests.controllers.streams.test_analysis_workers import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator, Callable, Coroutine
 
     from music_assistant.controllers.streams.controller import StreamsController
 
@@ -274,9 +275,10 @@ async def test_request_expires(rig: _Rig, opened: list[Any]) -> None:
     deadlines = _Deadlines()
     with patch.object(analysis_link, "asyncio", deadlines):
         request = await _request(rig, opened)
-        # the handshake of each end, and the time the request may wait on the server
+        # the upgrade request of the worker, the handshake of each end, and the time the
+        # request may wait on the server
         *_, expiry = sorted(deadlines.taken, key=lambda deadline: cast("float", deadline.when()))
-        assert len(deadlines.taken) == 3
+        assert len(deadlines.taken) == 4
         now = asyncio.get_running_loop().time()
         waits = cast("float", expiry.when()) - now
         assert PAIR_REQUEST_SECONDS - 60 < waits <= PAIR_REQUEST_SECONDS
@@ -453,8 +455,9 @@ async def test_peer_in_the_middle_cannot_make_the_two_codes_equal(
         if choice == "values_of_the_ends":
             as_worker.random = worker_random
         await to_server.send_bytes(as_worker.seal({"random": as_worker.random.hex()}))
-        seen["worker_code"] = _code(as_server.handshake_hash, worker_random, as_server.random)
-        seen["server_code"] = _code(as_worker.handshake_hash, as_worker.random, server_random)
+        # what each end makes its code of
+        seen["of_worker"] = (as_server.handshake_hash, worker_random, as_server.random)
+        seen["of_server"] = (as_worker.handshake_hash, as_worker.random, server_random)
         seen["to_server"] = to_server
         # until the worker closes its request
         await to_worker.receive()
@@ -466,7 +469,7 @@ async def test_peer_in_the_middle_cannot_make_the_two_codes_equal(
         request = await PairRequest.open(rig.http_session, str(middle.make_url("")), "Mac mini")
         try:
             await _until(lambda: "to_server" in seen)
-            assert request.code == seen["worker_code"]
+            assert request.code == _code(*seen["of_worker"])
             if choice == "values_of_the_ends":
                 # a commitment holds for the handshake it was made in
                 assert await _close_of(seen["to_server"]) == (1000, "")
@@ -474,9 +477,9 @@ async def test_peer_in_the_middle_cannot_make_the_two_codes_equal(
             else:
                 await _until(lambda: len(_pending(rig)) == 1)
                 (pending,) = _pending(rig)
-                assert pending.code == seen["server_code"]
-                # two codes of six digits that are equal by chance: once in a million runs
-                assert pending.code != request.code
+                assert pending.code == _code(*seen["of_server"])
+                # the handshake of each end is in its code, and the peer holds two of them
+                assert seen["of_server"][0] != seen["of_worker"][0]
         finally:
             await request.close()
 
@@ -497,8 +500,8 @@ def test_code_depends_on_the_handshake_and_on_both_random_values() -> None:
 
 
 @pytest.mark.parametrize("gone", ["connection", "not_taken", "cancelled"])
-async def test_approval_that_cannot_hand_over_the_key_pairs_nothing(rig: _Rig, gone: str) -> None:
-    """A worker that does not get its key is not paired, and its record is not kept."""
+async def test_approval_whose_key_cannot_be_sent_pairs_nothing(rig: _Rig, gone: str) -> None:
+    """An approval whose key cannot be sent pairs no worker, and keeps no record of it."""
     socket = _Socket()
     blocked = asyncio.Event()
 
@@ -580,22 +583,66 @@ async def test_request_has_one_deadline_until_its_code_that_a_ping_does_not_move
 
 async def test_worker_gives_up_on_a_server_that_says_nothing() -> None:
     """A worker does not wait on a server that opens the WebSocket and never answers."""
+    started = asyncio.Event()
 
     async def _silent(request: web.Request) -> web.WebSocketResponse:
         websocket = web.WebSocketResponse()
         await websocket.prepare(request)
         async for _ in websocket:
-            pass
+            # the worker sent its handshake message
+            started.set()
         return websocket
 
     app = web.Application()
     app.router.add_get(PAIR_PATH, _silent)
+    deadlines = _Deadlines()
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
-        with (
-            patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0),
-            pytest.raises(AnalysisLinkError, match="not completed in time"),
-        ):
-            await PairRequest.open(http_session, str(server.make_url("")), "Mac mini")
+        with patch.object(analysis_link, "asyncio", deadlines):
+            url = str(server.make_url(""))
+            opening = asyncio.ensure_future(PairRequest.open(http_session, url, "Mac mini"))
+            await started.wait()
+            # the WebSocket is open, so what runs is the deadline of the handshake
+            assert len(deadlines.taken) == 2
+            deadlines.taken[1].reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(AnalysisLinkError, match="not completed in time"):
+                await opening
+
+
+@pytest.mark.parametrize("opens", ["pair_request", "link"])
+async def test_worker_gives_up_on_a_server_that_does_not_answer_its_request(opens: str) -> None:
+    """A worker does not wait on a server that takes its connection and never answers it."""
+    connected, done = asyncio.Event(), asyncio.Event()
+
+    async def _never_answers(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connected.set()
+        await done.wait()
+        writer.close()
+
+    server = await asyncio.start_server(_never_answers, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    deadlines = _Deadlines()
+    async with server, aiohttp.ClientSession() as http_session:
+        with patch.object(analysis_link, "asyncio", deadlines):
+            worker: Coroutine[Any, Any, object]
+            if opens == "link":
+                worker = AnalysisLink.connect(http_session, url, WORKER_ID, KEY, VERSIONS)
+            else:
+                worker = PairRequest.open(http_session, url, "Mac mini")
+            opening = asyncio.ensure_future(worker)
+            try:
+                await connected.wait()
+                (deadline,) = deadlines.taken
+                now = asyncio.get_running_loop().time()
+                waits = cast("float", deadline.when()) - now
+                assert 0 < waits <= analysis_link._HANDSHAKE_TIMEOUT
+
+                deadline.reschedule(now)
+
+                with pytest.raises(AnalysisLinkError, match="it did not answer in time"):
+                    await opening
+            finally:
+                opening.cancel()
+                done.set()
 
 
 async def test_worker_does_not_wait_for_an_answer_without_end(rig: _Rig, opened: list[Any]) -> None:
@@ -853,12 +900,15 @@ async def test_settings_show_a_request_with_its_code_and_its_buttons(
 ) -> None:
     """A request that waits shows its name and code, with a button to approve or reject it."""
     rig.pool.remove_worker(WORKER_ID)
-    request = await _request(rig, opened, "[Mac](http://mini) <b>*1*")
+    name = "Mac (Office) [1](http://mini) <b>*1* \\n&"
+    request = await _request(rig, opened, name)
 
     worker_id = request.worker_id
-    name = "[Mac](http://mini) <b>*1*"
     # the line is read as Markdown, in which the name of a worker is text and nothing else
-    shown = "\\[Mac\\]\\(http\\:\\/\\/mini\\) \\<b\\>\\*1\\*"
+    shown = (
+        "Mac &#40;Office&#41; &#91;1&#93;&#40;http&#58;&#47;&#47;mini&#41; "
+        "&#60;b&#62;&#42;1&#42; &#92;n&#38;"
+    )
     assert _lines(rig) == [
         (
             f"analysis_worker_request_{worker_id}",

@@ -384,7 +384,8 @@ class PairRequest:
 
         :param key: The key the worker opens its links with.
         :param server_id: The id of this server.
-        :raises AnalysisLinkError: When the worker is gone or does not take it in time.
+        :raises AnalysisLinkError: When the request is closed or the worker does not take it
+            in time.
         """
         try:
             async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
@@ -504,12 +505,16 @@ async def _open_websocket(
 ) -> ClientWebSocketResponse:
     """Open the WebSocket of a worker to a route of the server."""
     try:
-        return await http_session.ws_connect(
-            f"{server_url.rstrip('/')}{path}",
-            heartbeat=LINK_HEARTBEAT_SECONDS,
-            max_msg_size=MAX_FRAME_SIZE,
-        )
-    except (ClientError, OSError, TimeoutError) as err:
+        # the HTTP session by itself lets a server that says nothing wait for minutes
+        async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+            return await http_session.ws_connect(
+                f"{server_url.rstrip('/')}{path}",
+                heartbeat=LINK_HEARTBEAT_SECONDS,
+                max_msg_size=MAX_FRAME_SIZE,
+            )
+    except TimeoutError as err:
+        raise AnalysisLinkError("Could not reach the server: it did not answer in time") from err
+    except (ClientError, OSError) as err:
         raise AnalysisLinkError(f"Could not reach the server: {err}") from err
 
 
