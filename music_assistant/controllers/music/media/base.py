@@ -49,6 +49,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaCollectionMetadata,
     MediaItem,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     MediaItemMetadataSummary,
@@ -88,6 +89,7 @@ from music_assistant.controllers.music.constants import (
 from music_assistant.controllers.music.helpers import (
     MIN_FTS_TERM_LENGTH,
     ResumePoint,
+    is_only_source,
     mappings_within_sources,
     preferred_thumb,
     provider_mappings_from_urls,
@@ -289,6 +291,22 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
+    # compared without their order, which can differ per request to the provider
+    collections: frozenset[MediaItemCollection] = frozenset()
+
+    def collections_changed(self, audiobook: Audiobook) -> bool:
+        """
+        Return True when an update from the provider would change the stored collections.
+
+        :param audiobook: The audiobook as the provider currently reports it.
+        """
+        incoming = audiobook.metadata.collections
+        if incoming is None:
+            return False
+        # collections are shared by all providers of the book, so only a sole one replaces them
+        if self.collections and not is_only_source(audiobook.provider, self.provider_mappings):
+            return False
+        return frozenset(incoming) != self.collections
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """
@@ -340,7 +358,7 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
         ):
             return True
         # plain names are shared by all providers of the book, so only a sole one owns them
-        if {x.provider_instance for x in self.provider_mappings} != {instance_id}:
+        if not is_only_source(instance_id, self.provider_mappings):
             return False
         for _, stored_names, prov_values in roles:
             prov_names = tuple(value for value in prov_values if isinstance(value, str))
