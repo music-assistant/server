@@ -1184,6 +1184,22 @@ class StreamsController(CoreController):
         """
         return self._item_delivery.sent_in_parts(queue_id, queue_item_id)
 
+    def start_after_fade(self, player: PlayerProtocol, queue_item: QueueItem) -> float | None:
+        """
+        Return the position a queue item starts at in the stream its player already fetched.
+
+        :param player: The player that fetches the stream.
+        :param queue_item: The queue item the stream carries.
+        :return: The position in seconds that the fade into the item left it at, None when the
+            player gets the item in a stream that is still to be made, or without a fade.
+        """
+        session_id = self.mass.player_queues.queue_data(queue_item.queue_id).session_id
+        if session_id is None or not self.serves_in_parts(player, queue_item):
+            return None
+        item = (session_id, queue_item.queue_id, queue_item.queue_item_id)
+        start = self._file_streams.start_after_fade(*item)
+        return self._hls_streams.start_after_fade(*item) if start is None else start
+
     def release_queue_streams(self, queue_id: str, current_session_id: str | None) -> None:
         """
         Release the files, HLS streams and live HLS streams of a queue in past sessions.

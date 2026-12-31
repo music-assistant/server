@@ -215,6 +215,7 @@ async def test_flow_repeat_preserves_previous_playback_offset(repeat_mode: Repea
     player.corrected_elapsed_time = 10
     player.playback_state = PlaybackState.PLAYING
     get_stream_details.return_value.seek_position = 0
+    controller.mass.streams.start_after_fade = MagicMock(return_value=None)  # type: ignore[method-assign]
 
     await controller.load_next_queue_item(QUEUE_ID, item.queue_item_id)
     queue_data.flow_mode_stream_log.append(PlayLogEntry(item.queue_item_id))
