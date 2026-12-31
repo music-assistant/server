@@ -1735,7 +1735,6 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             BACKGROUND_SCAN_RUN_BUDGET_SECONDS / 3600,
         )
 
-        self._scan_budget = None
         speed = self._get_analysis_speed()
         provider_by_domain = {p.domain: p for p in providers}
         pending = deque(candidates)
@@ -1789,8 +1788,10 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     self._get_analysis_speed(), playing=self.playback_active()
                 ):
                     await asyncio.sleep(BACKGROUND_SCAN_WORKER_RECHECK_SECONDS)
-                    continue
-                await _run_one(pending.popleft())
+                else:
+                    await _run_one(pending.popleft())
+                    # a skipped candidate returns without suspending
+                    await asyncio.sleep(0)
 
         self._apply_analysis_step_cap(speed)
         try:

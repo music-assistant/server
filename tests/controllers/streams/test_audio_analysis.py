@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
 from functools import partial
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -32,6 +33,7 @@ from music_assistant.constants import (
     _default_background_scan_concurrency,
 )
 from music_assistant.controllers.streams.audio_analysis import (
+    BACKGROUND_SCAN_RUN_BUDGET_SECONDS,
     LOUDNESS_ANALYSIS_DOMAIN,
     LOUDNESS_PROVIDER_PRIORITY,
     PROVIDER_LOUDNESS_DOMAIN,
@@ -435,14 +437,42 @@ async def test_workers_held_back_by_playback_stop_at_the_run_deadline(
     """The extra workers of a Fast scan start nothing after the time of the scan is up."""
     scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
     scan.playing = True
-    monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_RUN_BUDGET_SECONDS", 0.02)
-
     task = asyncio.create_task(scan.controller._run_background_scan())
-    await asyncio.sleep(0.05)
+    await _run_loop()
+    assert len(scan.underway) == 2
+
+    scan.now += BACKGROUND_SCAN_RUN_BUDGET_SECONDS
     scan.playing = False
     await scan.finish_all(task)
 
     assert scan.started == 2
+
+
+async def test_skipped_candidates_leave_room_for_other_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scan that skips every candidate lets the event loop go on in between."""
+    scan = _Scan(monkeypatch, AnalysisSpeed.BALANCED)
+    turns_of_other_work = 0
+    turns_at_candidate: list[int] = []
+
+    async def _other_work() -> None:
+        nonlocal turns_of_other_work
+        while True:
+            turns_of_other_work += 1
+            await asyncio.sleep(0)
+
+    def _no_provider(*_args: object, **_kwargs: object) -> None:
+        turns_at_candidate.append(turns_of_other_work)
+
+    scan.controller.mass.get_provider = _no_provider  # type: ignore[method-assign]
+    other_work = asyncio.create_task(_other_work())
+    await scan.controller._run_background_scan()
+    other_work.cancel()
+
+    # two workers go through the 12 candidates, one candidate each per turn
+    assert len(turns_at_candidate) == 12
+    assert len(set(turns_at_candidate)) == 6
 
 
 @pytest.mark.parametrize(
@@ -473,12 +503,15 @@ class _Scan:
         :param cpu_count: The number of cores of the host.
         :param thread_budget: The number of threads an analysis step runs on.
         """
+        self.now = 1000.0
         self.playing = False
         self.started = 0
         self.underway: list[asyncio.Future[None]] = []
         self.controller = controller = _make_controller()
         monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
         monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_WORKER_RECHECK_SECONDS", 0)
+        # the scan itself takes nothing else from the time module
+        monkeypatch.setattr(audio_analysis_mod, "time", SimpleNamespace(monotonic=lambda: self.now))
         monkeypatch.setattr(controller, "playback_active", lambda: self.playing)
         monkeypatch.setattr(controller, "_cpu_count", lambda: cpu_count)
         monkeypatch.setattr(controller, "_aa_thread_budget", lambda: thread_budget)

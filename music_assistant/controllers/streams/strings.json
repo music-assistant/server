@@ -115,8 +115,8 @@
       },
       "option_descriptions": {
         "slow": "Always work at a gentle pace that keeps the processor cool. A large music library takes many nights.",
-        "balanced": "Use at most half of the processor while nothing plays, and the gentle pace of Slow while music plays.",
-        "fast": "Use the whole processor while nothing plays, and at most a quarter of it while music plays. The processor can get warm."
+        "balanced": "Use about half of the processor while nothing plays, and the gentle pace of Slow while music plays.",
+        "fast": "Use the whole processor while nothing plays, and about a quarter of it while music plays. The processor can get warm."
       }
     }
   },

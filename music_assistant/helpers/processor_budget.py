@@ -64,6 +64,9 @@ class ProcessorBudget:
         now = time.monotonic()
         if self._last_reading is not None:
             last_time, last_used = self._last_reading
+            # a reading can miss a child that ends during it: taken as it is, the return of that
+            # child in the next reading would count as new use
+            used = max(used, last_used)
             self._overuse += (used - last_used) - self.cores * (now - last_time)
             self._overuse = min(
                 max(self._overuse, -self.cores * MAX_UNUSED_SECONDS),

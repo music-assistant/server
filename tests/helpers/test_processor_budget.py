@@ -125,6 +125,18 @@ async def test_budget_lets_go_of_a_long_overuse(host: _FakeHost) -> None:
     assert await budget.get_rest_seconds() == 0
 
 
+async def test_budget_takes_a_lower_reading_as_no_use(host: _FakeHost) -> None:
+    """A child that one reading misses is not counted as new use when the next one has it."""
+    budget = ProcessorBudget(1, host.read)
+    rests = []
+
+    for host.used in (100.0, 94.0, 100.4):
+        rests.append(await budget.get_rest_seconds())
+        host.now += 0.25
+
+    assert rests == [0, 0, 0]
+
+
 async def test_budget_limits_its_readings(host: _FakeHost) -> None:
     """The processor time is read at most four times per second, however often a rest is asked."""
     budget = ProcessorBudget(2, host.read)
