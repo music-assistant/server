@@ -443,6 +443,11 @@ class LocalFileSystemProvider(MusicProvider):
         return False
 
     @property
+    def allow_file_download(self) -> bool:
+        """Return True if the audio of this provider may be copied out of Music Assistant."""
+        return True
+
+    @property
     def provides_ratings(self) -> bool:
         """Return True if the items of this provider carry the rating the user gave them."""
         return self._READS_RATINGS

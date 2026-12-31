@@ -73,7 +73,15 @@ from music_assistant_models.errors import (
     ResourceTemporarilyUnavailable,
     RetriesExhausted,
 )
-from music_assistant_models.media_items import Album, AudioFormat, ItemMapping, Playlist, Track
+from music_assistant_models.media_items import (
+    Album,
+    Audiobook,
+    AudioFormat,
+    ItemMapping,
+    Playlist,
+    PodcastEpisode,
+    Track,
+)
 from music_assistant_models.player_queue import PlayLogEntry
 
 from music_assistant.constants import (
@@ -125,6 +133,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioNotWanted,
     BufferUser,
     FilterLeadIn,
+    max_buffer_seconds,
     read_position_ms,
 )
 from music_assistant.controllers.streams.audio_processing import (
@@ -133,9 +142,12 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
+    CONF_BUFFER_SIZE,
+    CONF_BUFFER_SIZE_DEFAULT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     DSP_LIVE_AFTER_SAVE_SECONDS,
     DSP_LIVE_HEARD_MARGIN_SECONDS,
+    FILE_HEAD_START,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
@@ -153,8 +165,10 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    BufferSize,
     PacingProfile,
     get_standard_crossfade_duration,
+    output_pace,
 )
 from music_assistant.controllers.streams.dsp_loudness import PlayerDspLoudness
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -192,6 +206,7 @@ from music_assistant.controllers.streams.stream_sources import (
     quality_tier,
     read_stream_source_policy,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.helpers.audio import (
     PCM_FULL_SCALE,
     arriving_audio_format,
@@ -213,6 +228,7 @@ from music_assistant.helpers.audio import (
     take_aligned_pcm,
     two_channel_output_mode,
 )
+from music_assistant.helpers.buffered_generator import buffered
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
     SUBWOOFER_BASS_GAIN,
@@ -256,7 +272,13 @@ from music_assistant.helpers.playlists import (
     PlaylistItem,
 )
 from music_assistant.helpers.process import descriptor_path
-from music_assistant.helpers.provider_access import exact_provider, playback_sources
+from music_assistant.helpers.provider_access import (
+    exact_provider,
+    playback_sources,
+    playback_sources_for,
+    playback_user_or_stand_in,
+    resolve_playback_user,
+)
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
 from music_assistant.helpers.util import (
     remove_file,
@@ -270,6 +292,7 @@ from music_assistant.models.music_provider import (
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.auth import User
     from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.media_items import (
         PlayableMediaItemType,
@@ -1569,6 +1592,68 @@ class StreamsAudio:
             if slot_holder is not None and slot_holder.release_if_unneeded() is not None:
                 return
             async for chunk in media_stream:
+                yield chunk
+
+    async def get_item_stream(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        pcm_format: AudioFormat,
+        seek_position: int,
+        queue_id: str | None,
+        request_user: User | None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item as raw PCM, at playback speed.
+
+        :param item: The item to stream, or its uri.
+        :param pcm_format: The PCM format to deliver the audio in.
+        :param seek_position: Position in seconds to start from.
+        :param queue_id: The queue the audio is for, None when it is for no queue.
+        :param request_user: The user the audio is for without a queue, None for anonymous
+            playback.
+        """
+        if not pcm_format.content_type.is_pcm():
+            # the size of any other format does not tell how long it plays, so it can not be paced
+            msg = f"An item is only streamed as PCM, not as {pcm_format.content_type.value}"
+            raise InvalidDataError(msg)
+        user = request_user
+        if queue_id is not None:
+            user = await resolve_playback_user(self.mass, queue_id)
+        if isinstance(item, str):
+            # a lookup without a user would use every source, also one of somebody else
+            with user_auth_context(playback_user_or_stand_in(user)):
+                media_item = await self.mass.music.get_item_by_uri(item)
+        else:
+            media_item = item
+        if not isinstance(media_item, Track | Audiobook | PodcastEpisode):
+            msg = (
+                "Only a track, audiobook or podcast episode can be streamed on its own, "
+                f"got {type(media_item).__name__}"
+            )
+            raise InvalidDataError(msg)
+        buffer_size = BufferSize(
+            self.mass.config.get_raw_core_config_value(
+                "streams", CONF_BUFFER_SIZE, CONF_BUFFER_SIZE_DEFAULT
+            )
+        )
+        # read as far ahead as the buffer of a queue does, in chunks of a second: a source gives
+        # its stream slot back once it is read, which at playback speed takes as long as the item
+        item_audio = buffered(
+            self._get_item_audio(media_item, pcm_format, seek_position, queue_id, user),
+            buffer_size=max_buffer_seconds(buffer_size, pcm_format),
+            min_buffer_before_yield=1,
+        )
+        # Do not remove this pacing to "fix" slow buffering. See the usage policy.
+        pace, _, catchup = output_pace(PacingProfile.BUFFERED)
+        paced_audio = realtime_pcm_pacer(
+            item_audio,
+            pcm_format,
+            FILE_HEAD_START[PacingProfile.BUFFERED],
+            pace,
+            catchup=catchup,
+        )
+        async with aclosing(paced_audio):
+            async for chunk in paced_audio:
                 yield chunk
 
     def get_reconnecting_radio_stream(self, url: str) -> AsyncGenerator[bytes]:
@@ -5544,6 +5629,77 @@ class StreamsAudio:
             device_name = await provider.playing_elsewhere(alternative_available)
         if device_name is not None:
             raise ProviderPlayingElsewhereError(provider, device_name)
+
+    async def _get_item_audio(
+        self,
+        media_item: Track | Audiobook | PodcastEpisode,
+        pcm_format: AudioFormat,
+        seek_position: int,
+        queue_id: str | None,
+        user: User | None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Stream a media item from the first of its sources that delivers audio.
+
+        :param media_item: The item to stream, from the copies its provider mappings point to.
+        :param pcm_format: The PCM format to deliver the audio in.
+        :param seek_position: Position in seconds to start from.
+        :param queue_id: The queue the stream slot of the source is taken for, if any.
+        :param user: The user whose music sources are used, None for anonymous playback.
+        :raises MediaNotFoundError: If none of the music sources has the item.
+        """
+        sources = playback_sources_for(self.mass, user)
+        policy = replace(read_stream_source_policy(self.mass), surround=pcm_format.channels > 2)
+        if media_item.media_type != MediaType.TRACK:
+            # upgrading a copy is about music
+            policy = replace(policy, upgrade_below=None)
+        candidates = self._source_selection.get_streamdetail_candidates(
+            media_item.provider_mappings,
+            sources.preferred,
+            set(),
+            sources.allowed,
+            policy,
+            stand_ins=sources.stand_ins,
+        )
+        started = False
+        last_error: Exception | None = None
+        for tried, candidate in enumerate(candidates, start=1):
+            try:
+                streamdetails = await self._source_selection.request_streamdetails(
+                    [candidate], media_item
+                )
+                if streamdetails is None:
+                    continue
+                streamdetails.duration = streamdetails.duration or media_item.duration
+                if seek_position and not (streamdetails.allow_seek and streamdetails.duration):
+                    last_error = AudioError(
+                        f"{streamdetails.uri} can only be played from its start"
+                    )
+                    continue
+                # the slot of the source is taken for this queue
+                streamdetails.queue_id = queue_id
+                await self._refuse_source_playing_elsewhere(
+                    streamdetails.provider, alternative_available=tried < len(candidates)
+                )
+                media_stream = self.get_media_stream(streamdetails, pcm_format, seek_position)
+                async with aclosing(media_stream):
+                    async for chunk in media_stream:
+                        started = True
+                        yield chunk
+                return
+            except (MusicAssistantError, aiohttp.ClientError, TimeoutError) as err:
+                if started:
+                    raise
+                self.logger.debug(
+                    "%s does not deliver %s: %s", candidate[1].instance_id, media_item.uri, err
+                )
+                last_error = err
+        if last_error is None:
+            msg = f"{media_item.name} is not available on any of the music sources to stream from"
+            raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
+        if isinstance(last_error, MusicAssistantError):
+            raise last_error
+        raise AudioError(f"Unable to stream {media_item.name}: {last_error!r}") from last_error
 
     async def _take_over_stream_slot(
         self, provider_instance: str, queue_id: str, deadline: float, stop_playback: bool = False
