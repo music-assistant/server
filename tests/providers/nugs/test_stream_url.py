@@ -6,9 +6,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.errors import AudioError, MediaNotFoundError
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import AudioError, LoginFailed, MediaNotFoundError
 
-from music_assistant.models.music_provider import ProviderSubscriptionError
 from music_assistant.providers.nugs import CONF_QUALITY, NugsProvider
 from tests.common import use_real_create_task
 
@@ -18,12 +18,19 @@ SUBSCRIPTION_BASE = {
     "endsAt": "09/01/2026 00:00:00",
     "legacySubscriptionId": "legacy-1",
 }
+LAPSED_SUBSCRIPTION = {
+    **SUBSCRIPTION_BASE,
+    "plan": {"id": "plan-42"},
+    "endsAt": None,
+    "isContentAccessible": False,
+}
 
 
 def _stub_account_info(provider: NugsProvider, subscription: dict[str, Any]) -> None:
-    """Exercise the cached subscription lookup with a stubbed API response."""
-    _install_cache_miss(provider)
-    provider._get_data = AsyncMock(return_value=subscription)  # type: ignore[method-assign]
+    """Stub the cached account accessors with the given subscription payload."""
+    provider._get_subscription_info = AsyncMock(  # type: ignore[method-assign]
+        return_value=subscription
+    )
     provider._get_user_id = AsyncMock(return_value=USER_ID)  # type: ignore[method-assign]
 
 
@@ -65,6 +72,9 @@ def _set_quality(provider: NugsProvider, quality: str) -> None:
 @pytest.mark.asyncio
 async def test_init_drops_cached_account_info(provider: NugsProvider) -> None:
     """Loading the provider drops the cached account details, which may be another account's."""
+    _install_cache_miss(provider)
+    subscription = {**SUBSCRIPTION_BASE, "plan": {"id": "plan-42"}}
+    provider._get_data = AsyncMock(return_value=subscription)  # type: ignore[method-assign]
     cache: Any = provider.mass.cache
     cache.delete = AsyncMock()
     provider.login = AsyncMock()  # type: ignore[method-assign]
@@ -76,6 +86,29 @@ async def test_init_drops_cached_account_info(provider: NugsProvider) -> None:
         "_get_user_id",
     ]
     assert all(c.kwargs["provider"] == provider.instance_id for c in cache.delete.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "subscription",
+    [LAPSED_SUBSCRIPTION, {**SUBSCRIPTION_BASE, "plan": None, "promo": None}],
+    ids=["lapsed", "no-plan"],
+)
+async def test_init_fails_without_streaming_access(
+    provider: NugsProvider, subscription: dict[str, Any]
+) -> None:
+    """The provider does not load for an account without streaming access."""
+    _install_cache_miss(provider)
+    provider._get_data = AsyncMock(return_value=subscription)  # type: ignore[method-assign]
+    cache: Any = provider.mass.cache
+    cache.delete = AsyncMock()
+    provider.login = AsyncMock()  # type: ignore[method-assign]
+
+    with pytest.raises(LoginFailed, match="Check your subscription") as exc:
+        await provider.handle_async_init()
+
+    assert exc.value.translation_key == "subscription_required"
+    assert exc.value.translation_owner == provider.translation_owner
 
 
 @pytest.mark.asyncio
@@ -164,27 +197,60 @@ async def test_stream_url_falls_back_to_promo_plan(provider: NugsProvider) -> No
 
 
 @pytest.mark.asyncio
-async def test_stream_url_lapsed_plan(provider: NugsProvider) -> None:
-    """A retained plan without streaming access must not trigger a stream request."""
-    _stub_account_info(
-        provider,
-        {**SUBSCRIPTION_BASE, "plan": {"id": "p"}, "endsAt": None, "isContentAccessible": False},
-    )
+async def test_lapsed_subscription_at_play_unloads_the_provider(provider: NugsProvider) -> None:
+    """A subscription that lapsed while the provider runs fails the track and ends the provider."""
+    _stub_account_info(provider, LAPSED_SUBSCRIPTION)
     session_get = _stub_http_session(provider)
 
-    with pytest.raises(ProviderSubscriptionError, match="Check your subscription") as exc:
-        await provider._get_stream_url("123")
+    with pytest.raises(AudioError, match="Check your subscription") as exc:
+        await provider.get_stream_details("123", MediaType.TRACK)
 
     assert exc.value.translation_key == "subscription_required"
     assert exc.value.translation_owner == provider.translation_owner
     session_get.assert_not_called()
-    cache: Any = provider.mass.cache
-    cache.set.assert_not_called()
+    assert isinstance(exc.value.__cause__, LoginFailed)
+    mass: Any = provider.mass
+    mass.call_later.assert_called_once_with(
+        1, mass.unload_provider_with_error, provider.instance_id, exc.value.__cause__
+    )
 
-    renewed = {**SUBSCRIPTION_BASE, "plan": {"id": "p"}, "isContentAccessible": True}
-    provider._get_data = AsyncMock(return_value=renewed)  # type: ignore[method-assign]
-    assert await provider._get_stream_url("123") == "https://stream.test/track.m3u8"
-    cache.set.assert_awaited_once()
+
+@pytest.mark.asyncio
+async def test_lapsed_subscription_is_asked_for_once(provider: NugsProvider) -> None:
+    """The tracks a queue tries in a row after a lapse cost one subscription request in all."""
+    stored: dict[str, Any] = {}
+
+    async def _get(key: str, **_kwargs: Any) -> tuple[Any, bool, bool]:
+        return stored.get(key), key in stored, key in stored
+
+    async def _set(key: str, data: Any, **_kwargs: Any) -> None:
+        stored[key] = data
+
+    cache: Any = provider.mass.cache
+    cache.get_with_freshness = _get
+    cache.set = _set
+    use_real_create_task(provider.mass)
+    api_mock = AsyncMock(return_value=LAPSED_SUBSCRIPTION)
+    provider._get_data = api_mock  # type: ignore[method-assign]
+
+    for item_id in range(5):
+        with pytest.raises(AudioError, match="Check your subscription"):
+            await provider.get_stream_details(str(item_id), MediaType.TRACK)
+
+    api_mock.assert_awaited_once_with("subscription", "")
+
+
+@pytest.mark.asyncio
+async def test_rejected_sign_in_at_play_keeps_the_provider(provider: NugsProvider) -> None:
+    """A sign-in that nugs.net rejects while a track starts does not end the provider."""
+    _install_cache_miss(provider)
+    provider._get_data = AsyncMock(side_effect=LoginFailed("expired"))  # type: ignore[method-assign]
+
+    with pytest.raises(LoginFailed, match="expired"):
+        await provider.get_stream_details("123", MediaType.TRACK)
+
+    mass: Any = provider.mass
+    mass.call_later.assert_not_called()
 
 
 @pytest.mark.asyncio

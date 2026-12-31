@@ -200,6 +200,27 @@ async def test_a_dead_tail_still_reports_which_item_it_died_on() -> None:
         await ctrl.play_index(QUEUE_ID, 0)
 
 
+@pytest.mark.parametrize(
+    "failing", [1, _MAX_LOAD_ATTEMPTS + 1], ids=["last-item", "out-of-attempts"]
+)
+async def test_a_failed_start_raises_the_audio_error_itself(failing: int) -> None:
+    """A start that gives up raises what the provider said about the item it gave up on."""
+    ctrl, queue_data, _fill = _controller_with_dead_head(dead=failing, pre_marked=False)
+    queue_data.queue.is_dynamic = False
+    cast("AsyncMock", ctrl._load_item).side_effect = AudioError(
+        "No streaming access",
+        translation_key="subscription_required",
+        translation_owner="provider.test",
+    )
+
+    with pytest.raises(AudioError, match="No streaming access") as exc:
+        await ctrl.play_index(QUEUE_ID, 0)
+
+    assert exc.value.translation_key == "subscription_required"
+    assert exc.value.translation_owner == "provider.test"
+    cast("AsyncMock", ctrl.stop).assert_awaited_once_with(QUEUE_ID)
+
+
 async def test_skipping_a_known_dead_item_is_logged() -> None:
     """
     Skipped items must stay in the log; this bug was diagnosed by counting those lines.

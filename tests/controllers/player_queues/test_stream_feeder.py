@@ -22,11 +22,7 @@ from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.players import locks as players_locks
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.controllers.streams.constants import STREAM_SLOT_WAIT_TIMEOUT
-from music_assistant.models.music_provider import (
-    MusicProvider,
-    ProviderStreamLimitError,
-    ProviderSubscriptionError,
-)
+from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from tests.common import bare_player_controller, bare_queue_controller
 from tests.controllers.player_queues import player_kinds
 from tests.controllers.streams.stream_slot_rig import (
@@ -311,27 +307,6 @@ async def test_the_next_track_is_handed_over_past_a_run_of_unavailable_items(
     assert handed_over.queue_item_id == playable.queue_item_id
 
 
-async def test_handover_skips_a_track_without_subscription_access() -> None:
-    """The player gets the playable successor even though the skipped track stays available."""
-    controller, mass, _players, items = _handover_controller()
-    playable = _queue_with_skipped_items(controller, items, 1)
-    blocked = controller._queue_data["q1"].items[1]
-    blocked.available = True
-    controller._load_item = AsyncMock(  # type: ignore[method-assign]
-        side_effect=[ProviderSubscriptionError("Subscription expired"), None]
-    )
-    controller._get_resume_position = AsyncMock(return_value=0)  # type: ignore[method-assign]
-    controller.update_items = MagicMock()  # type: ignore[method-assign]
-
-    loaded = await controller.load_next_queue_item("q1", items[0].queue_item_id)
-    await _scheduled_handover(controller, mass, loaded)
-
-    assert blocked.available
-    mass.players.enqueue_next_media.assert_awaited_once()
-    handed_over = mass.players.enqueue_next_media.await_args.kwargs["media"]
-    assert handed_over.queue_item_id == playable.queue_item_id
-
-
 @pytest.mark.parametrize("skipped", [_NEXT_ITEM_LOOKAHEAD - 1, _NEXT_ITEM_LOOKAHEAD])
 async def test_the_next_item_lookup_finds_the_item_the_load_settled_on(skipped: int) -> None:
     """Loading the next item and looking it up skip as many unplayable items."""
@@ -508,7 +483,6 @@ def _controller_with_next_item() -> tuple[PlayerQueuesController, SimpleNamespac
                 items=[current_item, next_item],
                 session_id="session-1",
                 next_item_id_preparing=None,
-                subscription_skips=None,
                 last_served_item_id=None,
                 sleep_timer_target=None,
             ),

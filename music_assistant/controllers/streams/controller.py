@@ -201,11 +201,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
 from music_assistant.models.core_controller import CoreController
-from music_assistant.models.music_provider import (
-    MusicProvider,
-    ProviderStreamLimitError,
-    ProviderSubscriptionError,
-)
+from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
@@ -1719,7 +1715,6 @@ class StreamsController(CoreController):
                     e,
                     (
                         ProviderStreamLimitError,
-                        ProviderSubscriptionError,
                         RadioStreamRefusedError,
                         ResourceTemporarilyUnavailable,
                         RetriesExhausted,

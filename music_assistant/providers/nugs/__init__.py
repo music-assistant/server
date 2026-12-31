@@ -21,6 +21,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    AudioError,
     InvalidDataError,
     LoginFailed,
     MediaNotFoundError,
@@ -59,11 +60,7 @@ from music_assistant.helpers.throttle_retry import (
     throttle_with_retries,
 )
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
-from music_assistant.models.music_provider import (
-    ARTIST_ALBUMS_LIMIT,
-    MusicProvider,
-    ProviderSubscriptionError,
-)
+from music_assistant.models.music_provider import ARTIST_ALBUMS_LIMIT, MusicProvider
 
 if TYPE_CHECKING:
     from aiohttp import ClientResponse
@@ -134,6 +131,7 @@ class NugsProvider(MusicProvider):
         for cached in (self._get_subscription_info, self._get_user_id):
             await self.mass.cache.delete(cached.__name__, provider=self.instance_id)
         await self.login()
+        self._get_accessible_plan(await self._get_subscription_info())
 
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5
@@ -819,20 +817,12 @@ class NugsProvider(MusicProvider):
             raise InvalidDataError("Nugs catalog search failed")
         return result
 
+    # both are fixed for the account, so track starts spend no requests on account lookups
     @use_cache(3600 * 4)  # Cache for 4 hours
     async def _get_subscription_info(self) -> dict[str, Any]:
-        """Return the account's accessible subscription with its regular or promotional plan."""
+        """Return the subscription details of the nugs.net account."""
         subscription_info: dict[str, Any] = await self._get_data("subscription", "")
-        # A lapsed subscription can still include a plan. Reject it before caching so the
-        # next playback attempt can pick up a renewal without waiting four hours.
-        plan = subscription_info.get("plan") or (subscription_info.get("promo") or {}).get("plan")
-        if not plan or not subscription_info.get("isContentAccessible", True):
-            raise ProviderSubscriptionError(
-                "This account doesn't have streaming access. Check your subscription at nugs.net.",
-                translation_key="subscription_required",
-                translation_owner=self.translation_owner,
-            )
-        return {**subscription_info, "plan": plan}
+        return subscription_info
 
     @use_cache(3600 * 4)  # Cache for 4 hours
     async def _get_user_id(self) -> str:
@@ -847,7 +837,15 @@ class NugsProvider(MusicProvider):
         :param item_id: The nugs.net track id.
         """
         subscription_info = await self._get_subscription_info()
-        plan = subscription_info["plan"]
+        try:
+            plan = self._get_accessible_plan(subscription_info)
+        except LoginFailed as err:
+            self.unload_with_error(err)
+            raise AudioError(
+                str(err),
+                translation_key=err.translation_key,
+                translation_owner=err.translation_owner,
+            ) from err
         params: dict[str, Any] = {
             "app": 1,
             "HLS": 1,
@@ -872,6 +870,26 @@ class NugsProvider(MusicProvider):
         ):
             return stream_url
         raise MediaNotFoundError(f"No stream found for song {item_id}.")
+
+    def _get_accessible_plan(self, subscription_info: dict[str, Any]) -> dict[str, Any]:
+        """
+        Return the regular or promotional plan of a subscription with streaming access.
+
+        :param subscription_info: The subscription details of the nugs.net account.
+        :raises LoginFailed: When the subscription gives no streaming access.
+        """
+        # trial and promo accounts have no regular plan: their plan sits on the promo object
+        plan: dict[str, Any] | None = subscription_info.get("plan") or (
+            subscription_info.get("promo") or {}
+        ).get("plan")
+        # a lapsed subscription can still hold a plan
+        if not plan or not subscription_info.get("isContentAccessible", True):
+            raise LoginFailed(
+                "This account doesn't have streaming access. Check your subscription at nugs.net.",
+                translation_key="subscription_required",
+                translation_owner=self.translation_owner,
+            )
+        return plan
 
     @staticmethod
     def _subscription_timestamp(value: str | None) -> int:

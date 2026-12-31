@@ -176,8 +176,6 @@ class PlayerQueueData:
     running_play: RunningPlay | None = None
     # queue_item_id most recently handed to the player as the next item
     next_item_id_enqueued: str | None = None
-    # Subscription skips apply only to the handover from this item in this session.
-    subscription_skips: tuple[str | None, str, set[str]] | None = None
     # the player can still replace the next item it was handed, until shortly before it plays
     next_item_replaceable: bool = False
     # queue_item_id whose audio was most recently asked to be prepared ahead of its playback
@@ -454,7 +452,6 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "flow_restarted_session_id",
         "flow_restart_times",
         "next_item_id_enqueued",
-        "subscription_skips",
         "next_item_replaceable",
         "next_item_id_preparing",
         "failed_source_items",
