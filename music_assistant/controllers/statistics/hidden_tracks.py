@@ -113,10 +113,10 @@ class HiddenTracksMixin(_StatisticsBase):
                     "item_id": item_id,
                 },
             )
-        # When called with a library ID, also purge any service-identity entries that were
-        # stored before the track was added to the library (i.e. hidden when it was a pure
-        # provider item). Those entries are linked via provider_mappings.
-        if provider == "library":
+        # Purge any service-identity entries stored before the track was added to the library.
+        # Runs whenever the caller's reference resolves to a library item, so showing via
+        # service-B also clears a service-A entry hidden before the library mapping existed.
+        if resolved_provider == "library":
             await self.mass.music.database.execute_write(
                 f"DELETE FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} "
                 "WHERE user_id = :user_id AND media_type = :media_type "
@@ -132,7 +132,7 @@ class HiddenTracksMixin(_StatisticsBase):
                 {
                     "user_id": current_user.user_id,
                     "media_type": MediaType.TRACK.value,
-                    "library_id": item_id,
+                    "library_id": resolved_item_id,
                 },
             )
         await forget_cached(self._get_seasonal_wrap, current_user.user_id)  # type: ignore[attr-defined]

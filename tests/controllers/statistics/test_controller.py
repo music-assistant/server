@@ -2092,6 +2092,70 @@ async def test_hidden_tracks_merge_keeps_target_when_both_were_hidden(
     assert library_rows[0]["item_id"] == str(track_a.item_id)
 
 
+async def test_hidden_tracks_merge_transfers_source_hide_to_target(
+    mass: MusicAssistant,
+) -> None:
+    """Merging transfers the hidden state from the source to the target track."""
+    user = await mass.webserver.auth.create_user("hidden-merge-source-only")
+
+    artist = await mass.music.artists.add_item_to_library(
+        Artist(
+            item_id="0",
+            provider="library",
+            name="Merge Artist 2",
+            provider_mappings={_provider_mapping("merge2-artist")},
+        )
+    )
+    track_a = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track A2",
+            duration=180,
+            provider_mappings={_provider_mapping("merge2-track-a")},
+            artists=UniqueList([artist]),
+        )
+    )
+    track_b = await mass.music.tracks.add_item_to_library(
+        Track(
+            item_id="0",
+            provider="library",
+            name="Track B2",
+            duration=180,
+            provider_mappings={_provider_mapping("merge2-track-b")},
+            artists=UniqueList([artist]),
+        )
+    )
+    # Play under track_a's library identity.
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": str(track_a.item_id),
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Track A2",
+            "timestamp": 1_000.0,
+        },
+    )
+
+    # Hide only track_b (the source), not track_a (the target).
+    with _as_user(user):
+        await mass.statistics.hide_track(str(track_b.item_id), "library", "Track B2")
+
+    await mass.music.tracks.merge_library_items(track_a.item_id, track_b.item_id)
+
+    with _as_user(user):
+        # After the merge the hidden entry must have been moved to track_a.
+        hidden = await mass.statistics.list_hidden_tracks()
+        assert len(hidden) == 1
+        assert hidden[0].item.item_id == str(track_a.item_id)
+
+        # track_a's plays must not count in statistics.
+        top = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert top == []
+
+
 async def test_hide_via_one_service_excludes_plays_from_another(
     mass: MusicAssistant,
 ) -> None:
