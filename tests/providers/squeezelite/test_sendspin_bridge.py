@@ -4774,6 +4774,22 @@ async def test_the_cover_of_the_bridge_goes_through_the_player_conversion(rig: _
     )
 
 
+async def test_a_track_without_album_artist_and_cover_hands_over_empty_text(rig: _Rig) -> None:
+    """A Jivelite screen fails on a null: what is not known goes out as an empty string."""
+    unknown: dict[str, Any] = {"album": None, "artist": None, "image_url": None}
+    empty = {"album": "", "artist": "", "image_url": ""}
+    rig.protocol.player.current_media = replace(_media("One"), **unknown)
+
+    await rig.start_stream()
+
+    assert rig.client.play_url.await_args.kwargs["metadata"] == _metadata("One") | empty
+    # and the same on a change while the stream plays
+    rig.protocol.player.current_media = replace(_media("Two"), **unknown)
+    rig.bridge.update_now_playing()
+    await _settle()
+    rig.client.update_metadata.assert_awaited_once_with(_metadata("Two") | empty)
+
+
 async def test_the_player_shows_the_format_of_the_stream_of_the_bridge(rig: _Rig) -> None:
     """Clients of the player show the format of the PCM stream the bridge plays on it."""
     await rig.start_hires()
