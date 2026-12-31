@@ -1,4 +1,4 @@
-"""Tests that the wall-clock time audiobooks and podcasts play is recorded as sessions."""
+"""Tests that the wall-clock time audiobooks, podcasts and radio play is recorded as sessions."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     PodcastEpisode,
     ProviderMapping,
+    Radio,
     Track,
 )
 from music_assistant_models.player_queue import PlayerQueue
@@ -47,7 +48,7 @@ def _episode(item_id: str) -> PodcastEpisode:
     )
 
 
-MEDIA_ITEMS: dict[str, Audiobook | PodcastEpisode | Track] = {
+MEDIA_ITEMS: dict[str, Audiobook | PodcastEpisode | Radio | Track] = {
     "book_1": Audiobook(
         item_id="book_1",
         provider=PROVIDER,
@@ -57,6 +58,12 @@ MEDIA_ITEMS: dict[str, Audiobook | PodcastEpisode | Track] = {
     ),
     "episode_1": _episode("episode_1"),
     "episode_2": _episode("episode_2"),
+    "radio_1": Radio(
+        item_id="radio_1",
+        provider=PROVIDER,
+        name="Radio",
+        provider_mappings=_mapping("radio_1"),
+    ),
     "track_1": Track(
         item_id="track_1",
         provider=PROVIDER,
@@ -215,7 +222,11 @@ def test_audiobook_playing_time_is_written_per_session(
 @pytest.mark.parametrize(
     ("episode_2_userid", "served_item_ids", "expected"),
     [
-        ("user_1", tuple(MEDIA_ITEMS), [("podcast_1", "podcast", "user_1", 0, 40)]),
+        (
+            "user_1",
+            tuple(MEDIA_ITEMS),
+            [("podcast_1", "podcast", "user_1", 0, 40), ("radio_1", "radio", "user_1", 100, 25)],
+        ),
         # the player names the second episode without having received its audio
         ("user_1", ("episode_1", "track_1"), [("podcast_1", "podcast", "user_1", 0, 20)]),
         (
@@ -224,11 +235,12 @@ def test_audiobook_playing_time_is_written_per_session(
             [
                 ("podcast_1", "podcast", "user_1", 0, 20),
                 ("podcast_1", "podcast", "user_2", 20, 20),
+                ("radio_1", "radio", "user_1", 100, 25),
             ],
         ),
     ],
 )
-def test_episodes_count_for_their_podcast_and_tracks_not_at_all(
+def test_episodes_count_for_their_podcast_radio_for_itself_and_tracks_not_at_all(
     episode_2_userid: str,
     served_item_ids: tuple[str, ...],
     expected: list[tuple[str, str, str, int, int]],
@@ -241,7 +253,8 @@ def test_episodes_count_for_their_podcast_and_tracks_not_at_all(
             (0, playing, "episode_1", True),
             (20, playing, "episode_2", True),
             (40, playing, "track_1", True),
-            (100, playing, "track_1", True),
+            (100, playing, "radio_1", True),
+            (125, playing, "track_1", True),
         ),
     )
 
