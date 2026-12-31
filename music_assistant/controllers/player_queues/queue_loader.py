@@ -9,6 +9,7 @@ it is mixed into the controller and reads/mutates the controller's `PlayerQueueD
 
 from __future__ import annotations
 
+import asyncio
 import random
 import time
 from contextlib import ExitStack, nullcontext, suppress
@@ -125,6 +126,10 @@ if TYPE_CHECKING:
     from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 
 
+class _MixedDynamicAlbumSources(InvalidDataError):
+    """A dynamic album source cannot be mixed with other queue sources."""
+
+
 class QueueLoaderMixin(_PlayerQueuesBase):
     """Load items into a queue: apply the enqueue option, resolve single items, refill the pool."""
 
@@ -179,6 +184,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         option: QueueOption | None,
         pin_first: bool = False,
         requested_shuffle: bool | None = None,
+        keep_remaining_on_play: bool = True,
     ) -> None:
         """
         Load queue items into the queue according to the given enqueue option.
@@ -191,6 +197,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         :param requested_shuffle: The shuffle the play command asked for, None if it asked for
             none. A play next batch is only shuffled on request; the other options follow the
             queue's shuffle setting.
+        :param keep_remaining_on_play: Keep upcoming items behind a new play batch.
         """
         queue = self._queue_data[queue_id].queue
         # A queue that played to its end is finished, so anything enqueued onto it starts a fresh
@@ -301,13 +308,23 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             # an idle/empty queue has no current item to insert after, so insert at and
             # start from the very first index instead of skipping past it
             play_at_index = 0 if queue.current_index is None else insert_at_index
+            if not keep_remaining_on_play:
+                play_at_index = max(play_at_index, self._first_unheld_index(queue_id))
+            queue_data = self._queue_data[queue_id]
+            if not keep_remaining_on_play and queue_data.next_item_id_preparing in {
+                item.queue_item_id for item in queue_data.items[play_at_index:]
+            }:
+                self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
             if pin_first:
-                await self._load_pinned_first(queue_id, queue_items, play_at_index)
+                await self._load_pinned_first(
+                    queue_id, queue_items, play_at_index, keep_remaining=keep_remaining_on_play
+                )
             else:
                 await self.load(
                     queue_id,
                     queue_items=queue_items,
                     insert_at_index=play_at_index,
+                    keep_remaining=keep_remaining_on_play,
                     shuffle=shuffle,
                 )
             next_index = min(play_at_index, len(self._queue_data[queue_id].items) - 1)
@@ -757,6 +774,15 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             if queue_data.userid
             else None
         )
+        if (
+            len(queue_data.source_items) == 1
+            and isinstance(source := queue_data.source_items[0], Playlist)
+            and source.is_dynamic
+        ):
+            with user_auth_context(playback_user_or_stand_in(playback_user)):
+                album_result = await self._append_dynamic_album(queue_id, source)
+            if album_result is not None:
+                return
         set_current_user(playback_user)
         # the refill runs as the owner, not as a user the scheduling call impersonated
         set_impersonated_user(None)
@@ -780,6 +806,84 @@ class QueueLoaderMixin(_PlayerQueuesBase):
             queue_items,
             insert_at_index=len(queue_data.items) + 1,
         )
+
+    async def _append_dynamic_album(self, queue_id: str, playlist: Playlist) -> bool | None:
+        """
+        Append one album selected by a queue's sole dynamic playlist.
+
+        Return None for a track-based playlist, False when no album was appended, and
+        True when a complete album was appended.
+
+        :param queue_id: The queue to refill.
+        :param playlist: The dynamic playlist supplying the album.
+        """
+        if (queue_data := self._queue_data.get(queue_id)) is None:
+            return False
+        item_ids = tuple(item.queue_item_id for item in queue_data.items)
+
+        def queue_unchanged() -> bool:
+            """Return whether the refill still targets the same queue contents and source."""
+            return (
+                self._queue_data.get(queue_id) is queue_data
+                and len(queue_data.source_items) == 1
+                and queue_data.source_items[0] is playlist
+                and tuple(item.queue_item_id for item in queue_data.items) == item_ids
+            )
+
+        lock = (
+            nullcontext()
+            if queue_data.album_start_task is not None
+            and queue_data.album_start_task is asyncio.current_task()
+            else queue_data.album_refill_lock
+        )
+        async with lock:
+            if not queue_unchanged():
+                return False
+            sources = queue_data.source_items
+            items = queue_data.items
+            resolved = await self._media_resolver.get_dynamic_album_items(
+                playlist, userid=queue_data.userid, queue_id=queue_id
+            )
+            if (
+                not queue_unchanged()
+                or queue_data.source_items is not sources
+                or queue_data.items is not items
+            ):
+                return False
+            if resolved is None:
+                return None
+            played = (
+                0 if queue_data.queue.current_index is None else queue_data.queue.current_index + 1
+            )
+            queued_albums = {
+                album.uri
+                for item in queue_data.items[played:]
+                if (album := played_from_album(item))
+            }
+            if any(
+                item.origin and item.origin.container and item.origin.container.uri in queued_albums
+                for item in resolved
+            ):
+                return False
+            queue_data.queue.shuffle_enabled = False
+            queue_data.queue.smart_shuffle_active = False
+            queue_items = [
+                build_queue_item(
+                    queue_id,
+                    cast("PlayableMediaItemType", item.item),
+                    userid=queue_data.userid,
+                    origin=item.origin,
+                )
+                for item in resolved
+                if item.item.available
+            ]
+            if not queue_items:
+                return False
+            queue_data.credited_albums.difference_update(
+                album.uri for item in queue_items if (album := played_from_album(item))
+            )
+            await self.load(queue_id, queue_items, insert_at_index=len(items) + 1, shuffle=False)
+            return True
 
     async def _fill_autoplay_tracks(self, queue_id: str) -> None:
         """
@@ -1092,6 +1196,8 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         keep_preceding_items = False
         shuffle_settled = False
         first_item_resolved = False
+        existing_album_feed: bool | None = None
+        fresh_album_source = False
         # reported to the caller when none of the requested items made it through
         last_item_error: MusicAssistantError | None = None
         # resolve all media items
@@ -1125,12 +1231,57 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                             QueueOption.NEXT,
                         )
 
-                    # the user picked this to play next, so it is inserted literally: a track on
-                    # any queue, and any finite item on a dynamic queue
+                    # The user picked this to play next, so it is inserted literally rather
+                    # than becoming a source.
                     plays_next = option == QueueOption.NEXT and (
                         media_item.media_type == MediaType.TRACK
                         or (already_dynamic and not is_dynamic_source(media_item))
                     )
+                    adding = option in (QueueOption.ADD, QueueOption.NEXT) and not plays_next
+                    existing = queue_data.source_items if adding else []
+                    new_is_album_feed = (
+                        bool(existing or source_items or len(media_list) > 1)
+                        and not plays_next
+                        and isinstance(media_item, Playlist)
+                        and media_item.is_dynamic
+                        and await self.mass.music.playlists.has_dynamic_album_feed(media_item)
+                    )
+                    if (
+                        new_is_album_feed
+                        and queue.ended
+                        and option == QueueOption.NEXT
+                        and len(media_list) == 1
+                    ):
+                        # The finished queue's sources will be replaced, not mixed into this feed.
+                        fresh_album_source = True
+                        already_dynamic = adding = False
+                        existing = []
+                    if adding and existing_album_feed is None:
+                        if (
+                            len(existing) == 1
+                            and isinstance(source := existing[0], Playlist)
+                            and source.is_dynamic
+                        ):
+                            owner = (
+                                playback_user
+                                if queue_data.userid == playback_userid
+                                else await resolve_playback_user(self.mass, queue_id)
+                            )
+                            with user_auth_context(playback_user_or_stand_in(owner)):
+                                existing_album_feed = (
+                                    await self.mass.music.playlists.has_dynamic_album_feed(source)
+                                )
+                        else:
+                            existing_album_feed = False
+                    if (
+                        new_is_album_feed and (existing or source_items or len(media_list) > 1)
+                    ) or (existing_album_feed and adding):
+                        raise _MixedDynamicAlbumSources(  # noqa: TRY301
+                            "A dynamic album playlist must be the queue's only source",
+                            translation_key="dynamic_album_source_plays_alone",
+                            translation_owner=self.translation_owner,
+                        )
+
                     # the pool builds the tracks of a source for the queue's owner, which an add
                     # onto someone else's queue leaves in place
                     if (
@@ -1180,7 +1331,9 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         # Forget the previous queue's enqueued items when a new queue is requested: it
                         # is the option that says whether this is a new queue or an addition to the
                         # current one.
-                        reset_enqueued = option not in (QueueOption.ADD, QueueOption.NEXT)
+                        reset_enqueued = (
+                            option not in (QueueOption.ADD, QueueOption.NEXT) or fresh_album_source
+                        )
 
                     # Save requested media item to play on the queue so we can use it as a seed
                     # for Autoplay's music refill (the podcast/audiobook continuations resolve
@@ -1308,7 +1461,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                         if plays_next:
                             play_next_items += resolved_items
 
-                except ProviderStreamLimitError:
+                except ProviderStreamLimitError, _MixedDynamicAlbumSources:
                     # the item is playable, its source is busy: the play is refused as a whole
                     raise
                 except MusicAssistantError as err:
@@ -1328,7 +1481,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # captured before the reassignment below replaces the local with the stored list
         added_sources = source_items
         # overwrite or append the queue's source items
-        replace_sources = option not in (QueueOption.ADD, QueueOption.NEXT)
+        replace_sources = option not in (QueueOption.ADD, QueueOption.NEXT) or fresh_album_source
         if replace_sources:
             # the used-up sources go with the sources they were mixed with
             queue_data.retired_source_items = []
@@ -1547,6 +1700,31 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         """
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
+        if (
+            len(queue_data.source_items) == 1
+            and isinstance(source := queue_data.source_items[0], Playlist)
+            and source.is_dynamic
+        ):
+            async with queue_data.album_refill_lock:
+                queue_data.album_start_task = asyncio.current_task()
+                try:
+                    album_items = await self._media_resolver.get_dynamic_album_items(
+                        source, userid=queue_data.userid, queue_id=queue_id
+                    )
+                    if (
+                        self._queue_data.get(queue_id) is not queue_data
+                        or len(queue_data.source_items) != 1
+                        or queue_data.source_items[0] is not source
+                    ):
+                        return
+                    if album_items is not None:
+                        queue.shuffle_enabled = False
+                        queue.repeat_mode = RepeatMode.OFF
+                        queue.smart_shuffle_active = False
+                        await self._enter_dynamic_album_mode(queue_id, option, source, album_items)
+                        return
+                finally:
+                    queue_data.album_start_task = None
         # a dynamic queue is an always-on smart mix; reflect that in the (now locked) shuffle
         # and repeat states
         queue.shuffle_enabled = True
@@ -1650,6 +1828,51 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the rebuild published its items while the queue was still transitioning, so the player
         # was not told about the upcoming track it replaced
         self.update_next_item_on_player(queue_id)
+
+    async def _enter_dynamic_album_mode(
+        self,
+        queue_id: str,
+        option: QueueOption | None,
+        playlist: Playlist,
+        resolved: list[ResolvedItem],
+    ) -> None:
+        """Start the first album selected by a dynamic playlist."""
+        queue_data = self._queue_data[queue_id]
+        if (
+            self._queue_data.get(queue_id) is not queue_data
+            or len(queue_data.source_items) != 1
+            or queue_data.source_items[0] is not playlist
+        ):
+            return
+        if not resolved:
+            raise MediaNotFoundError("No playable items found", translation_key="no_playable_items")
+        items = [
+            build_queue_item(
+                queue_id,
+                cast("PlayableMediaItemType", item.item),
+                userid=queue_data.userid,
+                origin=item.origin,
+            )
+            for item in resolved
+            if item.item.available
+        ]
+        if not items:
+            raise MediaNotFoundError("No playable items found", translation_key="no_playable_items")
+        queue_data.credited_albums.difference_update(
+            album.uri for item in items if (album := played_from_album(item))
+        )
+        if queue_data.queue.ended and option in (QueueOption.PLAY, QueueOption.REPLACE_NEXT):
+            option = QueueOption.REPLACE
+        elif queue_data.queue.ended and option == QueueOption.NEXT:
+            self._clear(queue_id, skip_stop=True)
+            self._reset_enqueued_media_items(queue_data)
+            queue_data.enqueued_media_items.append(playlist)
+            self.store_sources(queue_data.queue, [playlist])
+            queue_data.queue.is_dynamic = True
+            queue_data.queue.smart_shuffle_active = False
+        await self._enqueue_with_option(
+            queue_id, items, option or QueueOption.REPLACE, keep_remaining_on_play=False
+        )
 
     async def _fill_rebuilt_pool(
         self, queue_id: str, preceding_items: list[QueueItem], start_playing: bool

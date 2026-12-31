@@ -14,13 +14,14 @@ order is verified end-to-end.
 
 from __future__ import annotations
 
+import asyncio
 from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from music_assistant_models.enums import ArtistType, MediaType, PlayerType, QueueOption
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -35,15 +36,18 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.player_queue import PlayerQueue
-from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.controllers.music.media.playlists import PlaylistController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
     ArtistOrder,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.provider_access import playback_user_or_stand_in
 from tests.common import bare_queue_controller
 
 # the album the user starts, in its own track order
@@ -190,6 +194,8 @@ def _controller(**queue_kwargs: Any) -> Any:
         side_effect=lambda _queue, items, **_kw: list(items)[::-1]
     )
     ctrl._media_resolver = Mock()
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(return_value=None)
+    ctrl.mass.music.playlists.has_dynamic_album_feed = AsyncMock(return_value=False)
     # a library artist, so the stubbed selection applies
     ctrl._media_resolver._resolve_library_artist = AsyncMock(
         return_value=Artist(
@@ -539,6 +545,301 @@ async def test_explicit_no_shuffle_wins_over_the_queue_shuffle(option: QueueOpti
 
     assert _queue(ctrl).shuffle_enabled is False
     assert _played_order(ctrl) == ALBUM_TRACKS
+
+
+async def test_dynamic_playlist_starts_tracks_when_album_detection_fails() -> None:
+    """A missing album probe still starts a normal dynamic track pool."""
+    ctrl = _controller()
+    playlists = PlaylistController.__new__(PlaylistController)
+    playlists.logger = ctrl.logger
+    playlists._dynamic_album_provider = AsyncMock(side_effect=MediaNotFoundError("missing"))  # type: ignore[method-assign]
+    ctrl.mass.music.playlists.dynamic_album = playlists.dynamic_album
+    resolver = MediaResolver.__new__(MediaResolver)
+    resolver.mass = ctrl.mass
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        side_effect=resolver.get_dynamic_album_items
+    )
+
+    await ctrl.play_media("q1", _dynamic_playlist(), QueueOption.REPLACE)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert ctrl._queue_data["q1"].transitioning is False
+    ctrl._managed_pool.fill.assert_awaited_once()
+    ctrl.play_index.assert_awaited_once()
+
+
+async def test_dynamic_album_source_starts_first_album_in_order() -> None:
+    """A dynamic album source starts its selected album without track shuffle."""
+    ctrl = _controller(shuffle_enabled=True)
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, QueueOption.REPLACE)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).shuffle_enabled is False
+    assert _queue(ctrl).smart_shuffle_active is False
+    assert all(
+        item.origin and item.origin.container == ItemMapping.from_item(album)
+        for item in ctrl._queue_data["q1"].items
+    )
+    ctrl._managed_pool.fill.assert_not_awaited()
+
+
+@pytest.mark.parametrize("requested_index", [None, 1])
+async def test_dynamic_album_play_replaces_old_upcoming_items(requested_index: int | None) -> None:
+    """Starting an album feed removes the old upcoming tail but keeps queue history."""
+    ctrl = _controller()
+    _load_dynamic_pool(ctrl)
+    if requested_index is not None:
+        ctrl._queue_data["q1"].session_id = "session"
+        requested = ctrl._queue_data["q1"].items[requested_index]
+        ctrl.mass.streams.requested_item_ids.return_value = {requested.queue_item_id}
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, QueueOption.PLAY)
+
+    kept = 1 if requested_index is None else requested_index + 1
+    assert _played_order(ctrl) == [*POOL_TRACKS[:kept], *ALBUM_TRACKS]
+    ctrl.play_index.assert_awaited_once_with("q1", kept)
+
+
+async def test_album_start_and_pending_refill_do_not_select_two_albums() -> None:
+    """A pending refill cannot consume an album while the first one is loading."""
+    ctrl = _controller()
+    playlist = _dynamic_playlist()
+    album = _album()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def select(*_args: object, **_kwargs: object) -> list[ResolvedItem]:
+        started.set()
+        await release.wait()
+        return [
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(side_effect=select)
+    play = asyncio.create_task(ctrl.play_media("q1", playlist, QueueOption.REPLACE))
+    await started.wait()
+    refill = asyncio.create_task(ctrl._append_dynamic_album("q1", playlist))
+    await asyncio.sleep(0)
+    release.set()
+
+    await play
+    assert await refill is False
+    ctrl._media_resolver.get_dynamic_album_items.assert_awaited_once()
+    assert _played_order(ctrl) == ALBUM_TRACKS
+
+
+async def test_album_start_can_refill_when_first_album_cannot_play() -> None:
+    """Playback recovery can refill without waiting on its own album-start lock."""
+    ctrl = _controller()
+    playlist = _dynamic_playlist()
+    first = _album()
+    second = Album(item_id="other", provider="test", name="Other", provider_mappings=set())
+    selected_as = []
+    selections = iter(
+        [
+            [
+                ResolvedItem(
+                    _track("first"), QueueItemOrigin(container=ItemMapping.from_item(first))
+                )
+            ],
+            [
+                ResolvedItem(
+                    _track("second"), QueueItemOrigin(container=ItemMapping.from_item(second))
+                )
+            ],
+        ]
+    )
+
+    async def select(*_args: object, **_kwargs: object) -> list[ResolvedItem]:
+        selected_as.append(get_current_user())
+        return next(selections)
+
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(side_effect=select)
+
+    async def recover(queue_id: str, _index: int) -> None:
+        await ctrl._fill_dynamic_tracks(queue_id)
+
+    ctrl._start_queue = AsyncMock(side_effect=recover)
+
+    await asyncio.wait_for(ctrl.play_media("q1", playlist, QueueOption.REPLACE), 1)
+
+    assert _played_order(ctrl) == ["first", "second"]
+    assert ctrl._media_resolver.get_dynamic_album_items.await_count == 2
+    assert selected_as == [playback_user_or_stand_in(None)] * 2
+
+
+@pytest.mark.parametrize("option", [QueueOption.PLAY, QueueOption.REPLACE_NEXT])
+async def test_dynamic_album_start_after_queue_end_keeps_source(option: QueueOption) -> None:
+    """Starting an album feed on an ended queue keeps the source for later refills."""
+    ctrl = _controller(ended=True, current_index=0)
+    _load_dynamic_pool(ctrl)
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, option)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert _queue(ctrl).ended is False
+    assert _queue(ctrl).is_dynamic is True
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+    ctrl.play_index.assert_awaited_once_with("q1", 0)
+
+
+@pytest.mark.parametrize("old_source", ["none", "finite", "dynamic"])
+async def test_dynamic_album_play_next_after_queue_end_stages_feed(old_source: str) -> None:
+    """Play Next stages a new album feed on an ended queue without starting playback."""
+    ctrl = _controller(ended=True, current_index=0, is_dynamic=old_source == "dynamic")
+    _load_dynamic_pool(ctrl)
+    if old_source == "finite":
+        ctrl._queue_data["q1"].source_items = [_album()]
+    elif old_source == "dynamic":
+        previous = _dynamic_playlist()
+        previous.item_id = "previous"
+        ctrl._queue_data["q1"].source_items = [previous]
+    ctrl._queue_data["q1"].enqueued_media_items = [_track("old")]
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+
+    await ctrl.play_media("q1", playlist, QueueOption.NEXT)
+
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert _queue(ctrl).ended is False
+    assert _queue(ctrl).is_dynamic is True
+    assert _queue(ctrl).current_index == 0
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+    assert ctrl._queue_data["q1"].enqueued_media_items == [playlist]
+    ctrl.play_index.assert_not_awaited()
+
+    next_album = Album(item_id="next", provider="test", name="Next", provider_mappings=set())
+    ctrl._media_resolver.get_dynamic_album_items.return_value = [
+        ResolvedItem(_track("next"), QueueItemOrigin(container=ItemMapping.from_item(next_album)))
+    ]
+    await ctrl._fill_dynamic_tracks("q1")
+
+    assert _played_order(ctrl) == [*ALBUM_TRACKS, "next"]
+    ctrl.play_index.assert_not_awaited()
+
+
+async def test_dynamic_album_source_rejects_another_source() -> None:
+    """Adding a source cannot convert the album queue into a track mix."""
+    ctrl = _controller()
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+    await ctrl.play_media("q1", playlist, QueueOption.REPLACE)
+    before = _played_order(ctrl)
+
+    with pytest.raises(InvalidDataError, match="only source") as err:
+        await ctrl.play_media("q1", _album(), QueueOption.ADD)
+
+    assert err.value.translation_key == "dynamic_album_source_plays_alone"
+    assert err.value.translation_owner == ctrl.translation_owner
+    assert _played_order(ctrl) == before
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+
+
+async def test_album_source_check_failure_does_not_allow_a_later_addition() -> None:
+    """A failed source check cannot be cached as permission to mix sources."""
+    ctrl = _controller()
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+    await ctrl.play_media("q1", playlist, QueueOption.REPLACE)
+    ctrl.mass.music.playlists.has_dynamic_album_feed.side_effect = [
+        MediaNotFoundError("source lookup failed"),
+        True,
+    ]
+
+    with pytest.raises(InvalidDataError, match="only source"):
+        await ctrl.play_media("q1", [_track("first"), _track("second")], QueueOption.ADD)
+
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+    assert _played_order(ctrl) == ALBUM_TRACKS
+    assert ctrl.mass.music.playlists.has_dynamic_album_feed.await_count == 2
+
+
+@pytest.mark.parametrize("item", [_track("next"), _album()])
+async def test_dynamic_album_source_allows_play_next(item: Track | Album) -> None:
+    """A one-off play-next item does not replace or mix the album feed."""
+    ctrl = _controller()
+    playlist = _dynamic_playlist()
+    album = _album()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    ctrl._media_resolver.get_dynamic_album_items = AsyncMock(
+        return_value=[
+            ResolvedItem(_track(item_id), QueueItemOrigin(container=ItemMapping.from_item(album)))
+            for item_id in ALBUM_TRACKS
+        ]
+    )
+    await ctrl.play_media("q1", playlist, QueueOption.REPLACE)
+    ctrl._media_resolver._resolve_media_items = AsyncMock(
+        return_value=[ResolvedItem(_track("next"))]
+    )
+    ctrl.mass.music.playlists.has_dynamic_album_feed.reset_mock()
+
+    await ctrl.play_media("q1", item, QueueOption.NEXT)
+
+    assert _played_order(ctrl) == [ALBUM_TRACKS[0], "next", *ALBUM_TRACKS[1:]]
+    assert ctrl._queue_data["q1"].source_items == [playlist]
+    assert _queue(ctrl).shuffle_enabled is False
+    ctrl.mass.music.playlists.has_dynamic_album_feed.assert_not_awaited()
+
+
+async def test_dynamic_album_source_cannot_be_added_to_an_existing_queue() -> None:
+    """A dynamic album source is not mixed into existing queue sources."""
+    ctrl = _controller()
+    ctrl.mass.music.playlists.has_dynamic_album_feed.return_value = True
+    await ctrl.play_media("q1", _album(), QueueOption.REPLACE)
+    before = _played_order(ctrl)
+
+    with pytest.raises(InvalidDataError, match="only source"):
+        await ctrl.play_media("q1", _dynamic_playlist(), QueueOption.ADD)
+
+    assert _played_order(ctrl) == before
 
 
 async def test_dynamic_source_overrides_an_explicit_play_in_order() -> None:
