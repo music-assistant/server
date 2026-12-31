@@ -98,6 +98,8 @@ controllers/streams/
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
+  analysis_link.py     - AnalysisLink: the encrypted link between the server and an analysis worker, with both of its ends
+  analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of a session on one
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants: buffer sizes, the pacing of streams to players (`PacingProfile`, head starts, `output_pacing_args`), timeouts and config keys
@@ -657,6 +659,39 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 - **Live source**: it is shown on the source's session (`AudioSourceSessions.show_analysis_metadata()`) while the owning plugin has reported nothing itself (`AudioSourceSession.stream_metadata_reported`), and only for the stream the analysis follows. It is withdrawn when the session ends or the reporting provider leaves it.
 - **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork, the ICY title Music Assistant relays and the lookup of the currently playing track (such as for the favorite button) all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
+
+### Analysis Workers
+
+A provider that takes the analysis audio can run a session on an analysis worker: another machine that is paired with this server and opens links to it. The server keeps the rest of the session: it decides what is analysed, makes the analysis audio, stores the result and records a failure. Loudness and AcoustID always run on the server.
+
+- `analysis_link.py` is the link, with both of its ends: `AnalysisLink.accept()` for the server and `AnalysisLink.connect()` for a worker.
+- `analysis_workers.py` holds the paired workers and their open links (`AnalysisWorkerPool`, on the analysis controller as `worker_pool`) and the server end of a session on a link (`WorkerConnection`).
+- `AudioAnalysisProvider` chooses between a worker and the server when a session starts, for every provider alike.
+
+**The link.** A worker opens a WebSocket to `LINK_PATH` on the web port of the server. The route asks for no sign-in: a worker has no user, and proves that it holds the key it was paired with. It sends its id in clear and starts a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) with that key as the pre-shared key. An id that is not paired and a wrong key fail the handshake the same way, and the server closes the WebSocket (`CLOSE_NOT_PAIRED`). Nothing else is read before the handshake is done, and every message after it is encrypted. A Noise message holds at most 65,535 bytes and a second of analysis audio is up to 192,000, so a message is split over as many WebSocket frames as it needs and joined at the other end.
+
+**A session.** A link carries one session and is not used again, so a worker keeps as many links open as it runs sessions at once.
+
+| Message | From | Holds |
+|---|---|---|
+| hello | worker | The protocol number (`LINK_PROTOCOL`) and the `analysis_version` of every provider it runs |
+| start | server | The provider domain, the sample rate, the duration and the provider's `analysis_settings` |
+| audio | server | A chunk of analysis audio |
+| end | server | Nothing: the audio is complete |
+| result or error | worker | The analysis, or the reason it failed and when a retry is allowed |
+
+A hello with another protocol number is refused with a reason the worker can show (`CLOSE_UNSUPPORTED_PROTOCOL`). After its hello a link waits in the pool. `AudioAnalysisProvider.start_analysis()` takes an idle link of a worker that runs the provider at the `analysis_version` of the server. A result of another version would be stored under the wrong one, so such a worker is not used for that provider; its links stay in the pool, where `connections_of()` shows what it runs. Without a matching idle link the session runs on the server. A session stays where it started.
+
+A session on a worker sends each chunk of analysis audio where a local one calls `process_pcm_chunk()`, and `finalize()` waits for the answer of the worker where a local one calls `_finalize()`. The same code stores the result, or records the error with its reason and retry time, as for a local session. A send returns once the worker has room for the audio, so a slow worker slows down its own session only and a stuck one runs into `CHUNK_HANG_GUARD_SECONDS`. Closing the link is what cancels a session: a session that is cancelled or aborted and a provider that unloads close it. A link that is lost ends its session without a result and without a failure, so the track is analysed on a later play or scan. Both ends ping (`LINK_HEARTBEAT_SECONDS`), so the links of a worker that is gone are dropped within a minute. An end answers a ping only while it reads its link, so a worker keeps reading while it computes.
+
+**What a worker gets.** These limits follow from the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) and must stay:
+
+- Only analysis audio leaves the server: mono and never above 48 kHz. Never the PCM a player gets.
+- Nothing that names the track: no item id, name, artist, uri, provider or address. The start message is all a worker is told.
+- The server pushes. A worker cannot ask for anything: the one message it sends after its hello is the answer of its session, and a message from an idle worker ends its link.
+- Only a paired worker gets audio, and only after the handshake.
+
+**Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM

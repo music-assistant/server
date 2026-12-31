@@ -43,6 +43,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
     AnalysisSpeed,
 )
+from music_assistant.controllers.streams.analysis_workers import AnalysisWorkerPool
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
     decode_extra_data,
@@ -488,9 +489,13 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
+        # The paired analysis workers: a provider that takes the analysis audio runs a
+        # session on a free link of one instead of on this server.
+        self.worker_pool = AnalysisWorkerPool(self.mass)
 
     def setup(self) -> None:
-        """Register the nightly background scan task."""
+        """Register the nightly background scan task and open the route of analysis workers."""
+        self.worker_pool.setup()
         utc_hour, utc_minute = local_clock_time_to_utc(0, 0)
         self.mass.tasks.register_scheduled_task(
             task_id=BACKGROUND_SCAN_TASK_ID,
@@ -504,6 +509,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     async def close(self) -> None:
         """Drain in-flight sessions and chunk workers on shutdown."""
         try:
+            self.worker_pool.close()
             tasks = list(self._workers.values())
             self._workers.clear()
             if self._idle_unload_task is not None:
