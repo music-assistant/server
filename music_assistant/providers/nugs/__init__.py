@@ -131,6 +131,7 @@ class NugsProvider(MusicProvider):
         for cached in (self._get_subscription_info, self._get_user_id):
             await self.mass.cache.delete(cached.__name__, provider=self.instance_id)
         await self.login()
+        self._get_accessible_plan(await self._get_subscription_info())
 
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5
@@ -836,17 +837,15 @@ class NugsProvider(MusicProvider):
         :param item_id: The nugs.net track id.
         """
         subscription_info = await self._get_subscription_info()
-        # trial and promo accounts have no regular plan: their plan sits on the promo object
-        plan = subscription_info.get("plan") or (subscription_info.get("promo") or {}).get("plan")
-        if not plan:
-            msg = "No active nugs.net subscription found for this account"
-            raise AudioError(msg)
-        dt_start = datetime.strptime(subscription_info["startedAt"], "%m/%d/%Y %H:%M:%S").replace(
-            tzinfo=UTC
-        )
-        dt_end = datetime.strptime(subscription_info["endsAt"], "%m/%d/%Y %H:%M:%S").replace(
-            tzinfo=UTC
-        )
+        try:
+            plan = self._get_accessible_plan(subscription_info)
+        except LoginFailed as err:
+            self.unload_with_error(err)
+            raise AudioError(
+                str(err),
+                translation_key=err.translation_key,
+                translation_owner=err.translation_owner,
+            ) from err
         params: dict[str, Any] = {
             "app": 1,
             "HLS": 1,
@@ -854,8 +853,8 @@ class NugsProvider(MusicProvider):
             "method": "subPlayer",
             "trackId": item_id,
             "subCostplanIDAccessList": plan["id"],
-            "startDateStamp": int(dt_start.timestamp()),
-            "endDateStamp": int(dt_end.timestamp()),
+            "startDateStamp": self._subscription_timestamp(subscription_info.get("startedAt")),
+            "endDateStamp": self._subscription_timestamp(subscription_info.get("endsAt")),
             "nn_userID": await self._get_user_id(),
             "subscriptionID": subscription_info["legacySubscriptionId"],
         }
@@ -871,6 +870,34 @@ class NugsProvider(MusicProvider):
         ):
             return stream_url
         raise MediaNotFoundError(f"No stream found for song {item_id}.")
+
+    def _get_accessible_plan(self, subscription_info: dict[str, Any]) -> dict[str, Any]:
+        """
+        Return the regular or promotional plan of a subscription with streaming access.
+
+        :param subscription_info: The subscription details of the nugs.net account.
+        :raises LoginFailed: When the subscription gives no streaming access.
+        """
+        # trial and promo accounts have no regular plan: their plan sits on the promo object
+        plan: dict[str, Any] | None = subscription_info.get("plan") or (
+            subscription_info.get("promo") or {}
+        ).get("plan")
+        # a lapsed subscription can still hold a plan
+        if not plan or not subscription_info.get("isContentAccessible", True):
+            raise LoginFailed(
+                "This account doesn't have streaming access. Check your subscription at nugs.net.",
+                translation_key="subscription_required",
+                translation_owner=self.translation_owner,
+            )
+        return plan
+
+    @staticmethod
+    def _subscription_timestamp(value: str | None) -> int:
+        """Return the UTC timestamp or zero for absent dates, matching the Nugs web player."""
+        if not value:
+            return 0
+        date = datetime.strptime(value, "%m/%d/%Y %H:%M:%S").replace(tzinfo=UTC)
+        return int(date.timestamp())
 
     def _get_quality(self, plan: dict[str, Any]) -> str:
         """

@@ -111,7 +111,12 @@ from .helpers.auth_middleware import (
     set_impersonated_user,
 )
 from .helpers.auth_providers import AuthResult, BuiltinLoginProvider, get_ha_user_role
-from .helpers.login_flow import AuthTransport, LoginFlowError, RedirectTarget
+from .helpers.login_flow import (
+    AuthTransport,
+    LoginFlowError,
+    RedirectTarget,
+    is_valid_code_challenge,
+)
 from .provider_pages import PROVIDER_PAGE_ROUTE, ProviderPageManager
 from .remote_access import RESERVED_CHANNEL_LABELS, RemoteAccessManager
 from .sendspin_proxy import SendspinProxyHandler
@@ -1340,7 +1345,7 @@ class WebserverController(CoreController):
         :param back_label: The text of the button.
         :param root: The relative path from the page to the root of the server.
         """
-        page = await _render_template(
+        page = await render_template(
             "error.html",
             {
                 "{TITLE}": html.escape(title),
@@ -1384,11 +1389,12 @@ class WebserverController(CoreController):
         """Handle request for login page (external client OAuth callback scenario)."""
         if not self.auth.has_users:
             # not yet onboarded (no first admin user exists), redirect to setup with the
-            # client's hand-back, re-encoded so a return url with a query of its own survives
+            # client's hand-back, re-encoded so a return url with a query of its own survives;
+            # the setup hands back a token, so not for a client that expects a one-time code
             hand_back = {
                 key: value
                 for key in ("return_url", "device_name")
-                if (value := request.query.get(key))
+                if (value := request.query.get(key)) and not request.query.get("code_challenge")
             }
             setup_url = str(URL("/setup").with_query(hand_back))
             return web.Response(status=302, headers={"Location": setup_url})
@@ -1404,7 +1410,7 @@ class WebserverController(CoreController):
         if category == "external":
             # Continue has no address of its own, the page signs in when it is clicked
             consent_card = await self._render_consent_card(return_url, None, "#")
-        page = await _render_template("login.html", {"{CONSENT_CARD}": consent_card})
+        page = await render_template("login.html", {"{CONSENT_CARD}": consent_card})
         return web.Response(
             text=page,
             content_type="text/html",
@@ -1417,6 +1423,8 @@ class WebserverController(CoreController):
 
         A login with a return_url that is valid but not trusted is answered with
         confirm_return_url and no token, until the request holds return_url_confirmed.
+        With a code_challenge the return_url gets a one-time code (auth/exchange) and no token
+        is made.
         """
         # Block until onboarding is complete
         if not self.auth.has_users:
@@ -1452,6 +1460,19 @@ class WebserverController(CoreController):
             provider_id = body.get("provider_id", "builtin")  # Default to built-in provider
             credentials = body.get("credentials", {})
             return_url = body.get("return_url")  # Optional return URL for redirect after login
+            code_challenge = body.get("code_challenge")
+            if error := _get_code_challenge_error(
+                code_challenge, body.get("code_challenge_method"), return_url
+            ):
+                return web.json_response(
+                    {"success": False, "error": error},
+                    status=400,
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "POST, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                    },
+                )
 
             # Authenticate with provider
             auth_result = await self.auth.authenticate_with_credentials(provider_id, credentials)
@@ -1486,6 +1507,24 @@ class WebserverController(CoreController):
                         },
                     )
 
+                if code_challenge:
+                    state, code = self.auth.issue_sign_in_code(
+                        provider_id, auth_result.user, return_url, code_challenge
+                    )
+                    return web.json_response(
+                        {
+                            "success": True,
+                            "redirect_to": build_code_redirect_url(
+                                return_url, code, {"state": state}
+                            ),
+                        },
+                        headers={
+                            "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Allow-Methods": "POST, OPTIONS",
+                            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                        },
+                    )
+
             # Create token for user
             device_name = body.get(
                 "device_name", f"{request.headers.get('User-Agent', 'Unknown')[:50]}"
@@ -1512,6 +1551,16 @@ class WebserverController(CoreController):
             # Add CORS headers to allow login from any origin
             return web.json_response(
                 response_data,
+                headers={
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "POST, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                },
+            )
+        except RateLimited as err:
+            return web.json_response(
+                {"success": False, "error": str(err)},
+                status=429,
                 headers={
                     "Access-Control-Allow-Origin": "*",
                     "Access-Control-Allow-Methods": "POST, OPTIONS",
@@ -1589,13 +1638,23 @@ class WebserverController(CoreController):
                 if not is_valid:
                     return web.Response(status=400, text="Invalid return_url")
 
+            code_challenge = request.query.get("code_challenge")
+            if error := _get_code_challenge_error(
+                code_challenge, request.query.get("code_challenge_method"), return_url
+            ):
+                return web.Response(status=400, text=error)
+
             transport = (
                 AuthTransport.INGRESS
                 if is_request_from_ingress_proxy(request)
                 else AuthTransport.DIRECT
             )
             started = await self.auth.get_authorization_url(
-                provider_id, return_url, transport=transport, from_sign_in_page=True
+                provider_id,
+                return_url,
+                transport=transport,
+                code_challenge=code_challenge,
+                from_sign_in_page=True,
             )
             if not started:
                 return web.Response(
@@ -1695,7 +1754,7 @@ class WebserverController(CoreController):
             return await self._render_sign_in_error_page(SIGN_IN_EXPIRED_MESSAGE)
         origin = str(URL(pending.redirect_uri).origin())
         nonce = secrets.token_urlsafe(16)
-        page = await _render_template(
+        page = await render_template(
             "passkey_sign_in.html",
             {
                 "{PAGE_URL}": html.escape(
@@ -1765,7 +1824,7 @@ class WebserverController(CoreController):
                 )
         final_redirect_url = build_code_redirect_url(final_redirect_url, token)
 
-        success_html = await _render_template(
+        success_html = await render_template(
             "oauth_callback.html",
             {
                 "{CONSENT_CARD}": consent_card,
@@ -1809,7 +1868,7 @@ class WebserverController(CoreController):
         consent_card = await self._render_consent_card(
             return_url, state, redirect_url, is_link=is_link
         )
-        page = await _render_template("sign_in_consent.html", {"{CONSENT_CARD}": consent_card})
+        page = await render_template("sign_in_consent.html", {"{CONSENT_CARD}": consent_card})
         return web.Response(text=page, content_type="text/html", headers=SIGN_IN_CONSENT_HEADERS)
 
     async def _render_consent_card(
@@ -1831,7 +1890,7 @@ class WebserverController(CoreController):
             cancel_query["state"] = state
         cancel_url = build_query_redirect_url(return_url, cancel_query)
         address = str(URL(return_url).origin())
-        return await _render_template(
+        return await render_template(
             "sign_in_consent_card.html",
             {
                 **SIGN_IN_CONSENT_TEXTS["link" if is_link else "login"],
@@ -1860,7 +1919,7 @@ class WebserverController(CoreController):
         )
         if not is_valid:
             return await self._render_sign_in_error_page(reason)
-        if result.from_sign_in_page:
+        if result.from_sign_in_page and not result.uses_one_time_code:
             # its return_url is the callback of a client, which only a sign-in leads to
             sign_in_page = str(URL("/login").with_query(return_url=result.return_url))
             return await self._render_sign_in_error_page(
@@ -2112,6 +2171,20 @@ class WebserverController(CoreController):
             self.mass.create_task(forwarded.forwarded_ws.close())
 
 
+async def render_template(name: str, values: dict[str, str]) -> str:
+    """
+    Return a HTML template of the server with its placeholders filled in.
+
+    :param name: The file name of the template.
+    :param values: The text of each placeholder, already escaped for the place it has.
+    """
+    async with aiofiles.open(str(RESOURCES_DIR.joinpath(name))) as f:
+        template = await f.read()
+    # in one pass, so that a placeholder inside a value stays as it is
+    pattern = "|".join(re.escape(placeholder) for placeholder in values)
+    return re.sub(pattern, lambda match: values[match.group()], template)
+
+
 def _error_status(error: MusicAssistantError) -> int:
     """
     Return the HTTP status that answers a command that raised the given error.
@@ -2140,18 +2213,22 @@ def _error_status(error: MusicAssistantError) -> int:
     return 400
 
 
-async def _render_template(name: str, values: dict[str, str]) -> str:
+def _get_code_challenge_error(
+    code_challenge: Any, code_challenge_method: Any, return_url: str | None
+) -> str | None:
     """
-    Return a HTML template of the server with its placeholders filled in.
+    Return why a sign-in can not be started with what the client sent for a one-time code.
 
-    :param name: The file name of the template.
-    :param values: The text of each placeholder, already escaped for the place it has.
+    :param code_challenge: The PKCE code challenge the client sent, if any.
+    :param code_challenge_method: The method of the code challenge the client sent, if any.
+    :param return_url: The URL the client returns to after signing in, if any.
+    :return: The reason in English, None when the sign-in can start.
     """
-    async with aiofiles.open(str(RESOURCES_DIR.joinpath(name))) as f:
-        template = await f.read()
-    # in one pass, so that a placeholder inside a value stays as it is
-    pattern = "|".join(re.escape(placeholder) for placeholder in values)
-    return re.sub(pattern, lambda match: values[match.group()], template)
+    if not code_challenge and not code_challenge_method:
+        return None
+    if not is_valid_code_challenge(code_challenge, code_challenge_method):
+        return "Invalid code_challenge"
+    return None if return_url else "code_challenge requires a return_url"
 
 
 def _serialize_script_value(value: str) -> str:

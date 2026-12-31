@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import (
@@ -29,7 +29,11 @@ from music_assistant.constants import (
     PlaybackMethod,
 )
 from music_assistant.controllers.streams.audio import StreamsAudio
-from music_assistant.controllers.streams.audio_analysis import LOUDNESS_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.audio_analysis import (
+    LOUDNESS_ANALYSIS_DOMAIN,
+    RelatedLoudness,
+    RelatedLoudnessBasis,
+)
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.helpers.audio import fold_pcm_to_stereo
 from music_assistant.helpers.ffmpeg import FlowLayout, get_stereo_mix_offset
@@ -661,6 +665,31 @@ async def test_an_album_track_plays_at_the_loudness_of_the_provider(
     audio = await fetch_stream(mass, "single", item, wide_player, 6)
 
     assert _front_gain(*audio) == pytest.approx(TARGET_LOUDNESS + 2.0, abs=0.1)
+
+
+@pytest.mark.parametrize(("stream_channels", "gain"), [(6, 0.0), (2, -OFFSET_5_1)])
+async def test_a_quiet_album_plays_at_the_level_of_its_layout_on_an_estimate(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stream_channels: int,
+    gain: float,
+) -> None:
+    """A 5.1 track of an album without a loudness plays as mastered, in 5.1 and in stereo."""
+    _play_in(mass, wide_player, stream_channels)
+    monkeypatch.setattr(
+        mass.streams.audio_analysis,
+        "get_related_loudness",
+        AsyncMock(return_value=RelatedLoudness(-29.2, RelatedLoudnessBasis.ALBUM, 1)),
+    )
+    item = await _load(mass, wide_player, tmp_path, 6, album=True)
+    assert item.streamdetails is not None
+
+    audio = await fetch_stream(mass, "single", item, wide_player, stream_channels)
+
+    assert item.streamdetails.volume_normalization_gain_correct == gain
+    assert _front_gain(*audio) == pytest.approx(0.0, abs=0.1)
 
 
 @pytest.mark.parametrize("stream_channels", [6, 2])

@@ -1,4 +1,4 @@
-"""Tests for the _decode_resample_extract helper and its asyncio.to_thread offload (T2.3)."""
+"""Tests for the _resample_extract helper and its asyncio.to_thread offload (T2.3)."""
 
 from __future__ import annotations
 
@@ -46,11 +46,11 @@ def _make_provider() -> SonicAnalysisProvider:
 
 
 def _make_audio_format(sample_rate: int = 22050) -> AudioFormat:
-    """Return a 16-bit mono PCM AudioFormat at the given sample rate."""
+    """Return the mono float AudioFormat the provider gets at the given sample rate."""
     return AudioFormat(
-        content_type=ContentType.PCM_S16LE,
+        content_type=ContentType.PCM_F32LE,
         sample_rate=sample_rate,
-        bit_depth=16,
+        bit_depth=32,
         channels=1,
     )
 
@@ -80,45 +80,39 @@ async def _start_session(
 
 
 def _make_one_block_pcm(sample_rate: int = 22050) -> bytes:
-    """Build exactly one 10-second block of 16-bit mono PCM at the given sample rate."""
+    """Build exactly one 10-second block of mono float PCM at the given sample rate."""
     n_samples = sample_rate * 10
-    audio_f32 = (np.sin(2 * np.pi * 440 * np.arange(n_samples) / sample_rate) * 0.5).astype(
-        np.float32
-    )
-    return (audio_f32 * 32767).astype(np.int16).tobytes()
+    audio: np.ndarray = np.sin(2 * np.pi * 440 * np.arange(n_samples) / sample_rate) * 0.5
+    return audio.astype(np.float32).tobytes()
 
 
 # ---------------------------------------------------------------------------
-# Test 1: _decode_resample_extract exists and is callable
+# Test 1: _resample_extract exists and is callable
 # ---------------------------------------------------------------------------
 
 
-def test_decode_resample_extract_is_callable() -> None:
-    """_decode_resample_extract must be a callable exported from the module."""
-    fn = getattr(sonic_mod, "_decode_resample_extract", None)
-    assert callable(fn), "_decode_resample_extract must be a module-level callable"
+def test_resample_extract_is_callable() -> None:
+    """_resample_extract must be a callable exported from the module."""
+    fn = getattr(sonic_mod, "_resample_extract", None)
+    assert callable(fn), "_resample_extract must be a module-level callable"
 
 
 # ---------------------------------------------------------------------------
-# Test 2: _decode_resample_extract returns the expected 3-tuple
+# Test 2: _resample_extract returns the expected 2-tuple
 # ---------------------------------------------------------------------------
 
 
-def test_decode_resample_extract_returns_three_tuple() -> None:
-    """_decode_resample_extract must return (pre_resample, post_resample, BlockFeatures|None)."""
-    from music_assistant.providers.sonic_analysis import _decode_resample_extract  # noqa: PLC0415
+def test_resample_extract_returns_two_tuple() -> None:
+    """_resample_extract must return (post_resample, BlockFeatures|None)."""
+    from music_assistant.providers.sonic_analysis import _resample_extract  # noqa: PLC0415
 
-    n_samples = ANALYSIS_SAMPLE_RATE * 10
-    audio_f32 = np.zeros(n_samples, dtype=np.float32)
-    pcm_bytes = (audio_f32 * 32767).astype(np.int16).tobytes()
-    af = _make_audio_format(ANALYSIS_SAMPLE_RATE)
+    audio = np.zeros(ANALYSIS_SAMPLE_RATE * 10, dtype=np.float32)
 
-    result = _decode_resample_extract(af, pcm_bytes, None, ANALYSIS_SAMPLE_RATE, None)
+    result = _resample_extract(audio, None, ANALYSIS_SAMPLE_RATE, None)
 
     assert isinstance(result, tuple), "Return value must be a tuple"
-    assert len(result) == 3, "Return tuple must have exactly 3 elements"
-    pre, post, bf = result
-    assert isinstance(pre, np.ndarray), "pre_resample must be np.ndarray"
+    assert len(result) == 2, "Return tuple must have exactly 2 elements"
+    post, bf = result
     assert isinstance(post, np.ndarray), "post_resample must be np.ndarray"
     # bf may be None for silent/short audio, but type must be correct
     from music_assistant.providers.sonic_analysis.helpers import BlockFeatures  # noqa: PLC0415
@@ -127,17 +121,17 @@ def test_decode_resample_extract_returns_three_tuple() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 3: process_pcm_chunk uses asyncio.to_thread for decode+extract
+# Test 3: process_pcm_chunk uses asyncio.to_thread for resample+extract
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_process_pcm_chunk_offloads_via_run_offloaded() -> None:
     """
-    process_pcm_chunk must call _decode_resample_extract off the event loop.
+    process_pcm_chunk must call _resample_extract off the event loop.
 
     Verified by:
-    1. Patching _decode_resample_extract with a MagicMock that returns a valid 3-tuple.
+    1. Patching _resample_extract with a MagicMock that returns a valid 2-tuple.
     2. Asserting the mock was called once per block.
     3. Asserting the source of process_pcm_chunk routes through the offload seam.
     """
@@ -149,21 +143,19 @@ async def test_process_pcm_chunk_offloads_via_run_offloaded() -> None:
     n_samples = ANALYSIS_SAMPLE_RATE * 10
     dummy_audio = np.zeros(n_samples, dtype=np.float32)
 
-    mock_helper = MagicMock(return_value=(dummy_audio, dummy_audio, None))
+    mock_helper = MagicMock(return_value=(dummy_audio, None))
 
-    with patch.object(sonic_mod, "_decode_resample_extract", mock_helper):
+    with patch.object(sonic_mod, "_resample_extract", mock_helper):
         await provider.process_pcm_chunk(session_id, pcm_bytes)
 
     assert mock_helper.call_count == 1, (
-        f"_decode_resample_extract must be called once per block; got {mock_helper.call_count}"
+        f"_resample_extract must be called once per block; got {mock_helper.call_count}"
     )
 
-    # Structural check: process_pcm_chunk must offload decode+extract off the event loop
+    # Structural check: process_pcm_chunk must offload resample+extract off the event loop
     # (via the concurrency-bounded _run_offloaded seam rather than running it inline).
     source = inspect.getsource(provider.process_pcm_chunk)
     assert "_run_offloaded" in source, (
-        "process_pcm_chunk must offload decode+extract via _run_offloaded (CPU offload)"
+        "process_pcm_chunk must offload resample+extract via _run_offloaded (CPU offload)"
     )
-    assert "_decode_resample_extract" in source, (
-        "process_pcm_chunk must reference _decode_resample_extract"
-    )
+    assert "_resample_extract" in source, "process_pcm_chunk must reference _resample_extract"

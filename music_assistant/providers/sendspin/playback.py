@@ -1009,6 +1009,8 @@ class SendspinPlaybackSession:
         old_leader_id = self.player.protocol_id
         # the session follows its items through the player's current media
         new_player._attr_current_media = self.player.current_media
+        # the old leader plays none of it anymore, and a queue would follow its stale item
+        self.player._attr_current_media = None
         # only the owner is given the position, so the new owner's own is stale
         new_player._attr_elapsed_time = self.player.elapsed_time
         new_player._attr_elapsed_time_last_updated = self.player.elapsed_time_last_updated

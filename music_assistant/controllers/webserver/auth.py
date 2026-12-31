@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlencode
 
 import jwt as pyjwt
 from music_assistant_models.auth import (
@@ -75,7 +76,6 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
-    PKCE_CHALLENGE_RE,
     SHORT_CODE_CHARSET,
     AuthorizationCodeStore,
     AuthTransport,
@@ -87,6 +87,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     RedirectTarget,
     SignInAuthorizer,
     SignInTest,
+    is_valid_code_challenge,
     verify_pkce,
 )
 from music_assistant.controllers.webserver.identities import (
@@ -97,7 +98,7 @@ from music_assistant.controllers.webserver.identities import (
     can_have_identities,
     user_disabled_error,
 )
-from music_assistant.controllers.webserver.passkeys import PasskeyManager
+from music_assistant.controllers.webserver.passkeys import APP_SIGN_IN_PAGE_URL, PasskeyManager
 from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
@@ -106,6 +107,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import (
+    NATIVE_APP_CALLBACK_URL,
     build_query_redirect_url,
     is_allowed_redirect_url,
 )
@@ -225,6 +227,9 @@ class AuthenticationManager:
         ] = {}
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
         self._passkey_rate_limiter = LoginRateLimiter(subject="client")
+        # When (monotonic) a Home Assistant picture that could not be stored may be read again,
+        # by user id
+        self.ha_picture_retry_at: dict[str, float] = {}
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
         # Holds the last-admin check and the write that takes admin access away together, so
@@ -293,13 +298,15 @@ class AuthenticationManager:
 
         return await provider.authenticate(credentials)
 
-    async def authenticate_with_token(self, token: str) -> User | None:
+    async def authenticate_with_token(self, token: str, resource: str | None = None) -> User | None:
         """
         Authenticate a user with an access token (JWT or legacy).
 
         Supports both JWT tokens and legacy hash-based tokens for backward compatibility.
 
         :param token: The access token (JWT or legacy hash token).
+        :param resource: The URL of the resource the token is used for. A token that was created for
+            one resource only works with that one, any other token works with or without it.
         """
         # Try to decode as JWT first
         try:
@@ -308,6 +315,9 @@ class AuthenticationManager:
             token_user_id = payload.get("sub")
 
             if not token_id or not token_user_id:
+                return None
+
+            if "resource" in payload and payload["resource"] != resource:
                 return None
 
             token_row = await self.database.get_row("auth_tokens", {"token_id": token_id})
@@ -833,7 +843,9 @@ class AuthenticationManager:
             # Create new link
             await self.link_user_to_provider(user, provider_type, provider_user_id)
 
-    async def create_token(self, user: User, name: str, is_long_lived: bool = False) -> str:
+    async def create_token(
+        self, user: User, name: str, is_long_lived: bool = False, resource: str | None = None
+    ) -> str:
         """
         Create a new JWT access token for a user.
 
@@ -844,6 +856,8 @@ class AuthenticationManager:
             capped at an absolute maximum lifetime from creation (see TOKEN_ABSOLUTE_MAX_EXPIRATION).
             Tokens for guest users get a short fixed lifetime instead and never renew.
             Long-lived tokens (True): No auto-renewal, expire after 1 year.
+        :param resource: The URL of the only resource the token works with, None for all of the
+            server (see authenticate_with_token).
         :return: JWT token string.
         """
         # Generate unique token ID
@@ -871,10 +885,13 @@ class AuthenticationManager:
             token_name=name,
             expires_at=jwt_expires_at,
             is_long_lived=is_long_lived,
+            resource=resource,
         )
 
-        # Store token hash in database for revocation checking
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        # Store token hash in database for revocation checking. A token for one resource is
+        # accepted by its claims only, so its row is not found by the hash of the token itself.
+        hash_input = token if resource is None else f"{resource} {token}"
+        token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
         token_data = {
             "token_id": token_id,
             "user_id": user.user_id,
@@ -1298,7 +1315,9 @@ class AuthenticationManager:
         passkey_rp_id is the host name that passkeys work on over this connection, None when they
         do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
         that host, start it with auth/passkey/login/options. Any other client starts it like a
-        redirect method, with auth/authorization_url, when it has requires_redirect true.
+        redirect method, with auth/authorization_url, when it has requires_redirect true. Over
+        Remote Access that is false, but the mobile app can start it there with redirect_target
+        "app".
         """
         return await self.policy.get_sign_in_options(self._get_calling_transport())
 
@@ -1349,9 +1368,10 @@ class AuthenticationManager:
         For OAuth providers (like Home Assistant), this returns the URL that
         the user should visit in their browser to authorize the application.
 
-        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for the page of this
-            server that signs in with a passkey: on a direct connection only, with purpose
-            "login" and redirect_target "server".
+        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for a page that signs
+            in with a passkey, with purpose "login" only: the page of this server on a direct
+            connection, or that of the remote app with redirect_target "app", which only returns
+            to "musicassistant://auth/callback".
         :param return_url: URL to redirect to after OAuth completes, with the result in its
             query. With a code_challenge that is a one-time code (code) and the state of the
             sign-in (state), to complete it with auth/exchange within 5 minutes, or the
@@ -1381,8 +1401,8 @@ class AuthenticationManager:
             )
             if not is_valid:
                 return {"authorization_url": None, "error": "Invalid return_url"}
-        if (code_challenge or code_challenge_method) and (
-            code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.fullmatch(code_challenge or "")
+        if (code_challenge or code_challenge_method) and not is_valid_code_challenge(
+            code_challenge, code_challenge_method
         ):
             return {"authorization_url": None, "error": "Invalid code_challenge"}
         if redirect_target not in ("server", "app"):
@@ -1411,8 +1431,12 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self.get_auth_provider(provider_id)
-            if not provider or not await provider.supports_remote_app():
+            if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+                supports_app = purpose == "login" and return_url == NATIVE_APP_CALLBACK_URL
+            else:
+                provider = self.get_auth_provider(provider_id)
+                supports_app = bool(provider and await provider.supports_remote_app())
+            if not supports_app:
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
@@ -1477,8 +1501,12 @@ class AuthenticationManager:
         :raises RateLimited: If too many sign-ins are pending.
         """
         if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+            if link_user_id:
+                return None
+            if redirect_target == "app":
+                return self._start_app_passkey_sign_in(return_url, code_challenge)
             page_url = self.passkeys.get_sign_in_page_url(transport)
-            if not page_url or link_user_id or redirect_target != "server":
+            if not page_url:
                 return None
             pending = self.pending_logins.start(
                 provider_id,
@@ -1635,10 +1663,17 @@ class AuthenticationManager:
         Return the sign-in that the passkey page of the server is opened for.
 
         :param state: The state of the sign-in.
-        :return: The sign-in, None when it is unknown, expired or not one with a passkey.
+        :return: The sign-in, None when it is unknown, expired, not one with a passkey or one
+            that returns to the app.
         """
         pending = self.pending_logins.get(state)
-        return pending if pending and pending.provider_id == PASSKEY_SIGN_IN_METHOD_ID else None
+        if (
+            not pending
+            or pending.provider_id != PASSKEY_SIGN_IN_METHOD_ID
+            or pending.redirect_target != "server"
+        ):
+            return None
+        return pending
 
     async def finish_passkey_page_sign_in(
         self, state: str, challenge_id: str, credential: dict[str, Any]
@@ -1674,6 +1709,51 @@ class AuthenticationManager:
                 pending, PASSKEY_SIGN_IN_METHOD_ID, verified.user_id
             )
         return _get_completed_sign_in(pending, PASSKEY_SIGN_IN_METHOD_ID, verified)
+
+    def issue_sign_in_code(
+        self, provider_id: str, user: User, return_url: str, code_challenge: str
+    ) -> tuple[str, str]:
+        """
+        Issue a one-time code for the client of a user who signed in with credentials.
+
+        The client completes the sign-in with it (auth/exchange), like a redirect sign-in.
+
+        :param provider_id: The id of the login provider that verified the credentials.
+        :param user: The user who signed in.
+        :param return_url: The (validated) URL the client gets the code at.
+        :param code_challenge: The client's (validated) PKCE S256 code challenge.
+        :return: The state of the sign-in and its one-time code.
+        :raises RateLimited: If too many sign-ins are pending or waiting to be completed.
+        """
+        pending = self.pending_logins.start(
+            provider_id,
+            AuthTransport.DIRECT,
+            redirect_uri="",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            from_sign_in_page=True,
+            idp_code_verifier="",
+        )
+        # the user is verified already, so the browser does not return for this sign-in
+        self.pending_logins.pop(pending.state)
+        return pending.state, self.authorization_codes.issue(pending, user.user_id)
+
+    async def redeem_sign_in_code(self, state: str, code: str, code_verifier: str) -> User:
+        """
+        Complete a sign-in for a caller inside the server and return its user, without a token.
+
+        The code works once, as with auth/exchange: any attempt uses it up. Attempts are not
+        throttled here.
+
+        :param state: The state the browser returned with.
+        :param code: The one-time code the browser returned with.
+        :param code_verifier: The PKCE code verifier of the code_challenge the caller started the
+            sign-in with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        user, _ = await self._complete_exchange(state, code, code_verifier)
+        return user
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
@@ -3320,6 +3400,42 @@ class AuthenticationManager:
                 self.pending_logins.pop(pending.state)
         return auth_url
 
+    def _start_app_passkey_sign_in(
+        self, return_url: str | None, code_challenge: str | None
+    ) -> tuple[str, PendingLogin]:
+        """
+        Start a sign-in with a passkey that returns to the mobile app over Remote Access.
+
+        :param return_url: The (validated) URL the page of the remote app returns to.
+        :param code_challenge: The (validated) PKCE S256 code challenge of the app.
+        :return: The URL of the page, and the started sign-in.
+        :raises RateLimited: If too many sign-ins are pending or too many passkey prompts are open.
+        """
+        pending = self.pending_logins.start(
+            PASSKEY_SIGN_IN_METHOD_ID,
+            AuthTransport.REMOTE,
+            APP_SIGN_IN_PAGE_URL,
+            redirect_target="app",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            idp_code_verifier="",
+        )
+        try:
+            started = self.passkeys.start_sign_in(AuthTransport.REMOTE)
+        except Exception:
+            self.pending_logins.pop(pending.state)
+            raise
+        pending.passkey_challenge_id = started["challenge_id"]
+        values = urlencode(
+            {
+                "state": pending.state,
+                "challenge": started["options"]["challenge"],
+                "remote_id": self.webserver.remote_access.remote_id,
+            }
+        )
+        # a browser keeps the fragment to itself, so the web host never receives the values
+        return f"{APP_SIGN_IN_PAGE_URL}#{values}", pending
+
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""
         user_rows = await self.database.get_rows("users", limit=10)
@@ -3932,6 +4048,10 @@ class AuthenticationManager:
                 raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
             if not verify_pkce(code_verifier, pending.client_code_challenge):
                 raise AuthenticationFailed("The code_verifier does not match the code_challenge")
+            if pending.passkey_challenge_id:
+                # the code is the answer of the passkey, which no auth provider has a part in
+                user = await self.passkeys.finish_app_sign_in(pending.passkey_challenge_id, code)
+                return user, pending.purpose
         elif verified := self.authorization_codes.redeem(code, state, code_verifier):
             pending = verified.pending
             if isinstance(verified.signed_in, str):

@@ -244,6 +244,28 @@ async def test_similar_tracks_missing_a_source_that_is_not_loaded_are_assembled_
     assert fetch.await_count == 2
 
 
+@pytest.mark.parametrize("listing", ["albums", "versions", "similar_tracks"])
+async def test_track_listings_schedule_no_metadata_update_of_their_track(
+    mass: MusicAssistant, listing: str
+) -> None:
+    """An endless mix reads the listings of many tracks that nobody opened."""
+    get = AsyncMock(return_value=create_track("qobuz_1", "ref"))
+    with (
+        patch.object(mass, "get_provider", return_value=_similar_tracks_provider()),
+        patch.object(mass, "get_providers_supporting_feature", return_value=[]),
+        patch.object(mass.music, "search", AsyncMock(return_value=SearchResults())),
+        patch.object(mass.music.tracks, "get", get),
+        patch.object(
+            mass.music.tracks,
+            "_get_similar_tracks_from_provider",
+            AsyncMock(return_value=([create_track("qobuz_1", "t1")], None)),
+        ),
+    ):
+        await getattr(mass.music.tracks, listing)("ref", "qobuz_1")
+
+    get.assert_awaited_once_with("ref", "qobuz_1", allow_update_metadata=False)
+
+
 async def test_similar_tracks_of_a_plugin_leave_out_hidden_sources(mass: MusicAssistant) -> None:
     """Similar tracks on a source the user may not see are left out of the shared listing."""
     set_music_source_access(

@@ -9,6 +9,7 @@ import json
 import time
 from collections.abc import AsyncGenerator
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, call, patch
@@ -22,6 +23,7 @@ from music_assistant_models.config_entries import ProviderConfig
 from music_assistant_models.enums import ProviderType
 from music_assistant_models.errors import RateLimited
 from music_assistant_models.provider import ProviderManifest
+from PIL import Image
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.webserver.auth import (
@@ -164,7 +166,7 @@ async def test_sign_in_is_unavailable_without_the_hass_plugin(
         "translation_key": "idp_unreachable",
     }
     # the refused start leaves no sign-in behind
-    assert list(auth_manager.pending_logins._pending) == [pending.state]
+    assert list(auth_manager.pending_logins._pending._entries) == [pending.state]
     result = await auth_manager.handle_oauth_callback("ha_code", pending.state)
     assert result == AuthResult(success=False, error="Home Assistant URL not configured")
 
@@ -221,6 +223,32 @@ async def test_ha_login_callback_signs_in_an_enabled_linked_user(
     assert result.user is not None
     assert result.user.user_id == linked.user_id
     assert result.user.display_name == "Alice from HA"
+
+
+async def test_ha_login_callback_stores_the_picture_of_a_new_user(
+    auth_manager: AuthenticationManager, provider: HomeAssistantAuthProvider
+) -> None:
+    """The HA login callback answers without the picture, which is stored afterwards."""
+    buffer = BytesIO()
+    Image.new("RGB", (512, 512), (200, 30, 30)).save(buffer, "PNG")
+    mass = auth_manager.mass
+
+    result = await _ha_login_callback(
+        auth_manager,
+        provider,
+        "ha_carol",
+        ("carol", "Carol from HA", "/api/image/serve/0a1b2c/512x512"),
+        picture=buffer.getvalue(),
+    )
+    assert result.success
+    assert result.user is not None
+    assert result.user.avatar_url is None
+    await mass._tracked_tasks[f"ha_picture.{result.user.user_id}"]
+
+    stored = await auth_manager.get_user(result.user.user_id)
+    assert stored is not None
+    assert stored.avatar_url is not None
+    assert stored.avatar_url.startswith("data:image/jpeg;base64,")
 
 
 async def test_ha_login_callback_refuses_a_new_user_with_create_users_off(
@@ -462,7 +490,7 @@ async def test_ha_login_callback_refuses_an_expired_state(
 
     assert result == AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
     get_token.assert_not_awaited()
-    assert state not in auth_manager.pending_logins._pending
+    assert state not in auth_manager.pending_logins._pending._entries
 
 
 async def test_ha_login_callback_refuses_a_sign_in_that_returns_to_the_app(
@@ -510,8 +538,8 @@ async def test_starting_a_ha_login_drops_expired_ones(
     with _monotonic_after(PENDING_LOGIN_TTL):
         state = await _start_ha_login(auth_manager)
 
-    assert list(auth_manager.pending_logins._pending) == [state]
-    assert not set(abandoned) & set(auth_manager.pending_logins._pending)
+    assert list(auth_manager.pending_logins._pending._entries) == [state]
+    assert not set(abandoned) & set(auth_manager.pending_logins._pending._entries)
 
 
 @pytest.mark.usefixtures("provider")
@@ -523,7 +551,7 @@ async def test_pending_ha_logins_are_capped(
 
     with pytest.raises(RateLimited):
         await auth_manager.get_authorization_url("homeassistant")
-    assert list(auth_manager.pending_logins._pending) == states
+    assert list(auth_manager.pending_logins._pending._entries) == states
 
     get_token = AsyncMock(return_value={})
     with patch.object(hass_auth, "get_token", get_token):
@@ -551,7 +579,7 @@ async def test_concurrent_ha_logins_stay_within_the_limit(
         ha_answers.set()
         results = await asyncio.gather(*starts, return_exceptions=True)
 
-    assert len(auth_manager.pending_logins._pending) == MAX_PENDING_LOGINS
+    assert len(auth_manager.pending_logins._pending._entries) == MAX_PENDING_LOGINS
     assert sum(isinstance(result, RateLimited) for result in results) == 10
 
 
@@ -888,7 +916,7 @@ def _set_hass_provider(
     :param network_urls: The URLs Home Assistant reports, None when it is not connected.
     :param ha_user_id: The Home Assistant user id the plugin knows about.
     :param admin: Whether that Home Assistant account is an admin.
-    :param details: The (username, display_name, avatar_url) the plugin returns for the user.
+    :param details: The (username, display_name, picture_path) the plugin returns for the user.
     """
     hass_provider = MagicMock(domain="hass", instance_id="hass", available=True, url=url)
     hass_provider.get_user_details = AsyncMock(return_value=details)
@@ -913,6 +941,7 @@ async def _ha_login_callback(
     details: tuple[str | None, str | None, str | None],
     *,
     admin: bool = False,
+    picture: bytes = b"",
 ) -> AuthResult:
     """
     Complete a Home Assistant login for the given HA user and return its result.
@@ -920,10 +949,14 @@ async def _ha_login_callback(
     :param auth_manager: The authentication manager the user signs in with.
     :param provider: The Home Assistant sign-in provider.
     :param ha_user_id: The Home Assistant user id the login resolves to.
-    :param details: The (username, display_name, avatar_url) Home Assistant returns for the user.
+    :param details: The (username, display_name, picture_path) Home Assistant returns for the user.
     :param admin: Whether the Home Assistant account is an admin.
+    :param picture: The image Home Assistant serves at the picture path of the user.
     """
-    _set_hass_provider(auth_manager.mass, ha_user_id=ha_user_id, admin=admin, details=details)
+    hass_provider = _set_hass_provider(
+        auth_manager.mass, ha_user_id=ha_user_id, admin=admin, details=details
+    )
+    hass_provider.resolve_image = AsyncMock(return_value=picture)
     pending = _start_pending(auth_manager, provider)
     with (
         patch.object(hass_auth, "get_token", AsyncMock(return_value={"access_token": "ha_token"})),
@@ -947,7 +980,7 @@ async def _link_ha_account(
     :param auth_manager: The authentication manager the user is signed in with.
     :param provider: The Home Assistant sign-in provider.
     :param ha_user_id: The Home Assistant user id the login resolves to.
-    :param details: The (username, display_name, avatar_url) Home Assistant returns for the user.
+    :param details: The (username, display_name, picture_path) Home Assistant returns for the user.
     :param user: The user who links the Home Assistant account.
     """
     _set_hass_provider(auth_manager.mass, ha_user_id=ha_user_id, details=details)

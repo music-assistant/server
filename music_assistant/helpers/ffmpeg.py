@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Final, NamedTuple, NoReturn
 
-from music_assistant_models.enums import ChannelLayout, ContentType
+from music_assistant_models.enums import ChannelLayout, ContentType, SpatialFormat
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import set_global_cache_values
 
@@ -42,10 +42,16 @@ LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
+DEFAULT_AAC_BIT_RATE: Final[int] = 256
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
 # Maximum seconds the music waits for the next audio of a live overlay.
 LIVE_OVERLAY_TIMEOUT: Final[int] = 5
+# The profiles of a codec, by their ffmpeg name, that carry spatial audio on top of the channels
+_SPATIAL_PROFILES: Final[dict[str, SpatialFormat]] = {
+    "Dolby Digital Plus + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+    "Dolby TrueHD + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+}
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 # Options whose value can hold a secret, with the placeholder logged in its place
@@ -647,6 +653,15 @@ async def probe_audio_stream(
     return _parse_ffprobe_stream_info(stdout)
 
 
+def spatial_format_from_profile(profile: str | None) -> SpatialFormat | None:
+    """
+    Return the spatial audio an audio stream carries on top of its channels, None for none.
+
+    :param profile: The profile ffprobe reports for the audio stream, None when it reports none.
+    """
+    return _SPATIAL_PROFILES.get(profile) if profile else None
+
+
 def parse_ffmpeg_duration(line: str) -> float | None:
     """
     Extract the source duration in seconds from an ffmpeg 'Duration: ...' log line.
@@ -1169,9 +1184,11 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "make_zero",
         ]
     elif output_format.content_type == ContentType.AAC:
-        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", "256k"]
+        bit_rate = output_format.bit_rate or DEFAULT_AAC_BIT_RATE
+        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.MP3:
-        output_args += ["-f", "mp3", "-b:a", f"{DEFAULT_MP3_BIT_RATE}k"]
+        bit_rate = output_format.bit_rate or DEFAULT_MP3_BIT_RATE
+        output_args += ["-f", "mp3", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.WAV:
         pcm_format = ContentType.from_bit_depth(output_format.bit_depth)
         output_args += [

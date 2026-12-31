@@ -23,6 +23,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.statistics.base import (
     OPEN_END_TIMESTAMP,
     _StatisticsBase,
+    genre_name_key,
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
@@ -390,7 +391,12 @@ class RankingsMixin(_StatisticsBase):
         """Return the plays per genre of the given users in [cutoff, end)."""
         query = f"""
             WITH {TRACK_HISTORY_CTE}
-            SELECT genres.name, SUM(history_tracks.play_count) as play_count
+            SELECT
+                genres.item_id,
+                genres.name,
+                genres.translation_key,
+                genres.content_type,
+                SUM(history_tracks.play_count) as play_count
             FROM history_tracks
             INNER JOIN {DB_TABLE_GENRE_MEDIA_ITEM_MAPPING} as genre_mappings
                 ON genre_mappings.media_id = history_tracks.track_id
@@ -409,7 +415,14 @@ class RankingsMixin(_StatisticsBase):
         }
         rows = await self.mass.music.database.get_rows_from_query(query, params, limit=limit)
 
-        return [DistributionItem(name=row["name"], value=row["play_count"]) for row in rows]
+        return [
+            DistributionItem(
+                name=row["name"],
+                translation_key=genre_name_key(row),
+                value=row["play_count"],
+            )
+            for row in rows
+        ]
 
     async def _get_decade_distribution(
         self, user_ids: list[str], cutoff_timestamp: float, end_timestamp: float, limit: int

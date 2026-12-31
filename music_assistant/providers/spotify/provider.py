@@ -70,6 +70,7 @@ from music_assistant.helpers.external_ids import (
 from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.playlists import validate_playlist_block_move
 from music_assistant.helpers.throttle_retry import (
+    Burst,
     RequestPriority,
     ThrottlerManager,
     current_priority,
@@ -244,6 +245,9 @@ class SpotifyProvider(MusicProvider):
             self._clear_auth_info_global,
             rate_limit=1,
             period=2,
+            # all installs without their own Client ID share the quota of one app, so what the
+            # user does may go faster, but only for a while: 100 requests read 5000 songs
+            burst=Burst(size=100, interval=0.5),
             shared_app=True,
         )
         self._dev_session = self._create_session(
@@ -2707,6 +2711,7 @@ class SpotifyProvider(MusicProvider):
         on_unauthorized: Callable[[], None],
         rate_limit: int,
         period: float,
+        burst: Burst | None = None,
         has_fallback: bool = False,
         shared_app: bool = False,
     ) -> SpotifySession:
@@ -2720,6 +2725,8 @@ class SpotifyProvider(MusicProvider):
         :param on_unauthorized: Drops the cached access token of the session.
         :param rate_limit: Number of requests the session may make per period.
         :param period: Length of the period in seconds.
+        :param burst: Requests of user actions and playback that may run ahead of the rate
+            limit, None for none.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
         :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
@@ -2734,9 +2741,10 @@ class SpotifyProvider(MusicProvider):
                 period=period,
                 # a request the other session serves meanwhile does not wait out a cooldown
                 foreground_waits_out_cooldown=not has_fallback,
+                burst=burst,
             ),
         )
-        throttler.set_rate_limit(rate_limit=rate_limit, period=period)
+        throttler.set_rate_limit(rate_limit=rate_limit, period=period, burst=burst)
         return SpotifySession(
             self.mass,
             self.logger,

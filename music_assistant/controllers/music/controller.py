@@ -53,6 +53,7 @@ from music_assistant_models.media_items import (
     BrowseFolder,
     Genre,
     ItemMapping,
+    MediaItemImage,
     MediaItemType,
     Playlist,
     Podcast,
@@ -1569,6 +1570,29 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             result.append((MediaType(db_row["media_type"]), db_row["item_id"]))
 
         return result
+
+    async def get_playlog_name_and_image(
+        self, item_id: str, provider_instance_id: str, media_type: MediaType
+    ) -> tuple[str, MediaItemImage | None] | None:
+        """
+        Return the name and image a played item had when it was played, None if never played.
+
+        :param item_id: The provider's id of the item.
+        :param provider_instance_id: The provider instance the item was played from.
+        :param media_type: The media type of the item.
+        """
+        db_row = await self.database.get_row(
+            DB_TABLE_MEDIA_PROGRESS,
+            {
+                "item_id": item_id,
+                "provider": provider_instance_id,
+                "media_type": media_type.value,
+            },
+        )
+        if db_row is None:
+            return None
+        image = MediaItemImage.from_dict(json_loads(db_row["image"])) if db_row["image"] else None
+        return db_row["name"], image
 
     @api_command("music/item_by_uri", required_scope=Scope.LIBRARY_READ, allow_impersonation=True)
     async def get_item_by_uri(

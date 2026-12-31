@@ -18,7 +18,7 @@ import time
 from collections import deque
 from copy import copy
 from typing import TYPE_CHECKING, Final
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -42,6 +42,8 @@ HLS_CODECS: Final = (ContentType.FLAC, *DOLBY_DIGITAL_CODECS)
 
 # The names of the parts of an HLS stream, under the url of the item.
 PLAYLIST_NAME: Final[str] = "index.m3u8"
+# the playlist with the segments, of a stream whose own playlist is a multivariant one
+MEDIA_PLAYLIST_NAME: Final[str] = "media.m3u8"
 INIT_SEGMENT_NAME: Final[str] = "init.mp4"
 SEGMENT_SUFFIX: Final[str] = ".m4s"
 # the query by which the init segment and the segments of a stream name the position it starts at
@@ -399,6 +401,41 @@ class HlsStream:
             frames = min(self.segment_frames, self.frames - index * self.segment_frames)
             lines += [f"#EXTINF:{frames / rate:.6f},", f"{index}{SEGMENT_SUFFIX}{query}"]
         lines.append("#EXT-X-ENDLIST")
+        return "\n".join(lines) + "\n"
+
+    def multivariant_playlist(self, repeat_round: str | None) -> str:
+        """
+        Return the playlist that tells the format of a passed through stream.
+
+        It names one other playlist, `MEDIA_PLAYLIST_NAME`, which is that of `playlist`.
+
+        :param repeat_round: The round the url of the request names (see `ROUND_QUERY`), None
+            when it names none.
+        """
+        assert self.passthrough is not None
+        passthrough_format = self.passthrough.passthrough_format
+        query: dict[str, int | str] = {}
+        # the start makes the player get the playlist of this stream, whatever the item's stream
+        # details start at by then
+        if self.start_position:
+            query[START_QUERY] = self.start_position
+        if repeat_round is not None:
+            query[ROUND_QUERY] = repeat_round
+        uri = f"{MEDIA_PLAYLIST_NAME}?{urlencode(query)}" if query else MEDIA_PLAYLIST_NAME
+        # a file that does not tell its bit rate has at most the highest one of its codec
+        bit_rate = (
+            self.output_format.bit_rate or DOLBY_DIGITAL_CODECS[passthrough_format.codec].bit_rate
+        )
+        lines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-INDEPENDENT-SEGMENTS",
+            f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{passthrough_format.name}",'
+            f'DEFAULT=YES,AUTOSELECT=YES,CHANNELS="{passthrough_format.hls_channels}",URI="{uri}"',
+            f"#EXT-X-STREAM-INF:BANDWIDTH={bit_rate * 1000},"
+            f'CODECS="{passthrough_format.hls_codec}",AUDIO="audio"',
+            uri,
+        ]
         return "\n".join(lines) + "\n"
 
     async def init_segment(self) -> bytes:

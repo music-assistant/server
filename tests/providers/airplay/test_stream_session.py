@@ -3878,9 +3878,11 @@ async def test_a_speaker_of_a_set_that_fails_its_late_join_takes_the_set_along(
     """
     A speaker whose late join fails takes its set along, as a start of the set fails as a whole.
 
-    It is not lined up to join again: a start that failed is not tried again either.
+    Without a group player it is not lined up to join again: a start that failed is not tried
+    again either.
     """
     session, _, apple_tv = _make_set_session()
+    apple_tv.synced_to = None
     second = MagicMock(protocol_id="apsecond", renders_audio=True, owner=apple_tv, sync_offset_ms=0)
     second.protocol = StreamingProtocol.RAOP
     stream = _late_join_stream(session)
@@ -3895,7 +3897,52 @@ async def test_a_speaker_of_a_set_that_fails_its_late_join_takes_the_set_along(
 
     assert second not in session.sync_clients
     stop_client.assert_awaited_once()
-    stream.handle_stream_loss.assert_called_once_with(rejoin=False)
+    stream.handle_stream_loss.assert_called_once_with(rejoin=False, group_id=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_set", [True, False])
+@pytest.mark.parametrize(
+    ("group_id", "rejoins"),
+    [
+        pytest.param("syncgroup1", False, id="member"),
+        pytest.param("syncgroup1", True, id="attempt_of_a_member"),
+        pytest.param(None, False, id="synced_by_hand"),
+    ],
+)
+async def test_a_member_of_a_group_player_that_fails_its_late_join_is_lined_up_to_try_again(
+    group_id: str | None, rejoins: bool, in_set: bool
+) -> None:
+    """
+    A late joiner of a group player gets its attempts to join again once.
+
+    :param group_id: The group player that holds it, None when it was synced by hand to a member.
+    :param rejoins: Whether the join was one of those attempts.
+    :param in_set: Whether it is a speaker of a set, which has to leave the group as a whole.
+    """
+    session, _, apple_tv = _make_set_session()
+    joiner = MagicMock(protocol_id="apjoiner", renders_audio=True, sync_offset_ms=0)
+    joiner.protocol = StreamingProtocol.RAOP
+    joiner.owner = apple_tv if in_set else joiner
+    joiner.speakers = []
+    joiner.owner.synced_to = "apspeaker"
+    joiner.owner.group_shared_with = MagicMock(return_value=group_id)
+    joiner.owner.rejoins_group = MagicMock(return_value=rejoins)
+    leader = MagicMock()
+    session.prov.get_player = MagicMock(return_value=leader)  # type: ignore[method-assign]
+    stream = _late_join_stream(session)
+    stream.session = session
+    stream.wait_for_connection = AsyncMock(side_effect=OSError("connection refused"))
+
+    with patch.object(session, "stop_client", new_callable=AsyncMock):
+        await session.add_client(joiner)
+
+    joiner.owner.group_shared_with.assert_called_once_with(leader)
+    lined_up = group_id is not None and not rejoins
+    if lined_up or in_set:
+        stream.handle_stream_loss.assert_called_once_with(rejoin=lined_up, group_id=group_id)
+    else:
+        stream.handle_stream_loss.assert_not_called()
 
 
 @pytest.mark.asyncio

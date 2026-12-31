@@ -511,6 +511,7 @@ To bridge another protocol to Sendspin:
 2. Call `register_external_player()` with an `on_stream_start` callback
 3. Create a custom `Role` subclass to receive audio via `on_audio_chunk()`
 4. Register the id of the protocol it rides on with `register_bridge_underlying_protocol()` before the client is registered
+5. Set `follows_underlying_quality` on the role when the bridge sends its audio on in the playback quality of the protocol it rides on, as the AirPlay and squeezelite bridges do: the troubleshooter then offers the quality settings of that protocol
 
 See the [AirPlay Sendspin Bridge](../airplay/sendspin_bridge.py) for a complete implementation example.
 
@@ -671,8 +672,9 @@ Limits that are accepted:
   with the next chunk the session sends. A member with DSP has the same.
 - A member with a layout that joins a live input that was opened in stereo plays it in
   stereo, placed by its "Stereo upmix" setting, until the input starts again.
-- A fixed sync group that has no leader yet when it starts opens its first 5.1 or 7.1 item
-  twice: the first time in stereo, before its members are grouped.
+- A sync group that is not formed yet can open its first 5.1 or 7.1 item twice when the member
+  that is to lead it still follows a player outside the group: the first time in the channel
+  count of the group that member is still in.
 
 ## Multi-channel players
 

@@ -584,7 +584,9 @@ times the source plays as it arrives.
 When the binary of a playing player exits unexpectedly, a group member leaves its group and
 gets a bounded re-join (`schedule_group_rejoin()`, on `AIRPLAY_REJOIN_ATTEMPT_DELAYS`). A
 stream that never connected leaves its group the same way but lines up no re-join of its own,
-so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A set
+so a re-join attempt whose stream fails counts as an attempt and the backoff moves on. A member of
+a group player that fails its first join of a session does line one up: the group keeps it as a
+member, and a device that is just back on the network can still refuse a connection. A set
 is back only once all of its speakers play in the group's session. A leader hands its group over
 through `players.handle_session_leader_loss`, to another member where it can; a leader whose
 receiver another sender took leaves its group directly. A solo player that played its
@@ -593,6 +595,14 @@ the queue skips that once a command halted or moved it on, or when it restarted 
 already, and a restart that fails leaves the player idle. Neither happens for a stream that ended
 cleanly or was superseded, nor after another sender or source took the receiver over
 (`[STATUS] receiver_closed`, `device-prevent-playback`).
+
+A device that leaves the network loses its re-join, also one that runs: its goodbye only counts once
+it stayed away for a few seconds, which for a device that restarts is about when the first attempt
+starts. A sync group adds it again once it is back. So a member of a group player that is detached
+takes itself out of the group of its leader, under the lock of the group player: to that one it is
+no member that left by itself then. One that leads first hands over what the group plays in the same
+way as above, also when it plays through its Sendspin bridge. A player synced by hand stays with its
+leader instead, as no group player adds it again.
 
 ## DACP (Digital Audio Control Protocol)
 
@@ -652,6 +662,10 @@ An AirPlay volume command sets the receiver's own volume, and that level stays b
 A volume is still sent when the AirPlay output itself is the resolved volume control, and when a mute has to travel with the stream.
 
 A WiiM, a Bose SoundTouch or a generic LinkPlay speaker such as an Edifier MS50A can set a level of its own when a session starts without one: an Edifier returns to the level it had when it last left AirPlay, which is 100% after a power cut. While the protocol of its own provider owns the volume, its session therefore starts with the level that protocol had before connecting, sent once more after 2 seconds. That protocol reads the level of its device afresh first (waiting up to 1 second), as a generic LinkPlay speaker is only polled every 30 seconds and may have been turned down on the device itself since. The level goes out as it sits on the device's AirPlay scale (`AIRPLAY_NATIVE_START_VOLUME_PROVIDERS`): on a WiiM or an Edifier a whole percent is the border between two of its levels, of which it mostly takes the higher one, so its level is sent just below that.
+
+### Volume Scale
+
+An AirPlay volume is a dB value from -30 to 0. A level of 0 to 100 is spread evenly over it (0.3 dB per point), and level 0 is sent as a mute. A Samsung receiver reads the value as linear amplitude instead, both when it is sent a volume and when it reports one: -24 dB, which is 20 on the even scale, puts it on its level 3. Its levels are therefore converted, so the level in Music Assistant is the one the device itself shows. A level goes out through `volume_command` of the AirPlay player and a report comes in through its `level_from_airplay_volume`. The last level of every receiver is stored on the even scale (`stored_volume`), so for a Samsung it is converted when it is stored and when it is read.
 
 ### Smooth Volume Transitions
 

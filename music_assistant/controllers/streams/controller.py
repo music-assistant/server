@@ -49,7 +49,7 @@ from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
-    CONF_BACKGROUND_SCAN_CONCURRENCY,
+    CONF_ANALYSIS_SPEED,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_CROSSFADE_MODE,
@@ -57,12 +57,12 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
-    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
     DEFAULT_HOST,
     DEFAULT_STREAM_HEADERS,
     DLNA_CONTENT_FEATURES,
@@ -72,6 +72,7 @@ from music_assistant.constants import (
     MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
+    AnalysisSpeed,
     IcyMetadata,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
@@ -97,6 +98,7 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DEFAULT_ITEM_AUDIO_FORMAT,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -137,6 +139,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
+    MEDIA_PLAYLIST_NAME,
     PLAYLIST_NAME,
     ROUND_QUERY,
     SEGMENT_SUFFIX,
@@ -169,6 +172,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_pending,
 )
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
+from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
     get_mime_type,
@@ -190,7 +194,9 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import (
     format_ip_for_url,
+    get_interface_names,
     get_ip_addresses,
+    get_ip_per_network,
     get_publish_ip_candidates,
     get_source_ip_for_target,
     sanitize_http_header_value,
@@ -204,6 +210,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
 
     from music_assistant_models.config_entries import CoreConfig
+    from music_assistant_models.media_items import Audiobook, PodcastEpisode, Track
     from music_assistant_models.player import PlayerMedia
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
@@ -227,9 +234,10 @@ _HLS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# the parts of an HLS stream: its playlist, its init segment and its segments
+# the parts of an HLS stream: its playlists, its init segment and its segments
 _HLS_PART_PATTERN = (
-    f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
+    f"{re.escape(PLAYLIST_NAME)}|{re.escape(MEDIA_PLAYLIST_NAME)}"
+    f"|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
 
 # the most bytes of one field of an ICY metadata block: the title of a stream or the url of
@@ -302,6 +310,7 @@ class StreamsController(CoreController):
         self.announcement_renderer = AnnouncementRenderer()
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
+        self._use_all_networks = False
         self._base_url: str = ""
         # the address and port players are handed, set in setup
         self.publish_ip: str
@@ -311,7 +320,9 @@ class StreamsController(CoreController):
         # the first of them and the network fingerprint watches the whole list for changes
         self._publish_addresses: list[str] = []
         # the network as it was at the previous setup, to spot a runtime change
-        self._network_fingerprint: tuple[str, str, int, tuple[str, ...]] | None = None
+        self._network_fingerprint: (
+            tuple[str, bool, str, int, tuple[str, ...]] | tuple[()] | None
+        ) = None
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
@@ -366,6 +377,15 @@ class StreamsController(CoreController):
         """Return the IP address this streamserver is bound to."""
         return self._bind_ip
 
+    @property
+    def use_all_networks(self) -> bool:
+        """
+        Return whether the user has players on the networks of containers, VMs or VPNs as well.
+
+        Only set while no specific bind IP is; without it those networks are left out.
+        """
+        return self._use_all_networks
+
     @api_command("streams/info", required_scope=Scope.CONFIG_CORE_READ)
     def get_streamserver_info(self) -> StreamServerInfo:
         """Return the address the streamserver is currently reachable on for players."""
@@ -394,6 +414,36 @@ class StreamsController(CoreController):
         if not target_ip:
             return None
         return await get_source_ip_for_target(target_ip) or None
+
+    async def get_source_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every player-facing network.
+
+        For callers that have no single device to aim at, such as a network search or a
+        multicast sender. There is one address per network, so a device on it is not reached
+        twice, and only one when the user configured a bind IP.
+
+        Returns an empty list when there is no IPv4 address to pin (an IPv6 bind IP, or a host
+        without a network), which the caller must read as "let the routing table decide".
+        """
+        if self._bind_ip and self._bind_ip not in WILDCARD_BIND_IPS:
+            return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
+        return await self.get_announce_ips()
+
+    async def get_announce_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every local network.
+
+        For announcing this server to its clients, which are not necessarily on the network the
+        user picked for the players. There is one address per network, and none on a host
+        without a network, which the caller must read as "let the routing table decide".
+        """
+        # a host can be on one network twice, e.g. over both ethernet and wifi: the candidates
+        # are ranked, so the first address of a network is the best one
+        candidates = await (
+            get_ip_addresses() if self._use_all_networks else get_publish_ip_candidates()
+        )
+        return list((await get_ip_per_network(candidates)).values())
 
     def get_publish_ip(self, target_ip: str) -> str | None:
         """
@@ -541,7 +591,10 @@ class StreamsController(CoreController):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
-        ip_addresses = await get_ip_addresses(include_ipv6=True)
+        local_ips = await get_publish_ip_candidates(include_ipv6=True)
+        # the networks of the players are the likely choice, so those of containers and VPNs last
+        ip_addresses = dict.fromkeys((*local_ips, *await get_ip_addresses(include_ipv6=True)))
+        interface_names = await get_interface_names()
         return (
             ConfigEntry(
                 key=CONF_BUFFER_SIZE,
@@ -629,9 +682,19 @@ class StreamsController(CoreController):
                 key=CONF_BIND_IP,
                 type=ConfigEntryType.STRING,
                 default_value=DEFAULT_HOST,
-                options=[ConfigValueOption(x, title=x) for x in {DEFAULT_HOST, *ip_addresses}],
+                options=[
+                    ConfigValueOption(DEFAULT_HOST, translation_key="automatic"),
+                    *(
+                        ConfigValueOption(
+                            ip, title=f"{ip} ({name})" if (name := interface_names.get(ip)) else ip
+                        )
+                        for ip in ip_addresses
+                    ),
+                    ConfigValueOption(CONF_VALUE_ALL_NETWORKS),
+                ],
                 category="generic",
-                advanced=True,
+                # there is nothing to choose for most users, whose server is on one network
+                advanced=len(await get_ip_per_network(await get_publish_ip_candidates())) < 2,
                 required=False,
                 requires_reload=True,
             ),
@@ -644,10 +707,10 @@ class StreamsController(CoreController):
                 advanced=True,
             ),
             ConfigEntry(
-                key=CONF_BACKGROUND_SCAN_CONCURRENCY,
-                type=ConfigEntryType.INTEGER,
-                range=(1, 16),
-                default_value=DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+                key=CONF_ANALYSIS_SPEED,
+                type=ConfigEntryType.STRING,
+                default_value=AnalysisSpeed.BALANCED,
+                options=[ConfigValueOption(speed) for speed in AnalysisSpeed],
                 category="audio_analysis",
             ),
         )
@@ -680,6 +743,9 @@ class StreamsController(CoreController):
             )
         publish_candidates = await get_publish_ip_candidates(include_ipv6=True)
         bind_ip = str(config.get_value(CONF_BIND_IP))
+        self._use_all_networks = bind_ip == CONF_VALUE_ALL_NETWORKS
+        if self._use_all_networks:
+            bind_ip = DEFAULT_HOST
         self._resolve_publish_state(bind_ip, publish_candidates)
         await self._server.setup(
             bind_ip=bind_ip,
@@ -1466,6 +1532,78 @@ class StreamsController(CoreController):
             not available.
         """
         return await self._live_sources.open_audio_source_stream(media, consumer_player_id)
+
+    def get_item_stream(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        audio_format: AudioFormat | None = None,
+        seek_position: int = 0,
+        queue_id: str | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item, at playback speed after a head start.
+
+        For a provider that needs the audio of an item itself. It is the plain audio of the
+        item, without volume normalization, crossfade or DSP. It does not count as a play and
+        changes nothing in a queue. Close the stream when it is not read to its end: it can
+        keep a stream of the music source in use while it is open.
+
+        The provider mappings of the item decide where the audio can come from: pass a copy
+        with only one of them to get that exact copy of the item. The next one is tried when a
+        source has no stream to spare or does not deliver, until there is audio. Errors are
+        raised where the stream is read.
+
+        :param item: A track, audiobook or podcast episode, or its uri.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
+        :param seek_position: Position in seconds to start from.
+        :param queue_id: The queue the audio is for, which gets it from the music sources of
+            the user it plays for. Without one these are the sources of the user of the current
+            request, or the ones everyone may use when there is no such user.
+        :raises InvalidDataError: If the item has no end, like a radio station or a live source,
+            or is not delivered in the format.
+        :raises MediaNotFoundError: If none of the music sources has the item.
+        :raises ProviderStreamLimitError: If the music source has no stream to spare.
+        :raises AudioError: If the music source does not deliver the audio, or not from the
+            requested position.
+        """
+        # the user is read here, as the stream may be read outside of the request
+        return self.audio.get_item_stream(
+            item,
+            audio_format or DEFAULT_ITEM_AUDIO_FORMAT,
+            seek_position,
+            queue_id,
+            get_current_user(),
+        )
+
+    def get_item_download(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        audio_format: AudioFormat | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item from the user's own files, as fast as it can be read.
+
+        For a provider that copies the audio, to a device that plays it offline for example.
+        Only the user's own files may be copied, so an item that only a music service has is not
+        found. It is the plain audio of the item, as `get_item_stream()` gives it. Errors are
+        raised where the audio is read.
+
+        :param item: A track, audiobook or podcast episode, or its uri.
+        :param audio_format: The format to deliver the audio in: raw PCM, WAV, FLAC, MP3 or
+            AAC, the last two at its bit rate. 16 bit stereo PCM at 44.1 kHz when omitted.
+            The header of a WAV or FLAC tells no length.
+        :raises InvalidDataError: If the item has no end, like a radio station or a live source,
+            or is not delivered in the format.
+        :raises MediaNotFoundError: If the item is not in the files the user of the current
+            request may use, or everyone when there is no such user.
+        :raises AudioError: If the file can not be read.
+        """
+        # the user is read here, as the audio may be read outside of the request
+        return self.audio.get_item_download(
+            item, audio_format or DEFAULT_ITEM_AUDIO_FORMAT, get_current_user()
+        )
 
     async def get_preview_stream(
         self,
@@ -2879,7 +3017,10 @@ class StreamsController(CoreController):
             "Content-Type": get_mime_type("mp4"),
             "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
         }
-        if part == PLAYLIST_NAME:
+        if part == PLAYLIST_NAME and hls.passthrough is not None:
+            headers["Content-Type"] = get_mime_type("m3u8")
+            body = hls.multivariant_playlist(request.query.get(ROUND_QUERY)).encode()
+        elif part in (PLAYLIST_NAME, MEDIA_PLAYLIST_NAME):
             headers["Content-Type"] = get_mime_type("m3u8")
             body = hls.playlist().encode()
         elif part == INIT_SEGMENT_NAME:
@@ -2921,7 +3062,11 @@ class StreamsController(CoreController):
         assert passthrough is not None
         hls = HlsStream(
             plan.pcm_format,
-            replace(plan.output_format, bit_rate=passthrough.audio_format.bit_rate),
+            replace(
+                plan.output_format,
+                bit_rate=passthrough.audio_format.bit_rate,
+                spatial_format=passthrough.audio_format.spatial_format,
+            ),
             (passthrough.frames - passthrough.frame_at(start_position)) * passthrough.frame_samples,
             FILE_HEAD_START[pacing_profile(queue_item.media_type)],
             # a copy that ends without an error has read its file to the end
@@ -3320,6 +3465,8 @@ class StreamsController(CoreController):
         :raises web.HTTPNotFound: For a stream that is not there, or a part it does not have.
         """
         part = request.match_info["hls_part"]
+        if part == MEDIA_PLAYLIST_NAME:
+            raise web.HTTPNotFound(reason=f"A live HLS stream has no {part}")
         headers = {**_HLS_HEADERS, "Content-Type": get_mime_type("mp4")}
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
@@ -4105,6 +4252,7 @@ class StreamsController(CoreController):
         previous = self._network_fingerprint
         current = (
             self._bind_ip,
+            self._use_all_networks,
             self.publish_ip,
             self.publish_port,
             tuple(self._publish_addresses),
@@ -4112,6 +4260,10 @@ class StreamsController(CoreController):
         if previous is None or previous == current:
             self._network_fingerprint = current
             return
+        # a second config change can cut this run short with only a part moved over, so the next
+        # one runs again whatever the network is by then, the previous one included
+        self._network_fingerprint = ()
+        await self.mass.discovery.follow_player_network()
         # these providers bind or advertise the network while they load, so a plain
         # reload is what moves them over - they share no lighter rebind path
         instance_ids = [
@@ -4134,8 +4286,6 @@ class StreamsController(CoreController):
                     str(err) or err.__class__.__name__,
                     exc_info=err,
                 )
-        # only mark the new network as applied once the loop completed, so a run cut short
-        # by a second config change runs again on the next reload
         self._network_fingerprint = current
 
     def _setup_derived_loggers(self, config: CoreConfig) -> None:
@@ -4568,10 +4718,11 @@ def _asks_from_first_byte(request: web.Request) -> bool:
 
 def _named_hls_start(request: web.Request) -> int | None:
     """
-    Return the start of the HLS stream a request for a part of it names, None for the playlist.
+    Return the start of the HLS stream a request for a part of it names, None for its playlist.
 
-    Every other part names the start of the stream its playlist listed it in, none for the start
-    of the item. A start that can not be read names no stream.
+    Every other part, the media playlist of a passed through item among them, names the start of
+    the stream its playlist listed it in, none for the start of the item. A start that can not be
+    read names no stream.
 
     :param request: The request for a part of the stream.
     """

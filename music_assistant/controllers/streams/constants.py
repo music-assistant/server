@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
@@ -199,6 +200,13 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
 # / 1.1. An HLS stream with its length has the same allowance, from its first request for a
 # segment (see hls_stream.py). See the usage policy.
 ALLOWANCE_RATE: Final[float] = 1.1
+
+# The codecs an item outside a queue is encoded in, for a caller that does not want raw PCM.
+ITEM_AUDIO_CODECS: Final = (ContentType.WAV, ContentType.FLAC, ContentType.MP3, ContentType.AAC)
+# The format of an item outside a queue for a caller that names none.
+DEFAULT_ITEM_AUDIO_FORMAT: Final = AudioFormat(
+    content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
+)
 
 # Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
 # resampler) need that audio to settle, so the part comes out as it would in one pass. An
