@@ -1321,14 +1321,9 @@ async def test_seekable_buffer_backpressure() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mode", "read_before_it_plays"), [(BufferMode.SEEKABLE, 12), (BufferMode.ROLLING, 0)]
-)
-async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer(
-    mode: BufferMode, read_before_it_plays: int
-) -> None:
+async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer() -> None:
     """A read ahead of a full buffer waits where it would lose its start, until it plays."""
-    buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL, mode=mode)
+    buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
     length = buf.max_size_seconds + 30
     buf.fill(_make_source(length), source_name="test")
     playing = asyncio.Event()
@@ -1341,10 +1336,10 @@ async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer(
     async with asyncio.timeout(5):
         await buf.filled_up.wait()
         reading = asyncio.create_task(_read_ahead())
-        while len(received) < read_before_it_plays:
+        while len(received) < 12:
             await asyncio.sleep(0)
     await asyncio.sleep(0.05)
-    assert len(received) == read_before_it_plays
+    assert len(received) == 12
     assert buf.is_valid(0)
 
     playing.set()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -47,6 +48,8 @@ from tests.controllers.streams.transition_rig import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.controllers.streams import StreamsController
@@ -215,6 +218,52 @@ async def test_the_smallest_buffer_has_room_for_a_fade_in_a_flow_stream(
     tail = len(build.await_args.kwargs["fade_out_data"])
     assert held_back - 1 < tail / PCM_FORMAT.pcm_sample_size <= held_back
     assert build.await_args.kwargs["fade_in_bytes_len"] == tail
+    assert emitted == 240 * PCM_FORMAT.pcm_sample_size
+
+
+@pytest.mark.parametrize("rig", [UnlimitedProvider], indirect=True)
+async def test_a_track_whose_source_failed_while_it_was_read_ahead_is_opened_again(
+    rig: SlotRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read ahead that waits for its track to play hands over nothing of a failed source."""
+    outgoing, incoming = rig.play("track 0", "track 1", realtime=False)
+    breaks_off = asyncio.Event()
+    # past the 12 seconds that are read before the track plays
+    captures = [source(16, gate=breaks_off, fails=True), source(120)]
+
+    async def _outgoing_source() -> AsyncGenerator[bytes]:
+        async for second in source(100):
+            yield second
+        # the read ahead has its seconds, and the source it reads from fails before the end
+        while prepared._read_position < 11:
+            await asyncio.sleep(0)
+        breaks_off.set()
+        while not prepared.has_error:
+            await asyncio.sleep(0)
+        async for second in source(20):
+            yield second
+
+    rig.sources[outgoing.name] = _outgoing_source
+    rig.sources[incoming.name] = lambda: captures.pop(0)
+    for item in (outgoing, incoming):
+        assert item.streamdetails is not None
+        item.duration = item.streamdetails.duration = 120
+    install_mixer(rig, monkeypatch)
+    rig.mass.streams.get_crossfade_mode.return_value = SMART
+    rig.mass.streams.smart_fades_use_analysis = False
+    settings = {CONF_BUFFER_SIZE: BufferSize.MINIMAL}
+    rig.mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default=None: (
+        settings.get(key, default)
+    )
+    queue = rig.queues._queue_data[outgoing.queue_id].queue
+    prepared = await rig.capture(incoming)
+
+    async with asyncio.timeout(5):
+        emitted = await drain(
+            rig.audio.get_queue_flow_stream(queue, outgoing, PCM_FORMAT, SESSION_ID)
+        )
+
+    assert rig.opened[incoming.name] == 2
     assert emitted == 240 * PCM_FORMAT.pcm_sample_size
 
 

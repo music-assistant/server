@@ -1218,8 +1218,6 @@ class AudioBuffer:
     @property
     def _retain_seconds(self) -> int:
         """Return how many seconds of played audio a full window keeps for a skip back."""
-        if self.mode == BufferMode.ROLLING:
-            return 0
         # a fraction of the window, so most of it stays available for audio ahead
         return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
 

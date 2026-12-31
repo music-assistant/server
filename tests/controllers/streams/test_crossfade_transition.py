@@ -29,6 +29,7 @@ from tests.controllers.streams.transition_rig import (
     install_flow_item_streams,
     install_lossless_mixer,
     reported_crossfade_modes,
+    resident_buffer,
     two_track_flow_audio,
 )
 
@@ -593,6 +594,7 @@ async def _collecting_prefetcher(
     queue_item = SimpleNamespace(queue_item_id="item-2", streamdetails=streamdetails)
     prefetcher._queue_item_id = "item-2"
     prefetcher._streamdetails = cast("Any", streamdetails)
+    prefetcher._audio_buffer = resident_buffer()
     prefetcher._seek_position = 0
     prefetcher._stream = stream
     prefetcher._read_ahead = MagicMock()

@@ -868,6 +868,7 @@ class _IncomingFadePrefetcher:
         self._flow_layout = flow_layout
         self._queue_item_id: str | None = None
         self._streamdetails: StreamDetails | None = None
+        self._audio_buffer: AudioBuffer | None = None
         self._seek_position = 0
         self._stream: AsyncGenerator[bytes] | None = None
         self._read_ahead: ReadAhead | None = None
@@ -916,6 +917,8 @@ class _IncomingFadePrefetcher:
             or (streamdetails := next_item.streamdetails) is None
             # without a duration the read below cannot be kept clear of the track's end
             or not streamdetails.duration
+            # its buffer hands out each second once, and the fade needs the first ones
+            or not streamdetails.allow_seek
             or (audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
             or audio_buffer.has_error
             or not audio_buffer.is_valid()
@@ -941,6 +944,7 @@ class _IncomingFadePrefetcher:
         self._target = int(self._pcm_format.pcm_sample_size * overlap)
         self._queue_item_id = next_item.queue_item_id
         self._streamdetails = streamdetails
+        self._audio_buffer = audio_buffer
         self._seek_position = seek_position
         self._chunks = deque()
         self._read_ahead = ReadAhead(self._audio, streamdetails, from_item_start=not seek_position)
@@ -990,7 +994,14 @@ class _IncomingFadePrefetcher:
         # delivers just in time completes up to a chunk later: the flow stream takes that
         # read over and continues the same generator from there
         await self._stop_collecting()
-        if self._failed or (self._streamdetails is not None and self._streamdetails.stream_error):
+        assert self._audio_buffer is not None
+        if (
+            self._failed
+            or (self._streamdetails is not None and self._streamdetails.stream_error)
+            # a read that waits for the track to play does not see that its source failed
+            or self._audio_buffer.has_error
+            or not self._audio_buffer.is_valid(seek_position * 1000)
+        ):
             await self.close()
             return None
         chunks, stream, read_ahead = self._chunks, self._stream, self._read_ahead
@@ -1041,6 +1052,7 @@ class _IncomingFadePrefetcher:
         self._lead_in = None
         self._queue_item_id = None
         self._streamdetails = None
+        self._audio_buffer = None
         self._seek_position = 0
         self._chunks = deque()
         self._target = 0
