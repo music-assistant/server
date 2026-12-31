@@ -72,6 +72,7 @@ from .constants import (
     LOCALES,
     METADATA_LOOKUP_TASK_ID_PREFIX,
     METADATA_SCAN_BATCH_SIZE,
+    MISSING_METADATA_SCAN_BATCH_SIZE,
     MISSING_METADATA_SCAN_TASK_ID,
     MUSICBRAINZ_LINK_AWAY_MARGIN,
     MUSICBRAINZ_LINK_BATCH_SIZE,
@@ -623,7 +624,10 @@ class MetaDataController(
             task_id=MISSING_METADATA_SCAN_TASK_ID,
             name="Scan missing metadata",
             handler=self._scan_missing_metadata,
-            schedule=desired_schedule,
+            schedule=TaskSchedule.hourly(),
+            # an hourly run counts from the server start, so a random first run keeps
+            # installs that restart together (e.g. after an update) apart
+            initial_delay=random.uniform(0, 3600),  # noqa: S311 - spreads the schedule
             translation_key="scan_missing_metadata",
             translation_owner=self.translation_owner,
             # the task domain keeps its historical artist-only name along with the task id
@@ -695,10 +699,16 @@ class MetaDataController(
         """Collect the metadata of a batch of artists and albums without images, never refreshed."""
         update_current_task_progress_text("Searching for artists and albums without images")
         artists = await self._get_scan_batch(
-            self.mass.music.artists, DB_TABLE_ARTISTS, _missing_images_query(DB_TABLE_ARTISTS)
+            self.mass.music.artists,
+            DB_TABLE_ARTISTS,
+            _missing_images_query(DB_TABLE_ARTISTS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         albums = await self._get_scan_batch(
-            self.mass.music.albums, DB_TABLE_ALBUMS, _missing_images_query(DB_TABLE_ALBUMS)
+            self.mass.music.albums,
+            DB_TABLE_ALBUMS,
+            _missing_images_query(DB_TABLE_ALBUMS),
+            limit=MISSING_METADATA_SCAN_BATCH_SIZE,
         )
         items: list[Artist | Album] = [*artists, *albums]
         if not items:

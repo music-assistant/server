@@ -101,6 +101,9 @@ MUSICBRAINZ_RELINK_TASK_ID_PREFIX = "metadata_musicbrainz_relink"
 
 METADATA_SCAN_BATCH_SIZE = 25
 
+# artists, and albums, per hourly run of the missing metadata scan
+MISSING_METADATA_SCAN_BATCH_SIZE = 4
+
 # seconds after a library sync before the MusicBrainz link run it queues; the first sync after
 # a restart can finish before all music providers are loaded
 MUSICBRAINZ_LINK_SYNC_DELAY = 90

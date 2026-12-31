@@ -46,6 +46,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -85,6 +86,7 @@ from music_assistant.controllers.config.player_split import (
     migrate_player_split,
     remove_player_records_of_older_versions,
 )
+from music_assistant.controllers.metadata.constants import MISSING_METADATA_SCAN_TASK_ID
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
@@ -971,6 +973,11 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # Move the mDNS interface setting of the discovery to the network setting that took its place.
     # TODO: remove after 2.13 release
     if _migrate_zeroconf_interfaces_to_player_network(data):
+        changed = True
+
+    # Move the missing metadata scan from its former daily default to hourly.
+    # TODO: remove after 2.13 release
+    if _migrate_missing_metadata_scan_hourly(data):
         changed = True
 
     return changed
@@ -1961,6 +1968,41 @@ def _migrate_apple_music_sync_schedule(data: dict[str, Any]) -> bool:
         LOGGER.info("Moved %d Apple Music library sync task(s) to a daily schedule", migrated)
     # claim the marker even when nothing moved, so a 12 hour schedule picked later is kept
     data[CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED] = True
+    return True
+
+
+def _migrate_missing_metadata_scan_hourly(data: dict[str, Any]) -> bool:
+    """
+    Move the missing metadata scan from its former daily default to hourly, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Guarded by CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED so a
+    daily schedule the user picks afterwards is kept. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED):
+        return False
+    core_cfg = data.get(CONF_CORE)
+    tasks_cfg = core_cfg.get("tasks") if isinstance(core_cfg, dict) else None
+    task_states = tasks_cfg.get(TASK_STATE_CONFIG_KEY) if isinstance(tasks_cfg, dict) else None
+    state = (
+        task_states.get(MISSING_METADATA_SCAN_TASK_ID) if isinstance(task_states, dict) else None
+    )
+    schedule = state.get("schedule") if isinstance(state, dict) else None
+    every = schedule.get("every") if isinstance(schedule, dict) else None
+    if (
+        isinstance(schedule, dict)
+        and schedule.get("type") == TaskScheduleType.DAILY.value
+        # the former default ran every day, a longer interval is the user's choice
+        and not (isinstance(every, int) and every > 1)
+    ):
+        schedule["type"] = TaskScheduleType.HOURLY.value
+        schedule["every"] = 1
+        schedule.pop("hour", None)
+        schedule.pop("minute", None)
+        LOGGER.info("Moved the missing metadata scan to an hourly schedule")
+    # claim the marker even when nothing moved, so a daily schedule picked later is kept
+    data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] = True
     return True
 
 
