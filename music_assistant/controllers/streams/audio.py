@@ -140,7 +140,10 @@ from music_assistant.controllers.streams.audio_processing import (
     get_normalization_details,
 )
 from music_assistant.controllers.streams.constants import (
+    BUFFER_SIZE_MAP,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
+    CONF_BUFFER_SIZE,
+    CONF_BUFFER_SIZE_DEFAULT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     DSP_LIVE_AFTER_SAVE_SECONDS,
     DSP_LIVE_HEARD_MARGIN_SECONDS,
@@ -162,6 +165,7 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    BufferSize,
     PacingProfile,
     get_standard_crossfade_duration,
     output_pace,
@@ -224,6 +228,7 @@ from music_assistant.helpers.audio import (
     take_aligned_pcm,
     two_channel_output_mode,
 )
+from music_assistant.helpers.buffered_generator import buffered
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.dsp import (
     SUBWOOFER_BASS_GAIN,
@@ -1626,10 +1631,22 @@ class StreamsAudio:
                 f"got {type(media_item).__name__}"
             )
             raise InvalidDataError(msg)
+        buffer_size = BufferSize(
+            self.mass.config.get_raw_core_config_value(
+                "streams", CONF_BUFFER_SIZE, CONF_BUFFER_SIZE_DEFAULT
+            )
+        )
+        # read as many seconds ahead as the buffer of a queue holds: a source gives its stream
+        # slot back once it is read, which at playback speed would take as long as the item
+        item_audio = buffered(
+            self._get_item_audio(media_item, pcm_format, seek_position, queue_id, user),
+            buffer_size=BUFFER_SIZE_MAP[buffer_size],
+            min_buffer_before_yield=1,
+        )
         # Do not remove this pacing to "fix" slow buffering. See the usage policy.
         pace, _, catchup = output_pace(PacingProfile.BUFFERED)
         paced_audio = realtime_pcm_pacer(
-            self._get_item_audio(media_item, pcm_format, seek_position, queue_id, user),
+            item_audio,
             pcm_format,
             FILE_HEAD_START[PacingProfile.BUFFERED],
             pace,

@@ -42,9 +42,11 @@ import music_assistant.controllers.streams.audio as audio_mod
 import music_assistant.models.music_provider as music_provider_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import (
+    BUFFER_SIZE_MAP,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
     STREAM_SLOT_WAIT_TIMEOUT,
+    BufferSize,
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
@@ -134,6 +136,8 @@ class _Source(MusicProvider):
         super().__init__(MagicMock(), manifest, config)
         self.available = True
         self.seconds = 3
+        # whether it hands its audio over at playback speed
+        self.is_realtime = False
         self.duration: float | None = 180
         self.allow_seek = True
         # raised for the stream details of an item, and once the seconds are delivered
@@ -177,6 +181,8 @@ class _Source(MusicProvider):
         self.open_streams += 1
         try:
             for second in range(seek_position, self.seconds):
+                if self.is_realtime:
+                    await asyncio.sleep(1)
                 marker = f"{self.instance_id}@{second}".encode()
                 yield marker.ljust(PCM_FORMAT.pcm_sample_size, b"\x00")
             if self.audio_error is not None:
@@ -230,6 +236,7 @@ def _controller(
     mass.player_queues.queue_data_or_none.side_effect = queues.get
     mass.webserver.auth.get_user = AsyncMock(side_effect=users.get)
     mass.streams.get_config_value.side_effect = lambda key, **_kwargs: settings[key]
+    mass.config.get_raw_core_config_value.return_value = BufferSize.MINIMAL
     set_music_source_access(
         mass, {instance_id: (access or {}).get(instance_id) for instance_id in providers}
     )
@@ -412,9 +419,10 @@ async def test_an_item_without_a_usable_source_is_not_found(mapped: bool) -> Non
 
 
 @pytest.mark.parametrize("ending", ["read to its end", "closed", "cancelled", "broken off"])
-async def test_the_stream_slot_is_held_until_the_stream_ends(ending: str) -> None:
-    """However a stream ends, its source is closed and its stream slot is free again."""
+async def test_the_source_is_closed_however_the_stream_ends(ending: str) -> None:
+    """A source with more audio than is read ahead is open until then, on its stream slot."""
     controller = _controller(source := _Source(HOME_DEEZER))
+    source.seconds = BUFFER_SIZE_MAP[BufferSize.MINIMAL] + 10
     if ending == "broken off":
         source.audio_error = AudioError("the source broke off")
     stream = controller.get_item_stream(_track(_mapping(HOME_DEEZER)), PCM_FORMAT)
@@ -428,23 +436,41 @@ async def test_the_stream_slot_is_held_until_the_stream_ends(ending: str) -> Non
                 if ending == "cancelled":
                     await asyncio.Event().wait()
 
-    await anext(stream)
-    assert _holds_slot(source)
-    if ending == "closed":
-        await stream.aclose()
-    elif ending == "cancelled":
-        reader = asyncio.create_task(_read_on())
-        await reading.wait()
-        reader.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await reader
-    elif ending == "broken off":
-        with pytest.raises(AudioError, match="the source broke off"):
+    with virtual_loop_clock():
+        await anext(stream)
+        await asyncio.sleep(60)
+        assert _holds_slot(source)
+        if ending == "closed":
+            await stream.aclose()
+        elif ending == "cancelled":
+            reader = asyncio.create_task(_read_on())
+            await reading.wait()
+            reader.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reader
+        elif ending == "broken off":
+            with pytest.raises(AudioError, match="the source broke off"):
+                await _read_on()
+        else:
             await _read_on()
-    else:
-        await _read_on()
 
     assert not _holds_slot(source)
+
+
+async def test_a_source_that_is_read_ahead_gives_its_slot_back() -> None:
+    """The only stream of a source is there for another player while an item plays out."""
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.seconds = BUFFER_SIZE_MAP[BufferSize.MINIMAL]
+    track = _track(_mapping(HOME_DEEZER))
+    everything = _from(HOME_DEEZER, source.seconds)
+
+    with virtual_loop_clock():
+        async with aclosing(controller.get_item_stream(track, PCM_FORMAT)) as stream:
+            first = await anext(stream)
+            await asyncio.sleep(1)
+            assert not _holds_slot(source)
+            assert await _played(controller.get_item_stream(track, PCM_FORMAT)) == everything
+            assert [first.rstrip(b"\x00").decode(), *await _played(stream)] == everything
 
 
 async def test_the_slot_kept_for_a_queue_is_there_for_its_audio(
@@ -664,6 +690,21 @@ async def test_the_audio_goes_out_at_playback_speed_after_a_head_start() -> None
     # ten seconds behind after the reader's stall: half a second for each second of audio
     assert received[80:98] == pytest.approx([29 + 0.5 * second for second in range(18)])
     assert received[98:] == pytest.approx([38, 39])
+
+
+async def test_the_audio_of_a_slow_source_is_handed_on_as_it_comes() -> None:
+    """A source that delivers at playback speed is not waited for to read it ahead."""
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.is_realtime = True
+    source.seconds = 10
+    loop = asyncio.get_running_loop()
+
+    with virtual_loop_clock():
+        started = loop.time()
+        stream = controller.get_item_stream(_track(_mapping(HOME_DEEZER)), PCM_FORMAT)
+        received = [loop.time() - started async for _ in stream]
+
+    assert received == pytest.approx(range(1, 11))
 
 
 async def test_it_is_no_play_and_leaves_the_queue_alone() -> None:

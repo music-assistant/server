@@ -1534,8 +1534,8 @@ class StreamsController(CoreController):
 
         For a provider that needs the audio of an item itself. It is the plain audio of the
         item, without volume normalization, crossfade or DSP. It does not count as a play and
-        changes nothing in a queue. Close the stream when it is not read to its end: it keeps
-        a stream of the music source in use while it is open.
+        changes nothing in a queue. Close the stream when it is not read to its end: it can
+        keep a stream of the music source in use while it is open.
 
         The provider mappings of the item decide where the audio can come from: pass a copy
         with only one of them to get that exact copy of the item. The next one is tried when a
