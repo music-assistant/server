@@ -1554,6 +1554,13 @@ async def test_the_stream_of_the_bridge_reports_its_own_format() -> None:
 
 # ---------------------------------------------------------------- live stream metadata
 
+# what the players controller starts a live source with, before the source says what it plays
+CONNECT_MEDIA = PlayerMedia(
+    uri="spotify_connect://audio_source/player_1",
+    media_type=MediaType.AUDIO_SOURCE,
+    title="Spotify Connect",
+    source_id="player_1",
+)
 LIVE_MEDIA = PlayerMedia(
     uri="library://radio/1",
     media_type=MediaType.RADIO,
@@ -1754,3 +1761,104 @@ async def test_the_item_that_plays_next_gets_no_live_title() -> None:
     await asyncio.sleep(0)
 
     assert _sent_metadata(player)["title"] == LIVE_MEDIA.title
+
+
+async def test_a_stream_without_album_artist_and_cover_hands_over_empty_text() -> None:
+    """A Jivelite screen fails on a null: what is not known goes out as an empty string."""
+    player, mass = _connected_player()
+    mass.player_queues.get.return_value = None
+    mass.streams.resolve_stream_url = AsyncMock(return_value="http://127.0.0.1:8097/source.wav")
+
+    await player.play_media(CONNECT_MEDIA)
+
+    metadata = cast("MagicMock", player.client).play_url.await_args.kwargs["metadata"]
+    assert (metadata["album"], metadata["artist"], metadata["image_url"]) == ("", "", "")
+
+
+async def test_a_live_source_hands_its_track_to_the_player() -> None:
+    """Spotify Connect plays many tracks in one stream: the player is told which one plays."""
+    player, _mass = _player_playing_a_live_source()
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    metadata = _sent_metadata(player)
+    assert metadata["title"] == "Highway Star"
+    assert metadata["artist"] == "Deep Purple"
+    assert metadata["album"] == "Machine Head"
+    assert metadata["image_url"] == PLAYER_ARTWORK_URL
+    assert metadata["duration"] == 368
+
+
+async def test_the_next_track_of_a_live_source_keeps_nothing_of_the_one_before() -> None:
+    """A track without artist, album and cover must not show those of the previous track."""
+    player, _mass = _player_playing_a_live_source()
+    _client_of(player).current_media.metadata |= {
+        "artist": "Deep Purple",
+        "album": "Machine Head",
+        "image_url": PLAYER_ARTWORK_URL,
+        "duration": 368,
+    }
+    cast("MagicMock", player.player).current_media = PlayerMedia(
+        uri=CONNECT_MEDIA.uri, media_type=MediaType.AUDIO_SOURCE, title="Untitled"
+    )
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    metadata = _sent_metadata(player)
+    assert metadata["title"] == "Untitled"
+    assert (metadata["artist"], metadata["album"], metadata["image_url"]) == ("", "", "")
+    assert metadata["duration"] is None
+
+
+async def test_a_resumed_live_source_hands_its_track_over_again() -> None:
+    """A resume is a new stream while the track stays the same, so no media update follows it."""
+    player, mass = _player_playing_a_live_source()
+    cast("MagicMock", player.provider).mass = mass
+    mass.player_queues.get.return_value = None
+    mass.streams.resolve_stream_url = AsyncMock(return_value="http://127.0.0.1:8097/source.wav")
+    _client_of(player).play_url = AsyncMock()
+    _client_of(player).elapsed_seconds = 0
+
+    await player.play_media(CONNECT_MEDIA)
+    await asyncio.sleep(0)
+
+    assert _sent_metadata(player)["title"] == "Highway Star"
+
+
+@pytest.mark.parametrize("held_by_bridge", [True, False], ids=["bridge_stream", "announcement"])
+async def test_a_live_source_is_not_written_onto_another_stream(held_by_bridge: bool) -> None:
+    """The stream of the bridge has its own updates, and an announcement is not the source."""
+    player, _mass = _player_playing_a_live_source()
+    if held_by_bridge:
+        player.sendspin_bridge = MagicMock(owns_stream=True)
+    else:
+        _client_of(player).current_media.metadata = {"item_id": "http://announcement.mp3"}
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    cast("AsyncMock", player.client.update_metadata).assert_not_awaited()
+
+
+def _player_playing_a_live_source() -> tuple[SqueezelitePlayer, MagicMock]:
+    """Return a player that plays a track of Spotify Connect, alongside its mocked mass instance."""
+    player, mass = _player_playing_a_radio(
+        PlayerMedia(
+            uri=CONNECT_MEDIA.uri,
+            media_type=MediaType.AUDIO_SOURCE,
+            title="Highway Star",
+            artist="Deep Purple",
+            album="Machine Head",
+            image_url="https://cdn.example/cover.jpg",
+            duration=368,
+            source_id="player_1",
+        )
+    )
+    _client_of(player).current_media.metadata = {
+        "item_id": CONNECT_MEDIA.uri,
+        "title": CONNECT_MEDIA.title,
+        "queue_item_id": None,
+    }
+    return player, mass

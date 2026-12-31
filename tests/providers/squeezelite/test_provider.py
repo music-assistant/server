@@ -16,9 +16,10 @@ from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
-from music_assistant_models.enums import EventType, ProtocolRole, ProviderFeature
+from music_assistant_models.enums import EventType, MediaType, ProtocolRole, ProviderFeature
 from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.event import MassEvent
+from music_assistant_models.player import PlayerMedia
 
 from music_assistant.helpers.timeline_clock import TimelineClock
 from music_assistant.models.player_provider import PlayerProvider
@@ -147,6 +148,24 @@ def test_the_players_own_position_is_used_without_a_matching_queue_track(
     """None leaves the position to the player's own elapsed time."""
     provider = _elapsed_provider(metadata=metadata, queue_item_id=queue_item_id)
     assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
+
+
+@pytest.mark.parametrize(
+    ("held_item", "expected"),
+    [("connect://1", 42.0), ("http://announcement.mp3", None)],
+    ids=["live_source", "announcement"],
+)
+def test_the_position_in_a_live_source_is_the_one_the_source_reports(
+    held_item: str, expected: float | None
+) -> None:
+    """A stream of Spotify Connect plays on from track to track, so its own time is of no use."""
+    provider = _elapsed_provider(metadata={"item_id": held_item})
+    provider.get_protocol.return_value.player = MagicMock(
+        current_media=PlayerMedia(uri="connect://1", media_type=MediaType.AUDIO_SOURCE),
+        corrected_elapsed_time=42.0,
+    )
+
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == expected
 
 
 async def test_the_cli_reports_the_name_and_position_music_assistant_shows() -> None:

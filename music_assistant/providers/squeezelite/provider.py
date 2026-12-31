@@ -11,7 +11,7 @@ from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from aioslimproto.server import SlimServer
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, EventType, ProtocolRole
+from music_assistant_models.enums import ConfigEntryType, EventType, MediaType, ProtocolRole
 from music_assistant_models.errors import MusicAssistantError, SetupFailedError
 
 from music_assistant.constants import CONF_PORT, VERBOSE_LOG_LEVEL
@@ -182,7 +182,7 @@ class SqueezelitePlayerProvider(PlayerProvider):
         return mass_player.name if mass_player else None
 
     def _lookup_elapsed(self, player_id: str) -> float | None:
-        """Return a player's position in the track from its Sendspin bridge or queue, else None."""
+        """Return the position in the track from the bridge, queue or live source, else None."""
         bridge = self.bridge_manager.get_bridge(player_id)
         if bridge and (position := bridge.position_in_track) is not None:
             return position
@@ -197,6 +197,16 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 and queue.current_item.queue_item_id == media.metadata.get("queue_item_id")
             ):
                 return queue.corrected_elapsed_time
+        # the stream of a live source plays on from track to track
+        if (
+            media
+            and (protocol := self.get_protocol(player_id))
+            and (player := protocol.player)
+            and (live := player.current_media)
+            and live.media_type == MediaType.AUDIO_SOURCE
+            and live.uri == media.metadata.get("item_id")
+        ):
+            return player.corrected_elapsed_time
         return None
 
     async def _validate_all_ports(

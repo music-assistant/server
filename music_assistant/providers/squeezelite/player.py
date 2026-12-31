@@ -363,6 +363,8 @@ class SqueezelitePlayer(PlayerProtocol):
             send_flush=True,
             auto_play=False,
         )
+        # a live source that resumes plays on in the same track, so no media update follows
+        self._sync_live_stream_metadata()
         self._sync_elapsed_after_flush()
         # the client's event for the new stream comes after the queue reads this media
         self._update_current_media()
@@ -471,17 +473,22 @@ class SqueezelitePlayer(PlayerProtocol):
         self._update_current_media()
 
     def _sync_live_stream_metadata(self) -> None:
-        """Hand the current title, artist and cover of a radio stream to the player."""
+        """Hand what a radio stream or live source plays now to the player."""
         if (player := self.player) is None or (live := player.current_media) is None:
             return
-        if live.media_type != MediaType.RADIO:
+        if live.media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE):
             # a track does not change what it carries while it plays, and the player may already hold the
             # next track in its buffering media — this must not write one item's data onto another
             return
-        if (media := self.client.current_media) is None:
+        if self._plays_for_bridge or (media := self.client.current_media) is None:
+            # the Sendspin bridge updates the metadata of its own stream
             return
         if media.metadata.get("queue_item_id") != live.queue_item_id:
             # the player holds the item that will play next (gapless buffering), not this one
+            return
+        is_live_source = live.media_type == MediaType.AUDIO_SOURCE
+        if is_live_source and media.metadata.get("item_id") != live.uri:
+            # a live source has no queue item: the player holds something else, an announcement
             return
         if not live.title:
             return
@@ -490,8 +497,13 @@ class SqueezelitePlayer(PlayerProtocol):
         # written even when empty: a station that sends no ICY titles would otherwise keep the
         # artist of the one heard before it
         metadata["artist"] = live.artist or ""
-        if cover := self.player_artwork_url(live.image_url):
-            metadata["image_url"] = cover
+        if is_live_source:
+            metadata["album"] = live.album or ""
+            metadata["duration"] = None if live.duration is None else round(live.duration)
+        cover = self.player_artwork_url(live.image_url)
+        if cover or is_live_source:
+            # a station keeps the cover it has, the next track of a live source does not
+            metadata["image_url"] = cover or ""
         if metadata == media.metadata:
             return
         self.mass.create_task(self.client.update_metadata(cast("MediaMetadata", metadata)))
@@ -515,9 +527,10 @@ class SqueezelitePlayer(PlayerProtocol):
             {
                 "item_id": media.uri,
                 "title": media.title,
-                "album": media.album,
-                "artist": media.artist,
-                "image_url": media.image_url,
+                # never None: the screen of a Jivelite fails on a null
+                "album": media.album or "",
+                "artist": media.artist or "",
+                "image_url": media.image_url or "",
                 "duration": None if duration is None else round(duration),
                 "source_id": media.source_id,
                 "queue_item_id": media.queue_item_id,
