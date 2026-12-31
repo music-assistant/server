@@ -584,6 +584,16 @@ class PlayerProtocol(ABC):
         )
 
     @property
+    def playback_quality_protocol_id(self) -> str:
+        """
+        Return the id of the protocol whose playback quality settings decide what this one is sent.
+
+        That is its own id, unless it is a bridge that sends its audio on in the playback
+        quality of the protocol it rides on.
+        """
+        return self.protocol_id
+
+    @property
     def playable_formats(self) -> list[PlayableFormat]:
         """
         Return the codecs the player plays, in order of preference, with their rates and depths.

@@ -11,7 +11,9 @@ fetches its audio over HTTP can first try other playback quirks, on the advice o
 those count until the server restarts and are never saved.
 
 The settings it looks at are those of the protocol the player plays through, as the config of
-the player holds them. Besides its own problems it offers the ones that protocol declares.
+the player holds them. Its playback quality settings can be those of another protocol: a bridge
+can follow the quality of the protocol it rides on. Besides its own problems it offers the ones
+that the protocol the player plays through declares.
 """
 
 from __future__ import annotations
@@ -133,13 +135,14 @@ PLAYER_PROVIDERS_STEP_ID: Final[str] = "player_providers"
 # the step that explains how to get a player found, before the report
 PLAYER_NOT_FOUND_STEP_ID: Final[str] = "player_not_found"
 
-# the settings of the protocol a player plays through that the troubleshooter looks at
-PLAYBACK_SETTING_KEYS: Final = (
+# the playback quality settings, which can be those of the protocol a bridge rides on
+QUALITY_SETTING_KEYS: Final = (
     CONF_PLAYBACK_QUALITY,
     CONF_RADIO_PLAYBACK_QUALITY,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
-    CONF_PLAYBACK_METHOD,
 )
+# the settings of the protocol a player plays through that the troubleshooter looks at
+PLAYBACK_SETTING_KEYS: Final = (*QUALITY_SETTING_KEYS, CONF_PLAYBACK_METHOD)
 LOSSLESS_LEVELS: Final = (
     PlaybackQuality.LOSSLESS_UNCOMPRESSED,
     PlaybackQuality.LOSSLESS_COMPRESSED,
@@ -148,7 +151,7 @@ LOSSLESS_LEVELS: Final = (
 
 @dataclass
 class _PlaybackSettings:
-    """The settings of the protocol a player plays through."""
+    """The settings that decide how the protocol a player plays through plays."""
 
     # protocol: the protocol the player plays through, None while it has none to play through
     protocol: PlayerProtocol | None
@@ -320,7 +323,8 @@ async def get_group_leader_values(
     Return the group leader of a player, with the given playback settings keyed for the leader.
 
     A player that is synced to a group leader plays the audio the leader fetches for the group,
-    so a playback setting of the player takes effect with the leader set the same.
+    so a playback setting of the player takes effect with the leader set the same. The playback
+    quality is left out for a player or leader on a bridge that follows another protocol's.
 
     :param mass: The MusicAssistant instance.
     :param player: The player the settings are for.
@@ -330,12 +334,19 @@ async def get_group_leader_values(
     """
     if not player.synced_to or (leader := mass.players.get_player(player.synced_to)) is None:
         return None
-    leader_settings = await _get_playback_settings(
-        mass, leader, mass.players.get_playback_protocol(leader)
+    leader_protocol = mass.players.get_playback_protocol(leader)
+    leader_settings = await _get_playback_settings(mass, leader, leader_protocol)
+    # each member of such a group is sent its audio in the quality of its own settings
+    own_quality = any(
+        protocol is not None and protocol.playback_quality_protocol_id != protocol.protocol_id
+        for protocol in (mass.players.get_playback_protocol(player), leader_protocol)
     )
     leader_values: dict[str, ConfigValueType] = {}
     for key, value in values.items():
-        entry = leader_settings.entries.get(key.rsplit(CONF_PROTOCOL_KEY_SPLITTER, 1)[-1])
+        bare_key = key.rsplit(CONF_PROTOCOL_KEY_SPLITTER, 1)[-1]
+        if own_quality and bare_key in QUALITY_SETTING_KEYS:
+            continue
+        entry = leader_settings.entries.get(bare_key)
         if entry is not None and offers(entry, value):
             leader_values[entry.key] = value
     return (leader, leader_values) if leader_values else None
@@ -353,7 +364,7 @@ async def _troubleshoot_described(
     :param engine: The AI engine to ask.
     """
     mass = session.mass
-    target = await _get_ai_target(mass, player, settings.protocol)
+    target = await _get_ai_target(mass, player, settings)
     if (outcome := await run_ai_troubleshooter(session, engine, target)) is None:
         return
     if outcome.changes:
@@ -552,6 +563,8 @@ async def _get_playback_settings(
     """
     Return the settings of the protocol a player plays through.
 
+    The playback quality settings are those of the protocol that decides its quality.
+
     :param mass: The MusicAssistant instance.
     :param player: The player.
     :param protocol: The protocol the player plays through.
@@ -559,20 +572,24 @@ async def _get_playback_settings(
     """
     if protocol is None:
         return _PlaybackSettings(protocol=None, entries={})
-    # the settings of its own protocol are the unprefixed ones in the config of the player
-    prefix = (
-        ""
-        if protocol is player.own_protocol
-        else f"{protocol.protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}"
-    )
     config = await mass.config.get_player_config(player.player_id)
+    own_protocol_id = player.own_protocol.protocol_id if player.own_protocol else None
+    entries: dict[str, ConfigEntry] = {}
+    for key in (*PLAYBACK_SETTING_KEYS, *extra_keys):
+        protocol_id = (
+            protocol.playback_quality_protocol_id
+            if key in QUALITY_SETTING_KEYS
+            else protocol.protocol_id
+        )
+        # the settings of its own protocol are the unprefixed ones in the config of the player
+        prefix = (
+            "" if protocol_id == own_protocol_id else f"{protocol_id}{CONF_PROTOCOL_KEY_SPLITTER}"
+        )
+        if (entry := config.values.get(f"{prefix}{key}")) is not None:
+            entries[key] = entry
     return _PlaybackSettings(
         protocol=protocol,
-        entries={
-            key: config.values[f"{prefix}{key}"]
-            for key in (*PLAYBACK_SETTING_KEYS, *extra_keys)
-            if f"{prefix}{key}" in config.values
-        },
+        entries=entries,
         output_protocol=config.values.get(CONF_PREFERRED_OUTPUT_PROTOCOL),
     )
 
@@ -742,18 +759,20 @@ def _get_report_details(mass: MusicAssistant, player: Player, settings: _Playbac
 
 
 async def _get_ai_target(
-    mass: MusicAssistant, player: Player, protocol: PlayerProtocol | None
+    mass: MusicAssistant, player: Player, playback_settings: _PlaybackSettings
 ) -> AITarget:
     """
     Return what an AI engine gets to see of a player: its device, state and settings.
 
-    The settings are its own and those of the protocol it plays through, by their bare key;
-    the errors are those of the provider of that protocol.
+    The settings are its own and those of the protocol it plays through, by their bare key, with
+    the playback quality settings that decide what that protocol is sent; the errors are those of
+    the provider of that protocol.
 
     :param mass: The MusicAssistant instance.
     :param player: The player.
-    :param protocol: The protocol the player plays through.
+    :param playback_settings: The playback settings of the player.
     """
+    protocol = playback_settings.protocol
     config = await mass.config.get_player_config(player.player_id)
     # the settings of the player and its own protocol have no prefix in its config, and those
     # of another protocol a prefix that holds the id of the device
@@ -770,6 +789,12 @@ async def _get_ai_target(
             for key, entry in config.values.items()
             if key.startswith(prefix)
         }
+    # a bridge can follow the quality of the protocol it rides on
+    settings |= {
+        key: entry
+        for key, entry in playback_settings.entries.items()
+        if key in QUALITY_SETTING_KEYS
+    }
     details = [
         "It is about a player.",
         *_get_device_lines(player, protocol),

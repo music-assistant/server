@@ -81,7 +81,8 @@ A `PlayerProtocol` ([player_protocol.py](../../models/player_protocol.py)) is th
 provider implements for one device: what the device reports (`_attr_*` values and the overridable
 properties) and the commands to it. It reports its `role` (see below), whether it only exists while
 connected (`session_only`) and, for a transport that rides on another protocol, the protocol it rides
-on (`underlying_protocol_id`). While it is attached, `protocol.player` is its player; its
+on (`underlying_protocol_id`) and the one whose playback quality settings decide what it is sent
+(`playback_quality_protocol_id`, itself by default). While it is attached, `protocol.player` is its player; its
 `update_state()` publishes through that player. Its config is its own record (`protocol.config`).
 
 A protocol has no published state of its own. Its provider finds its own protocol objects through
