@@ -837,6 +837,8 @@ class StreamsController(CoreController):
         # one of the two servers that authenticates (and that browsers reach over https)
         self.live_announcements.setup()
         self.visualizer_relay.setup()
+        # analysis workers open their links on the webserver as well
+        self._audio_analysis.worker_pool.setup()
 
     async def close(self) -> None:
         """Cleanup on exit."""

@@ -37,6 +37,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     AudioAnalysisController,
 )
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
@@ -240,7 +241,7 @@ async def rig() -> AsyncIterator[_Rig]:
     controller.set_audio_analysis = AsyncMock()  # type: ignore[method-assign]
     controller.record_analysis_failure = AsyncMock()  # type: ignore[method-assign]
     mass.streams.audio_analysis = controller
-    controller.setup()
+    controller.worker_pool.setup()
     path, handler, method = mass.webserver.register_dynamic_route.call_args.args
     app = web.Application()
     app.router.add_route(method, path, handler)
@@ -422,21 +423,31 @@ async def test_busy_worker_leaves_the_next_session_local(rig: _Rig) -> None:
     assert [conn.in_use for conn in rig.pool.connections_of(WORKER_ID)] == [True]
 
 
-async def test_cancel_closes_the_link(rig: _Rig) -> None:
-    """Cancelling a session on a worker ends it there, without a result or a failure."""
+@pytest.mark.parametrize("ending", ["cancel", "abort", "unload", "finalize_while_unloading"])
+async def test_session_that_ends_early_closes_the_link(rig: _Rig, ending: str) -> None:
+    """A session on a worker that is cancelled, aborted or unloaded ends there, without a result."""
     worker = await rig.connect_idle()
     (connection,) = rig.pool.connections_of(WORKER_ID)
     assert await rig.provider.start_analysis("remote", _streamdetails("remote"), STREAM_FORMAT)
     await rig.provider.feed_pcm_chunk("remote", STREAM_CHUNKS[0])
 
-    await rig.provider.cancel("remote")
+    if ending == "cancel":
+        await rig.provider.cancel("remote")
+    elif ending == "abort":
+        await rig.provider.abort("remote", "no audio")
+    elif ending == "unload":
+        await rig.provider.unload()
+    else:
+        rig.provider.unloading = True
+        await rig.provider.finalize("remote")
 
     assert not await connection.send_audio(b"")
     await worker.task
     assert worker.ended is not None
     await _until(lambda: not rig.pool.connections_of(WORKER_ID))
     rig.controller.set_audio_analysis.assert_not_awaited()  # type: ignore[attr-defined]
-    rig.controller.record_analysis_failure.assert_not_awaited()  # type: ignore[attr-defined]
+    recorded = rig.controller.record_analysis_failure.await_count  # type: ignore[attr-defined]
+    assert recorded == (1 if ending == "abort" else 0)
 
 
 async def test_lost_link_records_no_failure(rig: _Rig) -> None:
@@ -554,3 +565,13 @@ async def test_removed_worker_loses_its_links(rig: _Rig) -> None:
     assert rig.config.data["core/streams/analysis_workers"] == []
     with pytest.raises(AnalysisLinkError):
         await rig.connect()
+
+
+async def test_route_of_workers_opens_with_the_streams_controller() -> None:
+    """The streams controller opens the route of analysis workers when it starts."""
+    streams = MagicMock()
+    streams._audio_analysis.setup_database = AsyncMock()
+
+    await StreamsController.post_setup(streams)
+
+    streams._audio_analysis.worker_pool.setup.assert_called_once_with()

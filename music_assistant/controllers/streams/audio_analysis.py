@@ -494,8 +494,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self.worker_pool = AnalysisWorkerPool(self.mass)
 
     def setup(self) -> None:
-        """Register the nightly background scan task and open the route of analysis workers."""
-        self.worker_pool.setup()
+        """Register the nightly background scan task."""
         utc_hour, utc_minute = local_clock_time_to_utc(0, 0)
         self.mass.tasks.register_scheduled_task(
             task_id=BACKGROUND_SCAN_TASK_ID,
