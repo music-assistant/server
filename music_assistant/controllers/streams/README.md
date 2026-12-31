@@ -45,6 +45,7 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Audio overlay: a sound effect (e.g. rain) mixed into queue playback
 - Announcement and live source streaming
 - Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
+- What a visualizer draws of the audio a player plays (see [Visualizer Data](visualizer/README.md))
 - Guards of the usage policy: every stream of provider audio to a player paced to about playback speed, a limit on the streams a provider runs at once, background analysis of local files only, and no audio for a community provider that asks another provider directly (see [Pacing](#pacing), [Audio Analysis](#audio-analysis) and [An Item outside a Queue](#an-item-outside-a-queue))
 
 ## Network Architecture
@@ -121,6 +122,7 @@ controllers/streams/
     structure.py       - Mastered fade-out and coda detection
     vocal.py           - Vocal activity windows and the vocal collision math
     helpers.py         - Shared constants plus energy, beat grid and key helpers
+  visualizer/          - VisualizerSource and VisualizerRelay: what a visualizer draws of the audio a player plays, with a README of its own
 ```
 
 Supporting modules in `helpers/`:

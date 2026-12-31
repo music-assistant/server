@@ -211,8 +211,9 @@ Manages individual WebSocket connections:
 - PKCE S256 verification of client code verifiers
 
 **Audio websocket handshake ([helpers/ws_handshake.py](helpers/ws_handshake.py)):**
-- Login of the websocket routes a client streams audio to, live announcements and the
-  microphone of a room correction session, which are not part of the websocket API
+- Login of the websocket routes that are not part of the websocket API: live announcements and
+  the microphone of a room correction session, which a client streams audio to, and the
+  [visualizer](../streams/visualizer/README.md)
 - Ingress connections are signed in from the HA headers, others send an `auth` message with
   their token first, and the user needs the scope the route asks for
 - Reads the first messages with a timeout, and closes a rejected connection with the reason
@@ -819,9 +820,10 @@ The gateway routes each incoming channel by its label:
   - `http_proxy`: proxied HTTP requests (album art and other assets)
 - **Registered routes**: `register_dynamic_route(..., webrtc_channel=<name>)` accepts both
   `<name>` and `ws:<name>:<unique id>`. Live announcements use `live_announcement`.
-  MilkDrop uses `ws:milkdrop_visualizer:<id>` so a player switch can open a new channel
-  while the old one closes. Only identical labels collide within a session. Each route
-  decides how many concurrent streams it allows.
+  A visualizer uses `ws:visualizer:<id>` so a player switch can open a new channel
+  while the old one closes (`milkdrop_visualizer` is another name of the same route, there
+  while the MilkDrop provider is loaded). Only identical labels collide within a session.
+  Each route decides how many concurrent streams it allows.
 
 The gateway looks up registered routes on the webserver each time a channel opens, so
 registrations survive gateway restarts. The API channel must be signed in first. The route
@@ -1255,7 +1257,7 @@ webserver/
 │   ├── auth_providers.py               # Authentication providers
 │   ├── login_flow.py                   # Pending sign-ins, transport and PKCE verification
 │   ├── ssl.py                          # SSL certificate helpers
-│   └── ws_handshake.py                 # Login of the websocket routes that take audio
+│   └── ws_handshake.py                 # Login of the websocket routes for audio and the visualizer
 └── remote_access/
     ├── __init__.py                     # Remote access manager
     └── gateway.py                      # WebRTC gateway implementation

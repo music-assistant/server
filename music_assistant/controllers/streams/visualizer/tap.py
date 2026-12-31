@@ -1,46 +1,60 @@
 """
-Audio tap for the MilkDrop visualizer: waveform frames straight from playback.
+The source of visualizer data: frames straight from the audio a player plays.
 
 Reads the decoded PCM that the streams controller already buffers for the item
-a player is playing, so any player produces a waveform whatever protocol it
-renders over. The read is passive - it takes no audio away from playback and
-changes nothing about grouping or output protocol - so watching the visualizer
-never interrupts what is playing.
+a player is playing, so any player can be watched whatever protocol it renders
+over. The read is passive - it takes no audio away from playback and changes
+nothing about grouping or output protocol - so watching a visualizer never
+interrupts what is playing.
 
-Frames carry a play-at timestamp in the relay's clock domain. The tap anchors
-the track's media timeline to that clock from the queue's reported position,
-so a viewer draws each frame around the time it is audible. How closely that
-matches depends on how precisely the player reports its position.
+Frames carry a play-at timestamp on the server's clock. The tap anchors the
+track's media timeline to that clock from the queue's reported position, so a
+viewer draws each frame around the time it is audible. How closely that matches
+depends on how precisely the player reports its position.
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
-import struct
 import time
 from collections import deque
 from typing import TYPE_CHECKING, cast
 
-import numpy as np
 from music_assistant_models.enums import PlaybackState
 from music_assistant_models.media_items import MediaItemPalette
-from orjson import dumps
 
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
-from music_assistant.controllers.streams.audio_buffer import AudioBufferDiscarded, AudioBufferEOF
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
+
+from .features import FeatureExtractor, features_available
+from .messages import (
+    VisualizerColors,
+    VisualizerFrame,
+    VisualizerMessage,
+    VisualizerReset,
+    VisualizerType,
+)
 
 if TYPE_CHECKING:
+    import logging
+    from collections.abc import Callable, Collection
+
+    import numpy as np
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.player_queue import PlayerQueue
     from music_assistant_models.queue_item import QueueItem
 
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+    from music_assistant.mass import MusicAssistant
     from music_assistant.models.audio_analysis import AudioAnalysisData
-    from music_assistant.models.player import Player
-    from music_assistant.providers.milkdrop_visualizer.provider import MilkdropVisualizerProvider
 
 WAVE_SAMPLES = 1024
+# A higher sample rate is brought down to at most this, which bounds the traffic and makes a
+# hi-res track look like a CD.
+MAX_SAMPLE_RATE = 48000
+# Size of a sample of the mono 16 bit PCM the frames are made of.
+SAMPLE_BYTES = 2
 # Derived from the model, so a field added upstream is forwarded automatically.
 COLOR_FIELDS = tuple(field.name for field in dataclasses.fields(MediaItemPalette))
 # How far ahead of audible a frame is released; viewers schedule by timestamp.
@@ -52,50 +66,53 @@ LEAD_SECONDS = 5.0
 # Scaled by playback speed where compared: report jitter lives in wall-clock
 # time and inflates by the speed factor on its way into media time.
 RESYNC_THRESHOLD_SECONDS = 3.0
-# Poll interval while there is nothing to read: idle player, or the tap having
-# read as far ahead as it may.
+# How long a tap waits for more audio, or for a player to play, before it looks
+# again at what plays and at the frames that are due.
 IDLE_POLL_SECONDS = 0.5
 # The neural beat tracker lands ~5-10s into a track, so a track that has beats
 # at all rarely has them at its first frame. Capped so a track that will never
 # have them stops asking.
 BEAT_RETRY_SECONDS = 3.0
 BEAT_RETRY_ATTEMPTS = 30
-# Ceiling on one viewer's outbound queue.
-VIEWER_QUEUE_FRAMES = 1024
 # How far behind now the ring keeps released frames. An attaching viewer draws
 # the newest past frame at once, and the rest of the ring is the lead ahead.
 RING_PAST_SECONDS = 1.0
-# Memory ceiling on frames held back before they are due (~8MB per tap). About
-# 3 min at 44.1kHz and less at higher rates, still far beyond any fetch burst;
-# past it the tap stops reading and accepts a hole.
-PENDING_FRAMES = 8192
-
-# Wire tags, matching the format documented in relay.py.
-WAVE_FRAME_TAG = 22
-BEAT_FRAME_TAG = 17
+# Memory ceiling on the audio read ahead (~11MB per tap), far beyond any fetch
+# burst; past it the tap stops reading and accepts a hole.
+HELD_SECONDS = 120
 
 
 def server_now_us() -> int:
-    """Return the relay's clock in microseconds, the domain frame timestamps live in."""
+    """Return the server's clock in microseconds, the domain frame timestamps live in."""
     # Monotonic: a viewer only ever needs the server's clock to be consistent
     # with itself, and a wall clock stepping under NTP would strand every frame
     # already scheduled.
     return int(time.monotonic() * 1_000_000)
 
 
-def pack_wave_frame(timestamp_us: int, samples: bytes) -> bytes:
-    """Pack one waveform tail for the wire."""
-    return struct.pack(">Bq", WAVE_FRAME_TAG, timestamp_us) + samples
+def visualizer_sample_rate(sample_rate: int) -> int:
+    """
+    Return the sample rate of the audio a visualizer gets.
+
+    :param sample_rate: The sample rate of the audio in the playback buffer.
+    """
+    return sample_rate // _rate_divider(sample_rate)
 
 
-def wave_frame_timestamp(frame: bytes) -> int:
-    """Return the play-at timestamp of a packed waveform frame."""
-    return int(struct.unpack_from(">q", frame, 1)[0])
+def pcm_to_visualizer_audio(data: bytes, pcm_format: AudioFormat) -> bytes:
+    """
+    Return a PCM chunk as the mono 16 bit PCM the frames of a visualizer are made of.
 
+    :param data: Raw interleaved PCM as the playback buffer holds it.
+    :param pcm_format: The buffer's PCM format.
+    """
+    # numpy is imported where it is used to keep it off the server startup path
+    import numpy as np  # noqa: PLC0415
 
-def pack_beat_frame(timestamp_us: int, is_downbeat: bool) -> bytes:
-    """Pack one beat schedule entry for the wire."""
-    return struct.pack(">BqB", BEAT_FRAME_TAG, timestamp_us, 1 if is_downbeat else 0)
+    mono = pcm_to_mono(data, pcm_format)
+    if (divider := _rate_divider(pcm_format.sample_rate)) > 1:
+        mono = mono[: mono.size - mono.size % divider].reshape(-1, divider).mean(axis=1)
+    return np.rint(np.clip(mono, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
 
 def pcm_to_mono(data: bytes, pcm_format: AudioFormat) -> np.ndarray:
@@ -105,6 +122,8 @@ def pcm_to_mono(data: bytes, pcm_format: AudioFormat) -> np.ndarray:
     :param data: Raw interleaved PCM as the playback buffer holds it.
     :param pcm_format: The buffer's PCM format, giving bit depth and channel count.
     """
+    import numpy as np  # noqa: PLC0415
+
     bit_depth = pcm_format.bit_depth
     if bit_depth == 24:
         # No numpy dtype covers packed 24-bit, so assemble the samples by byte.
@@ -148,45 +167,6 @@ def palette_payload(palette: MediaItemPalette | None) -> dict[str, list[int] | N
     return payload
 
 
-class ViewerQueue:
-    """
-    Outbound queue for one viewer.
-
-    Bounded so a stalled browser cannot stall the tap, but control messages
-    (stream/clear, stream/end) are never dropped: losing one would leave the
-    viewer animating stale audio after a seek or track change.
-    """
-
-    def __init__(self, capacity: int = VIEWER_QUEUE_FRAMES) -> None:
-        """
-        Initialize the queue.
-
-        :param capacity: Maximum number of pending items before eviction kicks in.
-        """
-        self._items: deque[bytes | str] = deque()
-        self._capacity = capacity
-        self._wakeup = asyncio.Event()
-
-    def push(self, item: bytes | str) -> None:
-        """Enqueue an item, evicting the oldest waveform frame when full."""
-        if len(self._items) >= self._capacity:
-            for index, queued in enumerate(self._items):
-                if isinstance(queued, bytes):
-                    del self._items[index]
-                    break
-            else:
-                self._items.popleft()
-        self._items.append(item)
-        self._wakeup.set()
-
-    async def get(self) -> bytes | str:
-        """Wait for and return the next item."""
-        while not self._items:
-            self._wakeup.clear()
-            await self._wakeup.wait()
-        return self._items.popleft()
-
-
 @dataclasses.dataclass
 class TrackCursor:
     """Where a tap has read to in the current track, and how its media time maps to the clock."""
@@ -194,13 +174,19 @@ class TrackCursor:
     item_id: str
     # Clock time at which this track's media time zero was (or will be) audible.
     anchor_us: int
-    # Next 1-second buffer chunk to read; chunk N is second N of the track.
+    # Next 1-second buffer chunk to read; chunk N is second N of the media time.
     next_chunk: int
-    # Samples left over from the previous chunk, and the media time they start at.
-    carry: np.ndarray
-    carry_media: float
+    # Sample rate of the audio the frames are made of.
+    sample_rate: int
+    # Audio left over from the previous chunk, and the media time it starts at.
+    carry: bytes = b""
+    carry_media: float = 0.0
     # Media seconds per wall-clock second (atempo, audiobooks/podcasts).
     speed: float = 1.0
+    # Of a live stream: its buffer, and the chunk the position of its player counts from.
+    live_start: tuple[AudioBuffer, int] | None = None
+    # Made with the first frames of this timeline, when this server can.
+    features: FeatureExtractor | None = None
 
     def playhead(self) -> float:
         """Return where the anchor says the audible playhead is now, in media seconds."""
@@ -211,8 +197,24 @@ class TrackCursor:
         return self.anchor_us + int(media_seconds / self.speed * 1_000_000)
 
 
+@dataclasses.dataclass(eq=False)
+class Subscriber:
+    """One party that watches a player."""
+
+    types: frozenset[VisualizerType]
+    callback: Callable[[VisualizerMessage], None]
+
+    def wants(self, message: VisualizerMessage) -> bool:
+        """Return whether a message is for this subscriber."""
+        if isinstance(message, VisualizerReset):
+            return True
+        if isinstance(message, VisualizerColors):
+            return VisualizerType.COLOR in self.types
+        return message.type in self.types
+
+
 class Tap:
-    """One reader of a player's audio, shared by every viewer watching that player."""
+    """One reader of a player's audio, shared by everyone who watches that player."""
 
     def __init__(self, player_id: str) -> None:
         """
@@ -221,17 +223,20 @@ class Tap:
         :param player_id: The player whose audio this tap follows.
         """
         self.player_id = player_id
-        self.queues: set[ViewerQueue] = set()
-        # Beat frames with their scheduled timestamps, so viewers that attach
-        # mid-track still receive the rest of the track's downbeats.
-        self.beats: deque[tuple[int, bytes]] = deque(maxlen=4096)
-        # Frames read ahead, held until within LEAD_SECONDS of audible.
-        self.pending: deque[tuple[int, bytes]] = deque()
+        self.subscribers: list[Subscriber] = []
+        # The beats of the rest of the track, so subscribers that join mid-track
+        # still receive the ones ahead.
+        self.beats: list[VisualizerFrame] = []
+        # Audio read ahead with its chunk number, held as mono 16 bit PCM until
+        # within LEAD_SECONDS of audible.
+        self.held: deque[tuple[int, bytes]] = deque()
         # Released frames from RING_PAST_SECONDS ago through the release lead,
-        # replayed to a viewer that attaches mid-track.
-        self.ring: deque[bytes] = deque()
-        # Latest color@v1 fields, replayed to viewers that attach mid-track.
-        self.last_color: dict[str, list[int] | None] = {}
+        # replayed to a subscriber that joins mid-track.
+        self.ring: deque[VisualizerFrame] = deque()
+        # What started the current timeline, None while nothing plays.
+        self.timeline: VisualizerReset | None = None
+        # Latest palette, replayed to subscribers that join mid-track.
+        self.colors: VisualizerColors | None = None
         # Beat analysis already fetched for the current item, so a re-anchor
         # (a seek) rebuilds the schedule without querying again. Positive only:
         # a cached miss would suppress analysis that lands late in the track.
@@ -239,17 +244,41 @@ class Tap:
         self.task: asyncio.Task[None] | None = None
         self.beats_task: asyncio.Task[None] | None = None
 
-    def fan_out(self, frame: bytes | str) -> None:
-        """Deliver a packed frame to every attached viewer queue."""
-        for queue in self.queues:
-            queue.push(frame)
+    def backlog(self) -> list[VisualizerMessage]:
+        """Return what a subscriber that joins now has missed and still needs."""
+        now_us = server_now_us()
+        messages: list[VisualizerMessage] = [self.timeline] if self.timeline else []
+        messages += self.ring
+        messages += [beat for beat in self.beats if beat.timestamp_us > now_us]
+        if self.colors is not None:
+            messages.append(self.colors)
+        return messages
 
-    def apply_color(self, payload: dict[str, list[int] | None]) -> None:
-        """Cache a color@v1 payload and fan it out."""
-        self.last_color = payload
-        self.fan_out(dumps({"type": "color", "payload": payload}).decode())
+    def deliver(self, subscriber: Subscriber, message: VisualizerMessage) -> None:
+        """Hand a message to one subscriber, if it is still there and asked for it."""
+        if subscriber in self.subscribers and subscriber.wants(message):
+            subscriber.callback(message)
 
-    def reset(self, message: str) -> None:
+    def fan_out(self, message: VisualizerMessage) -> None:
+        """Hand a message to every subscriber that asked for it."""
+        for subscriber in tuple(self.subscribers):
+            self.deliver(subscriber, message)
+
+    def release(self, frames: list[VisualizerFrame]) -> None:
+        """
+        Hand out frames that are due, and keep them for subscribers that join later.
+
+        :param frames: The frames, in the order they are heard.
+        """
+        self.ring.extend(frames)
+        oldest_us = server_now_us() - int(RING_PAST_SECONDS * 1_000_000)
+        # keep the ring to what an attaching viewer can use
+        while self.ring and self.ring[0].timestamp_us < oldest_us:
+            self.ring.popleft()
+        for frame in frames:
+            self.fan_out(frame)
+
+    def reset(self, message: VisualizerReset) -> None:
         """Drop everything scheduled from a timeline that no longer applies."""
         # a hydration still in flight would land beats for that dead timeline
         if self.beats_task is not None:
@@ -257,93 +286,85 @@ class Tap:
             self.beats_task = None
         self.ring.clear()
         self.beats.clear()
-        self.pending.clear()
+        self.held.clear()
+        self.timeline = message if message.playing else None
         self.fan_out(message)
 
 
-class TapManager:
-    """Creates, shares and tears down the audio taps."""
+class VisualizerSource:
+    """The one source of visualizer data, which reads a player's audio while someone watches it."""
 
-    def __init__(self, provider: MilkdropVisualizerProvider) -> None:
+    def __init__(self, mass: MusicAssistant, logger: logging.Logger) -> None:
         """
-        Initialize the tap manager.
+        Initialize the source.
 
-        :param provider: The loaded MilkDrop visualizer provider instance.
+        :param mass: The MusicAssistant instance.
+        :param logger: Logger of the streams controller this source belongs to.
         """
-        self.mass = provider.mass
-        self.provider = provider
-        self.logger = provider.logger.getChild("tap")
-        # One shared tap per player id, refcounted by viewer queues.
+        self.mass = mass
+        self.logger = logger.getChild("visualizer")
+        # One shared tap per player that is watched.
         self._taps: dict[str, Tap] = {}
-        self._lock = asyncio.Lock()
 
-    async def acquire(self, player: Player) -> Tap:
+    def subscribe(
+        self,
+        player_id: str,
+        types: Collection[VisualizerType],
+        callback: Callable[[VisualizerMessage], None],
+    ) -> Callable[[], None]:
         """
-        Return the shared tap for a player, creating it on first use.
+        Watch what a player plays, until the returned function is called.
 
-        :param player: The player whose audio to follow.
+        The callback runs on the event loop. It gets the frames of the given types at most
+        LEAD_SECONDS before their audio is heard (beats: all that the track still has), and a
+        VisualizerReset when those it got no longer apply. When something plays already, it gets
+        what is still ahead before this returns. A callback that raises gets nothing more.
+
+        :param player_id: The player to watch, which does not have to play.
+        :param types: What to watch.
+        :param callback: Called with each message.
         """
-        async with self._lock:
-            if (existing := self._taps.get(player.player_id)) is not None:
-                return existing
-            tap = Tap(player.player_id)
-            self._taps[player.player_id] = tap
-            tap.task = self.mass.create_task(self._run(tap))
-            self.logger.info("Waveform tap following %s", player.name)
-            return tap
+        if (tap := self._taps.get(player_id)) is None:
+            tap = self._taps[player_id] = Tap(player_id)
+            # everyone who watches the player shares this task, so it runs as none of them
+            with system_auth_context():
+                tap.task = self.mass.create_task(self._run(tap))
+            self.logger.debug("Visualizer tap following %s", player_id)
 
-    def schedule_release(self, player_id: str) -> None:
-        """
-        Tear down a tap whose last viewer just left.
-
-        Keyed per player with abort_existing, so a player never accumulates
-        releases: an earlier one could otherwise tear down a tap that a later
-        viewer created.
-
-        :param player_id: The player whose tap may now be idle.
-        """
-        self.mass.create_task(
-            self._release(player_id),
-            task_id=f"milkdrop_release_{player_id}",
-            abort_existing=True,
-        )
-
-    async def close(self) -> None:
-        """Tear down every live tap."""
-        async with self._lock:
-            for tap in self._taps.values():
-                self._stop(tap)
-            self._taps.clear()
-
-    def pending_beat_frames(self, tap: Tap) -> list[bytes]:
-        """
-        Return the tap's beat frames that are still in the future.
-
-        :param tap: The tap whose beat schedule to filter.
-        """
-        now_us = server_now_us()
-        return [frame for timestamp_us, frame in tap.beats if timestamp_us > now_us]
-
-    async def _release(self, player_id: str) -> None:
-        """Stop and forget a tap as soon as its last viewer goes."""
-        async with self._lock:
-            tap = self._taps.get(player_id)
-            if tap is None or tap.queues:
+        def unsubscribe() -> None:
+            if subscriber not in tap.subscribers:
                 return
-            self._taps.pop(player_id, None)
-            self._stop(tap)
-            self.logger.info("Waveform tap for %s removed (viewers gone)", player_id)
+            tap.subscribers.remove(subscriber)
+            if not tap.subscribers:
+                self._stop(tap)
+
+        def guarded(message: VisualizerMessage) -> None:
+            # an error in one subscriber must not end the tap for the others
+            try:
+                callback(message)
+            except Exception:
+                self.logger.exception("A visualizer of %s failed, so it is dropped", player_id)
+                unsubscribe()
+
+        subscriber = Subscriber(frozenset(types), guarded)
+        backlog = tap.backlog()
+        tap.subscribers.append(subscriber)
+        for message in backlog:
+            tap.deliver(subscriber, message)
+        return unsubscribe
 
     def _stop(self, tap: Tap) -> None:
-        """Cancel a tap's reader and anything still working for it."""
+        """Forget a tap that nobody watches any more, with its reader and what works for it."""
+        del self._taps[tap.player_id]
         for task in (tap.task, tap.beats_task):
             if task is not None:
                 task.cancel()
         tap.task = None
         tap.beats_task = None
+        self.logger.debug("Visualizer tap for %s removed", tap.player_id)
 
     async def _run(self, tap: Tap) -> None:
-        """Read the player's audio for as long as the tap lives, packing frames for its viewers."""
+        """Read the player's audio for as long as the tap lives, making frames of it."""
         cursor: TrackCursor | None = None
         while True:
             try:
@@ -366,7 +387,7 @@ class TapManager:
         source = self._playing_source(tap.player_id)
         if source is None:
             if cursor is not None:
-                tap.reset('{"type": "stream/end"}')
+                tap.reset(VisualizerReset(playing=False, sample_rate=None))
             await asyncio.sleep(IDLE_POLL_SECONDS)
             return None
         queue, item, buffer = source
@@ -374,30 +395,29 @@ class TapManager:
         cursor = self._align(
             tap, cursor, item, queue.corrected_elapsed_time, buffer, queue.playback_speed
         )
-        self._release_due(tap)
-        # Read everything retained as soon as it is: players fetch in gulps, so
-        # the eviction edge jumps, and the cursor must stay well ahead of it.
-        should_read = len(tap.pending) < PENDING_FRAMES and cursor.next_chunk < (
-            buffer.first_buffered_chunk + buffer.seconds_available
-        )
-        if not should_read:
-            await asyncio.sleep(IDLE_POLL_SECONDS)
+        # the next held second can be due already
+        wait = 0 if await self._render_due(tap, cursor) else IDLE_POLL_SECONDS
+        if len(tap.held) >= HELD_SECONDS:
+            await asyncio.sleep(wait)
             return cursor
+        # Read everything the buffer has as soon as it is there: players fetch in
+        # gulps, so the eviction edge jumps, and a live stream keeps next to nothing
+        # of what it handed out. The wait is bounded, as a seek, new colors and the
+        # frames that come due do not wait for more audio.
+        reading = asyncio.timeout(wait)
         try:
-            pcm = await buffer.read_chunk_for_analysis(cursor.next_chunk)
-        except AudioBufferEOF:
-            # read past the end of a track that is still finishing; the next
-            # item takes over as soon as the queue moves on
-            await asyncio.sleep(IDLE_POLL_SECONDS)
+            async with reading:
+                pcm = await buffer.read_chunk_for_analysis(cursor.next_chunk)
+        except Exception:  # noqa: BLE001
+            # nothing to read for now: the audio is still to come, the source ended or
+            # failed while its audio plays on, or the retained window moved past us
+            # (_align catches up next pass)
+            if not reading.expired():
+                await asyncio.sleep(wait)
             return cursor
-        except AudioBufferDiscarded:
-            # the retained window moved past us; _align catches up next pass
-            await asyncio.sleep(IDLE_POLL_SECONDS)
-            return cursor
-        self._emit_chunk(tap, cursor, pcm, buffer.pcm_format)
-        # a resident chunk is read without suspending, so a catch-up burst
-        # would otherwise hold the event loop for its whole length
-        await asyncio.sleep(0)
+        audio = await asyncio.to_thread(pcm_to_visualizer_audio, pcm, buffer.pcm_format)
+        tap.held.append((cursor.next_chunk, audio))
+        cursor.next_chunk += 1
         return cursor
 
     def _playing_source(self, player_id: str) -> tuple[PlayerQueue, QueueItem, AudioBuffer] | None:
@@ -420,7 +440,7 @@ class TapManager:
         tap: Tap,
         cursor: TrackCursor | None,
         item: QueueItem,
-        playhead: float,
+        position: float,
         buffer: AudioBuffer,
         speed: float = 1.0,
     ) -> TrackCursor:
@@ -428,20 +448,27 @@ class TapManager:
         Return a cursor whose timeline still matches what the player is playing.
 
         A new track, a seek, a resume or a speed change re-anchors the media
-        timeline to the relay clock. Falling behind the buffer's retained
+        timeline to the server's clock. Falling behind the buffer's retained
         window does not: the cursor catches up on the same timeline.
 
         :param tap: The tap being fed.
         :param cursor: The cursor in use, if the tap already has one.
         :param item: The queue item now playing.
-        :param playhead: Media position the queue reports for it, in seconds.
+        :param position: Position the queue reports for it, in seconds.
         :param buffer: The item's PCM buffer.
         :param speed: Playback speed the queue plays the item at.
         """
-        oldest = buffer.first_buffered_chunk
+        oldest = buffer.first_readable_chunk
+        sample_rate = visualizer_sample_rate(buffer.pcm_format.sample_rate)
+        # Chunk N is second N of an item, except of a live stream. That has no start, so the
+        # position of its player counts from where its reader joined the buffer.
+        live_start = (buffer, buffer.reader_start) if buffer.is_live_stream else None
+        playhead = position + live_start[1] if live_start else position
         if (
             cursor is not None
             and cursor.item_id == item.queue_item_id
+            and cursor.live_start == live_start
+            and cursor.sample_rate == sample_rate
             and cursor.speed == speed
             and abs(cursor.playhead() - playhead) <= RESYNC_THRESHOLD_SECONDS * speed
         ):
@@ -453,66 +480,82 @@ class TapManager:
             item_id=item.queue_item_id,
             anchor_us=server_now_us() - int(playhead / speed * 1_000_000),
             next_chunk=start_chunk,
-            carry=np.zeros(0, dtype=np.float32),
-            carry_media=float(start_chunk),
+            sample_rate=sample_rate,
             speed=speed,
+            live_start=live_start,
         )
-        tap.reset('{"type": "stream/clear"}')
+        tap.reset(VisualizerReset(playing=True, sample_rate=sample_rate))
         self._schedule_beats(tap, item, cursor.anchor_us, speed)
         return cursor
 
-    def _release_due(self, tap: Tap) -> None:
+    async def _render_due(self, tap: Tap, cursor: TrackCursor) -> bool:
         """
-        Move pending frames whose play-at time has arrived into the ring and fan them out.
+        Turn the next held second into frames and hand them out, once all of it is due.
 
-        Also trims the ring to its past window.
-
-        :param tap: The tap whose pending queue to release from.
+        :param tap: The tap whose audio is due.
+        :param cursor: The cursor on the timeline of that audio.
+        :return: Whether there was one.
         """
-        now_us = server_now_us()
-        threshold_us = now_us + int(LEAD_SECONDS * 1_000_000)
-        while tap.pending and tap.pending[0][0] <= threshold_us:
-            _, frame = tap.pending.popleft()
-            tap.ring.append(frame)
-            tap.fan_out(frame)
-        oldest_us = now_us - int(RING_PAST_SECONDS * 1_000_000)
-        # keep the ring to what an attaching viewer can use
-        while tap.ring and wave_frame_timestamp(tap.ring[0]) < oldest_us:
-            tap.ring.popleft()
+        if not tap.held:
+            return False
+        chunk, audio = tap.held[0]
+        if cursor.media_to_clock_us(chunk + 1) > server_now_us() + int(LEAD_SECONDS * 1_000_000):
+            return False
+        tap.held.popleft()
+        # in a thread: on a slow machine this takes long enough to be heard in playback
+        tap.release(await asyncio.to_thread(self._render_second, cursor, chunk, audio))
+        return True
 
-    def _emit_chunk(
-        self, tap: Tap, cursor: TrackCursor, pcm: bytes, pcm_format: AudioFormat
-    ) -> None:
-        """Turn one second of PCM into packed waveform frames and hold them for release."""
-        sample_rate = pcm_format.sample_rate
-        mono = pcm_to_mono(pcm, pcm_format)
-        chunk_media = float(cursor.next_chunk)
-        if abs(cursor.carry_media + cursor.carry.size / sample_rate - chunk_media) > 0.001:
+    def _render_second(
+        self, cursor: TrackCursor, chunk: int, audio: bytes
+    ) -> list[VisualizerFrame]:
+        """
+        Turn one second of audio into frames, in the order they are heard.
+
+        :param cursor: The cursor on the timeline of the audio.
+        :param chunk: The number of the buffer chunk the audio is from.
+        :param audio: The audio, as pcm_to_visualizer_audio returns it.
+        """
+        import numpy as np  # noqa: PLC0415
+
+        sample_rate = cursor.sample_rate
+        carried = len(cursor.carry) / SAMPLE_BYTES / sample_rate
+        if abs(cursor.carry_media + carried - chunk) > 0.001:
             # the leftover belongs to audio we are no longer continuing from
-            cursor.carry = np.zeros(0, dtype=np.float32)
-            cursor.carry_media = chunk_media
-        mono = np.concatenate([cursor.carry, mono])
+            cursor.carry = b""
+            cursor.carry_media = float(chunk)
+        samples = np.frombuffer(cursor.carry + audio, dtype="<i2")
+        waveform = np.rint(samples / 32767.0 * 127.0 + 128.0).astype(np.uint8).tobytes()
+        frames: list[VisualizerFrame] = []
         offset = 0
-        while mono.size - offset >= WAVE_SAMPLES:
-            window = mono[offset : offset + WAVE_SAMPLES]
+        while len(waveform) - offset >= WAVE_SAMPLES:
+            window = waveform[offset : offset + WAVE_SAMPLES]
             offset += WAVE_SAMPLES
-            quantized = np.rint(np.clip(window, -1.0, 1.0) * 127.0 + 128.0).astype(np.uint8)
             # stamped at the end of the window, the instant it finishes sounding
-            end_media = cursor.carry_media + offset / sample_rate
-            timestamp_us = cursor.media_to_clock_us(end_media)
-            frame = pack_wave_frame(timestamp_us, quantized.tobytes())
-            tap.pending.append((timestamp_us, frame))
-        cursor.carry = mono[offset:].copy()
+            timestamp_us = cursor.media_to_clock_us(cursor.carry_media + offset / sample_rate)
+            frames.append(VisualizerFrame(VisualizerType.WAVEFORM, timestamp_us, window))
+        cursor.carry = samples[offset:].tobytes()
         cursor.carry_media += offset / sample_rate
-        cursor.next_chunk += 1
+        if cursor.features is None and features_available():
+            cursor.features = FeatureExtractor(sample_rate)
+        if cursor.features is not None:
+            # in media time, as it starts over when the timestamps and the samples do not
+            # advance together, which at another speed they do not on the clock
+            frames += [
+                VisualizerFrame(kind, cursor.media_to_clock_us(media_us / 1_000_000), data)
+                for kind, media_us, data in cursor.features.process(audio, chunk * 1_000_000)
+            ]
+        frames.sort(key=lambda frame: frame.timestamp_us)
+        return frames
 
     def _sync_color(self, tap: Tap) -> None:
         """Fan out the track palette whenever it changes (once per track, in practice)."""
         player = self.mass.players.get_player(tap.player_id)
         media = player.current_media if player is not None else None
-        payload = palette_payload(media.palette if media is not None else None)
-        if payload != tap.last_color:
-            tap.apply_color(payload)
+        colors = VisualizerColors(palette_payload(media.palette if media is not None else None))
+        if colors != tap.colors:
+            tap.colors = colors
+            tap.fan_out(colors)
 
     def _schedule_beats(
         self, tap: Tap, item: QueueItem, anchor_us: int, speed: float = 1.0
@@ -533,7 +576,7 @@ class TapManager:
             return
         tap.beats_task = self.mass.create_task(
             self._hydrate_beats(tap, item, anchor_us, speed),
-            task_id=f"milkdrop_beats_{tap.player_id}",
+            task_id=f"visualizer_beats_{tap.player_id}",
             abort_existing=True,
         )
 
@@ -583,8 +626,14 @@ class TapManager:
             timestamp_us = anchor_us + int(float(beat) / speed * 1_000_000)
             if timestamp_us <= now_us:
                 continue
-            frame = pack_beat_frame(timestamp_us, float(beat) in downbeats)
-            tap.beats.append((timestamp_us, frame))
+            flags = b"\x01" if float(beat) in downbeats else b"\x00"
+            frame = VisualizerFrame(VisualizerType.BEAT, timestamp_us, flags)
+            tap.beats.append(frame)
             tap.fan_out(frame)
             scheduled += 1
         self.logger.debug("Scheduled %s of %s beat(s)", scheduled, len(beats))
+
+
+def _rate_divider(sample_rate: int) -> int:
+    """Return the whole factor that brings a sample rate down to at most MAX_SAMPLE_RATE."""
+    return -(-sample_rate // MAX_SAMPLE_RATE)

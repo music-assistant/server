@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from aiohttp import WSMsgType
@@ -17,7 +17,7 @@ from music_assistant.controllers.room_correction.constants import (
     RECORDINGS_ROUTE_PREFIX,
 )
 from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
-from music_assistant.controllers.streams.visualizer.relay import RELAY_ROUTE, MilkdropRelay
+from music_assistant.controllers.streams.visualizer.relay import RELAY_ROUTE
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.datetime import utc
 
@@ -155,8 +155,6 @@ async def test_the_audio_websockets_refuse_the_token(
 
     :param path: The path of the WebSocket route.
     """
-    if path == RELAY_ROUTE:
-        MilkdropRelay(MagicMock(mass=mass)).setup()
     auth = mass.webserver.auth
     closed = []
     for resource in (None, RESOURCE):

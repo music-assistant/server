@@ -1,192 +1,222 @@
 """
-WebSocket relay serving MilkDrop waveform frames to browser viewers.
+WebSocket relay serving the frames of the visualizer source to viewers.
 
-Fans the frames produced by the audio tap (see tap.py) out to the MA web
-frontend over a route on the MA webserver. Remote access clients reach the same
-route over a ws:milkdrop_visualizer:<unique id> data channel.
-
-A viewer names its player with ?player= on the URL or, over remote access, with
-"player" in its auth message; the URL wins.
-
-Wire format to the browser:
-- binary [22][ts:8 BE int64 µs][1024 x uint8, 0x80 = zero] - waveform tail
-- binary [17][ts:8][flags:1, bit0 = downbeat] - beat schedule entries
-- text {"type":"color","payload":{field: [r,g,b]|null, ...}} - changed color@v1 fields
-- text {"type":"stream/start"|"stream/clear"|"stream/end", ...}
-- replies to {"type":"client/time"} with {"type":"server/time"} (server clock)
+Fans the frames of a player (see tap.py) out to browsers and apps over a route
+on the MA webserver. Remote access clients reach the same route over a
+ws:visualizer:<unique id> data channel. README.md describes the wire format.
 """
 
 from __future__ import annotations
 
 import asyncio
+import struct
+from collections import deque
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final
 
 from aiohttp import WSMsgType, web
+from music_assistant_models.auth import Scope
 from music_assistant_models.enums import PlaybackState
 from orjson import dumps, loads
 
-from music_assistant.controllers.webserver.helpers.auth_middleware import (
-    get_authenticated_user,
-    is_request_from_ingress,
-)
+from music_assistant.controllers.webserver.helpers.auth_middleware import has_player_access
+from music_assistant.controllers.webserver.helpers.ws_handshake import WebsocketHandshake
 
-from .tap import TapManager, ViewerQueue, server_now_us
+from .features import FEATURE_RATE, FEATURE_TYPES, SPECTRUM_BANDS, features_available
+from .messages import (
+    VisualizerColors,
+    VisualizerFrame,
+    VisualizerMessage,
+    VisualizerType,
+)
+from .tap import server_now_us
 
 if TYPE_CHECKING:
+    import logging
     from collections.abc import Callable
 
+    from music_assistant_models.auth import User
+
+    from music_assistant.mass import MusicAssistant
     from music_assistant.models.player import Player
-    from music_assistant.providers.milkdrop_visualizer.provider import MilkdropVisualizerProvider
 
-RELAY_ROUTE = "/milkdrop_visualizer"
-RELAY_WEBRTC_CHANNEL = "milkdrop_visualizer"
+    from .tap import VisualizerSource
+
+RELAY_ROUTE: Final = "/visualizer"
+RELAY_WEBRTC_CHANNEL: Final = "visualizer"
+# What a viewer that names no types gets.
+DEFAULT_TYPES: Final = (VisualizerType.WAVEFORM, VisualizerType.BEAT, VisualizerType.COLOR)
+# The numbers of the Sendspin visualizer role; waveform is ours, on a number that is reserved there.
+FRAME_TAGS: Final = {
+    VisualizerType.LOUDNESS: 16,
+    VisualizerType.BEAT: 17,
+    VisualizerType.SPECTRUM: 19,
+    VisualizerType.PEAK: 20,
+    VisualizerType.WAVEFORM: 22,
+}
+# Ceiling on one viewer's outbound queue. A viewer that joins gets the whole lead at once, with
+# every beat of the rest of the track: thousands in a mix of half an hour.
+VIEWER_QUEUE_FRAMES: Final = 16384
 
 
-class MilkdropRelay:
-    """WebSocket relay serving waveform frames to browser viewers."""
+def wire_message(message: VisualizerMessage) -> bytes | str:
+    """Return a message as it travels to a viewer: a frame as bytes, any other as JSON text."""
+    if isinstance(message, VisualizerFrame):
+        return struct.pack(">Bq", FRAME_TAGS[message.type], message.timestamp_us) + message.data
+    if isinstance(message, VisualizerColors):
+        return dumps({"type": "color", "payload": message.palette}).decode()
+    if message.playing:
+        payload = {"sample_rate": message.sample_rate}
+        return dumps({"type": "stream/clear", "payload": payload}).decode()
+    return '{"type": "stream/end"}'
 
-    def __init__(self, provider: MilkdropVisualizerProvider) -> None:
+
+class ViewerQueue:
+    """
+    Outbound queue for one viewer.
+
+    Bounded so a stalled browser cannot pile up frames, but control messages
+    (stream/clear, stream/end) are never dropped: losing one would leave the
+    viewer animating stale audio after a seek or track change.
+    """
+
+    def __init__(self, capacity: int = VIEWER_QUEUE_FRAMES) -> None:
+        """
+        Initialize the queue.
+
+        :param capacity: Maximum number of pending items before eviction kicks in.
+        """
+        self._items: deque[bytes | str] = deque()
+        self._capacity = capacity
+        self._wakeup = asyncio.Event()
+
+    def push(self, item: bytes | str) -> None:
+        """Enqueue an item, evicting the oldest frame when full."""
+        if len(self._items) >= self._capacity:
+            for index, queued in enumerate(self._items):
+                if isinstance(queued, bytes):
+                    del self._items[index]
+                    break
+            else:
+                self._items.popleft()
+        self._items.append(item)
+        self._wakeup.set()
+
+    async def get(self) -> bytes | str:
+        """Wait for and return the next item."""
+        while not self._items:
+            self._wakeup.clear()
+            await self._wakeup.wait()
+        return self._items.popleft()
+
+
+class VisualizerRelay:
+    """WebSocket relay serving the frames of the visualizer source to viewers."""
+
+    def __init__(
+        self, mass: MusicAssistant, logger: logging.Logger, source: VisualizerSource
+    ) -> None:
         """
         Initialize the relay.
 
-        :param provider: The loaded MilkDrop visualizer provider instance.
+        :param mass: The MusicAssistant instance.
+        :param logger: Logger of the streams controller this relay belongs to.
+        :param source: The source of the frames.
         """
-        self.provider = provider
-        self.mass = provider.mass
-        self.logger = provider.logger.getChild("relay")
-        self.taps = TapManager(provider)
+        self.mass = mass
+        self.logger = logger.getChild("visualizer")
+        self._source = source
+        # A rejected viewer gives up, so the log tells why: it shows no picture and no reason.
+        self._handshake = WebsocketHandshake(mass, self.logger, "visualizer")
         self._unregister: Callable[[], None] | None = None
         self._sessions: set[web.WebSocketResponse] = set()
 
     def setup(self) -> None:
         """Register the WebSocket route on the MA webserver."""
         self._unregister = self.mass.webserver.register_dynamic_route(
-            RELAY_ROUTE, self._handle_ws, "GET", webrtc_channel=RELAY_WEBRTC_CHANNEL
+            RELAY_ROUTE, self.handle_ws, "GET", webrtc_channel=RELAY_WEBRTC_CHANNEL
         )
-        self.logger.info("MilkDrop visualizer relay active on %s", RELAY_ROUTE)
 
     async def close(self) -> None:
-        """Unregister the route, close live viewers, and tear down the taps."""
+        """Unregister the route and close live viewers."""
         if self._unregister is not None:
             self._unregister()
             self._unregister = None
-        # Close viewers explicitly: on a provider reload they would otherwise
+        # Close viewers explicitly: on a reload they would otherwise
         # freeze on a dead route until they happened to reconnect.
         for ws in list(self._sessions):
             with suppress(Exception):
                 await ws.close()
-        await self.taps.close()
 
-    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
-        """Serve one browser connection: tap the target player's audio and stream frames."""
+    async def handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        """Serve one viewer: stream the frames of the player it watches until it leaves."""
         ws = web.WebSocketResponse(heartbeat=25)
         await ws.prepare(request)
-
-        if (auth := await self._authenticate(request, ws)) is None:
-            return ws
-
-        query = request.query.get("player") or auth.get("player")
-        target = self._resolve_target(query)
-        if target is None:
-            self.logger.warning("No player to visualize for %s", query or "any player")
-            await ws.send_str(
-                dumps(
-                    {
-                        "type": "error",
-                        "message": "no such player",
-                    }
-                ).decode()
-            )
-            await ws.close()
-            return ws
-        self.logger.debug("Viewer session: query=%r -> target %s", query, target.name)
-
-        queue = ViewerQueue()
-        tap = await self.taps.acquire(target)
-        tap.queues.add(queue)
         self._sessions.add(ws)
-
         try:
-            types = ["waveform", "beat", "color"]
-            await ws.send_str(
-                dumps(
-                    {
-                        "type": "stream/start",
-                        "payload": {"visualizer": {"types": types}},
-                    }
-                ).decode()
-            )
-            replayed_waves = list(tap.ring)
-            replayed_beats = self.taps.pending_beat_frames(tap)
-            for frame in replayed_waves + replayed_beats:
-                await ws.send_bytes(frame)
-            if tap.last_color:
-                await ws.send_str(dumps({"type": "color", "payload": tap.last_color}).decode())
-            self.logger.debug(
-                "Replayed %s waveform frame(s), %s pending beat(s) and color=%s to the viewer",
-                len(replayed_waves),
-                len(replayed_beats),
-                bool(tap.last_color),
-            )
-            await self._serve_session(ws, queue)
+            if (wanted := await self._sign_in(request, ws)) is not None:
+                await self._serve_session(ws, *wanted)
         finally:
-            # Detach synchronously; the release runs detached so the request
-            # handler (and its socket) is not held open for its duration.
             self._sessions.discard(ws)
-            tap.queues.discard(queue)
-            self.taps.schedule_release(target.player_id)
             if not ws.closed:
                 await ws.close()
         return ws
 
-    async def _authenticate(
+    async def _sign_in(
         self, request: web.Request, ws: web.WebSocketResponse
-    ) -> dict[str, Any] | None:
+    ) -> tuple[str, list[VisualizerType]] | None:
         """
-        Authenticate a viewer connection, mirroring the Sendspin proxy handshake.
+        Sign a viewer in and find out what it wants to watch.
 
-        Ingress requests are authenticated by Home Assistant via headers;
-        everything else must send `{"type": "auth", "token": ...}` first.
+        The player and the types are on the URL or, for remote access, in the auth
+        message; the URL wins.
 
         :param request: The incoming HTTP request.
         :param ws: The prepared WebSocket response.
-        :return: The viewer's auth message (empty for Ingress), or None when it was rejected.
+        :return: The player to watch and the types to send, None when the viewer was refused.
         """
-
-        async def reject(reason: bytes) -> dict[str, Any] | None:
-            # A rejected viewer closes with 4001 and gives up, so without this the
-            # failure is invisible on both ends: no picture and no explanation.
-            self.logger.warning("Rejected viewer from %s: %s", request.remote, reason.decode())
-            await ws.close(code=4001, message=reason)
+        signed_in = await self._handshake.sign_in(
+            request, ws, Scope.PLAYERS_READ, "Not allowed to see players"
+        )
+        if signed_in is None:
             return None
+        user, auth = signed_in
+        player_id = request.query.get("player") or auth.get("player")
+        if player_id is not None and not isinstance(player_id, str):
+            await self._handshake.reject(request, ws, "Player must be a string")
+            return None
+        url_types = request.query.get("types")
+        types = url_types.split(",") if url_types else auth.get("types")
+        if types is not None and not isinstance(types, list):
+            await self._handshake.reject(request, ws, "Types must be a list")
+            return None
+        if auth:
+            await ws.send_str('{"type": "auth_ok"}')
+        target = self._resolve_target(user, player_id)
+        if target is None:
+            self.logger.warning("No player to visualize for %s", player_id or "any player")
+            await ws.send_str('{"type": "error", "message": "no such player"}')
+            return None
+        self.logger.debug("Viewer session: query=%r -> target %s", player_id, target.name)
+        return target.player_id, [
+            kind
+            for kind in VisualizerType
+            if kind in (types or DEFAULT_TYPES)
+            and (kind not in FEATURE_TYPES or features_available())
+        ]
 
-        if is_request_from_ingress(request):
-            if await get_authenticated_user(request) is None:
-                return await reject(b"Ingress authentication failed")
-            return {}
-        try:
-            async with asyncio.timeout(10):
-                msg = await ws.receive()
-        except TimeoutError:
-            return await reject(b"Authentication timed out")
-        if msg.type != WSMsgType.TEXT:
-            return await reject(b"Expected text message for auth")
-        try:
-            auth_data = loads(msg.data)
-        except ValueError:
-            return await reject(b"Invalid JSON in auth message")
-        if auth_data.get("type") != "auth" or not (token := auth_data.get("token")):
-            return await reject(b"First message must be auth with a token")
-        if not isinstance(auth_data.get("player", ""), str):
-            return await reject(b"Player must be a string")
-        if await self.mass.webserver.auth.authenticate_with_token(token) is None:
-            return await reject(b"Invalid or expired token")
-        await ws.send_str('{"type": "auth_ok"}')
-        return cast("dict[str, Any]", auth_data)
+    async def _serve_session(
+        self, ws: web.WebSocketResponse, player_id: str, types: list[VisualizerType]
+    ) -> None:
+        """
+        Pump messages to a viewer and answer its time-sync pings.
 
-    async def _serve_session(self, ws: web.WebSocketResponse, queue: ViewerQueue) -> None:
-        """Pump binary frames to the browser and answer its time-sync pings."""
+        :param ws: The connection of the viewer.
+        :param player_id: The player it watches.
+        :param types: What it gets of that player.
+        """
+        await ws.send_str(_stream_start(types))
+        queue = ViewerQueue()
 
         async def pump() -> None:
             while True:
@@ -196,6 +226,9 @@ class MilkdropRelay:
                 else:
                     await ws.send_bytes(item)
 
+        unsubscribe = self._source.subscribe(
+            player_id, types, lambda message: queue.push(wire_message(message))
+        )
         pump_task = asyncio.create_task(pump())
         try:
             async for msg in ws:
@@ -212,6 +245,7 @@ class MilkdropRelay:
                 if data.get("type") == "client/goodbye":
                     break
         finally:
+            unsubscribe()
             pump_task.cancel()
             # The pump raises if the socket died mid-send; awaiting it here keeps
             # that from surfacing later as "Task exception was never retrieved".
@@ -235,19 +269,43 @@ class MilkdropRelay:
                 ).decode()
             )
 
-    def _resolve_target(self, query: str | None) -> Player | None:
+    def _resolve_target(self, user: User, query: str | None) -> Player | None:
         """
-        Pick the player whose audio to visualize.
+        Pick the player whose audio to visualize, out of those the user may use.
 
+        :param user: The user behind the viewer.
         :param query: MA player id of the viewed player. A player that is idle,
             or playing a source Music Assistant does not decode itself, is still
             a valid target: the tap produces frames as soon as there are any.
             Auto-pick applies only when no player was named at all.
         """
         if query:
-            return self.mass.players.get_player(query)
+            player = self.mass.players.get_player(query)
+            return player if player is not None and self._may_watch(user, player) else None
         for player in self.mass.players:
             queue = self.mass.player_queues.get_active_queue(player.player_id)
-            if queue is not None and queue.state == PlaybackState.PLAYING:
+            if (
+                queue is not None
+                and queue.state == PlaybackState.PLAYING
+                and self._may_watch(user, player)
+            ):
                 return player
         return None
+
+    def _may_watch(self, user: User, player: Player) -> bool:
+        """Return whether a user may use a player, or it is the one in their own browser or app."""
+        return has_player_access(user, player.player_id, player) or any(
+            client.is_own_private_player(player.player_id)
+            for client in self.mass.webserver.clients
+            if client.authenticated_user and client.authenticated_user.user_id == user.user_id
+        )
+
+
+def _stream_start(types: list[VisualizerType]) -> str:
+    """Return the message that tells a viewer what it gets."""
+    visualizer: dict[str, Any] = {"types": types}
+    if VisualizerType.SPECTRUM in types or VisualizerType.LOUDNESS in types:
+        visualizer["rate_max"] = FEATURE_RATE
+    if VisualizerType.SPECTRUM in types:
+        visualizer["spectrum"] = SPECTRUM_BANDS
+    return dumps({"type": "stream/start", "payload": {"visualizer": visualizer}}).decode()

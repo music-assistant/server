@@ -172,6 +172,7 @@ from music_assistant.controllers.streams.source_length import (
     source_length_is_pending,
 )
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
+from music_assistant.controllers.streams.visualizer import VisualizerRelay, VisualizerSource
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
@@ -309,6 +310,8 @@ class StreamsController(CoreController):
         self.manifest.icon = "cast-audio"
         self.announcement_renderer = AnnouncementRenderer()
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
+        self.visualizer = VisualizerSource(mass, self.logger)
+        self.visualizer_relay = VisualizerRelay(mass, self.logger, self.visualizer)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
         self._use_all_networks = False
         self._base_url: str = ""
@@ -833,12 +836,14 @@ class StreamsController(CoreController):
         # the inbound half of a live announcement rides on the webserver: it is the only
         # one of the two servers that authenticates (and that browsers reach over https)
         self.live_announcements.setup()
+        self.visualizer_relay.setup()
 
     async def close(self) -> None:
         """Cleanup on exit."""
         self.audio.close()
         await self._audio_analysis.close()
         await self.live_announcements.close()
+        await self.visualizer_relay.close()
         await self._server.close()
 
     async def update_config(self, config: CoreConfig, changed_keys: set[str]) -> None:

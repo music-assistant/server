@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import DashboardType
 
-from music_assistant.controllers.streams.visualizer.relay import MilkdropRelay
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
@@ -35,12 +34,15 @@ APPEARANCE_KEYS = frozenset(
     }
 )
 CAPABILITY_COMMAND = "milkdrop_visualizer/report_capability"
+# the address other apps know the visualizer route of the server by
+ALIAS_ROUTE = "/milkdrop_visualizer"
+ALIAS_WEBRTC_CHANNEL = "milkdrop_visualizer"
 # viewer-reported strings go straight into the server log, cap what a display can write
 MAX_REPORT_FIELD_LEN = 500
 
 
 class MilkdropVisualizerProvider(PluginProvider):
-    """Streams waveform frames from what a player is playing to the web frontend."""
+    """Lets the web frontend draw what a player plays with MilkDrop."""
 
     def __init__(
         self,
@@ -51,13 +53,19 @@ class MilkdropVisualizerProvider(PluginProvider):
     ) -> None:
         """Initialize the provider."""
         super().__init__(mass, manifest, config, supported_features)
-        self._relay = MilkdropRelay(self)
         self._unregister_handles: list[Callable[[], None]] = []
 
     async def loaded_in_mass(self) -> None:
-        """Register the relay, capability reporting and dashboard preferences."""
+        """Register the alias route, capability reporting and dashboard preferences."""
         await super().loaded_in_mass()
-        self._relay.setup()
+        self._unregister_handles.append(
+            self.mass.webserver.register_dynamic_route(
+                ALIAS_ROUTE,
+                self.mass.streams.visualizer_relay.handle_ws,
+                "GET",
+                webrtc_channel=ALIAS_WEBRTC_CHANNEL,
+            )
+        )
         self._unregister_handles.append(
             self.mass.register_api_command(
                 CAPABILITY_COMMAND, self.report_capability, required_scope=Scope.PROVIDERS_READ
@@ -115,7 +123,6 @@ class MilkdropVisualizerProvider(PluginProvider):
         for unregister in self._unregister_handles:
             unregister()
         self._unregister_handles.clear()
-        await self._relay.close()
 
 
 def _trim(value: object) -> str | None:
