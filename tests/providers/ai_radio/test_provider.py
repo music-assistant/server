@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -12,8 +13,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import Scope
-from music_assistant_models.enums import EventType, ProviderFeature
+from music_assistant_models.enums import EventType, ImageType, ProviderFeature
 from music_assistant_models.errors import InvalidDataError, SetupFailedError
+from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.models.plugin import AIEngine, PluginProvider, TTSEngine
 from music_assistant.providers.ai_radio import provider as ai_radio_provider
@@ -177,6 +179,129 @@ async def test_station_changes_reconcile_the_library_under_the_station_lock(
     await provider.delete_station("station_a")
 
     assert locked_during_sync == [True, True]
+
+
+def _custom_image(name: str) -> MediaItemImage:
+    """Create an uploaded picture as the metadata controller stores it."""
+    return MediaItemImage(
+        type=ImageType.THUMB,
+        path=f"custom_images/{name}.png",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+
+
+def _station_with_picture_support(provider: Any, tmp_path: Path) -> MagicMock:
+    """Give the provider one station, a stub library mirror and a stub picture store."""
+    provider._stations_file = tmp_path / "stations.json"
+    provider._hosts = {"host_a": {"id": "host_a", "name": "Host A"}}
+    provider._sync_show_library_items = AsyncMock()
+    provider.mass = MagicMock()
+    provider.mass.metadata.delete_custom_image = AsyncMock()
+    provider.mass.metadata.get_image_proxy_id = MagicMock(return_value="proxy-id")
+    provider._stations = {
+        "station_a": {
+            "id": "station_a",
+            "name": "Station A",
+            "source_playlist_id": "playlist-1",
+            "source_playlist_provider": "library",
+            "host_id": "host_a",
+        }
+    }
+    return cast("MagicMock", provider.mass.metadata)
+
+
+async def test_set_station_image_replaces_the_previous_picture(
+    provider: Any, tmp_path: Path
+) -> None:
+    """A new upload is stored, persisted and mirrored, and the old picture file is deleted."""
+    metadata = _station_with_picture_support(provider, tmp_path)
+    metadata.store_custom_image = AsyncMock(
+        side_effect=[_custom_image("one"), _custom_image("two")]
+    )
+
+    await provider.set_station_image("station_a", "data-one")
+    station = await provider.set_station_image("station_a", "data-two")
+
+    assert station["image"] == {**_custom_image("two").to_dict(), "proxy_id": "proxy-id"}
+    metadata.store_custom_image.assert_awaited_with("data-two", "ai_radio.station_a")
+    metadata.delete_custom_image.assert_awaited_once_with(_custom_image("one"))
+    stored = json.loads(provider._stations_file.read_text())["stations"][0]
+    assert stored["image"] == _custom_image("two").to_dict()
+    assert provider._sync_show_library_items.await_count == 2
+
+
+async def test_set_station_image_refuses_an_unknown_station(provider: Any, tmp_path: Path) -> None:
+    """An unknown station stores no picture file."""
+    metadata = _station_with_picture_support(provider, tmp_path)
+    metadata.store_custom_image = AsyncMock()
+
+    with pytest.raises(KeyError):
+        await provider.set_station_image("nope", "data")
+
+    metadata.store_custom_image.assert_not_awaited()
+
+
+async def test_save_station_keeps_the_stored_picture(provider: Any, tmp_path: Path) -> None:
+    """Saving a station keeps its stored picture and ignores a picture sent along with it."""
+    _station_with_picture_support(provider, tmp_path)
+    provider._stations["station_a"]["image"] = _custom_image("one").to_dict()
+    payload = deepcopy(provider._stations["station_a"])
+    payload["name"] = "Renamed"
+    payload["image"] = _custom_image("someone_else").to_dict()
+
+    station = await provider.save_station(payload)
+
+    assert station["name"] == "Renamed"
+    assert station["image"]["path"] == _custom_image("one").path
+    assert provider._stations["station_a"]["image"] == _custom_image("one").to_dict()
+
+
+async def test_save_station_ignores_a_picture_for_a_station_without_one(
+    provider: Any, tmp_path: Path
+) -> None:
+    """A picture sent with a station save never becomes the station's picture."""
+    _station_with_picture_support(provider, tmp_path)
+    payload = deepcopy(provider._stations["station_a"])
+    payload["image"] = _custom_image("someone_else").to_dict()
+
+    station = await provider.save_station(payload)
+
+    assert "image" not in station
+
+
+async def test_remove_station_image_deletes_the_picture(provider: Any, tmp_path: Path) -> None:
+    """Removing the picture persists the station without it and deletes the file."""
+    metadata = _station_with_picture_support(provider, tmp_path)
+    provider._stations["station_a"]["image"] = _custom_image("one").to_dict()
+
+    station = await provider.remove_station_image("station_a")
+
+    assert "image" not in station
+    metadata.delete_custom_image.assert_awaited_once_with(_custom_image("one"))
+    assert "image" not in json.loads(provider._stations_file.read_text())["stations"][0]
+
+
+async def test_remove_station_image_without_a_picture_changes_nothing(
+    provider: Any, tmp_path: Path
+) -> None:
+    """A station without a picture is left alone."""
+    metadata = _station_with_picture_support(provider, tmp_path)
+
+    await provider.remove_station_image("station_a")
+
+    metadata.delete_custom_image.assert_not_awaited()
+    provider._sync_show_library_items.assert_not_awaited()
+
+
+async def test_delete_station_deletes_its_picture(provider: Any, tmp_path: Path) -> None:
+    """Deleting a station also deletes its uploaded picture file."""
+    metadata = _station_with_picture_support(provider, tmp_path)
+    provider._stations["station_a"]["image"] = _custom_image("one").to_dict()
+
+    await provider.delete_station("station_a")
+
+    metadata.delete_custom_image.assert_awaited_once_with(_custom_image("one"))
 
 
 async def test_delete_host_refuses_when_station_references_it(provider: Any) -> None:
@@ -736,6 +861,8 @@ async def test_stations_are_played_by_everyone_and_edited_by_admins() -> None:
     for command in (
         "ai_radio/stations/save",
         "ai_radio/stations/delete",
+        "ai_radio/stations/set_image",
+        "ai_radio/stations/remove_image",
         "ai_radio/sections/save",
         "ai_radio/sections/delete",
         "ai_radio/hosts/save",
