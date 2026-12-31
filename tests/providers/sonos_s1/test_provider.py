@@ -132,6 +132,11 @@ async def test_speakers_are_searched_on_the_network_of_the_players(
     assert search.call_args.kwargs["interface_addr"] == interface_addr
 
 
+def test_another_network_is_searched_at_once() -> None:
+    """A reload on a network change saves the wait for the next periodic search."""
+    assert SonosPlayerProvider.reload_on_streams_network_change is True
+
+
 async def test_unusable_manual_ip_is_logged(harness: DiscoveryHarness) -> None:
     """A manual IP address the speaker cannot be created for is logged and skipped."""
     provider = harness.make_provider()

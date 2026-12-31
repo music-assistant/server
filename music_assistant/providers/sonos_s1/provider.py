@@ -29,6 +29,8 @@ from .player import SonosPlayer
 class SonosPlayerProvider(PlayerProvider):
     """Sonos S1 Player Provider for legacy Sonos speakers."""
 
+    # searches the new network at once, as the next periodic search can be half an hour away
+    reload_on_streams_network_change = True
     _discovery_running: bool = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
