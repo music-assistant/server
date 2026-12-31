@@ -23,9 +23,9 @@ Flag it in review, and never write it yourself, when a change would:
   or page of an artist's discography or a service listing, so the count grows with the
   catalogue. Never build what a service has no endpoint for that way (an artist's tracks from
   all of its albums), and cap catalogue listings (an artist's albums stop at 100 releases per
-  request; a listing loads the service's next page only when the user scrolls past its end,
-  at most 2 pages per request). Paging through the user's own library, through the throttler,
-  is fine
+  request and its tracks at 100 tracks; a listing loads the service's next page only when the
+  user scrolls past its end, at most 2 pages per request). Paging through the user's own
+  library, through the throttler, is fine
 - bypass a throttler, or keep sending requests while a service has asked us to wait
 - write decoded audio from a streaming provider to disk
 - bypass a subscription tier, regional availability, or a service's stated concurrent-stream
