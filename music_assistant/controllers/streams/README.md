@@ -151,7 +151,7 @@ Nothing creates a buffer directly. `AudioBuffer.get_buffer()` returns the buffer
 
 Playback reads through `get_stream()`. It hands out the buffered chunks as they are, and runs them through ffmpeg only when filters apply or another PCM format is asked for. Underneath it, `get_raw_stream()` reads the stored PCM from the seek position on and applies the gain of volume normalization when it is given a gain stage.
 
-Analysis reads through `read_chunk_for_analysis()`, which leaves the buffer as it is: it discards nothing, does not make room for the source and does not count as activity, so analysis never changes what playback gets. An analysis reader that falls behind the played audio the buffer keeps gets `AudioBufferDiscarded` instead of its chunk.
+Analysis and the visualizer read through `read_chunk_for_analysis()`, which leaves the buffer as it is: it discards nothing, does not make room for the source and does not count as activity, so they never change what playback gets. A reader that falls behind the played audio the buffer keeps gets `AudioBufferDiscarded` instead of its chunk. A radio station still serves the last seconds it handed out, those it keeps for a player that asks twice.
 
 Once its source is opened, a buffer also knows the length of the item: `source_duration` is the length of the whole item when it can be trusted (see [The Length of a Source](#the-length-of-a-source)), and `source_length_read` says whether ffmpeg read a length from the source at all, an estimate included. Who uses a buffer and when it gives its audio and its source up is described in [Buffer Lifecycle](#buffer-lifecycle).
 
