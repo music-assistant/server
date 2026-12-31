@@ -145,13 +145,13 @@ class TestRebuildClapIndexFromDatabase:
     async def test_skips_already_indexed_rows(
         self, make_plugin: Callable[..., Any], mock_mass: MagicMock
     ) -> None:
-        """Rows whose (provider, item_id) is contained() are skipped entirely."""
+        """Rows whose id the index already holds for the track are skipped entirely."""
         mock_mass._iter_audio_analysis_rows_data = [
             make_analysis_row(item_id="a", clap_embedding=[0.1] * 1024),
             make_analysis_row(item_id="b", clap_embedding=[0.2] * 1024),
         ]
         plugin = make_plugin(clap_enabled=True)
-        plugin._clap_index.contains = MagicMock(return_value=True)
+        plugin._clap_index.get_analysis_id = MagicMock(side_effect=[0, 1])
         await plugin._rebuild_clap_index_from_database()
         plugin._clap_index.add.assert_not_awaited()
         plugin._clap_index.save.assert_not_awaited()

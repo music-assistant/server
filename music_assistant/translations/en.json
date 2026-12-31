@@ -3233,7 +3233,7 @@
   "provider.sonic_similarity.config_entries.rebuild_18dim_index.description": "Build the Traits index again from all analyzed tracks. This runs in the background; refresh the page to see the new counts.",
   "provider.sonic_similarity.config_entries.rebuild_18dim_index.label": "Rebuild Traits index",
   "provider.sonic_similarity.config_entries.rebuild_clap_index.action_label": "Rebuild Character index",
-  "provider.sonic_similarity.config_entries.rebuild_clap_index.description": "Add analyzed tracks that are missing from the Character index. This runs in the background; refresh the page to see the new counts.",
+  "provider.sonic_similarity.config_entries.rebuild_clap_index.description": "Bring the Character index up to date with all analyzed tracks. This runs in the background; refresh the page to see the new counts.",
   "provider.sonic_similarity.config_entries.rebuild_clap_index.label": "Rebuild Character index",
   "provider.sonic_similarity.config_entries.similar_tracks_diversity.description": "From 0 to 10. At 0 you get the closest matches to the track; higher values add variety, with results that differ more from each other but can be less similar.",
   "provider.sonic_similarity.config_entries.similar_tracks_diversity.label": "Similar Tracks diversity",

@@ -13,13 +13,16 @@ created and no embeddings are loaded.
 
 Storage lives under mass.storage_path as two sibling files:
   sonic_similarity_clap.usearch        — HNSW graph + f16 vectors
-  sonic_similarity_clap_keys.json      — label → [provider, item_id]
+  sonic_similarity_clap_keys.json      — label → [provider, item_id, analysis_id]
 
 The source of truth is the persisted AudioAnalysisData.clap_embedding field,
 populated by sonic_analysis; this index is a derived cache rebuilt
-incrementally. Saves are debounced: at least SAVE_MIN_ADDS adds AND at
-least SAVE_MIN_INTERVAL_SECONDS since the last save, plus an
-unconditional flush on close.
+incrementally. The analysis_id is the id of the stored analysis an embedding
+comes from, by which a rebuild knows the tracks that were analysed again; it
+may be missing or null, and that embedding is then checked. Saves are
+debounced: at least SAVE_MIN_ADDS adds AND at least
+SAVE_MIN_INTERVAL_SECONDS since the last save, plus an unconditional flush
+on close.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from .similarity import ScoredCandidate
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Collection
 
     from music_assistant.mass import MusicAssistant
 
@@ -79,6 +83,7 @@ class ClapIndex:
         self._filename_stem = filename_stem
         self._index: Any = None
         self._reverse: dict[int, tuple[str, str]] = {}
+        self._analysis_ids: dict[int, int] = {}
         self._dirty_adds: int = 0
         self._last_save: float = time.monotonic()
         # Serialises every worker-thread touch of _index/_reverse, teardown included.
@@ -98,13 +103,30 @@ class ClapIndex:
         """Check if a track is present in the index (cheap, in-memory)."""
         return derive_label(provider, item_id) in self._reverse
 
-    async def add(self, provider: str, item_id: str, embedding: np.ndarray) -> None:
+    def get_analysis_id(self, provider: str, item_id: str) -> int | None:
+        """
+        Return the id of the stored analysis a track's embedding comes from.
+
+        :param provider: Music provider domain.
+        :param item_id: Provider-specific track identifier.
+        :returns: The id, or None when the track is absent or its id is unknown.
+        """
+        return self._analysis_ids.get(derive_label(provider, item_id))
+
+    async def add(
+        self,
+        provider: str,
+        item_id: str,
+        embedding: np.ndarray,
+        analysis_id: int | None = None,
+    ) -> None:
         """
         Insert or replace a track's CLAP embedding.
 
         :param provider: Music provider domain.
         :param item_id: Provider-specific track identifier.
         :param embedding: 1024-dim CLAP audio embedding.
+        :param analysis_id: Id of the stored analysis the embedding comes from.
         """
         if self._index is None:
             return
@@ -124,10 +146,19 @@ class ClapIndex:
             return
 
         vec = np.asarray(embedding, dtype=np.float32)
-        if not await asyncio.to_thread(self._add_sync, label, vec, provider, item_id):
+        if not await asyncio.to_thread(self._add_sync, label, vec, provider, item_id, analysis_id):
             return
         self._dirty_adds += 1
         await self._maybe_flush()
+
+    async def retain(self, tracks: Collection[tuple[str, str]]) -> int:
+        """
+        Drop every track that is not in the given collection.
+
+        :param tracks: The (provider, item_id) pairs to keep.
+        :returns: The number of dropped tracks.
+        """
+        return await asyncio.to_thread(self._retain_sync, tracks)
 
     def get_embedding(self, provider: str, item_id: str) -> np.ndarray | None:
         """
@@ -222,6 +253,7 @@ class ClapIndex:
                 dtype=ScalarKind.F16,
             )
             self._reverse = {}
+            self._analysis_ids = {}
 
             # Index + keys are paired: a populated reverse map without a backing
             # index makes contains() lie and permanently blocks rebuilds from
@@ -254,23 +286,57 @@ class ClapIndex:
                 try:
                     raw = json.loads(self._keys_path.read_text(encoding="utf-8"))
                     self._reverse = {int(k): (v[0], v[1]) for k, v in raw.items()}
+                    self._analysis_ids = {
+                        int(k): v[2] for k, v in raw.items() if len(v) > 2 and v[2] is not None
+                    }
                 except Exception:
                     self._logger.exception("Failed to load CLAP keys file, starting fresh")
                     self._reverse = {}
+                    self._analysis_ids = {}
                     self._keys_path.unlink(missing_ok=True)
 
-    def _add_sync(self, label: int, vec: np.ndarray, provider: str, item_id: str) -> bool:
+    def _add_sync(
+        self,
+        label: int,
+        vec: np.ndarray,
+        provider: str,
+        item_id: str,
+        analysis_id: int | None = None,
+    ) -> bool:
         """Insert the vector with its reverse entry, or return False if the index was released."""
         # both halves under one lock: a reverse entry without its vector makes
         # contains() lie and blocks a later rebuild from re-adding the embedding
         with self._lock:
             if self._index is None:
                 return False
-            if label in self._index:
+            # Comparing costs a fraction of a graph update, so an equal vector stays in
+            # place. The index holds float16, hence the cast.
+            if label not in self._index:
+                self._index.add(label, vec)
+            elif not np.array_equal(
+                np.asarray(self._index.get(label)).reshape(-1), vec.astype(np.float16)
+            ):
                 self._index.remove(label)
-            self._index.add(label, vec)
+                self._index.add(label, vec)
             self._reverse[label] = (provider, item_id)
+            if analysis_id is None:
+                self._analysis_ids.pop(label, None)
+            else:
+                self._analysis_ids[label] = analysis_id
             return True
+
+    def _retain_sync(self, tracks: Collection[tuple[str, str]]) -> int:
+        """Drop the vector and map entries of every track not in the given collection."""
+        with self._lock:
+            if self._index is None:
+                return 0
+            dropped = [label for label, key in self._reverse.items() if key not in tracks]
+            for label in dropped:
+                if label in self._index:
+                    self._index.remove(label)
+                del self._reverse[label]
+                self._analysis_ids.pop(label, None)
+            return len(dropped)
 
     def _embedding_for_label(self, label: int) -> np.ndarray | None:
         """Fetch and validate the stored 1024-dim vector for a label, or None."""
@@ -305,20 +371,23 @@ class ClapIndex:
             # rebind rather than clear(): a reader iterating the map on the event
             # loop keeps the old one alive instead of failing mid-iteration
             self._reverse = {}
+            self._analysis_ids = {}
 
     def _save_locked(self) -> None:
         """Write index and keys to disk. Caller must hold self._lock."""
         if self._index is None:
             return
-        # Keys first (atomic rename): a crash leaves phantom labels (silently
-        # dropped) rather than orphan vectors (silently dropped from results).
+        # Index first, then the keys (atomic rename): a crash in between leaves labels
+        # that are missing from the keys or carry an older analysis id, and the next
+        # rebuild adds those again. Keys ahead of the index would claim embeddings it
+        # does not hold.
+        save_index(self._index, self._index_path)
         tmp_keys_path = self._keys_path.with_name(self._keys_path.name + ".tmp")
         tmp_keys_path.write_text(
-            json.dumps({str(k): list(v) for k, v in self._reverse.items()}),
+            json.dumps({str(k): [*v, self._analysis_ids.get(k)] for k, v in self._reverse.items()}),
             encoding="utf-8",
         )
         tmp_keys_path.replace(self._keys_path)
-        save_index(self._index, self._index_path)
         self._logger.debug(
             "Saved CLAP index to %s (%d vectors)",
             self._index_path,
