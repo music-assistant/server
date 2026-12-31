@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from aiohttp import ClientError
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+# what the ARL page linked in the setup flow shows without a Deezer login in that browser
+NOT_SIGNED_IN = "NEED_USER_AUTH_REQUIRED"
+# the ARL in the text of that page, browsers may show the JSON as a table
+ARL_IN_TEXT = re.compile(r'\bresults"?\s*:?\s*"([^"]+)"')
+
 
 async def run_setup(session: SetupSession) -> None:
     """Run the setup flow: collect the ARL token, pick a Family profile and create the provider."""
@@ -44,7 +50,11 @@ async def run_setup(session: SetupSession) -> None:
             step_id="user",
             errors=errors,
         )
-        if arl := str(submitted.get(CONF_ARL_TOKEN) or "").strip():
+        entered = str(submitted.get(CONF_ARL_TOKEN) or "")
+        if NOT_SIGNED_IN in entered:
+            errors = {"base": "not_signed_in"}
+            continue
+        if arl := _extract_arl(entered):
             setup_data[CONF_ARL_TOKEN] = arl
         if not setup_data.get(CONF_ARL_TOKEN):
             errors = {CONF_ARL_TOKEN: "required"}
@@ -67,6 +77,17 @@ async def run_setup(session: SetupSession) -> None:
             return
         except SetupFlowError as err:
             errors = {"base": err}
+
+
+def _extract_arl(text: str) -> str:
+    """
+    Return the ARL from the text the user pasted, which may be the ARL itself.
+
+    :param text: The pasted text.
+    """
+    if match := ARL_IN_TEXT.search(text):
+        return match[1]
+    return text.strip().strip('"').strip()
 
 
 async def _get_profiles(

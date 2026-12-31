@@ -39,6 +39,7 @@ from music_assistant.controllers.players.grouping_plan import (
     MemberChange,
     MemberLists,
     Note,
+    OldProtocol,
     OutputView,
     PlayerView,
     PrepareForPlayback,
@@ -220,6 +221,8 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:
                 if handover.handing_over:
                     await run.protocol(own_id).stop()
                 rules = run.read()
+            if leg.left is not None:
+                rules = await _release_old_protocol(run, rules, leg.left)
     if leg is not None and handover is not None and handover.handing_over:
         rules = await _hand_over_old_protocol(run, rules, target_id, leg.protocol_id, handover)
     native = rules.native_leg(rules.held_player(target_id), lists.native_add, lists.native_remove)
@@ -272,9 +275,23 @@ async def _hand_over_old_protocol(
     return rules
 
 
+async def _release_old_protocol(run: _GroupRun, rules: GroupRules, old: OldProtocol) -> GroupRules:
+    """Let the protocol an idle leader left release its members; return the latest rules."""
+    run.hold(old.protocol_id)
+    # A group left on the old protocol would win the output selection of the leader's next
+    # start over the protocol that carries the group.
+    if released := rules.removal(old.protocol_id, [member for member, _ in old.members]):
+        await run.protocol(old.protocol_id).set_members(
+            player_ids_to_add=None, player_ids_to_remove=released
+        )
+        rules = run.read()
+        run.clear_outputs(rules.leaving_outputs(released))
+    return rules
+
+
 async def _regroup(run: _GroupRun, regroup: Regroup) -> None:
     """
-    Take a group off a protocol none of its members needs anymore, and join it afresh.
+    Take a group off a protocol it would not form on now, and join it afresh.
 
     :param run: The run of the change.
     :param regroup: The regroup.

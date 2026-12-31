@@ -122,6 +122,8 @@ class Webserver:
             handler_args={
                 "max_line_size": MAX_LINE_SIZE,
                 "max_field_size": MAX_LINE_SIZE,
+                # a request body is taken as sent, so MAX_CLIENT_SIZE limits what it takes
+                "auto_decompress": False,
             },
         )
         # Set app state before starting

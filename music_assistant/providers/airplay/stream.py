@@ -1182,14 +1182,15 @@ class AirPlayStream:
         ):
             self._forget_remote_controls(controls)
 
-    def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
+    def handle_stream_loss(self, *, rejoin: bool = True, group_id: str | None = None) -> bool:
         """
         Take the player of a stream that was lost out of its group, and line up its return.
 
         A speaker of a set takes its set along. A set that plays on its own stops: it plays on
         all of its speakers or not at all.
 
-        :param rejoin: Whether to line up its return, which a join that failed does not get.
+        :param rejoin: Whether to line up its return, which a failed attempt to return does not get.
+        :param group_id: Id of the group player it was joining, as it does not show up in it yet.
         :return: Whether the player led its group, whose state the player controller settles.
         """
         player = self.player
@@ -1202,7 +1203,8 @@ class AirPlayStream:
         # the ungroup below mutates the group state (create_task
         # starts eagerly).
         was_leader = bool(owner.group_members)
-        group_id = owner.player.active_group if owner.player else None
+        if group_id is None and owner.player:
+            group_id = owner.player.active_group
         if owner.synced_to:
             rejoin_candidates = [owner.synced_to]
             if leader := owner.provider.get_protocol(owner.synced_to):
@@ -2294,7 +2296,7 @@ class AirPlayStream:
     async def _send_current_volume(self) -> None:
         """Send the player's current volume level to the device, muted as zero."""
         volume = 0 if self.player.volume_muted else self.player.volume_level
-        await self.send_cli_command(f"VOLUME={volume}")
+        await self.send_cli_command(self.player.volume_command(volume or 0))
 
     async def _resend_native_start_volume(self, volume: float, level_at: float) -> None:
         """

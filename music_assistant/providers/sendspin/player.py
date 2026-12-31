@@ -1597,6 +1597,16 @@ class SendspinPlayer(SendspinBasePlayer):
         return super().default_playback_quality
 
     @property
+    def playback_quality_protocol_id(self) -> str:
+        """Return the id of the protocol a bridge rides on when it follows its quality, else its own."""
+        if (underlying_id := self.underlying_protocol_id) is not None and any(
+            isinstance(role, BridgePlayerRole) and role.follows_underlying_quality
+            for role in self.api.roles_by_family("player")
+        ):
+            return underlying_id
+        return super().playback_quality_protocol_id
+
+    @property
     def declares_supported_sample_rates(self) -> bool:
         """Return True: the playable formats hold the Sendspin formats this player plays."""
         return True
@@ -1626,11 +1636,8 @@ class SendspinPlayer(SendspinBasePlayer):
         features = super().supported_features
         # A bridge passes each level on to the protocol it rides on, whatever clients the
         # server allows, so the volume glides where that protocol takes it.
-        if (
-            (underlying_id := self.underlying_protocol_id) is not None
-            and (underlying := self.mass.players.get_protocol(underlying_id)) is not None
-            and underlying.supports_feature(PlayerFeature.SMOOTH_VOLUME)
-        ):
+        underlying = self._underlying_protocol
+        if underlying is not None and underlying.supports_feature(PlayerFeature.SMOOTH_VOLUME):
             features = {*features, PlayerFeature.SMOOTH_VOLUME}
         # An announcement is mixed into the audio the player's session is sending, so
         # that is only offered while there is such audio. Without it, the players
@@ -1638,6 +1645,12 @@ class SendspinPlayer(SendspinBasePlayer):
         if announce.offers_announcement(self):
             return {*features, PlayerFeature.PLAY_ANNOUNCEMENT}
         return features
+
+    @property
+    def can_glide_volume(self) -> bool:
+        """Return if the volume can glide right now: for a bridge, when what it rides on can."""
+        underlying = self._underlying_protocol
+        return underlying is None or underlying.can_glide_volume
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
@@ -2872,6 +2885,13 @@ class SendspinPlayer(SendspinBasePlayer):
                     self.logger.exception(
                         "Error notifying bridge %s of an explicit stop", client.client_id
                     )
+
+    @property
+    def _underlying_protocol(self) -> PlayerProtocol | None:
+        """Return the protocol a bridge rides on, None for a client or while it is not there."""
+        if (underlying_id := self.underlying_protocol_id) is None:
+            return None
+        return self.mass.players.get_protocol(underlying_id)
 
     @property
     def _player_media(self) -> PlayerMedia | None:

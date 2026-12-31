@@ -274,6 +274,10 @@ class AudioStreamMixin(Provider):
         that Music Assistant decodes. Release any per-session state in a ``try/finally``: the
         consumer closes the generator when playback ends or another queue takes over.
 
+        As the audio overlay of a queue, a sound effect has to be raw PCM. It is mixed into the
+        stream of the queue ``streamdetails.queue_id`` from its first sample on and is not
+        looped. That stream is built ahead of playback, so do not pace it.
+
         :param streamdetails: The StreamDetails previously returned by get_stream_details.
         :param seek_position: Position in seconds to start from; ignored for live sources.
         """

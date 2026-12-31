@@ -232,6 +232,7 @@ from music_assistant.helpers.dsp import (
 from music_assistant.helpers.dsp_loudness import loudness_params, plays_loudness
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
+    LiveOverlay,
     add_input_fflag,
     get_ffmpeg_layout_filter,
     get_ffmpeg_overlay_stream,
@@ -4102,7 +4103,7 @@ class StreamsAudio:
         pcm_format: AudioFormat,
     ) -> AsyncGenerator[bytes]:
         """
-        Mix the queue's audio overlay (looping sound effect) into the given PCM stream.
+        Mix the queue's audio overlay (sound effect) into the given PCM stream.
 
         The mixed output has the exact same PCM format, duration and chunking as the
         input stream. If the overlay source can not be resolved, the original stream
@@ -4120,16 +4121,19 @@ class StreamsAudio:
             return
         overlay_input, pass_fds, verify_ssl = overlay
         try:
-            async for chunk in get_ffmpeg_overlay_stream(
-                audio_input=audio_input,
-                overlay_input=overlay_input,
-                pcm_format=pcm_format,
-                overlay_volume=queue.overlay_volume,
-                chunk_size=pcm_format.pcm_sample_size,
-                pass_fds=pass_fds,
-                verify_ssl=verify_ssl,
-            ):
-                yield chunk
+            async with aclosing(
+                get_ffmpeg_overlay_stream(
+                    audio_input=audio_input,
+                    overlay_input=overlay_input,
+                    pcm_format=pcm_format,
+                    overlay_volume=queue.overlay_volume,
+                    chunk_size=pcm_format.pcm_sample_size,
+                    pass_fds=pass_fds,
+                    verify_ssl=verify_ssl,
+                )
+            ) as mixed_stream:
+                async for chunk in mixed_stream:
+                    yield chunk
         finally:
             for fd in pass_fds:
                 os.close(fd)
@@ -7188,7 +7192,7 @@ class StreamsAudio:
 
     async def _resolve_overlay_input(
         self, queue: PlayerQueue
-    ) -> tuple[str, tuple[int, ...], bool] | None:
+    ) -> tuple[str | LiveOverlay, tuple[int, ...], bool] | None:
         """
         Resolve the queue's overlay source to the input for ffmpeg.
 
@@ -7210,6 +7214,20 @@ class StreamsAudio:
                 streamdetails = await stream_prov.get_stream_details(
                     mapping.item_id, MediaType.SOUND_EFFECT
                 )
+            if streamdetails.stream_type == StreamType.CUSTOM:
+                audio_format = arriving_audio_format(streamdetails)
+                content_type = audio_format.content_type
+                if not content_type.is_pcm() or content_type == ContentType.PCM:
+                    # ffmpeg stops, and the music with it, on an input it can not open
+                    raise AudioError(  # noqa: TRY301 - handled by except below
+                        f"audio in {content_type} instead of raw PCM such as s16le"
+                    )
+                streamdetails.queue_id = queue.queue_id
+                live_audio = self._in_stream_slot(
+                    provider, stream_prov.get_audio_stream(streamdetails)
+                )
+                overlay = LiveOverlay(live_audio, audio_format, mapping.uri or mapping.name)
+                return overlay, (), True
         except Exception as err:  # noqa: BLE001 - provider code, playback goes on without the overlay
             self.logger.warning(
                 "Audio overlay source %s is unavailable (%s) - continuing without overlay",
@@ -7247,6 +7265,27 @@ class StreamsAudio:
             )
             return None
         return inputs[0], pass_fds, streamdetails.verify_ssl
+
+    async def _in_stream_slot(
+        self, provider: Provider, overlay_audio: AsyncGenerator[bytes]
+    ) -> AsyncGenerator[bytes]:
+        """
+        Yield the audio of a live overlay, which holds a stream slot of its provider meanwhile.
+
+        :param provider: The provider that streams the overlay.
+        :param overlay_audio: The audio of the overlay.
+        :raises ProviderStreamLimitError: If the provider has no free slot.
+        """
+        # The music waits for the overlay, so the overlay does not wait for a slot. It takes
+        # none in the name of the queue either: that would use up the one kept for its next track.
+        stream_slot = (
+            provider.acquire_stream_slot(0)
+            if isinstance(provider, MusicProvider)
+            else nullcontext()
+        )
+        async with stream_slot, aclosing(overlay_audio):
+            async for chunk in overlay_audio:
+                yield chunk
 
     async def _add_remote_mp3_input_args(
         self,

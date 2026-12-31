@@ -46,6 +46,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_drop_upnp_network_scan,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -69,6 +70,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
+    _migrate_zeroconf_interfaces_to_player_network,
     migrate,
     migrate_ai_default_engines,
     migrate_connected_player_plugins,
@@ -3833,6 +3835,113 @@ def test_migrate_self_registration_leaves_other_data_alone(data: dict[str, Any])
     before = deepcopy(data)
 
     assert _migrate_self_registration_to_hass_auth(data) is False
+
+    assert data == before
+
+
+async def test_migrate_drops_the_upnp_network_scan() -> None:
+    """The removed UPnP network scan is dropped from the discovery config, nothing else."""
+    values: dict[str, Any] = {"upnp_network_scan": True, "log_level": "DEBUG"}
+    data: dict[str, Any] = {"core": {"discovery": {"values": values}}}
+
+    assert await migrate(data) is True
+
+    assert values == {"log_level": "DEBUG"}
+    assert _migrate_drop_upnp_network_scan(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"discovery": "broken"}},
+        {"core": {"discovery": {"values": None}}},
+        {"core": {"discovery": {"values": ["upnp_network_scan"]}}},
+        {"core": {"discovery": {"values": {"log_level": "DEBUG"}}}},
+    ],
+)
+def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed discovery config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_drop_upnp_network_scan(data) is False
+
+    assert data == before
+
+
+@pytest.mark.parametrize(
+    ("interfaces", "bind_ip", "expected"),
+    [
+        ("all", None, {"bind_ip": "all"}),
+        ("all", "0.0.0.0", {"bind_ip": "all"}),
+        # a picked network says where the players are
+        ("all", "192.168.1.10", {"bind_ip": "192.168.1.10"}),
+        ("default", None, {}),
+    ],
+)
+async def test_migrate_moves_the_mdns_interfaces_to_the_player_network(
+    interfaces: str, bind_ip: str | None, expected: dict[str, Any]
+) -> None:
+    """
+    The mDNS interface setting goes, and only its choice for all of them is kept.
+
+    :param interfaces: The stored value of the mDNS interface setting.
+    :param bind_ip: The stored address of the stream server, None when there is none.
+    :param expected: The settings of the stream server afterwards.
+    """
+    streams_values = {} if bind_ip is None else {"bind_ip": bind_ip}
+    data: dict[str, Any] = {
+        "core": {
+            "discovery": {"values": {"zeroconf_interfaces": interfaces, "log_level": "DEBUG"}},
+            "streams": {"domain": "streams", "values": streams_values},
+        }
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["discovery"]["values"] == {"log_level": "DEBUG"}
+    assert data["core"]["streams"]["values"] == expected
+    assert _migrate_zeroconf_interfaces_to_player_network(data) is False
+
+
+@pytest.mark.parametrize("core", [{}, {"streams": "broken"}, {"streams": {"domain": "streams"}}])
+def test_migrate_mdns_interfaces_without_stored_stream_settings(core: dict[str, Any]) -> None:
+    """
+    The choice for all interfaces is kept when the stream server has no readable settings.
+
+    :param core: The stored core settings, besides those of the discovery.
+    """
+    core["discovery"] = {"values": {"zeroconf_interfaces": "all"}}
+
+    assert _migrate_zeroconf_interfaces_to_player_network({"core": core}) is True
+
+    assert core["streams"] == {"domain": "streams", "values": {"bind_ip": "all"}}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"discovery": "broken"}},
+        {"core": {"discovery": {"values": None}}},
+        {"core": {"discovery": {"values": {"log_level": "DEBUG"}}}},
+    ],
+)
+def test_migrate_mdns_interfaces_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed discovery config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_zeroconf_interfaces_to_player_network(data) is False
 
     assert data == before
 

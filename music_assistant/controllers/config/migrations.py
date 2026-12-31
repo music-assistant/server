@@ -24,6 +24,7 @@ from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_BIND_IP,
     CONF_CACHED_ARP_MAC,
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
@@ -67,12 +68,14 @@ from music_assistant.constants import (
     CONF_SMART_FADES_MODE,
     CONF_SYNC_ADJUST,
     CONF_UNDERLYING_PLAYER_ID,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
     MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
+    WILDCARD_BIND_IPS,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -169,6 +172,12 @@ LEGACY_CLICK_ACTION_KEYS = (
 # removed web server setting for creating a user at a Home Assistant sign-in, only referenced by
 # its migration
 LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY = "auth_allow_self_registration"
+
+# removed discovery setting for a UPnP search by broadcast, only referenced by its migration
+LEGACY_UPNP_NETWORK_SCAN_KEY = "upnp_network_scan"
+
+# removed discovery setting for the interfaces mDNS runs on, only referenced by its migration
+LEGACY_ZEROCONF_INTERFACES_KEY = "zeroconf_interfaces"
 
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
@@ -952,6 +961,16 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # of that sign-in method.
     # TODO: remove after 2.13 release
     if _migrate_self_registration_to_hass_auth(data):
+        changed = True
+
+    # Drop the stored value of the removed network scan of the UPnP discovery.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_upnp_network_scan(data):
+        changed = True
+
+    # Move the mDNS interface setting of the discovery to the network setting that took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_zeroconf_interfaces_to_player_network(data):
         changed = True
 
     return changed
@@ -2989,6 +3008,39 @@ def _migrate_self_registration_to_hass_auth(data: dict[str, Any]) -> bool:
         values = hass_auth_cfg["values"] = {}
     values["create_users"] = False
     LOGGER.info("Moved the self-registration setting to the Home Assistant sign-in method")
+    return True
+
+
+def _migrate_drop_upnp_network_scan(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed UPnP network scan from the discovery config."""
+    core_cfg = data.get(CONF_CORE)
+    discovery_cfg = core_cfg.get("discovery") if isinstance(core_cfg, dict) else None
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_UPNP_NETWORK_SCAN_KEY not in values:
+        return False
+    del values[LEGACY_UPNP_NETWORK_SCAN_KEY]
+    LOGGER.info("Dropped the removed UPnP network scan setting from the discovery configuration")
+    return True
+
+
+def _migrate_zeroconf_interfaces_to_player_network(data: dict[str, Any]) -> bool:
+    """Move the choice to run mDNS on all interfaces to the network of the players."""
+    if not isinstance(core_cfg := data.get(CONF_CORE), dict):
+        return False
+    discovery_cfg = core_cfg.get("discovery")
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_ZEROCONF_INTERFACES_KEY not in values:
+        return False
+    if values.pop(LEGACY_ZEROCONF_INTERFACES_KEY) != "all":
+        return True
+    if not isinstance(streams_cfg := core_cfg.get("streams"), dict):
+        streams_cfg = core_cfg["streams"] = {"domain": "streams"}
+    if not isinstance(streams_values := streams_cfg.get("values"), dict):
+        streams_values = streams_cfg["values"] = {}
+    # a network the user picked says where the players are, so it wins
+    if streams_values.get(CONF_BIND_IP) in (None, "", *WILDCARD_BIND_IPS):
+        streams_values[CONF_BIND_IP] = CONF_VALUE_ALL_NETWORKS
+        LOGGER.info("Moved the mDNS interface setting to the network of the players")
     return True
 
 

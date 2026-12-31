@@ -28,6 +28,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.statistics.base import (
     OPEN_END_TIMESTAMP,
     _StatisticsBase,
+    genre_name_key,
     validate_statistics_limit,
 )
 from music_assistant.controllers.statistics.queries import (
@@ -232,8 +233,10 @@ class TimeSeriesMixin(_StatisticsBase):
                 WITH {TRACK_HISTORY_CTE}, genre_plays AS (
                     SELECT
                         history_tracks.play_count,
-                        genres.item_id AS genre_id,
-                        genres.name AS name,
+                        genres.item_id,
+                        genres.name,
+                        genres.translation_key,
+                        genres.content_type,
                         tracks.duration AS duration
                     FROM history_tracks
                     INNER JOIN {DB_TABLE_TRACKS} AS tracks
@@ -245,9 +248,14 @@ class TimeSeriesMixin(_StatisticsBase):
                         ON genres.item_id = genre_mappings.genre_id
                     WHERE tracks.duration > 0
                 )
-                SELECT name, SUM(duration * play_count) as total_seconds
+                SELECT
+                    item_id,
+                    name,
+                    translation_key,
+                    content_type,
+                    SUM(duration * play_count) as total_seconds
                 FROM genre_plays
-                GROUP BY genre_id
+                GROUP BY item_id
                 ORDER BY total_seconds DESC, name
             """
 
@@ -265,6 +273,7 @@ class TimeSeriesMixin(_StatisticsBase):
             if row["total_seconds"] is None or row["total_seconds"] <= 0:
                 continue
             item_mapping = None
+            translation_key = None
             if group_by == "artist":
                 image = None
                 if row["image"] and (image_dict := json_loads(row["image"])):
@@ -277,9 +286,12 @@ class TimeSeriesMixin(_StatisticsBase):
                     image=image,
                     available=row["artist_provider"] in available_providers,
                 )
+            else:
+                translation_key = genre_name_key(row)
             result.append(
                 ListeningTimeItem(
                     name=row["name"],
+                    translation_key=translation_key,
                     minutes=round(row["total_seconds"] / 60, 1),
                     item=item_mapping,
                 )

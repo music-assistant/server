@@ -117,7 +117,7 @@ class WikipediaMetadataProvider(MetadataProvider):
             return None
         return details.relations
 
-    @use_cache(86400 * 90, persistent=True)
+    @use_cache(86400 * 90, persistent=True, allow_bypass=True)
     async def _wikidata_sitelinks(self, qid: str, languages: tuple[str, ...]) -> dict[str, str]:
         """
         Return Wikipedia article titles for a Wikidata entity keyed by language.
@@ -149,7 +149,7 @@ class WikipediaMetadataProvider(MetadataProvider):
                 result[lang] = title
         return result
 
-    @use_cache(86400 * 90, persistent=True)
+    @use_cache(86400 * 90, persistent=True, allow_bypass=True)
     async def _fetch_bio(self, lang: str, title: str) -> str | None:
         """
         Return the plain-text lead section of a Wikipedia article.

@@ -219,6 +219,7 @@ async def test_overlay_reads_the_checked_file(tree: Path, repoint_after_check: R
 
     assert overlay is not None
     overlay_input, pass_fds, _ = overlay
+    assert isinstance(overlay_input, str)
     try:
         assert Path(overlay_input).read_bytes() == (tree / "inside-track.flac").read_bytes()
     finally:

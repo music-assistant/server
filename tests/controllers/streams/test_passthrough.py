@@ -17,6 +17,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     RepeatMode,
+    SpatialFormat,
     StreamType,
     VolumeNormalizationMode,
 )
@@ -35,7 +36,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.controllers.streams import passthrough
-from music_assistant.controllers.streams.hls_stream import PLAYLIST_NAME
+from music_assistant.controllers.streams.hls_stream import MEDIA_PLAYLIST_NAME, PLAYLIST_NAME
 from music_assistant.helpers.ffmpeg import FFMpegStreamInfo, probe_audio_stream
 from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
@@ -234,6 +235,27 @@ async def _get(mass: MusicAssistant, url: str) -> bytes:
         return await response.read()
 
 
+def _item_url(mass: MusicAssistant, item: QueueItem) -> str:
+    """Return the url the parts of the HLS stream of an item are under."""
+    return (
+        f"{mass.streams.base_url}/single/{SESSION_ID}/{item.queue_id}/{item.queue_item_id}"
+        f"/{PLAYER_ID}.eac3/"
+    )
+
+
+def _multivariant_playlist(media_playlist: str) -> str:
+    """Return the playlist of a passed through item, which names its media playlist."""
+    return (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Dolby Atmos",DEFAULT=YES,'
+        f'AUTOSELECT=YES,CHANNELS="16/JOC",URI="{media_playlist}"\n'
+        f'#EXT-X-STREAM-INF:BANDWIDTH={BIT_RATE * 1000},CODECS="ec-3",AUDIO="audio"\n'
+        f"{media_playlist}\n"
+    )
+
+
 async def _fetch(
     mass: MusicAssistant, item: QueueItem, parts: slice = slice(None)
 ) -> tuple[str, bytes, list[bytes]]:
@@ -243,7 +265,7 @@ async def _fetch(
     :param mass: The booted server.
     :param item: The queue item.
     :param parts: The segments to fetch.
-    :return: The playlist, the init segment and the segments.
+    :return: The playlist that lists the segments, the init segment and the segments.
     """
     url = await mass.streams.resolve_stream_url(
         PLAYER_ID,
@@ -258,6 +280,8 @@ async def _fetch(
     base = url.removesuffix(PLAYLIST_NAME)
     async with asyncio.timeout(60):
         playlist = (await _get(mass, url)).decode()
+        if "#EXT-X-STREAM-INF:" in playlist:
+            playlist = (await _get(mass, base + playlist.splitlines()[-1])).decode()
         (init,) = re.findall(r'#EXT-X-MAP:URI="([^"]+)"', playlist)
         names = [line for line in playlist.splitlines() if line and not line.startswith("#")]
         return (
@@ -325,6 +349,109 @@ async def test_two_runs_of_the_copy_give_the_same_segments(
 
     assert second_init == init
     assert last == segments[2]
+
+
+async def test_the_playlist_of_the_item_tells_that_it_is_atmos(
+    mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
+) -> None:
+    """The url of the item gives the multivariant playlist, which names the one with the segments."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    base = _item_url(mass, item)
+
+    playlist = (await _get(mass, base + PLAYLIST_NAME)).decode()
+    media_playlist = (await _get(mass, base + MEDIA_PLAYLIST_NAME)).decode()
+
+    assert playlist == _multivariant_playlist("media.m3u8")
+    assert media_playlist == (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-TARGETDURATION:8\n"
+        "#EXT-X-MEDIA-SEQUENCE:0\n"
+        "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        "#EXT-X-INDEPENDENT-SEGMENTS\n"
+        '#EXT-X-MAP:URI="init.mp4"\n'
+        "#EXTINF:8.000000,\n0.m4s\n"
+        "#EXTINF:8.000000,\n1.m4s\n"
+        "#EXTINF:3.200000,\n2.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+
+
+async def test_the_media_playlist_is_that_of_the_play_it_was_named_in(
+    mass: MusicAssistant, soundbar: PlayerProtocol, file_source: str, tmp_path: Path
+) -> None:
+    """Its url keeps the start and the round, also once the next play of the item is loaded."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    assert item.streamdetails is not None
+    item.streamdetails.seek_position = 11
+    base = _item_url(mass, item)
+
+    unnamed = (await _get(mass, f"{base}{PLAYLIST_NAME}")).decode()
+    first = (await _get(mass, f"{base}{PLAYLIST_NAME}?round=1")).decode()
+    # the next play of an item that repeats itself starts at its start
+    item.streamdetails.seek_position = 0
+    repeat = (await _get(mass, f"{base}{PLAYLIST_NAME}?round=2")).decode()
+    first_media = (await _get(mass, base + first.splitlines()[-1])).decode()
+    repeat_media = (await _get(mass, base + repeat.splitlines()[-1])).decode()
+
+    assert unnamed == _multivariant_playlist("media.m3u8?start=11")
+    assert first == _multivariant_playlist("media.m3u8?start=11&round=1")
+    assert repeat == _multivariant_playlist("media.m3u8?round=2")
+    assert "\n0.m4s?start=11\n" in first_media
+    assert len(_playlist_seconds(first_media)) == 2
+    assert "?" not in repeat_media
+    assert _playlist_seconds(repeat_media) == [8.0, 8.0, 3.2]
+
+
+async def test_both_playlists_are_of_one_play(
+    mass: MusicAssistant,
+    soundbar: PlayerProtocol,
+    file_source: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """They come from one stream, and the item loads once and is served once."""
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+    base = _item_url(mass, item)
+    loaded = MagicMock(wraps=mass.player_queues.track_loaded_in_buffer)
+    monkeypatch.setattr(mass.player_queues, "track_loaded_in_buffer", loaded)
+    served = MagicMock(wraps=mass.streams._queue_stream_requests.mark_served_to_end)
+    monkeypatch.setattr(mass.streams._queue_stream_requests, "mark_served_to_end", served)
+    made = MagicMock(wraps=mass.streams._passthrough_hls_stream)
+    monkeypatch.setattr(mass.streams, "_passthrough_hls_stream", made)
+
+    await _get(mass, base + PLAYLIST_NAME)
+    # the setting counts from the next play on
+    mass.config.set_protocol_value(PLAYER_ID, CONF_PASSTHROUGH_FORMATS, [])
+    await _get(mass, base + MEDIA_PLAYLIST_NAME)
+    loaded.assert_not_called()
+    _, init, segments = await _fetch(mass, item)
+
+    assert _frames(init + b"".join(segments)) == _frames(tmp_path / "atmos.mp4")
+    made.assert_called_once()
+    loaded.assert_called_once_with(item.queue_id, item.queue_item_id)
+    served.assert_called_once_with(item.queue_id, SESSION_ID, item.queue_item_id)
+
+
+async def test_an_encode_in_the_same_codec_has_no_multivariant_playlist(
+    mass: MusicAssistant,
+    soundbar: PlayerProtocol,
+    file_source: str,
+    tmp_path: Path,
+    probed: dict[str, Any],
+) -> None:
+    """The url of an item in 5.1 that is encoded again gives the playlist with the segments."""
+    probed["profile"] = "Dolby Digital Plus"
+    item = await _load_atmos(mass, soundbar, file_source, tmp_path)
+
+    playlist = (await _get(mass, f"{_item_url(mass, item)}{PLAYLIST_NAME}?round=0")).decode()
+
+    assert not mass.streams.passes_through(item)
+    assert playlist.startswith("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:8\n")
+    assert '\n#EXT-X-MAP:URI="init.mp4"\n' in playlist
+    assert "\n0.m4s\n" in playlist
+    assert "STREAM-INF" not in playlist
+    assert MEDIA_PLAYLIST_NAME not in playlist
 
 
 @pytest.mark.parametrize("extension", ["mp4", "ec3", "mka"])
@@ -685,6 +812,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert details is not None
     assert details.audio_format.codec_type == ContentType.EAC3
     assert details.audio_format.channels == 6
+    assert details.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert details.volume_normalization_mode == VolumeNormalizationMode.DISABLED
     chain = details.audio_processing
     assert chain is not None
@@ -699,6 +827,7 @@ async def test_the_setting_wins_over_the_dsp_and_the_report_tells_so(
     assert output.output_format.content_type == ContentType.EAC3
     assert (output.output_format.sample_rate, output.output_format.channels) == (RATE, 6)
     assert output.output_format.bit_rate == BIT_RATE
+    assert output.output_format.spatial_format == SpatialFormat.DOLBY_ATMOS
     assert output.fidelity.bit_perfect
 
 
@@ -843,10 +972,7 @@ async def test_a_file_that_is_gone_fails_the_item(
 ) -> None:
     """A request for either part of a removed file tells the queue that its source failed."""
     item = await _load_atmos(mass, soundbar, file_source, tmp_path)
-    base = (
-        f"{mass.streams.base_url}/single/{SESSION_ID}/{item.queue_id}/{item.queue_item_id}"
-        f"/{PLAYER_ID}.eac3/"
-    )
+    base = _item_url(mass, item)
     await _get(mass, base + PLAYLIST_NAME)
     (tmp_path / "atmos.mp4").unlink()
 

@@ -1216,7 +1216,7 @@ class ChromecastPlayer(PlayerProtocol):
         provider = cast("ChromecastProvider", self.provider)
         assert provider.mz_mgr is not None  # for type checking
         self.cc = pychromecast.get_chromecast_from_cast_info(
-            self.cast_info.to_cast_info(), self.mass.discovery.aiozc.zeroconf
+            self.cast_info.to_cast_info(), self.mass.discovery.player_aiozc.zeroconf
         )
         self.status_listener = CastStatusListener(self, provider.mz_mgr)
         # the groups it is a member of may have changed while it was detached

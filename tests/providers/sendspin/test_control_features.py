@@ -179,7 +179,7 @@ def test_a_bridge_glides_its_volume_where_the_protocol_it_rides_on_does(
     )
     attached = {
         "squeezelite": SimpleNamespace(supports_feature={PlayerFeature.SMOOTH_VOLUME}.__contains__),
-        "airplay": SimpleNamespace(supports_feature={PlayerFeature.VOLUME_SET}.__contains__),
+        "chromecast": SimpleNamespace(supports_feature={PlayerFeature.VOLUME_SET}.__contains__),
     }
     player.mass = cast("Any", SimpleNamespace(players=SimpleNamespace(get_protocol=attached.get)))
 
@@ -188,7 +188,7 @@ def test_a_bridge_glides_its_volume_where_the_protocol_it_rides_on_does(
         return player.supports_feature(PlayerFeature.SMOOTH_VOLUME)
 
     assert _glides_on("squeezelite")
-    assert not _glides_on("airplay")
+    assert not _glides_on("chromecast")
     assert _glides_on("squeezelite")
     del attached["squeezelite"]
     assert not _glides_on("squeezelite")

@@ -2,11 +2,13 @@
 
 import asyncio
 import logging
+import socket
 from collections.abc import Iterator
 from ipaddress import ip_address
-from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import ifaddr
 import pytest
 from music_assistant_models.auth import User, UserRole
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
@@ -81,6 +83,7 @@ def _prepare_mass_service(mass: MusicAssistant, version: str = "2.11.0") -> Magi
         publish_port=8095,
         base_url="http://192.168.1.10:8095",
     )
+    mass.streams = MagicMock(bind_ip="0.0.0.0", use_all_networks=False)
     mock_zc = MagicMock(spec=AsyncZeroconf)
     mock_zc.zeroconf = MagicMock()
     mock_zc.async_register_service = AsyncMock()
@@ -158,8 +161,7 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider = StubUpnpProvider()
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
 
-    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
-        del target
+    async def fake_async_search(callback: Any, search_target: str, **_kwargs: Any) -> None:
         await callback(
             {
                 "st": search_target,
@@ -168,10 +170,13 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
             }
         )
 
-    with patch(
-        "music_assistant.controllers.discovery.controller.async_upnp_search",
-        new=AsyncMock(side_effect=fake_async_search),
-    ) as mock_async_search:
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=["192.168.1.10"])),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ) as mock_async_search,
+    ):
         await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
 
     assert mock_async_search.await_count == 1
@@ -180,6 +185,54 @@ async def test_run_provider_discovery_dispatches_upnp_callbacks(mass: MusicAssis
     provider.on_upnp_service_discovered.assert_awaited_once()
     mass._providers.pop(provider.instance_id, None)
     mass.discovery.on_provider_unload(provider.instance_id)
+
+
+async def test_upnp_search_covers_every_player_network(mass: MusicAssistant) -> None:
+    """Every player network is searched, one that fails included, and a device is reported once."""
+    provider = StubUpnpProvider()
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+    searches: list[Any] = []
+
+    async def fake_async_search(callback: Any, search_target: str, source: Any) -> None:
+        searches.append(source)
+        if source == ("192.168.1.10", 0):
+            raise OSError("network is down")
+        await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp", "_host": "10.0.0.9"})
+
+    source_ips = ["192.168.1.10", "10.0.0.5", "10.8.0.5"]
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=source_ips)),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search",
+            new=AsyncMock(side_effect=fake_async_search),
+        ),
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    assert searches == [(source_ip, 0) for source_ip in source_ips]
+    provider.on_upnp_service_discovered.assert_awaited_once()
+
+
+async def test_upnp_search_leaves_the_network_to_the_os(mass: MusicAssistant) -> None:
+    """Without an address to search from, the search runs once on the network the OS picks."""
+    provider = StubUpnpProvider()
+    mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
+
+    with (
+        patch.object(mass.streams, "get_source_ips", AsyncMock(return_value=[])),
+        patch(
+            "music_assistant.controllers.discovery.controller.async_upnp_search", new=AsyncMock()
+        ) as mock_async_search,
+    ):
+        await mass.discovery.run_provider_discovery(provider)  # type: ignore[arg-type]
+    mass._providers.pop(provider.instance_id, None)
+    mass.discovery.on_provider_unload(provider.instance_id)
+
+    mock_async_search.assert_awaited_once()
+    assert mock_async_search.await_args is not None
+    assert mock_async_search.await_args.kwargs["source"] is None
 
 
 async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssistant) -> None:
@@ -191,8 +244,7 @@ async def test_an_ssdp_result_reaches_its_provider_as_the_server(mass: MusicAssi
     )
     mass._providers[provider.instance_id] = provider  # type: ignore[assignment]
 
-    async def fake_async_search(callback: Any, search_target: str, target: Any = None) -> None:
-        del target
+    async def fake_async_search(callback: Any, search_target: str, **_kwargs: Any) -> None:
         await callback({"st": search_target, "usn": "uuid:roku-123::roku:ecp"})
 
     with (
@@ -233,10 +285,8 @@ async def test_a_player_provider_looks_for_its_devices_as_the_server(
 
 async def test_discovery_controller_owns_async_zeroconf(mass_minimal: MusicAssistant) -> None:
     """The shared AsyncZeroconf instance should be created by the discovery controller."""
-    mass_minimal.config.set(
-        "core/discovery",
-        {"domain": "discovery", "values": {"zeroconf_interfaces": "all"}},
-    )
+    mass_minimal.config.set("core/streams", {"domain": "streams", "values": {"bind_ip": "all"}})
+    mass_minimal.streams = MagicMock(bind_ip="0.0.0.0", use_all_networks=True)
     mass_minimal.webserver = MagicMock(
         publish_ip="127.0.0.1",
         publish_addresses=["127.0.0.1"],
@@ -274,11 +324,202 @@ async def test_discovery_controller_owns_async_zeroconf(mass_minimal: MusicAssis
 
     await mass_minimal.discovery.close()
 
-    mock_get_zeroconf_args.assert_called_once_with(True)
+    mock_get_zeroconf_args.assert_called_with(True)
+    mock_zc.async_update_interfaces.assert_not_called()
     mock_async_zeroconf.assert_called_once_with(
         ip_version=zc_args["ip_version"],
         interfaces=zc_args["interfaces"],
     )
+
+
+def _adapter(name: str, ip: str) -> ifaddr.Adapter:
+    """
+    Return a network adapter of this host with one address.
+
+    :param name: The name of the adapter.
+    :param ip: Its IPv4 address, on a /24 network.
+    """
+    return ifaddr.Adapter(name, name, [ifaddr.IP(ip, 24, name)])
+
+
+def _zeroconf_instance(**_kwargs: object) -> MagicMock:
+    """Return a stand-in for an AsyncZeroconf instance of its own."""
+    aiozc = MagicMock(spec=AsyncZeroconf, zeroconf=MagicMock())
+    aiozc.zeroconf.async_wait_for_start = AsyncMock()
+    return aiozc
+
+
+@pytest.fixture
+def two_networks(mass_minimal: MusicAssistant) -> Iterator[MagicMock]:
+    """
+    Put this host on two local networks, and return the AsyncZeroconf class discovery uses.
+
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    mass_minimal.discovery._aiozc = MagicMock(spec=AsyncZeroconf, zeroconf=MagicMock())
+    mass_minimal._provider_manifests["cast"] = MagicMock(mdns_discovery=["_cast._tcp.local."])
+    module = "music_assistant.controllers.discovery.controller"
+
+    with (
+        patch(f"{module}.AsyncZeroconf", side_effect=_zeroconf_instance) as async_zeroconf,
+        patch(f"{module}.AsyncServiceBrowser", side_effect=lambda *_a, **_k: AsyncMock()),
+        patch(f"{module}.get_zeroconf_args", return_value={}),
+        patch(
+            f"{module}.get_publish_ip_candidates",
+            new=AsyncMock(return_value=("192.168.1.10", "192.168.20.10")),
+        ),
+        patch(
+            "music_assistant.helpers.util.ifaddr.get_adapters",
+            return_value=[
+                ifaddr.Adapter("lo", "lo", [ifaddr.IP("127.0.0.1", 8, "lo")]),
+                _adapter("eth0", "192.168.1.10"),
+                _adapter("eth1", "192.168.20.10"),
+            ],
+        ),
+    ):
+        yield async_zeroconf
+
+
+async def test_players_are_searched_on_the_picked_network_only(
+    mass_minimal: MusicAssistant, two_networks: MagicMock
+) -> None:
+    """The search for players follows the picked network, the shared instance stays on them all."""
+    discovery = mass_minimal.discovery
+    shared = cast("MagicMock", discovery.aiozc)
+    mass_minimal.streams = MagicMock(bind_ip="192.168.20.10", use_all_networks=False)
+
+    await discovery.follow_player_network()
+
+    two_networks.assert_called_once_with(interfaces=["192.168.20.10"], ip_version=IPVersion.V4Only)
+    picked = cast("MagicMock", discovery.player_aiozc)
+    assert picked is not shared
+    assert discovery.aiozc is shared
+    picked.zeroconf.cache.async_all_by_details.return_value = []
+    discovery.get_mdns_service_names("_cast._tcp.local.")
+    picked.zeroconf.cache.async_all_by_details.assert_called_once()
+
+    # another network was picked
+    mass_minimal.streams.bind_ip = "192.168.1.10"
+    await discovery.follow_player_network()
+
+    picked.async_close.assert_awaited_once()
+    assert discovery.player_aiozc not in (picked, shared)
+
+    # back to automatic
+    picked = cast("MagicMock", discovery.player_aiozc)
+    mass_minimal.streams.bind_ip = "0.0.0.0"
+    await discovery.follow_player_network()
+
+    picked.async_close.assert_awaited_once()
+    assert discovery.player_aiozc is shared
+    shared.async_close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        # 49 is IP_MULTICAST_ALL, which only Linux has
+        ("linux", [call(socket.IPPROTO_IP, 49, 0)]),
+        ("darwin", []),
+    ],
+)
+async def test_the_picked_network_hears_no_other_network(
+    mass_minimal: MusicAssistant, two_networks: MagicMock, platform: str, expected: list[Any]
+) -> None:
+    """
+    Linux delivers what arrives on the networks of the shared instance too, unless told not to.
+
+    :param mass_minimal: Minimal MusicAssistant instance.
+    :param two_networks: The AsyncZeroconf class discovery uses.
+    :param platform: The operating system the server runs on.
+    :param expected: The options set on each receiving socket of the picked network.
+    """
+    mass_minimal.streams = MagicMock(bind_ip="192.168.20.10", use_all_networks=False)
+    picked = _zeroconf_instance()
+    picked.zeroconf.engine.readers = readers = [MagicMock(), MagicMock()]
+    two_networks.side_effect = [picked]
+
+    with patch("music_assistant.controllers.discovery.controller.sys.platform", platform):
+        await mass_minimal.discovery.follow_player_network()
+
+    assert mass_minimal.discovery.player_aiozc is picked
+    for reader in readers:
+        assert reader.sock.setsockopt.call_args_list == expected
+
+
+async def test_an_interrupted_change_leaves_no_instance_behind(
+    mass_minimal: MusicAssistant, two_networks: MagicMock
+) -> None:
+    """An instance that is not taken in use is closed, and the next change makes a new one."""
+    discovery = mass_minimal.discovery
+    mass_minimal.streams = MagicMock(bind_ip="192.168.20.10", use_all_networks=False)
+    interrupted, picked = _zeroconf_instance(), _zeroconf_instance()
+    interrupted.zeroconf.async_wait_for_start.side_effect = asyncio.CancelledError
+    two_networks.side_effect = [interrupted, picked]
+
+    with pytest.raises(asyncio.CancelledError):
+        await discovery.follow_player_network()
+
+    interrupted.async_close.assert_awaited_once()
+    assert discovery.player_aiozc is discovery.aiozc
+
+    await discovery.follow_player_network()
+
+    assert discovery.player_aiozc is picked
+
+
+@pytest.mark.parametrize("bind_ip", ["0.0.0.0", "::", "127.0.0.1", "fd00::5"])
+async def test_players_are_searched_on_every_network_without_a_picked_one(
+    mass_minimal: MusicAssistant, two_networks: MagicMock, bind_ip: str
+) -> None:
+    """
+    The shared instance finds the players when no IPv4 network was picked for them.
+
+    :param mass_minimal: Minimal MusicAssistant instance.
+    :param two_networks: The AsyncZeroconf class discovery uses.
+    :param bind_ip: The address the stream server is bound to.
+    """
+    mass_minimal.streams = MagicMock(bind_ip=bind_ip, use_all_networks=False)
+
+    await mass_minimal.discovery.follow_player_network()
+
+    two_networks.assert_not_called()
+    assert mass_minimal.discovery.player_aiozc is mass_minimal.discovery.aiozc
+
+
+async def test_the_only_network_needs_no_search_of_its_own(
+    mass_minimal: MusicAssistant, two_networks: MagicMock
+) -> None:
+    """The shared instance finds the players when the picked network is the only local one."""
+    mass_minimal.streams = MagicMock(bind_ip="192.168.1.10", use_all_networks=False)
+
+    with patch(
+        "music_assistant.controllers.discovery.controller.get_publish_ip_candidates",
+        new=AsyncMock(return_value=("192.168.1.10",)),
+    ):
+        await mass_minimal.discovery.follow_player_network()
+
+    two_networks.assert_not_called()
+
+
+async def test_all_networks_extends_the_running_instance(
+    mass_minimal: MusicAssistant, two_networks: MagicMock
+) -> None:
+    """Including the networks of Docker and VPNs switches the shared instance without a restart."""
+    discovery = mass_minimal.discovery
+    mass_minimal.streams = MagicMock(bind_ip="0.0.0.0", use_all_networks=True)
+    zc_args = {"ip_version": IPVersion.V4Only, "interfaces": ["192.168.1.10", "172.17.0.1"]}
+
+    with patch(
+        "music_assistant.controllers.discovery.controller.get_zeroconf_args",
+        return_value=zc_args,
+    ) as get_args:
+        await discovery.follow_player_network()
+        await discovery.follow_player_network()
+
+    get_args.assert_called_with(True)
+    discovery.aiozc.async_update_interfaces.assert_awaited_once_with(**zc_args)  # type: ignore[attr-defined]
+    two_networks.assert_not_called()
 
 
 async def test_mass_service_advertises_webserver_publish_addresses(

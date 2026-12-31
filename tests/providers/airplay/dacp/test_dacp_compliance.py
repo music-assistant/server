@@ -215,6 +215,17 @@ async def test_device_volume_updates_volume(
     player.update_volume_from_device.assert_called_once_with(50, -15.0)
 
 
+@pytest.mark.parametrize(("airplay_volume", "level"), [(-12.94, 20), (-17.82, 10)])
+async def test_device_volume_of_a_samsung_is_the_level_of_the_device(
+    airplay_provider: AirPlayProvider, mock_mass: MagicMock, airplay_volume: float, level: int
+) -> None:
+    """dmcp.device-volume of a Samsung receiver becomes the level the device itself shows."""
+    player = make_player(mock_mass, manufacturer="Samsung")
+    raw = build_dacp_request(f"/ctrl-int/1/setproperty?dmcp.device-volume={airplay_volume:.6f}")
+    await replay(airplay_provider, raw)
+    player.update_volume_from_device.assert_called_once_with(level, airplay_volume)
+
+
 async def test_device_volume_reports_a_mute(
     airplay_provider: AirPlayProvider, mock_mass: MagicMock
 ) -> None:

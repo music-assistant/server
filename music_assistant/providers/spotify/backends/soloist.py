@@ -70,6 +70,7 @@ from music_assistant.providers.spotify_connect.soloist import (
 from music_assistant.providers.spotify_connect.soloist.runtime import (
     DATA_DIR_BUSY_MARKER,
     EXIT_CODE_BUILD_EXPIRED,
+    INTEGRATOR_ARGS,
     KNOWN_ENGINE_MESSAGES,
     LOGIN_FAILED_MARKER,
     NO_STORED_LOGIN_MARKER,
@@ -184,6 +185,12 @@ _BYTES_PER_MS: Final[float] = _BYTES_PER_SECOND / 1000
 # Between two items of a queue no run is up for about a second. For this long
 # after a run that played, the account still counts as Music Assistant's.
 _ACCOUNT_HELD_GRACE_S: Final[float] = 10.0
+# However a single-track run ends, the Spotify apps list every device as unavailable after
+# it. An ordinary engine run that takes the account over and lets it go clears that. It
+# starts this long after the last run, so it stays out of the way between two items.
+_ACCOUNT_RELEASE_DELAY_S: Final[float] = 5.0
+# how long Spotify is given to take in each step of that release
+_ACCOUNT_RELEASE_STEP_S: Final[float] = 1.0
 # how long the log reader is given to catch up on a daemon's parting words
 _LOG_DRAIN_TIMEOUT_S: Final[float] = 2.0
 # A run that ends without audio this long after its spawn was not just stopped early:
@@ -234,6 +241,9 @@ class SoloistBackend(SpotifyPlaybackBackend):
     _run: _SingleTrackRun | None = None
     # until when the account counts as Music Assistant's after its last run
     _account_held_until: float = 0.0
+    # a run played on the account, which was not released to the Spotify apps since
+    _account_unreleased: bool = False
+    _account_release: asyncio.Task[None] | None = None
 
     def __init__(self, provider: SpotifyProvider) -> None:
         """
@@ -334,6 +344,7 @@ class SoloistBackend(SpotifyPlaybackBackend):
     async def unload(self) -> None:
         """Stop the run and release the capture server."""
         async with self._run_lock:
+            await self._stop_account_release()
             if (run := self._run) is not None:
                 # dropped only once the teardown finished, so a cancellation
                 # part-way leaves a later stop() something to clean up
@@ -483,11 +494,14 @@ class SoloistBackend(SpotifyPlaybackBackend):
             self._binary = await SoloistBinaryManager(self.mass).ensure_fresh(self._consent)
         except SoloistError as err:
             raise AudioError(f"Spotify Soloist binary unavailable: {err}") from err
+        # its engine holds the data directory too
+        await self._stop_account_release()
         fresh = _SingleTrackRun(self, spotify_uri, seek_ms, streamdetails)
         try:
             await fresh.start()
         except BaseException as err:
             await fresh.stop(start_error=err)
+            self._plan_account_release(fresh)
             raise
         self._run = fresh
         return fresh
@@ -497,8 +511,98 @@ class SoloistBackend(SpotifyPlaybackBackend):
         await run.stop()
         if self._run is run:
             self._run = None
+            # not for a run that ended before: its successor may be playing
+            self._plan_account_release(run)
         if run.played and not run.lost_account:
             self._account_held_until = asyncio.get_running_loop().time() + _ACCOUNT_HELD_GRACE_S
+
+    def _plan_account_release(self, ended_run: _SingleTrackRun) -> None:
+        """Have the account released to the Spotify apps unless a new run starts soon."""
+        if ended_run.lost_account:
+            # playing on another device clears what the run left behind as well
+            self._account_unreleased = False
+        elif ended_run.played:
+            self._account_unreleased = True
+        if self._account_unreleased:
+            self._account_release = self.mass.create_task(self._release_account())
+
+    async def _stop_account_release(self) -> None:
+        """Call off a planned release, or end the one under way."""
+        if (release := self._account_release) is None:
+            return
+        release.cancel()
+        # waited for rather than awaited, so a cancel of the caller is not mistaken for its end
+        await asyncio.wait([release])
+        self._account_release = None
+
+    async def _release_account(self) -> None:
+        """Make the account's devices available in the Spotify apps again."""
+        await asyncio.sleep(_ACCOUNT_RELEASE_DELAY_S)
+        try:
+            async with asyncio.timeout(_STARTUP_TIMEOUT_S):
+                await self._run_account_release()
+        except Exception as err:  # noqa: BLE001 - see the comment below
+            # nothing that plays depends on it, and the next run that ends plans a new one
+            self.logger.debug("Could not release the Spotify account: %r", err)
+        self._account_unreleased = False
+
+    async def _run_account_release(self) -> None:
+        """Have an ordinary engine run take the account over and let it go, playing nothing."""
+        server = self._server
+        assert server is not None
+        await asyncio.to_thread(partial(self._prepare_data_dir, normalize=False))
+        # a sink of its own keeps the engine off the one another provider captures
+        sink = await PipeSink.create(server, self._sink_prefix)
+        try:
+            async with AsyncProcess(
+                self._session_args(),
+                # the engine's output may echo its argv, which carries the API key
+                stdout=asyncio.subprocess.DEVNULL,
+                name=f"soloist[{self.provider.name}]",
+                env=server.child_env(sink.sink_name),
+            ):
+                await self._take_over_and_let_go()
+        finally:
+            await sink.unload()
+
+    async def _take_over_and_let_go(self) -> None:
+        """Make the running engine the account's device for a moment, if no other device is."""
+        client = SoloistClient(self.mass, self._data_dir, self.logger)
+        signed_in = asyncio.Event()
+        active = asyncio.Event()
+
+        async def _handle_event(event: SoloistEvent) -> None:
+            if isinstance(event.data, SoloistAuthState):
+                if event.data.logged_in:
+                    signed_in.set()
+                if event.data.is_active:
+                    active.set()
+
+        async def _listen() -> None:
+            # fails until the engine has published its endpoint and accepts connections
+            while True:
+                with suppress(Exception):
+                    await client.listen_events(_handle_event)
+                await asyncio.sleep(_CONNECT_POLL_S)
+
+        listener = asyncio.create_task(_listen())
+        try:
+            await signed_in.wait()
+            if not await self.provider.account_is_idle():
+                self.logger.debug("The Spotify account may be in use, so it is left alone")
+                return
+            await client.activate(await_result=True)
+            # the engine does not announce that it took over, so it is asked
+            while not active.is_set():
+                await client.get_auth_state()
+                await asyncio.sleep(_ACCOUNT_RELEASE_STEP_S)
+            await client.pause(await_result=True)
+            await asyncio.sleep(_ACCOUNT_RELEASE_STEP_S)
+            await client.deactivate(await_result=True)
+            await asyncio.sleep(_ACCOUNT_RELEASE_STEP_S)
+            self.logger.debug("Released the Spotify account to the Spotify apps")
+        finally:
+            await _cancel_and_join([listener])
 
     async def _wait_run_released(self, run: _SingleTrackRun, timeout: float = 2.0) -> None:
         """Wait briefly for the stream holding the given run to release it."""
@@ -631,16 +735,15 @@ class SoloistBackend(SpotifyPlaybackBackend):
             # mean normalizing twice, or not at all
             raise AudioError("Spotify Soloist audio settings could not be applied")
 
-    def _session_args(self, spotify_uri: str) -> list[str]:
-        """Build the argv for one single-track engine run."""
+    def _session_args(self, spotify_uri: str | None = None) -> list[str]:
+        """Build the argv for an engine run of one item, or for an ordinary one without an item."""
         # SECURITY: the argv carries the user's API key; it must never be logged or end up
         # in any error message.
         assert self._binary is not None
         return [
             str(self._binary),
             # play exactly this item, with shuffle and repeat off, and exit when it ends
-            "--single-track",
-            spotify_uri,
+            *(("--single-track", spotify_uri) if spotify_uri is not None else ()),
             "--device-name",
             SOLOIST_DEVICE_NAME,
             "--api-key",
@@ -659,6 +762,7 @@ class SoloistBackend(SpotifyPlaybackBackend):
             # the actual endpoint in its data dir where SoloistClient finds it
             "--ws",
             "127.0.0.1:0",
+            *INTEGRATOR_ARGS,
         ]
 
 

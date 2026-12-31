@@ -53,6 +53,7 @@ from music_assistant.providers.spotify_connect.models import (
 from .prefs import write_audio_prefs
 from .runtime import (
     EXIT_CODE_BUILD_EXPIRED,
+    INTEGRATOR_ARGS,
     KNOWN_ENGINE_MESSAGES,
     BuildExpiredError,
     SoloistAuthState,
@@ -680,6 +681,7 @@ class SoloistBackend(SpotifyConnectBackend):
             # the actual endpoint in its data dir where SoloistClient finds it
             "--ws",
             "127.0.0.1:0",
+            *INTEGRATOR_ARGS,
         ]
 
     def _write_audio_prefs(self) -> None:
