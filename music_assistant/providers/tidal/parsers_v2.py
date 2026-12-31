@@ -33,6 +33,7 @@ from music_assistant_models.media_items import (
 from music_assistant.helpers.camelot import camelot_key
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
+from .atmos import atmos_audio_format, atmos_version, is_atmos_edition
 from .constants import (
     BIT_DEPTH_HIRES,
     BIT_DEPTH_LOSSLESS,
@@ -142,6 +143,9 @@ def parse_album(provider: TidalProvider, doc: JsonApiDocument, resource: dict[st
     name, version = _split_title_version(
         attributes.get("title", "Unknown Album"), attributes.get("version") or None
     )
+    is_atmos = provider.dolby_atmos_enabled and is_atmos_edition(attributes.get("mediaTags"))
+    if is_atmos:
+        version = atmos_version(name, version)
     availability = attributes.get("availability")
     available = "STREAM" in availability if availability is not None else True
     album = Album(
@@ -154,9 +158,9 @@ def parse_album(provider: TidalProvider, doc: JsonApiDocument, resource: dict[st
                 item_id=album_id,
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(
-                    content_type=ContentType.FLAC, bit_depth=_bit_depth(attributes)
-                ),
+                audio_format=atmos_audio_format()
+                if is_atmos
+                else AudioFormat(content_type=ContentType.FLAC, bit_depth=_bit_depth(attributes)),
                 url=f"https://tidal.com/album/{album_id}",
                 available=available,
             )
@@ -202,6 +206,9 @@ def parse_track(provider: TidalProvider, doc: JsonApiDocument, resource: dict[st
     name, version = _split_title_version(
         attributes.get("title", "Unknown"), attributes.get("version") or None
     )
+    is_atmos = provider.dolby_atmos_enabled and is_atmos_edition(attributes.get("mediaTags"))
+    if is_atmos:
+        version = atmos_version(name, version)
     availability = attributes.get("availability")
     available = "STREAM" in availability if availability is not None else True
     track = Track(
@@ -215,7 +222,9 @@ def parse_track(provider: TidalProvider, doc: JsonApiDocument, resource: dict[st
                 item_id=track_id,
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(
+                audio_format=atmos_audio_format()
+                if is_atmos
+                else AudioFormat(
                     content_type=ContentType.FLAC,
                     bit_depth=_bit_depth(attributes),
                 ),

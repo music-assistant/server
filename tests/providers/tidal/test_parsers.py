@@ -2,11 +2,13 @@
 
 import json
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
+from music_assistant_models.enums import ContentType, SpatialFormat
 
+from music_assistant.providers.tidal.atmos import atmos_audio_format
 from music_assistant.providers.tidal.parsers import (
     parse_album,
     parse_artist,
@@ -15,6 +17,9 @@ from music_assistant.providers.tidal.parsers import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from music_assistant_models.media_items import Album, Track
     from syrupy.assertion import SnapshotAssertion
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures"
@@ -102,3 +107,50 @@ def test_parse_track_skips_artist_with_null_name(provider_mock: Mock) -> None:
 
     assert track.artists == []
     provider_mock.logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize("parse", [parse_album, parse_track])
+def test_parse_atmos_edition(
+    provider_mock: Mock, parse: Callable[[Mock, dict[str, Any]], Album | Track]
+) -> None:
+    """With Dolby Atmos on, an Atmos edition says so in its version and its format."""
+    provider_mock.dolby_atmos_enabled = True
+
+    item = parse(
+        provider_mock,
+        {"id": 1, "title": "Test (Remastered)", "mediaMetadata": {"tags": ["DOLBY_ATMOS"]}},
+    )
+
+    (mapping,) = item.provider_mappings
+    assert (item.name, item.version) == ("Test", "Remastered Dolby Atmos")
+    assert mapping.item_id == "1"
+    assert mapping.audio_format == atmos_audio_format()
+    assert mapping.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
+
+
+@pytest.mark.parametrize("parse", [parse_album, parse_track])
+@pytest.mark.parametrize(
+    ("enabled", "tags"),
+    [
+        (False, ["DOLBY_ATMOS"]),
+        (True, ["DOLBY_ATMOS", "LOSSLESS"]),
+        (True, ["DOLBY_ATMOS", "HI_RES_LOSSLESS"]),
+        (True, ["LOSSLESS"]),
+    ],
+)
+def test_parse_stereo_edition(
+    provider_mock: Mock,
+    parse: Callable[[Mock, dict[str, Any]], Album | Track],
+    enabled: bool,
+    tags: list[str],
+) -> None:
+    """A stereo edition, and every edition with Dolby Atmos off, is lossless stereo."""
+    provider_mock.dolby_atmos_enabled = enabled
+
+    item = parse(provider_mock, {"id": 1, "title": "Test", "mediaMetadata": {"tags": tags}})
+
+    (mapping,) = item.provider_mappings
+    assert item.version == ""
+    assert mapping.audio_format.content_type == ContentType.FLAC
+    assert mapping.audio_format.channels == 2
+    assert mapping.audio_format.spatial_format is None

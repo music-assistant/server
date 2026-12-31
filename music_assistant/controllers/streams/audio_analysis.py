@@ -1011,6 +1011,20 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                         },
                     )
 
+    async def delete_supplied_loudness(self, provider_key: str) -> None:
+        """
+        Delete the loudness a music provider supplied for its items, that of their album included.
+
+        Their measured loudness and all other analysis are kept.
+
+        :param provider_key: Stored music-provider key (domain or instance_id). The instances
+            of a streaming provider share their analysis under its domain.
+        """
+        await self.database.delete(
+            AA_TABLE_ANALYSIS,
+            {"provider": provider_key, "aa_provider_domain": PROVIDER_LOUDNESS_DOMAIN},
+        )
+
     async def get_audio_analysis(
         self,
         item_id: str,

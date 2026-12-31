@@ -924,7 +924,16 @@ def test_compare_album_evidence_blank_vs_remaster_resolves_with_fingerprint() ->
 
 @pytest.mark.parametrize(
     "conflict_version",
-    ["Live", "Remix", "Karaoke Edition", "Instrumental", "Acoustic Version", "Demo", "Cover"],
+    [
+        "Live",
+        "Remix",
+        "Karaoke Edition",
+        "Instrumental",
+        "Acoustic Version",
+        "Demo",
+        "Cover",
+        "Dolby Atmos",
+    ],
 )
 def test_compare_album_evidence_blank_vs_recording_conflict_is_no_match(
     conflict_version: str,
@@ -938,6 +947,44 @@ def test_compare_album_evidence_blank_vs_recording_conflict_is_no_match(
         == compare.AlbumMatchEvidence.NO_MATCH
     )
     assert compare.compare_album(base_item, compare_item) is False
+
+
+@pytest.mark.parametrize("version", ["", "Remastered", "Deluxe Edition"])
+@pytest.mark.parametrize("atmos_year", [2020, 2024])
+def test_compare_album_evidence_atmos_mix_is_another_recording(
+    version: str, atmos_year: int
+) -> None:
+    """An Atmos mix never matches the stereo one, whatever barcode, year or tracklist they share."""
+    barcode = {(ExternalID.BARCODE, "00602547852748")}
+    stereo = _album(version=version, year=2020, external_ids=barcode)
+    atmos = _album(
+        item_id="2",
+        provider="test2",
+        version=f"{version} Dolby Atmos".strip(),
+        year=atmos_year,
+        external_ids=barcode,
+    )
+
+    assert compare.compare_album_evidence(stereo, atmos) == compare.AlbumMatchEvidence.NO_MATCH
+    tracks = _tracklist(8)
+    assert (
+        compare.compare_album_evidence(stereo, atmos, base_tracks=tracks, compare_tracks=tracks)
+        == compare.AlbumMatchEvidence.NO_MATCH
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "compare_version"),
+    [("Dolby Atmos", "Dolby Atmos Edition"), ("Remastered Dolby Atmos", "Dolby Atmos Remaster")],
+)
+def test_compare_album_evidence_atmos_mixes_match(version: str, compare_version: str) -> None:
+    """Two copies of the same Atmos mix are still the same album."""
+    base_item = _album(version=version, year=2020)
+    compare_item = _album(item_id="2", provider="test2", version=compare_version, year=2020)
+
+    assert (
+        compare.compare_album_evidence(base_item, compare_item) == compare.AlbumMatchEvidence.MATCH
+    )
 
 
 @pytest.mark.parametrize("packaging_version", ["Remaster", "Deluxe Edition", "Anniversary Edition"])
@@ -1683,7 +1730,8 @@ def test_compare_track_evidence_accepts_missing_remaster_by_album_year() -> None
     assert compare.compare_track_evidence(base, remaster) == compare.TrackMatchConfidence.LOOSE
 
 
-def test_compare_track_evidence_rejects_recording_version_conflicts() -> None:
+@pytest.mark.parametrize("version", ["Club Remix", "Dolby Atmos"])
+def test_compare_track_evidence_rejects_recording_version_conflicts(version: str) -> None:
     """A recording-changing version never matches the original recording."""
     recording_id = (
         ExternalID.MB_RECORDING,
@@ -1693,7 +1741,7 @@ def test_compare_track_evidence_rejects_recording_version_conflicts() -> None:
     remix = _provider_track(
         "remix",
         "provider_b",
-        version="Club Remix",
+        version=version,
         external_ids={recording_id},
     )
 

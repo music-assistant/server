@@ -117,6 +117,7 @@ async def _assert_analysis_unavailable(ctrl: AudioAnalysisController) -> None:
     assert await ctrl.get_extra_data_for_album_tracks(["t0"], "fs--a", "sonic_analysis") == []
     for operation in (
         ctrl.delete_audio_analysis("t0", "fs--a"),
+        ctrl.delete_supplied_loudness("fs--a"),
         ctrl.get_audio_analysis_count("sonic_analysis"),
         ctrl.get_audio_analysis_count_and_latest_id("sonic_analysis"),
         ctrl.get_audio_analysis_version("t0", "fs--a", "sonic_analysis"),
@@ -343,6 +344,40 @@ async def test_delete_measured_loudness_keeps_other_analysis(
             ("t1", "fs--a", "smart_fades"),
             ("t2", "fs--a", "loudness_analysis"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_delete_supplied_loudness_keeps_other_analysis(ctrl: AudioAnalysisController) -> None:
+    """Only what the provider supplied goes, for all of its items."""
+    await ctrl.setup_database()
+    for item_id, provider, domain in (
+        ("t1", "tidal", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+        ("t2", "tidal", "provider_loudness"),
+        ("t1", "qobuz", "provider_loudness"),
+    ):
+        await ctrl.database.insert(
+            AA_TABLE_ANALYSIS,
+            {
+                "media_type": "track",
+                "item_id": item_id,
+                "provider": provider,
+                "aa_provider_domain": domain,
+                "header": "{}",
+                "payload": b"",
+                "analysis_version": 1,
+            },
+        )
+
+    await ctrl.delete_supplied_loudness("tidal")
+
+    rows = await ctrl.database.get_rows(AA_TABLE_ANALYSIS, limit=0)
+    assert sorted((r["item_id"], r["provider"], r["aa_provider_domain"]) for r in rows) == [
+        ("t1", "qobuz", "provider_loudness"),
+        ("t1", "tidal", "loudness_analysis"),
+        ("t1", "tidal", "smart_fades"),
+    ]
 
 
 @pytest.mark.asyncio
