@@ -892,13 +892,15 @@ async def test_the_audio_goes_out_at_playback_speed_after_a_head_start(
         async for _ in controller.get_item_stream(_track(_mapping(HOME_DEEZER)), audio_format):
             received.append(loop.time() - started)
             if len(received) == 80:
-                await asyncio.sleep(10)
+                # off the half-second grid: a stream that gets level with its schedule exactly
+                # on a chunk hands over the next one either way, on a rounding error of the clock
+                await asyncio.sleep(9.75)
 
     assert received[60] == 0
     assert received[61:80] == pytest.approx(range(1, 20))
-    # ten seconds behind after the reader's stall: half a second for each second of audio
-    assert received[80:98] == pytest.approx([29 + 0.5 * second for second in range(18)])
-    assert received[98:] == pytest.approx([38, 39])
+    # behind after the reader's stall: half a second for each second of audio
+    assert received[80:97] == pytest.approx([28.75 + 0.5 * second for second in range(17)])
+    assert received[97:] == pytest.approx([37, 38, 39])
 
 
 async def test_the_audio_of_a_slow_source_is_handed_on_as_it_comes() -> None:
