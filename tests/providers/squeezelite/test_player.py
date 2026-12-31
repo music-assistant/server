@@ -915,6 +915,24 @@ def _connected_player(device_model: str = "SqueezeLite") -> tuple[SqueezelitePla
     return SqueezelitePlayer(provider, client.player_id, client), mass
 
 
+@pytest.mark.parametrize(
+    ("device_model", "glides"),
+    [
+        ("SqueezeLite", True),
+        ("Squeezebox Boom", True),
+        ("WiiM Player", False),
+        ("RaopBridge", False),
+        ("CastBridge", False),
+        ("UPnPBridge", False),
+    ],
+)
+def test_only_a_player_of_its_own_glides_its_volume(device_model: str, glides: bool) -> None:
+    """A device that uses squeezelite as a second protocol offers no smooth volume transitions."""
+    player, _mass = _connected_player(device_model)
+
+    assert (PlayerFeature.SMOOTH_VOLUME in player.supported_features) is glides
+
+
 @pytest.mark.parametrize("device_model", ["SqueezeLite", "WiiM Player"])
 def test_the_protocol_groups_no_players_itself(device_model: str) -> None:
     """A group of squeezelite players is one of their Sendspin outputs, never of the protocol."""

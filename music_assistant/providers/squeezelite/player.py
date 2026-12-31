@@ -130,6 +130,9 @@ class SqueezelitePlayer(PlayerProtocol):
             self._attr_role = ProtocolRole.AUDIO
         else:
             self._attr_supported_features.add(PlayerFeature.POWER)
+            # not for the devices above: a WiiM reads its level back after each change, and a
+            # bridge tool passes each level on over another protocol
+            self._attr_supported_features.add(PlayerFeature.SMOOTH_VOLUME)
         max_sr = int(self.client.max_sample_rate)
         # the lower rates only for a player that cannot play 44.1 kHz: every other player
         # keeps getting lower rate sources resampled to 44.1 kHz and up

@@ -100,7 +100,7 @@ def _make_player(player_id: str, stream: MagicMock | None = None) -> MagicMock:
     player.mass.create_task = MagicMock(
         side_effect=lambda coro, *_args, **_kwargs: asyncio.get_running_loop().create_task(coro)
     )
-    player.mass.players.cmd_volume_set = AsyncMock()
+    player.mass.players.set_volume_instantly = AsyncMock()
     # what the controller's scaling returns for the default 0/100 volume limits
     player.mass.players.scale_volume_to_device = MagicMock(
         side_effect=lambda _player_id, level: level
@@ -175,7 +175,7 @@ def _timeline(player: MagicMock) -> Iterator[list[tuple[str, float]]]:
     async def hold_until(unix_ms: float, _clock: TimelineClock) -> None:
         events.append(("hold", unix_ms))
 
-    player.mass.players.cmd_volume_set = AsyncMock(
+    player.mass.players.set_volume_instantly = AsyncMock(
         side_effect=lambda _player_id, level: events.append(("volume", level))
     )
     with patch.object(announce, "_hold_until", hold_until):
@@ -417,7 +417,7 @@ async def test_announcement_volume_lands_on_the_player() -> None:
         await announce.play_announcement(member, _make_announcement(), 55)
 
     # the player's level is bumped and restored; the protocol is never addressed
-    assert member.mass.players.cmd_volume_set.await_args_list == [
+    assert member.mass.players.set_volume_instantly.await_args_list == [
         call("pl_member_0", 55),
         call("pl_member_0", 20),
     ]
@@ -516,7 +516,7 @@ async def test_no_volume_level_leaves_the_volume_alone() -> None:
 
     await announce.play_announcement(members[0], _make_announcement(), None)
 
-    members[0].mass.players.cmd_volume_set.assert_not_awaited()
+    members[0].mass.players.set_volume_instantly.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -532,7 +532,7 @@ async def test_cancelled_announcement_hands_the_bumped_volume_back() -> None:
     spawned = _record_spawned_tasks(member)
     raised = asyncio.Event()
     parked = asyncio.Event()
-    member.mass.players.cmd_volume_set = AsyncMock(side_effect=lambda *_args: raised.set())
+    member.mass.players.set_volume_instantly = AsyncMock(side_effect=lambda *_args: raised.set())
 
     async def hold_until(_unix_ms: float, _clock: TimelineClock) -> None:
         if not raised.is_set():
@@ -551,7 +551,7 @@ async def test_cancelled_announcement_hands_the_bumped_volume_back() -> None:
             await announcing
     await asyncio.gather(*spawned)
 
-    assert member.mass.players.cmd_volume_set.await_args_list == [
+    assert member.mass.players.set_volume_instantly.await_args_list == [
         call("pl_member_0", 55),
         call("pl_member_0", 30),
     ]
@@ -572,7 +572,7 @@ async def test_completed_announcement_leaves_nothing_to_restore() -> None:
         await announce.play_announcement(member, _make_announcement(), 55)
 
     assert spawned == []
-    assert member.mass.players.cmd_volume_set.await_args_list == [
+    assert member.mass.players.set_volume_instantly.await_args_list == [
         call("pl_member_0", 55),
         call("pl_member_0", 30),
     ]
@@ -590,7 +590,7 @@ async def test_failed_restore_keeps_its_level_for_a_retry(
     """
     player = _make_player("solo")
     bumped = {"solo": 30, "other": 40}
-    player.mass.players.cmd_volume_set = AsyncMock(
+    player.mass.players.set_volume_instantly = AsyncMock(
         side_effect=[RuntimeError("device unreachable"), None]
     )
 
@@ -600,11 +600,11 @@ async def test_failed_restore_keeps_its_level_for_a_retry(
     assert bumped == {"solo": 30}
     assert "Could not restore the volume of solo" in caplog.text
 
-    player.mass.players.cmd_volume_set = AsyncMock()
+    player.mass.players.set_volume_instantly = AsyncMock()
     await announce._restore_announcement_volume(player, bumped)
 
     assert bumped == {}
-    player.mass.players.cmd_volume_set.assert_awaited_once_with("solo", 30)
+    player.mass.players.set_volume_instantly.assert_awaited_once_with("solo", 30)
 
 
 @pytest.mark.asyncio

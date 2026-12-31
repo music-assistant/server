@@ -58,6 +58,7 @@ from music_assistant.constants import (
     ATTR_FAKE_POWER,
     ATTR_FAKE_VOLUME,
     ATTR_REACHABLE,
+    ATTR_VOLUME_GLIDE,
     CONF_DEVICE_INFO,
     CONF_ENTRY_PLAYER_ICON,
     CONF_EXPOSE_PLAYER_TO_HA,
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+    from music_assistant.controllers.players.volume_glide import VolumeGlide
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -2646,6 +2648,10 @@ class Player:
             # Scale device volume back to logical (0-100)
             if (volume_level := protocol.volume_level) is None:
                 return None
+            glide: VolumeGlide | None = self._extra_data.get(ATTR_VOLUME_GLIDE)
+            if glide is not None and glide.is_echo(protocol, volume_level):
+                # a volume that glides shows the level it glides to
+                volume_level = glide.target
             return self.mass.players.scale_volume_from_device(self.player_id, volume_level)
         # handle player control for volume if set
         if player_control := self.mass.players.get_player_control(volume_control):

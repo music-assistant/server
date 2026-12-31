@@ -1,5 +1,6 @@
 """Tests for TheAudioDB metadata provider."""
 
+import asyncio
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -10,6 +11,7 @@ from music_assistant_models.media_items import Album, Artist, ProviderMapping, T
 from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
 from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
 from music_assistant.helpers.throttle_retry import RequestPriority, request_priority
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers import theaudiodb
 from music_assistant.providers.theaudiodb import (
     API_BASE_URL,
@@ -290,6 +292,38 @@ async def test_held_back_background_lookup_is_repeated(monkeypatch: pytest.Monke
         assert await get_data(provider, "lookup/album/2") == {"lookup": []}
     assert http_get.call_count == 2
     assert slept == [4]
+
+
+async def test_forced_refresh_asks_theaudiodb_again(mass_minimal: MusicAssistant) -> None:
+    """A forced refresh fetches new data, any other lookup is served from the cache."""
+    await mass_minimal.cache._setup_database()
+    provider = _provider()
+    provider.config.instance_id = "theaudiodb"
+    provider.mass.cache = mass_minimal.cache
+    provider.mass.create_task = mass_minimal.create_task  # type: ignore[method-assign]
+    provider.throttler = MagicMock()
+    old, new = {"lookup": [{"strMood": "Old"}]}, {"lookup": [{"strMood": "New"}]}
+    response = MagicMock(status=200)
+    response.json = AsyncMock(side_effect=[old, new])
+    http_get = MagicMock()
+    http_get.return_value.__aenter__.return_value = response
+    provider.mass.http_session.get = http_get  # type: ignore[method-assign]
+
+    async def lookup() -> dict[str, Any] | None:
+        result = await provider._get_data("lookup/album/2")
+        # the result is written to the cache in the background
+        await asyncio.gather(*mass_minimal._tracked_tasks.values())
+        return result
+
+    with patch.object(theaudiodb, "app_var", return_value="key"):
+        assert await lookup() == old
+        assert await lookup() == old
+        assert http_get.call_count == 1
+
+        async with mass_minimal.cache.handle_refresh(True):
+            assert await lookup() == new
+        assert await lookup() == new
+        assert http_get.call_count == 2
 
 
 def _provider(*, images_enabled: bool = True) -> AudioDbMetadataProvider:

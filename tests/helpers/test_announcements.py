@@ -21,7 +21,7 @@ LOGGER = logging.getLogger("test.announcements")
 def _make_mass() -> MagicMock:
     """Build a Music Assistant mock whose volume scaling follows the default limits."""
     mass = MagicMock()
-    mass.players.cmd_volume_set = AsyncMock()
+    mass.players.set_volume_instantly = AsyncMock()
     mass.players.scale_volume_to_device = MagicMock(side_effect=lambda _player_id, level: level)
     return mass
 
@@ -91,7 +91,7 @@ async def test_volume_is_raised_and_restored_at_the_given_instants() -> None:
     """The volume goes up at the first instant and back to what it was at the second."""
     mass = _make_mass()
     events: list[tuple[str, float]] = []
-    mass.players.cmd_volume_set = AsyncMock(
+    mass.players.set_volume_instantly = AsyncMock(
         side_effect=lambda _player_id, level: events.append(("volume", level))
     )
 
@@ -122,7 +122,7 @@ async def test_apply_records_only_the_players_it_moves() -> None:
     await apply_announcement_volume(mass, targets, 55, bumped)
 
     assert bumped == {"bumped": 10, "moved": 30}
-    mass.players.cmd_volume_set.assert_awaited_once_with("moved", 55)
+    mass.players.set_volume_instantly.assert_awaited_once_with("moved", 55)
 
 
 @pytest.mark.asyncio
@@ -131,7 +131,7 @@ async def test_apply_keeps_a_failed_player_for_the_restore(
 ) -> None:
     """A player whose command failed is still restored: the command may have landed."""
     mass = _make_mass()
-    mass.players.cmd_volume_set = AsyncMock(side_effect=RuntimeError("device unreachable"))
+    mass.players.set_volume_instantly = AsyncMock(side_effect=RuntimeError("device unreachable"))
     bumped: dict[str, int] = {}
 
     with caplog.at_level(logging.WARNING):
@@ -147,7 +147,9 @@ async def test_failed_restore_keeps_its_level_for_a_retry(
 ) -> None:
     """A level that could not be restored stays behind for a later call, and is logged."""
     mass = _make_mass()
-    mass.players.cmd_volume_set = AsyncMock(side_effect=[RuntimeError("device unreachable"), None])
+    mass.players.set_volume_instantly = AsyncMock(
+        side_effect=[RuntimeError("device unreachable"), None]
+    )
     bumped = {"first": 30, "second": 40}
 
     with caplog.at_level(logging.WARNING):

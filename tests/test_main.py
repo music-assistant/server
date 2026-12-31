@@ -63,6 +63,35 @@ def test_data_dir_option(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
     assert _arguments(monkeypatch, flag, "/data").data_dir == "/data"
 
 
+@pytest.mark.parametrize("flag", ["--data-dir", "-c", "--config"])
+def test_cache_follows_the_data_dir_option(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    """Without a cache directory of its own, the cache lives inside the given data directory."""
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    assert _arguments(monkeypatch, flag, "/data").cache_dir == "/data/.cache"
+
+
+def test_xdg_cache_home_wins_over_the_data_dir_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The XDG cache directory is used, also when a data directory is given."""
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+    args = _arguments(monkeypatch, "--data-dir", "/data")
+
+    assert args.data_dir == "/data"
+    assert args.cache_dir == "/xdg/cache/music-assistant"
+
+
+def test_cache_dir_option_wins_over_the_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A given cache directory is used as is, whatever the data and XDG directories are."""
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+    args = _arguments(monkeypatch, "--data-dir", "/data", "--cache-dir", "/cache")
+
+    assert args.data_dir == "/data"
+    assert args.cache_dir == "/cache"
+
+
 def test_other_options(monkeypatch: pytest.MonkeyPatch) -> None:
     """The cache directory, log level and dev providers directory are taken as given."""
     args = _arguments(

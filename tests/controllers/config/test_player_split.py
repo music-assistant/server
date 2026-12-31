@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
     CONF_PLAYER_QUEUE_IDS,
@@ -1447,6 +1448,7 @@ async def test_new_installation_gets_no_backup(tmp_path: Path) -> None:
         CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED: True,
         CONF_DSP_GAINS_MIGRATED: True,
         CONF_DSP_LIMITER_MIGRATED: True,
+        CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: True,
         CONF_LIBRARY_SYNC_SCHEDULE_MIGRATED: True,
     }
     assert list(tmp_path.iterdir()) == []

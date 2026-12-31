@@ -665,7 +665,7 @@ async def test_event_that_repeats_the_playing_track_does_not_poll() -> None:
     device.async_update.assert_not_called()
 
 
-@pytest.mark.parametrize(("reported", "expected"), [(0.5, 50), (0.0, 0), (1.0, 100)])
+@pytest.mark.parametrize(("reported", "expected"), [(0.29, 29), (0.5, 50), (0.0, 0), (1.0, 100)])
 async def test_volume_level_is_scaled_to_percent(reported: float, expected: int) -> None:
     """The device reports volume as a 0..1 fraction, the player as a percentage."""
     player = await _updated_player(volume_level=reported)

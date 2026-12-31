@@ -2021,7 +2021,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         return []
 
     async def _find_mix_by_key(self, mix_key: str) -> tuple[str, str, str | None] | None:
-        """Find a 'Mix For You' by its smart-query key, falling back to cache."""
+        """Find a 'Mix For You' by its smart-query key, falling back to cache and playlog."""
         limit_value = self.config.get_value(CONF_HUB_ITEMS_LIMIT)
         limit = int(limit_value) if isinstance(limit_value, (int, float, str)) else 10
         for plex_mix in await self._get_mix_playlists(limit):
@@ -2034,6 +2034,13 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         cached = await self.mass.cache.get(key=mix_key, provider=self.instance_id)
         if isinstance(cached, dict):
             return mix_key, cached.get("title") or "[Unknown Mix]", cached.get("thumb")
+        # a played mix may never have been cached, but its playlog entry has the same details
+        played = await self.mass.music.get_playlog_name_and_image(
+            f"{MIX_ITEM_PREFIX}{mix_key}", self.instance_id, MediaType.PLAYLIST
+        )
+        if played:
+            name, image = played
+            return mix_key, name, image.path if image else None
         return None
 
     async def _parse_track(self, plex_track: PlexTrack) -> Track:

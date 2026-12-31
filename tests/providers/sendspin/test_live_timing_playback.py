@@ -196,6 +196,7 @@ async def _play(
     source_stream.aclose = AsyncMock()
     player.mass.streams.open_audio_source_stream = AsyncMock(return_value=source_stream)
     player.mass.streams.get_stream.return_value = audio
+    player.mass.streams.audio.pulled_level_offset.return_value = None
 
     session = SendspinPlaybackSession(player)
     monkeypatch.setattr(
@@ -391,7 +392,7 @@ async def test_history_keeps_all_channels_of_a_multichannel_source(
     assert len(history) == 2
     for sent, (_, _, frames) in zip(history, push_stream.commits, strict=False):
         assert sent.pulled is not None
-        pulled = np.frombuffer(sent.pulled, np.float32).reshape(-1, 6)
+        pulled = np.frombuffer(sent.pulled.pcm, np.float32).reshape(-1, 6)
         assert len(pulled) == frames
         assert pulled[frames // 2] == pytest.approx(levels, abs=0.01)
 
@@ -446,8 +447,8 @@ async def test_players_catch_up_when_one_that_needs_a_long_lead_leaves(
     ("max_lead", "later_us"),
     [
         pytest.param(None, 0, id="unknown"),
-        pytest.param(0.0, 850_000, id="handed_over_when_it_is_due"),
-        pytest.param(0.5, 350_000, id="handed_over_too_late"),
+        pytest.param(0.0, 950_000, id="handed_over_when_it_is_due"),
+        pytest.param(0.5, 450_000, id="handed_over_too_late"),
         pytest.param(2.0, 0, id="handed_over_early_enough"),
     ],
 )

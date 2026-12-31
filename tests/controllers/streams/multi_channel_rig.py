@@ -36,6 +36,10 @@ RATE = 48000
 TONES = (300, 500, 700, 900, 1100, 1300, 1500, 1700)
 # the tones of the channels of a second file, which no channel of the first one holds
 OTHER_TONES = (400, 600, 800, 1000, 1200, 1400, 1600, 1800)
+# the tones of a 5.1 file that goes out as Dolby Digital Plus, and of a second one: that codec keeps
+# little more than the bass of the subwoofer channel, which gets the lowest tone
+SURROUND_TONES = (500, 700, 900, 300, 1100, 1300)
+OTHER_SURROUND_TONES = (600, 800, 1000, 400, 1200, 1400)
 LEVEL = 0.25
 # the layout of a file by its channel count: the one FLAC gives that count
 LAYOUTS = {1: "mono", 2: "stereo", 4: "quad", 6: "5.1", 8: "7.1"}
@@ -133,13 +137,16 @@ def file_details(path: Path, audio_format: AudioFormat, provider: str = "test") 
     )
 
 
-def decode(audio: bytes, channels: int) -> tuple[bytes, AudioFormat]:
+def decode(audio: bytes, channels: int, target_level: int = 0) -> tuple[bytes, AudioFormat]:
     """
-    Decode a FLAC or WAV file to float PCM, keeping its channels and sample rate.
+    Decode an audio file to float PCM, keeping its channels and sample rate.
 
     :param audio: The file.
     :param channels: The channel count the file must have.
+    :param target_level: The level in dB a decoder of Dolby Digital brings the dialogue to, 0 to
+        leave the volume alone.
     """
+    decoder_args = ["-target_level", str(target_level)] if target_level else []
     probe = subprocess.run(
         [  # noqa: S607
             "ffprobe",
@@ -155,10 +162,11 @@ def decode(audio: bytes, channels: int) -> tuple[bytes, AudioFormat]:
         check=True,
         capture_output=True,
     )
-    sample_rate, found_channels = (int(value) for value in probe.stdout.decode().split(","))
+    # a stream with side data, as Dolby Digital Plus in MP4 has, gets a field after these two
+    sample_rate, found_channels = (int(value) for value in probe.stdout.decode().split(",")[:2])
     assert found_channels == channels
-    pcm = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", "-", "-f", "f32le", "-"],  # noqa: S607
+    pcm = subprocess.run(  # noqa: S603
+        ["ffmpeg", "-v", "error", *decoder_args, "-i", "-", "-f", "f32le", "-"],  # noqa: S607
         input=audio,
         check=True,
         capture_output=True,

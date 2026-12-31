@@ -89,6 +89,39 @@ async def test_get_tracks(library_manager: TidalLibraryManager, provider_mock: M
     assert provider_mock.note_replaced_track.call_count == 20
 
 
+@pytest.mark.parametrize(
+    ("fixture", "resource_type", "method"),
+    [("lib_albums.json", "albums", "get_albums"), ("lib_tracks.json", "tracks", "get_tracks")],
+)
+async def test_sync_reads_genres(
+    library_manager: TidalLibraryManager,
+    provider_mock: Mock,
+    fixture: str,
+    resource_type: str,
+    method: str,
+) -> None:
+    """Test the library sync asks for genres and puts them on the items."""
+    raw = _load_raw(fixture)
+    first_id = raw["data"][0]["id"]
+    resource = next(
+        r for r in raw["included"] if r["type"] == resource_type and r["id"] == first_id
+    )
+    resource["relationships"]["genres"] = {"data": [{"id": "g1", "type": "genres"}]}
+    raw["included"].append({"id": "g1", "type": "genres", "attributes": {"genreName": "Rock"}})
+    includes: list[str] = []
+
+    async def _pages(*_a: Any, include: list[str], **_k: Any) -> Any:
+        includes.extend(include)
+        yield JsonApiDocument(raw)
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    items = [i async for i in getattr(library_manager, method)()]
+
+    assert "items.genres" in includes
+    assert items[0].metadata.genres == {"Rock"}
+
+
 async def test_get_playlists(library_manager: TidalLibraryManager, provider_mock: Mock) -> None:
     """Test library playlists include mixes and the virtual favorites playlist."""
     doc = _load_doc("lib_playlists.json")

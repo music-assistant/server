@@ -9,5 +9,6 @@
   "requirements": ["soco==0.32.0", "defusedxml==0.7.1"],
   "documentation": "https://music-assistant.io/player-support/sonos/",
   "multi_instance": false,
-  "builtin": false
+  "builtin": false,
+  "mdns_discovery": ["Sonos-????????????._sonos._tcp.local."]
 }

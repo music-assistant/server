@@ -88,6 +88,27 @@ ANALYZED_FROM_ANY_POSITION: Final = frozenset(
 BUFFER_READY_TIMEOUT: Final[int] = 15
 
 
+def max_buffer_seconds(
+    buffer_size: BufferSize, pcm_format: AudioFormat, is_dsd: bool = False
+) -> int:
+    """
+    Return how many seconds of an item may be kept in memory.
+
+    :param buffer_size: The buffer size preset of the server.
+    :param pcm_format: The PCM format the audio is kept in.
+    :param is_dsd: Whether the audio is decoded from DSD.
+    """
+    seconds = BUFFER_SIZE_MAP[buffer_size]
+    # Limit DSD retention without reducing decoded precision or sample rate. A buffer of
+    # more than two channels takes a multiple of the bytes per second too and gets the
+    # same bound.
+    if is_dsd or pcm_format.channels > 2:
+        seconds = min(
+            seconds, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
+        )
+    return seconds
+
+
 def read_position_ms(seek_position_ms: int, exact_seek: bool) -> int:
     """
     Return the position a buffer is read from for a stream that seeks into it.
@@ -314,6 +335,8 @@ class AudioBuffer:
         self._producer_error: Exception | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.ready = asyncio.Event()
+        # set once the source had to wait for room, so it goes on at the pace of its reader
+        self.filled_up = asyncio.Event()
         self._cancel_callbacks: list[CancelCallback] = []
         self._ready_wait_lock = asyncio.Lock()
         # media second currently heard from this buffer (None if unknown),
@@ -365,6 +388,16 @@ class AudioBuffer:
     def is_buffering(self) -> bool:
         """Return whether the upstream source producer is still active."""
         return self._producer_task is not None and not self._producer_task.done()
+
+    @property
+    def paced_by_playback(self) -> bool:
+        """
+        Return whether the source only goes on as fast as its audio is played.
+
+        That is a realtime source, or one whose buffer filled up. Its provider stream slot stays
+        taken for about as long as its item plays.
+        """
+        return self.is_realtime or self.filled_up.is_set()
 
     @property
     def eof(self) -> bool:
@@ -1177,6 +1210,7 @@ class AudioBuffer:
                 self._chunks.popleft()
                 self._discarded_chunks += 1
                 continue
+            self.filled_up.set()
             await self._space_available.wait()
 
     def _evict_floor(self) -> int:
@@ -1326,14 +1360,9 @@ def _new_buffer(
     else:
         ready_threshold = 2
 
-    # Limit DSD retention without reducing decoded precision or sample rate. A buffer of
-    # more than two channels takes a multiple of the bytes per second too and gets the
-    # same bound.
-    max_size = RADIO_BUFFER_SIZE if mode == BufferMode.ROLLING else BUFFER_SIZE_MAP[buffer_size]
-    if is_dsd_stream(streamdetails) or pcm_format.channels > 2:
-        max_size = min(
-            max_size, max(1, DSD_BUFFER_MAX_BYTES[buffer_size] // pcm_format.pcm_sample_size)
-        )
+    max_size = max_buffer_seconds(buffer_size, pcm_format, is_dsd_stream(streamdetails))
+    if mode == BufferMode.ROLLING:
+        max_size = min(max_size, RADIO_BUFFER_SIZE)
     # cap threshold at buffer capacity to prevent deadlock
     ready_threshold = min(ready_threshold, max_size)
     if seek_seconds - buffer_seek_seconds + ready_threshold > max_size:

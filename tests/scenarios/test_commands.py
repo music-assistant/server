@@ -514,10 +514,6 @@ _ONLY_KITCHEN_RENDERS: dict[str, tuple[PlaybackState, str | None]] = {
     "Kitchen": (PlaybackState.PLAYING, TEST_TRACK_URI),
     "Office": (PlaybackState.IDLE, None),
 }
-_UNIVERSAL_GROUP_END: tuple[dict[str, _Seen], dict[str, tuple[PlaybackState, str | None]]] = (
-    {"Den": IDLE, "Kitchen": PLAYS_MOVED, "Office": IDLE, "Downstairs": IDLE},
-    _ONLY_KITCHEN_RENDERS,
-)
 # what the players show and the devices render at the end, by group type and order
 CAPTURED_END = {
     ("sync_group", "transfer first"): (
@@ -538,8 +534,19 @@ CAPTURED_END = {
         },
         _SYNC_GROUP_RENDERS,
     ),
-    ("universal_group", "transfer first"): _UNIVERSAL_GROUP_END,
-    ("universal_group", "capture first"): _UNIVERSAL_GROUP_END,
+    ("universal_group", "transfer first"): (
+        {
+            "Den": IDLE,
+            "Kitchen": PLAYS_MOVED,
+            "Office": (PlaybackState.IDLE, [], None, None, "Downstairs"),
+            "Downstairs": IDLE,
+        },
+        _ONLY_KITCHEN_RENDERS,
+    ),
+    ("universal_group", "capture first"): (
+        {"Den": IDLE, "Kitchen": PLAYS_MOVED, "Office": IDLE, "Downstairs": IDLE},
+        _ONLY_KITCHEN_RENDERS,
+    ),
 }
 
 
@@ -558,7 +565,8 @@ async def test_a_transfer_whose_target_a_group_takes_meanwhile_still_completes(
     queue and plays it:
     - the sync group plays the other track on Office; Kitchen has left it when the queue moved
       first, and is still listed in it, at the other track, when the group came first;
-    - the universal group, which plays nothing, is idle with Office.
+    - the universal group, which plays nothing, is idle with Office. It stays on without
+      Kitchen when the queue moved first, and is switched off when the group came first.
     """
     _sonos, (den, kitchen, office) = await _speakers(scenario, "Den", "Kitchen", "Office")
     den_id, kitchen_id, office_id = (_player_id(scenario, p) for p in (den, kitchen, office))
@@ -1016,6 +1024,44 @@ async def test_quick_nexts_break_off_a_start_that_takes_long(scenario: Scenario)
     await scenario.advance(0.2)
 
     assert _started(scenario, den, den_id) == [3]
+    assert shown == [1, 2, 3]
+    assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
+
+
+async def test_quick_nexts_on_a_speaker_that_crossfades_play_the_track_they_end_on(
+    scenario: Scenario,
+) -> None:
+    """
+    Quick Nexts on a speaker that crossfades into another track play the track they end on.
+
+    Den takes 0.1 s to cut its audio for a crossfade into another track, and plays that track
+    also when the queue breaks the Next off meanwhile, as a Sendspin player does. The second of
+    three quick Nexts breaks the first one off in its cut: Den plays the second track, the queue
+    keeps showing the last one, and Den plays that one a second after the last press.
+    """
+    den, den_id, shown = await _four_tracks(scenario)
+    play_media = FakeProtocol.play_media
+
+    async def _crossfade_into(media: PlayerMedia) -> None:
+        async def _cut_and_play() -> None:
+            await asyncio.sleep(0.1)
+            await play_media(den, media)
+
+        await asyncio.shield(_cut_and_play())
+
+    den.play_media = _crossfade_into  # type: ignore[method-assign]
+
+    for index in (1, 2, 3):
+        press = await scenario.command(scenario.mass.players.cmd_next_track(den_id))
+        assert press.done()
+        assert shown == [1, 2, 3][:index]
+        await scenario.advance(0.05)
+    assert _started(scenario, den, den_id) == [1]
+    await scenario.advance(1.0)
+    assert _started(scenario, den, den_id) == [1]
+    await scenario.advance(0.2)
+
+    assert _started(scenario, den, den_id) == [1, 3]
     assert shown == [1, 2, 3]
     assert _plays(scenario, den_id)[0] == PlaybackState.PLAYING
 

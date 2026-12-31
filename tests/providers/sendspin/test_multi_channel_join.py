@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -11,16 +12,20 @@ from unittest.mock import AsyncMock
 import numpy as np
 import pytest
 from aiosendspin.server.push_stream import MAIN_CHANNEL
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ChannelLayout, ContentType
 from music_assistant_models.media_items.audio_format import AudioFormat
 
 from music_assistant.constants import STEREO_SOURCES_FRONT_SPEAKERS
+from music_assistant.helpers.ffmpeg import get_fold_scale
 from music_assistant.providers.sendspin import playback
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
+    _PendingChunk,
     _PipelineConfig,
+    _PulledAudio,
 )
+from tests.helpers.test_layout_filter import _into_layout
 from tests.providers.sendspin.test_dsp_channel_alignment import (
     DSP_ID,
     SAMPLE_RATE,
@@ -206,7 +211,13 @@ async def test_a_layout_member_that_joins_a_5_1_item_gets_the_audio_as_it_was_pu
         await harness.close()
 
 
-def _sent(index: int, pcm: bytes, pulled: bytes | None = None, channels: int = 2) -> _HistoryChunk:
+def _sent(
+    index: int,
+    pcm: bytes,
+    pulled: bytes | None = None,
+    channels: int = 2,
+    at_mix_level: bool = False,
+) -> _HistoryChunk:
     """Return a chunk that was sent, at 48 kHz."""
     return _HistoryChunk(
         _T0 + index * _CHUNK_DURATION_US,
@@ -214,7 +225,7 @@ def _sent(index: int, pcm: bytes, pulled: bytes | None = None, channels: int = 2
         pcm,
         0,
         _pcm(2),
-        pulled=pulled,
+        pulled=_PulledAudio(pulled, at_mix_level) if pulled is not None else None,
         pull_channels=channels,
     )
 
@@ -288,6 +299,125 @@ async def test_a_layout_member_joining_after_a_change_of_layout_replays_older_au
 
     assert conversions == converted
     assert fed == replayed
+
+
+def _front_left(channels: int, level: float) -> bytes:
+    """Return a chunk with a constant level on its front left channel only."""
+    frames = np.zeros((SAMPLE_RATE * _CHUNK_DURATION_US // 1_000_000, channels), "<f4")
+    frames[:, 0] = level
+    return frames.tobytes()
+
+
+async def _join_that_folds(
+    history: list[_HistoryChunk], pull_channels: int, fold_scale: float
+) -> tuple[SendspinPlaybackSession, list[bytes]]:
+    """
+    Let a member join a session, and return the session and the audio its pipeline is given.
+
+    :param history: The chunks that were sent, oldest first.
+    :param pull_channels: The channel count that is pulled by now.
+    :param fold_scale: The scale the pipeline of the member folds that by.
+    """
+    session = SendspinPlaybackSession(_player())
+    session_state = cast("Any", session)
+    session_state._playback_running = True
+    session_state._push_stream = _FakePushStream()
+    session._pcm_format = _pcm(2)
+    session._pull_channels = pull_channels
+    session._history.extend(history)
+    config = _PipelineConfig(
+        True,
+        (),
+        input_channels=pull_channels,
+        output_channels=6,
+        on_layout=True,
+        fold_scale=fold_scale,
+    )
+    session_state._sync_member_pipeline = AsyncMock(return_value=SimpleNamespace(config=config))
+    session_state._create_member_ffmpeg = lambda _config: _ChannelFifo(None, pull_channels, 6)
+    fed: list[bytes] = []
+
+    async def _enqueue(_state: object, pcm: bytes) -> None:
+        fed.append(pcm)
+
+    session_state._enqueue_join_pcm = _enqueue
+    session.pending_join_members.add(LAYOUT_ID)
+    await session._start_join_catchup(LAYOUT_ID)
+    await session_state._join_catchup[LAYOUT_ID].snapshot_task
+    return session, fed
+
+
+def _levels(fed: list[bytes], channels: int) -> list[float]:
+    """Return the level of the front left channel halfway each piece of audio."""
+    pieces = [np.frombuffer(pcm, "<f4").reshape(-1, channels) for pcm in fed]
+    return [float(frames[len(frames) // 2, 0]) for frames in pieces]
+
+
+@pytest.mark.parametrize("sent_channels", [(8, 8), (6, 6), (8, 6)])
+async def test_a_layout_member_that_joins_is_given_sent_audio_at_the_level_of_its_mix(
+    sent_channels: tuple[int, int],
+) -> None:
+    """Audio that was turned down ends at that level on a 5.1 member, whatever folds it."""
+    pull_channels = sent_channels[-1]
+    fold_scale = get_fold_scale(pull_channels, 6)
+    history = [
+        _sent(index, b"fold", _front_left(channels, 0.25), channels, True)
+        for index, channels in enumerate(sent_channels)
+    ]
+
+    session, fed = await _join_that_folds(history, pull_channels, fold_scale)
+    # audio that is sent while the member catches up
+    await session._fanout_history_chunk_to_join_processors(
+        replace(history[-1], start_time_us=_T0 + len(history) * _CHUNK_DURATION_US)
+    )
+    await session._clear_join_catchup()
+
+    assert _levels(fed, pull_channels) == pytest.approx([0.25 / fold_scale] * 3, rel=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("layout", "pull_channels"),
+    [
+        (ChannelLayout.LAYOUT_4_0, 6),
+        (ChannelLayout.LAYOUT_3_0, 8),
+        (ChannelLayout.LAYOUT_5_1, 8),
+        (ChannelLayout.LAYOUT_5_1, 6),
+    ],
+)
+async def test_a_member_that_folds_plays_sent_stereo_as_loud_as_the_wide_item_after_it(
+    layout: ChannelLayout, pull_channels: int
+) -> None:
+    """A member that joins at the end of a stereo item, with a wide one next, hears no step."""
+    history = [
+        _sent(0, _front_left(2, 0.25)),
+        _sent(1, b"fold", _front_left(pull_channels, 0.25), pull_channels, True),
+    ]
+
+    session, fed = await _join_that_folds(
+        history, pull_channels, get_fold_scale(pull_channels, 6, layout)
+    )
+    await session._clear_join_catchup()
+
+    played = [
+        _into_layout(layout, np.frombuffer(pcm, "<f4").reshape(-1, pull_channels)).tobytes()
+        for pcm in fed
+    ]
+    assert _levels(played, 6) == pytest.approx([0.25, 0.25], rel=1e-3)
+
+
+async def test_a_member_that_folds_is_given_the_queued_audio_at_the_level_of_its_mix() -> None:
+    """The chunks that wait for commit when a member is caught up are as loud as those sent."""
+    fold_scale = get_fold_scale(8, 6)
+    pulled = _PulledAudio(_front_left(8, 0.25), at_mix_level=True)
+    session, fed = await _join_that_folds([_sent(0, b"fold", pulled.pcm, 8, True)], 8, fold_scale)
+    pending, queued = (_PendingChunk(b"fold", _CHUNK_DURATION_US, pulled=pulled) for _ in range(2))
+
+    await session._prefeed_pending_backlog_for_join(
+        session._join_catchup[LAYOUT_ID], pending, deque([queued])
+    )
+    await session._clear_join_catchup()
+
+    assert _levels(fed, 8) == pytest.approx([0.25 / fold_scale] * 3, rel=1e-4)
 
 
 async def test_a_catch_up_that_started_across_a_change_of_layout_starts_over() -> None:

@@ -132,6 +132,39 @@ class _UncompressedAndCompressedProtocol(MockProtocol):
         ]
 
 
+class _BridgeProtocol(MockProtocol):
+    """A bridge that rides on another protocol and takes uncompressed audio only."""
+
+    # whether the playback quality of the protocol it rides on decides what it is sent
+    follows_underlying: bool = True
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codec of its one level."""
+        return [PlayableFormat(ContentType.PCM, (44100,), (16,))]
+
+    @property
+    def playback_quality_protocol_id(self) -> str:
+        """Return the id of the protocol it rides on when it follows that one, else its own."""
+        if self.follows_underlying and self.underlying_protocol_id is not None:
+            return self.underlying_protocol_id
+        return super().playback_quality_protocol_id
+
+
+class _OwnQualityBridgeProtocol(_BridgeProtocol):
+    """A bridge that rides on another protocol, with playback quality levels of its own."""
+
+    follows_underlying = False
+
+    @property
+    def playable_formats(self) -> list[PlayableFormat]:
+        """Return the codecs of its two levels."""
+        return [
+            PlayableFormat(ContentType.FLAC, (44100,), (16,)),
+            PlayableFormat(ContentType.OPUS, (44100,), (16,)),
+        ]
+
+
 class _OneStreamProtocol(MockProtocol):
     """A protocol that gets a queue as one stream pushed to it, so leaves track by track out."""
 
@@ -192,6 +225,29 @@ class _FileProtocol(MockProtocol):
     def default_playback_quirks(self) -> set[PlaybackQuirk]:
         """Return the one quirk."""
         return {PlaybackQuirk.FETCHES_FILES}
+
+
+class _KeepsNextTrackProtocol(MockProtocol):
+    """A protocol of a player that keeps its old next track, which its provider acts on."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the one quirk."""
+        return {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return every quirk."""
+        return set(PlaybackQuirk)
+
+
+class _FilePartProtocol(MockProtocol):
+    """A protocol of a player that also asks for a stream as a part of a file."""
+
+    @property
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the two quirks."""
+        return {PlaybackQuirk.FETCHES_FILES, PlaybackQuirk.REQUIRES_CONTENT_RANGE}
 
 
 class _PushedProtocol(MockProtocol):
@@ -279,6 +335,57 @@ def _attach_dlna(mass: MusicAssistant, player: Player) -> MockProtocol:
     )
     player.refresh_state(signal_event=False)
     return protocol
+
+
+async def _attach_bridge(
+    mass: MusicAssistant,
+    player: Player,
+    underlying_protocol_id: str | None,
+    protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
+    protocol_id: str = "bridge_1",
+) -> MockProtocol:
+    """Attach a bridge that rides on a protocol of a player, which plays through it."""
+    _, bridge = attach_on_config(
+        mass,
+        "sendspin",
+        protocol_id,
+        PLAYER_NAME,
+        role=ProtocolRole.AUDIO,
+        player=player,
+        features=set(FEATURES),
+        protocol_class=protocol_class,
+    )
+    bridge._attr_underlying_protocol_id = underlying_protocol_id
+    mass.config.create_protocol_record(
+        protocol_id,
+        provider="sendspin",
+        player_id=player.player_id,
+        role=ProtocolRole.AUDIO,
+        default_name=None,
+    )
+    player.refresh_state(signal_event=False)
+    await mass.config.save_player_config(
+        player.player_id, {CONF_PREFERRED_OUTPUT_PROTOCOL: protocol_id}
+    )
+    return bridge
+
+
+async def _attach_bridged_group(
+    mass: MusicAssistant,
+    underlying_protocol_id: str | None = "own_1",
+    protocol_class: type[_BridgeProtocol] = _BridgeProtocol,
+) -> None:
+    """Attach the player synced to a leader on a bridge that follows its underlying quality."""
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    player, _ = _attach_player(mass)
+    leader_bridge = await _attach_bridge(mass, leader, "leader_1", protocol_id="bridge_leader")
+    await _attach_bridge(mass, player, underlying_protocol_id, protocol_class)
+    leader_bridge._attr_group_members = ["bridge_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
 
 
 async def _value(mass: MusicAssistant, player_id: str, key: str) -> ConfigValueType:
@@ -678,6 +785,135 @@ async def test_dropouts_sets_the_protocol_the_player_plays_through(mass: MusicAs
     assert await _value(mass, PLAYER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
 
 
+@pytest.mark.parametrize(
+    ("rides_on", "prefix"), [("own_1", ""), ("dlna_1", f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}")]
+)
+@pytest.mark.parametrize(
+    ("problem", "level"), [("no_sound", "lossless_compressed"), ("dropouts", "compressed")]
+)
+async def test_a_bridge_gets_the_quality_of_the_protocol_it_rides_on(
+    mass: MusicAssistant, rides_on: str, prefix: str, problem: str, level: str
+) -> None:
+    """The level offered for a player that plays through a bridge is saved where the bridge reads it."""
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    await _attach_bridge(mass, player, rides_on)
+    key = f"{prefix}{CONF_PLAYBACK_QUALITY}"
+
+    step = await mass.config.troubleshoot_player(PLAYER_ID)
+
+    via, problems = step.entries
+    assert via.translation_params == ["Mock Sendspin"]
+    assert problem in [option.value for option in problems.options]
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_PROBLEM: problem})
+    assert step.type == FlowStepType.FORM
+    assert _setting_entries(step) == {key: level}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    values = (await mass.config.get_player_config(PLAYER_ID)).values
+    assert [
+        entry.key
+        for entry in values.values()
+        if entry.key.endswith(CONF_PLAYBACK_QUALITY) and entry.value == level
+    ] == [key]
+
+
+async def test_a_bridge_keeps_its_own_playback_method(mass: MusicAssistant) -> None:
+    """Only the quality is that of the protocol it rides on."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1")
+
+    step = await _pick(mass, "pause_between_tracks")
+
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_METHOD}"
+    assert _setting_entries(step) == {key: "continuous"}
+
+
+async def test_a_bridge_with_a_quality_of_its_own_is_offered_that(mass: MusicAssistant) -> None:
+    """The protocol it rides on is left alone when that does not decide what it is sent."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1", _OwnQualityBridgeProtocol)
+
+    step = await _pick(mass, "no_sound")
+
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+    assert _setting_entries(step) == {key: "compressed"}
+
+
+@pytest.mark.parametrize(
+    ("rides_on", "protocol_class", "key", "problem", "level"),
+    [
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "no_sound", "lossless_compressed"),
+        ("own_1", _BridgeProtocol, CONF_PLAYBACK_QUALITY, "dropouts", "compressed"),
+        # no bridge, but a client with a quality of its own
+        (
+            None,
+            _OwnQualityBridgeProtocol,
+            f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}",
+            "dropouts",
+            "compressed",
+        ),
+    ],
+)
+async def test_a_bridged_leader_keeps_its_own_quality(
+    mass: MusicAssistant,
+    rides_on: str | None,
+    protocol_class: type[_BridgeProtocol],
+    key: str,
+    problem: str,
+    level: str,
+) -> None:
+    """Each speaker of the group is sent its own quality, so only that of the player changes."""
+    await _attach_bridged_group(mass, rides_on, protocol_class)
+
+    step = await _pick(mass, problem)
+    assert _setting_entries(step) == {key: level}
+    noted = CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    assert await _value(mass, PLAYER_ID, key) == level
+    assert await _value(mass, LEADER_ID, CONF_PLAYBACK_QUALITY) == "lossless_uncompressed"
+    assert not noted
+
+
+async def test_a_bridged_member_leaves_the_quality_of_another_leader_alone(
+    mass: MusicAssistant,
+) -> None:
+    """The quality of a leader that follows no other protocol does not reach the bridge."""
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1")
+    leader, _ = _attach_player(
+        mass, player_id=LEADER_ID, protocol_id="leader_1", name="Living room"
+    )
+    leader_client = await _attach_bridge(
+        mass, leader, None, _OwnQualityBridgeProtocol, protocol_id="client_leader"
+    )
+    leader_client._attr_group_members = ["client_leader", "bridge_1"]
+    leader.refresh_state(signal_event=False)
+    player.refresh_state(signal_event=False)
+    assert player.synced_to == LEADER_ID
+
+    values = await player_troubleshoot.get_group_leader_values(
+        mass, player, {CONF_PLAYBACK_QUALITY: "compressed"}
+    )
+
+    assert values is None
+
+
+async def test_a_bridged_leader_gets_the_playback_method_of_its_member(
+    mass: MusicAssistant,
+) -> None:
+    """The playback method of the group is that of its leader, on a bridge too."""
+    await _attach_bridged_group(mass)
+
+    step = await _pick(mass, "pause_between_tracks")
+    assert CONF_GROUP_LEADER_NOTE in [entry.key for entry in step.entries]
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+
+    key = f"bridge_leader{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_METHOD}"
+    assert await _value(mass, LEADER_ID, key) == "continuous"
+
+
 @pytest.mark.parametrize("already_compressed", [False, True])
 async def test_dropouts_without_a_lighter_level_reports(
     mass: MusicAssistant, already_compressed: bool
@@ -1070,6 +1306,17 @@ async def test_a_player_without_delivery_options_goes_right_to_the_report(
     assert step.step_id == REPORT_STEP_ID
 
 
+def test_every_delivery_option_has_a_label_and_a_description() -> None:
+    """Each quirk a user can try is offered with a label and with what it does."""
+    strings = build_translations_source()
+    entry = f"core.config.config_entries.{CONF_DELIVERY_OPTIONS}"
+
+    for quirk in PlaybackQuirk:
+        assert strings[f"{entry}.options.{quirk.value}"]
+        description = strings[f"{entry}.option_descriptions.{quirk.value}"]
+        assert description.startswith(f"{quirk.value}: ")
+
+
 async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) -> None:
     """The form shows the quirks in effect; what is submitted counts at once, for this run only."""
     _, protocol = _attach_player(mass, _FileProtocol)
@@ -1084,7 +1331,13 @@ async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) ->
     options = step.entries[1]
     assert options.multi_value
     assert options.value == ["fetches_files"]
-    assert [option.value for option in options.options] == [quirk.value for quirk in PlaybackQuirk]
+    assert [option.value for option in options.options] == [
+        "fetches_files",
+        "requires_complete_files",
+        "requires_content_length",
+        "requires_zero_wav_data_size",
+        "requires_content_range",
+    ]
     finish = await mass.config.submit_setup_flow(
         step.flow_id, {CONF_DELIVERY_OPTIONS: ["fetches_files", "requires_zero_wav_data_size"]}
     )
@@ -1097,6 +1350,39 @@ async def test_delivery_options_are_tried_and_not_saved(mass: MusicAssistant) ->
         PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE,
     }
     assert (await mass.config.get_player_config(PLAYER_ID)).to_dict() == config.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("protocol_class", "tried", "gets_parts"),
+    [
+        (_FileProtocol, ["fetches_files", "requires_content_range"], True),
+        (_FilePartProtocol, ["fetches_files"], False),
+    ],
+    ids=["switched_on", "switched_off"],
+)
+async def test_a_stream_as_a_part_of_a_file_is_switched_on_and_off(
+    mass: MusicAssistant, protocol_class: type[MockProtocol], tried: list[str], gets_parts: bool
+) -> None:
+    """A player without the option can try it, and a player that has it can try without."""
+    _, protocol = _attach_player(mass, protocol_class)
+
+    finish = await _try_quirks(mass, tried)
+
+    assert finish.step_id == DELIVERY_TRIED_STEP_ID
+    assert (PlaybackQuirk.REQUIRES_CONTENT_RANGE in protocol.playback_quirks) is gets_parts
+
+
+async def test_a_player_gets_the_delivery_option_that_only_its_provider_acts_on(
+    mass: MusicAssistant,
+) -> None:
+    """An option that does nothing for most players is offered where it does something."""
+    _attach_player(mass, _KeepsNextTrackProtocol)
+
+    step = await _pick_delivery(mass, DELIVERY_TRY)
+
+    options = step.entries[1]
+    assert options.value == ["keeps_old_next_track"]
+    assert [option.value for option in options.options] == [quirk.value for quirk in PlaybackQuirk]
 
 
 @pytest.mark.parametrize("emptied", [[], None])
@@ -1452,6 +1738,47 @@ async def test_describe_names_the_settings_of_another_protocol_by_their_key(
         "Wi-Fi too slow.\n\nSuggested settings:\n- Playback quality: High quality, compressed"
     )
     assert key not in step.result["ai_analysis"]
+
+
+@pytest.mark.parametrize(
+    ("rides_on", "prefix"), [("own_1", ""), ("dlna_1", f"dlna_1{CONF_PROTOCOL_KEY_SPLITTER}")]
+)
+async def test_describe_shows_the_quality_a_bridge_follows(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, rides_on: str, prefix: str
+) -> None:
+    """The engine sees the quality of the protocol the bridge rides on, and its change goes there."""
+    ai_query = use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    _attach_dlna(mass, player)
+    await _attach_bridge(mass, player, rides_on)
+    key = f"{prefix}{CONF_PLAYBACK_QUALITY}"
+    # tells it apart from the quality of the bridge and of the other protocol
+    await mass.config.save_player_config(PLAYER_ID, {key: "lossless_compressed"})
+
+    step = await _describe(mass)
+
+    prompt = _sent_prompt(ai_query)
+    assert f'- key "{CONF_PLAYBACK_QUALITY}" (Playback quality): "lossless_compressed"' in prompt
+    assert "Plays through: Mock Sendspin" in prompt
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    assert _setting_entries(step) == {key: "compressed"}
+    await mass.config.submit_setup_flow(step.flow_id, _setting_entries(step))
+    assert await _value(mass, PLAYER_ID, key) == "compressed"
+
+
+async def test_describe_shows_the_own_quality_of_a_bridge_that_follows_none(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The protocol such a bridge rides on is left alone."""
+    use_ai_engine(mass, monkeypatch, QUALITY_REPLY)
+    player, _ = _attach_player(mass)
+    await _attach_bridge(mass, player, "own_1", _OwnQualityBridgeProtocol)
+
+    step = await _describe(mass)
+
+    step = await mass.config.submit_setup_flow(step.flow_id, {CONF_AI_ACTION: "apply"})
+    key = f"bridge_1{CONF_PROTOCOL_KEY_SPLITTER}{CONF_PLAYBACK_QUALITY}"
+    assert _setting_entries(step) == {key: "compressed"}
 
 
 async def _describe(mass: MusicAssistant) -> SetupFlowStep:

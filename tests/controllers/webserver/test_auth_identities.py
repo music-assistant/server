@@ -699,7 +699,7 @@ async def test_the_login_methods_of_users_are_listed_for_the_user_management(
 async def test_listing_users_takes_as_many_queries_for_one_user_as_for_many(
     auth_manager: AuthenticationManager,
 ) -> None:
-    """The passwords and login methods of all users are read at once."""
+    """The passwords, passkeys and identities of all users are read at once."""
 
     async def _count_queries() -> int:
         connection = auth_manager.database._db
@@ -718,7 +718,7 @@ async def test_listing_users_takes_as_many_queries_for_one_user_as_for_many(
         user = await auth_manager.create_user(username=f"person{number}")
         await _link(auth_manager, user, "oidc")
 
-    assert await _count_queries() == for_one == 3
+    assert await _count_queries() == for_one == 4
 
 
 async def test_a_user_is_created_without_a_password(auth_manager: AuthenticationManager) -> None:

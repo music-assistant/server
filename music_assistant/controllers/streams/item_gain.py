@@ -134,6 +134,7 @@ class GainStage:
         item_gain: ItemGain,
         pcm_format: AudioFormat,
         before_chunk: Callable[[], None] | None = None,
+        level_offset: float = 0.0,
     ) -> None:
         """
         Initialize the stage.
@@ -142,8 +143,10 @@ class GainStage:
         :param pcm_format: The PCM format of the buffer, one of supports().
         :param before_chunk: Called before the gain of each chunk is taken, so the gain can be
             corrected on the audio that follows.
+        :param level_offset: Gain in dB this stream plays at on top of the gain of the item.
         """
         self._gain = item_gain
+        self._level_offset = level_offset
         self._pcm_format = pcm_format
         self._before_chunk = before_chunk
         self.output_format = AudioFormat(
@@ -187,8 +190,10 @@ class GainStage:
         samples = pcm_to_float(chunk, self._pcm_format.content_type)
         channels = self._pcm_format.channels
         frames = samples.size // channels
-        start_gain = gain.gain_at(position)
-        end_gain = gain.gain_at(position + frames / self._pcm_format.sample_rate)
+        start_gain = gain.gain_at(position) + self._level_offset
+        end_gain = (
+            gain.gain_at(position + frames / self._pcm_format.sample_rate) + self._level_offset
+        )
         if start_gain == end_gain:
             samples *= np.float32(10 ** (start_gain / 20))
         else:

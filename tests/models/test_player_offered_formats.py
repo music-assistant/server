@@ -131,14 +131,31 @@ def test_formats_of_a_player_that_follows_the_setting(
 def test_formats_of_a_cast_player(
     selection: list[tuple[int, int]] | None, flac_pairs: list[tuple[int, int]]
 ) -> None:
-    """A Cast player plays the selected pairs, FLAC only in 16 bit at 44.1 and 48 kHz."""
-    protocol = protocol_with_config(ChromecastPlayer, {}, selection)
+    """A Google Cast device plays the selected pairs, FLAC only in 16 bit at 44.1 and 48 kHz."""
+    cast_info = MagicMock(is_audio_group=False, manufacturer="Google Inc.")
+    protocol = protocol_with_config(ChromecastPlayer, {"cast_info": cast_info}, selection)
 
     assert offered_formats(protocol) == {
         "levels": DEFAULT_LEVELS,
         "default": COMPRESSED,
         "declares_rates": False,
         "pairs": {**pairs_of_every_codec(selection or [(44100, 16)]), FLAC: flac_pairs},
+    }
+
+
+@pytest.mark.parametrize("selection", [None, [(44100, 16), (48000, 16)], EVERY_OPTION])
+def test_formats_of_a_cast_player_of_another_brand(
+    selection: list[tuple[int, int]] | None,
+) -> None:
+    """A Cast device of another brand plays FLAC in the selected pairs as well."""
+    cast_info = MagicMock(is_audio_group=False, manufacturer="LG Electronics")
+    protocol = protocol_with_config(ChromecastPlayer, {"cast_info": cast_info}, selection)
+
+    assert offered_formats(protocol) == {
+        "levels": DEFAULT_LEVELS,
+        "default": COMPRESSED,
+        "declares_rates": False,
+        "pairs": pairs_of_every_codec(selection or [(44100, 16)]),
     }
 
 

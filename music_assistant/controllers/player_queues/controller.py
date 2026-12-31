@@ -851,7 +851,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 
@@ -3984,6 +3984,8 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
+        msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -4030,7 +4032,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -4045,15 +4047,9 @@ class PlayerQueuesController(
                 # the refilled items get their own budget
                 attempts = 0
             if next_index is None:
-                # Surface an AudioError's own (actionable) message;
-                # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
-                    msg = str(err)
-                else:
-                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error(msg)
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError(msg) from err
+                msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
+                break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
                 queue_item.name,
@@ -4064,7 +4060,11 @@ class PlayerQueuesController(
             queue.index_in_buffer = index
         if loaded_item is None:
             await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
+            # Surface an AudioError itself, with its own (actionable) message;
+            # MediaNotFoundError gets the generic wording.
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(

@@ -149,7 +149,14 @@ class SiriusXMProvider(MusicProvider):
         await self._server.setup(
             bind_ip=PROXY_BIND_IP,
             bind_port=0,
-            static_routes=make_routes(self.client, stream_only=True),
+            static_routes=[
+                *make_routes(self.client, stream_only=True),
+                (
+                    "GET",
+                    "/queue/{entity_type}/{entity_id}/{track_id}/{resource}",
+                    self.streaming_manager.serve_queue_track,
+                ),
+            ],
         )
         self._proxy_base_url = f"http://{PROXY_BIND_IP}:{self._server.port}"
         self.logger.debug("SiriusXM stream proxy listening on %s", self._proxy_base_url)
@@ -346,6 +353,11 @@ class SiriusXMProvider(MusicProvider):
             raise MediaNotFoundError(f"Track {prov_track_id} is no longer available")
         return parse_track(track, entity_type, entity_id, self.instance_id, self.domain)
 
+    def get_cached_queue_track(self, item_id: str) -> SxmTrack | None:
+        """Look up a previously queued track without tuning the station."""
+        cached = self._tracks.get(item_id)
+        return cached[1] if cached else None
+
     async def get_queue_track(self, item_id: str) -> SxmTrack | None:
         """
         Return a queued track by its MA item id.
@@ -354,8 +366,8 @@ class SiriusXMProvider(MusicProvider):
 
         :param item_id: A composite ``entity_type|entity_id|track_id`` id.
         """
-        if cached := self._tracks.get(item_id):
-            return cached[1]
+        if cached := self.get_cached_queue_track(item_id):
+            return cached
         parsed = split_track_item_id(item_id)
         if parsed is None:
             return None
@@ -368,9 +380,7 @@ class SiriusXMProvider(MusicProvider):
             self.logger.debug("Could not re-resolve track %s: %s", item_id, err)
             return None
         self._remember_tracks(entity_type, entity_id, stream.tracks)
-        if cached := self._tracks.get(item_id):
-            return cached[1]
-        return None
+        return self.get_cached_queue_track(item_id)
 
     async def library_add(self, item: MediaItemType) -> bool:
         """

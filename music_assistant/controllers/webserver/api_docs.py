@@ -697,7 +697,8 @@ def generate_openapi_spec(
         "/auth/login": {
             "post": {
                 "summary": "Authenticate with credentials",
-                "description": "Login with username and password to obtain an access token.",
+                "description": "Login with username and password to obtain an access token, "
+                "or a one-time code for the return_url when a code_challenge is given.",
                 "operationId": "auth_login",
                 "tags": ["Authentication"],
                 "requestBody": {
@@ -720,6 +721,26 @@ def generate_openapi_spec(
                                             "password": {"type": "string"},
                                         },
                                     },
+                                    "return_url": {
+                                        "type": "string",
+                                        "description": "URL the client returns to after the login",
+                                    },
+                                    "return_url_confirmed": {
+                                        "type": "boolean",
+                                        "description": "Set once the user agreed to a return_url "
+                                        "that the server asked to confirm",
+                                    },
+                                    "code_challenge": {
+                                        "type": "string",
+                                        "description": "PKCE code challenge, to get a one-time "
+                                        "code (completed with auth/exchange) at the return_url "
+                                        "instead of a token",
+                                    },
+                                    "code_challenge_method": {
+                                        "type": "string",
+                                        "enum": ["S256"],
+                                        "description": "Method of the code_challenge",
+                                    },
                                 },
                             }
                         }
@@ -727,7 +748,8 @@ def generate_openapi_spec(
                 },
                 "responses": {
                     "200": {
-                        "description": "Login successful",
+                        "description": "Login successful, or the return_url has to be "
+                        "confirmed first",
                         "content": {
                             "application/json": {
                                 "schema": {
@@ -736,12 +758,26 @@ def generate_openapi_spec(
                                         "success": {"type": "boolean"},
                                         "token": {"type": "string"},
                                         "user": {"type": "object"},
+                                        "confirm_return_url": {
+                                            "type": "boolean",
+                                            "description": "True when the user has to agree to "
+                                            "the return_url first: the login is not completed "
+                                            "and no token, code or redirect_to is given. Repeat "
+                                            "the request with return_url_confirmed once the "
+                                            "user agreed",
+                                        },
+                                        "redirect_to": {
+                                            "type": "string",
+                                            "description": "Where to send the browser, for a "
+                                            "login with a return_url",
+                                        },
                                     },
                                 }
                             }
                         },
                     },
                     "400": {"description": "Invalid credentials"},
+                    "429": {"description": "Too many login attempts"},
                 },
             }
         },

@@ -12,6 +12,8 @@ from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import ProviderTier, ProviderType
 from music_assistant_models.errors import ActionUnavailable
 from music_assistant_models.provider import ProviderManifest
+from zeroconf import DNSCache, DNSPointer  # type: ignore[attr-defined]  # missing in __all__
+from zeroconf.const import _CLASS_IN, _TYPE_PTR
 
 from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.community_catalog.constants import CONF_ENABLED
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 COMMUNITY_DOMAIN = "comm_music"
+SONOS_S2_SPEAKER = ("RINCON_5CAAFDE47AC801400@Kitchen", "_sonos._tcp.local.")
 
 
 async def test_admin(tmp_path: Path) -> None:
@@ -38,10 +41,8 @@ async def test_admin(tmp_path: Path) -> None:
 
     with patch("music_assistant.mass.CATALOG_NEW_FILE", new_file):
         async with full_mass_context(tmp_path) as mass:
-            cache = mass.discovery.aiozc.zeroconf.cache.cache
-            cache["kitchen._sonos._tcp.local."] = {}
             # a printer: devices of any kind announce this type, which MusicCast listens for
-            cache["printer._http._tcp.local."] = {}
+            _announce(mass, SONOS_S2_SPEAKER, ("Printer", "_http._tcp.local."))
             musiccast_seen = mass.discovery.is_seen_on_mdns(mass.get_provider_manifest("musiccast"))
             _set_up(mass, "spotify", "airplay")
             with as_user([], role=UserRole.ADMIN):
@@ -66,6 +67,15 @@ async def test_admin(tmp_path: Path) -> None:
     assert reasons[CatalogRecommendationReason.NEW] == ["sonos"]
 
 
+async def test_sonos_s1_speakers_only(tmp_path: Path) -> None:
+    """A home with only Sonos speakers on S1 firmware is suggested the provider for those."""
+    async with full_mass_context(tmp_path) as mass:
+        _announce(mass, ("Sonos-5CAAFDE47AC8", "_sonos._tcp.local."))
+        recommendations = await mass.get_catalog_recommendations()
+
+    assert _by_reason(recommendations)[CatalogRecommendationReason.DISCOVERED] == ["sonos_s1"]
+
+
 async def test_nothing_new(tmp_path: Path) -> None:
     """Without the file of the release build, no provider of the server is new."""
     with patch("music_assistant.mass.CATALOG_NEW_FILE", tmp_path / "missing.json"):
@@ -79,7 +89,7 @@ async def test_nothing_new(tmp_path: Path) -> None:
 async def test_member_and_guest(tmp_path: Path) -> None:
     """A user is suggested the music sources it may add and does not own; a guest nothing."""
     async with full_mass_context(tmp_path) as mass:
-        mass.discovery.aiozc.zeroconf.cache.cache["kitchen._sonos._tcp.local."] = {}
+        _announce(mass, SONOS_S2_SPEAKER)
         # spotify is somebody else's account, qobuz the user's own
         set_music_source_access(
             mass,
@@ -132,6 +142,15 @@ async def test_community(tmp_path: Path) -> None:
     assert _by_reason(failing)[CatalogRecommendationReason.POPULAR]
     assert new not in member
     assert _by_reason(member)[CatalogRecommendationReason.POPULAR]
+
+
+def _announce(mass: MusicAssistant, *services: tuple[str, str]) -> None:
+    """Let devices announce services on the network, each given as its name and mDNS type."""
+    cache = mass.discovery.aiozc.zeroconf.cache = DNSCache()
+    cache.async_add_records(
+        DNSPointer(mdns_type, _TYPE_PTR, _CLASS_IN, 4500, f"{name}.{mdns_type}")
+        for name, mdns_type in services
+    )
 
 
 def _set_up(mass: MusicAssistant, *domains: str) -> None:
