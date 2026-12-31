@@ -38,7 +38,11 @@ from music_assistant.controllers.music.constants import (
     MATCH_SEARCH_LIMIT,
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
-from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
+from music_assistant.controllers.music.helpers import (
+    ResumePoint,
+    is_only_source,
+    select_resume_point,
+)
 from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
@@ -584,9 +588,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         stored_collections = cur_item.metadata.collections
         # plain names and collections are shared by all providers of the book,
         # so only a sole one replaces them
-        sole_provider = {x.provider_instance for x in cur_item.provider_mappings} == {
-            update.provider
-        }
+        sole_provider = is_only_source(update.provider, cur_item.provider_mappings)
         metadata = update.metadata if overwrite else cur_item.metadata.update(update.metadata)
         if not overwrite and update.metadata.images is not None:
             # audiobooks have no image picker, so keep the cover in sync with the
@@ -803,7 +805,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             narrators=tuple(
                 x for x in json_loads(db_row["stored_narrators"] or "[]") if isinstance(x, str)
             ),
-            collections=tuple(
+            collections=frozenset(
                 MediaItemCollection.from_dict(collection)
                 for collection in json_loads(db_row["stored_collections"] or "[]")
             ),

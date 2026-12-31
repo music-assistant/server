@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 INSTANCE_A = "test--a"
 INSTANCE_B = "test--b"
+ACCOUNTS = (INSTANCE_A, INSTANCE_B)
 
 
 @pytest.fixture(name="mass")
@@ -332,6 +333,43 @@ async def test_second_provider_only_fills_a_missing_series(
     assert (await mass.music.audiobooks.get_library_item(db_id)).metadata.collections == stored
     assert await _settled(mass, provider_a, book_a)
     assert await _settled(mass, provider_b, book_b)
+
+
+async def test_two_accounts_of_one_service_count_as_one_provider(mass: MusicAssistant) -> None:
+    """A book both accounts are linked to takes over corrections, whichever account syncs."""
+    accounts = [_provider(mass, instance_id, linked=False) for instance_id in ACCOUNTS]
+    # with both accounts loaded, a book of one of them is linked to the other as well
+    for account in accounts:
+        account.available = True
+        mass._providers[account.instance_id] = account
+    saga = MediaItemCollection(title="Saga", sequence="2")
+    universe = MediaItemCollection(title="Universe")
+
+    def _reported(
+        instance_id: str, author: str, collections: list[MediaItemCollection]
+    ) -> Audiobook:
+        book = _book(authors=[author], instance_id=instance_id)
+        book.item_id = "book"
+        book.provider_mappings = _mapping("book", instance_id)
+        book.metadata.collections = UniqueList(collections)
+        return book
+
+    db_id = await _sync(accounts[0], _reported(INSTANCE_A, "Jane Austin", []))
+    library_item = await mass.music.audiobooks.get_library_item(db_id)
+    assert {x.provider_instance for x in library_item.provider_mappings} == set(ACCOUNTS)
+    # the first sync of the second account marks the book as in its library
+    await _sync(accounts[1], _reported(INSTANCE_B, "Jane Austin", []))
+
+    for syncing, series in ((0, [saga, universe]), (1, [saga]), (0, [])):
+        await _sync(accounts[syncing], _reported(ACCOUNTS[syncing], "Jane Austen", series))
+
+        library_item = await mass.music.audiobooks.get_library_item(db_id)
+        assert library_item.metadata.collections == series
+        assert library_item.authors == ["Jane Austen"]
+        for account in accounts:
+            # the order of the series differs per request
+            again = _reported(account.instance_id, "Jane Austen", series[::-1])
+            assert await _settled(mass, account, again)
 
 
 async def test_plain_names_of_two_providers_do_not_take_turns(mass: MusicAssistant) -> None:
