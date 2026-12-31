@@ -108,6 +108,7 @@ controllers/streams/
   smart_fades/         - Smart crossfade planning and mixing
     mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
     fades.py           - SmartCrossFade, StandardCrossFade and VoiceOverFade: the ffmpeg mix per mode
+    ending.py          - EndingFade: starts the next track where the outgoing one drops, from the audio itself
     planner/           - Transition planner, pure over the stored analysis (no audio bytes)
       planner.py       - SmartCrossFadePlanner: pipeline, rescue pass, fallbacks, per-transition log line
       context.py       - TransitionContext: per-transition facts (anchors, tier, vocals, kicks, segue facts)
@@ -713,7 +714,7 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). A source that hands its audio over just-in-time (`StreamDetails.is_realtime`) holds that tail back out of what it banks ahead of playback, and the head start of the player comes out of the same bank: at the first track changes of a session on such a source there is less than the fade window left to hold back, or nothing, and the fade is shorter or left out. A player that reads far ahead of play time leaves the source room for that tail by reading ahead of it a little at first (the Sendspin provider does). `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
 
-- `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`
+- `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`; `EndingFade` takes over where it can not
 - `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence
 - `VOICE_OVER`: `VoiceOverFade`, a declared transition that plays as declared and is never planned
 
@@ -721,9 +722,19 @@ The crossfade mode of a queue comes from `StreamsController.get_crossfade_mode()
 
 An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless and gets its next item ahead of time, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
-A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
+A smart crossfade falls back to the ending fade when a track has no analysis row with BPM and beats, when the held-back tail falls silent within its first 8 seconds, when no candidate fits, or when the build fails. If the planned cue leaves no complete sample to mix in the buffered head, the renderer also requests this fallback before playback of the transition starts.
 
-Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the standard crossfade if any check fails.
+The ending fade (`EndingFade`) needs no analysis row. It listens to the held-back tail and hands over where the outgoing track ends by itself, like a radio DJ does: the next track starts at its own full level where the outgoing one drops, and the outgoing one plays out and fades away under it.
+
+- The drop is the last moment the tail is above 9 dB under the usual level of the track. That level is the loudness of the track, measured before or so far, at the gain it plays at. Without a loudness, or with one that does not fit the tail, it comes from the tail. So it does when the track or the stream has more than two channels: the loudness can then be that of another mix than the one that plays
+- The outgoing track has ended once it stays 25 dB under its usual level. At most the last 8 seconds before that play under the next track, so a longer quiet outro is heard by itself first. A track that stops dead hands over within a tenth of a second
+- With an analysis row of the outgoing track, the next track waits up to 2 seconds for the last sung word, which plays out however soft it is. In a recorded fade-out that is sung to the end it does not wait
+- Silence at the start of the next track is skipped, as far as its audio is in the buffer already and for no longer than the outgoing track plays by itself. The mix can then always hand out at least as much audio as was there before it waits for the source
+- Neither track is raised in level. The peaks of the overlap are limited like those of a segue
+
+When the tail holds nothing that is heard, or the ending fade can not be built, the boundary gets the standard crossfade.
+
+Snapping the measured exit back to a downbeat can leave less than 8 seconds even though the measured exit has enough room. In that case the planner keeps the measured exit and accepts only a cut or a short segue. The overlap must be at most 8 seconds, with some quiet material and at least one track carrying the handover. The cue can skip at most one beat of the intro or the audible ending. Vocal and kick data must be reliable and free of detected clashes. Words must stay clear of the trims and the quietest third of each fade. A segue gets at most two outgoing bars, fades both sides and overlaps at most half a second of outgoing vocals. The mixer uses the ending fade if any check fails.
 
 ### Planner Pipeline
 
