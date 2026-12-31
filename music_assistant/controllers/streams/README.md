@@ -695,7 +695,7 @@ A send returns once the worker has room for the audio, so a slow worker slows do
 - The server pushes. A worker cannot ask for anything: the only messages it sends after its hello are the answers of its session, and any other message ends its link.
 - Only a paired worker gets audio, and only after the handshake.
 
-**Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker. Pairing an id again gives it a new key and closes the links it opened with the old one. Both store the list at once: a crash must not lose a pairing, nor bring back a worker that was removed.
+**Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker. Pairing an id again gives it a new key and closes the links it opened with the old one. Both save the list without the delay of a config change: a crash in that delay would lose a pairing, or bring back a worker that was removed.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM

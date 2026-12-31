@@ -398,13 +398,21 @@ class AnalysisWorkerPool:
             heartbeat=LINK_HEARTBEAT_SECONDS, max_msg_size=MAX_FRAME_SIZE
         )
         await websocket.prepare(request)
+        # the record the handshake takes the key from
+        paired: PairedWorker | None = None
+
+        def _key_of(worker_id: str) -> bytes | None:
+            nonlocal paired
+            paired = self._workers.get(worker_id)
+            return paired.key if paired else None
+
         try:
-            link = await AnalysisLink.accept(websocket, self._key_of)
-            # None for a worker that was unpaired while its link opened
-            if (worker := self._workers.get(link.worker_id)) is not None:
-                connection = WorkerConnection(self.mass, worker, link)
+            link = await AnalysisLink.accept(websocket, _key_of)
+            # not for a worker that was unpaired or paired again while its link opened
+            if paired is not None and self._workers.get(paired.id) is paired:
+                connection = WorkerConnection(self.mass, paired, link)
                 self._connections.append(connection)
-                LOGGER.debug("Analysis worker %s opened a link", worker.name)
+                LOGGER.debug("Analysis worker %s opened a link", paired.name)
                 try:
                     await connection.run()
                 finally:
@@ -414,11 +422,6 @@ class AnalysisWorkerPool:
         finally:
             await websocket.close()
         return websocket
-
-    def _key_of(self, worker_id: str) -> bytes | None:
-        """Return the key of a paired worker, None for an unknown id."""
-        worker = self._workers.get(worker_id)
-        return worker.key if worker else None
 
     def _load_workers(self) -> dict[str, PairedWorker]:
         """Read the paired workers from the config; a record that cannot be read is skipped."""
@@ -452,7 +455,8 @@ class AnalysisWorkerPool:
                 }
                 for worker in self._workers.values()
             ],
-            # a crash must not lose a pairing, nor bring back a worker that was unpaired
+            # without the delay of a config change, in which a crash would lose a pairing or
+            # bring back a worker that was unpaired
             immediate=True,
         )
 

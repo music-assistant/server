@@ -1138,6 +1138,32 @@ async def test_worker_that_is_paired_again_loses_the_links_of_its_old_key(rig: _
     assert rig.pool.take("next", DOMAIN, VERSIONS[DOMAIN]) is not None
 
 
+@pytest.mark.parametrize("change", ["removed", "paired_again"])
+async def test_link_that_opens_while_its_pairing_ends_is_not_used(rig: _Rig, change: str) -> None:
+    """A link is used for the pairing it proved the key of, which can end while the link opens."""
+    noise = analysis_link._start_noise(WORKER_ID, rig.paired.key, initiator=True)
+    async with rig.http_session.ws_connect(f"{rig.url}{LINK_PATH}") as websocket:
+        await websocket.send_bytes(WORKER_ID.encode())
+        await websocket.send_bytes(bytes(noise.write_message()))
+        noise.read_message((await websocket.receive()).data)
+        if change == "removed":
+            rig.pool.remove_worker(WORKER_ID)
+        else:
+            rig.paired = rig.pool.add_worker(WORKER_ID, "Worker")
+
+        hello = {"protocol": analysis_link.LINK_PROTOCOL, "providers": VERSIONS}
+        await AnalysisLink(websocket, noise, WORKER_ID, VERSIONS).send(MessageType.HELLO, hello)
+        answer = asyncio.ensure_future(websocket.receive())
+        await _until(lambda: answer.done() or bool(rig.pool.connections_of(WORKER_ID)))
+
+        assert rig.pool.connections_of(WORKER_ID) == []
+        assert (await answer).type is aiohttp.WSMsgType.CLOSE
+    assert rig.pool.take("track", DOMAIN, VERSIONS[DOMAIN]) is None
+    if change == "paired_again":
+        await rig.connect_idle()
+        assert rig.pool.take("track", DOMAIN, VERSIONS[DOMAIN]) is not None
+
+
 def _spoil() -> Iterator[tuple[str, Callable[[bytes], bytes]]]:
     """Return the ways to make a handshake message into one that is none, each with its name."""
 
