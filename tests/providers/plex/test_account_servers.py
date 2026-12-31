@@ -60,6 +60,7 @@ def _resource(
     owned: bool = True,
     provides: str = "server",
     product: str = "Plex Media Server",
+    remote_url: str = REMOTE_URL,
 ) -> MyPlexResource:
     """Build a plex.tv resource with a relay, a remote and a local connection, in that order."""
     data = ET.Element(
@@ -76,7 +77,7 @@ def _resource(
     connections = ET.SubElement(data, "connections")
     for uri, address, port, local, relay in (
         (RELAY_URL, "198.51.100.1", "8443", "0", "1"),
-        (REMOTE_URL, "203.0.113.1", "32400", "0", "0"),
+        (remote_url, "203.0.113.1", "32400", "0", "0"),
         (LOCAL_URL, "192.168.1.2", "32400", "1", "0"),
     ):
         ET.SubElement(
@@ -172,15 +173,19 @@ def test_connect_refuses_another_server() -> None:
 
 
 @pytest.mark.parametrize(
-    "http_url",
-    ["http://203.0.113.1:32400", "http://198.51.100.1:8443"],
-    ids=["remote", "relay"],
+    ("http_url", "listed_remote_url"),
+    [
+        ("http://203.0.113.1:32400", REMOTE_URL),
+        ("http://198.51.100.1:8443", REMOTE_URL),
+        ("http://203.0.113.1:32400", "http://203.0.113.1:32400"),
+    ],
+    ids=["remote", "relay", "remote listed as http"],
 )
-def test_remote_and_relay_connections_need_https(http_url: str) -> None:
+def test_remote_and_relay_connections_need_https(http_url: str, listed_remote_url: str) -> None:
     """A remote or relay address is never tried over http, so the token is never sent there."""
     network = _Network({http_url: SERVER_ID})
     with pytest.raises(requests.exceptions.ConnectionError):
-        _connect(network)
+        _connect(network, _resource(remote_url=listed_remote_url))
     assert not [url for url, _, _ in network.requests if url.startswith(f"{http_url}/")]
 
 

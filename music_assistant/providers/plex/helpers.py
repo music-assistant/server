@@ -672,7 +672,12 @@ def _connection_urls(resource: MyPlexResource) -> list[str]:
     # network: tried at once, a remote address answering over http could get it even where
     # https works
     local_urls: list[str] = resource.preferred_connections(locations=["local"])
-    remote_urls: list[str] = resource.preferred_connections(ssl=True, locations=["remote", "relay"])
+    # ssl=True leaves in an address that plex.tv itself lists as http
+    remote_urls = [
+        url
+        for url in resource.preferred_connections(ssl=True, locations=["remote", "relay"])
+        if url.startswith("https://")
+    ]
     return local_urls + remote_urls
 
 
