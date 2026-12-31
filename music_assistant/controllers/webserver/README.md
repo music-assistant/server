@@ -376,17 +376,20 @@ a URL on this path.
    `webrtc_session_id` names) and when the provider lists `supports_remote_app` in
    `auth/providers`, because the user's browser must reach it from anywhere. For Home Assistant
    that is when it reports an external or Home Assistant Cloud URL, or the configured `hass` URL
-   is public; for an OpenID Connect provider when its issuer is on a public address
+   is public; for an OpenID Connect provider when its issuer is on a public address. A
+   [passkey](#passkeys) has rules of its own and a page of the remote app in the place of the
+   identity provider
 2. **Authorize**: The callback is `https://app.music-assistant.io/auth/callback/`. For Home
    Assistant the `client_id` is `https://app.music-assistant.io`
 3. **Callback page**: The identity provider redirects to that page, which hands `code` and
    `state` to the app window or, for an `n.` state (a `musicassistant://` return URL), to the
-   mobile app
+   mobile app. The page for a passkey returns to the mobile app itself
 4. **Exchange**: The client calls `auth/exchange(state, code, code_verifier)` over its remote
    connection. The server takes the pending sign-in (single use), checks the verifier against the
    challenge, exchanges the code with the identity provider using its own PKCE verifier,
    resolves the user like the regular flow (creating users and refusing disabled ones included) and
-   answers like `auth/login`. Failed exchanges are throttled per connection
+   answers like `auth/login`. For a passkey it verifies the code itself. Failed exchanges are
+   throttled per connection
 
 A client that sends no challenge keeps the regular flow, including the External URL callback
 over Remote Access.
@@ -617,8 +620,8 @@ challenge in the options is used as it is.
 has a passkey for the RP ID of the connection. A client on a page of the host in `passkey_rp_id` can
 use the two commands above. Any other client on a direct connection starts the method like a
 redirect method, for which it has `requires_redirect: true`. Over Remote Access that is `false`, as
-the address of the remote app has no page of this server. The method can not open by itself, and
-`auth/providers` does not list it.
+the address of the remote app has no page of this server; the mobile app starts it there as described
+below. The method can not open by itself, and `auth/providers` does not list it.
 
 **The passkey page.** A client that is not on the host of the External URL, such as a browser on the
 local address or an app, signs in with a passkey through the redirect sign-in.
@@ -626,7 +629,7 @@ local address or an app, signs in with a passkey through the redirect sign-in.
 sign-in and returns the URL of `/auth/passkey` on the External URL, with its state
 ([passkey_sign_in.html](../../helpers/resources/passkey_sign_in.html)). It is refused like a
 provider that is not there when passkeys do not work on the External URL, over any other connection
-than a direct one, for purpose `link` and for `redirect_target: "app"`.
+than a direct one and for purpose `link`. The page only opens for a sign-in that returns to the server.
 
 The page gets its options from `auth/passkey/login/options` and posts the answer of the browser with
 the state in the address. The server verifies it as `auth/passkey/login/verify` does, but throttles failed tries per
@@ -638,6 +641,24 @@ and the sign-in stays open until it expires. A disabled user ends it (`user_acco
 so does Cancel, which opens `/auth/callback` with the error of a cancelled sign-in. On another
 address than the External URL the page names the right one and links to it. It holds nothing about
 any user and is never shown in a frame.
+
+**The page of the remote app.** Over Remote Access the mobile app signs in with a passkey through a
+page of the remote app, as the [remote app flow](#login-flow-remote-app) with `redirect_target:
+"app"`. It is refused for purpose `link` and for any other `return_url` than
+`musicassistant://auth/callback`. The server starts the challenge together with the pending sign-in,
+which keeps its `challenge_id`, and returns
+
+    https://app.music-assistant.io/auth/passkey/#state=<state>&challenge=<challenge>&remote_id=<Remote ID>
+
+The values are in the fragment, so the host of the page never receives them. The page works out the
+challenge to sign from the last two, as described above, so the answer counts for the server with
+that Remote ID only. It returns to the app with the `state`, the `remote_id` and as `code` the answer
+of the browser: the credential ID, client data, authenticator data, signature and user handle, each
+in base64url and joined by dots. The app compares the Remote ID with that of its connection and calls
+`auth/exchange`. The server checks the verifier of the app first and then the answer, against the
+challenge of that pending sign-in, by the rules for signing in above. A refused passkey ends the
+sign-in, and an answer after the 5 minutes of the challenge is refused too, although the sign-in is
+pending for 10.
 
 **Managing them.** `auth/passkey/list` and `auth/passkey/delete` work on the own passkeys, or on
 those of another user with the `users.read` and `users.manage` scope. `auth/passkey/rename` is for

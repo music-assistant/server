@@ -69,6 +69,7 @@ class PendingLogin:
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
     from_sign_in_page: bool = False  # started on the sign-in page of the server (/login)
+    passkey_challenge_id: str | None = None  # the challenge that the code of the app answers
 
     @property
     def uses_one_time_code(self) -> bool:

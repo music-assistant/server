@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -57,6 +58,14 @@ CHALLENGE_TTL: Final = 300
 MAX_CHALLENGES: Final = 100
 PASSKEY_NAME_MAX_LENGTH: Final = 64
 DEFAULT_PASSKEY_NAME: Final = "Passkey"
+# The page of the remote app that signs in with a passkey for the mobile app
+APP_SIGN_IN_PAGE_URL: Final = f"{APP_MA_HOST}/auth/passkey/"
+# The code that page returns: the base64url values of the answer of the browser, joined by dots
+APP_SIGN_IN_CODE_RE: Final = re.compile(
+    r"(?P<id>[\w-]+)\.(?P<clientDataJSON>[\w-]+)\.(?P<authenticatorData>[\w-]+)"
+    r"\.(?P<signature>[\w-]+)\.(?P<userHandle>[\w-]+)",
+    re.ASCII,
+)
 
 
 @dataclass(frozen=True)
@@ -312,6 +321,24 @@ class PasskeyManager:
             {"sign_count": sign_count, "last_used_at": utc().isoformat()},
         )
         return user
+
+    async def finish_app_sign_in(self, challenge_id: str, code: str) -> User:
+        """
+        Verify the code the mobile app got from the page of the remote app and return its user.
+
+        :param challenge_id: The challenge_id that start_sign_in returned.
+        :param code: The credential ID, client data, authenticator data, signature and user
+            handle, each in base64url and joined by dots.
+        :raises AuthenticationFailed: If the passkey does not sign a user in.
+        """
+        match = APP_SIGN_IN_CODE_RE.fullmatch(code)
+        if not match:
+            raise self._refuse_sign_in("the code of the app is malformed")
+        response = match.groupdict()
+        credential_id = response.pop("id")
+        return await self.finish_sign_in(
+            challenge_id, {"id": credential_id, "rawId": credential_id, "response": response}
+        )
 
     async def list_passkeys(self, user_id: str) -> list[PasskeyInfo]:
         """

@@ -15,6 +15,8 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.redirect_validation")
 
 # URL scheme of the Music Assistant mobile app
 NATIVE_APP_SCHEME = "musicassistant://"
+# Where a sign-in returns to the mobile app
+NATIVE_APP_CALLBACK_URL = f"{NATIVE_APP_SCHEME}auth/callback"
 
 # Allowed redirect URI patterns
 # Add custom URL schemes for mobile apps here
