@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.enums import CrossfadeMode
 
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.smart_fades.ending import (
+    EndingFade,
+    find_ending,
+    leading_silence,
+)
 from music_assistant.controllers.streams.smart_fades.fades import (
     SmartCrossFade,
     SmartFade,
@@ -21,17 +26,23 @@ from music_assistant.controllers.streams.smart_fades.fades import (
 from music_assistant.controllers.streams.smart_fades.helpers import detect_effective_audio_end
 from music_assistant.controllers.streams.smart_fades.vocal import (
     PROTECTIVE_VOCAL_CONFIG,
+    VOCAL_RIGHT_PADDING,
     VocalMask,
     build_vocal_windows,
     parse_vocal_probabilities,
 )
-from music_assistant.helpers.audio import align_audio_to_frame_boundary, strip_silence
+from music_assistant.helpers.audio import (
+    align_audio_to_frame_boundary,
+    arriving_audio_format,
+    strip_silence,
+)
 from music_assistant.models.audio_analysis import AudioAnalysisData
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.controllers.streams.controller import StreamsController
 
 # marks the end of the mix stream on the pump queue (a chunk is always bytes)
@@ -59,6 +70,9 @@ class SmartFadesMixer:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
 
+        A smart crossfade that can not be planned becomes an ending fade, and a standard
+        crossfade when that can not be built either.
+
         For the standard crossfade path (explicit mode or smart-crossfade fallback)
         the trailing silence in ``fade_out_data`` is measured so that ``timing_info``
         reflects the audio that will actually be rendered.  The trim itself is deferred
@@ -83,7 +97,7 @@ class SmartFadesMixer:
                 voice_over.timing_info.crossfade_duration,
             )
             return voice_over
-        # degradation chain: smart-crossfade → standard; richer modes prepend their builder
+        # degradation chain: smart-crossfade → ending → standard; richer modes prepend their builder
         smart_fade: SmartFade | None = None
         fade_out_analysis: AudioAnalysisData | None = None
         if mode == CrossfadeMode.SMART_CROSSFADE:
@@ -94,6 +108,15 @@ class SmartFadesMixer:
                 fade_in_bytes_len=fade_in_bytes_len,
                 pcm_format=pcm_format,
             )
+            if smart_fade is None:
+                smart_fade = await self._build_ending_fade(
+                    fade_in_streamdetails=fade_in_streamdetails,
+                    fade_out_streamdetails=fade_out_streamdetails,
+                    fade_out_data=fade_out_data,
+                    fade_in_bytes_len=fade_in_bytes_len,
+                    pcm_format=pcm_format,
+                    fade_out_analysis=fade_out_analysis,
+                )
         if smart_fade is None:
             smart_fade = await self._build_standard_crossfade(
                 fade_out_data=fade_out_data,
@@ -255,14 +278,92 @@ class SmartFadesMixer:
             )
             smart_fade.build(fade_out_bytes_len, fade_in_bytes_len, pcm_format)
         except SmartFadeNotApplicable as e:
-            self.logger.debug("Smart crossfade not applicable: %s - using standard crossfade", e)
+            self.logger.debug("Smart crossfade not applicable: %s", e)
             return None, fade_out_analysis
-        except Exception as e:  # noqa: BLE001 - falls back to a standard crossfade
-            self.logger.warning(
-                "Smart crossfade build failed: %s, falling back to standard crossfade", e
-            )
+        except Exception as e:  # noqa: BLE001 - falls back to an ending fade
+            self.logger.warning("Smart crossfade build failed: %s", e)
             return None, fade_out_analysis
         return smart_fade, fade_out_analysis
+
+    async def _build_ending_fade(
+        self,
+        fade_in_streamdetails: StreamDetails,
+        fade_out_streamdetails: StreamDetails,
+        fade_out_data: bytes,
+        fade_in_bytes_len: int,
+        pcm_format: AudioFormat,
+        fade_out_analysis: AudioAnalysisData | None,
+    ) -> EndingFade | None:
+        """Attempt to build an EndingFade, return ``None`` when the tail has no usable ending."""
+        try:
+            retained_vocal = self._get_vocal_retention_bytes(
+                fade_out_analysis, len(fade_out_data), pcm_format
+            )
+            # the padding holds the decay of the last word, which can play under the next track
+            vocal_end = retained_vocal / pcm_format.pcm_sample_size - VOCAL_RIGHT_PADDING
+            start, end = await asyncio.to_thread(
+                find_ending,
+                fade_out_data,
+                pcm_format,
+                self._get_played_loudness(fade_out_streamdetails, pcm_format),
+                vocal_end,
+            )
+            lead_in = await self._get_lead_in(fade_in_streamdetails)
+            ending_fade = EndingFade(
+                logger=self.logger,
+                start=start,
+                end=end,
+                # what is skipped has to be made up for by the outgoing track: a source that
+                # only just keeps up with playback has nothing else to hand out meanwhile
+                lead_in=min(lead_in, start),
+            )
+            ending_fade.build(len(fade_out_data), fade_in_bytes_len, pcm_format)
+        except SmartFadeNotApplicable as e:
+            self.logger.debug("Ending fade not applicable: %s", e)
+            return None
+        except Exception as e:  # noqa: BLE001 - falls back to a standard crossfade
+            self.logger.warning("Ending fade build failed: %s", e)
+            return None
+        self.logger.debug(
+            "Built ending fade: tail=%.2fs start=%.2fs end=%.2fs vocal_end=%.2fs lead_in=%.2fs",
+            len(fade_out_data) / pcm_format.pcm_sample_size,
+            start,
+            end,
+            vocal_end,
+            ending_fade.lead_in,
+        )
+        return ending_fade
+
+    def _get_played_loudness(
+        self, streamdetails: StreamDetails, pcm_format: AudioFormat
+    ) -> float | None:
+        """Return the loudness in LUFS a track plays at near its end, if it is known."""
+        # the loudness can be that of another mix than the one that plays
+        if max(arriving_audio_format(streamdetails).channels, pcm_format.channels) > 2:
+            return None
+        loudness = streamdetails.loudness
+        if loudness is None:
+            running = self.streams.audio_analysis.get_running_loudness(streamdetails)
+            if running is None:
+                return None
+            loudness = running[0]
+        if item_gain := self.streams.audio.item_gains.get(streamdetails):
+            return loudness + item_gain.gain_at(streamdetails.duration or math.inf)
+        return loudness + (streamdetails.volume_normalization_gain_correct or 0.0)
+
+    async def _get_lead_in(self, streamdetails: StreamDetails) -> float:
+        """Return the seconds of silence a track starts with, in the audio that is there already."""
+        audio_buffer = cast("AudioBuffer | None", streamdetails.buffer)
+        if audio_buffer is None or streamdetails.seek_position:
+            return 0.0
+        lead_in = 0.0
+        for chunk_number in range(audio_buffer.seconds_available):
+            chunk = await audio_buffer.read_chunk_for_analysis(chunk_number)
+            silence = await asyncio.to_thread(leading_silence, chunk, audio_buffer.pcm_format)
+            lead_in += silence
+            if silence < len(chunk) / audio_buffer.pcm_format.pcm_sample_size:
+                break
+        return lead_in
 
     async def _load_analyses(
         self,

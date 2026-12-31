@@ -3781,8 +3781,8 @@ class StreamsAudio:
                             # A standard fade blends its overlap and passes everything after it
                             # through untouched, so only the overlap has to be in hand before
                             # the transition can start. Holding back the rest buys nothing and
-                            # keeps the player waiting - a smart fade does need its full window,
-                            # which is only chosen when the analysis it needs is already there.
+                            # keeps the player waiting - the other fades take their full window,
+                            # which streams through them as it arrives.
                             incoming_crossfade_size = min(
                                 incoming_crossfade_size,
                                 frame_aligned_pcm_size(
