@@ -207,6 +207,24 @@ async def test_a_failed_start_raises_the_audio_error_itself(failing: int) -> Non
     """A start that gives up raises what the provider said about the item it gave up on."""
     ctrl, queue_data, _fill = _controller_with_dead_head(dead=failing, pre_marked=False)
     queue_data.queue.is_dynamic = False
+    errors = [AudioError(f"reason {i}") for i in range(failing)]
+    load_mock = cast("AsyncMock", ctrl._load_item)
+    load_mock.side_effect = errors
+    attempts = min(failing, _MAX_LOAD_ATTEMPTS)
+
+    with pytest.raises(AudioError) as exc:
+        await ctrl.play_index(QUEUE_ID, 0)
+
+    assert exc.value is errors[attempts - 1]
+    assert load_mock.await_count == attempts
+    cast("AsyncMock", ctrl.stop).assert_awaited_once_with(QUEUE_ID)
+
+
+async def test_items_skipped_after_a_failed_track_do_not_hide_its_error() -> None:
+    """A track's own error is raised when only items already marked unavailable follow it."""
+    ctrl, queue_data, _fill = _controller_with_dead_head(dead=3, pre_marked=True)
+    queue_data.queue.is_dynamic = False
+    queue_data.items[0].available = True
     cast("AsyncMock", ctrl._load_item).side_effect = AudioError(
         "No streaming access",
         translation_key="subscription_required",
@@ -218,7 +236,12 @@ async def test_a_failed_start_raises_the_audio_error_itself(failing: int) -> Non
 
     assert exc.value.translation_key == "subscription_required"
     assert exc.value.translation_owner == "provider.test"
-    cast("AsyncMock", ctrl.stop).assert_awaited_once_with(QUEUE_ID)
+    skipped = [
+        str(call.args[2])
+        for call in ctrl.logger.warning.call_args_list  # type: ignore[attr-defined]
+        if call.args and call.args[0] == "Skipping unplayable item %s: %s"
+    ]
+    assert skipped == ["No streaming access", "marked unavailable"]
 
 
 async def test_skipping_a_known_dead_item_is_logged() -> None:

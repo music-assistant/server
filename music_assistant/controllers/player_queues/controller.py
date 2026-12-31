@@ -3984,13 +3984,13 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
-        err: MediaNotFoundError | AudioError | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
         msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
                 break
-            err = None
+            err: MediaNotFoundError | AudioError | None = None
             if queue_item.available:
                 try:
                     await self._load_item(
@@ -4032,7 +4032,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -4048,7 +4048,7 @@ class PlayerQueuesController(
                 attempts = 0
             if next_index is None:
                 msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error("%s", err if isinstance(err, AudioError) else msg)
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
                 break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
@@ -4062,9 +4062,9 @@ class PlayerQueuesController(
             await self._end_failed_start(queue_data)
             # Surface an AudioError itself, with its own (actionable) message;
             # MediaNotFoundError gets the generic wording.
-            if isinstance(err, AudioError):
-                raise err
-            raise MediaNotFoundError(msg) from err
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(
