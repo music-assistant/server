@@ -7,6 +7,7 @@ import json
 import struct
 import sys
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -31,6 +32,7 @@ from music_assistant.controllers.streams.visualizer.relay import (
     ViewerQueue,
     wire_message,
 )
+from music_assistant.controllers.webserver.controller import WebserverController
 from music_assistant.controllers.webserver.helpers import auth_middleware, ws_handshake
 
 if TYPE_CHECKING:
@@ -54,6 +56,9 @@ def _relay(players: list[Mock], queues: dict[str, Mock] | None = None) -> Visual
     mass.player_queues.get_active_queue = Mock(side_effect=(queues or {}).get)
     mass.webserver.clients = set()
     mass.webserver.auth.authenticate_with_token = AsyncMock(return_value=UNRESTRICTED)
+    mass.webserver.auth.get_token_id_from_token = AsyncMock(side_effect="id of {}".format)
+    mass.webserver._route_connections = set()
+    mass.webserver.route_connection = partial(WebserverController.route_connection, mass.webserver)
     return VisualizerRelay(mass, Mock(), Mock(spec=VisualizerSource))
 
 
@@ -212,6 +217,25 @@ async def test_a_viewer_through_ingress_starts_without_an_auth_message() -> None
         async with _connection(relay, f"{RELAY_ROUTE}?player=player1") as ws:
             assert (await ws.receive_json(timeout=5))["type"] == "stream/start"
             assert _watched(relay)[0] == "player1"
+            [connection] = relay.mass.webserver._route_connections
+            assert (connection.user, connection.token_id) == (UNRESTRICTED, None)
+
+
+async def test_the_webserver_can_end_a_viewer_whose_access_changes() -> None:
+    """It knows the user and the token of a viewer for as long as that is connected."""
+    relay = _relay([_player("player1")])
+    connections = relay.mass.webserver._route_connections
+    async with _viewer(relay, player="player1") as ws:
+        await _started(ws)
+        [connection] = connections
+        assert (connection.user, connection.token_id) == (UNRESTRICTED, "id of t")
+        closing = asyncio.create_task(connection.ws.close())
+        assert [msg async for msg in ws] == []
+        # not the code of a refusal, so that the viewer signs in again
+        assert ws.close_code == 1000
+        await closing
+    assert not connections
+    cast("Mock", relay._source.subscribe).return_value.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

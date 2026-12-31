@@ -217,6 +217,10 @@ Manages individual WebSocket connections:
 - Ingress connections are signed in from the HA headers, others send an `auth` message with
   their token first, and the user needs the scope the route asks for
 - Reads the first messages with a timeout, and closes a rejected connection with the reason
+- A route that checks the access of its user only at the sign-in holds
+  `WebserverController.route_connection()` while the client is connected. That closes the
+  connection when the token is revoked, the user is disabled or gets another role, or the players
+  the user may use change. The visualizer does
 
 ## Authentication System
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from music_assistant_models.auth import User, UserRole
 
 from music_assistant.controllers.webserver.controller import WebserverController
@@ -13,7 +15,7 @@ from music_assistant.controllers.webserver.controller import WebserverController
 from .conftest import _create_ws_client
 
 if TYPE_CHECKING:
-    from aiohttp import ClientWebSocketResponse
+    from aiohttp import ClientWebSocketResponse, web
 
 _USER = User(user_id="user_1", username="listener", role=UserRole.USER)
 _OTHER_USER = User(user_id="user_2", username="other", role=UserRole.USER)
@@ -144,6 +146,55 @@ async def test_only_the_forwarded_sendspin_connection_of_the_revoked_token_is_cl
     assert not ingress.closed
 
 
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (lambda webserver: webserver.disconnect_websockets_for_token("token-a"), {"phone"}),
+        (
+            lambda webserver: webserver.disconnect_websockets_for_user("user_1"),
+            {"phone", "laptop", "ingress"},
+        ),
+        (
+            lambda webserver: webserver.update_active_user(_user_1(["bedroom"])),
+            {"phone", "laptop", "ingress"},
+        ),
+        (
+            lambda webserver: webserver.update_active_user(_user_1(["bedroom", "kitchen"], "New")),
+            set(),
+        ),
+    ],
+    ids=["token revoked", "user disconnected", "other players", "only another name"],
+)
+async def test_a_route_connection_ends_with_the_access_it_had(
+    webserver: WebserverController,
+    change: Callable[[WebserverController], None],
+    expected: set[str],
+) -> None:
+    """
+    Test which connections to a route outside the API are closed when access changes.
+
+    :param webserver: WebserverController instance.
+    :param change: What happens to the access.
+    :param expected: The connections that are to be closed.
+    """
+    connections = {name: _route_ws() for name in ("phone", "laptop", "ingress", "stranger")}
+    with (
+        webserver.route_connection(
+            connections["phone"], _user_1(["kitchen", "bedroom"]), "token-a"
+        ),
+        webserver.route_connection(
+            connections["laptop"], _user_1(["kitchen", "bedroom"]), "token-b"
+        ),
+        webserver.route_connection(connections["ingress"], _user_1(["kitchen", "bedroom"])),
+        webserver.route_connection(connections["stranger"], _OTHER_USER, "token-c"),
+    ):
+        change(webserver)
+        await asyncio.sleep(0)
+
+    assert {name for name, ws in connections.items() if ws.closed} == expected
+    assert not webserver._route_connections
+
+
 def test_forwarded_connection_without_an_api_connection_check_binds_nothing(
     webserver: WebserverController,
 ) -> None:
@@ -159,6 +210,24 @@ def test_forwarded_connection_without_an_api_connection_check_binds_nothing(
         webserver.bind_own_sendspin_player(session)
 
     assert session._sendspin_player_id is None
+
+
+def _user_1(player_filter: list[str], display_name: str | None = None) -> User:
+    """Return the user the closed connections belong to, limited to the given players."""
+    return User(
+        user_id="user_1",
+        username="listener",
+        role=UserRole.USER,
+        display_name=display_name,
+        player_filter=player_filter,
+    )
+
+
+def _route_ws() -> web.WebSocketResponse:
+    """Build an open connection of a client to a route outside the API."""
+    ws = MagicMock(closed=False)
+    ws.close = AsyncMock(side_effect=lambda: setattr(ws, "closed", True))
+    return cast("web.WebSocketResponse", ws)
 
 
 def _forwarded_ws(port: int) -> ClientWebSocketResponse:

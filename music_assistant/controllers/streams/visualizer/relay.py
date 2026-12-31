@@ -12,7 +12,7 @@ import asyncio
 import struct
 from collections import deque
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
 from aiohttp import WSMsgType, web
 from music_assistant_models.auth import Scope
@@ -69,6 +69,16 @@ def wire_message(message: VisualizerMessage) -> bytes | str:
         payload = {"sample_rate": message.sample_rate}
         return dumps({"type": "stream/clear", "payload": payload}).decode()
     return '{"type": "stream/end"}'
+
+
+class Viewer(NamedTuple):
+    """Who watches, and what."""
+
+    user: User
+    # the token the user signed in with, if any
+    token_id: str | None
+    player_id: str
+    types: list[VisualizerType]
 
 
 class ViewerQueue:
@@ -154,17 +164,16 @@ class VisualizerRelay:
         await ws.prepare(request)
         self._sessions.add(ws)
         try:
-            if (wanted := await self._sign_in(request, ws)) is not None:
-                await self._serve_session(ws, *wanted)
+            if (viewer := await self._sign_in(request, ws)) is not None:
+                with self.mass.webserver.route_connection(ws, viewer.user, viewer.token_id):
+                    await self._serve_session(ws, viewer.player_id, viewer.types)
         finally:
             self._sessions.discard(ws)
             if not ws.closed:
                 await ws.close()
         return ws
 
-    async def _sign_in(
-        self, request: web.Request, ws: web.WebSocketResponse
-    ) -> tuple[str, list[VisualizerType]] | None:
+    async def _sign_in(self, request: web.Request, ws: web.WebSocketResponse) -> Viewer | None:
         """
         Sign a viewer in and find out what it wants to watch.
 
@@ -173,7 +182,7 @@ class VisualizerRelay:
 
         :param request: The incoming HTTP request.
         :param ws: The prepared WebSocket response.
-        :return: The player to watch and the types to send, None when the viewer was refused.
+        :return: The viewer, None when it was refused.
         """
         signed_in = await self._handshake.sign_in(
             request, ws, Scope.PLAYERS_READ, "Not allowed to see players"
@@ -198,12 +207,20 @@ class VisualizerRelay:
             await ws.send_str('{"type": "error", "message": "no such player"}')
             return None
         self.logger.debug("Viewer session: query=%r -> target %s", player_id, target.name)
-        return target.player_id, [
-            kind
-            for kind in VisualizerType
-            if kind in (types or DEFAULT_TYPES)
-            and (kind not in FEATURE_TYPES or features_available())
-        ]
+        token = auth.get("token")
+        return Viewer(
+            user=user,
+            token_id=await self.mass.webserver.auth.get_token_id_from_token(str(token))
+            if token
+            else None,
+            player_id=target.player_id,
+            types=[
+                kind
+                for kind in VisualizerType
+                if kind in (types or DEFAULT_TYPES)
+                and (kind not in FEATURE_TYPES or features_available())
+            ],
+        )
 
     async def _serve_session(
         self, ws: web.WebSocketResponse, player_id: str, types: list[VisualizerType]

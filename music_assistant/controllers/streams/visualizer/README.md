@@ -59,7 +59,7 @@ A server has it from `API_SCHEMA_VERSION` 150 on. A client that is not bundled w
 
 The first message is `{"type": "auth", "token": "..."}`, answered with `{"type": "auth_ok"}`. A connection through Home Assistant Ingress is signed in already: it sends no auth message and gets no `auth_ok`. A client that is refused is closed with code 4001 and the reason.
 
-A user needs the scope `players.read`, and can watch the players they may use. Any other player is answered like one that does not exist.
+A user needs the scope `players.read`, and can watch the players they may use. Any other player is answered like one that does not exist. The server closes the connection when that access changes. A client connects again, and signs in with the access the user has by then.
 
 What to watch is on the URL (`?player=<player id>&types=waveform,beat`) or in the auth message (`"player": "<player id>"`, `"types": ["waveform", "beat"]`). The URL wins. Both are optional:
 
