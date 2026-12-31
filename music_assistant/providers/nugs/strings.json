@@ -19,6 +19,9 @@
       "description": "Enter the username and password you sign in with at [nugs.net](https://www.nugs.net). You need a paid subscription."
     }
   },
+  "errors": {
+    "subscription_required": "This account doesn't have streaming access. Check your subscription at nugs.net."
+  },
   "media": {
     "recommendations": {
       "nugs_popular_shows": { "name": "Most Popular" },
