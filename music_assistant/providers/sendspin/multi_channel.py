@@ -67,7 +67,7 @@ from .constants import (
     DEFAULT_SENDSPIN_STATIC_DELAY,
     MULTI_CHANNEL_ID_PREFIX,
 )
-from .player import SendspinPlayer
+from .player import CONF_ENTRY_SMOOTH_TRANSITIONS, SendspinPlayer
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -397,6 +397,16 @@ def takes_channels(client: SendspinClient, count: int) -> bool:
     :param count: The channel count.
     """
     return any(fmt.channels == count for fmt in _supported_formats(client))
+
+
+def playable_channel_counts(client: SendspinClient) -> list[int]:
+    """
+    Return how many channels of a set a client can play together, each count in ascending order.
+
+    :param client: The client.
+    """
+    # one channel needs no format of its own: a wider stream then carries it
+    return sorted({1, *(fmt.channels for fmt in _supported_formats(client))})
 
 
 def stored_speakers(values: Mapping[str, Any]) -> list[SetSpeaker]:
@@ -910,6 +920,7 @@ class SendspinMultiChannelPlayer(SendspinPlayer):
             )
         if self._has_subwoofer():
             entries.extend(self._crossover_entries())
+        entries.append(CONF_ENTRY_SMOOTH_TRANSITIONS)
         for speaker in self._speakers:
             number = speaker.number
             entries.extend(

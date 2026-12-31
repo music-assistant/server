@@ -557,7 +557,7 @@ async def test_a_role_change_closes_the_sessions_of_the_user(
 ) -> None:
     """A user reconnects after its role changed, so its sessions hold the new scopes."""
     admin = await _sign_in_admin(auth_manager)
-    member = await auth_manager.create_user(username="member", role=UserRole.USER)
+    member = await auth_manager.create_user_with_api("member", "password123")
 
     with patch.object(auth_manager.webserver, "disconnect_websockets_for_user") as disconnect:
         assert await auth_manager.update_user_role(member.user_id, UserRole.USER, admin)

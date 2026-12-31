@@ -7,7 +7,6 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, ip_address
@@ -79,7 +78,6 @@ from music_assistant.constants import (
     CONF_PLAYER_PROTOCOLS,
     CONF_PROVIDERS,
     CONF_UNDERLYING_PLAYER_ID,
-    CONF_ZEROCONF_INTERFACES,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -160,6 +158,7 @@ from music_assistant.providers.sendspin.multi_channel import (
     group_store,
     layout_of,
     new_group_id,
+    playable_channel_counts,
     read_reported_set,
     report_agrees,
     reported_group,
@@ -197,6 +196,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.webserver.auth import AuthenticationManager
+    from music_assistant.helpers.live_timing import LiveTiming
     from music_assistant.models.player import Player
     from music_assistant.providers.hass import HomeAssistantProvider
     from music_assistant.providers.sendspin.announce import GroupAnnouncement
@@ -1393,6 +1393,14 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             if self._multi_channel_refusal(protocol.protocol_id) is None
         ]
 
+    def get_multi_channel_candidate_channel_counts(self, protocol_id: str) -> list[int]:
+        """
+        Return how many channels a speaker can play together, each count in ascending order.
+
+        :param protocol_id: The client id of a speaker that can go up in a multi-channel player.
+        """
+        return playable_channel_counts(self._get_multi_channel_speaker(protocol_id).api)
+
     async def get_client_session_format(
         self, client_id: str, start_streamdetails: StreamDetails
     ) -> tuple[SendspinAudioFormat, AudioCodec] | None:
@@ -1762,14 +1770,9 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
         zeroconf_interfaces: list[str] | None = None
         # a specific bind IP keeps the Sendspin mDNS on that address
         if self.mass.streams.bind_ip in WILDCARD_BIND_IPS:
-            use_all_interfaces = (
-                self.mass.config.get_raw_core_config_value(
-                    "discovery", CONF_ZEROCONF_INTERFACES, "default"
-                )
-                == "all"
-            )
             # looked up on each load, so a reload picks up the current addresses
-            interfaces = get_zeroconf_args(use_all_interfaces)["interfaces"]
+            zc_args = await asyncio.to_thread(get_zeroconf_args, self.mass.streams.use_all_networks)
+            interfaces = zc_args["interfaces"]
             if isinstance(interfaces, list):
                 # the Sendspin server runs its mDNS on IPv4 only
                 zeroconf_interfaces = [
@@ -1885,18 +1888,27 @@ class SendspinProvider(AudioSourceMixin, PlayerProvider):
             return
         await self.sources.on_source_unselected(source_id, owner_player_id, stream_session_id)
 
-    async def get_audio_stream(
+    def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
         """Return the PCM of a Sendspin line-in or the calibration track; neither can seek."""
-        source = (
-            self.calibration.get_audio_stream()
-            if streamdetails.item_id == CALIBRATION_SOURCE_ID
-            else self.sources.get_audio_stream(streamdetails)
-        )
-        async with aclosing(source) as stream:
-            async for chunk in stream:
-                yield chunk
+        if streamdetails.item_id == CALIBRATION_SOURCE_ID:
+            return self.calibration.get_audio_stream()
+        return self.sources.get_audio_stream(streamdetails)
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """Return the play times of a Sendspin line-in; the calibration track has none."""
+        return self.sources.get_timing(streamdetails.item_id)
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """Account for silence the server inserts while a line-in sends nothing."""
+        self.sources.on_silence(stream, position, frames)
 
     def _static_delay_player(self, protocol_id: str) -> SendspinPlayer:
         """

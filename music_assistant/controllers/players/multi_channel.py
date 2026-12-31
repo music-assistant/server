@@ -134,18 +134,29 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         :param provider: The provider (id) whose speakers to combine.
         :return: The player ids, of the players the current user may use.
         """
+        return list(self._get_multi_channel_candidates(self._get_multi_channel_provider(provider)))
+
+    @api_command(
+        "players/multi_channel_candidate_channel_counts", required_scope=Scope.PLAYERS_READ
+    )
+    def multi_channel_candidate_channel_counts(self, provider: str) -> dict[str, list[int]]:
+        """
+        Return how many channels the speaker of each candidate can play together.
+
+        A speaker that can play 1, 2 and 6 channels together can not play 3, 4 or 5. Which
+        channels go together also depends on the layout of the multi-channel player.
+
+        :param provider: The provider (id) whose speakers to combine.
+        :return: The channel counts in ascending order, by the player ids that
+            `players/multi_channel_candidates` returns.
+        """
         provider_instance = self._get_multi_channel_provider(provider)
-        current_user = get_current_user()
-        player_ids: list[str] = []
-        for protocol_id in provider_instance.get_multi_channel_candidates():
-            player = self.get_player_by_protocol(protocol_id)
-            if (
-                player is not None
-                and player.player_id not in player_ids
-                and has_player_access(current_user, player.player_id, player)
-            ):
-                player_ids.append(player.player_id)
-        return player_ids
+        return {
+            player_id: provider_instance.get_multi_channel_candidate_channel_counts(protocol_id)
+            for player_id, protocol_id in self._get_multi_channel_candidates(
+                provider_instance
+            ).items()
+        }
 
     @api_command("players/multi_channel_layouts", required_scope=Scope.PLAYERS_READ)
     def multi_channel_layouts(self, provider: str) -> dict[str, list[SpeakerChannel]]:
@@ -157,6 +168,25 @@ class MultiChannelCommandsMixin(_PlayerControllerBase):
         """
         layouts = self._get_multi_channel_provider(provider).get_multi_channel_layouts()
         return {layout.value: list(channels) for layout, channels in layouts.items()}
+
+    def _get_multi_channel_candidates(self, provider: PlayerProvider) -> dict[str, str]:
+        """
+        Return the players the current user may use whose speaker can go up in a new player.
+
+        :param provider: The provider that combines speakers.
+        :return: The id of the protocol of each speaker, by the player id.
+        """
+        current_user = get_current_user()
+        candidates: dict[str, str] = {}
+        for protocol_id in provider.get_multi_channel_candidates():
+            player = self.get_player_by_protocol(protocol_id)
+            if (
+                player is not None
+                and player.player_id not in candidates
+                and has_player_access(current_user, player.player_id, player)
+            ):
+                candidates[player.player_id] = protocol_id
+        return candidates
 
     def _get_multi_channel_player(self, player_id: str) -> tuple[PlayerProvider, str]:
         """

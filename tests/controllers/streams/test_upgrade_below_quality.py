@@ -127,6 +127,7 @@ def _mass(
                 for provider in providers
             },
         )
+    mass.streams.audio.queue_channel_count.return_value = 2
     mass.streams.get_config_value.side_effect = lambda key, *_args, **_kwargs: (
         upgrade if key == CONF_UPGRADE_BELOW_QUALITY else -17
     )

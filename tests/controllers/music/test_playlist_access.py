@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from uuid import uuid4
 
 import pytest
@@ -31,6 +31,7 @@ from music_assistant_models.media_items import (
     MediaItemImage,
     Playlist,
     ProviderMapping,
+    Track,
     UniqueList,
 )
 
@@ -40,6 +41,7 @@ from music_assistant.constants import (
     DB_TABLE_PLAYLISTS,
     HOMEASSISTANT_SYSTEM_USER,
 )
+from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_SEARCH_RESULTS
 from music_assistant.controllers.tasks.context import (
     ACTIVE_TASK_CONTEXT,
@@ -51,7 +53,7 @@ from music_assistant.providers.builtin import BuiltinProvider
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from music_assistant.controllers.music.media.playlists import PlaylistController
     from music_assistant.mass import MusicAssistant
@@ -694,7 +696,7 @@ async def test_editing_the_items_needs_the_owner_unless_collaborative(
     ):
         if allowed:
             await playlists.add_playlist_tracks(added.item_id, ["library://track/1"])
-            await playlists.remove_playlist_tracks(added.item_id, (1,))
+            await playlists.remove_playlist_tracks(added.item_id, (1,), ["library://track/1"])
             assert run_task.call_count == 2
         else:
             with pytest.raises(expected_error):
@@ -1105,12 +1107,15 @@ async def test_collaborator_edit_completes_its_bookkeeping(
     provider.supported_features = {ProviderFeature.PLAYLIST_TRACKS_EDIT}
     provider.remove_playlist_tracks = AsyncMock()
     provider.forget_playlist_tracks = AsyncMock()
+    listing = MagicMock()
+    listing.__aiter__.return_value = [MagicMock(position=1, uri="a")]
 
     with (
         patch.object(music_mass_module, "get_provider", return_value=provider),
         patch("music_assistant.controllers.music.media.playlists.MusicProvider", MagicMock),
+        patch.object(playlists, "iter_tracks", return_value=listing),
     ):
-        await playlists._handle_remove_playlist_tracks(added.item_id, (1,), MEMBER.user_id)
+        await playlists._handle_remove_playlist_tracks(added.item_id, {(1, "a")}, MEMBER.user_id)
 
     provider.remove_playlist_tracks.assert_awaited_once()
     assert (await playlists.get_library_item(added.item_id)).metadata.last_refresh is None
@@ -1228,3 +1233,624 @@ async def test_owner_renames_its_plugin_playlist(
         await playlists.update_playlist(added.item_id, update, overwrite=True)
 
     assert (await playlists.get_library_item(added.item_id)).name == "Plugin after"
+
+
+SHARED_SERVICE = "spotify--owner"
+HOME_SERVICE = "qobuz--home"
+# who may change the playlists on the account of OWNER, shared with all, and on the one of the home
+SOURCE_WRITE_CASES = [
+    pytest.param(SHARED_SERVICE, OWNER, True, id="owner"),
+    pytest.param(SHARED_SERVICE, MEMBER, False, id="another-user"),
+    pytest.param(SHARED_SERVICE, ADMIN, False, id="admin"),
+    pytest.param(SHARED_SERVICE, None, True, id="internal-caller"),
+    pytest.param(HOME_SERVICE, MEMBER, True, id="source-without-owner"),
+]
+
+
+def _service_provider(instance_id: str) -> MagicMock:
+    """Return a mocked streaming service that can create and edit playlists."""
+    provider = MagicMock(spec=MusicProvider)
+    provider.instance_id = provider.name = instance_id
+    provider.domain = instance_id.split("--", maxsplit=1)[0]
+    provider.type, provider.available = ProviderType.MUSIC, True
+    provider.is_streaming_provider = True
+    provider.supported_features = {
+        ProviderFeature.PLAYLIST_CREATE_TRACKS,
+        ProviderFeature.PLAYLIST_TRACKS_EDIT,
+        ProviderFeature.PLAYLIST_TRACKS_MOVE,
+    }
+    provider.supported_media_types = {MediaType.TRACK}
+    provider.get_playlist_tracks = AsyncMock(return_value=[])
+    provider.create_playlist = AsyncMock(
+        side_effect=lambda name, **_: _playlist(name, provider_domain=instance_id)
+    )
+    provider.add_playlist_tracks = AsyncMock(return_value=None)
+    provider.remove_playlist_tracks = AsyncMock()
+    provider.move_playlist_track = AsyncMock()
+    provider.move_playlist_tracks = AsyncMock()
+    return provider
+
+
+@pytest.fixture
+def services(
+    music_mass_module: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, MagicMock]]:
+    """Serve an account of OWNER that is shared with all, and one without an owner."""
+    providers = {
+        instance_id: _service_provider(instance_id)
+        for instance_id in (SHARED_SERVICE, HOME_SERVICE, "builtin")
+    }
+    monkeypatch.setattr(
+        music_mass_module, "get_provider", lambda requested, *_args, **_: providers.get(requested)
+    )
+    monkeypatch.setattr(
+        MusicController, "providers", PropertyMock(return_value=list(providers.values()))
+    )
+    monkeypatch.setattr(music_mass_module.metadata, "update_metadata", AsyncMock())
+    sources = {
+        SHARED_SERVICE: ProviderAccess(owner=OWNER.user_id, sharing=ProviderSharing.EVERYONE),
+        HOME_SERVICE: None,
+        "builtin": None,
+        # hidden from all others, so the sources of every user in these tests are narrowed
+        "tidal--guest": ProviderAccess(owner=GUEST.user_id, sharing=ProviderSharing.PRIVATE),
+    }
+    set_music_source_access(music_mass_module, sources)
+    yield providers
+    for instance_id in sources:
+        music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+
+
+@pytest.mark.parametrize(("instance_id", "user", "allowed"), SOURCE_WRITE_CASES)
+@pytest.mark.parametrize(
+    "command",
+    [
+        "add_playlist_tracks",
+        "add_playlist_items",
+        "remove_playlist_tracks",
+        "move_playlist_track",
+        "move_playlist_tracks",
+    ],
+)
+async def test_only_the_owner_of_the_source_edits_a_playlist_on_it(
+    playlists: PlaylistController,
+    music_mass_module: MusicAssistant,
+    services: dict[str, MagicMock],
+    command: str,
+    instance_id: str,
+    user: User | None,
+    allowed: bool,
+) -> None:
+    """Whoever may merely see a music source is refused every change to the items on it."""
+    added = await _add(playlists, _playlist("On a service", provider_domain=instance_id))
+    args: tuple[Any, ...] = {
+        "add_playlist_tracks": (["library://track/1"],),
+        "add_playlist_items": ([],),
+        "remove_playlist_tracks": ((1,), ["library://track/1"]),
+        "move_playlist_track": (2, 1),
+        "move_playlist_tracks": ([2, 3], 1),
+    }[command]
+    provider = services[instance_id]
+
+    with (
+        _as_user(user),
+        patch.object(music_mass_module.tasks, "run_background_task") as run_task,
+    ):
+        if allowed:
+            await getattr(playlists, command)(added.item_id, *args)
+        else:
+            with pytest.raises(InsufficientPermissions) as err:
+                await getattr(playlists, command)(added.item_id, *args)
+            assert err.value.translation_key == "source_playlists_owner_only"
+
+    moves = provider.move_playlist_track.await_count + provider.move_playlist_tracks.await_count
+    assert run_task.call_count + moves == (1 if allowed else 0)
+
+
+@pytest.mark.parametrize(("instance_id", "user", "allowed"), SOURCE_WRITE_CASES)
+async def test_a_queued_edit_needs_the_owner_of_the_source(
+    playlists: PlaylistController,
+    services: dict[str, MagicMock],
+    instance_id: str,
+    user: User | None,
+    allowed: bool,
+) -> None:
+    """The user a queued change runs as is checked again, as the source may have changed owner."""
+    added = await _add(playlists, _playlist("Queued", provider_domain=instance_id))
+    user_id = user.user_id if user else None
+    removal = {(1, "library://track/1")}
+
+    if allowed:
+        await playlists._handle_add_playlist_tracks(added.item_id, [], user_id)
+        await playlists._handle_remove_playlist_tracks(added.item_id, removal, user_id)
+        services[instance_id].get_playlist_tracks.assert_awaited()
+        return
+    for edit in (
+        playlists._handle_add_playlist_tracks(added.item_id, [], user_id),
+        playlists._handle_remove_playlist_tracks(added.item_id, removal, user_id),
+    ):
+        with pytest.raises(InsufficientPermissions) as err:
+            await edit
+        assert err.value.translation_key == "source_playlists_owner_only"
+    services[instance_id].get_playlist_tracks.assert_not_awaited()
+
+
+# accounts on one media server, in the order in which a read picks them
+ACCOUNT_OF_OWNER = "opensubsonic--1-owner"
+ACCOUNT_OF_HOME = "opensubsonic--2-home"
+ACCOUNT_OF_MEMBER = "opensubsonic--3-member"
+
+
+@pytest.fixture
+def accounts(
+    playlists: PlaylistController,  # noqa: ARG001 - replaces the streams controller
+    music_mass_module: MusicAssistant,
+    services: dict[str, MagicMock],
+) -> Iterator[dict[str, MagicMock]]:
+    """Serve accounts of OWNER, MEMBER and the home on one media server, each shared with all."""
+    audio_analysis = music_mass_module.streams.audio_analysis
+    audio_analysis.get_tracks_audio_metadata = AsyncMock(return_value=[None])  # type: ignore[method-assign]
+    owners = {ACCOUNT_OF_OWNER: OWNER, ACCOUNT_OF_MEMBER: MEMBER, ACCOUNT_OF_HOME: None}
+    for instance_id in owners:
+        services[instance_id] = provider = _service_provider(instance_id)
+        provider.is_streaming_provider = False
+        track = Track(item_id="t1", provider=instance_id, name="One", provider_mappings=set())
+        track.position = 1
+        provider.get_playlist_tracks.side_effect = lambda _, page=0, track=track: (
+            [] if page else [track]
+        )
+    set_music_source_access(
+        music_mass_module,
+        {
+            instance_id: ProviderAccess(owner=owner.user_id, sharing=ProviderSharing.EVERYONE)
+            if owner
+            else None
+            for instance_id, owner in owners.items()
+        },
+    )
+    yield {instance_id: services[instance_id] for instance_id in owners}
+    for instance_id in owners:
+        music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+
+
+async def _add_listed_by(
+    playlists: PlaylistController, *instance_ids: str, copied_to: Iterable[str] = ()
+) -> Playlist:
+    """
+    Add one playlist that each of these accounts lists to the library.
+
+    :param copied_to: Accounts that only got a copy of the link, as on a streaming service.
+    """
+    playlist = _playlist("On the media server", provider_domain="opensubsonic")
+    playlist.provider_mappings = {
+        ProviderMapping(
+            item_id=playlist.item_id,
+            provider_domain="opensubsonic",
+            provider_instance=instance_id,
+            in_library=None if instance_id in copied_to else True,
+        )
+        for instance_id in (*instance_ids, *copied_to)
+    }
+    return await _add(playlists, playlist)
+
+
+async def _edit(
+    playlists: PlaylistController, edit: str, playlist_id: str, user: User | None
+) -> None:
+    """Make one change to a playlist with one track, the way its queued task or command does."""
+    user_id = user.user_id if user else None
+    if edit == "add":
+        await playlists._handle_add_playlist_tracks(
+            playlist_id, ["opensubsonic://track/t2"], user_id
+        )
+    elif edit == "remove":
+        # named as listed for the user
+        listed = [item async for item in playlists.iter_tracks(playlist_id, "library")]
+        removal = {(1, str(listed[0].uri))}
+        await playlists._handle_remove_playlist_tracks(playlist_id, removal, user_id)
+    elif edit == "move":
+        await playlists.move_playlist_track(playlist_id, 1, 2)
+    else:
+        await playlists.move_playlist_tracks(playlist_id, [1], 2)
+
+
+def _edited(accounts: dict[str, MagicMock]) -> list[str]:
+    """Return the accounts through which a playlist was changed."""
+    return [
+        instance_id
+        for instance_id, provider in accounts.items()
+        for change in (
+            provider.add_playlist_tracks,
+            provider.remove_playlist_tracks,
+            provider.move_playlist_track,
+            provider.move_playlist_tracks,
+        )
+        for _ in range(change.await_count)
+    ]
+
+
+@pytest.mark.parametrize("edit", ["add", "remove", "move", "move-block"])
+@pytest.mark.parametrize(
+    ("listed_by", "user", "target"),
+    [
+        pytest.param(
+            [ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER], MEMBER, ACCOUNT_OF_MEMBER, id="own-sorts-last"
+        ),
+        pytest.param(
+            [ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER], OWNER, ACCOUNT_OF_OWNER, id="own-sorts-first"
+        ),
+        pytest.param(
+            [ACCOUNT_OF_OWNER, ACCOUNT_OF_HOME], ADMIN, ACCOUNT_OF_HOME, id="source-without-owner"
+        ),
+        pytest.param(
+            [ACCOUNT_OF_HOME, ACCOUNT_OF_MEMBER],
+            MEMBER,
+            ACCOUNT_OF_MEMBER,
+            id="own-sorts-after-source-without-owner",
+        ),
+        pytest.param(
+            [ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER], None, ACCOUNT_OF_OWNER, id="internal-caller"
+        ),
+        pytest.param([ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER], ADMIN, None, id="none-writable"),
+    ],
+)
+async def test_an_edit_goes_through_an_account_the_user_may_change(
+    playlists: PlaylistController,
+    accounts: dict[str, MagicMock],
+    edit: str,
+    listed_by: list[str],
+    user: User | None,
+    target: str | None,
+) -> None:
+    """A playlist that several accounts list is changed through the one of the user."""
+    added = await _add_listed_by(playlists, *listed_by)
+
+    with _as_user(user):
+        if target is None:
+            with pytest.raises(InsufficientPermissions) as err:
+                await _edit(playlists, edit, added.item_id, user)
+            assert err.value.translation_key == "source_playlists_owner_only"
+        else:
+            await _edit(playlists, edit, added.item_id, user)
+
+    assert _edited(accounts) == ([target] if target else [])
+
+
+@pytest.mark.parametrize(
+    ("user", "source"),
+    [
+        pytest.param(MEMBER, ACCOUNT_OF_MEMBER, id="own-account"),
+        pytest.param(OWNER, ACCOUNT_OF_OWNER, id="own-account-sorts-first"),
+        pytest.param(ADMIN, ACCOUNT_OF_OWNER, id="no-own-account"),
+        pytest.param(None, ACCOUNT_OF_OWNER, id="internal-caller"),
+    ],
+)
+async def test_a_playlist_is_listed_from_the_account_an_edit_goes_to(
+    playlists: PlaylistController,
+    accounts: dict[str, MagicMock],
+    user: User | None,
+    source: str,
+) -> None:
+    """The positions a user sees are those of the copy that an edit changes."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER)
+
+    with _as_user(user):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+
+    assert [item.provider for item in listed] == [source]
+    others = [provider for instance_id, provider in accounts.items() if instance_id != source]
+    assert not any(provider.get_playlist_tracks.await_count for provider in others)
+
+
+async def test_a_playlist_is_still_listed_with_the_own_account_down(
+    playlists: PlaylistController, accounts: dict[str, MagicMock]
+) -> None:
+    """Another account that lists the playlist serves it to look at and to play."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER)
+    accounts[ACCOUNT_OF_MEMBER].available = False
+
+    with _as_user(MEMBER):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+
+    assert [item.provider for item in listed] == [ACCOUNT_OF_OWNER]
+
+
+async def test_an_edit_does_not_fall_back_on_the_account_of_another_user(
+    playlists: PlaylistController, accounts: dict[str, MagicMock]
+) -> None:
+    """With the own account down the change fails, also when another account has the playlist."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_OWNER, ACCOUNT_OF_MEMBER)
+    accounts[ACCOUNT_OF_MEMBER].available = False
+
+    with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
+        await _edit(playlists, "add", added.item_id, MEMBER)
+
+    assert _edited(accounts) == []
+
+
+async def test_an_edit_falls_back_on_an_account_without_an_owner(
+    playlists: PlaylistController, accounts: dict[str, MagicMock]
+) -> None:
+    """With the own account down the change goes through an account without an owner."""
+    added = await _add_listed_by(playlists, ACCOUNT_OF_HOME, ACCOUNT_OF_MEMBER)
+    accounts[ACCOUNT_OF_MEMBER].available = False
+
+    with _as_user(MEMBER):
+        await _edit(playlists, "add", added.item_id, MEMBER)
+
+    assert _edited(accounts) == [ACCOUNT_OF_HOME]
+
+
+@pytest.mark.parametrize(
+    ("held_by", "target"),
+    [
+        pytest.param(ACCOUNT_OF_HOME, ACCOUNT_OF_HOME, id="source-without-owner"),
+        pytest.param(ACCOUNT_OF_OWNER, None, id="source-of-another-user"),
+    ],
+)
+async def test_an_account_with_only_a_copied_link_is_passed_over(
+    playlists: PlaylistController,
+    accounts: dict[str, MagicMock],
+    held_by: str,
+    target: str | None,
+) -> None:
+    """The link copied to the user's own account is not the playlist in its library."""
+    added = await _add_listed_by(playlists, held_by, copied_to=[ACCOUNT_OF_MEMBER])
+
+    with _as_user(MEMBER):
+        listed = [item async for item in playlists.iter_tracks(added.item_id, "library")]
+        if target is None:
+            with pytest.raises(InsufficientPermissions) as err:
+                await _edit(playlists, "add", added.item_id, MEMBER)
+            assert err.value.translation_key == "source_playlists_owner_only"
+        else:
+            await _edit(playlists, "add", added.item_id, MEMBER)
+
+    assert [item.provider for item in listed] == [held_by]
+    assert _edited(accounts) == ([target] if target else [])
+
+
+async def test_adding_a_single_track_needs_the_owner_of_the_source(
+    playlists: PlaylistController, services: dict[str, MagicMock]
+) -> None:
+    """Adding one track without a queued task goes by the same rule."""
+    added = await _add(playlists, _playlist("Single", provider_domain=SHARED_SERVICE))
+
+    with _as_user(MEMBER), pytest.raises(InsufficientPermissions) as err:
+        await playlists.add_playlist_track(added.item_id, "library://track/1")
+    assert err.value.translation_key == "source_playlists_owner_only"
+    services[SHARED_SERVICE].get_playlist_tracks.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("services")
+async def test_a_playlist_of_a_hidden_source_does_not_name_its_owner(
+    playlists: PlaylistController,
+) -> None:
+    """An edit on a source the user may not see is a miss, not a refusal about its owner."""
+    added = await _add(playlists, _playlist("Out of sight", provider_domain="tidal--guest"))
+
+    with _as_user(MEMBER), pytest.raises(MediaNotFoundError):
+        await playlists.add_playlist_tracks(added.item_id, ["library://track/1"])
+
+
+async def test_a_plugin_playlist_ignores_the_owners_of_music_sources(
+    playlists: PlaylistController, music_mass_module: MusicAssistant, plugin_provider: str
+) -> None:
+    """A plugin is no music source, so its playlists stay editable next to a hidden source."""
+    hidden = "tidal--guest"
+    set_music_source_access(
+        music_mass_module,
+        {hidden: ProviderAccess(owner=GUEST.user_id, sharing=ProviderSharing.PRIVATE)},
+    )
+    try:
+        added = await _add(
+            playlists,
+            _playlist(
+                "Smart", PlaylistAccess(owner=MEMBER.user_id), provider_domain=plugin_provider
+            ),
+        )
+        with _as_user(MEMBER):
+            playlists.check_edit_allowed(added)
+    finally:
+        music_mass_module.config.remove(f"{CONF_PROVIDERS}/{hidden}")
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "user", "allowed"),
+    [*SOURCE_WRITE_CASES, pytest.param("builtin", MEMBER, True, id="builtin")],
+)
+async def test_only_the_owner_of_the_source_creates_a_playlist_on_it(
+    playlists: PlaylistController,
+    services: dict[str, MagicMock],
+    instance_id: str,
+    user: User | None,
+    allowed: bool,
+) -> None:
+    """A playlist is not created on an account that is only shared with the user."""
+    with _as_user(user):
+        if allowed:
+            await playlists.create_playlist("New", provider_instance_or_domain=instance_id)
+        else:
+            with pytest.raises(InsufficientPermissions) as err:
+                await playlists.create_playlist("New", provider_instance_or_domain=instance_id)
+            assert err.value.translation_key == "source_playlists_owner_only"
+
+    assert services[instance_id].create_playlist.await_count == (1 if allowed else 0)
+
+
+@pytest.mark.parametrize(
+    ("instance_id", "user", "allowed"),
+    [*SOURCE_WRITE_CASES, pytest.param("builtin", MEMBER, True, id="builtin")],
+)
+async def test_only_the_owner_of_the_source_copies_a_playlist_to_it(
+    playlists: PlaylistController,
+    music_mass_module: MusicAssistant,
+    services: dict[str, MagicMock],
+    instance_id: str,
+    user: User | None,
+    allowed: bool,
+) -> None:
+    """Copying to an account that is only shared with the user is refused before it is queued."""
+    # reading the source of the copy is what sharing is for
+    source = await _add(playlists, _playlist("Copied", provider_domain=SHARED_SERVICE))
+
+    with (
+        _as_user(user),
+        patch.object(music_mass_module.tasks, "run_background_task") as run_task,
+    ):
+        if allowed:
+            await playlists.migrate_playlist(source.item_id, services[instance_id].instance_id)
+        else:
+            with pytest.raises(InsufficientPermissions) as err:
+                await playlists.migrate_playlist(source.item_id, services[instance_id].instance_id)
+            assert err.value.translation_key == "source_playlists_owner_only"
+
+    assert run_task.call_count == (1 if allowed else 0)
+
+
+SERVICE_OF_OWNER = "deezer--1-owner"
+SERVICE_OF_HOME = "deezer--2-home"
+SERVICE_OF_MEMBER = "deezer--3-member"
+
+
+@pytest.fixture
+def service_accounts(
+    music_mass_module: MusicAssistant,
+    services: dict[str, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[..., None]]:
+    """Return a function that serves accounts of one streaming service, each shared with all."""
+    owners = {
+        "deezer": OWNER,
+        SERVICE_OF_OWNER: OWNER,
+        SERVICE_OF_HOME: None,
+        SERVICE_OF_MEMBER: MEMBER,
+    }
+
+    def _serve(*instance_ids: str) -> None:
+        for instance_id in instance_ids:
+            services[instance_id] = _service_provider(instance_id)
+        accounts = [services[instance_id] for instance_id in instance_ids]
+        services["deezer"] = accounts[0]
+        monkeypatch.setattr(
+            MusicController,
+            "providers",
+            PropertyMock(return_value=[services["builtin"], *accounts]),
+        )
+        monkeypatch.setattr(
+            music_mass_module, "get_provider_instances", lambda *_args, **_: accounts
+        )
+        set_music_source_access(
+            music_mass_module,
+            {
+                instance_id: ProviderAccess(owner=owner.user_id, sharing=ProviderSharing.EVERYONE)
+                if (owner := owners[instance_id])
+                else None
+                for instance_id in instance_ids
+            },
+        )
+
+    yield _serve
+    for instance_id in owners:
+        music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+
+
+@pytest.mark.parametrize("command", ["copy", "create"])
+@pytest.mark.parametrize(
+    ("instance_ids", "requested", "user", "expected"),
+    [
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_MEMBER], "deezer", MEMBER, SERVICE_OF_MEMBER, id="own"
+        ),
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_HOME, SERVICE_OF_MEMBER],
+            "deezer",
+            MEMBER,
+            SERVICE_OF_MEMBER,
+            id="own-before-the-one-of-the-home",
+        ),
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_HOME], "deezer", MEMBER, SERVICE_OF_HOME, id="home"
+        ),
+        pytest.param([SERVICE_OF_OWNER], "deezer", MEMBER, None, id="none"),
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_MEMBER], "deezer", None, SERVICE_OF_OWNER, id="internal"
+        ),
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_MEMBER],
+            SERVICE_OF_MEMBER,
+            MEMBER,
+            SERVICE_OF_MEMBER,
+            id="exact-own",
+        ),
+        pytest.param(
+            [SERVICE_OF_OWNER, SERVICE_OF_MEMBER], SERVICE_OF_OWNER, MEMBER, None, id="exact-other"
+        ),
+        pytest.param(
+            ["deezer", SERVICE_OF_MEMBER], "deezer", MEMBER, None, id="exact-other-by-domain-as-id"
+        ),
+    ],
+)
+async def test_a_service_by_name_is_an_account_the_user_may_change(
+    playlists: PlaylistController,
+    music_mass_module: MusicAssistant,
+    services: dict[str, MagicMock],
+    service_accounts: Callable[..., None],
+    command: str,
+    instance_ids: list[str],
+    requested: str,
+    user: User | None,
+    expected: str | None,
+) -> None:
+    """A new playlist goes to the account of the user, which an exact account id never does."""
+    service_accounts(*instance_ids)
+    source = await _add(playlists, _playlist("Copied", provider_domain="builtin"))
+
+    async def _run() -> str:
+        """Run the command and return the account it goes to."""
+        if command == "copy":
+            with patch.object(music_mass_module.tasks, "run_background_task") as run_task:
+                await playlists.migrate_playlist(source.item_id, requested)
+            return str(run_task.call_args.kwargs["metadata"]["destination_provider"])
+        await playlists.create_playlist("New", provider_instance_or_domain=requested)
+        [created_on] = [x for x in instance_ids if services[x].create_playlist.await_count]
+        return created_on
+
+    with _as_user(user):
+        if expected:
+            assert await _run() == expected
+            return
+        with pytest.raises(InsufficientPermissions) as err:
+            await _run()
+    assert err.value.translation_key == "source_playlists_owner_only"
+
+
+async def test_a_media_server_by_name_is_not_the_hidden_account_loaded_first(
+    playlists: PlaylistController,
+    music_mass_module: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new playlist goes to the own account, also when the first one is private to another user."""
+    owners = {ACCOUNT_OF_OWNER: OWNER, ACCOUNT_OF_MEMBER: MEMBER}
+    accounts = {instance_id: _service_provider(instance_id) for instance_id in owners}
+    for account in accounts.values():
+        account.is_streaming_provider = False
+    monkeypatch.setattr(music_mass_module, "_providers", accounts)
+    set_music_source_access(
+        music_mass_module,
+        {
+            instance_id: ProviderAccess(owner=owner.user_id, sharing=ProviderSharing.PRIVATE)
+            for instance_id, owner in owners.items()
+        },
+    )
+    try:
+        with _as_user(MEMBER):
+            await playlists.create_playlist("New", provider_instance_or_domain="opensubsonic")
+        # without an account of their own there is nothing to fall back on
+        with _as_user(ADMIN), pytest.raises(InsufficientPermissions):
+            await playlists.create_playlist("New", provider_instance_or_domain="opensubsonic")
+    finally:
+        for instance_id in owners:
+            music_mass_module.config.remove(f"{CONF_PROVIDERS}/{instance_id}")
+
+    accounts[ACCOUNT_OF_MEMBER].create_playlist.assert_awaited_once()
+    accounts[ACCOUNT_OF_OWNER].create_playlist.assert_not_awaited()

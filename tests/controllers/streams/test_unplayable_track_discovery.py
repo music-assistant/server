@@ -126,6 +126,7 @@ def _mass(providers: list[MagicMock]) -> MagicMock:
     mass.metadata.musicbrainz = None
     mass.player_queues.queue_data_or_none.return_value = None
     mass.webserver.auth.get_user = AsyncMock(return_value=None)
+    mass.streams.audio.queue_channel_count.return_value = 2
     mass.streams.get_config_value.side_effect = lambda key, *_args, **_kwargs: (
         "off" if key == CONF_UPGRADE_BELOW_QUALITY else -17
     )
@@ -731,6 +732,8 @@ async def test_a_replay_of_a_found_track_plays_without_a_search() -> None:
     )
     mass.music.get_library_item_by_prov_id = AsyncMock(return_value=row)
     mass.streams.audio = audio
+    # the queue has no player
+    mass.player_queues.player_id_for.return_value = None
     replay = _queue_item()
     controller = _load_controller(mass, replay)
 

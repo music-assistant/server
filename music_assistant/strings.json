@@ -1,16 +1,17 @@
 {
   "config_entries": {
     "username": {
-      "label": "Username",
-      "description": "The username to authenticate to the remote server."
+      "label": "Username"
     },
     "password": {
-      "label": "Password",
-      "description": "The password to authenticate to the remote server."
+      "label": "Password"
+    },
+    "password_saved": {
+      "label": "[%key:common::config_entries::password::label%]",
+      "description": "Leave this empty to keep the password you entered before."
     },
     "email": {
-      "label": "Email",
-      "description": "The email address to authenticate to the remote server."
+      "label": "Email"
     },
     "max_num_episodes": {
       "label": "Maximum number of episodes (0 for unlimited)",
@@ -125,6 +126,10 @@
       "description": "Read every file in this folder again in the next sync, instead of only the new and changed ones. Use this when your library does not match your files. On a large library, this can take a long time.",
       "action_label": "Read all files again"
     },
+    "take_over_playback": {
+      "label": "Take over from another player",
+      "description": "When this account already plays on another player, starting playback on a player stops that other player. With this off, the Music Assistant apps ask first, and other ways to start playback (Home Assistant, voice, the buttons of a player) are refused. A player you may not control is never stopped."
+    },
     "library_sync_album_tracks": {
       "label": "Import album tracks",
       "description": "By default, when importing Albums into the library, only the Album itself will be imported into the Music Assistant Library, allowing you to manually browse and select which tracks you want to import. \n\nIf you want to override this default behavior, you can use this configuration option.\n\nPlease note that some (streaming) sources may already define this behavior unsolicited, by automatically adding all tracks from the album to their library/favorites."
@@ -193,9 +198,17 @@
       "label": "Minimum volume",
       "description": "Minimum device volume. The volume slider (0-100) will be scaled to this as the lower bound."
     },
+    "smooth_volume": {
+      "label": "Smooth volume transitions",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it."
+    },
+    "smooth_volume_follow_protocol": {
+      "label": "[%key:common::config_entries::smooth_volume::label%]",
+      "description": "When you change the volume while music plays, it glides to the new level in about half a second instead of jumping to it. This player only does that with \"Volume control\" set to \"Follow protocol\", while it plays over a protocol such as AirPlay."
+    },
     "output_channels": {
       "label": "Output channel mode",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players.",
+      "description": "Which channels of the music this player plays. Left or right channel only plays one side, mono plays both sides mixed together.",
       "options": {
         "stereo": "Stereo (both channels)",
         "left": "Left channel only",
@@ -205,11 +218,23 @@
     },
     "output_channels_multi_channel": {
       "label": "[%key:common::config_entries::output_channels::label%]",
-      "description": "You can configure this player to play only the left or right channel, for example to create a stereo pair with 2 players. With 5.1 or 7.1, music in surround plays on all speakers of this player, and stereo music as set in \"Stereo upmix\".",
+      "description": "Which channels this player plays. Stereo suits two speakers: surround music is mixed down to it. Pick 5.1 or 7.1 for a player with surround speakers: surround music then plays on all of them, and a track that has a surround version plays that one. How stereo music plays on them is set in \"Stereo upmix\". Left or right channel only plays one side of the music, mono plays both sides mixed together.",
       "options": {
         "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
         "5.1": "5.1 surround",
         "7.1": "7.1 surround",
+        "left": "[%key:common::config_entries::output_channels::options::left%]",
+        "right": "[%key:common::config_entries::output_channels::options::right%]",
+        "mono": "[%key:common::config_entries::output_channels::options::mono%]"
+      }
+    },
+    "output_channels_multi_channel_items_only": {
+      "label": "[%key:common::config_entries::output_channels::label%]",
+      "description": "Which channels this player plays. With Stereo, surround music is mixed down to stereo. Pick a surround mode to play surround music in surround: a track that has a surround version then plays that one. Stereo music always plays in stereo, and the player decides how that sounds on its speakers. Left or right channel only plays one side of the music, mono plays both sides mixed together.",
+      "options": {
+        "stereo": "[%key:common::config_entries::output_channels::options::stereo%]",
+        "5.1": "[%key:common::config_entries::output_channels_multi_channel::options::5.1%]",
+        "7.1": "[%key:common::config_entries::output_channels_multi_channel::options::7.1%]",
         "left": "[%key:common::config_entries::output_channels::options::left%]",
         "right": "[%key:common::config_entries::output_channels::options::right%]",
         "mono": "[%key:common::config_entries::output_channels::options::mono%]"
@@ -222,6 +247,13 @@
         "front_speakers": "Off (front speakers only)",
         "all_speakers": "All channel stereo",
         "upmix": "Surround upmix"
+      }
+    },
+    "passthrough_formats": {
+      "label": "Audio passthrough",
+      "description": "Passes local music files in the selected formats on to this player exactly as they are, so it decodes them itself, including the height effects of Dolby Atmos. These tracks play without DSP, room correction, volume normalization and crossfade. Works for files in a folder, on a connected drive or on an SMB or NFS share (not WebDAV or cloud drives), while the output channel mode is 5.1 and the player plays on its own.",
+      "options": {
+        "dolby_atmos": "Dolby Atmos"
       }
     },
     "bass_management": {
@@ -340,14 +372,6 @@
       "label": "Target level for volume normalization (LUFS)",
       "description": "Adjust average (perceived) loudness to this target level, default is -14 LUFS\n\n**WARNING:** Setting the level too high may result in clipping!"
     },
-    "zeroconf_interfaces": {
-      "label": "mDNS/Zeroconf discovery interface(s)",
-      "description": "In normal circumstances, Music Assistant will automatically discover all players on the network using multicast discovery on the (L2) local network, such as mDNS or UPNP.\n\nBy default, Music Assistant uses mDNS on the network interfaces of your local network(s) and leaves out the virtual interfaces of Docker, virtual machines, VPNs and Thread. Change this setting to 'All interfaces' to use mDNS on those as well.\n\nA change takes effect after restarting Music Assistant.",
-      "options": {
-        "default": "Local network interfaces",
-        "all": "All interfaces"
-      }
-    },
     "plugin_enable": {
       "label": "Enable {0} on this player",
       "description": "Make this player available in {0}. This is the same setting as the 'Connected players' list in the {0} configuration."
@@ -447,6 +471,15 @@
         "sound_effects": "Sound effects"
       }
     },
+    "setup_content_type": {
+      "label": "What do you want to add?",
+      "options": {
+        "audiobooks": "[%key:common::config_entries::content_type::options::audiobooks%]",
+        "music": "[%key:common::config_entries::content_type::options::music%]",
+        "podcasts": "[%key:common::config_entries::content_type::options::podcasts%]",
+        "sound_effects": "[%key:common::config_entries::content_type::options::sound_effects%]"
+      }
+    },
     "mass_player_id": {
       "label": "Connected Music Assistant player"
     },
@@ -479,8 +512,7 @@
       "action_label": "Login with cookies"
     },
     "client_id": {
-      "label": "Client ID",
-      "description": "The OAuth application Client ID used for authentication"
+      "label": "Client ID"
     },
     "remember_session": {
       "label": "Remember session (auto-refresh token)",
@@ -497,7 +529,7 @@
     },
     "verify_ssl": {
       "label": "Verify SSL",
-      "description": "Whether or not to verify the certificate of SSL/TLS connections."
+      "description": "Check the certificate of the server. Only turn this off when the server uses a certificate that is not trusted, such as a self-signed one."
     },
     "child": {
       "label": "Device to set up",
@@ -607,8 +639,7 @@
     "discover": "Discover",
     "debug": "Debug",
     "server": "Server",
-    "recommendations": "Recommendations",
-    "account_access": "Account access"
+    "recommendations": "Recommendations"
   },
   "media": {
     "genre": {
@@ -1431,6 +1462,10 @@
     "username_taken": "This username is already in use.",
     "email_invalid": "This is not an email address.",
     "email_taken": "This email address is already in use by another user.",
+    "email_or_password_required": "Enter an email address or a password. A user without a password needs an email address to sign in for the first time.",
+    "role_requires_password": "A user with this role needs a password or a linked sign-in. Set a password or choose another role.",
+    "current_password_required": "Enter your current password to change your password.",
+    "current_password_incorrect": "Your current password is not correct.",
     "username_too_short": "Username must be at least {0} characters.",
     "sign_in_expired": "This sign-in has expired or was already used. Please sign in again.",
     "idp_unreachable": "The identity provider is not available right now. Please try again later.",
@@ -1442,12 +1477,24 @@
     "userinfo_failed": "The identity provider did not give the profile of the user. An administrator finds the reason in the Music Assistant log.",
     "self_registration_disabled": "Self-registration is disabled. Please contact an administrator.",
     "user_account_disabled": "This user account is disabled.",
-    "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator.",
-    "login_admin_not_linked": "An administrator account has your email address, so this sign-in has to be linked to that account first. Sign in another way, set up this sign-in method again and choose to link it after the test.",
-    "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign in with that one, or ask an administrator.",
+    "password_login_disabled": "Signing in with a password is disabled. Use another way to sign in.",
+    "policy_no_admin_identity": "Link a sign-in to an administrator account or add a passkey to it first. An administrator has to be able to sign in without a password.",
+    "policy_auto_launch_invalid": "This sign-in can not be opened automatically. Choose one that is set up and signs in through the browser.",
+    "login_no_account": "No Music Assistant account belongs to this sign-in. Please ask an administrator. To use another account, sign out at the identity provider first.",
+    "login_admin_not_linked": "An administrator account has your email address, and this sign-in is not linked to it yet. Sign in another way, for example with your password, and link this sign-in in your profile or in the settings of this sign-in method.",
+    "login_email_linked_elsewhere": "The Music Assistant account with your email address already belongs to another account at this sign-in service. Sign out there and sign in with that one, or ask an administrator.",
     "login_identity_linked_elsewhere": "This sign-in is already linked to another user.",
     "identity_not_found": "This sign-in is not linked to this user.",
-    "last_sign_in_method": "This is your only way to sign in. Set a password first, then unlink it.",
+    "last_sign_in_method": "This is your only way to sign in. Set up another way to sign in first, then remove this one.",
+    "passkey_requires_public_url": "Passkeys need an External URL that starts with https and has a domain name, or the remote app.",
+    "passkey_registration_failed": "The passkey could not be added. Please try again.",
+    "passkey_sign_in_failed": "This passkey does not belong to an account on this server, or it could not be verified. Choose another one, or sign in another way.",
+    "passkey_not_found": "This passkey does not belong to this user.",
+    "passkey_name_invalid": "A passkey name must be between 1 and {0} characters long.",
+    "device_name_invalid": "A device name must be between 1 and {0} characters long.",
+    "device_sign_in_code_invalid": "This code is not correct, has expired or was already used. Check the code on your device, or start its sign-in again.",
+    "device_sign_in_denied": "This sign-in was denied.",
+    "own_sign_in_unlink_refused": "You can not remove your own password or sign-in this way. Unlink a sign-in or change your password in your profile.",
     "login_role_unavailable": "No account could be created the way this sign-in method is set up. An administrator finds the reason in the Music Assistant log.",
     "idp_refused": "The sign-in was cancelled or refused at the identity provider.",
     "home_assistant_link_refused": "This Home Assistant account can not be linked to the Music Assistant account with the same username. Please ask an administrator.",
@@ -1461,6 +1508,9 @@
     "playlist_not_owned": "Only the owner of this playlist may change it.",
     "playlist_changed": "The playlist changed in the meantime. Please try again.",
     "playlist_follows_source": "This playlist follows the sharing of its music source.",
+    "source_playlists_owner_only": "Only the owner of this music source can change its playlists.",
+    "library_item_of_other_user": "This item is in the library of another user's music source. Only its owner can remove it.",
+    "library_removal_affects_other_user": "Removing this would also remove items that are in the library of another user's music source. Only its owner can remove them.",
     "playlist_owner_must_be_member": "Only a member can own a playlist",
     "source_available_to_everyone": "{0} is always available to everyone",
     "provider_can_not_be_disabled": "{0} cannot be disabled",
@@ -1474,6 +1524,7 @@
     "already_registered": "This item is already registered.",
     "setup_failed": "Setup failed. Please check the configuration and try again.",
     "login_failed": "Login failed. Please check your credentials and try again.",
+    "login_needs_https": "The login was not sent, because the site that asks for it does not use https.",
     "provider_account_changed": "This is a different account than the one this provider was set up with. To use another account, remove this provider and add it again.",
     "audio_error": "An error occurred while processing audio.",
     "provider_stream_limit": "{0} has reached its limit of {1} simultaneous streams. Stop playback on another player and try again.",
@@ -1508,6 +1559,10 @@
     "host_unresolvable": "Unable to resolve {0}, make sure the address is resolvable.",
     "connection_timeout": "Connection timed out: {0}.",
     "connect_failed": "Failed to connect to {0}.",
+    "server_address_invalid": "Enter the full address, starting with http:// or https://.",
+    "server_not_responding": "Your server did not respond. Check the address and port you entered, and make sure the server is running.",
+    "server_secure_connection_failed": "Could not open a secure connection to your server. If it only serves plain http, use an http:// address.",
+    "server_unexpected_answer": "Your server gave an unexpected answer. Check the address and port you entered.",
     "mount_failed": "Unable to connect to the remote location: {0}",
     "unmount_failed": "The previous connection to the remote location could not be closed: {0}",
     "user_not_found": "The user {0} could not be found."
@@ -1522,6 +1577,11 @@
     },
     "finish_silent": {
       "title": "Done"
+    },
+    "abort": {
+      "timed_out": "This step took too long. Start the setup again to retry.",
+      "replaced": "The setup was started again somewhere else.",
+      "internal_error": "Something went wrong. Start the setup again. If it keeps failing, the log of Music Assistant shows why."
     }
   },
   "page": {

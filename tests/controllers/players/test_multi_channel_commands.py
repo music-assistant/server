@@ -47,6 +47,9 @@ async def _speakers(
     sendspin.get_multi_channel_candidates = MagicMock(  # type: ignore[method-assign]
         return_value=["ss_kitchen", "ss_office"]
     )
+    sendspin.get_multi_channel_candidate_channel_counts = MagicMock(  # type: ignore[method-assign]
+        side_effect={"ss_kitchen": [1, 2, 6], "ss_office": [1]}.__getitem__
+    )
     sendspin.get_multi_channel_layouts = MagicMock(  # type: ignore[method-assign]
         return_value={
             ChannelLayout.STEREO: (SpeakerChannel.FRONT_LEFT, SpeakerChannel.FRONT_RIGHT),
@@ -165,6 +168,50 @@ async def test_the_candidates_of_a_provider_that_can_not_combine_are_refused(
 
     with pytest.raises(error):
         scenario.mass.players.multi_channel_candidates(provider)
+
+    sendspin.get_multi_channel_candidates.assert_not_called()  # type: ignore[attr-defined]
+
+
+async def test_the_channel_counts_of_the_candidates_come_by_player(scenario: Scenario) -> None:
+    """The channel counts of each candidate come by the id of its player."""
+    sendspin, kitchen_id, office_id = await _speakers(scenario)
+
+    counts = scenario.mass.players.multi_channel_candidate_channel_counts(sendspin.instance_id)
+
+    assert counts == {kitchen_id: [1, 2, 6], office_id: [1]}
+    assert list(counts) == scenario.mass.players.multi_channel_candidates(sendspin.instance_id)
+
+
+async def test_the_channel_counts_leave_out_the_players_a_user_may_not_use(
+    scenario: Scenario,
+) -> None:
+    """A user limited to some players only gets the channel counts of those."""
+    sendspin, kitchen_id, _ = await _speakers(scenario)
+
+    with as_user([kitchen_id]):
+        counts = scenario.mass.players.multi_channel_candidate_channel_counts(sendspin.instance_id)
+
+    assert counts == {kitchen_id: [1, 2, 6]}
+
+
+@pytest.mark.parametrize(
+    ("request_kind", "error"),
+    [
+        ("an unknown provider", ProviderUnavailableError),
+        ("a provider that can not combine speakers", UnsupportedFeaturedException),
+    ],
+)
+async def test_the_channel_counts_of_a_provider_that_can_not_combine_are_refused(
+    scenario: Scenario, request_kind: str, error: type[Exception]
+) -> None:
+    """Channel counts are refused for a provider that is not there or can not combine speakers."""
+    sendspin, _, _ = await _speakers(
+        scenario, combines=request_kind != "a provider that can not combine speakers"
+    )
+    provider = "unknown" if request_kind == "an unknown provider" else sendspin.instance_id
+
+    with pytest.raises(error):
+        scenario.mass.players.multi_channel_candidate_channel_counts(provider)
 
     sendspin.get_multi_channel_candidates.assert_not_called()  # type: ignore[attr-defined]
 

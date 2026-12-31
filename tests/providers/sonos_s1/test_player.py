@@ -15,7 +15,7 @@ from music_assistant_models.errors import PlayerCommandFailed
 from soco.core import SoCo
 from soco.exceptions import SoCoException
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import MAIN_ZONE, PlaybackQuality
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlaybackQuirk
@@ -239,12 +239,12 @@ def test_a_speaker_defaults_to_lossless_uncompressed(sonos_player: SonosPlayer) 
 
 def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
     """A speaker is built around files, so it gets a track as a file where that is possible."""
-    assert PlaybackQuirk.FETCHES_FILES in sonos_player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in sonos_player.declared_playback_quirks
 
 
 def test_a_speaker_gets_complete_files(sonos_player: SonosPlayer) -> None:
     """A file that ends short of the length it declared is filled up with silence for a speaker."""
-    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES in sonos_player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES in sonos_player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
@@ -1007,6 +1007,7 @@ async def test_update_ip_talks_to_the_rediscovered_speaker(sonos_player: SonosPl
     assert sonos_player.soco is new_soco
     setup.assert_awaited_once()
     assert sonos_player.device_info.identifiers[IdentifierType.IP_ADDRESS] == "127.0.0.2"
+    assert sonos_player.device_info.identifiers[IdentifierType.ZONE] == MAIN_ZONE
 
 
 async def test_update_ip_probes_the_speaker_off_the_event_loop(sonos_player: SonosPlayer) -> None:

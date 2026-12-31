@@ -87,6 +87,7 @@ from music_assistant.controllers.streams.hls_stream import (
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.player import StreamPositionCounter
+from music_assistant.helpers.upnp import get_sonos_zone
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.helpers.wake_on_lan import send_magic_packet
 from music_assistant.models.player import PlayerSource
@@ -120,6 +121,8 @@ from music_assistant.providers.sonos.const import (
     SOURCE_RADIO,
     SOURCE_SPOTIFY,
     SOURCE_TV,
+    SURROUND_SOUNDBAR_MODEL_IDS,
+    SURROUND_SOUNDBAR_MODELS,
     UNSUPPORTED_MODELS_NATIVE_ANNOUNCEMENTS,
     UPCOMING_ITEMS,
     UPNP_PORT,
@@ -423,7 +426,7 @@ class SonosPlayer(PlayerProtocol):
         """Return the codecs a speaker plays, with the sample rates and bit depths of each."""
         hi_res = self._attr_device_info.model not in NON_HIRES_MODELS
         sample_rates = (44100, 48000)
-        return [
+        formats = [
             # a speaker hands on only 16 bits of a WAV to its stereo partner and group members
             PlayableFormat(ContentType.WAV, sample_rates, (16,)),
             # FLAC has no size before it is encoded: a track goes out as an HLS stream, which
@@ -433,6 +436,24 @@ class SonosPlayer(PlayerProtocol):
             ),
             PlayableFormat(ContentType.MP3, sample_rates, (16,)),
         ]
+        if (
+            self._attr_device_info.model in SURROUND_SOUNDBAR_MODELS
+            or self._attr_device_info.model_id in SURROUND_SOUNDBAR_MODEL_IDS
+        ):
+            # The only codec a soundbar plays 5.1 in: it plays the front pair alone of FLAC, and
+            # ALAC silently. Listed behind MP3, which stays the codec of the compressed level.
+            # Each of these models decodes the Dolby Atmos layer this codec can carry.
+            formats.append(
+                PlayableFormat(
+                    ContentType.EAC3,
+                    (48000,),
+                    (16, 24),
+                    (Delivery.HLS,),
+                    channels=(2, 6),
+                    passthrough=True,
+                )
+            )
+        return formats
 
     @property
     def live_source_codecs(self) -> dict[PlaybackQuality, ContentType]:
@@ -555,12 +576,18 @@ class SonosPlayer(PlayerProtocol):
             or self.discovery_info["device"]["modelDisplayName"]
         )
         self._attr_device_info.model = self.discovery_info["device"]["modelDisplayName"]
+        self._attr_device_info.model_id = cast(
+            "str | None", self.discovery_info["device"].get("model")
+        )
         self._attr_device_info.manufacturer = self._provider.manifest.name
         self._attr_can_group_with = {self._provider.instance_id}
 
         # Add identifiers for matching with other protocols (like AirPlay, DLNA)
         # The protocol_id is the Sonos UUID (e.g., RINCON_xxxxxxxxxxxx)
         self._attr_device_info.add_identifier(IdentifierType.UUID, self.protocol_id)
+        # a renderer of another zone of the chassis shares its MAC address
+        if zone := get_sonos_zone(self.protocol_id):
+            self._attr_device_info.add_identifier(IdentifierType.ZONE, zone)
         # Extract MAC address from Sonos player_id (RINCON_XXXXXXXXXXXX01400)
         # The middle part contains the MAC address (last 6 bytes in hex)
         mac_address = self._extract_mac_from_player_id()
@@ -2087,7 +2114,8 @@ class SonosPlayer(PlayerProtocol):
                     name="External source" if source_id == SOURCE_EXTERNAL else source_id,
                     passive=True,
                     # the speaker reports the action for its current state only
-                    can_play_pause=actions.get("canPlay", False) or actions.get("canPause", False),
+                    can_play_pause=active_group.playback_actions.can_play
+                    or active_group.playback_actions.can_pause,
                     can_seek=actions.get("canSeek", False),
                     # one flag for both buttons: kept while either direction works, as the
                     # speaker offers no previous on the first track and no next on the last
@@ -2296,7 +2324,9 @@ class SonosPlayer(PlayerProtocol):
             return
         # a radio stream cannot be started part way in
         position = 0 if item.media_type == MediaType.RADIO else int(queue.resume_pos)
-        await self.mass.player_queues.play_index(target_queue_id, item.queue_item_id, position)
+        # resumed by the server itself, so it takes no other player's stream
+        with self.mass.players.without_member_power_on():
+            await self.mass.player_queues.play_index(target_queue_id, item.queue_item_id, position)
 
     async def _wait_for_moved_group(
         self, new_coordinator: SonosPlayer, queue_id: str, own_queue: bool

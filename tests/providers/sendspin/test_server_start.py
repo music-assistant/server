@@ -12,7 +12,7 @@ import pytest
 from music_assistant_models.errors import SetupFailedError
 from zeroconf import InterfaceChoice
 
-from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS, CONF_ZEROCONF_INTERFACES
+from music_assistant.constants import CONF_ENTRY_MANUAL_DISCOVERY_IPS
 from music_assistant.controllers.webserver.controller import CONF_SERVER_NAME
 from music_assistant.providers.sendspin import provider as provider_module
 from music_assistant.providers.sendspin.constants import DEFAULT_SERVER_PORT
@@ -127,34 +127,30 @@ async def test_server_rename_reaches_the_sendspin_server(tmp_path: pathlib.Path)
 
 
 @pytest.mark.parametrize(
-    ("setting", "bind_ip", "zc_interfaces", "lookups", "expected"),
+    ("all_networks", "bind_ip", "zc_interfaces", "lookups", "expected"),
     [
         (
-            "all",
+            True,
             "0.0.0.0",
             ["192.168.1.50", "fd00::5%3", "10.0.0.2"],
             [call(True)],
             ["192.168.1.50", "10.0.0.2"],
         ),
-        ("default", "0.0.0.0", InterfaceChoice.Default, [call(False)], None),
-        ("default", "192.168.1.50", ["192.168.1.50", "10.0.0.2"], [], None),
+        (False, "0.0.0.0", InterfaceChoice.Default, [call(False)], None),
+        (False, "192.168.1.50", ["192.168.1.50", "10.0.0.2"], [], None),
     ],
 )
-async def test_zeroconf_interfaces_follow_the_core_setting(
-    setting: str,
+async def test_zeroconf_interfaces_follow_the_network_of_the_players(
+    all_networks: bool,
     bind_ip: str,
     zc_interfaces: list[str] | InterfaceChoice,
     lookups: list[object],
     expected: list[str] | None,
 ) -> None:
-    """The Sendspin mDNS runs on the IPv4 interfaces the core setting picks unless bound to one IP."""
+    """The Sendspin mDNS runs on the IPv4 addresses of the networks of the players."""
     provider, mass, server_api = _make_provider(AsyncMock())
     mass.streams.bind_ip = bind_ip
-    mass.config.get_raw_core_config_value = MagicMock(
-        side_effect=lambda domain, key, default=None: (
-            setting if (domain, key) == ("discovery", CONF_ZEROCONF_INTERFACES) else default
-        )
-    )
+    mass.streams.use_all_networks = all_networks
     zc_args = MagicMock(return_value={"interfaces": zc_interfaces})
 
     with patch.object(provider_module, "get_zeroconf_args", zc_args):

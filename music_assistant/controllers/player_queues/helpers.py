@@ -90,7 +90,7 @@ class _PlayActionHost(Protocol):
         self, player: Player, changed_values: dict[str, tuple[Any, Any]]
     ) -> None: ...
 
-    def _drop_pending_step(self, queue_id: str) -> None: ...
+    def _in_place_of_step(self, queue_id: str) -> AbstractContextManager[None]: ...
 
     def _show_play_action(
         self, queue_id: str, *, while_playing: bool = False
@@ -169,13 +169,13 @@ def handle_play_action[PlayActionHostT: _PlayActionHost, **P, R](
             # the action waits on the queue's player (power on, locks) and then runs on the
             # queue that player holds
             player_id = self.player_id_for(queue_id)
-            if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
-                # the action takes the place of a step (next, previous) that has not played
-                # yet, from the moment it arrives
-                self._drop_pending_step(queue_id)
             # the action shows on a queue that does not play from the start of its wait for
             # players to start up; once it holds the locks it shows by itself
-            with ExitStack() as waiting:
+            with ExitStack() as in_place_of_step, ExitStack() as waiting:
+                if switched_off == SwitchedOffAction.POWER_ON or starts_unless_playing:
+                    # the action takes the place of a step (next, previous) that has not played
+                    # yet, from the moment it arrives
+                    in_place_of_step.enter_context(self._in_place_of_step(queue_id))
                 if (
                     player := self.mass.players.get_player(player_id)
                 ) is not None and player.offline_by_power_control:

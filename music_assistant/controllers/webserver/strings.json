@@ -4,10 +4,6 @@
       "label": "Server name",
       "description": "The name of this Music Assistant instance, shown in the UI and announced on the network (e.g. Sendspin). \nUseful when running multiple servers on the same network."
     },
-    "auth_allow_self_registration": {
-      "label": "Allow user self-registration",
-      "description": "Allow users to create accounts via Home Assistant OAuth."
-    },
     "base_url": {
       "label": "Internal URL",
       "description": "The URL that Music Assistant shares with devices and apps on your local network. \nSet it yourself when the automatically detected address does not work for them, for example behind a reverse proxy, with a custom hostname or on a server connected to more than one network."

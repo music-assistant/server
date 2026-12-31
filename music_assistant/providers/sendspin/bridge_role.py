@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from aiosendspin.models.core import ServerStateMessage
 from aiosendspin.models.visualizer import BeatAvailability, StreamStartVisualizer
@@ -61,6 +61,9 @@ class BridgePlayerRole(Role):
     Created by the role factory registry. After creation, the bridge must
     call set_callbacks() to wire up audio/volume/stream callbacks.
     """
+
+    # whether the bridge sends its audio on in the playback quality of the protocol it rides on
+    follows_underlying_quality: ClassVar[bool] = False
 
     def __init__(self, client: SendspinClient) -> None:
         """
@@ -365,13 +368,29 @@ class SelectableFormatBridgeRole(BridgePlayerRole):
     (``PlayerRoleProtocol``): that is what the Sendspin provider selects formats on.
     """
 
+    # returns the formats the player takes now, None until the bridge hands it over
+    _player_formats: Callable[[], list[SupportedAudioFormat]] | None = None
+
     @property
     def state_supported_commands(self) -> list[PlayerCommand]:
         """Return the commands the client declares in its state: none, its hello lists them."""
         return []
 
+    def follow_formats(self, player_formats: Callable[[], list[SupportedAudioFormat]]) -> None:
+        """
+        List the formats the player takes at the time they are asked for.
+
+        Those can change after the hello, with a setting of the player or what is learned
+        about it.
+
+        :param player_formats: Returns the formats the player takes, its default first.
+        """
+        self._player_formats = player_formats
+
     def get_supported_formats(self) -> list[SupportedAudioFormat] | None:
-        """Return the formats of the hello of the client, the one it plays by default first."""
+        """Return the formats the player takes, the one it plays by default first."""
+        if self._player_formats is not None:
+            return self._player_formats()
         if (support := self._client.info.player_support) is None:
             return None
         return list(support.supported_formats)

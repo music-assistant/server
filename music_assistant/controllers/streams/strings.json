@@ -49,6 +49,14 @@
         "VERBOSE": "[%key:common::config_entries::log_level::options::VERBOSE%]"
       }
     },
+    "bind_ip": {
+      "label": "Network of your players and devices",
+      "description": "The network your speakers and other devices are on. Music Assistant looks for them there and sends them their music over it.\n\n- **Automatic**: every network this server is connected to, except those of Docker, virtual machines and VPNs. This fits almost everyone.\n- **One network**: only that network. Choose this if your server is on several networks and your speakers are on one of them.\n- **All networks**: every network, including those of Docker, virtual machines and VPNs.\n\nThis does not change on which network you can open Music Assistant.",
+      "options": {
+        "automatic": "Automatic",
+        "all": "All networks, including Docker and VPN"
+      }
+    },
     "publish_ip": {
       "label": "Published IP address",
       "description": "This IP address is communicated to players where to find this server.\nThe default \"auto\" automatically selects the server's primary IP address at startup.\nSet an explicit IP address if the auto-detected one cannot be reached by players on the local network (for example when running in Docker with bridged networking), otherwise audio streaming will not work."
@@ -97,9 +105,19 @@
       "label": "Fixed/fallback gain for tracks (dB)",
       "description": "Used for tracks, podcast episodes and audiobooks. Automatic also plays one at this gain when nothing is known about its loudness yet."
     },
-    "background_scan_concurrency": {
-      "label": "Background analysis concurrency",
-      "description": "Maximum number of tracks analyzed concurrently during the nightly background scan (1-16). Defaults to 1, or 2 on machines with 4 or more cores. Raise it for faster overnight scans at the cost of more CPU; analysis still never uses more than half the cores."
+    "analysis_speed": {
+      "label": "Analysis speed",
+      "description": "How fast the nightly background scan analyzes your local music files. Playback always comes first: the scan slows down while music plays.",
+      "options": {
+        "slow": "Slow",
+        "balanced": "Balanced",
+        "fast": "Fast"
+      },
+      "option_descriptions": {
+        "slow": "Always work at a gentle pace that keeps the processor cool. A large music library takes many nights.",
+        "balanced": "Use about half of the processor while nothing plays, and the gentle pace of Slow while music plays.",
+        "fast": "Use the whole processor while nothing plays, and about a quarter of it while music plays. The processor can get warm."
+      }
     }
   },
   "manifest": {

@@ -694,7 +694,7 @@ def test_a_musiccast_player_fetches_a_track_as_a_wav_file_by_default(
     """A MusicCast device plays through its DLNA renderer, which holds a track as a file."""
     player = network.player("A___main")
 
-    assert PlaybackQuirk.FETCHES_FILES in player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
     assert player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 

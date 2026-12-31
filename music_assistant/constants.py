@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 143
+API_SCHEMA_VERSION: Final[int] = 149
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -151,6 +151,7 @@ CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
 CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
 CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
+CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: Final[str] = "missing_metadata_scan_hourly_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -195,6 +196,8 @@ CONF_STEREO_SOURCES: Final[str] = "stereo_sources"
 STEREO_SOURCES_FRONT_SPEAKERS: Final[str] = "front_speakers"
 STEREO_SOURCES_ALL_SPEAKERS: Final[str] = "all_speakers"
 STEREO_SOURCES_UPMIX: Final[str] = "upmix"
+# The formats of local files that are passed through to a player, by PassthroughFormat.format_id.
+CONF_PASSTHROUGH_FORMATS: Final[str] = "passthrough_formats"
 # How a multi-channel player splits the bass between its subwoofer and its main speakers.
 CONF_CROSSOVER_FREQUENCY: Final[str] = "crossover_frequency"
 CONF_SUBWOOFER_LEVEL: Final[str] = "subwoofer_level"
@@ -252,6 +255,7 @@ CONF_VOLUME_STEP: Final[str] = "volume_step"
 CONF_MUTE_CONTROL: Final[str] = "mute_control"
 CONF_MIN_VOLUME: Final[str] = "min_volume"
 CONF_MAX_VOLUME: Final[str] = "max_volume"
+CONF_SMOOTH_VOLUME: Final[str] = "smooth_volume"
 CONF_PREFERRED_OUTPUT_PROTOCOL: Final[str] = "preferred_output_protocol"
 CONF_ALLOW_AUDIO_ANALYSIS: Final[str] = "allow_audio_analysis"
 CONF_LEGACY_IDS: Final[str] = "legacy_ids"  # ids a player is also known under
@@ -296,14 +300,13 @@ CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
 CONF_SSL_FINGERPRINT: Final[str] = "ssl_fingerprint"
-CONF_AUTH_ALLOW_SELF_REGISTRATION: Final[str] = "auth_allow_self_registration"
-CONF_ZEROCONF_INTERFACES: Final[str] = "zeroconf_interfaces"
 CONF_ENABLED: Final[str] = "enabled"
 CONF_PROTOCOL_KEY_SPLITTER: Final[str] = "||protocol||"
 CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
-CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_ANALYSIS_SPEED: Final[str] = "analysis_speed"
+CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
 # default. "global" resolves to the queue-controller value (like the log_level "GLOBAL" pattern);
@@ -316,11 +319,12 @@ CONF_VALUE_DISABLED: Final[str] = "disabled"
 # set (e.g. streams publish_ip / webserver base_url resolve to the server's primary IP at
 # startup), keeping the config entry defaults static/deterministic.
 CONF_VALUE_AUTO: Final[str] = "auto"
+# bind_ip of the streams controller: every network, those of containers, VMs and VPNs included
+CONF_VALUE_ALL_NETWORKS: Final[str] = "all"
 
 
 def _default_background_scan_concurrency() -> int:
-    # Slow and steady by default: at most 2 tracks at once even on big machines. Users who
-    # want faster overnight scans can raise it (up to 16) at the cost of more CPU at night.
+    # At most 2 tracks at once even on big machines; only the Fast analysis speed goes higher.
     cpu_count = os.process_cpu_count() or os.cpu_count() or 4
     if cpu_count >= 4:
         return 2
@@ -591,6 +595,15 @@ CONF_ENTRY_MAX_VOLUME = ConfigEntry(
     depends_on_value_not=PLAYER_CONTROL_NONE,
 )
 
+CONF_ENTRY_SMOOTH_VOLUME = ConfigEntry(
+    key=CONF_SMOOTH_VOLUME,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    category="player_controls",
+    depends_on=CONF_VOLUME_CONTROL,
+    depends_on_value_not=PLAYER_CONTROL_NONE,
+)
+
 CONF_ENTRY_OUTPUT_CHANNELS = ConfigEntry(
     key=CONF_OUTPUT_CHANNELS,
     type=ConfigEntryType.STRING,
@@ -677,6 +690,14 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     depends_on=CONF_CROSSFADE_MODE,
     depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
+
+
+class AnalysisSpeed(StrEnum):
+    """How fast the background scan of the audio analysis works."""
+
+    SLOW = "slow"
+    BALANCED = "balanced"
+    FAST = "fast"
 
 
 class PlaybackQuality(StrEnum):
@@ -843,6 +864,12 @@ CONF_ENTRY_MANUAL_DISCOVERY_IPS = ConfigEntry(
     multi_value=True,
 )
 
+CONF_ENTRY_TAKE_OVER_PLAYBACK = ConfigEntry(
+    key=CONF_TAKE_OVER_PLAYBACK,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+)
+
 CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(
     key="library_sync_artists",
     type=ConfigEntryType.BOOLEAN,
@@ -851,17 +878,6 @@ CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(
 )
 
 
-CONF_ENTRY_ZEROCONF_INTERFACES = ConfigEntry(
-    key=CONF_ZEROCONF_INTERFACES,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("default"),
-        ConfigValueOption("all"),
-    ],
-    default_value="default",
-    advanced=True,
-    requires_reload=False,
-)
 CONF_ENTRY_LIBRARY_SYNC_ALBUMS = ConfigEntry(
     key="library_sync_albums",
     type=ConfigEntryType.BOOLEAN,
@@ -1047,6 +1063,7 @@ ATTR_PREVIOUS_VOLUME: Final[str] = "previous_volume"
 ATTR_GROUP_MEMBERS: Final[str] = "group_members"
 ATTR_GROUP_VOLUME_SNAPSHOT: Final[str] = "group_volume_snapshot"
 ATTR_VOLUME_TARGET: Final[str] = "volume_target"
+ATTR_VOLUME_GLIDE: Final[str] = "volume_glide"
 ATTR_ENABLED: Final[str] = "enabled"
 ATTR_AVAILABLE: Final[str] = "available"
 ATTR_REACHABLE: Final[str] = "reachable"
@@ -1062,6 +1079,8 @@ ATTR_PLAY_ACTION_IN_PROGRESS: Final[str] = "play_action_in_progress"
 ATTR_IDLE_SINCE: Final[str] = "idle_since"
 # a queue item the managed pool mixed into a dynamic queue
 ATTR_MIXED_IN: Final[str] = "mixed_in"
+# the title a queue item shows on displays instead of its own details
+ATTR_SHOWN_AS: Final[str] = "shown_as"
 
 # Album type detection patterns
 LIVE_INDICATORS = [

@@ -1433,6 +1433,18 @@ def test_the_entry_of_a_service_we_did_not_map_follows_what_the_speaker_reports(
     assert len([x for x in player._attr_source_list if x.id == "Qobuz"]) == 1
 
 
+def test_a_playing_service_we_did_not_map_can_be_paused() -> None:
+    """Test a speaker that offers pause but not play, as it does while playing, can be paused."""
+    player, _ = _speaker_reporting_paused_qobuz()
+    group = cast("MagicMock", player.client.player.group)
+    group.playback_actions = _actions({"canPlay": False, "canPause": True})
+
+    player.on_player_event(None)
+
+    source = next(x for x in player._attr_source_list if x.id == "Qobuz")
+    assert source.can_play_pause is True
+
+
 @pytest.mark.parametrize(
     ("flags", "offered"),
     [
@@ -2182,7 +2194,7 @@ def test_a_speaker_fetches_files() -> None:
     """Test a speaker asks for a track as a file, where the stream server has one."""
     player, _ = _make_player()
 
-    assert PlaybackQuirk.FETCHES_FILES in player.playback_quirks
+    assert PlaybackQuirk.FETCHES_FILES in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(
@@ -2223,4 +2235,4 @@ def test_a_speaker_needs_no_content_length() -> None:
     """Test a stream that is not a file reaches a speaker without a made-up length."""
     player, _ = _make_player()
 
-    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH not in player.declared_playback_quirks

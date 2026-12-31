@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
@@ -630,3 +630,189 @@ async def test_a_password_is_not_unlinked(auth_manager: AuthenticationManager) -
         assert excinfo.value.translation_key == "identity_not_found"
 
     assert await auth_manager.get_user_by_provider_link(AuthProviderType.BUILTIN, "password-hash")
+
+
+async def test_whether_a_user_has_a_password_is_returned_with_the_user(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Every result that holds a user tells whether that user has a password."""
+    created = {
+        True: await auth_manager.create_user_with_api("with", "password123"),
+        False: await auth_manager.create_user_with_api("without", email="without@example.com"),
+    }
+
+    listed = {user.user_id: user.has_password for user in await auth_manager.list_users()}
+    for has_password, user in created.items():
+        assert user.has_password is has_password
+        assert listed[user.user_id] is has_password
+        user_info = await auth_manager.get_user_info(user.user_id)
+        assert user_info is not None
+        assert user_info.has_password is has_password
+        token = await auth_manager.create_token(user, "Session")
+        set_current_user(await auth_manager.authenticate_with_token(token))
+        assert (await auth_manager.get_current_user_info()).has_password is has_password
+        updated = await auth_manager.update_user_profile(display_name="Person")
+        assert updated.has_password is has_password
+
+    login = await auth_manager.login("with", "password123")
+    assert isinstance(login, dict)
+    assert login["user"]["has_password"] is True
+
+
+async def test_the_login_methods_of_users_are_listed_for_the_user_management(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """A user lists its password and each sign-in method that works today, once, as linked."""
+    _load_auth_provider(mass_minimal, "hass_auth", "homeassistant", "Home Assistant")
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    password_only = await auth_manager.create_user_with_api("password", "password123")
+    both = await auth_manager.create_user_with_api("both", "password123")
+    await _link(auth_manager, both, "homeassistant")
+    linked = await auth_manager.create_user(username="linked")
+    await auth_manager.identities.add_identity(
+        linked.user_id, "oidc--gone", _identity("sub-gone", "https://old.example.com")
+    )
+    await _link(auth_manager, linked, "oidc")
+    await _link(auth_manager, linked, "homeassistant")
+    await auth_manager.identities.add_identity(
+        linked.user_id, "oidc--main", _identity("sub-2", "https://second.example.com")
+    )
+    nothing = await auth_manager.create_user(username="nothing")
+    expected = {
+        password_only.user_id: ["password"],
+        both.user_id: ["password", "homeassistant"],
+        linked.user_id: ["oidc--main", "homeassistant"],
+        nothing.user_id: [],
+    }
+
+    listed = {user.user_id: user.login_methods for user in await auth_manager.list_users()}
+
+    assert listed == expected
+    for user_id, login_methods in expected.items():
+        user_info = await auth_manager.get_user_info(user_id)
+        assert user_info is not None
+        assert user_info.login_methods == login_methods
+    set_current_user(await auth_manager.get_user(both.user_id))
+    assert (await auth_manager.get_current_user_info()).login_methods == []
+
+
+async def test_listing_users_takes_as_many_queries_for_one_user_as_for_many(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The passwords, passkeys and identities of all users are read at once."""
+
+    async def _count_queries() -> int:
+        connection = auth_manager.database._db
+        with (
+            patch.object(
+                connection, "execute_fetchall", wraps=connection.execute_fetchall
+            ) as fetchall,
+            patch.object(connection, "execute", wraps=connection.execute) as execute,
+        ):
+            await auth_manager.list_users()
+        return fetchall.call_count + execute.call_count
+
+    await _link(auth_manager, await auth_manager.create_user(username="first"), "oidc")
+    for_one = await _count_queries()
+    for number in range(5):
+        user = await auth_manager.create_user(username=f"person{number}")
+        await _link(auth_manager, user, "oidc")
+
+    assert await _count_queries() == for_one == 4
+
+
+async def test_a_user_is_created_without_a_password(auth_manager: AuthenticationManager) -> None:
+    """A user without a password gets no password row and keeps the given profile."""
+    user = await auth_manager.create_user_with_api(
+        "Person",
+        display_name="A Person",
+        avatar_url="https://example.com/avatar.png",
+        player_filter=["player_a"],
+        email=" Person@Example.com ",
+    )
+
+    assert not user.has_password
+    assert await auth_manager.database.get_count("user_auth_providers") == 0
+    stored = await auth_manager.get_user(user.user_id)
+    assert stored == user
+    assert (user.username, user.display_name, user.email) == (
+        "person",
+        "A Person",
+        "person@example.com",
+    )
+    assert user.avatar_url == "https://example.com/avatar.png"
+    assert user.player_filter == ["player_a"]
+
+
+@pytest.mark.parametrize(
+    ("role", "email", "translation_key"),
+    [
+        (UserRole.USER, None, "email_or_password_required"),
+        (UserRole.USER, "  ", "email_or_password_required"),
+        (UserRole.ADMIN, "person@example.com", "role_requires_password"),
+        (UserRole.GUEST, "person@example.com", "role_requires_password"),
+        (UserRole.SERVICE, "person@example.com", "role_requires_password"),
+    ],
+)
+async def test_a_user_that_could_never_sign_in_is_not_created(
+    auth_manager: AuthenticationManager, role: UserRole, email: str | None, translation_key: str
+) -> None:
+    """
+    Without a password, a user needs an email address and a role that signs in with it.
+
+    :param role: The role of the new user.
+    :param email: The email address of the new user.
+    :param translation_key: The expected translation key of the refusal.
+    """
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.create_user_with_api("person", role=role, email=email)
+
+    assert excinfo.value.translation_key == translation_key
+    assert await auth_manager.list_users() == []
+
+
+@pytest.mark.parametrize("role", [UserRole.ADMIN, UserRole.GUEST, UserRole.SERVICE])
+async def test_a_role_that_no_email_address_signs_in_needs_another_way_in(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant, role: UserRole
+) -> None:
+    """
+    A user gets such a role with a password or an identity that can sign in, not without.
+
+    :param role: The role to give to the user.
+    """
+    admin = await auth_manager.create_user_with_api("root", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+    by_email, linked, with_password, gets_password = [
+        await auth_manager.create_user_with_api(name, password, email=f"{name}@example.com")
+        for name, password in (
+            ("by_email", None),
+            ("linked", None),
+            ("with_password", "password123"),
+            ("gets_password", None),
+        )
+    ]
+    await _link(auth_manager, linked, "oidc")
+
+    # the auth provider of the linked identity is not loaded yet
+    for user in (by_email, linked):
+        with pytest.raises(InvalidDataError) as excinfo:
+            await auth_manager.update_user_profile(user_id=user.user_id, role=role)
+        assert excinfo.value.translation_key == "role_requires_password"
+        stored = await auth_manager.get_user(user.user_id)
+        assert stored is not None
+        assert stored.role == UserRole.USER
+
+    _load_auth_provider(mass_minimal, "oidc--main", "oidc--main", "Company login")
+    for user, password in ((linked, None), (with_password, None), (gets_password, "password123")):
+        updated = await auth_manager.update_user_profile(
+            user_id=user.user_id, role=role, password=password
+        )
+        assert updated.role == role
+
+
+async def test_an_empty_password_creates_no_user(auth_manager: AuthenticationManager) -> None:
+    """An empty password is a password that is too short, not a user without one."""
+    with pytest.raises(InvalidDataError, match="at least 8 characters"):
+        await auth_manager.create_user_with_api("person", "", email="person@example.com")
+
+    assert await auth_manager.list_users() == []

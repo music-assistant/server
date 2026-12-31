@@ -1,10 +1,4 @@
 {
-  "config_entries": {
-    "upnp_network_scan": {
-      "label": "Allow network scan for UPnP discovery",
-      "description": "Also search for UPnP/DLNA devices with a network broadcast. Use this if some of them are not found by the regular discovery."
-    }
-  },
   "manifest": {
     "name": "Discovery",
     "description": "Handles mDNS/Zeroconf, SSDP/UPnP discovery and Music Assistant network broadcast."

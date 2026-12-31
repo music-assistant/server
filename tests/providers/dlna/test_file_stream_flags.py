@@ -71,7 +71,7 @@ def test_only_a_sonos_speaker_or_airscreen_gets_every_file_at_its_declared_lengt
     device.name = name
 
     assert (
-        PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
+        PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.declared_playback_quirks
     ) is requires_complete_files
 
 
@@ -80,7 +80,7 @@ def test_a_renderer_without_its_device_needs_no_complete_files() -> None:
     player, _device = _player(MagicMock())
     player.device = None
 
-    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES not in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES not in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])

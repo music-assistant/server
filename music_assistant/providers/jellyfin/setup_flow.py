@@ -55,6 +55,7 @@ async def run_setup(session: SetupSession) -> None:
                         ConfigValueOption(value=AUTH_METHOD_PASSWORD),
                         ConfigValueOption(value=AUTH_METHOD_QUICK_CONNECT),
                     ],
+                    expanded_options=True,
                 )
             ],
             step_id="auth_method",

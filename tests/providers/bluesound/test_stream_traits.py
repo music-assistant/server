@@ -14,7 +14,7 @@ def test_a_player_requires_a_content_length() -> None:
     """BluOS loops the audio without a content length, so every stream declares one."""
     player = BluesoundPlayer.__new__(BluesoundPlayer)
 
-    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
+    assert PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.declared_playback_quirks
 
 
 @pytest.mark.parametrize("can_seek", [True, False])

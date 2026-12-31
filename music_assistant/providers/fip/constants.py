@@ -148,4 +148,10 @@ FIP_STATIONS: dict[str, FipStation] = {
         "description": "Une webradio entièrement consacrée aux titres devenus intemporels",
         "image_id": "d16aab34-0e5c-439f-a364-31f7e0ac4abb",
     },
+    "fip_latines": {
+        "api_id": 712,
+        "name": "FIP Latines",
+        "description": "Une webradio entièrement consacrée aux musiques latines, née pour vous faire danser et voyager",
+        "image_id": "ab7ca6eb-09b3-4b6a-a710-4e5c9505dbe6",
+    },
 }

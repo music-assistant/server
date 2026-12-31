@@ -10,6 +10,10 @@
     "sendspin_static_delay_disconnected": {
       "label": "You can adjust the playback delay again once this device is back."
     },
+    "smooth_transitions": {
+      "label": "Smooth transitions",
+      "description": "Fade the music out when you pause or skip, instead of cutting it off."
+    },
     "playback_quality": {
       "disabled_reasons": {
         "lossless_uncompressed": "This player does not accept the format of this level (uncompressed PCM).",
@@ -133,6 +137,20 @@
     "source_name": {
       "label": "Name of the input",
       "description": "The name of the audio input of this device, such as Record player. Other players and Browse show it with the name of this player."
+    },
+    "source_delay": {
+      "label": "Delay of the input",
+      "description": "How long the audio of this device is held back before it plays. Choose a longer delay when that audio drops out.",
+      "options": {
+        "low": "Low",
+        "normal": "Normal",
+        "high": "High"
+      },
+      "option_descriptions": {
+        "low": "For a device on a network cable.",
+        "normal": "For a device with good Wi-Fi.",
+        "high": "For a device with weak Wi-Fi. Its audio plays about a second later."
+      }
     },
     "allow_audio_analysis": {
       "label": "[%key:common::config_entries::allow_audio_analysis::label%]",
@@ -267,16 +285,16 @@
     },
     "awaiting_device": {
       "title": "Waiting for the device",
-      "description": "Waiting for the device to start pairing.",
       "progress_text": "Waiting for the device..."
     },
     "awaiting_gesture": {
       "title": "Put the device in pairing mode",
       "description": "Put the device in pairing mode so it can provide its pairing code.",
-      "progress_text": "Waiting for the pairing gesture on the device..."
+      "progress_text": "Waiting for the device..."
     },
     "enter_pin": {
-      "title": "Enter the pairing code"
+      "title": "Enter the pairing code",
+      "description": "This device has a fixed pairing code. Enter it to set up a secure connection."
     },
     "enter_dynamic_pin": {
       "title": "Enter the pairing code",
@@ -288,7 +306,6 @@
     },
     "confirming": {
       "title": "Finishing pairing",
-      "description": "Completing the secure pairing with the device.",
       "progress_text": "Completing pairing with the device..."
     },
     "abort": {

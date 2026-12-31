@@ -17,6 +17,7 @@ from music_assistant.constants import CONF_ALLOW_AUDIO_ANALYSIS, CONF_PROTOCOL_K
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers.sendspin.constants import (
     CONF_SOURCE_AUTOSTART_TARGET,
+    CONF_SOURCE_DELAY,
     CONF_SOURCE_NAME,
     DEFAULT_SOURCE_NAME,
     SOURCE_AUTOSTART_OFF,
@@ -26,7 +27,7 @@ from music_assistant.providers.sendspin.player import (
     SendspinPlayer,
     SendspinSourcePlayer,
 )
-from music_assistant.providers.sendspin.sources import SendspinSources
+from music_assistant.providers.sendspin.sources import BRIDGE_LATENCY_MS, SendspinSources
 
 if TYPE_CHECKING:
     from aiosendspin.server.client import SendspinClient
@@ -136,6 +137,21 @@ async def test_no_analysis_switch_for_a_client_without_a_source_role() -> None:
     """A plain speaker has no input to analyse."""
     player = _player(negotiated_role_ids=["player@v1"], line_sense=False, known_players=[])
     assert CONF_ALLOW_AUDIO_ANALYSIS not in {e.key for e in await _all_entries(player)}
+
+
+async def test_a_source_offers_the_delay_of_its_input() -> None:
+    """How long the audio of an input is held back can be chosen for each input."""
+    player = _player(negotiated_role_ids=["source@v1"], line_sense=False, known_players=[])
+    entry = next((e for e in await _all_entries(player) if e.key == CONF_SOURCE_DELAY), None)
+    assert entry is not None
+    assert [option.value for option in entry.options or []] == list(BRIDGE_LATENCY_MS)
+    assert entry.default_value == "normal"
+
+
+async def test_no_delay_for_a_client_without_a_source_role() -> None:
+    """A plain speaker has no input to hold the audio back of."""
+    player = _player(negotiated_role_ids=["player@v1"], line_sense=False, known_players=[])
+    assert CONF_SOURCE_DELAY not in {e.key for e in await _all_entries(player)}
 
 
 async def test_a_speaker_with_an_input_offers_a_name_for_it() -> None:

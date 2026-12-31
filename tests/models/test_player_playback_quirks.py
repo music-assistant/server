@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from music_assistant.models.player_protocol import PlaybackQuirk
-from tests.common import MockProtocol, MockProvider
+from tests.common import MockProtocol, MockProvider, mock_player_mass
 
 DEPRECATED_PROPERTIES = [
     ("fetches_files", PlaybackQuirk.FETCHES_FILES),
@@ -88,4 +88,4 @@ def _protocol(protocol_class: type[MockProtocol]) -> MockProtocol:
 
     :param protocol_class: The class of the protocol.
     """
-    return protocol_class(MockProvider("test"), "player_1", "Player")
+    return protocol_class(MockProvider("test", mass=mock_player_mass()), "player_1", "Player")

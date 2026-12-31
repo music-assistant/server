@@ -7,7 +7,7 @@ Requires the Home Assistant Plugin.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -213,7 +213,9 @@ class HomeAssistantPlayerProvider(PlayerProvider):
         """Handle Entity State event."""
         new_entity_ids: list[str] = []
 
-        def update_player_from_state_msg(entity_id: str, state: CompressedState) -> None:
+        def update_player_from_state_msg(
+            entity_id: str, state: CompressedState, removed_attributes: Collection[str] = ()
+        ) -> None:
             """Handle updating MA player with updated info in a HA CompressedState."""
             player = self._entity_players.get(entity_id)
             if player is None:
@@ -224,7 +226,7 @@ class HomeAssistantPlayerProvider(PlayerProvider):
                     return  # should not happen, but guard just in case
                 new_entity_ids.append(entity_id)
                 return
-            player.update_from_compressed_state(state)
+            player.update_from_compressed_state(state, removed_attributes)
 
         if entity_additions := event.get("a"):
             for entity_id, state in entity_additions.items():
@@ -233,7 +235,8 @@ class HomeAssistantPlayerProvider(PlayerProvider):
             for entity_id, state_diff in entity_changes.items():
                 if "+" not in state_diff:
                     continue
-                update_player_from_state_msg(entity_id, state_diff["+"])
+                removed_attributes = state_diff.get("-", {}).get("a", ())
+                update_player_from_state_msg(entity_id, state_diff["+"], removed_attributes)
         if new_entity_ids:
             self.mass.create_task(self._setup_players(new_entity_ids))
 

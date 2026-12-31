@@ -143,6 +143,7 @@ from music_assistant.providers.plex.helpers import (
     get_explicit,
     get_favorite_from_rating,
     get_musicbrainz_id,
+    get_rating,
     get_thumbnail_images,
     is_library_scan_finished,
     parse_plex_lyrics_payload,
@@ -478,6 +479,11 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         Setting this to False will query all instances of this provider for search and lookups.
         """
         return False
+
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return True
 
     @property
     def supported_features(self) -> set[ProviderFeature]:
@@ -1815,6 +1821,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_album, favorite_threshold, unlike_rating)
         ) is not None:
             album.favorite = favorite
+        album.metadata.rating = get_rating(plex_album)
 
         if plex_album.year:
             album.year = plex_album.year
@@ -1866,6 +1873,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 )
             },
         )
+        artist.metadata.rating = get_rating(plex_artist)
         if plex_artist.summary:
             artist.metadata.description = plex_artist.summary
         if images := get_thumbnail_images(plex_artist, self.instance_id):
@@ -2013,7 +2021,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         return []
 
     async def _find_mix_by_key(self, mix_key: str) -> tuple[str, str, str | None] | None:
-        """Find a 'Mix For You' by its smart-query key, falling back to cache."""
+        """Find a 'Mix For You' by its smart-query key, falling back to cache and playlog."""
         limit_value = self.config.get_value(CONF_HUB_ITEMS_LIMIT)
         limit = int(limit_value) if isinstance(limit_value, (int, float, str)) else 10
         for plex_mix in await self._get_mix_playlists(limit):
@@ -2026,6 +2034,13 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         cached = await self.mass.cache.get(key=mix_key, provider=self.instance_id)
         if isinstance(cached, dict):
             return mix_key, cached.get("title") or "[Unknown Mix]", cached.get("thumb")
+        # a played mix may never have been cached, but its playlog entry has the same details
+        played = await self.mass.music.get_playlog_name_and_image(
+            f"{MIX_ITEM_PREFIX}{mix_key}", self.instance_id, MediaType.PLAYLIST
+        )
+        if played:
+            name, image = played
+            return mix_key, name, image.path if image else None
         return None
 
     async def _parse_track(self, plex_track: PlexTrack) -> Track:
@@ -2062,6 +2077,7 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
             favorite := get_favorite_from_rating(plex_track, favorite_threshold, unlike_rating)
         ) is not None:
             track.favorite = favorite
+        track.metadata.rating = get_rating(plex_track)
 
         if plex_track.originalTitle and plex_track.originalTitle != plex_track.grandparentTitle:
             # The artist of the track if different from the album's artist.
