@@ -105,16 +105,19 @@ async def test_repeated_discovery_arms_a_single_reschedule(harness: DiscoveryHar
 
 
 @pytest.mark.parametrize(
-    ("source_ips", "interface_addr"),
+    ("source_ips", "interface_addr", "networks_to_scan"),
     [
-        (["192.168.20.5"], "192.168.20.5"),
+        (["192.168.20.5"], "192.168.20.5", ["192.168.20.5/24"]),
         # searches every network by itself
-        (["192.168.1.10", "192.168.20.5"], None),
-        ([], None),
+        (["192.168.1.10", "192.168.20.5"], None, None),
+        ([], None, None),
     ],
 )
 async def test_speakers_are_searched_on_the_network_of_the_players(
-    harness: DiscoveryHarness, source_ips: list[str], interface_addr: str | None
+    harness: DiscoveryHarness,
+    source_ips: list[str],
+    interface_addr: str | None,
+    networks_to_scan: list[str] | None,
 ) -> None:
     """
     The search stays on the network the players are on when there is only one.
@@ -122,6 +125,7 @@ async def test_speakers_are_searched_on_the_network_of_the_players(
     :param harness: The bare MusicAssistant to run the discovery with.
     :param source_ips: The address of this host on each network players can be on.
     :param interface_addr: The address the search is limited to.
+    :param networks_to_scan: The networks the optional network scan is limited to.
     """
     harness.mass.streams.get_source_ips.return_value = source_ips  # type: ignore[attr-defined]
     provider = harness.make_provider()
@@ -130,6 +134,37 @@ async def test_speakers_are_searched_on_the_network_of_the_players(
         await provider.discover_players()
 
     assert search.call_args.kwargs["interface_addr"] == interface_addr
+    assert search.call_args.kwargs["networks_to_scan"] == networks_to_scan
+
+
+async def test_the_household_is_looked_up_on_the_network_of_the_players(
+    harness: DiscoveryHarness,
+) -> None:
+    """A household of another network must not become the default, nor be remembered as such."""
+    cache: dict[str, list[str]] = {}
+    harness.mass.cache = MagicMock(
+        get=AsyncMock(side_effect=cache.get),
+        set=AsyncMock(side_effect=lambda key, value, _expiration: cache.update({key: value})),
+    )
+    households = {"192.168.20.5": "Sonos_picked", "192.168.1.10": "Sonos_other"}
+    provider = harness.make_provider()
+    found: dict[str, list[str]] = {}
+
+    for source_ip, household in households.items():
+        harness.mass.streams.get_source_ips.return_value = [source_ip]  # type: ignore[attr-defined]
+        response = AsyncMock(status=200)
+        response.text.return_value = f"<HouseholdControlID>{household}</HouseholdControlID>"
+        session = MagicMock()
+        session.get.return_value.__aenter__.return_value = response
+        harness.mass._http_session = session
+        with patch(
+            "music_assistant.providers.sonos_s1.provider.scan_network",
+            return_value={MagicMock(ip_address="192.0.2.1")},
+        ) as scan:
+            found[source_ip] = await provider._discover_household_ids()
+        assert scan.call_args.kwargs["networks_to_scan"] == [f"{source_ip}/24"]
+
+    assert found == {source_ip: [household] for source_ip, household in households.items()}
 
 
 def test_another_network_is_searched_at_once() -> None:

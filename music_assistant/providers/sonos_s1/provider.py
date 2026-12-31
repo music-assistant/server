@@ -120,7 +120,7 @@ class SonosPlayerProvider(PlayerProvider):
         allow_network_scan = self.config.get_value(CONF_NETWORK_SCAN)
         if not (household_id := self.config.get_value(CONF_HOUSEHOLD_ID)):
             household_id = "Sonos"
-        source_ips = await self.mass.streams.get_source_ips()
+        search_ip, networks_to_scan = await self._get_search_network()
 
         def do_discover() -> None:
             """Run discovery and add players in executor thread."""
@@ -130,10 +130,10 @@ class SonosPlayerProvider(PlayerProvider):
                 discovered_devices: set[SoCo] = (
                     discover(
                         timeout=30,
-                        # it searches either one network or all of them
-                        interface_addr=source_ips[0] if len(source_ips) == 1 else None,
+                        interface_addr=search_ip,
                         household_id=household_id,
                         allow_network_scan=allow_network_scan,
+                        networks_to_scan=networks_to_scan,
                     )
                     or set()
                 )
@@ -211,14 +211,19 @@ class SonosPlayerProvider(PlayerProvider):
 
     async def _discover_household_ids(self, prefer_s1: bool = True) -> list[str]:
         """Discover the HouseHold ID of S1 speaker(s) the network."""
-        if cache := await self.mass.cache.get("sonos_household_ids"):
+        search_ip, networks_to_scan = await self._get_search_network()
+        # another network can have another household
+        cache_key = f"sonos_household_ids.{search_ip}"
+        if cache := await self.mass.cache.get(cache_key):
             return cast("list[str]", cache)
         household_ids: list[str] = []
 
         def get_all_sonos_ips() -> set[SoCo]:
             """Run full network discovery and return IP's of all devices found on the network."""
             discovered_zones: set[SoCo] | None
-            if discovered_zones := scan_network(multi_household=True):
+            if discovered_zones := scan_network(
+                multi_household=True, networks_to_scan=networks_to_scan
+            ):
                 return {zone.ip_address for zone in discovered_zones}
             return set()
 
@@ -236,5 +241,19 @@ class SonosPlayerProvider(PlayerProvider):
                             "</HouseholdControlID>"
                         )[0]
                         household_ids.append(household_id)
-        await self.mass.cache.set("sonos_household_ids", household_ids, 3600)
+        await self.mass.cache.set(cache_key, household_ids, 3600)
         return household_ids
+
+    async def _get_search_network(self) -> tuple[str | None, list[str] | None]:
+        """
+        Return where to search for speakers, as the arguments SoCo takes.
+
+        Returns the address of this host to search from and the networks to scan, both None to
+        search every network.
+        """
+        source_ips = await self.mass.streams.get_source_ips()
+        # SoCo searches either one network or all of them
+        if len(source_ips) != 1:
+            return None, None
+        # a /24 is also the most that SoCo scans of a network by itself
+        return source_ips[0], [f"{source_ips[0]}/24"]
