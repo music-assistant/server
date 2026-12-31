@@ -16,6 +16,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     PROVIDER_LOUDNESS_DOMAIN,
     AudioAnalysisController,
     album_loudness_from_tracks,
+    stereo_mix_loudness,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -147,6 +148,27 @@ async def test_a_value_from_tags_or_the_provider_wins_over_the_measured_one(
         await ctrl.get_album_loudness([_track(100, ("t1", FS, mp3)), _track(100, ("t2", FS, mp3))])
         == -8.0
     )
+
+
+@pytest.mark.parametrize(
+    ("provided", "measured", "channels", "expected"),
+    [
+        pytest.param(-8.0, None, 2, -8.0, id="stereo"),
+        pytest.param(-8.0, None, 6, -15.66, id="5.1"),
+        pytest.param(-8.0, -15.0, 8, -17.89, id="7.1"),
+        pytest.param(None, -8.0, 6, -8.0, id="measured"),
+        # read back from a tag, which has two decimals
+        pytest.param(-18 - -9.66, -8.34, 6, -8.34, id="tag of the measurement"),
+        pytest.param(None, None, 6, None, id="no value"),
+    ],
+)
+def test_the_loudness_of_the_stereo_mix(
+    provided: float | None, measured: float | None, channels: int, expected: float | None
+) -> None:
+    """A provided value is that of the layout, unless it is the measured one."""
+    loudness = stereo_mix_loudness(provided, measured, channels)
+
+    assert loudness == (None if expected is None else pytest.approx(expected, abs=0.001))
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
@@ -42,7 +43,12 @@ from music_assistant.controllers.streams.kept_streams import KeptStreamKey, Kept
 from music_assistant.controllers.streams.live_sources import LiveSources
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from music_assistant.helpers.ffmpeg import check_ffmpeg_version, get_ffmpeg_stream
-from music_assistant.models.player_protocol import Delivery, PlayableFormat, PlayerProtocol
+from music_assistant.models.player_protocol import (
+    Delivery,
+    PlayableFormat,
+    PlaybackQuirk,
+    PlayerProtocol,
+)
 from tests.common import pass_live_dsp_through
 
 if TYPE_CHECKING:
@@ -131,7 +137,7 @@ def mock_protocol(**attributes: Any) -> MagicMock:
 
     :param attributes: The attributes of the protocol.
     """
-    protocol = MagicMock(**attributes)
+    protocol = MagicMock(**{"needs_short_hls_segments": False, **attributes})
     protocol.deliveries_for = MethodType(PlayerProtocol.deliveries_for, protocol)
     return protocol
 
@@ -319,8 +325,7 @@ class SingleItemRig:
         self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
-            fetches_files=True,
-            requires_complete_files=False,
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
         )
         self.player.get_supported_sample_rates.return_value = [(44100, 16), (48000, 24)]
         # the pacing arguments of every encode that was started
@@ -492,7 +497,7 @@ def require_complete_files(
     :param crossfade: Whether the queue fades its tracks into each other.
     :param fade_pending: Whether the item before has mixed a fade into the track.
     """
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     rig.player.supported_features = {PlayerFeature.GAPLESS_PLAYBACK} if gapless else set()
     if crossfade:
         rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
@@ -579,8 +584,7 @@ class CrossfadeQueueRig:
         self.player = mock_protocol(
             protocol_id=PLAYER_ID,
             group_members=[],
-            fetches_files=True,
-            requires_complete_files=False,
+            playback_quirks={PlaybackQuirk.FETCHES_FILES},
             supported_features={PlayerFeature.GAPLESS_PLAYBACK},
         )
 
@@ -896,6 +900,7 @@ def single_item_handler_stopping_early(
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
     protocol = MagicMock(protocol_id="player-1", display_name="Player")
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.provider.domain = player_provider_domain
     protocol.supported_features = {PlayerFeature.GAPLESS_PLAYBACK}
     mass.players.get_output_protocol.return_value = protocol
@@ -931,7 +936,7 @@ def single_item_handler_stopping_early(
                 content_type=ContentType.FLAC, sample_rate=44100, bit_depth=16, channels=2
             )
         )
-        protocol.requires_content_length = False
+        protocol.playback_quirks = set()
         controller._update_audio_processing_context = MagicMock()
         audio.get_player_output_plan = MagicMock(return_value=SimpleNamespace(filter_params=[]))
 
@@ -980,9 +985,9 @@ def flow_handler_stopping_at_encode(
     )
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = start_queue_item
-    mass.config.get_protocol_value.return_value = "disabled"
     protocol = MagicMock(protocol_id="player-1", display_name="Player", group_members=[])
-    protocol.requires_content_length = False
+    protocol.icy_metadata = IcyMetadata.DISABLED
+    protocol.playback_quirks = set()
     mass.players.get_output_protocol.return_value = protocol
 
     audio = MagicMock()
@@ -1097,13 +1102,13 @@ def native_handler_stopping_at_output_plan(
     mass.player_queues.flow_stream_finished.return_value = False
     mass.player_queues.get_item.return_value = queue_item
     mass.config.get_raw_core_config_value.return_value = 8
-    mass.config.get_protocol_value.return_value = "disabled"
 
     group_members = ["protocol-1", "protocol-2"]
     protocol = MagicMock(protocol_id="protocol-1", display_name="Player")
     protocol.group_members = group_members
+    protocol.icy_metadata = IcyMetadata.DISABLED
     protocol.supported_features = set()
-    protocol.requires_content_length = False
+    protocol.playback_quirks = set()
     mass.players.get_output_protocol.return_value = protocol
     # the queue's player is no group that shares one stream with its members
     mass.players.get_player.return_value.own_protocol.get_shared_stream.return_value = None
@@ -1152,7 +1157,6 @@ def serve_flac_as_hls(ctrl: Any, player: MagicMock) -> None:
     player.playable_formats = [FLAC_AS_HLS]
     player.output_codec_for.return_value = ContentType.FLAC
     player.flow_mode = False
-    player.requires_content_length = False
     ctrl._hls_streams = KeptStreams()
     ctrl._live_hls_streams = KeptStreams()
 

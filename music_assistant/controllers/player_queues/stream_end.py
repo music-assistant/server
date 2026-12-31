@@ -3,9 +3,10 @@ Stream end handling for the Player Queues controller.
 
 The queue's side of what the streams controller reports about a stream that ended or was lost:
 resuming a queue that got items added after its flow stream was fully generated, telling a stream
-that ended from one its player lost, and restarting a queue whose player lost its stream. Owns no
-per-queue state; it is mixed into the controller and reads/mutates the controller's
-`PlayerQueueData` records.
+that ended from one its player lost, restarting a queue whose player lost its stream, and moving a
+queue past an item that streamed to its end when its player asks for it again. Owns no per-queue
+state; it is mixed into the controller and reads/mutates the controller's `PlayerQueueData`
+records.
 """
 
 from __future__ import annotations
@@ -216,6 +217,25 @@ class StreamEndMixin(_PlayerQueuesBase):
             )
         return True
 
+    def move_past_ended_item(self, queue_id: str, session_id: str, queue_item_id: str) -> None:
+        """
+        Play the item after an item that streamed to its end, for a player that asks for it again.
+
+        For a radio item whose source ended: a player that opens its stream again (Sonos does so
+        with a stream url) would replay it over and over. Without an item after it, the player
+        is stopped and the queue stays on the item. The queue moves on once, and only while
+        the session plays the item and no command took the queue over.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item streamed to its end in.
+        :param queue_item_id: The item that streamed to its end.
+        """
+        # a player asks for the stream again more than once: the requests share one task
+        self.mass.create_task(
+            self._move_past_ended_item(queue_id, session_id, queue_item_id),
+            task_id=f"move_past_ended_item_{queue_id}_{session_id}",
+        )
+
     def _lost_flow_stream_restartable(
         self, queue_id: str, session_id: str, queue_item_id: str | None = None
     ) -> bool:
@@ -242,6 +262,11 @@ class StreamEndMixin(_PlayerQueuesBase):
             or current_item.queue_item_id != queue_item_id
         ):
             # the queue moved on from the lost item, for example by a skip at the device
+            return False
+        if queue_item_id is not None and self.mass.streams.served_to_end(
+            queue_id, session_id, queue_item_id
+        ):
+            # all of its audio went out: its source ended, the stream was not lost
             return False
         player = self.mass.players.get_player(self.player_id_for(queue_id))
         return player is not None and not player.offline_by_power_control
@@ -283,3 +308,42 @@ class StreamEndMixin(_PlayerQueuesBase):
                 # paused, stopped or taken over at the device while this waited for the lock
                 return
             await self.resume(queue_id, fade_in=False)
+
+    async def _move_past_ended_item(
+        self, queue_id: str, session_id: str, queue_item_id: str
+    ) -> None:
+        """
+        Play the item after an item that streamed to its end, or stop the player without one.
+
+        :param queue_id: The queue the item belongs to.
+        :param session_id: The playback session the item streamed to its end in.
+        :param queue_item_id: The item that streamed to its end.
+        """
+        async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
+            # a command that held or waited for the lock (stop, next, play) went first, and a
+            # move made already started another session
+            queue_data = self.queue_data_or_none(queue_id)
+            if (
+                queue_data is None
+                or queue_data.session_id != session_id
+                or queue_data.halted_by_command
+                # a step (next, previous) or start that did not play yet takes over the queue
+                or queue_data.transitioning
+                or (item := queue_data.queue.current_item) is None
+                or item.queue_item_id != queue_item_id
+            ):
+                return
+            queue = queue_data.queue
+            if (next_item := self.get_next_item(queue_id, queue_item_id)) is None or (
+                next_index := self.index_by_id(queue_id, next_item.queue_item_id)
+            ) is None:
+                self.logger.info(
+                    "%s played %s to its end, stopping its player", queue.display_name, item.name
+                )
+                await self._handle_stop(queue_id)
+                return
+            self.logger.info(
+                "%s played %s to its end, starting the next item", queue.display_name, item.name
+            )
+            with self.mass.players.without_member_power_on():
+                await self.play_index(queue_id, next_index)

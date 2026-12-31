@@ -42,9 +42,9 @@ https://contributors.music-assistant.io/providers/other-providers/#plugin-provid
 
 from __future__ import annotations
 
-import html
 from collections.abc import AsyncGenerator, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import quote
 
 from aiohttp import web
 from music_assistant_models.config_entries import ConfigActionResult
@@ -54,7 +54,7 @@ from music_assistant_models.enums import (
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
 from music_assistant_models.media_items import (
     AudioSource,
     Playlist,
@@ -66,6 +66,7 @@ from music_assistant_models.media_items.audio_format import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.media_capabilities import SourceControlValue
 from music_assistant.models.plugin import PluginProvider
 
@@ -105,6 +106,10 @@ SUPPORTED_FEATURES = {
     ProviderFeature.AUDIO_SOURCE,
     ProviderFeature.SCROBBLE,
 }
+
+# the kinds of media item the page shows, and how many it resolves in one request
+PAGE_MEDIA_TYPES: Final = (MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST, MediaType.PLAYLIST)
+MAX_PAGE_ITEMS: Final = 25
 
 
 async def setup(
@@ -193,8 +198,12 @@ class MyDemoPluginprovider(PluginProvider):
         # look the item up yourself, as below.
         # Answer nothing, or a ConfigActionResult with a message the app shows and/or a url
         # it opens once; its translation_key is looked up in config_actions of strings.json.
+        # A provider that declares a "page" can also answer open_page: a path relative to that
+        # page, with an optional query, that the app opens (show_on_page below).
         # Raise a MusicAssistantError to tell the user the action failed: get_item_by_uri
         # below raises MediaNotFoundError for an unknown item.
+        if action_id == "show_on_page":
+            return ConfigActionResult(open_page=f"item?uri={quote(uri)}")
         if action_id != "show_item":
             return await super().handle_menu_action(action_id, uri, player_id)
         item = await self.mass.music.get_item_by_uri(uri)
@@ -248,17 +257,26 @@ class MyDemoPluginprovider(PluginProvider):
         """Serve a request to the page of this provider instance."""
         # OPTIONAL
         # Implement when manifest.json declares a "page", such as a small web interface. The
-        # app lists it in its main menu, and opens it in a new tab behind a short-lived address
-        # for the user who chose it. The server calls this as that user (get_current_user())
-        # for every request to it, with the path after the page's root. The page runs
-        # sandboxed: it gets no token and can not reach the app, so it talks to the provider
-        # through relative urls to its own sub-paths.
-        user = get_current_user()
-        name = user.display_name or user.username if user else ""
-        return web.Response(
-            text=f"<!doctype html><p>Hello {html.escape(name)}, from the demo plugin.</p>",
-            content_type="text/html",
-        )
+        # app lists it in its main menu and shows it inside the app, or in a tab of its own,
+        # behind a short-lived address for the user who chose it. The server calls this as
+        # that user (get_current_user()) for every request to it, with the path after the
+        # page's root. The page runs sandboxed: it gets no token and can not reach the app, so
+        # it talks to the provider through relative urls to its own sub-paths. PAGE_HTML at the
+        # bottom of this file shows what a page can use inside the app.
+        if path == "api/status":
+            user = get_current_user()
+            return web.json_response(
+                {
+                    "user": user.display_name or user.username if user else "",
+                    "source_in_use": self._in_use_by_player is not None,
+                }
+            )
+        if path == "api/items" and request.method == "POST":
+            return await self._answer_page_items(request)
+        if path in ("", "item"):
+            # "item" is the path the show_on_page menu action answers; the page reads its query
+            return web.Response(text=PAGE_HTML, content_type="text/html")
+        return web.Response(status=404)
 
     async def get_audio_sources(self) -> list[AudioSource]:
         """Return the AudioSources this plugin currently exposes."""
@@ -569,3 +587,159 @@ class MyDemoPluginprovider(PluginProvider):
         # ProviderMappings pointing to real music providers so MA's playback
         # path resolves normally.
         return []
+
+    async def _answer_page_items(self, request: web.Request) -> web.Response:
+        """Answer the name and kind of each media item whose uri the page posts."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        uris = body.get("uris") if isinstance(body, dict) else None
+        if (
+            not isinstance(uris, list)
+            or not 0 < len(uris) <= MAX_PAGE_ITEMS
+            or not all(isinstance(uri, str) for uri in uris)
+        ):
+            return web.json_response(
+                {"error": f'Post 1 to {MAX_PAGE_ITEMS} uris as {{"uris": [...]}}'}, status=400
+            )
+        # resolve what the user picked and nothing more: a page never walks a catalogue
+        items = []
+        try:
+            for uri in uris:
+                # only media items: a URL would make the server look up that address, and so
+                # would a built-in track, whose id is an address
+                media_type, provider, _ = await parse_uri(uri)
+                if media_type not in PAGE_MEDIA_TYPES or (
+                    provider == "builtin" and media_type == MediaType.TRACK
+                ):
+                    return web.json_response({"error": f"Not a media item: {uri}"}, status=400)
+                item = await self.mass.music.get_item_by_uri(uri)
+                items.append({"uri": item.uri, "name": item.name, "media_type": item.media_type})
+        except MusicAssistantError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        return web.json_response({"items": items})
+
+
+# The page of this provider. It works both inside the app and in a tab of its own, so it
+# keeps working on a server whose app still opens pages in a tab.
+PAGE_HTML: Final = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo plugin page</title>
+<style>
+  /* Inside the app the page gets the app's theme as --ma-* variables on :root, and
+     data-ma-scheme="light" or "dark" on <html>. In a tab of its own they are absent,
+     so every var() has a fallback. */
+  html:not([data-ma-scheme]) { color-scheme: light dark; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--ma-background, Canvas);
+    color: var(--ma-foreground, CanvasText);
+    font-family: var(--ma-font-family, system-ui, sans-serif);
+  }
+  .card {
+    margin-bottom: 12px;
+    padding: 4px 16px 12px;
+    background: var(--ma-card, Canvas);
+    color: var(--ma-card-foreground, CanvasText);
+    border: 1px solid var(--ma-border, GrayText);
+    border-radius: var(--ma-radius, 0.625rem);
+  }
+  .muted { color: var(--ma-muted-foreground, GrayText); }
+  button {
+    padding: 8px 14px;
+    background: var(--ma-primary, #03a9f4);
+    color: var(--ma-primary-foreground, #fff);
+    border: 0;
+    border-radius: var(--ma-radius, 0.625rem);
+    font: inherit;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <p id="status" class="muted">Loading…</p>
+  <button id="pick" hidden>Pick tracks</button>
+</div>
+<div id="items" class="card" hidden></div>
+<script>
+  // Keep scripts and styles inline: inside the app a page can load nothing else.
+  // Request only the page's own paths, written relative as below: they resolve against
+  // document.baseURI, the page's own address. Inside the app the app relays them, in a tab
+  // of its own they go straight to the server. Read the page's address and query from
+  // document.baseURI too, never from location: inside the app that is about:srcdoc.
+  // window.musicAssistant exists only inside the app, so check for it before using it.
+  const ma = window.musicAssistant;
+  const statusLine = document.getElementById("status");
+  const itemsCard = document.getElementById("items");
+
+  async function loadStatus() {
+    try {
+      const status = await (await fetch("api/status")).json();
+      const state = status.source_in_use ? "in use" : "free";
+      statusLine.textContent = `Hello ${status.user}, the demo audio source is ${state}.`;
+      ma?.setTitle(status.user);
+    } catch {
+      statusLine.textContent = "The demo plugin can not be reached.";
+    }
+  }
+
+  // Show the media items of these uris, with a button that opens each one in the app.
+  async function showItems(uris, heading) {
+    let response, answer;
+    try {
+      response = await fetch("api/items", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ uris }),
+      });
+      answer = await response.json();
+    } catch {
+      // not JSON, such as the text of an address that expired in a tab of its own
+      response = { ok: false };
+      answer = { error: "The demo plugin can not be reached, reload the page." };
+    }
+    const title = document.createElement("h3");
+    title.textContent = response.ok ? heading : answer.error;
+    itemsCard.replaceChildren(title);
+    for (const item of answer.items ?? []) {
+      const row = document.createElement("p");
+      row.textContent = `${item.name} (${item.media_type}) `;
+      if (ma) {
+        const open = document.createElement("button");
+        open.textContent = "Open";
+        open.onclick = () => ma.openItem(item.uri);
+        row.append(open);
+      }
+      itemsCard.append(row);
+    }
+    itemsCard.hidden = false;
+    return answer.items ?? [];
+  }
+
+  // the show_on_page menu action opens the page at item?uri=<uri of the item>
+  const chosen = new URL(document.baseURI).searchParams.get("uri");
+  if (chosen) showItems([chosen], "You chose");
+
+  if (ma?.pick) {
+    const pick = document.getElementById("pick");
+    pick.hidden = false;
+    pick.onclick = async () => {
+      // the uris the user chose in the app's search, or [] when cancelled
+      const uris = await ma.pick({ mediaTypes: ["track"], multiple: true });
+      if (!uris.length) return;
+      const items = await showItems(uris, "You picked");
+      if (items.length) ma.toast(`Picked ${items.length} track(s)`, "success");
+    };
+  }
+
+  loadStatus();
+</script>
+</body>
+</html>
+"""

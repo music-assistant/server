@@ -1,0 +1,13 @@
+{
+  "type": "metadata",
+  "domain": "listenbrainz",
+  "stage": "beta",
+  "name": "ListenBrainz",
+  "description": "Shows the most played tracks of an artist, as counted by ListenBrainz, when none of your music services ranks them.",
+  "codeowners": ["@music-assistant"],
+  "credits": ["[ListenBrainz](https://listenbrainz.org)"],
+  "requirements": [],
+  "documentation": "https://music-assistant.io/metadata-providers/listenbrainz/",
+  "multi_instance": false,
+  "builtin": false
+}

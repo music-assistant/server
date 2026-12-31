@@ -34,8 +34,13 @@ class Route:
     # domains whose subdomains MA calls the provider at, on the default port, for a provider
     # whose host varies; the domain itself does not match
     subdomains_of: frozenset[str] = frozenset()
+    # whether the first label of the host goes into the proxy's path, as its first segment, for a
+    # provider with a host per language
+    subdomain_in_path: bool = False
     # the paths that go through the proxy; one without a trailing slash matches whole segments
     path_prefixes: tuple[str, ...]
+    # the points the proxy charges for a request that leads a fetch from the provider
+    miss_cost: int
     # paths below path_prefixes that stay direct, such as an answer that differs on every call;
     # matched like path_prefixes
     direct_paths: tuple[str, ...] = ()
@@ -53,22 +58,30 @@ class Route:
     # cookies the provider sets on its callers that carry no login, matched by exact name: like
     # Cloudflare's bot cookies, they do not keep a request direct
     non_login_cookies: frozenset[str] = frozenset()
-    # whether the direct call spends a key that all installs share; only a route whose direct
-    # call does not (no key, or the user's own) may fall back to it once the budget is used up
+    # whether the direct call spends a limit that all installs share, such as an app's key or the
+    # rate limit of the User-Agent they all send; only a route whose direct call does not (no such
+    # limit, or the user's own key) may fall back to it once the budget is used up
     direct_spends_shared_key: bool = True
 
+
+# the cookies Wikimedia sets on every caller, for its statistics and the caller's region
+_WIKIMEDIA_COOKIES: Final = frozenset(
+    {"GeoIP", "NetworkProbeLimit", "WMF-Last-Access", "WMF-Last-Access-Global", "WMF-Uniq"}
+)
 
 ROUTES: Final[tuple[Route, ...]] = (
     Route(
         key="lrclib",
         hosts=frozenset({"lrclib.net"}),
         path_prefixes=("/api/get",),
+        miss_cost=1,
         direct_spends_shared_key=False,
     ),
     Route(
         key="lastfm",
         hosts=frozenset({"ws.audioscrobbler.com"}),
         path_prefixes=("/2.0/",),
+        miss_cost=5,
         app_key_params=frozenset({"api_key"}),
         # a lookup of a user's own listening data, which no other install shares
         user_credential_params=frozenset({"user"}),
@@ -77,6 +90,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         key="fanarttv",
         hosts=frozenset({"webservice.fanart.tv"}),
         path_prefixes=("/v3/music/",),
+        miss_cost=1,
         app_key_headers=frozenset({"api-key"}),
         user_credential_headers=frozenset({"client-key"}),
     ),
@@ -84,12 +98,14 @@ ROUTES: Final[tuple[Route, ...]] = (
         key="theaudiodb",
         hosts=frozenset({"www.theaudiodb.com"}),
         path_prefixes=("/api/v2/json/",),
+        miss_cost=3,
         app_key_headers=frozenset({"X-API-KEY"}),
     ),
     Route(
         key="applemusic",
         hosts=frozenset({"api.music.apple.com"}),
         path_prefixes=("/v1/catalog/",),
+        miss_cost=2,
         app_key_headers=frozenset({"Authorization"}),
         user_credential_headers=frozenset({"Music-User-Token"}),
     ),
@@ -97,6 +113,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         key="archive",
         hosts=frozenset({"archive.org"}),
         path_prefixes=("/advancedsearch.php", "/metadata/"),
+        miss_cost=1,
         # set by archive.org's error page for an item that is missing or unavailable at /download/
         non_login_cookies=frozenset({"abtest-identifier", "donation-identifier", "ia-csrf"}),
         direct_spends_shared_key=False,
@@ -105,6 +122,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         key="phishin",
         hosts=frozenset({"phish.in"}),
         path_prefixes=("/api/v2/",),
+        miss_cost=1,
         # the random show, a different one on every call
         direct_paths=("/api/v2/shows/random",),
         direct_spends_shared_key=False,
@@ -115,6 +133,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         # the catalog, the same for every user of MA's own app; playlists stay direct, as the
         # proxy's copy would hide a change to the user's own playlist
         path_prefixes=("/v1/albums", "/v1/artists", "/v1/search", "/v1/tracks"),
+        miss_cost=2,
         shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
         # the direct call carries the user's login, but spends the quota of MA's own app
         direct_spends_shared_key=True,
@@ -132,6 +151,7 @@ ROUTES: Final[tuple[Route, ...]] = (
             "/json/stats",
             "/json/tags",
         ),
+        miss_cost=1,
         direct_spends_shared_key=False,
     ),
     Route(
@@ -140,6 +160,7 @@ ROUTES: Final[tuple[Route, ...]] = (
         # searches and station details; the browse menus (/Browse.ashx) stay direct, as TuneIn
         # picks their local stations by the caller's address, and so do the streams (/Tune.ashx)
         path_prefixes=("/Search.ashx", "/Describe.ashx"),
+        miss_cost=1,
         # a request for a user, such as the favourites listing, which no other install shares
         user_credential_params=frozenset({"username"}),
         direct_spends_shared_key=False,
@@ -150,8 +171,29 @@ ROUTES: Final[tuple[Route, ...]] = (
         # the catalog, the same for every user of MA's own app in the country the request names;
         # the account's collection (/v2/userCollection...) stays direct
         path_prefixes=("/v2/albums", "/v2/artists", "/v2/searchResults", "/v2/tracks"),
+        miss_cost=2,
         shared_app_login_headers=frozenset({hdrs.AUTHORIZATION}),
         # the direct call carries the user's login, but spends the quota of MA's own app
+        direct_spends_shared_key=True,
+    ),
+    Route(
+        key="wikipedia",
+        # an edition per language, such as en.wikipedia.org
+        subdomains_of=frozenset({"wikipedia.org"}),
+        subdomain_in_path=True,
+        path_prefixes=("/w/api.php",),
+        miss_cost=1,
+        non_login_cookies=_WIKIMEDIA_COOKIES,
+        # no key, but Wikimedia limits all installs together by the User-Agent they share
+        direct_spends_shared_key=True,
+    ),
+    Route(
+        key="wikidata",
+        hosts=frozenset({"www.wikidata.org"}),
+        path_prefixes=("/w/api.php",),
+        miss_cost=1,
+        non_login_cookies=_WIKIMEDIA_COOKIES,
+        # no key, but Wikimedia limits all installs together by the User-Agent they share
         direct_spends_shared_key=True,
     ),
 )
@@ -236,7 +278,10 @@ def proxied_url(base_url: str, route: Route, url: URL) -> URL:
     :param url: The provider URL.
     """
     query = _without_params(url.raw_query_string, route.app_key_params)
-    target = f"{base_url}/v1/{route.key}{url.raw_path}"
+    path = url.raw_path
+    if route.subdomain_in_path and url.raw_host:
+        path = f"/{url.raw_host.partition('.')[0]}{path}"
+    target = f"{base_url}/v1/{route.key}{path}"
     return URL(f"{target}?{query}" if query else target, encoded=True)
 
 

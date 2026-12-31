@@ -248,6 +248,7 @@ class SlotRig:
             return_value=VolumeNormalizationMode.MEASUREMENT_ONLY
         )
         self.audio._notify_provider_streamed = MagicMock()  # type: ignore[method-assign]
+        self.audio.queue_channel_count = MagicMock(return_value=2)  # type: ignore[method-assign]
         mass.streams.audio = self.audio
 
     def play(

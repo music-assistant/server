@@ -1,15 +1,19 @@
 {
   "config_entries": {
     "api_key": {
-      "label": "API Key",
-      "description": "Your Podcast Index API key. Get your free API credentials at https://api.podcastindex.org/"
+      "label": "API Key"
     },
     "api_secret": {
-      "label": "API Secret",
-      "description": "Your Podcast Index API secret"
+      "label": "API Secret"
     },
     "stored_podcasts": {
       "label": "Subscribed Podcasts"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Enter your Podcast Index API key",
+      "description": "Podcast Index is free, but you need an API key of your own.\n\n1. Sign up at [api.podcastindex.org](https://api.podcastindex.org/signup).\n\n2. Paste the API key and the API secret you get below."
     }
   },
   "media": {

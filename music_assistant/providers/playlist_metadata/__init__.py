@@ -608,7 +608,9 @@ class PlaylistMetadataProvider(MetadataProvider):
                 if not self.mass.get_provider(provider_instance_id):
                     LOGGER.debug("Provider %s not available for URI %s", provider_instance_id, uri)
                     continue
-                artist = await self.mass.music.artists.get(item_id, provider_instance_id)
+                artist = await self.mass.music.artists.get(
+                    item_id, provider_instance_id, allow_update_metadata=False
+                )
                 if artist and artist.image:
                     artist_images[artist.name] = artist.image
             except ProviderUnavailableError:
@@ -632,7 +634,9 @@ class PlaylistMetadataProvider(MetadataProvider):
                 if not self.mass.get_provider(provider_instance_id):
                     LOGGER.debug("Provider %s not available for URI %s", provider_instance_id, uri)
                     continue
-                album = await self.mass.music.albums.get(item_id, provider_instance_id)
+                album = await self.mass.music.albums.get(
+                    item_id, provider_instance_id, allow_update_metadata=False
+                )
                 if album and album.image:
                     album_images[album.name] = album.image
             except ProviderUnavailableError:

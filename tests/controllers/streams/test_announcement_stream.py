@@ -23,7 +23,9 @@ from music_assistant.controllers.streams.announcements import (
     AnnouncementRender,
     AnnouncementRenderer,
 )
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.controller import StreamsController
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import Download
 
 PCM_FORMAT = AudioFormat(
@@ -391,7 +393,7 @@ def _rendering_through(protocol: MagicMock) -> MagicMock:
 
 def _protocol_requiring_content_length(required: bool) -> MagicMock:
     """Return a protocol double that tells whether it needs a content length."""
-    return MagicMock(requires_content_length=required)
+    return MagicMock(playback_quirks={PlaybackQuirk.REQUIRES_CONTENT_LENGTH} if required else set())
 
 
 ANNOUNCEMENT_AUDIO = b"announcement-audio"
@@ -417,6 +419,7 @@ def _announcement_controller(fixed_content_length: bool) -> tuple[StreamsControl
     """Build a controller serving one pending announcement for player 'player1'."""
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
+    controller.audio = StreamsAudio(mass)
     controller.logger = logging.getLogger("test.streams.announcement")
     controller.announcement_renderer = AnnouncementRenderer()
     controller.announcement_renderer._by_player = {"player1": _announce_data(None)}

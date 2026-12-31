@@ -69,6 +69,7 @@ async def cached_listing[ItemT: MediaItem](
     *,
     item_type: Any,
     narrowed_to: Sequence[str] | None = None,
+    user_id: str | None = None,
     expiration: int = LISTING_CACHE_EXPIRATION,
 ) -> list[ItemT]:
     """
@@ -88,9 +89,10 @@ async def cached_listing[ItemT: MediaItem](
         them from the cache.
     :param narrowed_to: The provider instances the calling user's music sources narrow
         the assembly to, when they do.
+    :param user_id: The user the listing is composed for, when each user has their own.
     :param expiration: How many seconds the assembled listing is served from the cache.
     """
-    key = _key(listing, narrowed_to)
+    key = _key(listing, narrowed_to, user_id)
     entry = f"{uri}|{key}"
     while (items := await _read(mass, uri, key, item_type)) is None:
         if (fill := _fills.get(entry)) is None:
@@ -111,6 +113,29 @@ async def cached_listing[ItemT: MediaItem](
         if error is not None:
             raise error
     return cast("list[ItemT]", items)
+
+
+async def kept_listing[ItemT: MediaItem](
+    mass: MusicAssistant,
+    listing: ListingType,
+    uri: str,
+    *,
+    item_type: Any,
+    narrowed_to: Sequence[str] | None = None,
+    user_id: str | None = None,
+) -> list[ItemT] | None:
+    """
+    Return a container's complete listing while the cache holds it, None when it does not.
+
+    :param mass: The MusicAssistant instance.
+    :param listing: The listing asked for.
+    :param uri: The uri of the container the listing belongs to.
+    :param item_type: The type of the items, to rebuild them from the cache.
+    :param narrowed_to: The provider instances the calling user's music sources narrow
+        the assembly to, when they do.
+    :param user_id: The user the listing is composed for, when each user has their own.
+    """
+    return await _read(mass, uri, _key(listing, narrowed_to, user_id), item_type)
 
 
 async def extend_listing[ItemT: MediaItem](
@@ -299,11 +324,15 @@ async def _keep(
         )
 
 
-def _key(listing: ListingType, narrowed_to: Sequence[str] | None) -> str:
-    """Return the cache key of a listing, per set of provider instances it is narrowed to."""
+def _key(
+    listing: ListingType, narrowed_to: Sequence[str] | None, user_id: str | None = None
+) -> str:
+    """Return the cache key of a listing, per set of provider instances and user it is for."""
     key = listing.value
     if narrowed_to is not None:
         key += f".{','.join(sorted(narrowed_to))}"
+    if user_id is not None:
+        key += f"|user:{user_id}"
     return key
 
 

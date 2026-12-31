@@ -11,19 +11,23 @@
     },
     "url": {
       "label": "WebDAV URL",
-      "description": "The base URL of your WebDAV server (e.g., https://example.com/webdav)"
+      "description": "Include the path to the folder, for example `https://example.com/webdav/music`."
     },
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "Username for WebDAV authentication (leave empty for no authentication)"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "Password for WebDAV authentication"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "verify_ssl": {
-      "label": "Verify SSL certificate",
-      "description": "Verify SSL certificates when connecting to HTTPS WebDAV servers"
+      "label": "[%key:common::config_entries::verify_ssl::label%]",
+      "description": "Check the certificate of the server on an `https://` address. Turn this on, unless the server uses a certificate that is not trusted, such as a self-signed one."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to your WebDAV server",
+      "description": "Choose what you want to add, and enter the address of the folder it is in. Leave the username and password empty when your server does not ask for them.\n\nMusic, audiobooks and podcasts each need a source of their own, so add WebDAV again for the next one."
     }
   },
   "manifest": {

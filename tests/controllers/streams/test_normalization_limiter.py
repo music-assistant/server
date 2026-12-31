@@ -153,8 +153,13 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
             filter_params: list[str] | None = None,
             exact_seek: bool = False,
             gain_stage: object = None,
+            channel_conform: bool = True,
+            lead_in: object = None,
+            start_on_lead_in: bool = True,
+            filter_gain: float = 0.0,
         ) -> AsyncGenerator[bytes]:
-            del output_format, seek_position_ms, exact_seek, gain_stage
+            del output_format, seek_position_ms, exact_seek, gain_stage, channel_conform
+            del lead_in, start_on_lead_in, filter_gain
             test_harness.filter_params = filter_params or []
             empty: tuple[bytes, ...] = ()
             for chunk in empty:
@@ -289,6 +294,17 @@ async def test_player_dsp_decides_limiter(
     filters = await harness.stream_filters()
 
     assert (LIMITER in filters) is expect_limiter
+
+
+@pytest.mark.asyncio
+async def test_room_correction_alone_leaves_limiting_to_normalization(harness: _Harness) -> None:
+    """A player that plays only its room correction has its DSP off, so normalization keeps its limiter."""
+    harness.add_player(QUEUE_ID)
+    harness.mass.room_correction.playing_profile.return_value = SimpleNamespace(
+        profile_id="profile-1", name="Sofa"
+    )
+
+    assert LIMITER in await harness.stream_filters()
 
 
 @pytest.mark.asyncio

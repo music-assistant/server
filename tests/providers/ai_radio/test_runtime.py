@@ -9,11 +9,15 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import ImageType, ProviderFeature, ProviderType
-from music_assistant_models.errors import MediaNotFoundError, MusicAssistantError
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    MusicAssistantError,
+    ResourceTemporarilyUnavailable,
+)
 from music_assistant_models.media_items import MediaItemImage
 
 from music_assistant.helpers.datetime import now as host_now
@@ -30,6 +34,7 @@ from music_assistant.providers.ai_radio.constants import (
 )
 from music_assistant.providers.ai_radio.models import PlannedSection, Slot
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
+from tests.common import use_ai_controller
 
 from .events import ProviderEventRecorder
 
@@ -128,6 +133,7 @@ def _create_engine_mass(feature: ProviderFeature, *providers: Any, **attrs: Any)
             return list(providers) if requested == feature else []
 
     mass = DummyMass()
+    use_ai_controller(mass)
     for key, value in attrs.items():
         setattr(mass, key, value)
     return mass
@@ -559,14 +565,14 @@ def test_plan_sections_ignores_invalid_optional_chance() -> None:
     assert planned == []
 
 
-async def test_generate_text_wraps_not_connected_error() -> None:
-    """Raise an actionable MusicAssistantError when the AI engine is disconnected."""
+async def test_generate_text_passes_on_the_error_of_a_failed_engine() -> None:
+    """An engine that fails fails the section, without the error text of the engine."""
 
     class NotConnected(Exception):
-        """Match hass_client NotConnected exception name."""
+        """An error of the library an engine uses, no MusicAssistantError."""
 
     plugin = _create_ai_plugin("hass_1", "ai_task.default")
-    plugin.ai_query = AsyncMock(side_effect=NotConnected)
+    plugin.ai_query = AsyncMock(side_effect=NotConnected("secret"))
     runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.default"})
     _set_runtime_mass(
         runtime,
@@ -575,14 +581,14 @@ async def test_generate_text_wraps_not_connected_error() -> None:
         ),
     )
 
-    with pytest.raises(MusicAssistantError) as error:
+    with pytest.raises(ResourceTemporarilyUnavailable) as error:
         await runtime._generate_text(
             instructions="test",
             prompt="test prompt",
             web_mode="disabled",
         )
-    assert "not connected" in str(error.value).lower()
-    assert "hass_1/ai_task.default" in str(error.value)
+    assert error.value.translation_key == "text_engine_failed"
+    assert "secret" not in str(error.value)
 
 
 async def test_generate_text_fails_the_section_when_the_engine_stalls(
@@ -611,28 +617,28 @@ async def test_generate_text_fails_the_section_when_the_engine_stalls(
             prompt="test prompt",
             web_mode="disabled",
         )
-    assert "did not respond within" in str(error.value)
+    assert error.value.translation_key == "text_engine_timeout"
 
 
-async def test_generate_text_reports_an_engine_side_timeout_as_a_query_failure() -> None:
-    """A timeout raised by the engine itself is reported as a query failure, not our cap."""
-    plugin = _create_ai_plugin("hass_1", "ai_task.default")
-    plugin.ai_query = AsyncMock(side_effect=TimeoutError)
-    runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.default"})
+async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() -> None:
+    """The configured engine is asked, with the deadline of a clip and not in the background."""
+    plugin = _create_ai_plugin("hass_1", "ai_task.default", "ai_task.other")
+    runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.other"})
+    query = AsyncMock(return_value="section text")
     _set_runtime_mass(
         runtime,
         _create_engine_mass(
-            ProviderFeature.AI_QUERY, plugin, metadata=SimpleNamespace(locale="en_US")
+            ProviderFeature.AI_QUERY,
+            plugin,
+            metadata=SimpleNamespace(locale="en_US"),
+            ai=SimpleNamespace(query_text_engine=query),
         ),
     )
 
-    with pytest.raises(MusicAssistantError) as error:
-        await runtime._generate_text(
-            instructions="test",
-            prompt="test prompt",
-            web_mode="disabled",
-        )
-    assert "query failed: TimeoutError" in str(error.value)
+    await runtime._generate_text(instructions="test", prompt="prompt", web_mode="disabled")
+
+    _, engine = plugin.get_ai_engines.return_value
+    query.assert_awaited_once_with(ANY, timeout=180, engine=engine)
 
 
 async def test_generate_text_asks_for_the_system_locale_language() -> None:

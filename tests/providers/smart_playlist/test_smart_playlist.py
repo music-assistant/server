@@ -8,8 +8,9 @@ import logging
 import random
 import time
 from functools import partial
+from types import MethodType
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientResponseError, RequestInfo
@@ -49,6 +50,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     user_auth_context,
 )
 from music_assistant.helpers.track_filter import track_filter
+from music_assistant.mass import MusicAssistant
 from music_assistant.models.plugin import AIEngine, PluginProvider
 from music_assistant.providers.radio_playlist import RadioPlaylistProvider
 from music_assistant.providers.smart_playlist import (
@@ -65,7 +67,7 @@ from music_assistant.providers.smart_playlist.helpers import (
     validate_rules,
     write_json,
 )
-from tests.common import set_music_source_access, use_real_create_task
+from tests.common import set_music_source_access, use_ai_controller, use_real_create_task
 
 # ---------------------------------------------------------------------------
 # SmartPlaylistRules unit tests
@@ -1159,6 +1161,10 @@ async def test_tracks_from_seeds_pools_base_and_similar(lookup_error: Exception 
     assert first_call.kwargs["include_base_tracks"] is True
     assert first_call.kwargs["target_size"] == 10
 
+    # reading the seeds schedules no metadata updates
+    assert all(
+        lookup.kwargs == {"allow_update_metadata": False} for lookup in ctrl.get.await_args_list
+    )
     ids = [track.item_id for track in result]
     assert ids == ["base", "sim1", "sim2"]
     # the mock returns the same batch every call, so it stops after two batches add nothing new
@@ -2439,10 +2445,12 @@ def _make_ai_plugin(
     mass = MagicMock()
     mass.storage_path = str(tmp_path)
     mass.cache.clear = AsyncMock()
+    mass.cache.delete = AsyncMock()
     mass.metadata.locale = "en_US"
     mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=None)
     providers = [ai_provider] if ai_provider is not None else []
     mass.get_providers_supporting_feature = MagicMock(return_value=providers)
+    use_ai_controller(mass)
     manifest = MagicMock()
     manifest.domain = "smart_playlist"
     config = MagicMock()
@@ -2568,7 +2576,7 @@ async def test_generate_ai_description_stalled_provider_returns_none(
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" in caplog.text
+    assert "The AI engine did not reply in time" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2584,7 +2592,22 @@ async def test_generate_ai_description_reports_a_provider_side_timeout_as_a_fail
     result = await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
 
     assert result is None
-    assert "no response within" not in caplog.text
+    assert "AI description generation failed for 'X'" in caplog.text
+    assert "The AI engine did not reply in time" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_generate_ai_description_asks_in_the_background(tmp_path: Any) -> None:
+    """The configured engine is asked with the deadline of a description, while nobody waits."""
+    ai_provider = _make_ai_provider()
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    query = AsyncMock(return_value="Chill evening vibes.")
+    cast("Any", plugin.mass).ai = MagicMock(query_text_engine=query)
+
+    await plugin._generate_ai_description("X", SmartPlaylistRules(favorites_only=True))
+
+    [engine] = ai_provider.get_ai_engines.return_value
+    query.assert_awaited_once_with(ANY, timeout=60, engine=engine, background=True)
 
 
 @pytest.mark.asyncio
@@ -2950,6 +2973,37 @@ async def test_refresh_ai_description_stores_and_updates(tmp_path: Any) -> None:
     assert (
         cast("Any", plugin)._update_playlist_description.await_args.args[1] == "Fresh AI summary."
     )
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_a_description_that_is_still_to_be_written(tmp_path: Any) -> None:
+    """A description the engine still works on is not stored once the provider is unloaded."""
+    asked = asyncio.Event()
+
+    async def never_reply(_prompt: str, **_kwargs: str) -> str:
+        asked.set()
+        await asyncio.Event().wait()
+        return ""
+
+    ai_provider = _make_ai_provider()
+    ai_provider.ai_query.side_effect = never_reply
+    plugin = _make_ai_plugin(tmp_path, ai_provider=ai_provider)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    use_real_create_task(mass)
+    mass.cancel_task = MethodType(MusicAssistant.cancel_task, mass)
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True)
+    plugin._schedule_ai_description_refresh("abc")
+    await asked.wait()
+    task = mass._tracked_tasks["smart_playlist_ai_desc_abc"]
+
+    await plugin.unload()
+
+    done, _ = await asyncio.wait([task], timeout=1)
+    # so a description that was left to run does not outlive the test
+    task.cancel()
+    assert done
+    assert "abc" not in plugin._descriptions_store
 
 
 @pytest.mark.asyncio
@@ -3654,6 +3708,32 @@ async def test_listings_leave_out_a_smart_playlist_the_caller_may_not_see(
     assert [x["playlist_id"] for x in listed] == ["shown"]
     assert await plugin.get_smart_playlist_rules("shown") is not None
     assert await plugin.get_smart_playlist_rules("hidden") is None
+
+
+@pytest.mark.asyncio
+async def test_update_rules_drops_the_kept_listing(tmp_path: Any) -> None:
+    """The next look at a playlist lists the tracks of its new rules."""
+    plugin = _make_ai_plugin(tmp_path)
+    await plugin.handle_async_init()
+    mass = cast("Any", plugin.mass)
+    mass.create_task = MagicMock(side_effect=_capture_scheduled([]))
+    mass.call_later = MagicMock()
+    plugin._rules_store["abc"] = SmartPlaylistRules(favorites_only=True, is_dynamic=False)
+    plugin._names_store["abc"] = "Name"
+    library_item = _make_library_item(plugin, "abc")
+    mass.music.playlists.get_library_item_by_prov_id = AsyncMock(return_value=library_item)
+    cast("Any", plugin)._update_playlist_description = AsyncMock()
+    genres_when_dropped: list[list[int]] = []
+
+    async def _invalidate(_mass: Any, item: Any) -> None:
+        assert item is library_item
+        genres_when_dropped.append(list(plugin._rules_store["abc"].genre_ids))
+
+    with patch("music_assistant.providers.smart_playlist.invalidate_listings", _invalidate):
+        await plugin.update_smart_playlist_rules("abc", {"genre_ids": [1]})
+
+    # only once the new rules are in place, or a listing of the old ones could be kept again
+    assert genres_when_dropped == [[1]]
 
 
 @pytest.mark.asyncio

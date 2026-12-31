@@ -32,13 +32,14 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
     LIVE_SOURCE_INPUT_BURST,
+    LIVE_SOURCE_NO_INPUT_BURST,
     RADIO_BUFFER_SIZE,
     STREAMDETAILS_INBAND_TITLE_HANDOFF_KEY,
     STREAMDETAILS_INBAND_TITLE_KEY,
 )
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.file_stream import PRECISE_LENGTH_MARGIN, declared_frames
+from music_assistant.controllers.streams.file_stream import declared_frames
 from music_assistant.controllers.streams.inband_titles import (
     apply_heard_inband_title,
     record_inband_title,
@@ -1239,7 +1240,8 @@ async def test_get_media_stream_gives_its_buffer_the_length_an_earlier_stream_me
     # a source that seeks by itself may start before the position, with more audio to come
     # than the measured length leaves, so its file keeps the second of room
     assert audio_buffer.source_duration == (215.487 if remembered else None)
-    seconds = 215.487 + PRECISE_LENGTH_MARGIN if remembered else 215 + 1
+    assert audio_buffer.source_duration_exact is remembered
+    seconds = 215.487 if remembered else 215 + 1
     assert declared_frames(queue_item, 44100) == round((seconds - seek_position) * 44100)
 
 
@@ -1265,8 +1267,14 @@ async def test_get_media_stream_does_not_wait_for_the_length_an_earlier_stream_m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reported", "expected"),
-    [(215, 215.487), (215.52, 215.487), (216.4, 215.487), (216.6, 216.6), (214.4, 214.4)],
+    ("reported", "expected", "exact"),
+    [
+        (215, 215.487, True),
+        (215.52, 215.487, True),
+        (216.4, 215.487, True),
+        (216.6, 216.6, False),
+        (214.4, 214.4, False),
+    ],
     ids=[
         "in-whole-seconds",
         "with-a-fraction",
@@ -1280,13 +1288,22 @@ async def test_get_media_stream_keeps_a_measured_length_over_the_one_ffmpeg_read
     patch_track_ffmpeg: type[_TrackFFMpeg],
     reported: float,
     expected: float,
+    exact: bool,
 ) -> None:
-    """A measured length stands, unless the source reports the length of other audio."""
+    """A measured length stands, and is exact, unless the source reports the length of other audio."""
     monkeypatch.setattr(patch_track_ffmpeg, "reported_duration", reported)
     audio = _make_audio_controller()
     await store_measured_duration(audio.mass, _TRACK_URI, 215.487)
+    audio_buffer = AudioBuffer(_make_pcm_format())
 
-    assert await _source_duration_at_first_audio(audio, _custom_streamdetails()) == expected
+    stream = audio.get_media_stream(
+        _custom_streamdetails(), _make_pcm_format(), slot_holder=audio_buffer
+    )
+    await anext(stream)
+    await stream.aclose()
+
+    assert audio_buffer.source_duration == expected
+    assert audio_buffer.source_duration_exact is exact
 
 
 @pytest.mark.asyncio
@@ -1337,6 +1354,7 @@ async def test_get_media_stream_keeps_the_length_a_provider_reports_over_a_measu
     await stream.aclose()
 
     assert audio_buffer.source_duration == 215.6
+    assert audio_buffer.source_duration_exact
 
 
 @pytest.mark.asyncio
@@ -1719,21 +1737,51 @@ async def test_ffmpeg_error_path_prefers_source_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "burst"),
+    [
+        ({}, LIVE_SOURCE_INPUT_BURST),
+        ({"input_burst": LIVE_SOURCE_NO_INPUT_BURST}, LIVE_SOURCE_NO_INPUT_BURST),
+    ],
+)
 async def test_get_media_stream_adds_realtime_pacing_for_audio_source(
-    patch_ffmpeg: type[_FakeFFMpeg],
+    patch_ffmpeg: type[_FakeFFMpeg], kwargs: dict[str, Any], burst: float
 ) -> None:
     """A live AudioSource that needs pacing gets realtime pacing with a small initial burst."""
     streamdetails = _flac_streamdetails()
     streamdetails.needs_pacing = True
     audio = _make_audio_controller()
-    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format()))
+    await _drain(audio.get_media_stream(streamdetails, _make_pcm_format(), **kwargs))
 
     assert patch_ffmpeg.last_instance is not None
     assert patch_ffmpeg.last_instance.extra_input_args == [
         "-readrate",
         "1",
         "-readrate_initial_burst",
-        str(LIVE_SOURCE_INPUT_BURST),
+        str(burst),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_audio_source_stream_passes_its_burst_on_to_ffmpeg(
+    patch_ffmpeg: type[_FakeFFMpeg],
+) -> None:
+    """The source of a player that keeps a reserve of its own gets no head start."""
+    streamdetails = _flac_streamdetails()
+    streamdetails.needs_pacing = True
+    audio = _make_audio_controller()
+    await _drain(
+        audio.get_audio_source_stream(
+            streamdetails, _make_pcm_format(), input_burst=LIVE_SOURCE_NO_INPUT_BURST
+        )
+    )
+
+    assert patch_ffmpeg.last_instance is not None
+    assert patch_ffmpeg.last_instance.extra_input_args == [
+        "-readrate",
+        "1",
+        "-readrate_initial_burst",
+        str(LIVE_SOURCE_NO_INPUT_BURST),
     ]
 
 
@@ -2180,14 +2228,10 @@ async def test_hls_radio_input_reads_ahead_of_realtime(monkeypatch: pytest.Monke
     """HLS radio is read at playback pace with a head start, and makes up a slow segment reload."""
     audio = _make_audio_controller()
 
-    async def _get_hls_substream(_url: str) -> SimpleNamespace:
-        return SimpleNamespace(path="http://test.invalid/media.m3u8")
+    async def _get_source(_url: str) -> tuple[str, int, float | None]:
+        return "http://test.invalid/media.m3u8", 4, 20.0
 
-    async def _get_start(_url: str) -> tuple[int, float | None]:
-        return 4, 20.0
-
-    monkeypatch.setattr(audio._radio, "get_hls_substream", _get_hls_substream)
-    monkeypatch.setattr(audio._radio, "get_hls_radio_start", _get_start)
+    monkeypatch.setattr(audio._radio, "get_hls_radio_source", _get_source)
     streamdetails = StreamDetails(
         provider="test_provider",
         item_id="station-1",

@@ -21,7 +21,13 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    request_priority,
+)
 from music_assistant.providers.lastfm_recommendations import (
     SUPPORTED_FEATURES,
     LastFMRecommendationsProvider,
@@ -542,6 +548,31 @@ async def test_rate_limited_toptracks_are_not_cached(
     assert not responses
 
 
+async def test_held_back_background_request_is_repeated(
+    provider: LastFMRecommendationsProvider, mass_mock: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background request the proxy budget holds back for a short wait is sent again."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(provider_proxy_controller, "sleep", fake_sleep)
+    responses = _use_http_responses(
+        provider,
+        mass_mock,
+        [
+            ProxyBudgetUsedUpError("held back", backoff_time=4),
+            (200, '{"toptracks": {"track": [{"name": "Creep"}]}}'),
+        ],
+    )
+
+    with request_priority(RequestPriority.LOW):
+        assert await provider.api.get_artist_top_tracks("Radiohead") == [{"name": "Creep"}]
+    assert not responses
+    assert slept == [4]
+
+
 class _FakeResponse:
     """A canned Last.fm HTTP response."""
 
@@ -579,8 +610,8 @@ class _FakeResponse:
 def _use_http_responses(
     provider: LastFMRecommendationsProvider,
     mass_mock: Mock,
-    responses: list[tuple[int, str] | tuple[int, str, dict[str, str]] | TimeoutError],
-) -> list[tuple[int, str] | tuple[int, str, dict[str, str]] | TimeoutError]:
+    responses: list[tuple[int, str] | tuple[int, str, dict[str, str]] | Exception],
+) -> list[tuple[int, str] | tuple[int, str, dict[str, str]] | Exception]:
     """
     Give the provider a real Last.fm API client that gets the given responses in order.
 
@@ -594,7 +625,7 @@ def _use_http_responses(
 
     def _get(*_args: Any, **_kwargs: Any) -> _FakeResponse:
         response = remaining.pop(0)
-        if isinstance(response, TimeoutError):
+        if isinstance(response, Exception):
             raise response
         return _FakeResponse(*response)
 

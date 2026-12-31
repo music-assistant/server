@@ -15,6 +15,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.helpers import filter_handover
+from music_assistant.helpers.dsp import VirtualBass, virtual_bass_params
 from music_assistant.helpers.filter_handover import (
     HANDOVER_CROSSFADE_SECONDS,
     FilterHandover,
@@ -22,6 +23,8 @@ from music_assistant.helpers.filter_handover import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
+
+    from music_assistant.helpers.dsp import ComplexFilter
 
 RATE = 48000
 PCM_FORMAT = AudioFormat(
@@ -95,6 +98,61 @@ async def test_handover_keeps_every_frame_and_lands_at_one_frame(rate: int) -> N
     assert not np.allclose(result[after - 8 : after], 0.25 * audio[after - 8 : after], atol=1e-6)
     # no step larger than the tone's own, where a hard cut jumps by up to an eighth of full scale
     assert np.max(np.abs(np.diff(result[:, 0]))) <= np.max(np.abs(np.diff(audio[:, 0]))) * 0.5
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, VirtualBass(120.0)),
+        (VirtualBass(120.0), None),
+        (VirtualBass(120.0), VirtualBass(80.0)),
+    ],
+    ids=["on", "off", "cutoff"],
+)
+async def test_a_virtual_bass_change_leaves_no_delay_behind(
+    before: VirtualBass | None, after: VirtualBass | None
+) -> None:
+    """From the frame it lands at on, a changed chain plays what it plays on its own."""
+    t = np.arange(4 * RATE) / RATE
+    # a bass note that swells, so that audio at a wrong time shows as a wrong level too
+    mono = 0.3 * np.sin(2 * np.pi * 55 * t) * np.sin(2 * np.pi * 0.7 * t)
+    mono += 0.1 * np.sin(2 * np.pi * 440 * t)
+    audio = np.column_stack([mono, mono]).astype(np.float32)
+    old, new = (virtual_bass_params(vb, RATE, 2) if vb else [] for vb in (before, after))
+
+    async def _chunks() -> AsyncGenerator[bytes]:
+        for start in range(0, len(audio), CHUNK_FRAMES):
+            yield audio[start : start + CHUNK_FRAMES].tobytes()
+
+    async def _alone(chain: list[str | ComplexFilter]) -> np.ndarray:
+        alone = FilterHandover(PCM_FORMAT, chain)
+        await alone.start()
+        played = b"".join([data async for data in alone.iter_stream(_chunks())])
+        return np.frombuffer(played, np.float32).reshape(-1, 2)
+
+    handover = FilterHandover(PCM_FORMAT, old)
+    await handover.start()
+    output = bytearray()
+    reader = asyncio.create_task(_read_all(handover, output))
+    change: asyncio.Task[int | None] | None = None
+    async for chunk in _chunks():
+        await handover.write(chunk)
+        if handover._in_frames == 2 * RATE:
+            change = asyncio.create_task(handover.hand_over(new))
+        if change is not None and not change.done():
+            await asyncio.wait([change], timeout=0.05)
+    assert change is not None
+    landed = await change
+    await handover.write_eof()
+    await reader
+    await handover.close()
+
+    result = np.frombuffer(bytes(output), np.float32).reshape(-1, 2)
+    assert landed is not None
+    assert result.shape == audio.shape
+    faded = landed + round(HANDOVER_CROSSFADE_SECONDS * RATE)
+    np.testing.assert_allclose(result[:landed], (await _alone(old))[:landed], atol=1e-4)
+    np.testing.assert_allclose(result[faded:], (await _alone(new))[faded:], atol=1e-4)
 
 
 async def test_handover_closes_the_old_process_while_the_stream_plays() -> None:

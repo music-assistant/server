@@ -85,6 +85,14 @@ DECRYPT_KEY_ERROR = (
     "Use an official Music Assistant build to play encrypted audio."
 )
 
+# -- Track download --
+
+# seconds a download may stay silent before it is resumed,
+# must stay well below STREAM_STALL_TIMEOUT so the resume can deliver audio in time
+DOWNLOAD_READ_TIMEOUT = 10
+# seconds to wait before each try to resume a dropped download
+DOWNLOAD_RESUME_DELAYS = (0.5, 1.0, 2.0)
+
 # -- Listen logging --
 
 # Deezer lists an album, artist or playlist under recently played from the context of a listen

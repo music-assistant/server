@@ -427,10 +427,11 @@ class DashboardController(CoreController):
 
         By default an https base url or else an https external url (reverse-proxied server,
         same origin) is preferred over remote access (the app.music-assistant.io signaling
-        portal), as cast receivers require https. With ``prefer_local`` the server's own base
-        url is always returned, plain http included: native apps on the LAN are not bound by
-        the cast receiver's https requirement. In-server consumers (e.g. the chromecast
-        provider) call this to resolve the url themselves.
+        portal), as cast receivers require https. The portal url also carries the server's
+        local base url, for viewers that can connect to it directly. With ``prefer_local``
+        the server's own base url is always returned, plain http included: native apps on
+        the LAN are not bound by the cast receiver's https requirement. In-server consumers
+        (e.g. the chromecast provider) call this to resolve the url themselves.
 
         :param dashboard: Dashboard to show.
         :param player_id: Player to show, required when dashboard is NOW_PLAYING.
@@ -468,7 +469,12 @@ class DashboardController(CoreController):
             query = {"dashboard": dashboard_code, "path": route}
             return f"{https_url}?{urlencode(query)}"
 
-        query = {"remote_id": remote_access.remote_id, "dashboard": dashboard_code, "path": route}
+        query = {
+            "remote_id": remote_access.remote_id,
+            "local_url": base_url,
+            "dashboard": dashboard_code,
+            "path": route,
+        }
         channel = self._frontend_channel()
         return f"{APP_MA_HOST}/{channel}/?{urlencode(query)}"
 

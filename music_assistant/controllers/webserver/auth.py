@@ -10,20 +10,29 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlencode
 
 import jwt as pyjwt
 from music_assistant_models.auth import (
+    AuthPolicy,
     AuthProviderType,
     AuthToken,
+    DeviceSignIn,
+    DeviceSignInRequest,
+    PasskeyInfo,
     Role,
     Scope,
+    SignInOptions,
     User,
     UserAuthProvider,
+    UserIdentity,
     UserRole,
 )
+from music_assistant_models.enums import EventType
 from music_assistant_models.errors import (
     AuthenticationFailed,
     AuthenticationRequired,
@@ -40,6 +49,11 @@ from music_assistant.constants import (
     HOMEASSISTANT_SYSTEM_USER,
     MASS_LOGGER_NAME,
 )
+from music_assistant.controllers.webserver.device_sign_in import (
+    DeviceSignInFailure,
+    DeviceSignInManager,
+    DeviceSignInStatus,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     CUSTOM_ROLE_FORBIDDEN_SCOPES,
     ROLE_SCOPES,
@@ -52,43 +66,63 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_custom_role_scopes,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
+    USERNAME_MIN_LENGTH,
     AuthFailure,
     AuthResult,
     BuiltinLoginProvider,
-    HomeAssistantOAuthProvider,
-    HomeAssistantProviderConfig,
     LoginProvider,
     LoginRateLimiter,
     normalize_username,
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
-    PKCE_CHALLENGE_RE,
+    SHORT_CODE_CHARSET,
+    AuthorizationCodeStore,
     AuthTransport,
+    ExternalIdentity,
+    LoginFlowError,
+    LoginPurpose,
     PendingLogin,
     PendingLoginStore,
     RedirectTarget,
+    SignInAuthorizer,
+    SignInTest,
+    is_valid_code_challenge,
     verify_pkce,
 )
+from music_assistant.controllers.webserver.identities import (
+    IDENTITY_FREE_ROLES,
+    PASSKEY_SIGN_IN_METHOD_ID,
+    RESERVED_SIGN_IN_METHOD_IDS,
+    IdentityManager,
+    can_have_identities,
+    user_disabled_error,
+)
+from music_assistant.controllers.webserver.passkeys import APP_SIGN_IN_PAGE_URL, PasskeyManager
+from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
-from music_assistant.helpers.redirect_validation import is_allowed_redirect_url
+from music_assistant.helpers.redirect_validation import (
+    NATIVE_APP_CALLBACK_URL,
+    build_query_redirect_url,
+    is_allowed_redirect_url,
+)
+from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
     from music_assistant.controllers.webserver import WebserverController
     from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
-    from music_assistant.providers.hass import HomeAssistantProvider
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.auth")
 
 PREF_SIDEBAR_SHORTCUTS = "sidebar.shortcuts"
 
 # Database schema version
-DB_SCHEMA_VERSION = 6
+DB_SCHEMA_VERSION = 7
 
 # Token expiration constants (in days)
 TOKEN_SHORT_LIVED_EXPIRATION = 30  # Short-lived tokens (auto-renewing on use)
@@ -114,11 +148,9 @@ BUILTIN_ROLE_NAMES = {
     UserRole.SERVICE: "Service",
 }
 ROLE_NAME_MAX_LENGTH = 50
-USERNAME_MIN_LENGTH = 2
 
 # Join code constants (short codes for QR/link-based login)
 JOIN_CODE_LENGTH = 12
-JOIN_CODE_CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # No I/O/0/1 for readability
 JOIN_CODE_DEFAULT_EXPIRY_HOURS = 8
 # Failed exchanges are throttled per calling websocket connection, so one guest fumbling a
 # stale QR code cannot lock out every other guest at a party. Callers that reach the API
@@ -131,6 +163,28 @@ JOIN_CODE_ANONYMOUS_RATE_LIMIT_KEY = "no-connection"
 JOIN_CODE_GLOBAL_RATE_LIMIT_KEY = "all-connections"
 JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
+# Shown to the user when the browser returns for a sign-in that is not pending (any more)
+SIGN_IN_EXPIRED_MESSAGE = "This sign-in has expired or was already used. Please sign in again."
+
+# The tables that hold rows of a user, by its user_id
+USER_LINKED_TABLES = (
+    "auth_tokens",
+    "join_codes",
+    "user_auth_providers",
+    "user_identities",
+    "webauthn_credentials",
+)
+
+# The rows a User is built from: a user has a password when it has a builtin auth provider row.
+# The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
+USER_ROWS_QUERY = f"""
+    SELECT users.*, EXISTS(
+        SELECT 1 FROM user_auth_providers AS link
+        WHERE link.user_id = users.user_id
+        AND +link.provider_type = '{AuthProviderType.BUILTIN.value}'
+    ) AS has_password
+    FROM users
+"""
 
 
 type PreferencesChangedCallback = Callable[[str, dict[str, Any] | None, dict[str, Any]], None]
@@ -162,7 +216,20 @@ class AuthenticationManager:
         # Stops concurrent exchanges from passing the rate limit check before failures land
         self._join_code_exchange_lock = asyncio.Lock()
         self.pending_logins = PendingLoginStore()
+        self.authorization_codes = AuthorizationCodeStore()
+        self.identities = IdentityManager(self)
+        self.passkeys = PasskeyManager(self)
+        self.device_sign_ins = DeviceSignInManager(self)
+        self.policy = SignInPolicyManager(self)
+        # The sign-ins that setup flows wait for, by state
+        self._sign_in_tests: dict[
+            str, tuple[SignInAuthorizer, asyncio.Future[ExternalIdentity]]
+        ] = {}
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
+        self._passkey_rate_limiter = LoginRateLimiter(subject="client")
+        # When (monotonic) a Home Assistant picture that could not be stored may be read again,
+        # by user id
+        self.ha_picture_retry_at: dict[str, float] = {}
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
         # Holds the last-admin check and the write that takes admin access away together, so
@@ -182,6 +249,7 @@ class AuthenticationManager:
         # Create database schema and handle migrations
         await self._setup_database()
         await self._load_custom_roles()
+        await self.policy.load()
 
         # Initialize JWT helper with secret key
         jwt_secret = await self._get_or_create_jwt_secret()
@@ -230,13 +298,15 @@ class AuthenticationManager:
 
         return await provider.authenticate(credentials)
 
-    async def authenticate_with_token(self, token: str) -> User | None:
+    async def authenticate_with_token(self, token: str, resource: str | None = None) -> User | None:
         """
         Authenticate a user with an access token (JWT or legacy).
 
         Supports both JWT tokens and legacy hash-based tokens for backward compatibility.
 
         :param token: The access token (JWT or legacy hash token).
+        :param resource: The URL of the resource the token is used for. A token that was created for
+            one resource only works with that one, any other token works with or without it.
         """
         # Try to decode as JWT first
         try:
@@ -245,6 +315,9 @@ class AuthenticationManager:
             token_user_id = payload.get("sub")
 
             if not token_id or not token_user_id:
+                return None
+
+            if "resource" in payload and payload["resource"] != resource:
                 return None
 
             token_row = await self.database.get_row("auth_tokens", {"token_id": token_id})
@@ -337,10 +410,15 @@ class AuthenticationManager:
         """
         Get user by ID (requires the users.read scope).
 
+        The login_methods are the ways the user can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
+
         :param user_id: The user ID.
         :return: User object or None if not found.
         """
         if user := await self.get_user(user_id):
+            await self.identities.fill_login_methods([user])
             return with_derived_provider_filter(self.mass, user)
         return None
 
@@ -351,21 +429,11 @@ class AuthenticationManager:
         :param user_id: The user ID.
         :param include_disabled: Also return a disabled user.
         """
-        user_row = await self.database.get_row("users", {"user_id": user_id})
+        user_row = await self._get_user_row(user_id)
         if not user_row or not (user_row["enabled"] or include_disabled):
             return None
 
-        return User(
-            user_id=user_row["user_id"],
-            username=user_row["username"],
-            role=user_row["role"],
-            enabled=bool(user_row["enabled"]),
-            created_at=datetime.fromisoformat(user_row["created_at"]),
-            display_name=user_row["display_name"],
-            avatar_url=user_row["avatar_url"],
-            preferences=json_loads(user_row["preferences"]),
-            player_filter=json_loads(user_row["player_filter"]),
-        )
+        return _user_from_row(user_row)
 
     async def get_user_by_username(
         self, username: str, *, include_disabled: bool = False
@@ -385,6 +453,21 @@ class AuthenticationManager:
 
         return await self.get_user(user_row["user_id"], include_disabled=include_disabled)
 
+    async def get_user_by_email(self, email: str, *, include_disabled: bool = False) -> User | None:
+        """
+        Get the user that holds an email address, whatever the case it is given in.
+
+        :param email: The email address.
+        :param include_disabled: Also return a disabled user.
+        """
+        normalized_email = _normalize_email(email)
+        if not normalized_email:
+            return None
+        user_row = await self.database.get_row("users", {"email": normalized_email})
+        if not user_row:
+            return None
+        return await self.get_user(user_row["user_id"], include_disabled=include_disabled)
+
     async def get_user_by_provider_link(
         self,
         provider_type: AuthProviderType,
@@ -399,6 +482,8 @@ class AuthenticationManager:
         :param provider_user_id: The user ID from the provider.
         :param include_disabled: Also return a disabled user.
         """
+        if provider_type == AuthProviderType.UNKNOWN:
+            return None
         link_row = await self.database.get_row(
             "user_auth_providers",
             {
@@ -411,6 +496,30 @@ class AuthenticationManager:
 
         return await self.get_user(link_row["user_id"], include_disabled=include_disabled)
 
+    async def ensure_valid_username(self, username: str, user_id: str | None = None) -> None:
+        """
+        Raise when the given username is too short, reserved or held by another user.
+
+        A disabled user still holds its name, and a user can always keep its own.
+
+        :param username: The username to check.
+        :param user_id: The id of the user the name is for, None for a new user.
+        """
+        username = normalize_username(username)
+        user_row = await self.database.get_row("users", {"username": username})
+        if user_row and user_row["user_id"] == user_id:
+            return
+        if len(username) < USERNAME_MIN_LENGTH:
+            raise InvalidDataError(
+                f"Username must be at least {USERNAME_MIN_LENGTH} characters",
+                translation_key="username_too_short",
+                translation_args=[USERNAME_MIN_LENGTH],
+            )
+        if user_row or username == HOMEASSISTANT_SYSTEM_USER:
+            raise InvalidDataError(
+                f"The username {username} is already in use", translation_key="username_taken"
+            )
+
     async def create_user(
         self,
         username: str,
@@ -419,6 +528,7 @@ class AuthenticationManager:
         avatar_url: str | None = None,
         preferences: dict[str, Any] | None = None,
         player_filter: list[str] | None = None,
+        email: str | None = None,
     ) -> User:
         """
         Create a new user.
@@ -429,6 +539,7 @@ class AuthenticationManager:
         :param avatar_url: Optional avatar URL.
         :param preferences: Optional user preferences dict.
         :param player_filter: Optional list of player IDs user has access to.
+        :param email: Optional email address (must not be in use by another user).
         """
         normalized_username = normalize_username(username)
 
@@ -441,6 +552,7 @@ class AuthenticationManager:
             preferences = {}
         if player_filter is None:
             player_filter = []
+        normalized_email = _normalize_email(email) if email else None
 
         user_data = {
             "user_id": user_id,
@@ -453,6 +565,7 @@ class AuthenticationManager:
             "preferences": json_dumps(preferences),
             "player_filter": json_dumps(player_filter),
             "provider_filter": "[]",
+            "email": normalized_email,
         }
 
         await self.database.insert("users", user_data)
@@ -467,6 +580,8 @@ class AuthenticationManager:
             avatar_url=avatar_url,
             preferences=preferences,
             player_filter=player_filter,
+            email=normalized_email,
+            has_password=False,
         )
 
         # If this is the first non-system user, migrate playlog entries to them
@@ -561,7 +676,10 @@ class AuthenticationManager:
         :param user: The user to link.
         :param provider_type: The provider type.
         :param provider_user_id: The user ID from the provider (e.g., password hash, OAuth ID).
+        :raises InvalidDataError: If the provider type is unknown.
         """
+        if provider_type == AuthProviderType.UNKNOWN:
+            raise InvalidDataError("Can not link a user to an unknown auth provider type")
         # Check if a link already exists for this provider/provider_user_id
         existing_link = await self.database.get_row(
             "user_auth_providers",
@@ -576,7 +694,7 @@ class AuthenticationManager:
             return UserAuthProvider(
                 link_id=existing_link["link_id"],
                 user_id=existing_link["user_id"],
-                provider_type=AuthProviderType(existing_link["provider_type"]),
+                provider_type=provider_type,
                 provider_user_id=existing_link["provider_user_id"],
                 created_at=datetime.fromisoformat(existing_link["created_at"]),
             )
@@ -608,6 +726,7 @@ class AuthenticationManager:
         username: str | None = None,
         display_name: str | None = None,
         avatar_url: str | None = None,
+        email: str | None = None,
     ) -> User:
         """
         Update a user's profile information.
@@ -616,6 +735,8 @@ class AuthenticationManager:
         :param username: New username (optional).
         :param display_name: New display name, an empty string clears it (optional).
         :param avatar_url: New avatar URL, an empty string clears it (optional).
+        :param email: New email address, an empty string clears it (optional).
+        :raises InvalidDataError: If the email address is not one, or another user holds it.
         """
         updates: dict[str, str | None] = {}
         if username is not None:
@@ -625,6 +746,11 @@ class AuthenticationManager:
             updates["display_name"] = display_name or None
         if avatar_url is not None:
             updates["avatar_url"] = avatar_url or None
+        if email is not None:
+            normalized_email = _normalize_email(email)
+            if normalized_email:
+                await self._ensure_valid_email(normalized_email, user.user_id)
+            updates["email"] = normalized_email
 
         if updates:
             await self.database.update("users", {"user_id": user.user_id}, updates)
@@ -717,7 +843,9 @@ class AuthenticationManager:
             # Create new link
             await self.link_user_to_provider(user, provider_type, provider_user_id)
 
-    async def create_token(self, user: User, name: str, is_long_lived: bool = False) -> str:
+    async def create_token(
+        self, user: User, name: str, is_long_lived: bool = False, resource: str | None = None
+    ) -> str:
         """
         Create a new JWT access token for a user.
 
@@ -728,6 +856,8 @@ class AuthenticationManager:
             capped at an absolute maximum lifetime from creation (see TOKEN_ABSOLUTE_MAX_EXPIRATION).
             Tokens for guest users get a short fixed lifetime instead and never renew.
             Long-lived tokens (True): No auto-renewal, expire after 1 year.
+        :param resource: The URL of the only resource the token works with, None for all of the
+            server (see authenticate_with_token).
         :return: JWT token string.
         """
         # Generate unique token ID
@@ -755,10 +885,13 @@ class AuthenticationManager:
             token_name=name,
             expires_at=jwt_expires_at,
             is_long_lived=is_long_lived,
+            resource=resource,
         )
 
-        # Store token hash in database for revocation checking
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        # Store token hash in database for revocation checking. A token for one resource is
+        # accepted by its claims only, so its row is not found by the hash of the token itself.
+        hash_input = token if resource is None else f"{resource} {token}"
+        token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
         token_data = {
             "token_id": token_id,
             "user_id": user.user_id,
@@ -890,26 +1023,16 @@ class AuthenticationManager:
         """
         Get all users (requires the users.read scope).
 
-        The Home Assistant system user is listed as well, with the service role.
+        The Home Assistant system user is listed as well, with the service role. The
+        login_methods of a user are the ways it can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
 
         :return: List of user objects.
         """
-        user_rows = await self.database.get_rows("users", limit=1000)
-        users = []
-        for row in user_rows:
-            users.append(
-                User(
-                    user_id=row["user_id"],
-                    username=row["username"],
-                    role=row["role"],
-                    enabled=bool(row["enabled"]),
-                    created_at=datetime.fromisoformat(row["created_at"]),
-                    display_name=row["display_name"],
-                    avatar_url=row["avatar_url"],
-                    preferences=json_loads(row["preferences"]),
-                    player_filter=json_loads(row["player_filter"]),
-                )
-            )
+        user_rows = await self.database.get_rows_from_query(USER_ROWS_QUERY, limit=1000)
+        users = [_user_from_row(row) for row in user_rows]
+        await self.identities.fill_login_methods(users)
         return [with_derived_provider_filter(self.mass, user) for user in users]
 
     async def update_user_role(self, user_id: str, new_role: str, admin_user: User) -> bool:
@@ -923,33 +1046,29 @@ class AuthenticationManager:
         :param new_role: The id of the (builtin or custom) role to assign.
         :param admin_user: The user performing the action.
         :raises InvalidDataError: If the role does not exist, if the user is the last enabled
-            administrator, or if the user owns music sources and the new role can not own a
-            music source (it lacks the config.providers.own scope).
+            administrator, if the user owns music sources and the new role can not own a
+            music source (it lacks the config.providers.own scope), or if the user can only be
+            found by its email address and that does not sign in a user with the new role.
         """
         if not has_scope(admin_user, Scope.USERS_MANAGE):
             return False
 
         self._ensure_role_exists(new_role)
-        user_row = await self.database.get_row("users", {"user_id": user_id})
+        user_row = await self._get_user_row(user_id)
         if not user_row:
             return False
 
         old_role = user_row["role"]
         if new_role == old_role:
             return True
-        # config.providers.own is the scope a member needs to manage the sources it owns. A user
-        # that owns one is not given a role without it, or it would keep the source with no way
-        # left to manage it.
-        user_with_new_role = User(user_id=user_id, username=user_row["username"], role=new_role)
-        if not has_scope(user_with_new_role, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(
-            self.mass, user_with_new_role
-        ):
-            raise InvalidDataError(
-                "This role can not own a music source.",
-                translation_key="role_can_not_own_music_sources",
-            )
+        user = _user_from_row(user_row)
+        user_with_new_role = replace(user, role=new_role)
+        self._ensure_can_own_its_music_sources(user_with_new_role)
+        await self.identities.fill_login_methods([user_with_new_role])
+        if not user_with_new_role.login_methods:
+            _ensure_role_signs_in_by_email(new_role)
         async with self._last_admin_lock:
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(user)
             await self.database.update(
                 "users",
                 {"user_id": user_id},
@@ -1001,11 +1120,11 @@ class AuthenticationManager:
 
         async with self._last_admin_lock:
             # Look up the user before disabling (get_user hides disabled accounts)
-            user_row = await self.database.get_row("users", {"user_id": user_id})
+            user_row = await self._get_user_row(user_id)
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(_user_from_row(user_row))
 
             await self.database.update(
                 "users",
@@ -1018,19 +1137,18 @@ class AuthenticationManager:
 
         # A disabled account's tokens stop authenticating, so credentials bound to its
         # access must be withdrawn with them (they return on the next login after enable).
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         self.logger.info("User account disabled (user_id=%s)", user_id)
 
     async def get_login_providers(self) -> list[dict[str, Any]]:
-        """Get list of available login providers (dynamically checks for HA provider)."""
-        # Sync HA OAuth provider with HA provider availability
-        await self._sync_ha_oauth_provider()
+        """
+        Get list of available login providers, including the usable auth providers.
 
+        The username and password sign-in comes first, then Home Assistant, then the other auth
+        providers by name.
+        """
         providers = []
-        # a concurrent listing can add or remove the HA provider while this one awaits
         for provider_id, provider in list(self.login_providers.items()):
             providers.append(
                 {
@@ -1040,7 +1158,84 @@ class AuthenticationManager:
                     "supports_remote_app": await provider.supports_remote_app(),
                 }
             )
+        # the mobile apps know only the first two and use the list index as the selected tab
+        for auth_provider in self.list_auth_providers():
+            if not auth_provider.sign_in_available:
+                continue
+            method = await auth_provider.get_sign_in_method()
+            providers.append(
+                {
+                    "provider_id": method.provider_id,
+                    "provider_type": method.provider_type,
+                    "name": method.name,
+                    "icon": method.icon,
+                    "requires_redirect": method.requires_redirect,
+                    "supports_remote_app": method.supports_remote_app,
+                }
+            )
         return providers
+
+    def list_auth_providers(self) -> list[AuthProvider]:
+        """
+        Return the loaded auth providers in the order the login page offers them.
+
+        Home Assistant comes first, then the others by the label of their button. One whose
+        sign-in is unavailable right now is listed too.
+        """
+        return sorted(
+            self._get_auth_providers(),
+            key=lambda provider: (
+                provider.login_provider_type != AuthProviderType.HOME_ASSISTANT.value,
+                provider.sign_in_label.casefold(),
+                provider.instance_id,
+            ),
+        )
+
+    def get_auth_provider(self, sign_in_method_id: str) -> AuthProvider | None:
+        """
+        Return the loaded auth provider of a sign-in method, if any.
+
+        :param sign_in_method_id: The id clients start the sign-in with.
+        """
+        return next(
+            (p for p in self._get_auth_providers() if p.sign_in_method_id == sign_in_method_id),
+            None,
+        )
+
+    def get_sign_in_label(self, provider_id: str) -> str | None:
+        """
+        Return the label of the sign-in button of an auth provider, None if it is not loaded.
+
+        :param provider_id: The instance id of the auth provider, or the id clients start a
+            sign-in with.
+        """
+        provider = self._get_linked_auth_provider(provider_id)
+        return provider.sign_in_label if provider else None
+
+    def get_sign_in_method_id(self, provider_id: str) -> str | None:
+        """
+        Return the id clients start a sign-in with at an auth provider, None if it is not loaded.
+
+        :param provider_id: The instance id of the auth provider, or the id clients start a
+            sign-in with.
+        """
+        provider = self._get_linked_auth_provider(provider_id)
+        return provider.sign_in_method_id if provider else None
+
+    def on_auth_provider_changed(self, instance_id: str, loaded: bool) -> None:
+        """
+        Handle an auth provider that was loaded or unloaded.
+
+        :param instance_id: The instance id of the auth provider.
+        :param loaded: True if the provider was loaded, False if it was unloaded.
+        """
+        if not loaded:
+            # a sign-in started with a provider that is gone can no longer complete
+            self.pending_logins.drop_provider(instance_id)
+            self.authorization_codes.drop_provider(instance_id)
+        # carries no data: websocket clients only receive events once authenticated, and
+        # the methods are fetched by the login page itself
+        self.mass.signal_event(EventType.AUTH_SIGNIN_METHODS_UPDATED)
 
     @api_command("auth/login", authenticated=False)
     async def login(
@@ -1087,30 +1282,13 @@ class AuthenticationManager:
         if not auth_result.user:
             return AuthFailure("Authentication failed: no user returned")
 
-        # Create short-lived access token with device name if provided
-        token_name = device_name or f"WebSocket Session - {auth_result.user.username}"
-        token = await self.create_token(
-            auth_result.user,
-            is_long_lived=False,
-            name=token_name,
-        )
-
+        session = await self._create_session(auth_result.user, device_name)
         self.logger.info(
             "User '%s' logged in via provider '%s'",
             auth_result.user.username,
             provider_id,
         )
-
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": auth_result.user.user_id,
-                "username": auth_result.user.username,
-                "display_name": auth_result.user.display_name,
-                "role": auth_result.user.role,
-            },
-        }
+        return session
 
     @api_command("auth/providers", authenticated=False)
     async def get_providers(self) -> list[dict[str, Any]]:
@@ -1119,9 +1297,60 @@ class AuthenticationManager:
 
         Returns information about all available login providers including
         whether they require OAuth redirect flow and whether a sign-in can
-        return to the remote app.
+        return to the remote app. A provider that signs in elsewhere also
+        has the name and the icon of its button.
         """
         return await self.get_login_providers()
+
+    @api_command("auth/signin_methods", authenticated=False)
+    async def get_sign_in_options(self) -> SignInOptions:
+        """
+        Get what a login page offers: the sign-in methods and whether passwords work.
+
+        The methods are the loaded auth providers, Home Assistant first and then by name. One
+        that can not be used right now is listed with the reason. password_enabled tells whether
+        every user can sign in with a password; an administrator always can. The method in
+        auto_launch_provider_id is the one to start right away, None to show the login page.
+
+        passkey_rp_id is the host name that passkeys work on over this connection, None when they
+        do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
+        that host, start it with auth/passkey/login/options. Any other client starts it like a
+        redirect method, with auth/authorization_url, when it has requires_redirect true. Over
+        Remote Access that is false, but the mobile app can start it there with redirect_target
+        "app".
+        """
+        return await self.policy.get_sign_in_options(self._get_calling_transport())
+
+    @api_command("auth/policy", required_scope=Scope.USERS_READ)
+    async def get_policy(self) -> AuthPolicy:
+        """
+        Get the sign-in policy as it is set (requires the users.read scope).
+
+        The auto_launch_provider_id is also returned while its auth provider is not loaded;
+        auth/signin_methods tells what the login page opens right now.
+        can_disable_password_login tells whether password sign-in can be switched off right now or,
+        while it is switched off, whether that is in force.
+        """
+        return await self.policy.get_policy()
+
+    @api_command("auth/policy/update", required_scope=Scope.USERS_MANAGE)
+    async def update_policy(
+        self, password_login_enabled: bool, auto_launch_provider_id: str | None
+    ) -> AuthPolicy:
+        """
+        Set the sign-in policy (requires the users.manage scope).
+
+        :param password_login_enabled: Let every user sign in with a password. It can only be
+            switched off while can_disable_password_login of the policy is true, and
+            administrators keep signing in with their password.
+        :param auto_launch_provider_id: The provider_id of the sign-in method that the login
+            page starts right away, None to show the login page.
+        :return: The new policy.
+        :raises InvalidDataError: If password sign-in can not be switched off, or another
+            sign-in method is chosen that is unknown or does not sign in through the browser.
+        """
+        await self.policy.update_policy(password_login_enabled, auto_launch_provider_id)
+        return await self.policy.get_policy()
 
     @api_command("auth/authorization_url", authenticated=False)
     async def get_auth_url(
@@ -1131,6 +1360,7 @@ class AuthenticationManager:
         code_challenge: str | None = None,
         code_challenge_method: str | None = None,
         redirect_target: str = "server",
+        purpose: str = "login",
     ) -> dict[str, str | None]:
         """
         Get OAuth authorization URL for authentication.
@@ -1138,17 +1368,29 @@ class AuthenticationManager:
         For OAuth providers (like Home Assistant), this returns the URL that
         the user should visit in their browser to authorize the application.
 
-        :param provider_id: The provider ID (e.g., "hass").
-        :param return_url: URL to redirect to after OAuth completes.
+        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for a page that signs
+            in with a passkey, with purpose "login" only: the page of this server on a direct
+            connection, or that of the remote app with redirect_target "app", which only returns
+            to "musicassistant://auth/callback".
+        :param return_url: URL to redirect to after OAuth completes, with the result in its
+            query. With a code_challenge that is a one-time code (code) and the state of the
+            sign-in (state), to complete it with auth/exchange within 5 minutes, or the
+            reason it failed (error, a translation key, and error_description) and the state.
+            Without one, code is the access token.
         :param code_challenge: PKCE code challenge (unpadded base64url SHA-256) of the
-            client's code verifier, which auth/exchange checks; only with redirect_target "app".
+            client's code verifier, which auth/exchange checks. Requires a return_url, unless
+            redirect_target is "app".
         :param code_challenge_method: Method of code_challenge, only "S256" is supported.
         :param redirect_target: Where the browser returns to: "server" (default), or "app"
             for the remote app, which is only allowed over Remote Access, requires a
             code_challenge and is completed with auth/exchange.
+        :param purpose: What the sign-in is for: "login" (default) signs a user in, "link"
+            adds the identity to the user of this (authenticated) connection, which requires
+            a code_challenge and is completed with auth/exchange on a connection of that user.
         :return: Dictionary with authorization_url, the state of the sign-in and when it
             expires (ISO 8601), or authorization_url None plus an error when the request is
-            invalid or the provider does not support it.
+            invalid or the provider does not support it. A sign-in that can not be started
+            adds the translation_key of its reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
         if return_url:
@@ -1159,16 +1401,26 @@ class AuthenticationManager:
             )
             if not is_valid:
                 return {"authorization_url": None, "error": "Invalid return_url"}
-        if (code_challenge or code_challenge_method) and (
-            code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.fullmatch(code_challenge or "")
+        if (code_challenge or code_challenge_method) and not is_valid_code_challenge(
+            code_challenge, code_challenge_method
         ):
             return {"authorization_url": None, "error": "Invalid code_challenge"}
         if redirect_target not in ("server", "app"):
             return {"authorization_url": None, "error": "Invalid redirect_target"}
-        if code_challenge and redirect_target != "app":
+        if purpose not in ("login", "link"):
+            return {"authorization_url": None, "error": "Invalid purpose"}
+        if purpose == "link" and not code_challenge:
+            return {"authorization_url": None, "error": "purpose link requires a code_challenge"}
+        link_user = get_current_user() if purpose == "link" else None
+        if purpose == "link" and not (link_user and can_have_identities(link_user)):
             return {
                 "authorization_url": None,
-                "error": "code_challenge is only supported with redirect_target app",
+                "error": "purpose link requires the connection of a user who can link a sign-in",
+            }
+        if code_challenge and redirect_target == "server" and not return_url:
+            return {
+                "authorization_url": None,
+                "error": "code_challenge requires a return_url with redirect_target server",
             }
 
         client = self._get_calling_client()
@@ -1179,21 +1431,33 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self.login_providers.get(provider_id)
-            if not provider or not await provider.supports_remote_app():
+            if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+                supports_app = purpose == "login" and return_url == NATIVE_APP_CALLBACK_URL
+            else:
+                provider = self.get_auth_provider(provider_id)
+                supports_app = bool(provider and await provider.supports_remote_app())
+            if not supports_app:
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
                 }
 
-        started = await self.get_authorization_url(
-            provider_id,
-            return_url,
-            transport=transport,
-            request_host=client.request_host if client else None,
-            redirect_target=cast("RedirectTarget", redirect_target),
-            code_challenge=code_challenge,
-        )
+        try:
+            started = await self.get_authorization_url(
+                provider_id,
+                return_url,
+                transport=transport,
+                request_host=client.request_host if client else None,
+                redirect_target=cast("RedirectTarget", redirect_target),
+                code_challenge=code_challenge,
+                link_user_id=link_user.user_id if link_user else None,
+            )
+        except LoginFlowError as err:
+            return {
+                "authorization_url": None,
+                "error": str(err),
+                "translation_key": err.translation_key,
+            }
         if not started:
             return {
                 "authorization_url": None,
@@ -1217,6 +1481,8 @@ class AuthenticationManager:
         request_host: str | None = None,
         redirect_target: RedirectTarget = "server",
         code_challenge: str | None = None,
+        link_user_id: str | None = None,
+        from_sign_in_page: bool = False,
     ) -> tuple[str, PendingLogin] | None:
         """
         Start a sign-in with a redirect provider and return its authorization URL.
@@ -1227,75 +1493,281 @@ class AuthenticationManager:
         :param request_host: The host (and any port) the client used to reach the server.
         :param redirect_target: Where the browser returns to; "app" must be validated first.
         :param code_challenge: The client's (validated) PKCE S256 code challenge, if any.
+        :param link_user_id: The id of the user to link the identity to, instead of signing in.
+        :param from_sign_in_page: Whether it is started on the sign-in page of the server.
         :return: The authorization URL and the started sign-in, or None when the provider
-            does not exist, needs no redirect or is not reachable.
+            does not exist or needs no redirect.
+        :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
-        provider = self.login_providers.get(provider_id)
+        if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+            if link_user_id:
+                return None
+            if redirect_target == "app":
+                return self._start_app_passkey_sign_in(return_url, code_challenge)
+            page_url = self.passkeys.get_sign_in_page_url(transport)
+            if not page_url:
+                return None
+            pending = self.pending_logins.start(
+                provider_id,
+                transport,
+                page_url,
+                return_url=return_url,
+                client_code_challenge=code_challenge,
+                from_sign_in_page=from_sign_in_page,
+                idp_code_verifier="",
+            )
+            return build_query_redirect_url(page_url, {"state": pending.state}), pending
+
+        provider = self.get_auth_provider(provider_id)
         if not provider or not provider.requires_redirect:
             return None
 
-        callback_base_url = self.webserver.get_auth_callback_base(
+        redirect_uri = self._get_redirect_uri(
             transport,
             redirect_target=redirect_target,
             return_url=return_url,
             request_host=request_host,
+            https_only=provider.requires_https_callback,
         )
-        if transport is AuthTransport.REMOTE and redirect_target == "app":
-            # the provider is found from the state, as the app callback serves every provider
-            redirect_uri = f"{callback_base_url}/auth/callback/"
-        else:
-            redirect_uri = f"{callback_base_url}/auth/callback?provider_id={provider_id}"
         pending = self.pending_logins.start(
-            provider_id,
+            provider.instance_id,
             transport,
             redirect_uri,
+            purpose="link" if link_user_id else "login",
+            link_user_id=link_user_id,
             redirect_target=redirect_target,
             return_url=return_url,
             client_code_challenge=code_challenge,
+            from_sign_in_page=from_sign_in_page,
             idp_code_verifier=secrets.token_urlsafe(64),
+            nonce=secrets.token_urlsafe(32) if provider.uses_nonce else None,
         )
-        auth_url = None
-        try:
-            auth_url = await provider.build_authorization_url(pending)
-        finally:
-            if not auth_url:
-                self.pending_logins.pop(pending.state)
+        auth_url = await self._build_authorization_url(provider, pending)
         return (auth_url, pending) if auth_url else None
 
-    async def handle_oauth_callback(self, provider_id: str, code: str, state: str) -> AuthResult:
+    async def start_sign_in_test(
+        self, authorizer: SignInAuthorizer, *, uses_nonce: bool = True, https_only: bool = False
+    ) -> SignInTest:
         """
-        Handle OAuth callback.
+        Start a sign-in that hands its verified identity to the caller and signs nobody in.
 
-        :param provider_id: The provider ID.
+        The caller sends a browser to the authorization URL of the test, awaits its identity
+        and ends the test afterwards, whatever came of it.
+
+        :param authorizer: What signs in at the identity provider.
+        :param uses_nonce: Whether a nonce is sent to the identity provider.
+        :param https_only: Whether the identity provider only returns to an https address.
+        :raises LoginFlowError: If the sign-in can not be started, with the reason.
+        :raises RateLimited: If too many sign-ins are pending.
+        """
+        client = self._get_calling_client()
+        # the result goes to the setup flow and not to the browser session, so a test works over
+        # Ingress as well and returns to the address of the server itself
+        if client is None or client.auth_transport is AuthTransport.INGRESS:
+            transport, request_host = AuthTransport.DIRECT, None
+        else:
+            transport, request_host = client.auth_transport, client.request_host
+        redirect_uri = self._get_redirect_uri(
+            transport, request_host=request_host, https_only=https_only
+        )
+        pending = self.pending_logins.start(
+            "",
+            transport,
+            redirect_uri,
+            purpose="test",
+            idp_code_verifier=secrets.token_urlsafe(64),
+            nonce=secrets.token_urlsafe(32) if uses_nonce else None,
+        )
+        auth_url = await self._build_authorization_url(authorizer, pending)
+        if not auth_url:
+            raise LoginFlowError("authentication_failed", "The sign-in could not be started")
+        identity: asyncio.Future[ExternalIdentity] = asyncio.get_running_loop().create_future()
+        self._sign_in_tests[pending.state] = (authorizer, identity)
+        return SignInTest(auth_url, pending.state, identity)
+
+    def end_sign_in_test(self, test: SignInTest) -> None:
+        """
+        Stop waiting for the browser of a sign-in test.
+
+        :param test: The test, as it was started.
+        """
+        self.pending_logins.pop(test.state)
+        self._sign_in_tests.pop(test.state, None)
+        if not test.identity.done():
+            test.identity.cancel()
+
+    def refuse_sign_in(self, state: str) -> AuthResult:
+        """
+        Drop the sign-in an identity provider returned an error for and return the failure.
+
+        :param state: The state the browser returned with.
+        """
+        reason = LoginFlowError(
+            "idp_refused", "The sign-in was cancelled or refused at the identity provider."
+        )
+        pending = self.pending_logins.pop(state)
+        if test := self._sign_in_tests.pop(state, None):
+            _, identity = test
+            if not identity.done():
+                identity.set_exception(reason)
+        if not pending:
+            return AuthResult(
+                success=False, error=str(reason), translation_key=reason.translation_key
+            )
+        return _get_failed_sign_in(pending, str(reason), reason.translation_key)
+
+    async def handle_oauth_callback(
+        self, code: str, state: str, issuer: str | None = None
+    ) -> AuthResult:
+        """
+        Handle OAuth callback, with the provider the sign-in was started with.
+
+        A sign-in its client started with a code challenge signs nobody in here: the result
+        has the one-time code that the client completes it with (auth/exchange).
+
         :param code: OAuth authorization code.
         :param state: OAuth state parameter.
+        :param issuer: The issuer the identity provider names itself with (RFC 9207), if any.
         """
-        provider = self.login_providers.get(provider_id)
-        if not provider:
-            return AuthResult(success=False, error="Invalid provider")
-
         pending = self.pending_logins.pop(state)
-        # a sign-in that returns to the app is completed by the app itself (auth/exchange)
-        if not pending or pending.provider_id != provider_id or pending.redirect_target != "server":
-            return AuthResult(success=False, error="Invalid or expired state parameter")
+        # a sign-in that returns to the app is completed by the app itself (auth/exchange), and
+        # one to link needs a one-time code: nothing here tells whether the browser is that of
+        # the user to link to
+        if (
+            not pending
+            or pending.redirect_target != "server"
+            or (pending.purpose == "link" and not pending.uses_one_time_code)
+        ):
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        params = {"code": code}
+        if issuer is not None:
+            params["iss"] = issuer
+        if pending.purpose == "test":
+            return await self._complete_sign_in_test(pending, code, params)
+        provider = self._get_auth_provider_by_instance_id(pending.provider_id)
+        if not provider:
+            return _get_failed_sign_in(pending, "Invalid provider")
         if not AUTH_CODE_RE.fullmatch(code):
-            return AuthResult(success=False, error="Invalid authorization code")
+            return _get_failed_sign_in(pending, "Invalid authorization code")
+        if pending.uses_one_time_code:
+            return await self._issue_authorization_code(provider, pending, params)
         try:
-            user = await provider.complete_authorization(pending, {"code": code})
+            user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
-            return AuthResult(success=False, error=str(err))
-        return AuthResult(success=True, user=user, return_url=pending.return_url)
+            return _get_failed_sign_in(pending, str(err))
+        return _get_completed_sign_in(pending, provider.sign_in_method_id, user)
+
+    def get_passkey_page_sign_in(self, state: str) -> PendingLogin | None:
+        """
+        Return the sign-in that the passkey page of the server is opened for.
+
+        :param state: The state of the sign-in.
+        :return: The sign-in, None when it is unknown, expired, not one with a passkey or one
+            that returns to the app.
+        """
+        pending = self.pending_logins.get(state)
+        if (
+            not pending
+            or pending.provider_id != PASSKEY_SIGN_IN_METHOD_ID
+            or pending.redirect_target != "server"
+        ):
+            return None
+        return pending
+
+    async def finish_passkey_page_sign_in(
+        self, state: str, challenge_id: str, credential: dict[str, Any]
+    ) -> AuthResult:
+        """
+        Finish a sign-in with what the passkey page of the server returned.
+
+        The result is that of handle_oauth_callback. After a refused passkey the sign-in stays
+        open, so the user can try again.
+
+        :param state: The state of the sign-in.
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        """
+        if not self.get_passkey_page_sign_in(state):
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        verified = await self._verify_passkey(challenge_id, credential, state)
+        if (
+            isinstance(verified, AuthFailure)
+            and verified.translation_key != user_disabled_error().translation_key
+        ):
+            return AuthResult(
+                success=False, error=verified.error, translation_key=verified.translation_key
+            )
+        # another answer may have used the sign-in up while this one was verified
+        pending = self.pending_logins.pop(state)
+        if not pending:
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        if isinstance(verified, AuthFailure):
+            return _get_failed_sign_in(pending, verified.error, verified.translation_key)
+        if pending.uses_one_time_code:
+            return self._get_one_time_code_result(
+                pending, PASSKEY_SIGN_IN_METHOD_ID, verified.user_id
+            )
+        return _get_completed_sign_in(pending, PASSKEY_SIGN_IN_METHOD_ID, verified)
+
+    def issue_sign_in_code(
+        self, provider_id: str, user: User, return_url: str, code_challenge: str
+    ) -> tuple[str, str]:
+        """
+        Issue a one-time code for the client of a user who signed in with credentials.
+
+        The client completes the sign-in with it (auth/exchange), like a redirect sign-in.
+
+        :param provider_id: The id of the login provider that verified the credentials.
+        :param user: The user who signed in.
+        :param return_url: The (validated) URL the client gets the code at.
+        :param code_challenge: The client's (validated) PKCE S256 code challenge.
+        :return: The state of the sign-in and its one-time code.
+        :raises RateLimited: If too many sign-ins are pending or waiting to be completed.
+        """
+        pending = self.pending_logins.start(
+            provider_id,
+            AuthTransport.DIRECT,
+            redirect_uri="",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            from_sign_in_page=True,
+            idp_code_verifier="",
+        )
+        # the user is verified already, so the browser does not return for this sign-in
+        self.pending_logins.pop(pending.state)
+        return pending.state, self.authorization_codes.issue(pending, user.user_id)
+
+    async def redeem_sign_in_code(self, state: str, code: str, code_verifier: str) -> User:
+        """
+        Complete a sign-in for a caller inside the server and return its user, without a token.
+
+        The code works once, as with auth/exchange: any attempt uses it up. Attempts are not
+        throttled here.
+
+        :param state: The state the browser returned with.
+        :param code: The one-time code the browser returned with.
+        :param code_verifier: The PKCE code verifier of the code_challenge the caller started the
+            sign-in with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        user, _ = await self._complete_exchange(state, code, code_verifier)
+        return user
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
         self, state: str, code: str, code_verifier: str, device_name: str | None = None
     ) -> dict[str, Any] | AuthFailure:
         """
-        Complete a sign-in that returned to the remote app, for an access token.
+        Complete a sign-in that was started with a code_challenge, for an access token.
+
+        The code works once: after a failed attempt the sign-in has to be started again.
+        A sign-in that was started to link an identity is completed by the connection of the
+        user who started it, and only answers with success.
 
         :param state: The state of the sign-in, as returned by auth/authorization_url.
-        :param code: The authorization code the browser returned with.
+        :param code: The code the browser returned with to the return_url or to the remote app.
         :param code_verifier: The PKCE code verifier of the code_challenge the sign-in was
             started with.
         :param device_name: Optional device name for the token (e.g., "iPhone 15").
@@ -1303,45 +1775,160 @@ class AuthenticationManager:
             and its translation_key.
         """
         rate_limit_key, key_is_exclusive = _client_rate_limit_key()
-        allowed, remaining_delay = await self._auth_exchange_rate_limiter.check_rate_limit(
-            rate_limit_key
-        )
-        if not allowed:
-            self.logger.warning(
-                "Sign-in exchange throttled (client=%s). %d seconds remaining.",
-                rate_limit_key,
-                remaining_delay,
-            )
-            return AuthFailure(
-                f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
-                RateLimited.translation_key,
-            )
+        if throttled := await self._get_throttled_failure(
+            self._auth_exchange_rate_limiter, rate_limit_key, "Sign-in exchange"
+        ):
+            return throttled
 
         try:
-            user = await self._complete_app_sign_in(
-                self.pending_logins.pop(state), code, code_verifier
-            )
+            user, purpose = await self._complete_exchange(state, code, code_verifier)
         except AuthenticationFailed as err:
             await self._auth_exchange_rate_limiter.record_failed_attempt(rate_limit_key)
             self.logger.warning("Sign-in exchange failed: %s", err)
             return AuthFailure(str(err), err.translation_key, err.translation_args)
         if key_is_exclusive:
             await self._auth_exchange_rate_limiter.clear_attempts(rate_limit_key)
+        if purpose == "link":
+            return {"success": True}
 
-        token = await self.create_token(
-            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
-        )
-        self.logger.info("User '%s' signed in through the remote app", user.username)
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": user.user_id,
-                "username": user.username,
-                "display_name": user.display_name,
-                "role": user.role,
-            },
-        }
+        session = await self._create_session(user, device_name)
+        self.logger.info("User '%s' completed a redirect sign-in", user.username)
+        return session
+
+    @api_command("auth/passkey/login/options", authenticated=False)
+    async def start_passkey_sign_in(self) -> dict[str, Any]:
+        """
+        Start a sign-in with a passkey.
+
+        On a direct connection the browser gets the options as they are. Over Remote Access the
+        client first replaces the challenge in the options, so the answer counts for this server
+        only: the new challenge is the SHA-256 digest of the bytes of the challenge (decoded from
+        base64url) followed by the Remote ID the client connected to (26 ASCII characters).
+
+        :return: The challenge_id for auth/passkey/login/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialRequestOptionsJSON).
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        return self.passkeys.start_sign_in(self._get_calling_transport())
+
+    @api_command("auth/passkey/login/verify", authenticated=False)
+    async def finish_passkey_sign_in(
+        self, challenge_id: str, credential: dict[str, Any], device_name: str | None = None
+    ) -> dict[str, Any] | AuthFailure:
+        """
+        Sign in with the answer of the browser to auth/passkey/login/options.
+
+        A challenge_id can be used once: after a refused passkey a new one is needed. An answer
+        that says to wait (rate_limited) leaves it usable.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param device_name: Optional device name for the token (e.g., "iPhone 15").
+        :return: The same result as auth/login on success, else success False with an error
+            and its translation_key.
+        """
+        user = await self._verify_passkey(challenge_id, credential)
+        if isinstance(user, AuthFailure):
+            return user
+        session = await self._create_session(user, device_name)
+        self.logger.info("User '%s' signed in with a passkey", user.username)
+        return session
+
+    @api_command("auth/device/start", authenticated=False)
+    async def start_device_sign_in(self, device_name: str) -> DeviceSignIn:
+        """
+        Start signing in a device on which typing is hard, such as a TV.
+
+        The device shows the user_code and the verification_url as a QR code. A user who is
+        signed in on another device approves it there, and the device gets signed in as that
+        user. Meanwhile the device asks for the outcome with auth/device/poll.
+
+        :param device_name: The name of the device, 1 to 64 characters. The user who approves
+            the sign-in gets to see it, and it becomes the name of the token.
+        :return: The codes to go on with. They last for expires_in seconds.
+        :raises InvalidDataError: If the name is not valid.
+        :raises RateLimited: If too many sign-ins of devices are pending.
+        """
+        return self.device_sign_ins.start(device_name)
+
+    @api_command("auth/device/poll", authenticated=False)
+    async def poll_device_sign_in(self, device_code: str) -> dict[str, Any] | AuthFailure:
+        """
+        Get the outcome of a sign-in that was started with auth/device/start.
+
+        The status is "pending" for as long as the user has not decided: ask again after the
+        interval. Any other status is given once and ends the sign-in: "approved", "denied" or
+        "expired", which is also the status of an unknown device_code.
+
+        :param device_code: The device_code of auth/device/start.
+        :return: The status with, when it is "approved", the same result as auth/login. For any
+            other status success is False, and once the sign-in has ended there is an error and
+            its translation_key.
+        """
+        sign_in = self.device_sign_ins.poll(device_code)
+        if sign_in is None:
+            return DeviceSignInFailure(
+                "This sign-in is invalid or has expired",
+                "sign_in_expired",
+                status=DeviceSignInStatus.EXPIRED,
+            )
+        if sign_in.status is DeviceSignInStatus.PENDING:
+            return {"success": False, "status": sign_in.status}
+        if not sign_in.approved_by:
+            return DeviceSignInFailure("This sign-in was denied", "device_sign_in_denied")
+        try:
+            user = await self._get_verified_user(sign_in.approved_by)
+        except AuthenticationFailed as err:
+            return DeviceSignInFailure(str(err), err.translation_key)
+        session = await self._create_session(user, sign_in.device_name)
+        self.logger.info("Device '%s' signed in as user '%s'", sign_in.device_name, user.username)
+        return {**session, "status": sign_in.status}
+
+    @api_command("auth/device/get")
+    async def get_device_sign_in(self, user_code: str) -> DeviceSignInRequest:
+        """
+        Get the sign-in of a device that waits for approval, to show it to the current user.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.device_sign_ins.get_request(user, user_code)
+
+    @api_command("auth/device/approve")
+    async def approve_device_sign_in(self, user_code: str) -> None:
+        """
+        Sign in a device as the current user. This can not be taken back with auth/device/deny.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.approve(user, user_code)
+
+    @api_command("auth/device/deny")
+    async def deny_device_sign_in(self, user_code: str) -> None:
+        """
+        Refuse the sign-in of a device.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.deny(user, user_code)
 
     @api_command("auth/token/create")
     async def create_long_lived_token(self, name: str, user_id: str | None = None) -> str:
@@ -1390,30 +1977,58 @@ class AuthenticationManager:
     async def create_user_with_api(
         self,
         username: str,
-        password: str,
+        password: str | None = None,
         role: str = "user",
         display_name: str | None = None,
         avatar_url: str | None = None,
         player_filter: list[str] | None = None,
+        email: str | None = None,
     ) -> User:
         """
-        Create a new user with built-in authentication (admin only).
+        Create a new user (admin only).
+
+        A user without a password signs in at an identity provider: the first sign-in with the
+        email address of the user, verified by that provider, is linked to it. That needs an
+        email address and a role other than administrator, guest or service.
 
         :param username: The username (minimum 2 characters, must not be in use).
-        :param password: The password (minimum 8 characters).
+        :param password: The password (minimum 8 characters), None for a user without one.
         :param role: The id of the (builtin or custom) role to assign (default: "user").
         :param display_name: Optional display name.
         :param avatar_url: Optional avatar URL.
         :param player_filter: Optional list of player IDs user has access to.
+        :param email: Email address (must not be in use by another user), only optional for a
+            user with a password.
         :return: Created user object.
         """
         # Validation
-        await self._ensure_valid_username(username)
+        await self.ensure_valid_username(username)
 
-        if not password or len(password) < 8:
+        if password is not None and len(password) < 8:
             raise InvalidDataError("Password must be at least 8 characters")
 
         self._ensure_role_exists(role)
+        email = _normalize_email(email) if email else None
+        if email:
+            await self._ensure_valid_email(email)
+
+        if password is None:
+            _ensure_role_signs_in_by_email(role)
+            if not email:
+                raise InvalidDataError(
+                    "A user without a password needs an email address",
+                    translation_key="email_or_password_required",
+                )
+            user = await self.create_user(
+                username,
+                role=role,
+                display_name=display_name,
+                avatar_url=avatar_url,
+                player_filter=player_filter,
+                email=email,
+            )
+            self.logger.info("User created by admin: %s (role: %s, no password)", username, role)
+            return user
 
         # Get built-in provider
         builtin_provider = self.login_providers.get("builtin")
@@ -1429,9 +2044,9 @@ class AuthenticationManager:
         )
 
         # Update optional fields if provided
-        if display_name or avatar_url:
+        if display_name or avatar_url or email:
             updated_user = await self.update_user(
-                user, display_name=display_name, avatar_url=avatar_url
+                user, display_name=display_name, avatar_url=avatar_url, email=email
             )
             if updated_user:
                 user = updated_user
@@ -1459,15 +2074,15 @@ class AuthenticationManager:
 
         async with self._last_admin_lock:
             # Look up the username before deleting
-            user_row = await self.database.get_row("users", {"user_id": user_id})
+            user_row = await self._get_user_row(user_id)
             if not user_row:
                 raise InvalidDataError("User not found")
             _refuse_system_user(user_row["username"])
-            await self._ensure_not_last_admin(user_row)
+            await self._ensure_not_last_admin(_user_from_row(user_row))
 
             # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
             # key enforcement is off on our connections, so remove those rows here.
-            for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+            for table in USER_LINKED_TABLES:
                 await self.database.delete(table, {"user_id": user_id})
             await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
             await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
@@ -1483,9 +2098,7 @@ class AuthenticationManager:
 
         # The token rows are removed directly rather than through revoke_tokens_for_user,
         # so nothing else announces the withdrawal for credentials bound to this user.
-        self._notify_user_access_revoked(
-            User(user_id=user_row["user_id"], username=user_row["username"], role=user_row["role"])
-        )
+        self._notify_user_access_revoked(_user_from_row(user_row))
 
         # the playlists it owned or was given access to outlive it as well; this comes last
         # so the sockets of the user are gone before the deletion first awaits
@@ -1518,12 +2131,11 @@ class AuthenticationManager:
     @api_command("auth/roles")
     async def get_roles(self) -> list[Role]:
         """Get all user roles: the builtin roles first, then the custom roles by name."""
-        builtin_roles = [
-            Role(role_id=role_id, name=name, scopes=sorted(ROLE_SCOPES[role_id]), builtin=True)
-            for role_id, name in BUILTIN_ROLE_NAMES.items()
-        ]
-        custom_roles = sorted(self._custom_roles.values(), key=lambda role: role.name.casefold())
-        return [*builtin_roles, *custom_roles]
+        return self._list_roles()
+
+    def get_provisioning_roles(self) -> list[Role]:
+        """Return the roles an auth provider can give to the users it creates."""
+        return [role for role in self._list_roles() if role.role_id not in IDENTITY_FREE_ROLES]
 
     @api_command("auth/role/create", required_scope=Scope.USERS_MANAGE)
     async def create_role(self, name: str, scopes: list[Scope]) -> Role:
@@ -1734,6 +2346,8 @@ class AuthenticationManager:
         role: str | None = None,
         preferences: dict[str, Any] | None = None,
         player_filter: list[str] | None = None,
+        email: str | None = None,
+        current_password: str | None = None,
     ) -> User:
         """
         Update user profile information.
@@ -1741,6 +2355,8 @@ class AuthenticationManager:
         Users can update their own profile. Admins can update any user including role and password.
         The username, role and password of the Home Assistant system user can not be changed.
         A guest can not change its own username or password.
+        Users who have a password (admins included) need it to change their own password.
+        Only a caller with the users.manage scope may set or change an email address.
 
         :param user_id: User ID to update (optional, defaults to current user).
         :param username: New username (optional, minimum 2 characters, must not be in use).
@@ -1750,7 +2366,13 @@ class AuthenticationManager:
         :param role: The id of the (builtin or custom) role to assign (optional, set by admin only).
         :param preferences: User preferences dict (completely replaces existing, optional).
         :param player_filter: List of player IDs user has access to (set by admin only, optional).
+        :param email: New email address (set by admin only, optional, an empty string clears it).
+        :param current_password: The current password, required with a new password for the own
+            account when it has one. Ignored otherwise.
         :return: Updated user object.
+        :raises InvalidDataError: If a value is refused, or the current password is missing or
+            wrong.
+        :raises RateLimited: If a wrong current password was given too many times.
         """
         current_user_obj = get_current_user()
         if not current_user_obj:
@@ -1783,15 +2405,30 @@ class AuthenticationManager:
                 "A guest account can not change its own username or password"
             )
         if username is not None:
-            await self._ensure_valid_username(username, target_user.user_id)
-
-        # Update role (requires the users.manage scope)
+            await self.ensure_valid_username(username, target_user.user_id)
+        if email is not None and not may_manage_users:
+            raise InsufficientPermissions(
+                "The users.manage scope is required to set an email address"
+            )
+        if role and not may_manage_users:
+            raise InsufficientPermissions("The users.manage scope is required to update user roles")
+        if player_filter is not None and not may_manage_users:
+            raise InsufficientPermissions(
+                "The users.manage scope is required to update player filters"
+            )
         if role:
-            if not may_manage_users:
-                raise InsufficientPermissions(
-                    "The users.manage scope is required to update user roles"
-                )
+            await self._ensure_role_change_allowed(target_user, role)
+        if email and (normalized_email := _normalize_email(email)):
+            await self._ensure_valid_email(normalized_email, target_user.user_id)
 
+        # The first write, so a missing or wrong current password leaves everything as it was
+        if password:
+            target_user = await self._update_profile_password(
+                target_user, password, current_password, current_user_obj
+            )
+
+        # Update role
+        if role:
             success = await self.update_user_role(target_user.user_id, role, current_user_obj)
             if not success:
                 raise InvalidDataError("Failed to update role")
@@ -1803,12 +2440,18 @@ class AuthenticationManager:
             target_user = refreshed_user
 
         # Update basic profile fields
-        if username is not None or display_name is not None or avatar_url is not None:
+        if (
+            username is not None
+            or display_name is not None
+            or avatar_url is not None
+            or email is not None
+        ):
             updated_user = await self.update_user(
                 target_user,
                 username=username,
                 display_name=display_name,
                 avatar_url=avatar_url,
+                email=email,
             )
             if not updated_user:
                 raise InvalidDataError("Failed to update user profile")
@@ -1818,19 +2461,9 @@ class AuthenticationManager:
         if preferences is not None:
             target_user = await self.update_user_preferences(target_user, preferences)
 
-        # Update player_filter (requires the users.manage scope)
+        # Update player_filter
         if player_filter is not None:
-            if not may_manage_users:
-                raise InsufficientPermissions(
-                    "The users.manage scope is required to update player filters"
-                )
             target_user = await self.update_user_filters(target_user, player_filter)
-
-        # Update password if provided
-        if password:
-            await self._update_profile_password(
-                target_user, password, may_manage_users, current_user_obj
-            )
 
         return with_derived_provider_filter(self.mass, target_user)
 
@@ -1857,10 +2490,13 @@ class AuthenticationManager:
 
         self.logger.info("User '%s' logged out", user.username)
 
-    @api_command("auth/user/providers")
+    @api_command("auth/user/providers", alias=True)
     async def get_my_providers(self) -> list[dict[str, Any]]:
         """
         Get current user's linked authentication providers.
+
+        Kept for older clients: auth/user/identities lists what a user signs in with, also
+        at identity providers.
 
         :return: List of provider links, the builtin link with an empty provider_user_id.
         """
@@ -1872,24 +2508,38 @@ class AuthenticationManager:
         rows = await self.database.get_rows("user_auth_providers", {"user_id": user.user_id})
         providers = [UserAuthProvider.from_dict(dict(row)) for row in rows]
         for provider in providers:
-            # the builtin link stores the password hash as its provider user id
-            if provider.provider_type == AuthProviderType.BUILTIN:
+            # the builtin link stores the password hash as its provider user id, and a link
+            # of a type this server does not know may hold a credential just as well
+            if provider.provider_type in (AuthProviderType.BUILTIN, AuthProviderType.UNKNOWN):
                 provider.provider_user_id = ""
         return [p.to_dict() for p in providers]
 
-    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE)
+    @api_command("auth/user/unlink_provider", required_scope=Scope.USERS_MANAGE, alias=True)
     async def unlink_provider(self, user_id: str, provider_type: str) -> bool:
         """
         Unlink authentication provider from user (admin only).
 
+        Kept for older clients: auth/user/identity/unlink unlinks one sign-in of a user.
+        The own account is refused: users unlink their own sign-ins with that command and
+        change their own password with auth/user/update.
+
         :param user_id: The user ID.
         :param provider_type: Provider type to unlink.
         :return: True if successful.
+        :raises InvalidDataError: If the user is the caller.
         """
+        current_user = get_current_user()
+        if current_user and current_user.user_id == user_id:
+            raise InvalidDataError(
+                "A sign-in of the own account can not be unlinked with this command",
+                translation_key="own_sign_in_unlink_refused",
+            )
         await self.database.delete(
             "user_auth_providers", {"user_id": user_id, "provider_type": provider_type}
         )
         await self.database.commit()
+        if user := await self.get_user(user_id):
+            self.webserver.update_active_user(user)
 
         self.logger.info(
             "Auth provider '%s' unlinked from user (user_id=%s)",
@@ -1897,6 +2547,169 @@ class AuthenticationManager:
             user_id,
         )
         return True
+
+    @api_command("auth/user/identities")
+    async def get_identities(self, user_id: str | None = None) -> list[UserIdentity]:
+        """
+        Get the accounts at identity providers and Home Assistant that a user signs in with.
+
+        The profile of an identity is the one its provider gave at the last sign-in. A Home
+        Assistant account has provider_id "homeassistant" and no profile. A password is not an
+        identity, so it is not listed.
+
+        :param user_id: The user to get the identities of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The identities of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.identities.get_linked_identities(user.user_id)
+
+    @api_command("auth/user/identity/unlink")
+    async def unlink_identity(self, identity_id: str, user_id: str | None = None) -> None:
+        """
+        Unlink an identity from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them. The next sign-in with an unlinked account is handled
+        as that of a new one: it may be linked to this user again (by its verified email
+        address, or for Home Assistant by its username), get a user of its own, or be
+        refused. An administrator is never linked again by email address.
+
+        Users can not unlink their own last way to sign in: they keep a password they can
+        sign in with, another identity whose auth provider is loaded, or a usable passkey. That
+        does not hold for unlinking an identity of another user.
+
+        :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
+        :param user_id: The user the identity is linked to, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist, has no such identity, or would
+            lose its own last way to sign in.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        identity = await self.identities.unlink_identity(
+            user.user_id, identity_id, keep_last=user.user_id == current_user.user_id
+        )
+        self.logger.info(
+            "Sign-in with '%s' unlinked from user '%s' by user '%s'",
+            identity.provider_id,
+            user.username,
+            current_user.username,
+        )
+
+    @api_command("auth/passkey/register/options")
+    async def start_passkey_registration(self) -> dict[str, Any]:
+        """
+        Start adding a passkey to the current user.
+
+        The passkey works on the address of this connection: the domain of the External URL, or
+        the remote app for a connection over Remote Access.
+
+        :return: The challenge_id for auth/passkey/register/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialCreationOptionsJSON).
+        :raises InsufficientPermissions: If the user can not add a passkey, such as a guest.
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.start_registration(user, self._get_calling_transport())
+
+    @api_command("auth/passkey/register/verify")
+    async def finish_passkey_registration(
+        self, challenge_id: str, credential: dict[str, Any], name: str | None = None
+    ) -> PasskeyInfo:
+        """
+        Add the passkey that the browser made to the current user.
+
+        A challenge_id can be used once: after a refused passkey a new one is needed. Only a
+        refused name leaves it usable.
+
+        :param challenge_id: The challenge_id of auth/passkey/register/options, asked for by the
+            same user.
+        :param credential: The credential the browser made (RegistrationResponseJSON).
+        :param name: The name of the passkey, 1 to 64 characters. Defaults to "Passkey".
+        :return: The new passkey.
+        :raises InvalidDataError: If the name is not valid or the passkey can not be added.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.finish_registration(user, challenge_id, credential, name)
+
+    @api_command("auth/passkey/addresses")
+    async def get_passkey_addresses(self) -> list[str]:
+        """
+        Get the addresses that passkeys of this server work on right now.
+
+        :return: The origin of the External URL when passkeys work there, and that of the remote
+            app while Remote Access is enabled.
+        """
+        return self.passkeys.get_addresses()
+
+    @api_command("auth/passkey/list")
+    async def get_passkeys(self, user_id: str | None = None) -> list[PasskeyInfo]:
+        """
+        Get the passkeys of a user.
+
+        A passkey only works on the host name in its rp_id. One that is not usable was made for
+        an address that this server does not have right now.
+
+        :param user_id: The user to get the passkeys of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The passkeys of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.passkeys.list_passkeys(user.user_id)
+
+    @api_command("auth/passkey/rename")
+    async def rename_passkey(self, credential_id: str, name: str) -> None:
+        """
+        Give a passkey of the current user another name.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param name: The new name, 1 to 64 characters.
+        :raises InvalidDataError: If the name is not valid or the user has no such passkey.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.passkeys.rename_passkey(user.user_id, credential_id, name)
+
+    @api_command("auth/passkey/delete")
+    async def delete_passkey(self, credential_id: str, user_id: str | None = None) -> None:
+        """
+        Remove a passkey from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them.
+
+        Users can not remove their own last way to sign in, by the rule of
+        auth/user/identity/unlink. That does not hold for a passkey of another user.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param user_id: The user that has the passkey, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist, has no such passkey, or would lose
+            its own last way to sign in.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        await self.passkeys.delete_passkey(
+            user.user_id, credential_id, keep_last=user.user_id == current_user.user_id
+        )
+        self.logger.info(
+            "Passkey removed from user '%s' by user '%s'", user.username, current_user.username
+        )
 
     # ==================== Join Code Methods ====================
 
@@ -1931,7 +2744,7 @@ class AuthenticationManager:
         expires_at = now + timedelta(hours=expires_in_hours)
 
         for _ in range(3):  # Try up to 3 times to avoid code collisions
-            code = "".join(secrets.choice(JOIN_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
+            code = "".join(secrets.choice(SHORT_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
             code_data = {
                 "code_id": secrets.token_urlsafe(32),
                 "code": code,
@@ -2036,9 +2849,9 @@ class AuthenticationManager:
             if throttled := await self._check_join_code_rate_limit(rate_limit_key):
                 return throttled
 
-            token = await self._exchange_join_code(code)
+            exchanged = await self._exchange_join_code(code)
 
-            if not token:
+            if not exchanged:
                 await self._join_code_rate_limiter.record_failed_attempt(rate_limit_key)
                 await self._join_code_global_rate_limiter.record_failed_attempt(
                     JOIN_CODE_GLOBAL_RATE_LIMIT_KEY
@@ -2050,20 +2863,17 @@ class AuthenticationManager:
             if key_is_exclusive:
                 await self._join_code_rate_limiter.clear_attempts(rate_limit_key)
 
-        # Decode token to get user info
-        try:
-            payload = self.jwt_helper.decode_token(token)
-            return {
-                "success": True,
-                "access_token": token,
-                "user": {
-                    "user_id": payload.get("sub"),
-                    "username": payload.get("username"),
-                    "role": payload.get("role"),
-                },
-            }
-        except pyjwt.InvalidTokenError:
-            return AuthFailure("Failed to create access token")
+        token, user = exchanged
+        return {
+            "success": True,
+            "access_token": token,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "role": user.role,
+                "has_password": user.has_password,
+            },
+        }
 
     @api_command("auth/join_codes", required_scope=Scope.USERS_MANAGE)
     async def list_join_codes(self, user_id: str | None = None) -> list[dict[str, Any]]:
@@ -2102,7 +2912,8 @@ class AuthenticationManager:
             if db_row := await self.database.get_row("settings", {"key": "schema_version"}):
                 prev_version = int(db_row["value"])
             else:
-                prev_version = DB_SCHEMA_VERSION
+                # a new database, or one whose first start ended before the version was stored
+                prev_version = DB_SCHEMA_VERSION if await self._has_user_email_column() else 6
         except (TypeError, ValueError, sqlite3.Error) as err:
             # migrating from an unknown version could delete all users, so stop instead
             msg = (
@@ -2156,7 +2967,8 @@ class AuthenticationManager:
                 preferences json NOT NULL DEFAULT '{}',
                 player_filter json NOT NULL DEFAULT '[]',
                 -- no longer read, kept only to avoid a schema bump
-                provider_filter json NOT NULL DEFAULT '[]'
+                provider_filter json NOT NULL DEFAULT '[]',
+                email TEXT
             )
             """
         )
@@ -2218,6 +3030,45 @@ class AuthenticationManager:
             )
             """
         )
+        # External identities (OIDC and other identity providers) linked to a user
+        await self.database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_identities (
+                identity_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                email TEXT,
+                email_verified INTEGER NOT NULL DEFAULT 0,
+                display_name TEXT,
+                username_hint TEXT,
+                claims json NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                last_login_at TEXT,
+                refresh_token TEXT,
+                UNIQUE(issuer, subject)
+            )
+            """
+        )
+        # Passkeys of users
+        await self.database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                credential_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                rp_id TEXT NOT NULL,
+                -- AttestedCredentialData of the fido2 library, which holds the public key
+                public_key BLOB NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports json NOT NULL DEFAULT '[]',
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            )
+            """
+        )
         await self.database.commit()
 
     async def _create_database_indexes(self) -> None:
@@ -2238,6 +3089,17 @@ class AuthenticationManager:
         )
         await self.database.execute(
             "CREATE INDEX IF NOT EXISTS idx_join_codes_user ON join_codes(user_id)"
+        )
+        await self.database.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) "
+            "WHERE email IS NOT NULL"
+        )
+        await self.database.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id)"
+        )
+        await self.database.execute(
+            "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user "
+            "ON webauthn_credentials(user_id)"
         )
 
     async def _migrate_database(self, from_version: int) -> None:
@@ -2309,6 +3171,22 @@ class AuthenticationManager:
             )
             await self.database.commit()
 
+        # Migration to version 7: Add the user email and the external identities table
+        if from_version < 7:
+            if not await self._has_user_email_column():
+                await self.database.execute("ALTER TABLE users ADD COLUMN email TEXT")
+            await self._create_database_tables()
+            await self._create_database_indexes()
+            await self.database.commit()
+
+    async def _has_user_email_column(self) -> bool:
+        """Return whether the users table has the email column of schema version 7."""
+        return bool(
+            await self.database.get_count_from_query(
+                "SELECT name FROM pragma_table_info('users') WHERE name = 'email'"
+            )
+        )
+
     async def _get_or_create_jwt_secret(self) -> str:
         """
         Get or create JWT secret key from database.
@@ -2333,74 +3211,230 @@ class AuthenticationManager:
         return jwt_secret
 
     async def _setup_login_providers(self) -> None:
-        """Set up available login providers based on configuration."""
-        # Always enable built-in provider
+        """Set up the built-in login provider."""
         self.login_providers["builtin"] = BuiltinLoginProvider(self.mass, "builtin", {})
 
-        # Home Assistant OAuth provider
-        # Automatically enabled if HA provider (plugin) is configured
-        ha_provider = None
-        for provider in self.mass.providers:
-            if provider.domain == "hass" and provider.available:
-                ha_provider = provider
-                break
+    def _get_auth_providers(self) -> list[AuthProvider]:
+        """Return the loaded auth providers, also those whose sign-in is unavailable right now."""
+        return [
+            provider
+            for provider in self.mass.providers
+            if isinstance(provider, AuthProvider)
+            and provider.available
+            and not provider.unloading
+            and provider.sign_in_method_id not in RESERVED_SIGN_IN_METHOD_IDS
+        ]
 
-        if ha_provider:
-            ha_provider = cast("HomeAssistantProvider", ha_provider)
-            ha_url = ha_provider.url
-            if not ha_url:
-                self.logger.warning(
-                    "Home Assistant provider has no URL configured, "
-                    "Home Assistant OAuth login is not available"
-                )
-                return
-            ha_config: HomeAssistantProviderConfig = {"ha_url": ha_url}
-            self.login_providers["homeassistant"] = HomeAssistantOAuthProvider(
-                self.mass, "homeassistant", ha_config
-            )
-            self.logger.info(
-                "Home Assistant OAuth provider enabled (using URL from HA provider: %s)",
-                ha_url,
-            )
-
-    async def _sync_ha_oauth_provider(self) -> None:
+    def _get_auth_provider_by_instance_id(self, instance_id: str) -> AuthProvider | None:
         """
-        Sync HA OAuth provider with HA provider availability (dynamic check).
+        Return the loaded auth provider with a provider instance id, if any.
 
-        Adds the provider if HA is available, removes it if HA is not available.
+        :param instance_id: The instance id of the auth provider.
         """
-        # Find HA provider
-        ha_provider = None
-        for provider in self.mass.providers:
-            if provider.domain == "hass" and provider.available:
-                ha_provider = provider
-                break
+        return next((p for p in self._get_auth_providers() if p.instance_id == instance_id), None)
 
-        if ha_provider:
-            # HA provider exists and is available - ensure OAuth provider is registered
-            if "homeassistant" not in self.login_providers:
-                ha_provider = cast("HomeAssistantProvider", ha_provider)
-                ha_url = ha_provider.url
-                if not ha_url:
-                    # missing URL must never break the login providers endpoint,
-                    # simply leave the HA OAuth provider unregistered
-                    self.logger.debug(
-                        "Home Assistant provider has no URL configured, "
-                        "Home Assistant OAuth login is not available"
+    def _get_linked_auth_provider(self, provider_id: str) -> AuthProvider | None:
+        """
+        Return the loaded auth provider of a linked identity, if any.
+
+        :param provider_id: The provider_id of the identity: the instance id of the auth
+            provider, or the id clients start a sign-in with.
+        """
+        return self._get_auth_provider_by_instance_id(provider_id) or self.get_auth_provider(
+            provider_id
+        )
+
+    async def _complete_redirect_sign_in(
+        self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
+    ) -> User:
+        """
+        Complete a redirect sign-in with its auth provider and return the user it signs in.
+
+        :param provider: The auth provider the sign-in was started with.
+        :param pending: The sign-in the browser returned for.
+        :param params: The parameters the browser returned with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        try:
+            identity = await provider.complete_authorization(pending, params)
+        except LoginFlowError as err:
+            raise AuthenticationFailed(
+                str(err), translation_key=err.translation_key, translation_args=err.translation_args
+            ) from err
+        return await provider.resolve_user(identity, pending)
+
+    async def _issue_authorization_code(
+        self, provider: AuthProvider, pending: PendingLogin, params: Mapping[str, str]
+    ) -> AuthResult:
+        """
+        Verify who a redirect sign-in is of and return a one-time code for its client.
+
+        :param provider: The auth provider the sign-in was started with.
+        :param pending: The sign-in the browser returned for.
+        :param params: The parameters the browser returned with.
+        """
+        try:
+            identity = await provider.complete_authorization(pending, params)
+        except LoginFlowError as err:
+            return _get_failed_sign_in(pending, str(err), err.translation_key)
+        return self._get_one_time_code_result(pending, provider.sign_in_method_id, identity)
+
+    def _get_one_time_code_result(
+        self, pending: PendingLogin, provider_id: str, signed_in: ExternalIdentity | str
+    ) -> AuthResult:
+        """
+        Return the result of a verified redirect sign-in with a one-time code for its client.
+
+        :param pending: The sign-in.
+        :param provider_id: The id clients start the sign-in with.
+        :param signed_in: The verified identity, or the user_id of the user who signed in.
+        """
+        try:
+            authorization_code = self.authorization_codes.issue(pending, signed_in)
+        except RateLimited as err:
+            return _get_failed_sign_in(pending, str(err), err.translation_key)
+        return AuthResult(
+            success=True,
+            authorization_code=authorization_code,
+            return_url=pending.return_url,
+            provider_id=provider_id,
+            purpose=pending.purpose,
+        )
+
+    async def _complete_sign_in_test(
+        self, pending: PendingLogin, code: str, params: Mapping[str, str]
+    ) -> AuthResult:
+        """
+        Hand the identity of a sign-in test to the setup flow that waits for it.
+
+        :param pending: The sign-in the browser returned for.
+        :param code: The authorization code the browser returned with.
+        :param params: The parameters the browser returned with.
+        """
+        test = self._sign_in_tests.pop(pending.state, None)
+        if not test:
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        authorizer, waiting = test
+        error: LoginFlowError | None = None
+        identity: ExternalIdentity | None = None
+        if not AUTH_CODE_RE.fullmatch(code):
+            error = LoginFlowError("authentication_failed", "Invalid authorization code")
+        else:
+            try:
+                identity = await authorizer.complete_authorization(pending, params)
+            except LoginFlowError as err:
+                error = err
+            except Exception:
+                if not waiting.done():
+                    waiting.set_exception(
+                        LoginFlowError(
+                            "authentication_failed", "The sign-in could not be completed"
+                        )
                     )
-                    return
-                ha_config: HomeAssistantProviderConfig = {"ha_url": ha_url}
-                self.login_providers["homeassistant"] = HomeAssistantOAuthProvider(
-                    self.mass, "homeassistant", ha_config
+                raise
+        # the setup flow may have stopped waiting while the identity provider was asked
+        if waiting.done():
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        if identity is None:
+            assert error is not None  # for type checking
+            waiting.set_exception(error)
+            return AuthResult(success=False, error=str(error), purpose="test")
+        waiting.set_result(identity)
+        return AuthResult(success=True, purpose="test")
+
+    def _get_redirect_uri(
+        self,
+        transport: AuthTransport,
+        *,
+        redirect_target: RedirectTarget = "server",
+        return_url: str | None = None,
+        request_host: str | None = None,
+        https_only: bool = False,
+    ) -> str:
+        """
+        Return the callback URL a sign-in sends to the identity provider.
+
+        :param transport: How the client that starts the sign-in reaches the server.
+        :param redirect_target: Where the browser returns to.
+        :param return_url: The URL the client returns to after signing in, if any.
+        :param request_host: The host (and any port) the client used to reach the server.
+        :param https_only: Whether the identity provider only returns to an https address.
+        :raises LoginFlowError: If the browser has no address to return to.
+        """
+        callback_base_url = self.webserver.get_auth_callback_base(
+            transport,
+            redirect_target=redirect_target,
+            return_url=return_url,
+            request_host=request_host,
+            https_only=https_only,
+        )
+        if callback_base_url is None:
+            if transport is AuthTransport.INGRESS:
+                raise LoginFlowError(
+                    "authentication_failed", "Sign-in with a redirect is not available over Ingress"
                 )
-                self.logger.info(
-                    "Home Assistant OAuth provider dynamically enabled (using URL: %s)",
-                    ha_url,
-                )
-        # HA provider not available - remove OAuth provider if present
-        elif "homeassistant" in self.login_providers:
-            del self.login_providers["homeassistant"]
-            self.logger.info("Home Assistant OAuth provider removed (HA provider not available)")
+            raise LoginFlowError(
+                "https_external_url_required",
+                "This sign-in needs an External URL that starts with https",
+            )
+        # the provider is found from the state, so one callback URL serves every provider
+        if transport is AuthTransport.REMOTE and redirect_target == "app":
+            return f"{callback_base_url}/auth/callback/"
+        return f"{callback_base_url}/auth/callback"
+
+    async def _build_authorization_url(
+        self, authorizer: SignInAuthorizer, pending: PendingLogin
+    ) -> str | None:
+        """
+        Return the URL the browser opens for a sign-in, dropping the sign-in without one.
+
+        :param authorizer: What signs in at the identity provider.
+        :param pending: The sign-in that was started.
+        """
+        auth_url = None
+        try:
+            auth_url = await authorizer.build_authorization_url(pending)
+        finally:
+            if not auth_url:
+                self.pending_logins.pop(pending.state)
+        return auth_url
+
+    def _start_app_passkey_sign_in(
+        self, return_url: str | None, code_challenge: str | None
+    ) -> tuple[str, PendingLogin]:
+        """
+        Start a sign-in with a passkey that returns to the mobile app over Remote Access.
+
+        :param return_url: The (validated) URL the page of the remote app returns to.
+        :param code_challenge: The (validated) PKCE S256 code challenge of the app.
+        :return: The URL of the page, and the started sign-in.
+        :raises RateLimited: If too many sign-ins are pending or too many passkey prompts are open.
+        """
+        pending = self.pending_logins.start(
+            PASSKEY_SIGN_IN_METHOD_ID,
+            AuthTransport.REMOTE,
+            APP_SIGN_IN_PAGE_URL,
+            redirect_target="app",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            idp_code_verifier="",
+        )
+        try:
+            started = self.passkeys.start_sign_in(AuthTransport.REMOTE)
+        except Exception:
+            self.pending_logins.pop(pending.state)
+            raise
+        pending.passkey_challenge_id = started["challenge_id"]
+        values = urlencode(
+            {
+                "state": pending.state,
+                "challenge": started["options"]["challenge"],
+                "remote_id": self.webserver.remote_access.remote_id,
+            }
+        )
+        # a browser keeps the fragment to itself, so the web host never receives the values
+        return f"{APP_SIGN_IN_PAGE_URL}#{values}", pending
 
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""
@@ -2457,10 +3491,50 @@ class AuthenticationManager:
             return role
         raise InvalidDataError(f"Unknown role: {role_id}", translation_key="role_not_found")
 
+    def _list_roles(self) -> list[Role]:
+        """Return all user roles: the builtin roles first, then the custom roles by name."""
+        builtin_roles = [
+            Role(role_id=role_id, name=name, scopes=sorted(ROLE_SCOPES[role_id]), builtin=True)
+            for role_id, name in BUILTIN_ROLE_NAMES.items()
+        ]
+        custom_roles = sorted(self._custom_roles.values(), key=lambda role: role.name.casefold())
+        return [*builtin_roles, *custom_roles]
+
     def _ensure_role_exists(self, role_id: str) -> None:
         """Raise when neither a builtin nor a custom role has the given id."""
         if role_id not in ROLE_SCOPES and role_id not in self._custom_roles:
             raise InvalidDataError(f"Unknown role: {role_id}", translation_key="role_not_found")
+
+    async def _ensure_role_change_allowed(self, user: User, new_role: str) -> None:
+        """
+        Raise when a user can not be given a role.
+
+        Nothing is written, so a caller with more to save can refuse the whole update first.
+
+        :param user: The user.
+        :param new_role: The id of the (builtin or custom) role to assign.
+        :raises InvalidDataError: If the role does not exist, if the user owns music sources the
+            role can not own, or if the user is the last enabled administrator.
+        """
+        self._ensure_role_exists(new_role)
+        if new_role != user.role:
+            self._ensure_can_own_its_music_sources(replace(user, role=new_role))
+            await self._ensure_not_last_admin(user)
+
+    def _ensure_can_own_its_music_sources(self, user: User) -> None:
+        """
+        Raise when a user owns music sources that its role can not own.
+
+        :param user: The user, with the role it has or is about to get.
+        """
+        # config.providers.own is the scope a member needs to manage the sources it owns. A user
+        # that owns one is not given a role without it, or it would keep the source with no way
+        # left to manage it.
+        if not has_scope(user, Scope.CONFIG_PROVIDERS_OWN) and own_music_sources(self.mass, user):
+            raise InvalidDataError(
+                "This role can not own a music source.",
+                translation_key="role_can_not_own_music_sources",
+            )
 
     def _validate_role_name(self, name: str, role_id: str | None = None) -> str:
         """
@@ -2484,41 +3558,70 @@ class AuthenticationManager:
             )
         return name
 
-    async def _ensure_valid_username(self, username: str, user_id: str | None = None) -> None:
+    async def _ensure_valid_email(self, email: str, user_id: str | None = None) -> None:
         """
-        Raise when the given username is too short, reserved or held by another user.
+        Raise when a user can not get the given (normalized) email address.
 
-        A disabled user still holds its name, and a user can always keep its own.
-
-        :param username: The username to check.
-        :param user_id: The id of the user the name is for, None for a new user.
+        :param email: The email address to check, in its stored form.
+        :param user_id: The id of the user the address is for, None for a new user.
+        :raises InvalidDataError: If it is no email address, or another user holds it.
         """
-        username = normalize_username(username)
-        user_row = await self.database.get_row("users", {"username": username})
-        if user_row and user_row["user_id"] == user_id:
-            return
-        if len(username) < USERNAME_MIN_LENGTH:
+        if "@" not in email:
             raise InvalidDataError(
-                f"Username must be at least {USERNAME_MIN_LENGTH} characters",
-                translation_key="username_too_short",
-                translation_args=[USERNAME_MIN_LENGTH],
+                f"{email} is not an email address", translation_key="email_invalid"
             )
-        if user_row or username == HOMEASSISTANT_SYSTEM_USER:
+        user_row = await self.database.get_row("users", {"email": email})
+        if user_row and user_row["user_id"] != user_id:
             raise InvalidDataError(
-                f"The username {username} is already in use", translation_key="username_taken"
+                f"The email address {email} is already in use", translation_key="email_taken"
             )
 
-    async def _ensure_not_last_admin(self, user_row: Mapping[str, Any]) -> None:
+    async def _get_user_row(self, user_id: str) -> Mapping[str, Any] | None:
+        """
+        Return the row a user is built from, None if there is no such user.
+
+        :param user_id: The user ID.
+        """
+        rows = await self.database.get_rows_from_query(
+            f"{USER_ROWS_QUERY} WHERE users.user_id = :user_id", {"user_id": user_id}, limit=1
+        )
+        return rows[0] if rows else None
+
+    async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
+        """
+        Return the user whose identities or passkeys the current user asks for.
+
+        :param user_id: The ID of the user, None for the current user.
+        :param scope: The scope the current user needs when it asks for another user.
+        :raises AuthenticationRequired: If there is no current user.
+        :raises InsufficientPermissions: If the current user lacks the scope.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        current_user = get_current_user()
+        if not current_user:
+            raise AuthenticationRequired("Not authenticated")
+        if not user_id or user_id == current_user.user_id:
+            return current_user
+        if not has_scope(current_user, scope):
+            raise InsufficientPermissions(
+                f"The {scope} scope is required for the sign-ins of other users"
+            )
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise InvalidDataError("User not found")
+        return user
+
+    async def _ensure_not_last_admin(self, user: User) -> None:
         """
         Raise when the given user is the last enabled administrator.
 
-        :param user_row: The users row of the user that is about to lose its admin rights.
+        :param user: The user that is about to lose its admin rights.
         """
-        if user_row["role"] != UserRole.ADMIN or not user_row["enabled"]:
+        if user.role != UserRole.ADMIN or not user.enabled:
             return
         if not await self.database.get_count_from_query(
             "SELECT user_id FROM users WHERE role = :role AND enabled = 1 AND user_id != :user_id",
-            {"role": UserRole.ADMIN.value, "user_id": user_row["user_id"]},
+            {"role": UserRole.ADMIN.value, "user_id": user.user_id},
         ):
             raise InvalidDataError(
                 "Music Assistant needs at least one enabled administrator",
@@ -2530,7 +3633,7 @@ class AuthenticationManager:
         # this is optional hygiene, so a failure must never take the server down with it
         try:
             total = 0
-            for table in ("auth_tokens", "join_codes", "user_auth_providers"):
+            for table in USER_LINKED_TABLES:
                 cursor = await self.database.execute(
                     f"DELETE FROM {table} WHERE user_id NOT IN (SELECT user_id FROM users)"
                 )
@@ -2626,10 +3729,21 @@ class AuthenticationManager:
         self,
         target_user: User,
         password: str,
-        is_admin_update: bool,
+        current_password: str | None,
         current_user: User,
-    ) -> None:
-        """Update user password (helper method)."""
+    ) -> User:
+        """
+        Set the password of a user and return the updated user.
+
+        :param target_user: The user to set the password of.
+        :param password: The new password.
+        :param current_password: The current password, which a user who has one needs to change
+            it for itself.
+        :param current_user: The user performing the action.
+        :raises InvalidDataError: If the new password is too short, or the current password is
+            missing or wrong.
+        :raises RateLimited: If a wrong current password was given too many times.
+        """
         if len(password) < 8:
             raise InvalidDataError("Password must be at least 8 characters")
 
@@ -2637,10 +3751,23 @@ class AuthenticationManager:
         if not builtin_provider or not isinstance(builtin_provider, BuiltinLoginProvider):
             raise InvalidDataError("Built-in auth not available")
 
-        # Update password (used for both admin resets and user password changes)
-        await builtin_provider.reset_password(target_user, password)
+        is_own_password = target_user.user_id == current_user.user_id
+        stored_user = await self.get_user(target_user.user_id)
+        if is_own_password and stored_user and stored_user.has_password:
+            if not current_password:
+                raise InvalidDataError(
+                    "The current password is required to change the password",
+                    translation_key="current_password_required",
+                )
+            if not await builtin_provider.change_password(target_user, current_password, password):
+                raise InvalidDataError(
+                    "The current password is not correct",
+                    translation_key="current_password_incorrect",
+                )
+        else:
+            await builtin_provider.reset_password(target_user, password)
 
-        if is_admin_update:
+        if not is_own_password:
             self.logger.info(
                 "Password reset for user %s by admin %s",
                 target_user.username,
@@ -2648,6 +3775,12 @@ class AuthenticationManager:
             )
         else:
             self.logger.info("Password changed for user %s", target_user.username)
+
+        updated_user = await self.get_user(target_user.user_id)
+        if not updated_user:
+            raise InvalidDataError("Failed to refresh user after password update")
+        self.webserver.update_active_user(updated_user)
+        return updated_user
 
     async def _check_join_code_rate_limit(self, key: str) -> AuthFailure | None:
         """
@@ -2685,14 +3818,14 @@ class AuthenticationManager:
             )
         return None
 
-    async def _exchange_join_code(self, code: str) -> str | None:
+    async def _exchange_join_code(self, code: str) -> tuple[str, User] | None:
         """
         Exchange a join code for a JWT access token.
 
         The token is created for the user associated with the join code.
 
         :param code: The short join code.
-        :return: JWT token string if valid, None otherwise.
+        :return: The JWT token and the user it signs in if the code is valid, None otherwise.
         """
         now = utc()
 
@@ -2735,7 +3868,7 @@ class AuthenticationManager:
             "Join code exchanged for token (user=%s)",
             user.username,
         )
-        return token
+        return token, user
 
     async def _cleanup_expired_join_codes(self) -> None:
         """Delete expired and exhausted join codes from the database."""
@@ -2846,31 +3979,179 @@ class AuthenticationManager:
         client_id = get_current_client_id()
         return next((c for c in self.webserver.clients if c.client_id == client_id), None)
 
-    async def _complete_app_sign_in(
-        self, pending: PendingLogin | None, code: str, code_verifier: str
-    ) -> User:
-        """
-        Complete a sign-in that returned to the remote app and return its user.
+    def _get_calling_transport(self) -> AuthTransport:
+        """Return how the client of the current command reaches the server."""
+        client = self._get_calling_client()
+        return client.auth_transport if client else AuthTransport.DIRECT
 
-        :param pending: The sign-in the exchange is for, None when unknown or expired.
-        :param code: The authorization code the browser returned with.
+    async def _create_session(self, user: User, device_name: str | None) -> dict[str, Any]:
+        """
+        Create the access token of a user who signed in and return the answer for the client.
+
+        :param user: The user.
+        :param device_name: The name for the token, None for a default one.
+        """
+        token = await self.create_token(
+            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
+        )
+        return {
+            "success": True,
+            "access_token": token,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "display_name": user.display_name,
+                "role": user.role,
+                "has_password": user.has_password,
+            },
+        }
+
+    async def _get_throttled_failure(
+        self, limiter: LoginRateLimiter, key: str, action: str
+    ) -> AuthFailure | None:
+        """
+        Return the failure for a client that has to wait after failed attempts, else None.
+
+        :param limiter: The rate limiter that counts the failed attempts.
+        :param key: The rate limit key of the client.
+        :param action: What the client does, for the log.
+        """
+        allowed, remaining_delay = await limiter.check_rate_limit(key)
+        if allowed:
+            return None
+        self.logger.warning(
+            "%s throttled (client=%s). %d seconds remaining.", action, key, remaining_delay
+        )
+        return AuthFailure(
+            f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+            RateLimited.translation_key,
+        )
+
+    async def _complete_exchange(
+        self, state: str, code: str, code_verifier: str
+    ) -> tuple[User, LoginPurpose]:
+        """
+        Complete the sign-in of an exchange and return its user and what it was for.
+
+        :param state: The state of the sign-in.
+        :param code: The code the browser returned with to the client.
         :param code_verifier: The client's PKCE code verifier.
         :raises AuthenticationFailed: If the sign-in can not be completed.
         """
-        if pending is None:
+        # the browser of a remote app returns with the code of the identity provider, so its
+        # sign-in is still pending; one that returned to the server has a one-time code
+        identity: ExternalIdentity | None = None
+        if pending := self.pending_logins.pop(state):
+            if not AUTH_CODE_RE.fullmatch(code):
+                raise AuthenticationFailed("Invalid authorization code")
+            if pending.redirect_target != "app" or not pending.client_code_challenge:
+                raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
+            if not verify_pkce(code_verifier, pending.client_code_challenge):
+                raise AuthenticationFailed("The code_verifier does not match the code_challenge")
+            if pending.passkey_challenge_id:
+                # the code is the answer of the passkey, which no auth provider has a part in
+                user = await self.passkeys.finish_app_sign_in(pending.passkey_challenge_id, code)
+                return user, pending.purpose
+        elif verified := self.authorization_codes.redeem(code, state, code_verifier):
+            pending = verified.pending
+            if isinstance(verified.signed_in, str):
+                return await self._get_verified_user(verified.signed_in), pending.purpose
+            identity = verified.signed_in
+        else:
             raise AuthenticationFailed(
                 "This sign-in is invalid or has expired", translation_key="sign_in_expired"
             )
-        if not AUTH_CODE_RE.fullmatch(code):
-            raise AuthenticationFailed("Invalid authorization code")
-        if pending.redirect_target != "app" or not pending.client_code_challenge:
-            raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
-        if not verify_pkce(code_verifier, pending.client_code_challenge):
-            raise AuthenticationFailed("The code_verifier does not match the code_challenge")
-        provider = self.login_providers.get(pending.provider_id)
+        current_user = get_current_user()
+        if pending.purpose == "link" and (
+            not current_user or current_user.user_id != pending.link_user_id
+        ):
+            raise AuthenticationFailed("This sign-in was started by another user")
+        provider = self._get_auth_provider_by_instance_id(pending.provider_id)
         if not provider:
             raise AuthenticationFailed("The login provider of this sign-in is not available")
-        return await provider.complete_authorization(pending, {"code": code})
+        if identity:
+            user = await provider.resolve_user(identity, pending)
+        else:
+            user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
+        return user, pending.purpose
+
+    async def _get_verified_user(self, user_id: str) -> User:
+        """
+        Return the user of a sign-in that was verified before, if it may still sign in.
+
+        :param user_id: The ID of the user.
+        :raises AuthenticationFailed: If the user is gone or disabled by now.
+        """
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise AuthenticationFailed("The user of this sign-in does not exist")
+        if not user.enabled:
+            raise user_disabled_error()
+        return user
+
+    async def _verify_passkey(
+        self, challenge_id: str, credential: dict[str, Any], state: str | None = None
+    ) -> User | AuthFailure:
+        """
+        Return the user whose passkey answered a challenge, or why it is refused.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param state: The state of the pending sign-in to count failed tries for, None to count
+            them for the calling client.
+        """
+        if state:
+            # hashed, as the log names the key of a throttled try
+            rate_limit_key = f"page:{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+            key_is_exclusive = True
+        else:
+            rate_limit_key, key_is_exclusive = _client_rate_limit_key()
+        if throttled := await self._get_throttled_failure(
+            self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
+        ):
+            return throttled
+        try:
+            user = await self.passkeys.finish_sign_in(challenge_id, credential)
+        except AuthenticationFailed as err:
+            await self._passkey_rate_limiter.record_failed_attempt(rate_limit_key)
+            return AuthFailure(str(err), err.translation_key)
+        if key_is_exclusive:
+            await self._passkey_rate_limiter.clear_attempts(rate_limit_key)
+        return user
+
+
+def _get_completed_sign_in(pending: PendingLogin, provider_id: str, user: User) -> AuthResult:
+    """
+    Return the result of a redirect sign-in that signs a user in without a one-time code.
+
+    :param pending: The sign-in.
+    :param provider_id: The id clients start the sign-in with.
+    :param user: The user who signed in.
+    """
+    return AuthResult(
+        success=True, user=user, return_url=pending.return_url, provider_id=provider_id
+    )
+
+
+def _get_failed_sign_in(
+    pending: PendingLogin, error: str, translation_key: str | None = None
+) -> AuthResult:
+    """
+    Return the failure of a redirect sign-in, with where its client returns to.
+
+    :param pending: The sign-in that failed.
+    :param error: The reason in English.
+    :param translation_key: The translation key of the reason, if any.
+    """
+    return AuthResult(
+        success=False,
+        error=error,
+        translation_key=translation_key,
+        return_url=pending.return_url,
+        uses_one_time_code=pending.uses_one_time_code,
+        from_sign_in_page=pending.from_sign_in_page,
+        purpose=pending.purpose,
+    )
 
 
 def _client_rate_limit_key() -> tuple[str, bool]:
@@ -2914,3 +4195,47 @@ def _refuse_system_user(username: str) -> None:
             "or given another role or password.",
             translation_key="system_user_protected",
         )
+
+
+def _ensure_role_signs_in_by_email(role: str) -> None:
+    """
+    Raise when a user with the given role is never found by its email address at a sign-in.
+
+    :param role: The id of the role.
+    :raises InvalidDataError: If an email address does not sign in a user with the role.
+    """
+    if role == UserRole.ADMIN or role in IDENTITY_FREE_ROLES:
+        raise InvalidDataError(
+            "A user with this role needs a password or a linked sign-in",
+            translation_key="role_requires_password",
+        )
+
+
+def _user_from_row(row: Mapping[str, Any]) -> User:
+    """
+    Build a user from its row.
+
+    :param row: A row of USER_ROWS_QUERY.
+    """
+    return User(
+        user_id=row["user_id"],
+        username=row["username"],
+        role=row["role"],
+        enabled=bool(row["enabled"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        display_name=row["display_name"],
+        avatar_url=row["avatar_url"],
+        preferences=json_loads(row["preferences"]),
+        player_filter=json_loads(row["player_filter"]),
+        email=row["email"],
+        has_password=bool(row["has_password"]),
+    )
+
+
+def _normalize_email(email: str) -> str | None:
+    """
+    Return an email address in its stored form, or None when it is blank.
+
+    :param email: The email address as given.
+    """
+    return email.strip().lower() or None

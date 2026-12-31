@@ -38,6 +38,7 @@ import logging
 import time
 from collections.abc import Coroutine
 from contextlib import nullcontext, suppress
+from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +49,7 @@ from aiosendspin.server.roles import AudioChunk
 from music_assistant_models.enums import IdentifierType, PlaybackState
 from music_assistant_models.errors import PlayerCommandFailed, ResourceBusyError
 
+from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
 from music_assistant.providers.airplay.constants import (
@@ -246,6 +248,7 @@ def _make_bridge(
     # A real int, as the player derives it from its sync adjust setting: a positive
     # setting plays earlier.
     airplay_player.sync_offset_ms = -sync_adjust
+    airplay_player.buffer_depth_ms = 0
     # the player plays on itself, not on the speakers of a set
     airplay_player.endpoints = [airplay_player]
     airplay_player.silent_member = None
@@ -2822,6 +2825,51 @@ def test_bridge_timing_reports_the_warm_lead_for_a_reusable_stream() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("sync_adjust", "extra_ms"), [(-200, 0), (200, 200)], ids=["plays_later", "plays_earlier"]
+)
+def test_bridge_timing_reports_the_buffer_a_sync_offset_needs(
+    sync_adjust: int, extra_ms: int
+) -> None:
+    """A device that plays earlier than its group gets its audio that much sooner."""
+    bridge, role = _make_timed_bridge(sync_adjust=sync_adjust)
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == BRIDGE_MIN_BUFFER_MS + extra_ms
+
+
+@pytest.mark.parametrize("kept", [False, True], ids=["cold", "kept"])
+@pytest.mark.parametrize(
+    ("depth_ms", "protocol", "min_buffer_ms"),
+    [
+        pytest.param(
+            BRIDGE_MIN_BUFFER_MS - 200,
+            StreamingProtocol.AIRPLAY2,
+            BRIDGE_MIN_BUFFER_MS,
+            id="shallower",
+        ),
+        pytest.param(2000, StreamingProtocol.AIRPLAY2, 2000, id="deeper"),
+        # the depth is not used on that route
+        pytest.param(2000, StreamingProtocol.RAOP, BRIDGE_MIN_BUFFER_MS, id="raop"),
+    ],
+)
+def test_bridge_timing_reports_the_buffer_a_deep_receiver_queue_needs(
+    depth_ms: int, protocol: StreamingProtocol, min_buffer_ms: int, kept: bool
+) -> None:
+    """A deeper receiver queue has to be filled as well, from the first audio of a stream on."""
+    bridge, role = _make_timed_bridge()
+    cast("MagicMock", bridge.airplay_player).configure_mock(
+        protocol=protocol, buffer_depth_ms=depth_ms
+    )
+    if kept:
+        _transport(bridge)._airplay_stream = _make_kept_stream()
+
+    bridge._refresh_bridge_timing()
+
+    assert role.set_timing.call_args.kwargs["min_buffer_ms"] == min_buffer_ms
+
+
 def _reported_lead_ms(role: MagicMock) -> int:
     """Return the startup lead the bridge reported last."""
     return int(role.set_timing.call_args.kwargs["required_lead_time_ms"])
@@ -3772,6 +3820,9 @@ def _make_failed_bridge(
     cast("MagicMock", bridge.airplay_player).player.active_group = active_group
     group = players.get_player.return_value
     group.own_protocol.on_session_leader_lost = AsyncMock(return_value=handed_over)
+    players.handle_session_leader_loss = partial(
+        PlayerController.handle_session_leader_loss, players
+    )
     client = _make_grouped_client()
     bridge._sendspin_client = client
     bridge._release_streaming()
@@ -5421,6 +5472,7 @@ def _make_room_bridge(
             protocol=StreamingProtocol.AIRPLAY2,
             stream=None,
             sync_offset_ms=0,
+            buffer_depth_ms=0,
             renders_audio=True,
         )
         homepod.stream_spawn_lock = asyncio.Lock()

@@ -7,7 +7,13 @@ import pytest
 from aiohttp import ClientError
 from music_assistant_models.errors import MusicAssistantError
 
-from music_assistant.helpers.throttle_retry import ThrottlerManager
+from music_assistant.controllers.provider_proxy import controller as provider_proxy_controller
+from music_assistant.controllers.provider_proxy.controller import ProxyBudgetUsedUpError
+from music_assistant.helpers.throttle_retry import (
+    RequestPriority,
+    ThrottlerManager,
+    request_priority,
+)
 from music_assistant.providers.lrclib import SUPPORTED_FEATURES, LrclibProvider
 from tests.common import use_real_create_task
 from tests.controllers.music.helpers import create_track
@@ -109,6 +115,33 @@ async def test_get_data_propagates_transient_error(provider: LrclibProvider) -> 
         await provider._get_data(track_name="Song", artist_name="Artist")
 
 
+async def test_held_back_background_lookup_is_repeated(
+    provider: LrclibProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A background lookup the proxy budget holds back is sent again within its one attempt."""
+    slept: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        slept.append(delay)
+
+    monkeypatch.setattr(provider_proxy_controller, "sleep", fake_sleep)
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={"syncedLyrics": "[00:01.00]sync"})
+    http_get = MagicMock(
+        side_effect=[
+            _response_cm(exc=ProxyBudgetUsedUpError("held back", backoff_time=2)),
+            _response_cm(response=response),
+        ]
+    )
+    provider.mass.http_session.get = http_get  # type: ignore[method-assign]
+
+    with request_priority(RequestPriority.LOW):
+        data = await provider._get_data(track_name="Song", artist_name="Artist")
+    assert data == {"syncedLyrics": "[00:01.00]sync"}
+    assert http_get.call_count == 2
+    assert slept == [2]
+
+
 async def test_get_data_rate_limited_honours_retry_after(provider: LrclibProvider) -> None:
     """A 429 arms the shared cooldown for the Retry-After duration."""
     response = MagicMock()
@@ -153,3 +186,20 @@ async def test_get_track_metadata_asks_for_whole_seconds(
     sent = provider._get_data.await_args.kwargs["duration"]
     assert sent == asked
     assert type(sent) is int
+
+
+@pytest.mark.parametrize(
+    ("api_url", "period"),
+    [("https://lrclib.net/api", 2), ("https://lyrics.example.com/api", 1)],
+)
+async def test_pace_follows_the_api_address(
+    provider: LrclibProvider, api_url: str, period: int
+) -> None:
+    """LRCLIB's own address takes a lookup every 2 seconds, a custom address every second."""
+    provider.config.get_value.return_value = api_url  # type: ignore[attr-defined]
+
+    await provider.handle_async_init()
+
+    assert provider.throttler.throttler.rate_limit == 1
+    assert provider.throttler.throttler.period == period
+    assert provider.throttler.low_priority_retry_attempts == 1

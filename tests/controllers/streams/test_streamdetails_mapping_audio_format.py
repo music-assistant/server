@@ -110,6 +110,7 @@ def _audio(
     mass.webserver.auth.get_user = AsyncMock(return_value=None)
     set_music_source_access(mass, {INSTANCE: None})
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     update_provider_mapping = AsyncMock()
     mass.music.update_provider_mapping = update_provider_mapping
     scheduled: list[Coroutine[Any, Any, None]] = []

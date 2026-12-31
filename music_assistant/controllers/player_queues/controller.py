@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_QUEUE_IDS,
@@ -85,12 +86,15 @@ from music_assistant.controllers.player_queues.constants import (
     NEXT_ITEM_REPLACE_MARGIN,
     PAUSE_TIMEOUT_RANGE,
     PLAYBACK_START_TIMEOUT,
+    PLAYBACK_STOP_TIMEOUT,
     QUEUE_CACHE_EXPIRATION,
     QUEUE_CACHE_SAVE_DELAY,
     QUEUE_ID_PREFIX,
     QUEUE_SHUTDOWN_STOP_TIMEOUT,
     REFILL_DELAY,
     SKIP_END_MARGIN,
+    STEP_BURST_WINDOW,
+    STEP_DEBOUNCE,
 )
 from music_assistant.controllers.player_queues.helpers import (
     committed_index,
@@ -101,6 +105,7 @@ from music_assistant.controllers.player_queues.helpers import (
     is_dynamic_source,
     is_finite_radio,
     is_running_low,
+    media_item_with_image,
     play_request_deadline,
 )
 from music_assistant.controllers.player_queues.managed_pool import ManagedPool
@@ -116,6 +121,7 @@ from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import (
     PlayerQueueData,
     QueueSnapshot,
+    QueueStep,
     exchange_fields_of_the_player,
     reset_fields_of_a_move,
 )
@@ -130,6 +136,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
@@ -169,6 +176,10 @@ _WIRE_SOURCE_MEDIA_TYPES: Final = frozenset(
 
 # how many times play_index will try to load an item before giving up
 _MAX_LOAD_ATTEMPTS: Final = 5
+
+# how many items after the current one are tried for the next playable item; loading and
+# looking up the next item share it, so a lookup always finds the item a load settled on
+_NEXT_ITEM_LOOKAHEAD: Final = 10
 
 # the listing whose order an album or playlist plays in
 _PLAYBACK_LISTINGS: Final[dict[MediaType, ListingType]] = {
@@ -334,6 +345,8 @@ class PlayerQueuesController(
         self._unsaved_queue_ids: set[str] = set()
         # one move of a player's stored queue to its queue id at a time, by player id
         self._adoption_locks: dict[str, asyncio.Lock] = {}
+        # the queues that follow no report of any player for now (see changing_hands)
+        self._queues_changing_hands: set[str] = set()
         # stateful helper services (own per-queue state + lifecycle), constructed with self
         self._autoplay = Autoplay(self)
         self._smart_shuffle = SmartShuffle(self)
@@ -838,7 +851,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 
@@ -1054,7 +1067,7 @@ class PlayerQueuesController(
             ):
                 # media that starts to play takes the place of a step (next, previous) that has
                 # not played yet
-                self._drop_pending_step(self.queue_id_for(player_id))
+                showing.enter_context(self._in_place_of_step(self.queue_id_for(player_id)))
                 # powered on before the play action takes its locks, and so are the switched-off
                 # members of a group; media that is only enqueued leaves the player switched off
                 if (
@@ -1251,8 +1264,8 @@ class PlayerQueuesController(
         :return: Managed background task for the playlist update.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
-        return await self.mass.music.playlists.add_playlist_tracks(db_playlist_id, uris)
+        items = await self._playlist_items(queue_id)
+        return await self.mass.music.playlists.add_playlist_items(db_playlist_id, items)
 
     @api_command(
         "player_queues/save_as_playlist",
@@ -1268,9 +1281,9 @@ class PlayerQueuesController(
         :return: Managed background task that fills the new playlist.
         """
         queue_id = self._resolve_queue_id(queue_id)
-        uris = self._playlist_uris(queue_id)
+        items = await self._playlist_items(queue_id)
         playlist = await self.mass.music.playlists.create_playlist(name)
-        return await self.mass.music.playlists.add_playlist_tracks(playlist.item_id, uris)
+        return await self.mass.music.playlists.add_playlist_items(playlist.item_id, items)
 
     @api_command(
         "player_queues/stop",
@@ -1283,8 +1296,12 @@ class PlayerQueuesController(
 
         :param queue_id: queue_id of the playerqueue to handle the command.
         """
+        queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        await self._handle_stop(queue_id)
+        # a step (next, previous) that still starts its item ends here: the stop does not wait
+        # for that item to play
+        with self._in_place_of_step(queue_id):
+            await self._handle_stop(queue_id)
 
     @api_command(
         "player_queues/play",
@@ -1315,8 +1332,12 @@ class PlayerQueuesController(
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
-        # cancel any pending play_index calls for this queue to prevent conflicts
-        self.mass.cancel_timer(f"queue_play_index_{queue_id}")
+        if (queue_data := self._queue_data.get(queue_id)) and queue_data.step is not None:
+            # its player plays the item before it, or nothing: the queue pauses at the start of
+            # the item it stepped to
+            with self._in_place_of_step(queue_id):
+                await self._handle_stop(queue_id, pause=True)
+            return
         self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
             return
@@ -1378,53 +1399,26 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    @handle_play_action
     async def next(self, queue_id: str) -> None:
         """
         Handle NEXT TRACK command for given queue.
 
         :param queue_id: queue_id of the queue to handle the command.
         """
-        self._check_player_permission(queue_id)
-        queue = self._require_active_queue(queue_id)
-        starts_player = queue.state != PlaybackState.PLAYING
-        self._set_transitioning(queue_id, True)
-        idx = self._queue_data[queue_id].queue.current_index
-        if idx is None:
-            self.logger.warning("Queue %s has no current index", queue.display_name)
-            self._set_transitioning(queue_id, False)
-            return
-        next_index = self._get_next_index(queue_id, idx, True)
-        if next_index is None:
-            self._set_transitioning(queue_id, False)
-            return
-        self._step_to_index(queue_id, queue, next_index, starts_player)
+        await self._step(queue_id, self._index_of_next)
 
     @api_command(
         "player_queues/previous",
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    @handle_play_action
     async def previous(self, queue_id: str) -> None:
         """
         Handle PREVIOUS TRACK command for given queue.
 
         :param queue_id: queue_id of the queue to handle the command.
         """
-        self._check_player_permission(queue_id)
-        queue = self._require_active_queue(queue_id)
-        starts_player = queue.state != PlaybackState.PLAYING
-        self._set_transitioning(queue_id, True)
-        current_index = self._queue_data[queue_id].queue.current_index
-        if current_index is None:
-            self._set_transitioning(queue_id, False)
-            return
-        prev_index = int(current_index)
-        # restart current track if elapsed > 5s, otherwise go to previous
-        if queue.corrected_elapsed_time < 5:
-            prev_index = max(current_index - 1, 0)
-        self._step_to_index(queue_id, queue, prev_index, starts_player)
+        await self._step(queue_id, self._index_of_previous)
 
     @api_command(
         "player_queues/skip",
@@ -1556,7 +1550,7 @@ class PlayerQueuesController(
         if queue.state == PlaybackState.PLAYING and not announcement_in_progress:
             # resume requested while already playing,
             # use current position as resume position
-            resume_pos = queue.corrected_elapsed_time
+            resume_pos = self._item_position(queue)
             fade_in = False
         elif self._queue_data[queue_id].transitioning:
             # a step (next, previous) that has not played yet put the queue on this item,
@@ -1672,11 +1666,11 @@ class PlayerQueuesController(
         if plays_on_target is None:
             source = self.get(source_queue_id)
             plays_on_target = source is not None and source.state == PlaybackState.PLAYING
-        # the target gets the items of the source, which take the place of a step (next,
-        # previous) on it that has not played yet
-        self._drop_pending_step(target_queue_id)
         target_player = self.mass.players.get_player(target_player_id)
         async with AsyncExitStack() as stack:
+            # the target gets the items of the source, which take the place of a step (next,
+            # previous) on it that has not played yet
+            stack.enter_context(self._in_place_of_step(target_queue_id))
             # a target that does not play shows the transfer from the start of the power on
             start_up_indicator = stack.enter_context(ExitStack())
             shows_start_up = False
@@ -1758,6 +1752,44 @@ class PlayerQueuesController(
 
     # Interaction with the players controller
 
+    @contextmanager
+    def changing_hands(self, *queue_ids: str) -> Iterator[None]:
+        """
+        Let queues follow no report of any player while their players hand them over.
+
+        Also for a player that plays something else than its queue meanwhile, such as a room
+        correction test signal. At the end of the block, or once it starts playback of its own,
+        each queue follows the player it belongs to then.
+
+        :param queue_ids: The queues that change players, or whose player plays something else.
+        """
+        self._queues_changing_hands.update(queue_ids)
+        try:
+            yield
+        finally:
+            self._queues_changing_hands.difference_update(queue_ids)
+            for queue_id in queue_ids:
+                player = self.mass.players.get_player(self.player_id_for(queue_id))
+                if player is not None:
+                    self.on_player_update(player, {})
+
+    def move_playing_queue(self, source_queue_id: str, target_queue_id: str) -> None:
+        """
+        Move a playing queue to the player of another queue, which already plays its music.
+
+        For a player that takes the playback session of the source's player over. The target
+        player holds the source's queue, which plays on as it played; the source player holds
+        the target's queue, emptied and idle. Each player keeps its queue settings, name and
+        overlay. A sleep timer that waits for a point in the moved queue is cleared, on the queue
+        and on the source player. Checks no permissions. Call it within `changing_hands` of both
+        queues, so neither follows a player report until the session plays on the target.
+
+        :param source_queue_id: The queue that plays.
+        :param target_queue_id: The queue of the player that plays the music on.
+        """
+        self._clear_sleep_timer(source_queue_id)
+        self._swap_queues(source_queue_id, target_queue_id, None)
+
     async def on_player_register(self, player: Player) -> None:
         """
         Register PlayerQueue for given player/queue id.
@@ -1832,6 +1864,8 @@ class PlayerQueuesController(
         :param changed_values: Not used.
         """
         queue_id = self.queue_id_for(player.player_id)
+        if queue_id in self._queues_changing_hands:
+            return
         if (queue := self.get(queue_id)) is None:
             # race condition
             return
@@ -1919,10 +1953,15 @@ class PlayerQueuesController(
     def on_player_elapsed_time_corrected(self, player: Player) -> None:
         """Correct the queue's timing base if the player's real elapsed_time diverged."""
         queue_id = self.queue_id_for(player.player_id)
+        if queue_id in self._queues_changing_hands:
+            return
         if (queue := self.get(queue_id)) is None:
             return
         if player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS):
             # an announcement's position is not the music's; keep the music's resume state
+            return
+        if self._queue_data[queue_id].step is not None:
+            # the player can still play the item from before a step (next, previous)
             return
         # queue.active still holds the source from the last update. Requiring it and the
         # live source both skips the position jump of joining or leaving a group.
@@ -1980,20 +2019,38 @@ class PlayerQueuesController(
             data=queue.elapsed_time,
         )
 
-    def on_player_detached(self, player_id: str) -> None:
+    def on_player_detached(self, player_id: str, provider_unloading: bool = False) -> None:
         """
         Call when the protocol that rendered the audio of a player is detached from it.
 
-        The queue stays, with its items and the position to resume from: only its audio
-        and the work that was pending for it are released.
+        The queue stays, with its items and the position to resume from: only its audio, the
+        processing details of that audio and the work that was pending for it are released.
+        The audio and its details are kept while the provider unloads and the device still
+        fetches the stream of the queue.
 
         :param player_id: The player whose playback path is gone.
+        :param provider_unloading: The protocol goes because its provider unloads, not because
+            the provider lost the device.
         """
         queue_id = self.queue_id_for(player_id)
-        self.mass.streams.audio_processing.clear(queue_id)
+        queue_data = self._queue_data.get(queue_id)
+        # only the control of the device is gone then: without its audio the stream would
+        # cut the track off and go on with the next one
+        keep_audio = (
+            provider_unloading
+            and queue_data is not None
+            and queue_data.session_id is not None
+            and bool(self.mass.streams.requested_item_ids(queue_id, queue_data.session_id))
+        )
+        if not keep_audio:
+            self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
-        if (queue_data := self._queue_data.get(queue_id)) is not None:
-            self._release_queue_audio(queue_id, queue_data)
+        self._set_transitioning(queue_id, False)
+        if queue_data is not None:
+            if player := self.mass.players.get_player(player_id):
+                self._keep_detached_position(queue_data, player)
+            if not keep_audio:
+                self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:
         """
@@ -2095,8 +2152,8 @@ class PlayerQueuesController(
             queue_item = self.get_item(queue_id, next_index)
             if queue_item is None:
                 raise QueueEmpty("No more tracks left in the queue.")
-            if idx >= 10:
-                # we only allow 10 retries to prevent infinite loops
+            if idx >= _NEXT_ITEM_LOOKAHEAD:
+                # we only allow so many retries to prevent infinite loops
                 raise QueueEmpty("No more (playable) tracks left in the queue.")
             try:
                 # a repeat plays the item over from the start, not from where it was left off
@@ -2414,6 +2471,26 @@ class PlayerQueuesController(
         # per-track updates during playback collapse into a single cache write
         self._schedule_queue_save(queue_id)
 
+    def set_shown_as(self, queue_id: str, queue_item_id: str, title: str | None) -> None:
+        """
+        Hide what a queue item is on every display that shows it, or show it again.
+
+        A hidden item shows the given title and the Music Assistant logo, without an artist or
+        album. An item that is not on the queue is ignored.
+
+        :param queue_id: The queue that holds the item.
+        :param queue_item_id: The item to hide or show.
+        :param title: The title to show instead, None to show the item itself.
+        """
+        queue_item = self.get_item(queue_id, queue_item_id)
+        if queue_item is None or get_shown_as(queue_item) == title:
+            return
+        if title is None:
+            del queue_item.extra_attributes[ATTR_SHOWN_AS]
+        else:
+            queue_item.extra_attributes[ATTR_SHOWN_AS] = title
+        self.signal_update(queue_id, items_changed=True)
+
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds, or None if it holds none."""
         if (queue_data := self.queue_data_or_none(queue_id)) is None:
@@ -2498,10 +2575,11 @@ class PlayerQueuesController(
             duration = queue_item.duration
         if queue_data.session_id is None:
             raise InvalidDataError("Queue session_id is None")
+        shown_as = get_shown_as(queue_item)
         media = PlayerMedia(
             uri=queue_item.uri,
             media_type=queue_item.media_type,
-            title=queue_item.name,
+            title=shown_as or queue_item.name,
             image_url=MASS_LOGO_ONLINE,
             duration=duration,
             stream_duration=stream_duration,
@@ -2512,7 +2590,7 @@ class PlayerQueuesController(
                 "original_uri": queue_item.uri,
             },
         )
-        if media_item := queue_item.media_item:
+        if not shown_as and (media_item := queue_item.media_item):
             media.title = (
                 f"{media_item.name} ({media_item.version})"
                 if media_item.version
@@ -2544,7 +2622,7 @@ class PlayerQueuesController(
         else:
             index = cur_index
         # At this point index is guaranteed to be int
-        for skip in range(5):
+        for skip in range(_NEXT_ITEM_LOOKAHEAD):
             if (next_index := self._get_next_index(queue_id, index + skip)) is None:
                 break
             next_item = self.get_item(queue_id, next_index)
@@ -2889,13 +2967,21 @@ class PlayerQueuesController(
             queue_player and queue_player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         ):
             self._clear_sleep_timer(queue_id)
+        queue_data = self._queue_data.get(queue_id)
+        # a step (next, previous) moved the queue to an item that has not played yet
+        is_unplayed_item = queue_data is not None and queue_data.step is not None
         self._cancel_pending_playback(queue_id)
-        if not (queue_data := self._queue_data.get(queue_id)):
+        if queue_data is None:
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
+        # the transition of a step that is dropped here goes on until the player has stopped: the
+        # queue would go back to the item the player still plays
+        drops_step = queue_data.step == QueueStep.DROPPED
+        if not drops_step:
+            self._set_transitioning(queue_id, False)
         session_id = queue_data.session_id
         halts_playback = False
         if (queue := self.get(queue_id)) and queue.active:
-            if queue.state == PlaybackState.PLAYING:
+            if queue.state == PlaybackState.PLAYING and not is_unplayed_item:
                 queue.resume_pos = int(self._item_position(queue))
             if (
                 queue.state != PlaybackState.IDLE
@@ -2916,6 +3002,8 @@ class PlayerQueuesController(
                     # a start of the player that still waits for its switched-off members
                     # ends here
                     self.mass.players._cancel_member_power_ons(player)
+                    if drops_step:
+                        await self._wait_for_sent_start(queue_data, player)
                 if pause:
                     await self.mass.players._handle_fake_pause(self.player_id_for(queue_id))
                 else:
@@ -2923,12 +3011,18 @@ class PlayerQueuesController(
                     # public cmd_stop redirects to queue.stop when a queue is active,
                     # which would loop back here indefinitely.
                     await self.mass.players._handle_cmd_stop(self.player_id_for(queue_id))
+                    if drops_step and player is not None:
+                        await self.mass.players._wait_for_playback_state(
+                            player, PlaybackState.IDLE, PLAYBACK_STOP_TIMEOUT
+                        )
         except Exception:
             if halts_playback:
                 # the stop did not go through, so the queue plays on
                 queue_data.halted_by_command = False
             raise
         finally:
+            if drops_step:
+                self._end_dropped_step(queue_id)
             # a device that could not be reached still gets its session torn down: an
             # open session keeps the item buffers producing, which holds a provider's
             # live session open long after the queue was told to stop
@@ -2938,27 +3032,90 @@ class PlayerQueuesController(
                 # started while this stop was still waiting on the device
                 self._end_session(queue_data, session_id)
 
-    def _step_to_index(
-        self, queue_id: str, queue: PlayerQueue, index: int, starts_player: bool
+    async def _step(self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]) -> None:
+        """
+        Move a queue to another item, for a step within it (next, previous).
+
+        A step waits for the command that holds the queue's player, except for the step before
+        it that still starts its item: it takes the place of that one.
+
+        :param queue_id: The queue to step in, or a legacy id of its player.
+        :param find_index: Gives the index a queue steps to, None when it has nowhere to go.
+        """
+        queue_id = self._resolve_queue_id(queue_id)
+        self._check_player_permission(queue_id)
+        queue_data = self._queue_data.get(queue_id)
+        if queue_data is not None and queue_data.step == QueueStep.STARTING:
+            self._handle_step(queue_id, find_index)
+        else:
+            await self._step_in_turn(queue_id, find_index)
+
+    @handle_play_action
+    async def _step_in_turn(
+        self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]
     ) -> None:
-        """Show the item at the index as current at once and move there after a short debounce."""
+        """Handle a step within a queue once no other command holds its player (see _step)."""
+        self._handle_step(queue_id, find_index)
+
+    def _index_of_next(self, queue: PlayerQueue) -> int | None:
+        """Return the index a next goes to, None when nothing follows the current item."""
+        if queue.current_index is None:
+            self.logger.warning("Queue %s has no current index", queue.display_name)
+        return self._get_next_index(queue.queue_id, queue.current_index, is_skip=True)
+
+    def _index_of_previous(self, queue: PlayerQueue) -> int | None:
+        """Return the index a previous goes to: the item before it, or the current one again."""
+        if queue.current_index is None:
+            return None
+        # restart current track if elapsed > 5s, otherwise go to previous
+        if self._item_position(queue) < 5:
+            return max(queue.current_index - 1, 0)
+        return queue.current_index
+
+    def _handle_step(self, queue_id: str, find_index: Callable[[PlayerQueue], int | None]) -> None:
+        """
+        Show the item a step goes to as current at once and move there.
+
+        The move follows at once too, or after a debounce when the step is one in a burst. A step
+        that has nowhere to go changes nothing.
+        """
+        queue = self._require_active_queue(queue_id)
+        if (index := find_index(queue)) is None:
+            return
+        starts_player = queue.state != PlaybackState.PLAYING
+        queue_data = self._queue_data[queue_id]
+        task_id = f"queue_play_index_{queue_id}"
+        now = time.monotonic()
+        in_burst = (
+            queue_data.last_step_time is not None
+            and now - queue_data.last_step_time <= STEP_BURST_WINDOW
+        )
+        queue_data.last_step_time = now
+        # a step before it that did not get to play its item gives that up
+        self.mass.cancel_task(task_id)
+        queue_data.step = QueueStep.WAITING
+        queue_data.transitioning = True
         # immediately update current item so UI shows the new track right away
         queue.current_index = index
         queue.current_item = self.get_item(queue_id, index)
-        queue.elapsed_time = 0
+        queue.ended = False
+        queue.elapsed_time = queue.resume_pos = 0
         queue.elapsed_time_last_updated = time.time()
+        self._move_position_in_item(queue_data, 0)
         self.signal_update(queue_id)
         if queue_player := self.mass.players.get_player(self.player_id_for(queue_id), True):
             queue_player.update_state()
 
         # debounce rapid next/previous button presses using call_later
         self.mass.call_later(
-            1,
+            STEP_DEBOUNCE if in_burst else 0,
             self._move_to_index,
             queue_id,
             index,
             starts_player,
-            task_id=f"queue_play_index_{queue_id}",
+            task_id=task_id,
+            # known by its id from its first line on, so its own play action does not drop it
+            eager_start=False,
         )
 
     def _require_active_queue(self, queue_id: str) -> PlayerQueue:
@@ -2976,11 +3133,15 @@ class PlayerQueuesController(
         """
         Return the position of the item the queue plays.
 
-        While an announcement holds the queue, this is the point the queue resumes from.
+        While an announcement holds the queue, this is the point the queue resumes from. For the
+        item of a step (next, previous) that does not play yet, it is where that item starts.
 
         :param queue: The queue to read the position of.
         """
         queue_data = self._queue_data.get(queue.queue_id)
+        if queue_data is not None and queue_data.step is not None:
+            # the clock of a queue that played before the step runs on
+            return queue.elapsed_time
         if queue_data is not None and queue_data.announcement_position is not None:
             return queue_data.announcement_position
         return queue.corrected_elapsed_time
@@ -3054,9 +3215,8 @@ class PlayerQueuesController(
             self._end_session(queue_data, queue_data.session_id)
 
     def _cancel_pending_playback(self, queue_id: str) -> None:
-        """Cancel the queue's pending play_index, preload, enqueue-next and prewarm work."""
-        # cancel any pending play_index calls for this queue to prevent conflicts
-        self.mass.cancel_timer(f"queue_play_index_{queue_id}")
+        """Cancel the queue's pending step, preload, enqueue-next and prewarm work."""
+        self._drop_step(queue_id)
         # cancel in-flight preload/enqueue-next so it can't enqueue after stop
         self.mass.cancel_task(f"preload_next_item_{queue_id}")
         self.mass.cancel_timer(f"enqueue_next_item_{queue_id}")
@@ -3066,7 +3226,6 @@ class PlayerQueuesController(
         # Cancelled here rather than alongside the teardown, where the task id can already
         # belong to a new session.
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
-        self._set_transitioning(queue_id, False)
 
     def _cancel_content_work(self, queue_id: str) -> None:
         """
@@ -3086,26 +3245,80 @@ class PlayerQueuesController(
             self.mass.cancel_timer(task_id)
             self.mass.cancel_task(task_id)
 
-    def _drop_pending_step(self, queue_id: str) -> None:
+    def _drop_step(self, queue_id: str) -> bool:
         """
         Drop a step within a queue (next, previous) that has not played its item yet.
 
-        What starts playback on the queue takes the place of such a step: its debounce and
-        its move to the item are cancelled. A wait of that move for the switched-off members
-        of a group player goes on. A user who may not use the player of the queue drops
-        nothing.
+        Its debounce and its move to the item are cancelled, while the queue stays on that item
+        and in the transition to it. A wait of that move for the switched-off members of a group
+        player goes on.
+
+        :param queue_id: The queue the step was asked for.
+        :return: Whether a step was dropped, so its transition is left to the caller to end
+            (see _end_dropped_step).
+        """
+        queue_data = self._queue_data.get(queue_id)
+        if queue_data is None or queue_data.step not in (QueueStep.WAITING, QueueStep.STARTING):
+            return False
+        task_id = f"queue_play_index_{queue_id}"
+        if (task := self.mass.get_task(task_id)) is not None and task is asyncio.current_task():
+            # the move of the step itself, which plays its item through a play action, or stops
+            # the queue as that item can not start
+            return False
+        self.mass.cancel_timer(task_id)
+        self.mass.cancel_task(task_id)
+        queue_data.step = QueueStep.DROPPED
+        return True
+
+    def _end_dropped_step(self, queue_id: str) -> None:
+        """
+        End the transition of a step that was dropped, unless a start took it over.
 
         :param queue_id: The queue the step was asked for.
         """
-        task_id = f"queue_play_index_{queue_id}"
-        if (task := self.mass.get_task(task_id)) is not None and task is asyncio.current_task():
-            # the move of the step itself, which plays its item through a play action
+        queue_data = self._queue_data.get(queue_id)
+        if queue_data is None or queue_data.step != QueueStep.DROPPED:
             return
-        if get_current_user() and not self._has_player_permission(queue_id):
-            # the action that asks for it is refused
+        self._set_transitioning(queue_id, False)
+        # the queue passed by what its player reported meanwhile
+        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is not None:
+            self.on_player_update(player, {})
+
+    async def _wait_for_sent_start(self, queue_data: PlayerQueueData, player: Player) -> None:
+        """
+        Wait until an idle player plays the item it was sent, no longer than its start would.
+
+        For a stop behind a start that was broken off: a stop skips a player that reports to be
+        idle, and a device can pass by one that it gets while it still loads the item.
+
+        :param queue_data: The data of the queue that is about to be stopped.
+        :param player: The player of the queue.
+        """
+        if queue_data.start_sent_at is None or player.playback_state != PlaybackState.IDLE:
             return
-        self.mass.cancel_timer(task_id)
-        self.mass.cancel_task(task_id)
+        timeout = queue_data.start_sent_at + PLAYBACK_START_TIMEOUT - time.monotonic()
+        if timeout > 0:
+            await self.mass.players._wait_for_playback_state(player, PlaybackState.PLAYING, timeout)
+
+    @contextmanager
+    def _in_place_of_step(self, queue_id: str) -> Iterator[None]:
+        """
+        Take the place of a step within a queue (next, previous) that has not played its item yet.
+
+        For what starts playback on the queue or stops it: the step is dropped, and the queue
+        stays on its item for the block to act on. When the block does neither, the queue follows
+        its player again after it. A user who may not use the player of the queue drops nothing.
+
+        :param queue_id: The queue the step was asked for.
+        """
+        # without the permission, the action that asks for it is refused
+        is_refused = get_current_user() and not self._has_player_permission(queue_id)
+        dropped = not is_refused and self._drop_step(queue_id)
+        try:
+            yield
+        finally:
+            if dropped:
+                self._end_dropped_step(queue_id)
 
     @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
     async def _handle_play(self, queue_id: str) -> None:
@@ -3117,6 +3330,7 @@ class PlayerQueuesController(
             (queue := self.get(queue_id))
             and queue.active
             and queue.state == PlaybackState.PAUSED
+            and not self._queue_data[queue_id].transitioning
             and not self.has_lost_paused_stream(queue_id)
         ):
             # forward the actual play/unpause command to the player,
@@ -3144,6 +3358,9 @@ class PlayerQueuesController(
         """Mark (or clear) whether a queue is mid-transition (no-op if it is not registered)."""
         if (queue_data := self._queue_data.get(queue_id)) is not None:
             queue_data.transitioning = value
+            if not value:
+                # the transition of a step (next, previous) ends with the step
+                queue_data.step = queue_data.start_sent_at = None
 
     def _last_played_position(self, queue: PlayerQueue) -> float:
         """Return where the current item last played, kept when the player resets it."""
@@ -3269,7 +3486,8 @@ class PlayerQueuesController(
         queue.ended = False
         self._queue_data[queue_id].announcement_position = None
         self._queue_data[queue_id].play_next_item_ids.clear()
-        if queue.state != PlaybackState.IDLE:
+        # an idle queue in transition is about to play an item
+        if queue.state != PlaybackState.IDLE or self._queue_data[queue_id].transitioning:
             if not skip_stop:
                 self.mass.create_task(self.stop(queue_id))
             else:
@@ -3541,8 +3759,8 @@ class PlayerQueuesController(
         # the group player itself, or the group that the playback of a member goes to
         target = self.mass.players._resolve_play_media_target(player) if player else None
         if starts_player and target is not None and target.type == PlayerType.GROUP:
-            # the wait is a task of its own: the move of a further step replaces this move
-            # and joins that wait, so the members are powered on and waited for once
+            # the wait is a task of its own: a further step cancels this move and its own move
+            # joins that wait, so the members are powered on and waited for once
             power_on = self.mass.create_task(
                 self.mass.players._power_on_members(target),
                 task_id=f"queue_power_on_members_{queue_id}",
@@ -3555,12 +3773,28 @@ class PlayerQueuesController(
                 self.logger.debug("Not moving queue %s to another item: %s", queue_id, err)
                 self._set_transitioning(queue_id, False)
                 return
-            if (queue := self.get(queue_id)) is not None and queue.current_index != index:
-                # a further step moved the queue on in the last moment of the wait: its own
-                # move plays its item
-                return
-        with self.mass.players.without_member_power_on():
-            await self.play_index(queue_id, index)
+        try:
+            with self.mass.players.without_member_power_on():
+                await self._play_step(queue_id, index)
+        except Exception:
+            queue_data = self._queue_data.get(queue_id)
+            if queue_data is not None and queue_data.step == QueueStep.WAITING:
+                # its start never came, such as on a player that another command kept busy
+                queue_data.step = QueueStep.DROPPED
+                self._end_dropped_step(queue_id)
+            raise
+
+    @handle_play_action(switched_off=SwitchedOffAction.POWER_ON)
+    async def _play_step(self, queue_id: str, index: int) -> None:
+        """
+        Play the item of a step within a queue (next, previous), until a further step replaces it.
+
+        :param queue_id: The queue to play the item of.
+        :param index: The index of the item to play.
+        """
+        self._check_player_permission(queue_id)
+        self._queue_data[queue_id].step = QueueStep.STARTING
+        await self._play_index(queue_id, index, None, fade_in=False)
 
     async def _play_index(
         self,
@@ -3579,13 +3813,16 @@ class PlayerQueuesController(
         :param fade_in: Whether to fade in the item that was asked for.
         """
         # cancel any pending play_index calls for this queue to prevent conflicts
-        self._drop_pending_step(queue_id)
+        self._drop_step(queue_id)
         # we set a flag to notify the update logic that we're transitioning to a new track
         self._set_transitioning(queue_id, True)
+        queue_data = self._queue_data[queue_id]
+        # the start of the step (next, previous) that plays its item here, None for any other start,
+        # which takes the place of a step that was dropped
+        step = queue_data.step = None if queue_data.step == QueueStep.DROPPED else queue_data.step
         play_action = ExitStack()
         try:
             play_action.enter_context(self._own_play_action(queue_id))
-            queue_data = self._queue_data[queue_id]
             queue = queue_data.queue
             queue.resume_pos = 0
             # A queue picked up from its end plays its items over from the start, so a resume point
@@ -3645,6 +3882,7 @@ class PlayerQueuesController(
             # Reset flow_mode - the streams controller will set it if flow mode is used.
             queue.flow_mode = False
             player_media = await self.player_media_from_queue_item(queue_item)
+            queue_data.start_sent_at = time.monotonic()
             # Hold the play action until the player confirms playback so the UI keeps
             # showing the command as in progress instead of falling back to a play button
             # for the time the player still needs to connect and start. The queue update
@@ -3665,11 +3903,15 @@ class PlayerQueuesController(
                     # has nothing of this start to stop
                     self._end_session(queue_data, session_id)
                     raise
-                queue.current_index = index
-                queue.current_item = queue_item
-                self.signal_update(queue_id)
+                if self.index_by_id(queue_id, queue_item.queue_item_id) is not None:
+                    # else the queue was cleared while the player started the item
+                    queue.current_index = index
+                    queue.current_item = queue_item
+                    self.signal_update(queue_id)
         finally:
-            self._set_transitioning(queue_id, False)
+            if queue_data.step is step:
+                # otherwise the transition goes on for what took the place of this step
+                self._set_transitioning(queue_id, False)
             play_action.close()
 
     def _reset_load_state(
@@ -3716,6 +3958,8 @@ class PlayerQueuesController(
         # always update session id when we start a new playback session
         session_id = shortuuid.random(length=8)
         queue_data.session_id = queue_data.started_session_id = session_id
+        # what its player plays from here is its own
+        self._queues_changing_hands.discard(queue_id)
         self.release_unneeded_audio(queue_id)
         # a stream slot that is kept for the queue on a provider it does not go on with
         # from here, as after a replace, is free to everyone again
@@ -3740,6 +3984,8 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
+        msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -3753,6 +3999,9 @@ class PlayerQueuesController(
                         seek_position=seek_position if index == requested_index else 0,
                         fade_in=fade_in if index == requested_index else False,
                     )
+                    if self.index_by_id(queue_id, queue_item.queue_item_id) is None:
+                        # the queue was cleared while the item loaded
+                        break
                     self._make_start_item_current(
                         queue_id,
                         queue_data,
@@ -3783,7 +4032,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -3798,15 +4047,9 @@ class PlayerQueuesController(
                 # the refilled items get their own budget
                 attempts = 0
             if next_index is None:
-                # Surface an AudioError's own (actionable) message;
-                # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
-                    msg = str(err)
-                else:
-                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error(msg)
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError(msg) from err
+                msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
+                break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
                 queue_item.name,
@@ -3817,7 +4060,11 @@ class PlayerQueuesController(
             queue.index_in_buffer = index
         if loaded_item is None:
             await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
+            # Surface an AudioError itself, with its own (actionable) message;
+            # MediaNotFoundError gets the generic wording.
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(
@@ -3884,8 +4131,8 @@ class PlayerQueuesController(
             return queue_id
         return self.queue_id_for(self.mass.players.resolve_player_id(queue_id))
 
-    def _playlist_uris(self, queue_id: str) -> list[str]:
-        """Return the URIs of the queue's playlist-compatible items, checking player access."""
+    async def _playlist_items(self, queue_id: str) -> list[PlaylistPlayableItem]:
+        """Return the queue's playlist-compatible items, checking player access."""
         self._check_player_permission(queue_id)
         if not (queue := self.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
@@ -3897,12 +4144,15 @@ class PlayerQueuesController(
                 translation_owner=self.translation_owner,
                 translation_args=[queue.display_name],
             )
-        uris = [
-            item.uri for item in queue_items if item.uri and item.media_type in PLAYLIST_MEDIA_TYPES
-        ]
-        if not uris:
+        items: list[PlaylistPlayableItem] = []
+        # the queue can change while the loop is suspended
+        for item in list(queue_items):
+            await asyncio.sleep(0)  # yield to eventloop
+            if item.media_item and item.media_type in PLAYLIST_MEDIA_TYPES:
+                items.append(cast("PlaylistPlayableItem", media_item_with_image(item)))
+        if not items:
             raise InvalidDataError("No valid items in queue to save as playlist.")
-        return uris
+        return items
 
     @contextmanager
     def _own_play_action(self, queue_id: str) -> Iterator[None]:
@@ -4092,27 +4342,34 @@ class PlayerQueuesController(
             ):
                 await self.mass.players.cmd_ungroup(ungroup_target)
 
-    def _swap_queues(self, source_queue_id: str, target_queue_id: str, position: int) -> None:
+    def _swap_queues(
+        self, source_queue_id: str, target_queue_id: str, position: int | None
+    ) -> None:
         """
         Give the player of the target queue the source queue, and the source's player the target's.
 
-        Neither queue plays (a target player may still play another source). The source queue
-        keeps its content and play settings, at the given position; the target queue is emptied
-        and gets the play settings of the source queue. Each player keeps its queue settings and
-        what mirrors the player (`FIELDS_OF_THE_PLAYER`). Clients are signalled only once both
-        queues are complete.
+        The source queue keeps its content and play settings; the target queue is emptied and
+        gets the play settings of the source queue. Each player keeps its queue settings and
+        what mirrors the player (`FIELDS_OF_THE_PLAYER`). With a position, neither queue plays
+        (a target player may still play another source) and the source queue is put at that
+        position. Without one, the source queue plays on at the target player, which plays its
+        music already: it keeps what describes its play and its play state, and the target queue
+        goes idle. Clients are signalled only once both queues are complete.
 
         :param source_queue_id: The queue that holds the music.
         :param target_queue_id: The queue of the player the music moves to.
-        :param position: Where the source queue is in its current item, in seconds.
+        :param position: Where the source queue is in its current item, in seconds; None when it
+            plays on at the target player.
         """
         moved = self._queue_data[source_queue_id]
         emptied = self._queue_data[target_queue_id]
         source_player_id = self.player_id_for(source_queue_id)
         target_player_id = self.player_id_for(target_queue_id)
+        # the play of a queue that plays on goes on at its new player; that of the others ends
+        ending_play = (emptied,) if position is None else (moved, emptied)
         # what is still pending for either queue would play it on the other player, and the work
         # for the content the target queue drops would refill it on the source player
-        for queue_data in (moved, emptied):
+        for queue_data in ending_play:
             self._cancel_pending_playback(queue_data.queue.queue_id)
             if queue_data.session_id is not None:
                 self._end_session(queue_data, queue_data.session_id)
@@ -4124,12 +4381,20 @@ class PlayerQueuesController(
         self._store_queue_id_link(source_player_id, target_queue_id)
         self._store_queue_id_link(target_player_id, source_queue_id)
         self._exchange_queue_settings(source_queue_id, target_queue_id)
-        exchange_fields_of_the_player(moved, emptied)
-        for queue_data in (moved, emptied):
+        exchange_fields_of_the_player(moved, emptied, play_state=position is not None)
+        for queue_data in ending_play:
             reset_fields_of_a_move(queue_data)
-        moved.queue.resume_pos = position
-        moved.queue.elapsed_time = position
-        moved.queue.elapsed_time_last_updated = time.time()
+        if position is None:
+            emptied.queue.state = PlaybackState.IDLE
+            source_player = self.mass.players.get_player(source_player_id)
+            emptied.queue.active = source_player is not None and source_player.active_source in (
+                target_queue_id,
+                None,
+            )
+        else:
+            moved.queue.resume_pos = position
+            moved.queue.elapsed_time = position
+            moved.queue.elapsed_time_last_updated = time.time()
         blank = PlayerQueueData(
             queue=PlayerQueue(
                 queue_id=target_queue_id, active=False, display_name="", available=False, items=0
@@ -4151,6 +4416,9 @@ class PlayerQueuesController(
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             queue.last_locked_index = self._locked_index(queue.queue_id)
+        if position is None and (target_player := self.mass.players.get_player(target_player_id)):
+            # the target player plays the moved queue now, the way a play sets it
+            target_player.set_active_mass_source(source_queue_id)
         # the first signals, now that both queues are complete
         self._clear(target_queue_id, skip_stop=True)
         self.signal_update(source_queue_id, items_changed=True)
@@ -4158,6 +4426,8 @@ class PlayerQueuesController(
         # a player that plays a live source meanwhile: it forgets the two queues and shows its own
         # queue instead. The two players publish theirs at once
         for player in self.mass.players.iter_players(return_disabled=True):
+            if position is None and player.player_id == target_player_id:
+                continue
             player.forget_active_mass_source(source_queue_id, target_queue_id)
             if player.player_id in (source_player_id, target_player_id):
                 player.update_state()

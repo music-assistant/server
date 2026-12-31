@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import random
@@ -938,26 +937,9 @@ class AIRadioRuntimeMixin:
             web_mode,
             len(query),
         )
-        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
-        try:
-            async with query_timeout:
-                response = await engine.provider.ai_query(query, engine_id=engine.id)
-        except Exception as err:
-            # expired() tells our own cap apart from a timeout raised inside the engine
-            if isinstance(err, TimeoutError) and query_timeout.expired():
-                raise MusicAssistantError(
-                    f"AI engine '{engine.uid}' did not respond within {AI_QUERY_TIMEOUT_SECONDS}s"
-                ) from err
-            error_name = err.__class__.__name__
-            error_text = str(err).strip()
-            if error_name == "NotConnected":
-                raise MusicAssistantError(
-                    "AI engine "
-                    f"'{engine.uid}' is not connected. Reconnect the provider "
-                    "(for example Home Assistant) and retry."
-                ) from err
-            details = error_text or error_name
-            raise MusicAssistantError(f"AI engine '{engine.uid}' query failed: {details}") from err
+        response = await self.mass.ai.query_text_engine(
+            query, timeout=AI_QUERY_TIMEOUT_SECONDS, engine=engine
+        )
         if not response or not str(response).strip():
             raise MusicAssistantError(
                 f"AI engine '{engine.uid}' returned an empty response for section text"

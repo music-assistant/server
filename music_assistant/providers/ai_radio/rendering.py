@@ -21,6 +21,7 @@ from music_assistant_models.errors import (
     InvalidDataError,
     MediaNotFoundError,
     MusicAssistantError,
+    ResourceBusyError,
 )
 from music_assistant_models.media_items import AudioFormat, Track
 from music_assistant_models.streamdetails import StreamDetails, TailOverlap
@@ -463,13 +464,17 @@ class AIRadioRenderMixin:
             self.logger.warning(
                 "AI Radio clip %s (%s) failed to generate: %s", clip_id, queue_item.name, err
             )
-            # name the engine the setting resolves to (also when it follows the default),
-            # or the configured value when none does
-            selected = self.get_setup_value(CONF_AI_ENGINE)
-            engine = await resolve_ai_engine_setting(self.mass, selected)
-            self._record_render_failure(
-                queue_item, f"AI engine '{engine.uid if engine else selected}'"
-            )
+            if isinstance(err, ResourceBusyError):
+                # the engine was not asked, so this clip says nothing about how it does
+                self._mark_unplayable(queue_item)
+            else:
+                # name the engine the setting resolves to (also when it follows the default),
+                # or the configured value when none does
+                selected = self.get_setup_value(CONF_AI_ENGINE)
+                engine = await resolve_ai_engine_setting(self.mass, selected)
+                self._record_render_failure(
+                    queue_item, f"AI engine '{engine.uid if engine else selected}'"
+                )
             raise MediaNotFoundError(f"AI Radio clip {clip_id} failed to generate") from err
         if max_chars > 0:
             text = soft_limit_text(text, max_chars=max_chars)

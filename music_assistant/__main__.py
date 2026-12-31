@@ -45,11 +45,6 @@ def get_arguments() -> argparse.Namespace:
         default_data_dir = os.path.join(xdg_data_home, "music-assistant")
     else:
         default_data_dir = os.path.join(Path("~").expanduser(), ".musicassistant")
-    # determine default cache directory
-    if xdg_cache_home := os.getenv("XDG_CACHE_HOME"):
-        default_cache_dir = os.path.join(xdg_cache_home, "music-assistant")
-    else:
-        default_cache_dir = os.path.join(default_data_dir, ".cache")
 
     parser.add_argument(
         "--data-dir",
@@ -62,8 +57,12 @@ def get_arguments() -> argparse.Namespace:
     parser.add_argument(
         "--cache-dir",
         metavar="path_to_cache_dir",
-        default=default_cache_dir,
-        help="Directory that contains MusicAssistant cache data [optional]",
+        default=None,
+        help=(
+            "Directory that contains MusicAssistant cache data, "
+            "default=$XDG_CACHE_HOME/music-assistant if XDG_CACHE_HOME is set, "
+            "otherwise .cache inside the data directory [optional]"
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -88,7 +87,14 @@ def get_arguments() -> argparse.Namespace:
         ),
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    # determine default cache directory
+    if args.cache_dir is None:
+        if xdg_cache_home := os.getenv("XDG_CACHE_HOME"):
+            args.cache_dir = os.path.join(xdg_cache_home, "music-assistant")
+        else:
+            args.cache_dir = os.path.join(args.data_dir, ".cache")
+    return args
 
 
 def setup_logger(data_path: str, level: str = "DEBUG") -> logging.Logger:
@@ -130,7 +136,9 @@ def setup_logger(data_path: str, level: str = "DEBUG") -> logging.Logger:
 
     # setup file handler
     log_filename = os.path.join(data_path, "musicassistant.log")
-    file_handler = RotatingFileHandler(log_filename, maxBytes=MAX_LOG_FILESIZE, backupCount=1)
+    # Keep several generations: the log is rolled at every start (below), so with one backup a
+    # restart overwrites the run an incident happened in before anyone has looked at it.
+    file_handler = RotatingFileHandler(log_filename, maxBytes=MAX_LOG_FILESIZE, backupCount=3)
     # rotate log at each start
     with suppress(OSError):
         file_handler.doRollover()

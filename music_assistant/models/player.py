@@ -58,6 +58,7 @@ from music_assistant.constants import (
     ATTR_FAKE_POWER,
     ATTR_FAKE_VOLUME,
     ATTR_REACHABLE,
+    ATTR_VOLUME_GLIDE,
     CONF_DEVICE_INFO,
     CONF_ENTRY_PLAYER_ICON,
     CONF_EXPOSE_PLAYER_TO_HA,
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
 
     from music_assistant import MusicAssistant
     from music_assistant.controllers.players.audio_source_sessions import AudioSourceSession
+    from music_assistant.controllers.players.volume_glide import VolumeGlide
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -270,6 +272,7 @@ class Player:
         self._external_pause_since: float | None = None
         self._ended_external_source: str | None = None
         self._foreign_protocol_id: str | None = None
+        self._protocol_can_group_with: set[str] = set()
         # the protocols the state lists, with what they were built from
         self._protocol_infos_cache: tuple[Any, list[PlayerProtocolInfo]] | None = None
         # the level and mute the player had, by feature, when its own protocol became
@@ -578,6 +581,16 @@ class Player:
         device that the announcement needs.
         """
         return self._device_playback_state
+
+    @property
+    def protocol_can_group_with(self) -> set[str]:
+        """
+        Return the ids of the players the audio protocols of the player can group with.
+
+        These are also given while the player plays a source of its own, such as a TV input,
+        which keeps them out of can_group_with.
+        """
+        return self._protocol_can_group_with
 
     @property
     def config(self) -> PlayerConfig:
@@ -2100,6 +2113,7 @@ class Player:
     ) -> None:
         """Apply the effects of the newly derived state and signal what changed."""
         self._foreign_protocol_id = effects.foreign_protocol_id
+        self._protocol_can_group_with = effects.protocol_can_group_with
         if effects.clear_active_output:
             self.logger.info("Clearing active output protocol on %s", self.name)
             self._active_output_protocol = None
@@ -2634,6 +2648,10 @@ class Player:
             # Scale device volume back to logical (0-100)
             if (volume_level := protocol.volume_level) is None:
                 return None
+            glide: VolumeGlide | None = self._extra_data.get(ATTR_VOLUME_GLIDE)
+            if glide is not None and glide.is_echo(protocol, volume_level):
+                # a volume that glides shows the level it glides to
+                volume_level = glide.target
             return self.mass.players.scale_volume_from_device(self.player_id, volume_level)
         # handle player control for volume if set
         if player_control := self.mass.players.get_player_control(volume_control):

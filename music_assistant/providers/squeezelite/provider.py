@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from aioslimproto.server import SlimServer
 from music_assistant_models.config_entries import ConfigEntry
@@ -295,8 +296,9 @@ class SqueezelitePlayerProvider(PlayerProvider):
         its own protocol tells itself is taken over, and nothing is sent back.
 
         :param command: The CLI command as received from the client.
-        :raises NotImplementedError: For any other command, an unknown player and a stop
-            from a protocol-only device, so aioslimproto handles it for that client alone.
+        :raises NotImplementedError: For any other command, an unknown player, a stop from
+            a protocol-only device and a pause of a client that plays nothing, so
+            aioslimproto handles it for that client alone.
         """
         if (
             not command.player_id
@@ -308,6 +310,12 @@ class SqueezelitePlayerProvider(PlayerProvider):
         match command.command, arg:
             case ("play", _) | ("mode", "play") | ("pause", "0"):
                 player_cmd = self.mass.players.cmd_play
+            # a WiiM may send a pause of its own once it is back after it lost its connection,
+            # while the group it belongs to plays on without it
+            case ("pause", "1") | ("mode", "pause") if (
+                cast("SqueezelitePlayer", protocol).client.state == SlimPlayerState.STOPPED
+            ):
+                raise NotImplementedError
             case ("pause", "1") | ("mode", "pause"):
                 player_cmd = self.mass.players.cmd_pause
             case ("pause", None):

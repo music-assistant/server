@@ -101,13 +101,20 @@ def hash_scalar_prompt_pairs(prompts: dict[str, tuple[str, str]]) -> str:
 # Calibration provenance
 # ----------------------
 # (a, b) Platt-scaling coefficients: score = sigmoid(a * (pos_logit - neg_logit) + b).
-# Fit via sklearn.LogisticRegression (5-fold CV) on a 50-track diverse ground-truth
-# set during initial development (commit c93183684, 2026-04-23).
-# 5-fold CV accuracy on the validation set:
+# Original fit via sklearn.LogisticRegression on 50 tracks (commit c93183684).
+# Original-level 5-fold CV accuracy:
 #   acousticness: 0.843, danceability: 0.910, instrumentalness: 0.896,
 #   arousal: 0.727, valence: 0.713
 # The b term corrects for CLAP's per-attribute bias (e.g., b<<0 on instrumentalness
 # corrects CLAP's tendency to interpret most music as instrumental).
+#
+# For -26 LUFS windows, refit valence and arousal on 1,395 DEAM excerpts by
+# minimizing cross-entropy against the original-level scores for the same windows.
+# This preserves the score scale rather than fitting directly to listener ratings.
+# On 349 excerpts by held-out artists, MAE against ratings scaled to [0, 1] was
+# 0.196/0.226 (valence/arousal), vs 0.200/0.232 without the adjustment.
+# The other three original fits had lower Brier loss after normalization on
+# 483 held-out MTG-Jamendo tracks with human classification votes (see #9142).
 #
 # CALIBRATION_PROMPTS_HASH records the SCALAR_PROMPT_PAIRS hash at calibration time.
 # If you edit SCALAR_PROMPT_PAIRS, the hash will drift and
@@ -118,8 +125,8 @@ CALIBRATION_PROMPTS_HASH: str = "67495ab1df2dae36c6886975fdc56265151656f68bc7b3c
 
 CALIBRATION: dict[str, tuple[float, float]] = {
     "danceability": (0.940, -0.134),
-    "valence": (0.441, -1.870),
-    "arousal": (0.359, +0.358),
+    "valence": (0.426673, -1.815546),
+    "arousal": (0.343042, +0.420212),
     "instrumentalness": (0.761, -3.538),
     "acousticness": (0.549, +0.453),
 }

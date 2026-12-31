@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from aiohttp import web
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
@@ -23,7 +24,7 @@ from .constants import (
     STREAM_EXPIRATION,
     STREAM_METADATA_UPDATE_INTERVAL,
 )
-from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id
+from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id, track_item_id
 
 if TYPE_CHECKING:
     from aiosxm import NowPlaying
@@ -147,6 +148,33 @@ class SiriusXMStreamingManager:
                 1, min(STREAM_METADATA_UPDATE_INTERVAL, math.ceil(upcoming - heard_at))
             )
 
+    async def serve_queue_track(self, request: web.Request) -> web.Response:
+        """Serve HLS resources from the track selected before the queue advanced."""
+        params = request.match_info
+        entity_type, entity_id = params["entity_type"], params["entity_id"]
+        item_id = track_item_id(entity_type, entity_id, params["track_id"])
+        # aiosxm's track routes search forward from the current batch on every
+        # request. A refill can move that cursor past a still-playing track.
+        track = self.provider.get_cached_queue_track(item_id)
+        if not track or not track.url or not _is_hls(track.url):
+            raise web.HTTPNotFound
+
+        stream = await self.provider.client.get_stream(entity_type, entity_id)
+        resource = params["resource"]
+        bitrate = self.provider.preferred_bitrate
+        if resource == "playlist.m3u8":
+            playlist = await stream.get_track_playlist(track, "key", bitrate)
+            return web.Response(text=playlist, content_type="application/vnd.apple.mpegurl")
+        if resource == "key":
+            return web.Response(body=await stream.get_track_key(track))
+        if resource.endswith(".aac"):
+            try:
+                segment = await stream.get_track_segment(track, resource, bitrate)
+            except ValueError as err:
+                raise web.HTTPBadRequest from err
+            return web.Response(body=segment, content_type="audio/aac")
+        raise web.HTTPNotFound
+
     async def _track_stream(self, item_id: str) -> StreamDetails:
         """
         Return the stream details for one track of a station's queue.
@@ -167,11 +195,10 @@ class SiriusXMStreamingManager:
         # An Xtra track is encrypted HLS whose key request needs the session's
         # auth header, so it goes through the local proxy. Artist-station tracks
         # are plain media files the player can fetch itself.
-        bitrate = self.provider.preferred_bitrate
         if _is_hls(track.url):
             path = (
-                f"{self.provider.proxy_base_url}/stream/{entity_type}/{entity_id}"
-                f"/track/{track_id}/playlist.m3u8?bitrate={bitrate}"
+                f"{self.provider.proxy_base_url}/queue/{entity_type}/{entity_id}"
+                f"/{track_id}/playlist.m3u8"
             )
             content_type = ContentType.AAC
         else:

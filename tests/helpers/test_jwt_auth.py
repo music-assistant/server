@@ -57,6 +57,20 @@ def test_token_not_issued_for_us_is_rejected(helper: JWTHelper, claims: dict[str
         helper.decode_token(_foreign_token(**claims))
 
 
+def test_every_purpose_has_a_key_of_its_own(helper: JWTHelper) -> None:
+    """A derived key depends on the secret and the purpose, and is not the one of the tokens."""
+    key = helper.derive_key("one purpose")
+
+    assert JWTHelper(SECRET).derive_key("one purpose") == key
+    assert (
+        len({key, helper.derive_key("another"), JWTHelper(f"{SECRET}x").derive_key("one purpose")})
+        == 3
+    )
+    token = jwt.encode({"sub": "user-1"}, key, algorithm="HS256")
+    with pytest.raises(jwt.InvalidSignatureError):
+        helper.decode_token(token)
+
+
 def test_token_without_issuer_and_audience_accepted(helper: JWTHelper) -> None:
     """A token issued before the claims existed still decodes."""
     assert helper.decode_token(_foreign_token())["jti"] == "token-1"

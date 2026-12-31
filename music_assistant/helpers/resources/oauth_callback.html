@@ -15,81 +15,6 @@
             padding: 20px;
         }
 
-        .ma-consent-banner {
-            display: none;
-            background: var(--error-bg);
-            border: 1px solid var(--error-border);
-            border-left: 4px solid var(--error-text);
-            padding: 20px;
-            margin-bottom: 20px;
-            border-radius: 10px;
-            max-width: 500px;
-            width: 100%;
-            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.12), 0 0 0 1px var(--border);
-        }
-
-        .ma-consent-banner.show {
-            display: block;
-        }
-
-        .ma-consent-banner h2 {
-            color: var(--error-text);
-            font-size: 16px;
-            font-weight: 600;
-            margin: 0 0 10px 0;
-        }
-
-        .ma-consent-banner p {
-            color: var(--fg);
-            font-size: 14px;
-            margin: 0 0 8px 0;
-            line-height: 1.5;
-        }
-
-        .ma-consent-banner .domain {
-            font-weight: 600;
-            font-family: 'Monaco', 'Menlo', monospace;
-            background: var(--input-bg);
-            padding: 2px 6px;
-            border-radius: 4px;
-        }
-
-        .ma-consent-banner .buttons {
-            margin-top: 16px;
-            display: flex;
-            gap: 10px;
-        }
-
-        .ma-consent-banner button {
-            flex: 1;
-            padding: 10px;
-            border: none;
-            border-radius: 10px;
-            font-size: 14px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.2s ease;
-        }
-
-        .ma-consent-banner .btn-approve {
-            background: var(--primary);
-            color: white;
-        }
-
-        .ma-consent-banner .btn-approve:hover {
-            filter: brightness(1.1);
-        }
-
-        .ma-consent-banner .btn-cancel {
-            background: var(--input-bg);
-            color: var(--fg);
-            border: 1px solid var(--border);
-        }
-
-        .ma-consent-banner .btn-cancel:hover {
-            background: var(--input-focus-bg);
-        }
-
         .callback-container {
             background: var(--panel);
             padding: 48px 40px;
@@ -142,16 +67,8 @@
     </style>
 </head>
 <body>
-    <div class="ma-consent-banner" id="maOauthConsentBanner">
-        <h2>⚠️ External Application Authorization</h2>
-        <p>The application at <span class="domain" id="redirectDomain"></span> is requesting access to your Music Assistant instance.</p>
-        <p>Only authorize if you trust this application.</p>
-        <div class="buttons">
-            <button class="btn-cancel" onclick="denyRedirect()">Cancel</button>
-            <button class="btn-approve" onclick="approveRedirect()">Authorize & Continue</button>
-        </div>
-    </div>
-    <div class="callback-container">
+{CONSENT_CARD}
+    <div class="callback-container" id="callbackContainer">
         <h1 id="status">Login Successful!</h1>
         <p id="message">Redirecting...</p>
         <button class="close-button" id="closeButton" onclick="handleManualClose()">Close Window</button>
@@ -290,25 +207,17 @@
             }
         }
 
-        function approveRedirect() {
-            document.getElementById('maOauthConsentBanner').classList.remove('show');
-            performRedirect();
-        }
-
-        function denyRedirect() {
-            window.location.href = '/';
-        }
-
         if (requiresConsent) {
-            try {
-                const parsed = new URL(redirectUrl);
-                document.getElementById('redirectDomain').textContent = parsed.origin;
-            } catch {
-                document.getElementById('redirectDomain').textContent = 'unknown';
-            }
-            document.getElementById('maOauthConsentBanner').classList.add('show');
-            statusEl.textContent = 'Authorization Required';
-            messageEl.textContent = 'Please review the authorization request above.';
+            const consentCard = document.getElementById('consentCard');
+            const callbackContainer = document.getElementById('callbackContainer');
+            document.title = 'Music Assistant - Sign in';
+            callbackContainer.classList.add('hidden');
+            document.getElementById('consentContinue').addEventListener('click', (event) => {
+                event.preventDefault();
+                consentCard.classList.add('hidden');
+                callbackContainer.classList.remove('hidden');
+                performRedirect();
+            });
         } else {
             performRedirect();
         }

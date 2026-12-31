@@ -85,6 +85,8 @@ Within steps 2 to 5 the first member leads, unless it can group with none of the
 
 In steps 2 to 5 a member that plays an input of its own, such as a soundbar its TV, does not lead while another member can: it is left to its input as any other member (see Starting Playback). When every member plays an input of its own, the first one leads and its input is stopped.
 
+A group is formed after the first track of a play is chosen, so a group that is not formed can be asked for the channels its audio is pulled in (`pull_channel_count`). It answers for the member these steps select, on the protocol the players controller would group the members on (`get_next_group_protocols`), without grouping anything.
+
 ### Leader Responsibilities
 
 The sync leader is the **source of truth** for the group's playback state:
@@ -111,15 +113,22 @@ The sync leader is the **source of truth** for the group's playback state:
 - **Flexible membership**: Members can be added/removed at any time
 - **Use case**: Ad-hoc grouping based on current needs
 - **Behavior**: Supports `SET_MEMBERS` feature for runtime changes
+- **A failure takes no member away**: The group plays on without a member that dropped off the network. It still belongs to the group, which adds it again once it is back, as a static group does. One that plays something of its own by then is added once that ended, and one that is switched off once it is on, as the group does not switch it on for this. When the leader drops off, another member takes over and keeps the lead. When all members drop off the group stops, and has them all again once they are back. The same member leads then, as its device may still hold the others. A group that Fake power control keeps on while it plays nothing holds on to its members the same way. While the group has no leader it lists a member that is away, and one the user takes out then stays out. While it has a leader the member is not listed, so it can only be taken out once it is back
 - **Configuration**: Enable "Dynamic members" option when creating the group
 
 ## Protocol Compatibility
 
-Players can only be grouped if they support the same sync protocol. This is enforced through the `can_group_with` mechanism:
+Players can only be grouped if they support the same sync protocol. This is enforced through the `can_group_with` mechanism. When a group is created:
 
 1. **First member added**: The first member that lists players to group with becomes the reference
 2. **Subsequent members**: Are added when the reference and the member can group, which is when either of the two lists the other. `can_group_with` holds what a player can take as a member right now: it leaves out a player that leads a playing group, and a player that follows another one lists nothing, so its sync leader's list stands in for it
-3. **Incompatible players**: Silently skipped during group formation
+3. **Incompatible players**: Silently skipped
+
+A group goes by what a member can group with once the group plays on it: its `can_group_with`, plus what its audio protocols can group with. A source of its own, such as a TV input, keeps the latter out of its `can_group_with`, and the queue of the group replaces that source. The sync leader of a formed group counts with its `can_group_with` alone, as the group hands new members to it: a group that plays the TV input of its leader takes no member that only the audio protocols of the leader can group with.
+
+- **Empty group**: Offers every player that can group, including one that follows another player
+- **Group with members**: Offers its members and every player one of them can group with. It passes over a member that is offline or follows another player, which lists nothing; with no member left, it offers as an empty group
+- **Forming**: Drops the members the sync leader can not group with, unless it lists none
 
 ### Compatible Protocol Examples
 
@@ -231,9 +240,17 @@ Leaves Outside Music Assistant). A static group leaves it out until the group fo
 once it stopped playing that input.
 
 A group that forms with the leader of another group's session as a member (or as its own
-leader) takes those players from the other group. A dynamic group that still has players left
+leader) takes those players from the other group. A dynamic group that still has players online
 removes the taken ones and plays on with a new leader, as when a user removes them. Any other
 group goes idle, and stopping it leaves this group be.
+
+### Selecting an Input
+
+The inputs of the group are those of its sync leader. A group that is not formed lists the ones
+of the member that would lead it (see Sync Leader Selection), and selecting one forms the group
+before that member switches to it. That member leads even when a member before it is powered on
+for the selection and could lead too, so the input that plays is the one that was offered. If the
+leader does not report playing on the input, the group dissolves after the idle grace.
 
 ### Pausing a Live Source
 
@@ -250,7 +267,8 @@ group goes idle, and stopping it leaves this group be.
 ```
 
 The group's queue pauses the same way when its leader has no pause of its own, or one that would
-stop it: the group reports `stops_on_pause` from the protocol of its session.
+stop it: the group reports `stops_on_pause` from the protocol of its session. That includes a leader
+that can pause, but not on that protocol, such as an AirPlay speaker that leads a Sendspin session.
 
 ### Stopping Playback
 
@@ -271,7 +289,8 @@ stop it: the group reports `stops_on_pause` from the protocol of its session.
    │
 3. _dissolve_syncgroup()
    │
-   ├─► cmd_set_members on leader to remove all sync children (waits for state)
+   ├─► cmd_set_members on leader to remove all sync children (waits up to 5 s until the
+   │   leader reports that it let go of them)
    ├─► Clear leader's active_output_protocol (when leader is not still playing)
    └─► sync_leader = None
    │
@@ -289,8 +308,8 @@ When `SET_MEMBERS` is called on a dynamic group:
 ### Adding Members
 
 1. Validate the member exists, is available, and is not in the members filter
-2. If there is no sync leader yet (empty / unpowered group): just register the member; sync happens when the group is next formed
-3. Otherwise check compatibility with the current sync leader's `can_group_with` (which already covers what every output protocol of the leader can group with, so e.g. an AirPlay-only player IS valid for a Sonos leader that also has an AirPlay protocol)
+2. While the group is not formed, the member that would lead it stands in for the sync leader, for an empty group one of the new members; without one the member is just registered. Sync happens when the group is next formed
+3. Otherwise check compatibility with what the current sync leader can group with (see Protocol Compatibility), which covers what every output protocol of the leader can group with, so e.g. an AirPlay-only player IS valid for a Sonos leader that also has an AirPlay protocol
 4. Incompatible members are **not** registered (avoids stranding orphan entries in the group)
 5. Compatible members are appended to the internal member list and forwarded to `cmd_set_members` on the leader, which handles protocol selection (and possibly switching the leader to a different output protocol so the new member can be grouped via that protocol)
 
@@ -306,12 +325,12 @@ A player can join the sync leader outside Music Assistant: a Sonos speaker that 
 A member can leave the sync leader outside Music Assistant: a Sonos speaker that is taken out of the group in the Sonos app or switches to its TV input, a Sendspin speaker that sends `client/leave`, a Cast device that another app takes over.
 
 1. A dynamic group drops the member once its leader has not held it for the debounce. It stays out as a member taken out in Music Assistant does: the next playback and a change of leader leave it out
-2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream), nor one that dropped off the network: it stays until it is back
+2. A loss the leader reports while a command works on the group (forming, dissolving, a hand-over) is the group's own doing and does not count. Neither does a member whose protocol brings itself back to the group (`rejoins_group`, an AirPlay speaker that lost its stream or a Squeezelite player that connected again), nor one that dropped off the network, also when only the protocol it played over did: it stays until it is back. A member that itself still reports to follow the leader is judged later: a Sonos leader lets go of a speaker that restarted before its lost connection is noticed
 3. A static group keeps it as a member, but leaves it out of its playback until the group forms again, as at a play after a stop. Neither the re-add of members that dropped out nor a change of leader takes it back, and neither does a next item the group plays meanwhile, also not one its queue starts while the group waits idle for a moment
 
 ### Removing Members
 
-1. Remove from the internal member list (static members cannot be removed)
+1. Remove from the internal member list (static members cannot be removed). A member that dropped off the network while the group plays or is on stays in it, and is only released by the leader (see Dynamic Groups)
 2. If removing the **sync leader** while playing:
    - If the protocol that carries the session can hand it over (`can_hand_over_session` on the protocol — currently AirPlay, Snapcast and Sendspin, and Sonos while the leader plays an item that is served to it in parts, as a file or an HLS stream with its length), perform a **seamless handoff** at the protocol level: pick a new leader from the live session, then call `set_members(player_ids_to_remove=[old_session_protocol_id])` on the protocol that carries the session and `set_members(player_ids_to_add=[remaining_protocol_ids])` on the new leader's protocol of the same domain. Remaining members keep playing.
      A provider may hand its session to another member than the one picked: Sonos chooses the member that coordinates the group itself. Once the old leader stepped out, the group follows the member whose protocol of the session lists the picked member in its group, and the second call goes to that member. Until then the group keeps reporting what it played: the member that was picked does not report for the session, and it gets the output back that it had.
@@ -323,7 +342,7 @@ A member can leave the sync leader outside Music Assistant: a Sonos speaker that
 
 ### Losing the Sync Leader
 
-A leader whose stream died is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
+A leader whose stream died, or whose AirPlay receiver left the network, is not removed from the group: its provider reports the loss through `on_session_leader_lost`, for static and dynamic groups alike.
 
 1. While the group plays and the protocol can hand the session over, the session is handed over with the same seamless handoff as above, to the members it still feeds once the lost leader is out of it
 2. The lost leader stays in the internal member list, so it is part of the group again once it re-joins and the next time the group forms. It is last in line to lead a dynamic group; a static group goes by its configured order
@@ -417,9 +436,18 @@ The SyncGroupPlayer reads most state from the sync leader: what its protocols re
 | `elapsed_time_last_updated` | Sync leader's `elapsed_time_last_updated` |
 | `current_media` | Reported by the protocol that carries the session (set optimistically in `play_media`) |
 | `active_source` | Reported by the protocol of the leader's device (set optimistically in `play_media`) |
+| `source_list` | Listed by the protocol of the leader's device, or of the member that would lead while dormant |
 | `group_members` | Sync leader's `group_members` (preferred) or internal list |
-| `can_group_with` | Aggregated from all current members' `can_group_with` |
+| `can_group_with` | Aggregated from what all current members can group with (see Protocol Compatibility) |
 | `supported_features` | Base features + features inherited from the active sync leader |
+
+An input that the leader plays itself, such as the Optical In of a WiiM, takes precedence over the queue the group remembers (`trusts_reported_source`), so the group returns to it after an announcement. That needs a leader whose device trusts its own reported source, and it leaves out:
+
+- An input the speaker can only report (`passive`), as nothing can select it again
+- An input with play/pause (`can_play_pause`), as a resume sends it a play instead of selecting it, which plays the announcement again
+- Any input while the leader plays over another output protocol, as the report of the device can be stale then
+
+The names in the shared `EXTERNAL_SOURCES` list, such as `line_in`, take precedence in all of these cases.
 
 ## Related Documentation
 

@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
+import socket
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import AsyncExitStack, aclosing, suppress
 from copy import copy
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Final, NamedTuple, NoReturn
 
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ChannelLayout, ContentType, SpatialFormat
 from music_assistant_models.errors import AudioError
 from music_assistant_models.helpers import set_global_cache_values
 
 from music_assistant.constants import (
     CACHE_ATTR_LIBSOXR_PRESENT,
     MASS_USER_AGENT,
+    MULTI_CHANNEL_LAYOUTS,
+    STEREO_SOURCES_ALL_SPEAKERS,
+    STEREO_SOURCES_FRONT_SPEAKERS,
+    STEREO_SOURCES_UPMIX,
     VERBOSE_LOG_LEVEL,
 )
 
@@ -36,8 +42,16 @@ LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
+DEFAULT_AAC_BIT_RATE: Final[int] = 256
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
+# Maximum seconds the music waits for the next audio of a live overlay.
+LIVE_OVERLAY_TIMEOUT: Final[int] = 5
+# The profiles of a codec, by their ffmpeg name, that carry spatial audio on top of the channels
+_SPATIAL_PROFILES: Final[dict[str, SpatialFormat]] = {
+    "Dolby Digital Plus + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+    "Dolby TrueHD + Dolby Atmos": SpatialFormat.DOLBY_ATMOS,
+}
 # A quoted name (taken whole, spaces and all) or a plain word of an ffmpeg log line
 _LOG_WORD_PATTERN: Final = re.compile(r"'[^'\n]*'|\"[^\"\n]*\"|[^\s'\"]+")
 # Options whose value can hold a secret, with the placeholder logged in its place
@@ -57,6 +71,96 @@ _CREDENTIAL_HEADER_PATTERN: Final = re.compile(r"\b(authorization|cookie):[^\n]*
 # restores its original level. _get_channel_conform_filter avoids the same loss on the
 # main decode path by duplicating the channel instead.
 _MONO_WIDEN_COMPENSATION: Final[float] = 2**0.5
+
+# FFmpeg's layout of six channels whose surround pair has the name of the side pair of 7.1
+_SIDE_PAIR_LAYOUT: Final[str] = "5.1(side)"
+_SIDE_PAIR_CHANNELS: Final[int] = 6
+
+# The speakers of one side of a layout that a side of a stereo source plays on: front, back
+# and side. Centre and LFE get nothing of a stereo source.
+_SIDE_SPEAKERS: Final[dict[int, tuple[str, ...]]] = {6: ("F", "B"), 8: ("F", "B", "S")}
+# Below this frequency a placed stereo source stays on the front pair at its own level, so
+# its bass is the same on the front speakers, and on the LFE channel of a player that sends
+# its bass there, whichever placement plays. It lies above every crossover frequency a
+# player can be set to.
+_PLACEMENT_SPLIT_HZ: Final[int] = 250
+# The level the surround filter loses on the speakers together, which the upmix adds back.
+# It loses a decibel more into a layout without a centre or without surround speakers.
+_UPMIX_MAKE_UP_DB: Final[float] = 2.0
+_SMALL_LAYOUT_UPMIX_MAKE_UP_DB: Final[float] = 3.0
+# The surround filter puts out its audio half a window (4096 samples by default) late, at
+# every sample rate. Padding the end and trimming that much off the start lines the upmix up
+# with its source to the sample and keeps its length.
+_UPMIX_DELAY_SAMPLES: Final[int] = 2048
+# The least a placement starts ahead of a read that goes on inside audio that plays: a
+# window of the surround filter. The split has settled by then at every sample rate.
+_PLACEMENT_LEAD_IN_FRAMES: Final[int] = 2 * _UPMIX_DELAY_SAMPLES
+
+
+class DolbyDigitalCodec(NamedTuple):
+    """How a stream is encoded in a Dolby Digital codec."""
+
+    # the name of its ffmpeg encoder
+    encoder: str
+    # in kbit/s
+    bit_rate: int
+    frame_samples: int
+
+
+# The Dolby Digital codecs a stream can be encoded in. Dolby Digital Plus (E-AC-3) has the
+# highest bit rate that a frame of 1536 samples holds.
+DOLBY_DIGITAL_CODECS: Final[dict[ContentType, DolbyDigitalCodec]] = {
+    ContentType.EAC3: DolbyDigitalCodec(encoder="eac3", bit_rate=1024, frame_samples=1536),
+}
+# The dialogue level (dialnorm, in dB below full scale) a Dolby Digital stream is marked with. The
+# decoder of a speaker changes the volume to bring that level to -20 dB, so a stream marked at
+# -20 dB plays as loud as the same audio in another codec.
+_DOLBY_DIGITAL_DIALOGUE_LEVEL: Final[int] = -20
+
+
+class _SpeakerLayout(NamedTuple):
+    """How audio is brought into a layout of a multi-channel player."""
+
+    # channel count of the stream the layout plays in
+    channels: int
+    # FFmpeg's layout of the speakers, with the surround pair named as the side pair of 7.1,
+    # that a wider source is folded into. None where the stream holds every speaker
+    fold: str | None
+    # the speakers of one side that a side of a stereo source plays on (see _SIDE_SPEAKERS)
+    side_speakers: tuple[str, ...]
+    # FFmpeg's layout the surround filter upmixes a stereo source into, in the names of the
+    # stream. The filter makes no LFE here, so a layout with one stands for one without
+    upmix: str
+    upmix_make_up: float
+    # the most channels that join another one in a speaker where 5.1 and where 7.1 audio is
+    # brought into the layout
+    joined: tuple[int, int]
+
+
+# The layouts are named one by one: FFmpeg reads 4.0 and 4.1 as layouts with a back centre.
+_SPEAKER_LAYOUTS: Final[dict[ChannelLayout, _SpeakerLayout]] = {
+    ChannelLayout.LAYOUT_3_0: _SpeakerLayout(
+        6, "3.0", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
+    ),
+    ChannelLayout.LAYOUT_3_1: _SpeakerLayout(
+        6, "3.1", ("F",), "3.0", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 2)
+    ),
+    ChannelLayout.LAYOUT_4_0: _SpeakerLayout(
+        6, "quad(side)", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
+    ),
+    ChannelLayout.LAYOUT_4_1: _SpeakerLayout(
+        6, "FL+FR+LFE+SL+SR", _SIDE_SPEAKERS[6], "quad", _SMALL_LAYOUT_UPMIX_MAKE_UP_DB, (1, 1)
+    ),
+    ChannelLayout.LAYOUT_5_0: _SpeakerLayout(
+        6, "5.0(side)", _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
+    ),
+    ChannelLayout.LAYOUT_5_1: _SpeakerLayout(
+        6, None, _SIDE_SPEAKERS[6], "5.1", _UPMIX_MAKE_UP_DB, (0, 1)
+    ),
+    ChannelLayout.LAYOUT_7_1: _SpeakerLayout(
+        8, None, _SIDE_SPEAKERS[8], "7.1", _UPMIX_MAKE_UP_DB, (0, 0)
+    ),
+}
 
 # FFmpeg applies these to the single input they precede, not to the command as a whole,
 # so every input we open has to bring its own copy.
@@ -122,6 +226,39 @@ class FFMpegStreamInfo:
     bit_depth: int | None = None
     bit_rate: int | None = None
     channels: int | None = None
+    # only ffprobe tells these: the variant of the codec, by its ffmpeg name, and the length
+    profile: str | None = None
+    duration: float | None = None
+
+
+@dataclass(frozen=True)
+class FlowLayout:
+    """
+    The layout of a multi-channel player that a continuous stream is built in.
+
+    Every item of such a stream is brought into the layout where it is read (see
+    `get_ffmpeg_layout_filter`), so whoever plays the stream does not fold it again.
+    """
+
+    # the layout the speakers of the player make together
+    layout: ChannelLayout
+    # how a mono or stereo item plays (the stereo sources setting)
+    stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+
+
+@dataclass(frozen=True)
+class LiveOverlay:
+    """
+    An audio overlay that comes in as a stream of raw PCM.
+
+    It plays once, from its first sample on, until it ends, fails or hands over nothing for
+    `LIVE_OVERLAY_TIMEOUT` seconds.
+    """
+
+    audio: AsyncGenerator[bytes]
+    audio_format: AudioFormat
+    # what the log calls the overlay
+    name: str
 
 
 class FFMpeg(AsyncProcess):
@@ -142,6 +279,7 @@ class FFMpeg(AsyncProcess):
         verify_ssl: bool = True,
         log_line_handler: Callable[[str], bool] | None = None,
         buffer_stdin: bool = True,
+        channel_conform: bool = True,
     ) -> None:
         """Initialize AsyncProcess."""
         ffmpeg_args = get_ffmpeg_args(
@@ -154,6 +292,7 @@ class FFMpeg(AsyncProcess):
             extra_output_args=extra_output_args or [],
             loglevel=loglevel,
             verify_ssl=verify_ssl,
+            channel_conform=channel_conform,
         )
         self.audio_input = audio_input
         self.input_format = input_format
@@ -488,7 +627,8 @@ async def probe_audio_stream(
         "-select_streams",
         "a:0",
         "-show_entries",
-        "stream=codec_name,sample_rate,channels,sample_fmt,bits_per_raw_sample",
+        "stream=codec_name,profile,sample_rate,channels,sample_fmt,bits_per_raw_sample,"
+        "bit_rate,duration:format=duration",
         "-of",
         "json",
         "-i",
@@ -511,6 +651,15 @@ async def probe_audio_stream(
         LOGGER.debug("ffprobe exited with code %s", proc.returncode)
         return None
     return _parse_ffprobe_stream_info(stdout)
+
+
+def spatial_format_from_profile(profile: str | None) -> SpatialFormat | None:
+    """
+    Return the spatial audio an audio stream carries on top of its channels, None for none.
+
+    :param profile: The profile ffprobe reports for the audio stream, None when it reports none.
+    """
+    return _SPATIAL_PROFILES.get(profile) if profile else None
 
 
 def parse_ffmpeg_duration(line: str) -> float | None:
@@ -542,7 +691,7 @@ def mask_ffmpeg_log(text: str) -> str:
     return _LOG_WORD_PATTERN.sub(_mask_log_word, text)
 
 
-async def get_ffmpeg_stream(
+async def get_ffmpeg_stream(  # noqa: PLR0913
     audio_input: AsyncGenerator[bytes] | str,
     input_format: AudioFormat,
     output_format: AudioFormat,
@@ -552,6 +701,10 @@ async def get_ffmpeg_stream(
     extra_output_args: list[str] | None = None,
     pass_fds: tuple[int, ...] = (),
     verify_ssl: bool = True,
+    channel_conform: bool = True,
+    *,
+    zero_wav_data_size: bool = False,
+    wav_data_size: int | None = None,
 ) -> AsyncGenerator[bytes]:
     """
     Get the ffmpeg audio stream as async generator.
@@ -564,11 +717,17 @@ async def get_ffmpeg_stream(
     :param output_format: The format to output the audio in.
     :param filter_params: The ffmpeg filters to apply to the audio.
     :param chunk_size: Read the output in chunks of exactly this many bytes (the last one may
-        be shorter); when omitted, as ffmpeg delivers it.
+        be shorter); when omitted, as ffmpeg delivers it, PCM of more than two channels in
+        whole frames.
     :param extra_input_args: Extra ffmpeg arguments for the input.
     :param extra_output_args: Extra ffmpeg arguments for the output.
     :param pass_fds: Descriptors ffmpeg needs to open its input(s).
     :param verify_ssl: Whether the certificate of an https source must be verified.
+    :param channel_conform: Widen or fold the channel count before the caller's filters.
+        False when those filters already place the channels, as a stereo upmix does.
+    :param zero_wav_data_size: Declare an unknown WAV data size as zero instead of 0xFFFFFFFF.
+    :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares, None
+        for a stream of unknown length.
     :raises ProviderStreamLimitError: When the source had no free stream slot.
     :raises AudioSourceRefusedError: When the live source refused the consumer.
     :raises AudioError: When ffmpeg exits uncleanly or feeding it the input audio fails.
@@ -576,11 +735,14 @@ async def get_ffmpeg_stream(
     wave_header = b""
     if output_format.content_type == ContentType.WAV:
         # ffmpeg writes a WAVE_FORMAT_EXTENSIBLE header above 16 bit or 48 kHz, which not
-        # every player accepts (a Sonos reports a corrupt file), so the plain header is
-        # written here and ffmpeg only delivers the samples that follow it
+        # every player accepts (a Sonos reports a corrupt file), so the header is written
+        # here (the plain one up to two channels) and ffmpeg only delivers the samples
+        # that follow it
         from .audio import create_streaming_wave_header  # noqa: PLC0415
 
-        wave_header = create_streaming_wave_header(output_format)
+        wave_header = create_streaming_wave_header(
+            output_format, wav_data_size, zero_wav_data_size=zero_wav_data_size
+        )
         output_format = copy(output_format)
         output_format.content_type = ContentType.from_bit_depth(output_format.bit_depth)
     async with FFMpeg(
@@ -593,9 +755,18 @@ async def get_ffmpeg_stream(
         collect_log_history=True,
         pass_fds=pass_fds,
         verify_ssl=verify_ssl,
+        channel_conform=channel_conform,
     ) as ffmpeg_proc:
         # read final chunks from stdout
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        elif output_format.content_type.is_pcm():
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), output_format)
+        else:
+            iterator = ffmpeg_proc.iter_any()
         async for chunk in iterator:
             if wave_header:
                 # sent with the first audio, so a stream without audio stays empty
@@ -620,7 +791,7 @@ async def get_ffmpeg_stream(
 
 async def get_ffmpeg_overlay_stream(
     audio_input: AsyncGenerator[bytes],
-    overlay_input: str,
+    overlay_input: str | LiveOverlay,
     pcm_format: AudioFormat,
     overlay_volume: int = 100,
     chunk_size: int | None = None,
@@ -628,33 +799,61 @@ async def get_ffmpeg_overlay_stream(
     verify_ssl: bool = True,
 ) -> AsyncGenerator[bytes]:
     """
-    Mix a looping audio overlay into a PCM audio stream.
+    Mix an audio overlay into a PCM audio stream.
 
-    The overlay is looped for the full duration of the main stream and the mixed
-    output has the exact same PCM format and duration as the main input. For a stereo
-    output, a mono overlay mixes in at the same level as an equivalent stereo one. If
-    the overlay input fails mid-stream, the main audio continues unaffected.
+    A file or URL is looped for the full duration of the main stream, a live overlay plays
+    once and is closed when the stream ends. The mixed output has the exact same PCM format
+    and duration as the main input. For a stereo output, a mono overlay mixes in at the same
+    level as an equivalent stereo one. In a 5.1 or 7.1 output the overlay plays on the front
+    pair. If the overlay input fails mid-stream, the main audio continues unaffected.
 
     :param audio_input: The main audio stream (raw PCM in ``pcm_format``).
-    :param overlay_input: File path or URL of the overlay audio.
+    :param overlay_input: File path or URL of the overlay audio, or a live overlay.
     :param overlay_volume: Overlay loudness relative to the main audio in
         percent (100 = equally loud, max 200).
     :param pcm_format: PCM format of both the main input and the mixed output.
-    :param chunk_size: Optional exact chunk size for the yielded audio.
+    :param chunk_size: Optional exact chunk size for the yielded audio; when omitted, as
+        ffmpeg delivers it, more than two channels in whole frames.
     :param pass_fds: Descriptors ffmpeg needs to open the overlay input.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
     """
-    async with FFMpeg(
-        audio_input=audio_input,
-        # ffmpeg mirrors the metadata it probes from the input onto input_format,
-        # so hand it a copy to keep that mutation off the caller's format.
-        input_format=copy(pcm_format),
-        output_format=pcm_format,
-        filter_params=[_build_overlay_mixer(overlay_input, pcm_format, overlay_volume, verify_ssl)],
-        collect_log_history=True,
-        pass_fds=pass_fds,
-    ) as ffmpeg_proc:
-        iterator = ffmpeg_proc.iter_chunked(chunk_size) if chunk_size else ffmpeg_proc.iter_any()
+
+    def mixing_process(mixer: ComplexFilter, overlay_fds: tuple[int, ...]) -> FFMpeg:
+        return FFMpeg(
+            audio_input=audio_input,
+            # ffmpeg mirrors the metadata it probes from the input onto input_format,
+            # so hand it a copy to keep that mutation off the caller's format.
+            input_format=copy(pcm_format),
+            output_format=pcm_format,
+            filter_params=[mixer],
+            collect_log_history=True,
+            pass_fds=overlay_fds,
+        )
+
+    async with AsyncExitStack() as stack:
+        if isinstance(overlay_input, LiveOverlay):
+            our_end, ffmpeg_end = map(stack.enter_context, socket.socketpair())
+            our_end.setblocking(False)
+            fd = ffmpeg_end.fileno()
+            mixer = _build_overlay_mixer(
+                f"pipe:{fd}", pcm_format, overlay_volume, live_format=overlay_input.audio_format
+            )
+            ffmpeg_proc = await stack.enter_async_context(mixing_process(mixer, (fd,)))
+            # with a copy of it open here, a write would not fail once ffmpeg is gone
+            ffmpeg_end.close()
+            feeder = asyncio.create_task(_feed_live_overlay(overlay_input, our_end))
+            # stopped before ffmpeg is, which can not exit while it waits for overlay audio
+            stack.push_async_callback(_stop_feeder, feeder)
+        else:
+            mixer = _build_overlay_mixer(overlay_input, pcm_format, overlay_volume, verify_ssl)
+            ffmpeg_proc = await stack.enter_async_context(mixing_process(mixer, pass_fds))
+        iterator: AsyncIterator[bytes]
+        if chunk_size:
+            iterator = ffmpeg_proc.iter_chunked(chunk_size)
+        else:
+            from .audio import iter_whole_pcm_frames  # noqa: PLC0415
+
+            iterator = iter_whole_pcm_frames(ffmpeg_proc.iter_any(), pcm_format)
         async for chunk in iterator:
             yield chunk
         # reap the process before trusting returncode: a stream aborted mid-decode (e.g.
@@ -692,6 +891,163 @@ def get_ffmpeg_resample_filter(
     return resample_filter
 
 
+def get_ffmpeg_stereo_source_filter(
+    stereo_sources: str, input_channels: int, output_channels: int
+) -> ComplexFilter | None:
+    """
+    Return the fragment that places a mono or stereo source in a 5.1 or 7.1 stream.
+
+    The fragment puts out the full layout, so it takes the place of the widening onto the
+    front pair: pass ``channel_conform=False`` with it. The placed audio is about as loud as
+    the source on the front pair alone and keeps the bass of the source on the front pair. It
+    adds no delay and keeps the number of frames, and it is float, whatever the format of
+    the source. The fragment has a memory: where it starts inside audio that plays on, start
+    it ``get_stereo_source_lead_in()`` frames earlier and cut what it makes of those. None
+    means the source plays on the front pair as it does without the fragment: for front
+    speakers only, for a source of more than two channels and for a stream that is not 5.1
+    or 7.1.
+
+    :param stereo_sources: How stereo sources play (the stereo sources setting).
+    :param input_channels: Channel count of the source.
+    :param output_channels: Channel count of the stream.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    if layout is None or input_channels > 2:
+        return None
+    return _stereo_source_fragment(
+        stereo_sources, input_channels, _SPEAKER_LAYOUTS[ChannelLayout(layout)]
+    )
+
+
+def get_layout_stream_channels(layout: ChannelLayout) -> int | None:
+    """
+    Return the channel count of the stream a multi-channel player with a layout plays in.
+
+    Six (5.1) or eight (7.1) for a layout with a centre, surround or rear speakers, None for
+    a layout that plays in a stereo stream.
+
+    :param layout: The layout its speakers make together.
+    """
+    speaker_layout = _SPEAKER_LAYOUTS.get(layout)
+    return speaker_layout.channels if speaker_layout else None
+
+
+def get_fold_scale(
+    input_channels: int, output_channels: int, layout: ChannelLayout | None = None
+) -> float:
+    """
+    Return the factor every channel is turned down by where FFmpeg folds audio.
+
+    That is the level a front channel keeps in the clip-safe fold to stereo, 5.1 or a smaller
+    layout, and 1 where nothing is folded.
+
+    :param input_channels: Channel count of the audio.
+    :param output_channels: Channel count it is brought into: 2, 6 (5.1) or 8 (7.1).
+    :param layout: The layout of a multi-channel player it is brought into (see
+        `get_ffmpeg_layout_filter`), None for the one `output_channels` names.
+    """
+    if output_channels > 2:
+        speaker_layout = _SPEAKER_LAYOUTS[
+            layout or ChannelLayout(MULTI_CHANNEL_LAYOUTS[output_channels])
+        ]
+        # a mono or stereo source is placed, not folded
+        joined = (
+            speaker_layout.joined[input_channels > _SIDE_PAIR_CHANNELS] if input_channels > 2 else 0
+        )
+    else:
+        # the centre and one channel of each pair behind the front pair; the LFE is dropped
+        joined = max(input_channels - 1, 0) // 2
+    # each channel that joins another one does so at -3 dB
+    return 1 / (1 + math.sqrt(0.5) * joined)
+
+
+def get_stereo_mix_offset(channels: int) -> float:
+    """
+    Return the gain in dB that the fold of audio to its stereo mix gives every channel.
+
+    The loudness of the audio in its own layout plus this offset is taken as the loudness of
+    its stereo mix. It is 0 for mono and stereo.
+
+    :param channels: Channel count of the audio.
+    """
+    return round(20 * math.log10(get_fold_scale(channels, 2)), 2)
+
+
+def get_ffmpeg_layout_filter(
+    layout: ChannelLayout, input_channels: int, stereo_sources: str = STEREO_SOURCES_FRONT_SPEAKERS
+) -> str | ComplexFilter | None:
+    """
+    Return the filter that brings audio into the layout of a multi-channel player.
+
+    It puts out the stream of that layout (see `get_layout_stream_channels`), with every
+    channel the layout has no speaker for silent. A mono or stereo source is placed as
+    `get_ffmpeg_stereo_source_filter` places it, on the speakers of the layout: a placement
+    that is a fragment (`ComplexFilter`) has the memory described there. A wider
+    source keeps the channels the layout has a speaker for and has its other channels
+    folded into those, at a level that can not clip: FFmpeg turns every channel down when
+    it folds one, and drops the LFE into a layout without a subwoofer. None means the audio
+    is in the layout as it is. The filter takes the place of the widening or the fold of the
+    channel count: pass ``channel_conform=False`` with it.
+
+    :param layout: The layout the speakers of the player make together.
+    :param input_channels: Channel count of the audio: 1, 2, 6 (5.1) or 8 (7.1).
+    :param stereo_sources: How a mono or stereo source plays (the stereo sources setting).
+    :raises ValueError: For a layout that plays in a stereo stream.
+    """
+    if (speaker_layout := _SPEAKER_LAYOUTS.get(layout)) is None:
+        raise ValueError(f"{layout} plays in a stereo stream")
+    channels = speaker_layout.channels
+    if input_channels <= 2:
+        return _stereo_source_fragment(
+            stereo_sources, input_channels, speaker_layout
+        ) or _get_channel_conform_filter(input_channels, channels)
+    if speaker_layout.fold is None:
+        return _get_channel_conform_filter(input_channels, channels)
+    # FFmpeg folds by the names of the channels, which gives the side pair of a 7.1 source
+    # its weight. The second step puts the audio back in the names of the stream
+    return (
+        f"aresample=ochl={speaker_layout.fold}:rematrix_maxval=1,"
+        f"aresample=ochl={MULTI_CHANNEL_LAYOUTS[channels]}:rematrix_maxval=1"
+    )
+
+
+def get_stereo_source_lead_in(frames_ahead: int) -> int:
+    """
+    Return how many frames ahead of a read the placement of a stereo source starts.
+
+    A placement that starts that much earlier places the read as one that never stopped,
+    once what it made of those frames is cut.
+
+    :param frames_ahead: How many frames lie ahead of the read: in its source, or that the
+        placement of the read it follows was given.
+    """
+    # from a frame where a window of the surround filter starts, counted from the first
+    # frame: the filter only repeats its output on the same windows
+    return min(frames_ahead, frames_ahead % _UPMIX_DELAY_SAMPLES + _PLACEMENT_LEAD_IN_FRAMES)
+
+
+def get_lead_in_gain_filters(frames: int, gain: float) -> list[str]:
+    """
+    Return the filters that give the first frames of a stream a gain of their own.
+
+    :param frames: How many frames get the gain.
+    :param gain: The gain in dB.
+    """
+    # a fade of one frame steps between two gains on an exact frame. It takes gains up to
+    # 1, so a raise is given after it
+    boost = max(gain, 0.0)
+    before, after = 10 ** ((gain - boost) / 20), 10 ** (-boost / 20)
+    filters = [
+        # the fade would round integer samples
+        "aformat=sample_fmts=flt",
+        f"afade=type=in:start_sample={frames - 1}:nb_samples=1"
+        f":silence={before:.9f}:unity={after:.9f}",
+    ]
+    if boost:
+        filters.append(f"volume={boost}dB")
+    return filters
+
+
 def get_ffmpeg_args(  # noqa: PLR0915
     input_format: AudioFormat,
     output_format: AudioFormat,
@@ -702,6 +1058,7 @@ def get_ffmpeg_args(  # noqa: PLR0915
     extra_output_args: list[str] | None = None,
     loglevel: str = "error",
     verify_ssl: bool = True,
+    channel_conform: bool = True,
 ) -> list[str]:
     """Collect all args to send to the ffmpeg process."""
     filter_params = list(filter_params)
@@ -802,10 +1159,36 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "-f",
             "nut",
         ]
+    elif (
+        output_format.content_type == ContentType.MP4
+        and output_format.codec_type == ContentType.UNKNOWN
+    ):
+        # the first audio stream of the source untouched in fragmented MP4, which the segments of
+        # an HLS stream are cut from. The caller gives the length of a fragment. Its tags stay
+        # out, so every copy of a source starts with the same boxes. The timestamps are kept as
+        # for the Dolby Digital encode below
+        output_args = [
+            "-map",
+            "0:a:0",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "copy",
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
     elif output_format.content_type == ContentType.AAC:
-        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", "256k"]
+        bit_rate = output_format.bit_rate or DEFAULT_AAC_BIT_RATE
+        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.MP3:
-        output_args += ["-f", "mp3", "-b:a", f"{DEFAULT_MP3_BIT_RATE}k"]
+        bit_rate = output_format.bit_rate or DEFAULT_MP3_BIT_RATE
+        output_args += ["-f", "mp3", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.WAV:
         pcm_format = ContentType.from_bit_depth(output_format.bit_depth)
         output_args += [
@@ -853,6 +1236,30 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "-movflags",
             "+frag_keyframe+empty_moov+default_base_moof",
         ]
+    elif output_format.content_type == ContentType.MP4 and (
+        dolby_digital := DOLBY_DIGITAL_CODECS.get(output_format.codec_type)
+    ):
+        # Dolby Digital in fragmented MP4, which the segments of an HLS stream are cut from. The
+        # caller gives the length of a fragment. The moov box describes the first frame, so it
+        # is written after it (delay_moov). The encoder starts 256 samples ahead of its audio:
+        # make_zero keeps that in the timeline and out of an edit list, as ffmpeg's own HLS
+        # muxer does, which is the form a Sonos soundbar is known to play
+        output_args += [
+            "-c:a",
+            dolby_digital.encoder,
+            "-b:a",
+            f"{dolby_digital.bit_rate}k",
+            "-dialnorm",
+            str(_DOLBY_DIGITAL_DIALOGUE_LEVEL),
+            "-ar",
+            str(output_format.sample_rate),
+            "-f",
+            "mp4",
+            "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
     else:
         raise RuntimeError("Invalid/unsupported output format specified")
 
@@ -862,7 +1269,9 @@ def get_ffmpeg_args(  # noqa: PLR0915
 
     # runs ahead of the caller's own filters, so channel-aware ones such as the
     # per-channel preamp see the conformed layout instead of the source layout
-    if channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels):
+    if channel_conform and (
+        channel_filter := _get_channel_conform_filter(input_format.channels, output_format.channels)
+    ):
         filter_params = [channel_filter, *filter_params]
 
     if resample_filter := get_ffmpeg_resample_filter(input_format, output_format):
@@ -994,6 +1403,56 @@ def _get_channel_layout_name(channels: int) -> str | None:
     return None
 
 
+def _stereo_source_fragment(
+    stereo_sources: str, input_channels: int, speaker_layout: _SpeakerLayout
+) -> ComplexFilter | None:
+    """
+    Return the fragment that places a mono or stereo source on the speakers of a layout.
+
+    None for a placement that leaves the source on the front pair.
+
+    :param stereo_sources: How stereo sources play (the stereo sources setting).
+    :param input_channels: Channel count of the source: 1 or 2.
+    :param speaker_layout: The layout and how audio is brought into it.
+    """
+    layout = MULTI_CHANNEL_LAYOUTS[speaker_layout.channels]
+    speakers = speaker_layout.side_speakers
+    if stereo_sources == STEREO_SOURCES_ALL_SPEAKERS and len(speakers) > 1:
+        # the speakers of a side add up to the power of the one front speaker
+        gain = len(speakers) ** -0.5
+        placement = f"pan={layout}|" + "|".join(
+            f"{speaker}{side}={gain}*F{side}" for speaker in speakers for side in "LR"
+        )
+    elif stereo_sources == STEREO_SOURCES_UPMIX:
+        upmix = [
+            f"apad=pad_len={_UPMIX_DELAY_SAMPLES}",
+            f"surround=chl_out={speaker_layout.upmix}:lfe=0",
+            f"atrim=start_sample={_UPMIX_DELAY_SAMPLES}",
+        ]
+        if speaker_layout.upmix != layout:
+            upmix.append(f"aresample=ochl={layout}:rematrix_maxval=1")
+        placement = ",".join((*upmix, f"volume={speaker_layout.upmix_make_up}dB"))
+    else:
+        return None
+    # two 12 dB/oct Butterworth sections each way make a Linkwitz-Riley split, whose two
+    # parts add up to the level of the source
+    low_pass = ",".join([f"lowpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    high_pass = ",".join([f"highpass=f={_PLACEMENT_SPLIT_HZ}:p=2"] * 2)
+    stereo = "pan=stereo|c0=c0|c1=c0," if input_channels == 1 else ""
+    # in float from the start: the parts are added up again, which integer samples would
+    # round and clip. amix takes its length from the part on the front pair
+    return ComplexFilter(
+        body=";".join(
+            (
+                f"[{{in}}]aformat=sample_fmts=fltp,{stereo}asplit=2[{{out}}low][{{out}}high]",
+                f"[{{out}}low]{low_pass},pan={layout}|FL=FL|FR=FR[{{out}}front]",
+                f"[{{out}}high]{high_pass},{placement}[{{out}}placed]",
+                "[{out}front][{out}placed]amix=inputs=2:normalize=0:duration=first[{out}]",
+            )
+        )
+    )
+
+
 def _get_channel_conform_filter(input_channels: int, output_channels: int) -> str | None:
     """
     Return the filter that maps the source onto the output channel count, if one is needed.
@@ -1006,16 +1465,33 @@ def _get_channel_conform_filter(input_channels: int, output_channels: int) -> st
     if input_channels > 2 and output_channels <= 2:
         # a single channel output needs this fold too, otherwise a mono/left/right pan
         # would only see the front channels and silently drop the center and surround.
-        # aformat leaves the rematrix to ffmpeg, which picks the correct coefficients
-        # for whatever layout the input turns out to have (and, for an integer output,
-        # scales them to stay clip-safe). A fixed pan expression, naming channels that
-        # a given layout may not even have, can do neither.
-        return "aformat=channel_layouts=stereo"
+        # The rematrix is left to ffmpeg, which picks the correct coefficients for
+        # whatever layout the input turns out to have. A fixed pan expression, naming
+        # channels that a given layout may not even have, cannot. On its own ffmpeg
+        # scales that mix to stay clip-safe only for an integer output, so
+        # rematrix_maxval=1 asks for it and every output format gets the same level.
+        return "aresample=ochl=stereo:rematrix_maxval=1"
+    layout = MULTI_CHANNEL_LAYOUTS.get(output_channels)
+    # into a 5.1 or 7.1 output a narrower source keeps its own channels (stereo is the
+    # front pair) and a wider one is folded, at the clip-safe level of the fold above
+    to_layout = f"aresample=ochl={layout}:rematrix_maxval=1" if layout else None
     if input_channels == 1 and output_channels > 1:
         # duplicate rather than leaving the widening to ffmpeg, whose rematrix
         # spreads the source at 1/sqrt(2) per channel and so costs 3 dB
-        return "pan=stereo|c0=c0|c1=c0"
-    return None
+        duplicate = "pan=stereo|c0=c0|c1=c0"
+        return f"{duplicate},{to_layout}" if to_layout else duplicate
+    if input_channels == output_channels:
+        return None
+    if (
+        to_layout
+        and input_channels > 2
+        and (input_channels > _SIDE_PAIR_CHANNELS) != (output_channels > _SIDE_PAIR_CHANNELS)
+    ):
+        # the surround speakers of up to six channels are the side pair of 7.1. FFmpeg
+        # matches a pair by its name, and the pair of a 5.1 stream is named as the rear
+        # pair of 7.1, so the conversion passes the layout that names it as the side pair
+        return f"aresample=ochl={_SIDE_PAIR_LAYOUT}:rematrix_maxval=1,{to_layout}"
+    return to_layout
 
 
 def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str:
@@ -1026,9 +1502,9 @@ def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str
     :param output_channels: Channel count of the mixed output.
     """
     gain = overlay_volume / 100
-    if output_channels != 2:
-        # a mono source widened to more than two channels is routed to the centre at full
-        # level, so only a stereo output loses any. No overlay call site is non-stereo today.
+    if output_channels != 2 and output_channels not in MULTI_CHANNEL_LAYOUTS:
+        # only an overlay that is conformed to stereo, on its way to a 5.1 or 7.1 output
+        # too, loses level when a mono source is widened
         return f"volume={gain}"
     # nb_channels is evaluated where this filter sits, ahead of any layout conversion, so it
     # still reports the source's own count: only a mono source is scaled up, leaving a stereo
@@ -1037,15 +1513,21 @@ def _get_overlay_volume_filter(overlay_volume: int, output_channels: int) -> str
 
 
 def _build_overlay_mixer(
-    overlay_input: str, pcm_format: AudioFormat, overlay_volume: int, verify_ssl: bool = True
+    overlay_input: str,
+    pcm_format: AudioFormat,
+    overlay_volume: int,
+    verify_ssl: bool = True,
+    live_format: AudioFormat | None = None,
 ) -> ComplexFilter:
     """
-    Build the filter that mixes a looping audio overlay into the main audio.
+    Build the filter that mixes an audio overlay into the main audio.
 
-    :param overlay_input: File path or URL of the overlay audio.
+    :param overlay_input: File path or URL of the overlay audio, or the pipe of a live overlay.
     :param pcm_format: PCM format of the main input and the mixed output.
     :param overlay_volume: Overlay loudness relative to the main audio in percent.
     :param verify_ssl: Whether the certificate of an https overlay must be verified.
+    :param live_format: PCM format of a live overlay, which is mixed in as it comes. Without
+        it the overlay is looped and starts at its first audible sound.
     """
     input_args = []
     if overlay_input.startswith("http"):
@@ -1059,11 +1541,35 @@ def _build_overlay_mixer(
         ]
     input_args += tls_verify_args(overlay_input, verify_ssl)
     input_args += user_agent_args(overlay_input)
-    input_args += ["-stream_loop", "-1"]
+    if live_format:
+        input_args += [
+            # _input_read_args takes pipe:N for a URL, which may not open descriptors
+            "-protocol_whitelist",
+            "pipe",
+            # raw PCM has nothing to probe
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
+            *get_ffmpeg_channel_args(live_format),
+            "-ar",
+            str(live_format.sample_rate),
+            "-acodec",
+            live_format.content_type.name.lower(),
+            "-f",
+            live_format.content_type.value,
+        ]
+    else:
+        input_args += ["-stream_loop", "-1"]
+    # silence at the start of a live overlay is part of its timing
+    skip_intro = "" if live_format else "silenceremove=start_periods=1:start_threshold=-40dB,"
     # conform the overlay to the main stream's layout so amix sees two matching inputs;
     # an unnameable count is left to FFmpeg's own negotiation
     layout = _get_channel_layout_name(pcm_format.channels)
     conform_filter = f",aformat=channel_layouts={layout}" if layout else ""
+    if wide_layout := MULTI_CHANNEL_LAYOUTS.get(pcm_format.channels):
+        # by way of stereo, so the overlay plays on the front pair, a mono one too
+        conform_filter = f",aformat=channel_layouts=stereo,aformat=channel_layouts={wide_layout}"
     return ComplexFilter(
         # the main audio is amix's first input, so duration=first follows its length;
         # normalize=0 keeps the original levels (no averaging)
@@ -1078,7 +1584,7 @@ def _build_overlay_mixer(
                 # in turn has to stay ahead of the resample and conform steps, which
                 # replace the source's own channel count with the output's.
                 filters=(
-                    f"silenceremove=start_periods=1:start_threshold=-40dB,"
+                    f"{skip_intro}"
                     f"{_get_overlay_volume_filter(overlay_volume, pcm_format.channels)},"
                     f"aresample={pcm_format.sample_rate}"
                     f"{conform_filter}"
@@ -1087,6 +1593,44 @@ def _build_overlay_mixer(
             )
         ],
     )
+
+
+async def _feed_live_overlay(overlay: LiveOverlay, sock: socket.socket) -> None:
+    """
+    Write a live overlay to ffmpeg for as long as it lasts, and close it.
+
+    An overlay that fails or takes too long ends with a warning, not with an error.
+
+    :param overlay: The overlay to read.
+    :param sock: The socket ffmpeg reads the other end of, closed to end the overlay there.
+    """
+    loop = asyncio.get_running_loop()
+    with sock:
+        try:
+            async with aclosing(overlay.audio):
+                while True:
+                    # not around the write as well: that waits for as long as a player is paused
+                    async with asyncio.timeout(LIVE_OVERLAY_TIMEOUT):
+                        chunk = await anext(overlay.audio, None)
+                    if chunk is None:
+                        return
+                    try:
+                        await loop.sock_sendall(sock, chunk)
+                    except OSError:
+                        # ffmpeg is done with the overlay
+                        return
+        except Exception as err:  # noqa: BLE001 - provider code, the music goes on without it
+            LOGGER.warning(
+                "Audio overlay %s stopped giving audio (%s) - continuing without overlay",
+                overlay.name,
+                str(err) or err.__class__.__name__,
+            )
+
+
+async def _stop_feeder(feeder: asyncio.Task[None]) -> None:
+    """Cancel the feeder of a live overlay and wait until it has closed the overlay."""
+    feeder.cancel()
+    await asyncio.wait([feeder])
 
 
 def _build_filtergraph_args(
@@ -1150,8 +1694,14 @@ def _build_filtergraph_args(
                 source = label
             source_labels.append(source)
         label = next_label()
-        inputs = f"[{current}]" + "".join(f"[{sl}]" for sl in source_labels)
-        parts.append(f"{inputs}{item.body}[{label}]")
+        if "{in}" in item.body and "{out}" in item.body:
+            rendered = item.body.replace("{in}", current).replace("{out}", label)
+            for index, source in enumerate(source_labels):
+                rendered = rendered.replace(f"{{in{index}}}", source)
+            parts.append(rendered)
+        else:
+            inputs = f"[{current}]" + "".join(f"[{sl}]" for sl in source_labels)
+            parts.append(f"{inputs}{item.body}[{label}]")
         current = label
     flush_pending()
 
@@ -1190,12 +1740,18 @@ def _parse_ffprobe_stream_info(output: bytes) -> FFMpegStreamInfo | None:
     :param output: The json ffprobe wrote to stdout.
     """
     try:
-        stream = json_loads(output)["streams"][0]
+        probed = json_loads(output)
+        stream = probed["streams"][0]
         codec = ContentType.try_parse(stream["codec_name"])
         info = FFMpegStreamInfo(
             codec=codec,
             sample_rate=int(stream.get("sample_rate") or 0) or None,
             channels=int(stream.get("channels") or 0) or None,
+            bit_rate=int(stream.get("bit_rate") or 0) // 1000 or None,
+            profile=stream.get("profile"),
+            # not every container keeps the length of its streams
+            duration=float(stream.get("duration") or probed.get("format", {}).get("duration") or 0)
+            or None,
         )
         raw_bit_depth = int(stream.get("bits_per_raw_sample") or 0)
     except KeyError, IndexError, TypeError, ValueError:

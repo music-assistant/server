@@ -13,6 +13,7 @@ from aiosendspin.clock import ManualClock
 from aioslimproto.cli import SlimCLICommand, SlimProtoCLI, parse_args
 from aioslimproto.client import SlimClient
 from aioslimproto.models import EventType as SlimEventType
+from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import SlimEvent
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import EventType, ProtocolRole, ProviderFeature
@@ -258,6 +259,20 @@ async def test_cli_transport_commands_control_the_player_group(
 
     assert _awaited_player_commands(provider) == [expected_cmd]
     getattr(provider.mass.players, expected_cmd).assert_awaited_once_with("kitchen")
+
+
+@pytest.mark.parametrize("raw", [["pause", "1"], ["mode", "pause"]])
+async def test_cli_pause_of_a_client_that_plays_nothing_does_not_pause_its_group(
+    raw: list[str],
+) -> None:
+    """A WiiM that is back sends a pause by itself, while its group plays on without it."""
+    provider = _cli_provider(ProtocolRole.AUDIO)
+    provider.get_protocol("p1").client.state = SlimPlayerState.STOPPED
+
+    with pytest.raises(NotImplementedError):
+        await SqueezelitePlayerProvider._handle_cli_command(provider, _cli_command("p1", raw))
+
+    assert _awaited_player_commands(provider) == []
 
 
 @pytest.mark.parametrize("raw", [["stop"], ["mode", "stop"]])

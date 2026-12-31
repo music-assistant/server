@@ -43,6 +43,7 @@ def _audio(dsp: DSPConfig) -> tuple[StreamsAudio, list[DSPConfig]]:
     mass.loop.time.return_value = 1000.0
     mass.players.get_output_protocol.return_value = protocol
     mass.config.get_player_dsp_config.side_effect = lambda _player_id: deepcopy(stored[0])
+    mass.room_correction.playing_profile.return_value = None
     mass.config.get_protocol_value.return_value = "stereo"
     return StreamsAudio(cast("Any", mass)), stored
 
@@ -93,6 +94,22 @@ async def _has_stage(audio: StreamsAudio, allow_stage: bool = True) -> bool:
     await stream.aclose()
     await source.aclose()
     return stream is not source
+
+
+async def test_a_held_dsp_stays_live_until_every_hold_is_released() -> None:
+    """A hold gives streams the stage for as long as one of its holders has not let go."""
+    audio, _stored = _audio(DSP)
+    release_first = audio.hold_dsp_live("player-1")
+    release_second = audio.hold_dsp_live("player-1")
+    cast("Any", audio.mass).loop.time.return_value += DSP_LIVE_AFTER_SAVE_SECONDS + 1
+
+    held = await _has_stage(audio)
+    release_first()
+    release_first()
+    held_by_second = await _has_stage(audio)
+    release_second()
+
+    assert (held, held_by_second, await _has_stage(audio)) == (True, True, False)
 
 
 @pytest.mark.parametrize(
@@ -444,3 +461,18 @@ async def test_a_stream_that_raises_makes_the_change_a_restart_for_every_stream(
     assert took == ["player-1"]
     # an error no stream expects keeps its traceback in the log
     assert [record.exc_info is not None for record in caplog.records] == [True]
+
+
+async def test_only_a_stream_with_the_stage_says_the_player_takes_dsp_changes() -> None:
+    """While it plays, a stream with the stage makes its player one that follows a change live."""
+    audio, _stored = _audio(DSP)
+    audio.mark_dsp_live("player-1")
+    idle = audio.has_live_dsp_stage("player-1")
+
+    get_plan = partial(audio.get_player_output_plan, "player-1", PCM_FORMAT, PCM_FORMAT)
+    stream, _rest = audio.get_live_dsp_stream(_tone(), get_plan(), get_plan)
+    async with _playing(stream) as received:
+        await _peak_of_next(received, 0.1)
+        playing = (audio.has_live_dsp_stage("player-1"), audio.has_live_dsp_stage("player-2"))
+
+    assert (idle, playing, audio.has_live_dsp_stage("player-1")) == (False, (True, False), False)
