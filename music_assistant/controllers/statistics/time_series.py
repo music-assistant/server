@@ -33,6 +33,7 @@ from music_assistant.controllers.statistics.base import (
 from music_assistant.controllers.statistics.queries import (
     PLAY_HISTORY_EVENT_TYPE_SQL,
     PLAY_HISTORY_EVENT_TYPES,
+    PLAY_HISTORY_EXCLUDED_CTE,
     PLAY_HISTORY_HIDDEN_FILTER,
     PLAY_SECONDS,
     TRACK_ARTISTS_CTE,
@@ -108,6 +109,7 @@ class TimeSeriesMixin(_StatisticsBase):
                 bucket_expression = "date(((bucket + 3) / 7 * 7 - 3) * 86400, 'unixepoch')"
 
             query = f"""
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}
                 SELECT
                     {bucket_expression} AS time_bucket,
                     SUM(play_count) AS play_count
@@ -207,7 +209,7 @@ class TimeSeriesMixin(_StatisticsBase):
 
         if group_by == "artist":
             query = f"""
-                WITH {TRACK_ARTISTS_CTE}, artist_plays AS (
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_ARTISTS_CTE}, artist_plays AS (
                     SELECT
                         track_artists.play_count,
                         track_artists.item_id AS artist_item_id,
@@ -231,7 +233,7 @@ class TimeSeriesMixin(_StatisticsBase):
             """
         else:
             query = f"""
-                WITH {TRACK_HISTORY_CTE}, genre_plays AS (
+                WITH {PLAY_HISTORY_EXCLUDED_CTE}, {TRACK_HISTORY_CTE}, genre_plays AS (
                     SELECT
                         history_tracks.play_count,
                         genres.item_id AS genre_id,
@@ -309,6 +311,7 @@ class TimeSeriesMixin(_StatisticsBase):
             ]
 
         query = f"""
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}
             SELECT
                 bucket % 24 AS hour,
                 (bucket / 24 + 3) % 7 AS weekday,
@@ -353,6 +356,7 @@ class TimeSeriesMixin(_StatisticsBase):
         # Recorded-history zone offsets align to 15-minute UTC buckets; grouping first keeps
         # the per-play conversion out of Python and preserves local hour/day boundaries.
         query = f"""
+            WITH {PLAY_HISTORY_EXCLUDED_CTE}
             SELECT CAST(timestamp AS INTEGER) / 900 AS bucket, COUNT(*) AS play_count
             FROM {DB_TABLE_PLAY_HISTORY}
             WHERE userid IN :user_ids

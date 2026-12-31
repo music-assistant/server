@@ -10,61 +10,51 @@ from music_assistant.constants import (
     DB_TABLE_STATISTICS_HIDDEN_TRACKS,
 )
 
-# Correlated NOT EXISTS that excludes plays of a track the playing user has hidden.
-# References play_history columns by their table name so the inner provider_mappings
-# join does not shadow them. Usable in any WHERE clause whose outer FROM is play_history.
+# CTE that expands the hidden-tracks table to all matching (user_id, provider, item_id) triples
+# once per query, covering direct, library-keyed and service-keyed hidden entries.
+# Always include this via PLAY_HISTORY_EXCLUDED_CTE in the query's WITH clause before
+# using PLAY_HISTORY_HIDDEN_FILTER.
+_PLAY_HISTORY_EXCLUDED_PAIRS_SQL = f"""
+    SELECT user_id, provider, item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS}
+    UNION
+    SELECT h.user_id, pm.provider_instance AS provider, pm.provider_item_id AS item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
+        ON pm.media_type = h.media_type
+        AND pm.item_id = CAST(h.item_id AS INTEGER)
+    WHERE h.provider = 'library'
+    UNION
+    SELECT h.user_id, 'library' AS provider, CAST(pm.item_id AS TEXT) AS item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
+        ON pm.media_type = h.media_type
+        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
+        AND pm.provider_item_id = h.item_id
+    WHERE h.provider != 'library'
+    UNION
+    SELECT h.user_id, pm2.provider_instance AS provider, pm2.provider_item_id AS item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
+        ON pm.media_type = h.media_type
+        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
+        AND pm.provider_item_id = h.item_id
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm2
+        ON pm2.media_type = h.media_type
+        AND pm2.item_id = pm.item_id
+    WHERE h.provider != 'library'
+"""
+# Named CTE fragment — prepend to any WITH clause that uses PLAY_HISTORY_HIDDEN_FILTER.
+PLAY_HISTORY_EXCLUDED_CTE = f"excluded_plays AS MATERIALIZED ({_PLAY_HISTORY_EXCLUDED_PAIRS_SQL})"
+# Simple lookup against the pre-materialized excluded_plays set.
+# Usable in any WHERE clause whose outer FROM is play_history, provided
+# PLAY_HISTORY_EXCLUDED_CTE appears earlier in the same WITH clause.
 PLAY_HISTORY_HIDDEN_FILTER = f"""
     NOT EXISTS (
-        SELECT 1 FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
-        WHERE h.user_id = {DB_TABLE_PLAY_HISTORY}.userid
-            AND h.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
-            AND (
-                (
-                    h.provider = {DB_TABLE_PLAY_HISTORY}.provider
-                    AND h.item_id = {DB_TABLE_PLAY_HISTORY}.item_id
-                )
-                OR (
-                    h.provider = 'library'
-                    AND EXISTS (
-                        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} hidden_pm
-                        WHERE hidden_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
-                            AND (
-                                hidden_pm.provider_instance = {DB_TABLE_PLAY_HISTORY}.provider
-                                OR hidden_pm.provider_domain = {DB_TABLE_PLAY_HISTORY}.provider
-                            )
-                            AND hidden_pm.provider_item_id = {DB_TABLE_PLAY_HISTORY}.item_id
-                            AND hidden_pm.item_id = CAST(h.item_id AS INTEGER)
-                    )
-                )
-                OR (
-                    h.provider != 'library'
-                    AND EXISTS (
-                        SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} hidden_pm
-                        WHERE hidden_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
-                            AND (
-                                hidden_pm.provider_instance = h.provider
-                                OR hidden_pm.provider_domain = h.provider
-                            )
-                            AND hidden_pm.provider_item_id = h.item_id
-                            AND (
-                                (
-                                    {DB_TABLE_PLAY_HISTORY}.provider = 'library'
-                                    AND hidden_pm.item_id = CAST({DB_TABLE_PLAY_HISTORY}.item_id AS INTEGER)
-                                )
-                                OR EXISTS (
-                                    SELECT 1 FROM {DB_TABLE_PROVIDER_MAPPINGS} play_pm
-                                    WHERE play_pm.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
-                                        AND (
-                                            play_pm.provider_instance = {DB_TABLE_PLAY_HISTORY}.provider
-                                            OR play_pm.provider_domain = {DB_TABLE_PLAY_HISTORY}.provider
-                                        )
-                                        AND play_pm.provider_item_id = {DB_TABLE_PLAY_HISTORY}.item_id
-                                        AND play_pm.item_id = hidden_pm.item_id
-                                )
-                            )
-                    )
-                )
-            )
+        SELECT 1 FROM excluded_plays
+        WHERE excluded_plays.user_id = {DB_TABLE_PLAY_HISTORY}.userid
+            AND excluded_plays.provider = {DB_TABLE_PLAY_HISTORY}.provider
+            AND excluded_plays.item_id = {DB_TABLE_PLAY_HISTORY}.item_id
     )
 """
 
