@@ -4966,8 +4966,8 @@ class StreamsAudio:
             return _StartGain(gain)
         estimate = round(streamdetails.target_loudness - related.loudness, 2)
         if streamdetails.prefer_album_loudness:
-            # the whole album plays at this gain and nothing corrects it: turned up on a guess,
-            # a loud album with a quiet intro would end up far too loud
+            # the whole album plays on this estimate and nothing corrects it: turned up on a
+            # guess, a loud album with a quiet intro would end up far too loud
             start = self._limit_album_estimate(streamdetails, estimate)
         else:
             start = _StartGain(estimate)
@@ -4982,12 +4982,7 @@ class StreamsAudio:
         return start
 
     def _limit_album_estimate(self, streamdetails: StreamDetails, estimate: float) -> _StartGain:
-        """
-        Return the gain a track starts at on the gain that is estimated for its album.
-
-        :param streamdetails: The stream details of the track.
-        :param estimate: The gain in dB estimated for the album.
-        """
+        """Return the gain a track starts at on the gain in dB estimated for its album."""
         # a gain applies to the stereo mix, whose fold turned every channel of a multi-channel
         # track down: with that much gain the track plays as mastered, not louder
         limit = abs(get_stereo_mix_offset(arriving_audio_format(streamdetails).channels))
