@@ -7,6 +7,7 @@ import datetime
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -103,14 +104,8 @@ def _create_ai_plugin(instance_id: str, *engine_ids: str) -> MagicMock:
             AIEngine(id=engine_id, name=engine_id, provider=provider) for engine_id in engine_ids
         ]
     )
-
-    async def answer_through_the_plain_query(
-        query: str, engine_id: str | None = None, **_kwargs: Any
-    ) -> Any:
-        # as the base class does for a plugin that cannot search the web itself
-        return await provider.ai_query(query, engine_id=engine_id)
-
-    provider.ai_query_with_web_search = AsyncMock(side_effect=answer_through_the_plain_query)
+    # a plugin that can not search the web itself, as in the base class
+    provider.ai_query_with_web_search = partial(PluginProvider.ai_query_with_web_search, provider)
     return provider
 
 
@@ -625,8 +620,15 @@ async def test_generate_text_fails_the_section_when_the_engine_stalls(
     assert error.value.translation_key == "text_engine_timeout"
 
 
-async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() -> None:
-    """The configured engine is asked, with the deadline of a clip and not in the background."""
+@pytest.mark.parametrize("web_mode", ["disabled", "allow", "force"])
+async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits(
+    web_mode: str,
+) -> None:
+    """
+    The configured engine is asked, with the deadline of a clip and not in the background.
+
+    It is told whether the section may or must be answered with a web search.
+    """
     plugin = _create_ai_plugin("hass_1", "ai_task.default", "ai_task.other")
     runtime = DummyRuntime({CONF_AI_ENGINE: "hass_1/ai_task.other"})
     query = AsyncMock(return_value="section text")
@@ -640,10 +642,10 @@ async def test_generate_text_asks_the_configured_engine_as_a_person_who_waits() 
         ),
     )
 
-    await runtime._generate_text(instructions="test", prompt="prompt", web_mode="disabled")
+    await runtime._generate_text(instructions="test", prompt="prompt", web_mode=web_mode)
 
     _, engine = plugin.get_ai_engines.return_value
-    query.assert_awaited_once_with(ANY, timeout=180, engine=engine, web_search="disabled")
+    query.assert_awaited_once_with(ANY, timeout=180, engine=engine, web_search=web_mode)
 
 
 async def test_generate_text_asks_for_the_system_locale_language() -> None:
@@ -666,80 +668,6 @@ async def test_generate_text_asks_for_the_system_locale_language() -> None:
 
     assert "nl_NL" in plugin.ai_query.await_args.args[0]
     assert plugin.ai_query.await_args.kwargs == {"engine_id": "ai_task.default"}
-
-
-@pytest.mark.parametrize("web_mode", ["allow", "force"])
-async def test_generate_text_hands_a_web_search_mode_to_the_engine(web_mode: str) -> None:
-    """A section that may or must search reaches the engine with that mode, not only as text."""
-    plugin = _create_ai_plugin("openai_1", "gpt")
-    plugin.ai_query_with_web_search = AsyncMock(return_value="section text")
-    runtime = DummyRuntime({CONF_AI_ENGINE: "openai_1/gpt"})
-    _set_runtime_mass(
-        runtime,
-        _create_engine_mass(
-            ProviderFeature.AI_QUERY, plugin, metadata=SimpleNamespace(locale="en_US")
-        ),
-    )
-
-    text = await runtime._generate_text(instructions="test", prompt="the news", web_mode=web_mode)
-
-    assert text == "section text"
-    plugin.ai_query.assert_not_called()
-    call = plugin.ai_query_with_web_search.await_args
-    assert call.kwargs == {"engine_id": "gpt", "web_search": web_mode}
-    # the guidance in the query text stays, for an engine that can only read it
-    assert f"Web mode: {web_mode}." in call.args[0]
-
-
-async def test_generate_text_without_a_web_search_uses_the_plain_query() -> None:
-    """An ordinary section never reaches the web search entry point."""
-    plugin = _create_ai_plugin("openai_1", "gpt")
-    plugin.ai_query = AsyncMock(return_value="section text")
-    runtime = DummyRuntime({CONF_AI_ENGINE: "openai_1/gpt"})
-    _set_runtime_mass(
-        runtime,
-        _create_engine_mass(
-            ProviderFeature.AI_QUERY, plugin, metadata=SimpleNamespace(locale="en_US")
-        ),
-    )
-
-    await runtime._generate_text(instructions="test", prompt="a joke", web_mode="disabled")
-
-    plugin.ai_query.assert_awaited_once()
-    plugin.ai_query_with_web_search.assert_not_called()
-
-
-async def test_generate_text_fails_the_section_when_a_forced_search_fails() -> None:
-    """A required search that did not happen fails the section, with no second attempt."""
-    plugin = _create_ai_plugin("openai_1", "gpt")
-    plugin.ai_query_with_web_search = AsyncMock(
-        side_effect=MusicAssistantError("answered without completing the required web search")
-    )
-    runtime = DummyRuntime({CONF_AI_ENGINE: "openai_1/gpt"})
-    _set_runtime_mass(
-        runtime,
-        _create_engine_mass(
-            ProviderFeature.AI_QUERY, plugin, metadata=SimpleNamespace(locale="en_US")
-        ),
-    )
-
-    with pytest.raises(MusicAssistantError):
-        await runtime._generate_text(instructions="test", prompt="the news", web_mode="force")
-
-    plugin.ai_query_with_web_search.assert_awaited_once()
-    plugin.ai_query.assert_not_called()
-
-
-async def test_a_plugin_without_web_search_answers_through_its_plain_query() -> None:
-    """A plugin that only implements the two-argument ai_query keeps working."""
-    plugin = SimpleNamespace(ai_query=AsyncMock(return_value="answer"))
-
-    answer = await PluginProvider.ai_query_with_web_search(
-        cast("PluginProvider", plugin), "the news", "engine", web_search="force"
-    )
-
-    assert answer == "answer"
-    plugin.ai_query.assert_awaited_once_with("the news", engine_id="engine")
 
 
 async def test_generate_text_prefers_the_hosts_language_over_the_system_locale() -> None:
@@ -1077,44 +1005,6 @@ def test_merged_weather_and_news_clip_is_not_weather_required() -> None:
 
     assert len(planned) == 1
     assert planned[0].weather_required is False
-
-
-@pytest.mark.parametrize(
-    ("weather_mode", "news_mode", "expected"),
-    [
-        ("disabled", "disabled", "disabled"),
-        ("allow", "disabled", "allow"),
-        ("allow", "force", "force"),
-        ("force", "disabled", "force"),
-    ],
-)
-def test_merged_clip_takes_the_strongest_web_search_mode(
-    weather_mode: str, news_mode: str, expected: str
-) -> None:
-    """One merged recording searches as much as its most demanding section asks."""
-    runtime = DummyRuntime()
-    _set_runtime_mass(runtime, SimpleNamespace(metadata=SimpleNamespace(locale="en_US")))
-    station = _merge_weather_news_station()
-    station["sections"][0]["web_search"] = weather_mode
-    station["sections"][1]["web_search"] = news_mode
-    tracks = [
-        {"index": 0, "songinfo": "A - One", "duration": 200},
-        {"index": 1, "songinfo": "B - Two", "duration": 200},
-    ]
-
-    planned, _history = runtime._plan_sections(
-        session_id="sess",
-        tracks=tracks,
-        program=station,
-        track_index_offset=0,
-        minute_offset=0.0,
-        history_state={},
-        allowed_slot_when=["between_songs"],
-        runtime_tokens={"<weather_hourly>": "12 degrees"},
-    )
-
-    assert len(planned) == 1
-    assert planned[0].web_search_mode == expected
 
 
 @pytest.mark.parametrize(

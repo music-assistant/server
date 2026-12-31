@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
 import pytest
 from music_assistant_models.errors import (
@@ -16,6 +15,7 @@ from music_assistant_models.errors import (
 )
 
 from music_assistant.helpers.throttle_retry import MAX_RETRY_AFTER
+from music_assistant.models.plugin import PluginProvider
 
 from .common import Clock, create_text_plugin, set_up_controller
 
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from music_assistant.controllers.ai import AIController
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.plugin import WebSearchMode
 
 
 @pytest.fixture
@@ -40,6 +41,7 @@ async def test_the_default_engine_replies(mass_minimal: MusicAssistant) -> None:
 
     assert await controller.query_text_engine("the prompt", timeout=5) == " the reply "
     plugin.ai_query.assert_awaited_once_with("the prompt", engine_id="alpha")
+    plugin.ai_query_with_web_search.assert_not_called()
 
 
 async def test_a_given_engine_replies(mass_minimal: MusicAssistant) -> None:
@@ -55,14 +57,14 @@ async def test_a_given_engine_replies(mass_minimal: MusicAssistant) -> None:
 
 @pytest.mark.parametrize("web_search", ["allow", "force"])
 async def test_a_web_search_goes_to_the_engine(
-    mass_minimal: MusicAssistant, web_search: str
+    mass_minimal: MusicAssistant, web_search: WebSearchMode
 ) -> None:
     """A call that may or must search the web reaches the engine with that mode."""
     plugin = create_text_plugin("alpha")
-    plugin.ai_query_with_web_search = AsyncMock(return_value="the reply")
+    plugin.ai_query_with_web_search.return_value = "the reply"
     controller = await set_up_controller(mass_minimal, plugin)
 
-    reply = await controller.query_text_engine("prompt", timeout=5, web_search=web_search)  # type: ignore[arg-type]
+    reply = await controller.query_text_engine("prompt", timeout=5, web_search=web_search)
 
     assert reply == "the reply"
     plugin.ai_query_with_web_search.assert_awaited_once_with(
@@ -71,16 +73,17 @@ async def test_a_web_search_goes_to_the_engine(
     plugin.ai_query.assert_not_called()
 
 
-async def test_no_web_search_unless_asked(mass_minimal: MusicAssistant) -> None:
-    """A call that does not ask for a web search uses the plain query of the engine."""
+async def test_an_engine_without_web_search_replies_through_its_plain_query() -> None:
+    """A plugin that only implements ai_query also answers a call that asks for a search."""
     plugin = create_text_plugin("alpha")
-    plugin.ai_query_with_web_search = AsyncMock()
-    controller = await set_up_controller(mass_minimal, plugin)
+    plugin.ai_query.return_value = "the reply"
 
-    await controller.query_text_engine("prompt", timeout=5)
+    reply = await PluginProvider.ai_query_with_web_search(
+        plugin, "prompt", engine_id="alpha", web_search="force"
+    )
 
-    plugin.ai_query.assert_awaited_once()
-    plugin.ai_query_with_web_search.assert_not_called()
+    assert reply == "the reply"
+    plugin.ai_query.assert_awaited_once_with("prompt", engine_id="alpha")
 
 
 async def test_no_engine(mass_minimal: MusicAssistant) -> None:

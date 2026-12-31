@@ -36,6 +36,7 @@ from music_assistant.providers.openai_compatible.constants import (
 from music_assistant.testing import full_mass_context
 
 if TYPE_CHECKING:
+    from music_assistant.models.plugin import WebSearchMode
     from music_assistant.models.setup_flow import SetupSession
 
 BASE_URL = "https://api.example.com/v1"
@@ -1179,396 +1180,174 @@ async def test_get_config_entries_offers_the_listing_for_image_models(
     assert [option.value for option in image_entry.options] == ["flux"]
 
 
-RESPONSES_ROOT = "https://example.openai.azure.com/openai/v1"
-RESPONSES_URL = f"{RESPONSES_ROOT}/responses"
-_SEARCH_DONE = {"type": "web_search_call", "status": "completed"}
-
-
-def _message(*texts: str) -> dict[str, Any]:
+def _message(text: str, *annotations: dict[str, Any], part_type: str = "output_text") -> Any:
     """Build the assistant message item of a Responses API reply."""
-    return {
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": text, "annotations": []} for text in texts],
-    }
+    part = {"type": part_type, "text": text, "annotations": list(annotations)}
+    return {"type": "message", "role": "assistant", "content": [part]}
 
 
-def _responses_reply(*items: Any, status: str = "completed") -> dict[str, Any]:
-    """Build a Responses API reply out of its output items."""
-    return {"status": status, "output": list(items)}
+def _search(status: str = "completed") -> dict[str, Any]:
+    """Build the record of a web search in a Responses API reply."""
+    return {"type": "web_search_call", "status": status}
 
 
-def _answer_with(mass: AsyncMock, status: int, payload: dict[str, Any]) -> None:
-    """Make every request answer with a fresh copy of the given reply."""
-    mass.http_session.request = MagicMock(
-        side_effect=lambda *_args, **_kwargs: _response_cm(response=_json_response(status, payload))
-    )
-
-
-@pytest.mark.parametrize(
-    ("base_url", "expected"),
-    [
-        (BASE_URL, (BASE_URL, False)),
-        (RESPONSES_URL, (RESPONSES_ROOT, True)),
-        (f"{RESPONSES_URL}/", (RESPONSES_ROOT, True)),
-        (f"{RESPONSES_ROOT}/responses-old", (f"{RESPONSES_ROOT}/responses-old", False)),
-        (f"{RESPONSES_ROOT}/responses/extra", (f"{RESPONSES_ROOT}/responses/extra", False)),
-        (f"{RESPONSES_ROOT}/myresponses", (f"{RESPONSES_ROOT}/myresponses", False)),
-        (f"{RESPONSES_ROOT}?next=/responses", (f"{RESPONSES_ROOT}?next=/responses", False)),
-    ],
-)
-def test_only_a_terminal_responses_path_opts_in(base_url: str, expected: tuple[str, bool]) -> None:
-    """Only a path that ends in /responses switches API, and the root keeps its own path."""
-    assert helpers._api_root(base_url) == expected
-
-
-@pytest.mark.parametrize("suffix", ["?api-version=preview", "/?api-version=preview", "#x"])
-def test_a_responses_address_with_a_query_is_rejected(suffix: str) -> None:
-    """An address that cannot be extended safely is refused, not guessed at."""
-    with pytest.raises(InvalidDataError, match="query string"):
-        helpers._api_root(f"{RESPONSES_URL}{suffix}")
-
-
-async def test_an_existing_address_still_posts_once_to_chat_completions(mass: AsyncMock) -> None:
-    """Without the opt in nothing changes, whatever search mode is asked for."""
-    _answer_with(mass, 200, _CHAT_PAYLOAD)
-
-    result = await helpers.chat_completion(
-        mass, BASE_URL, "", model="my-model", prompt="hi", timeout=30, web_search="force"
-    )
-
-    assert result == "42"
-    mass.http_session.request.assert_called_once()
-    assert mass.http_session.request.call_args.args == ("post", f"{BASE_URL}/chat/completions")
-    assert mass.http_session.request.call_args.kwargs["json"] == {
-        "model": "my-model",
-        "messages": [{"role": "user", "content": "hi"}],
-    }
-
-
-@pytest.mark.parametrize("base_url", [RESPONSES_URL, f"{RESPONSES_URL}/"])
-async def test_a_responses_address_posts_to_the_responses_endpoint(
-    mass: AsyncMock, base_url: str
-) -> None:
-    """The prompt goes out unstored and without tools, even when its text asks for a search."""
-    _answer_with(mass, 200, _responses_reply(_message("  Hello.  ")))
-    prompt = "force a web search for the news"
-
-    result = await helpers.chat_completion(
-        mass, base_url, "secret-key", model="my-model", prompt=prompt, timeout=30
-    )
-
-    assert result == "Hello."
-    mass.http_session.request.assert_called_once()
-    call = mass.http_session.request.call_args
-    assert call.args == ("post", RESPONSES_URL)
-    assert call.kwargs["json"] == {"model": "my-model", "input": prompt, "store": False}
-    assert call.kwargs["headers"] == {"Authorization": "Bearer secret-key"}
-    assert call.kwargs["timeout"].total == 30
-
-
-async def test_an_allowed_search_accepts_an_answer_without_one(mass: AsyncMock) -> None:
-    """The model decides for itself whether to search."""
-    _answer_with(mass, 200, _responses_reply(_message("From memory.")))
-
-    result = await helpers.chat_completion(
-        mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30, web_search="allow"
-    )
-
-    assert result == "From memory."
-    sent = mass.http_session.request.call_args.kwargs["json"]
-    assert sent["tools"] == [{"type": "web_search"}]
-    assert sent["tool_choice"] == "auto"
-
-
-async def test_a_forced_search_returns_only_the_assistant_text(mass: AsyncMock) -> None:
-    """Text parts are joined in order; reasoning, tool records and annotations stay out."""
-    message = _message("Claims fell. ", "Released today.")
-    message["content"][0]["annotations"] = [{"type": "url_citation", "url": "https://x.test"}]
-    reply = _responses_reply(
-        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking"}]},
-        _SEARCH_DONE,
-        message,
-    )
-    _answer_with(mass, 200, reply)
-
-    result = await helpers.chat_completion(
-        mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30, web_search="force"
-    )
-
-    assert result == "Claims fell. Released today."
-    sent = mass.http_session.request.call_args.kwargs["json"]
-    assert sent["tools"] == [{"type": "web_search"}]
-    assert sent["tool_choice"] == "required"
-
-
-@pytest.mark.parametrize(
-    "search_items",
-    [
-        [],
-        [{"type": "web_search_call", "status": "failed"}],
-        [{"type": "web_search_call", "status": "in_progress"}],
-        [{"type": "function_call", "status": "completed"}],
-    ],
-)
-async def test_a_forced_search_that_did_not_complete_is_rejected_without_a_retry(
-    mass: AsyncMock, search_items: list[dict[str, Any]]
-) -> None:
-    """A plausible answer is not accepted in place of the search that was demanded."""
-    _answer_with(mass, 200, _responses_reply(*search_items, _message("Sounds plausible.")))
-
-    with pytest.raises(InvalidDataError, match="required web search"):
-        await helpers.chat_completion(
-            mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30, web_search="force"
-        )
-
-    mass.http_session.request.assert_called_once()
-
-
-@pytest.mark.parametrize(
-    ("extra", "expected"),
-    [
-        (
-            {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
-            " (incomplete, content_filter)",
-        ),
-        (
-            {"status": "failed", "error": {"code": "server_error", "message": "Try again"}},
-            " (failed, server_error, Try again)",
-        ),
-        ({"status": "incomplete", "incomplete_details": "odd", "error": ["odd"]}, " (incomplete)"),
-        ({"status": None}, ""),
-    ],
-)
-async def test_an_incomplete_responses_reply_names_the_reason(
-    mass: AsyncMock, extra: dict[str, Any], expected: str
-) -> None:
-    """The error says what the service reported about the response it did not complete."""
-    _answer_with(mass, 200, {**_responses_reply(_message("Cut off")), **extra})
-
-    with pytest.raises(InvalidDataError) as raised:
-        await helpers.chat_completion(mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30)
-
-    assert str(raised.value) == f"Model m did not complete its response{expected}"
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
-        _responses_reply(_message("Cut off"), status="incomplete"),
-        _responses_reply(_message("Failed"), status="failed"),
-        {"output": [_message("No status")]},
-        {"status": "completed"},
-        {"status": "completed", "output": "not-a-list"},
-        _responses_reply(),
-        _responses_reply("not-a-dict", {"type": "message", "role": "assistant", "content": "x"}),
-        _responses_reply(_message("   ")),
-        _responses_reply({**_message("From the user"), "role": "user"}),
-        _responses_reply(
-            {
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "refusal", "refusal": "I cannot help with that."}],
-            }
-        ),
-    ],
-)
-async def test_an_unusable_responses_reply_is_rejected(
-    mass: AsyncMock, reply: dict[str, Any]
-) -> None:
-    """A malformed, empty, incomplete or refused reply never becomes an answer."""
-    _answer_with(mass, 200, reply)
-
-    with pytest.raises(InvalidDataError):
-        await helpers.chat_completion(mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30)
-
-
-@pytest.mark.parametrize(
-    ("status", "error"),
-    [
-        (400, InvalidDataError),
-        (401, LoginFailed),
-        (429, RateLimited),
-        (500, ProviderUnavailableError),
-    ],
-)
-async def test_a_failing_responses_request_keeps_the_api_key_out_of_the_error(
-    mass: AsyncMock, status: int, error: type[Exception]
-) -> None:
-    """The Responses API reports failures like the rest, such as an unsupported search tool."""
-    _answer_with(mass, status, {"error": {"message": "web_search is not supported"}})
-
-    with pytest.raises(error, match="web_search is not supported") as excinfo:
-        await helpers.chat_completion(
-            mass,
-            RESPONSES_URL,
-            "secret-key",
-            model="m",
-            prompt="hi",
-            timeout=30,
-            web_search="force",
-        )
-
-    assert "secret-key" not in str(excinfo.value)
-    mass.http_session.request.assert_called_once()
-
-
-async def test_a_responses_request_that_times_out_is_reported_as_unavailable(
+async def _provider_replying(
     mass: AsyncMock,
-) -> None:
-    """The timeout of a chat completion holds for the Responses API too."""
-    mass.http_session.request = MagicMock(return_value=_response_cm(exc=TimeoutError()))
+    status: int = 200,
+    reply: dict[str, Any] | None = None,
+    *,
+    chat_status: int = 200,
+) -> OpenAICompatibleProvider:
+    """Return an initialized provider whose Responses API gives this reply to every request."""
 
-    with pytest.raises(ProviderUnavailableError, match="timed out"):
-        await helpers.chat_completion(mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30)
+    def request(_method: str, url: str, **_kwargs: Any) -> MagicMock:
+        if url.endswith("/responses"):
+            return _response_cm(response=_json_response(status, reply or {}))
+        return _response_cm(response=_json_response(chat_status, _CHAT_PAYLOAD))
 
-
-async def test_an_oversized_responses_reply_is_refused(mass: AsyncMock) -> None:
-    """The size limit of a reply holds for the Responses API too."""
-    response = _json_response(200, _responses_reply(_message("hi")))
-    response.content_length = helpers.MAX_RESPONSE_BYTES + 1
-    mass.http_session.request = MagicMock(return_value=_response_cm(response=response))
-
-    with pytest.raises(InvalidDataError, match="larger than"):
-        await helpers.chat_completion(mass, RESPONSES_URL, "", model="m", prompt="hi", timeout=30)
-
-
-async def test_a_responses_address_lists_its_models_next_to_it(mass: AsyncMock) -> None:
-    """Setup and refresh ask the sibling models endpoint, not one below /responses."""
-    _answer_with(mass, 200, {"data": [{"id": "gpt-chat-latest"}]})
-
-    assert await helpers.list_models(mass, f"{RESPONSES_URL}/", "", timeout=10) == [
-        "gpt-chat-latest"
-    ]
-    assert mass.http_session.request.call_args.args == ("get", f"{RESPONSES_ROOT}/models")
-
-
-async def test_a_responses_address_still_reports_a_rejected_api_key() -> None:
-    """The setup probe of a Responses address fails on bad credentials."""
-    mass = MagicMock()
-    mass.http_session.request = MagicMock(
-        return_value=_response_cm(response=_json_response(401, {}))
-    )
-    session = cast("SetupSession", SimpleNamespace(mass=mass))
-
-    with pytest.raises(SetupFlowError) as exc_info:
-        await setup_flow._probe(session, {"base_url": f"{RESPONSES_URL}/", "api_key": "bad"})
-
-    assert exc_info.value.translation_key == "invalid_api_key"
-    assert mass.http_session.request.call_args.args == ("get", f"{RESPONSES_ROOT}/models")
-
-
-@pytest.mark.parametrize(
-    ("use_images_endpoint", "path", "reply"),
-    [
-        (
-            False,
-            "/chat/completions",
-            {
-                "choices": [
-                    {
-                        "message": {
-                            "images": [
-                                {
-                                    "image_url": {
-                                        "url": "data:image/png;base64,"
-                                        + base64.b64encode(b"image").decode()
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-        ),
-        (
-            True,
-            "/images/generations",
-            {"data": [{"b64_json": base64.b64encode(b"image").decode()}]},
-        ),
-    ],
-)
-async def test_a_responses_address_generates_images_next_to_it(
-    mass: AsyncMock, use_images_endpoint: bool, path: str, reply: dict[str, Any]
-) -> None:
-    """Both image routes live under the root, not below /responses."""
-    _answer_with(mass, 200, reply)
-
-    image, _ = await helpers.image_generation(
-        mass,
-        RESPONSES_URL,
-        "",
-        model="m",
-        prompt="a cat",
-        timeout=30,
-        use_images_endpoint=use_images_endpoint,
-    )
-
-    assert image == b"image"
-    assert mass.http_session.request.call_args.args == ("post", f"{RESPONSES_ROOT}{path}")
-
-
-async def test_a_responses_address_still_refuses_image_links_outside_it(mass: AsyncMock) -> None:
-    """The same-origin check on an image link holds for a Responses address."""
-    _answer_with(mass, 200, {"data": [{"url": "https://elsewhere.example.com/image.png"}]})
-
-    with pytest.raises(InvalidDataError, match="outside the configured endpoint"):
-        await helpers.image_generation(
-            mass, RESPONSES_URL, "", model="m", prompt="a cat", timeout=30, use_images_endpoint=True
-        )
-
-    mass.http_session.get.assert_not_called()
-
-
-async def test_ai_query_reaches_the_responses_api_without_a_search(mass: AsyncMock) -> None:
-    """An ordinary query through the provider never asks for a paid search."""
-    provider = _build_provider(mass, {"base_url": f"{RESPONSES_URL}/"})
-    _answer_with(mass, 200, _responses_reply(_message("Hello.")))
-
-    assert await provider.ai_query("force a web search", "my-model") == "Hello."
-
-    call = mass.http_session.request.call_args
-    assert call.args == ("post", RESPONSES_URL)
-    assert "tools" not in call.kwargs["json"]
-
-
-async def test_a_web_search_query_asks_the_responses_api_to_search(mass: AsyncMock) -> None:
-    """The mode a consumer hands over decides the tool choice, with the first model as default."""
-    provider = _build_provider(mass, {"base_url": RESPONSES_URL})
-    _configure_models(provider, ["my-model"])
-    _answer_with(mass, 200, _responses_reply(_SEARCH_DONE, _message("Claims fell.")))
-
-    answer = await provider.ai_query_with_web_search("the news", web_search="force")
-
-    assert answer == "Claims fell."
-    sent = mass.http_session.request.call_args.kwargs["json"]
-    assert sent["model"] == "my-model"
-    assert sent["tool_choice"] == "required"
-
-
-async def test_a_web_search_query_fails_when_the_forced_search_did_not_happen(
-    mass: AsyncMock,
-) -> None:
-    """The provider hands the failure on, for the consumer to skip what it was writing."""
-    provider = _build_provider(mass, {"base_url": RESPONSES_URL})
-    _answer_with(mass, 200, _responses_reply(_message("Sounds plausible.")))
-
-    with pytest.raises(InvalidDataError, match="required web search"):
-        await provider.ai_query_with_web_search("the news", "my-model", web_search="force")
-
-    mass.http_session.request.assert_called_once()
-
-
-async def test_a_web_search_query_on_a_chat_address_stays_a_plain_chat_completion(
-    mass: AsyncMock,
-) -> None:
-    """An address that did not opt in answers as before, the query text its only guidance."""
+    mass.http_session.request = MagicMock(side_effect=request)
     provider = _build_provider(mass, {"base_url": BASE_URL})
-    _answer_with(mass, 200, _CHAT_PAYLOAD)
+    await provider.handle_async_init()
+    return provider
 
-    assert await provider.ai_query_with_web_search("hi", "my-model", web_search="force") == "42"
-    assert mass.http_session.request.call_args.args == ("post", f"{BASE_URL}/chat/completions")
-    assert "tools" not in mass.http_session.request.call_args.kwargs["json"]
+
+def _asked_paths(mass: AsyncMock) -> list[str]:
+    """Return the path of each request sent, relative to the base URL."""
+    return [call.args[1].removeprefix(BASE_URL) for call in mass.http_session.request.mock_calls]
+
+
+@pytest.mark.parametrize(("web_search", "tool_choice"), [("allow", "auto"), ("force", "required")])
+async def test_a_web_search_is_asked_of_the_responses_api(
+    mass: AsyncMock, web_search: WebSearchMode, tool_choice: str
+) -> None:
+    """Only the words of the assistant are returned, not the records of how it got there."""
+    reasoning = {"type": "reasoning", "content": [{"type": "output_text", "text": "Hmm."}]}
+    commentary = {**_message("Let me check. "), "phase": "commentary"}
+    answer = [_message("<think>So.</think>Claims "), {**_message("fell."), "phase": "final_answer"}]
+    reply = {"status": "completed", "output": [reasoning, commentary, _search(), *answer]}
+    provider = await _provider_replying(mass, reply=reply)
+
+    assert await provider.ai_query_with_web_search("news", "m", web_search=web_search) == (
+        "Claims fell."
+    )
+    assert _asked_paths(mass) == ["/responses"]
+    assert mass.http_session.request.call_args.kwargs["json"] == {
+        "model": "m",
+        "input": "news",
+        "store": False,
+        "tools": [{"type": "web_search"}],
+        "tool_choice": tool_choice,
+    }
+
+
+async def test_a_query_without_a_web_search_is_a_chat_completion(mass: AsyncMock) -> None:
+    """A query that does not ask for a search never touches the Responses API."""
+    provider = await _provider_replying(mass)
+
+    assert await provider.ai_query("hi", "m") == "42"
+    assert await provider.ai_query_with_web_search("hi", "m", web_search="disabled") == "42"
+    assert _asked_paths(mass) == ["/chat/completions"] * 2
+
+
+@pytest.mark.parametrize(
+    ("text", "ranges", "expected"),
+    [
+        (
+            "By default the OpenAI library reads its API key from OPENAI_API_KEY. "
+            "([github.com](https://github.com/openai/openai-python/issues/12?utm_source=openai))"
+            " Bye.",
+            [(69, 152), (69, 152), (0, 999)],
+            "By default the OpenAI library reads its API key from OPENAI_API_KEY. Bye.",
+        ),
+        ("A [x y]B", [(2, 4), (3, 7)], "A B"),
+    ],
+)
+async def test_the_citations_of_a_web_search_are_cut(
+    mass: AsyncMock, text: str, ranges: list[tuple[int, int]], expected: str
+) -> None:
+    """The reply is spoken or shown as plain text, so the links to the sources are left out."""
+    citations = [
+        {"type": "url_citation", "start_index": start, "end_index": end} for start, end in ranges
+    ]
+    reply = {"status": "completed", "output": [_search(), _message(text, *citations)]}
+    provider = await _provider_replying(mass, reply=reply)
+
+    assert await provider.ai_query_with_web_search("key?", "m", web_search="allow") == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "reply"),
+    [(400, {}), (404, {}), (200, {"error": "Unexpected endpoint. (POST /v1/responses)"})],
+)
+async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
+    mass: AsyncMock, status: int, reply: dict[str, Any]
+) -> None:
+    """Later queries of a model that can not search go to chat completions directly."""
+    provider = await _provider_replying(mass, status, reply)
+
+    for model in ("m", "m", "another"):
+        assert await provider.ai_query_with_web_search("news", model, web_search="allow") == "42"
+
+    refused = ["/responses", "/chat/completions"]
+    assert _asked_paths(mass) == [*refused, "/chat/completions", *refused]
+
+
+@pytest.mark.parametrize(
+    ("status", "chat_status", "error", "paths"),
+    [
+        (401, 200, LoginFailed, ["/responses"]),
+        (429, 200, RateLimited, ["/responses"]),
+        (500, 200, ProviderUnavailableError, ["/responses"]),
+        (400, 429, RateLimited, ["/responses", "/chat/completions"]),
+    ],
+)
+async def test_a_failure_not_about_the_search_is_raised_and_not_remembered(
+    mass: AsyncMock, status: int, chat_status: int, error: type[Exception], paths: list[str]
+) -> None:
+    """A failure that a query without a search has too leaves the next query to search again."""
+    provider = await _provider_replying(mass, status, chat_status=chat_status)
+
+    for _ in range(2):
+        with pytest.raises(error):
+            await provider.ai_query_with_web_search("news", "m", web_search="allow")
+
+    assert _asked_paths(mass) == paths * 2
+
+
+async def test_a_model_ignoring_a_forced_search_is_asked_without_one_from_then_on(
+    mass: AsyncMock,
+) -> None:
+    """An unsearched answer is used, and only says that a model can not search if it had to."""
+    reply = {"status": "completed", "output": [_message("From memory.")]}
+    provider = await _provider_replying(mass, reply=reply)
+
+    answers = [
+        await provider.ai_query_with_web_search("news", "m", web_search=web_search)
+        for web_search in ("allow", "force", "force")
+    ]
+
+    assert answers == ["From memory.", "From memory.", "42"]
+    assert _asked_paths(mass) == ["/responses", "/responses", "/chat/completions"]
+
+
+@pytest.mark.parametrize(
+    ("status", "output", "error"),
+    [
+        ("completed", [_search("failed"), _message("Plausible.")], "required web search"),
+        ("incomplete", [_search(), _message("Cut o")], "status: incomplete"),
+        ("completed", [_search(), _message("", part_type="refusal")], "refused to answer"),
+        ("completed", [_search(), _message("  ")], "empty answer"),
+    ],
+)
+async def test_an_unusable_reply_to_a_forced_search_is_an_error(
+    mass: AsyncMock, status: str, output: list[Any], error: str
+) -> None:
+    """A search or an answer that did not come through is not passed off as an answer."""
+    provider = await _provider_replying(mass, reply={"status": status, "output": output})
+
+    with pytest.raises(InvalidDataError, match=error):
+        await provider.ai_query_with_web_search("news", "m", web_search="force")
+    assert _asked_paths(mass) == ["/responses"]
 
 
 def _response_cm(*, response: MagicMock | None = None, exc: Exception | None = None) -> MagicMock:

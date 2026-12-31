@@ -23,7 +23,7 @@ from .constants import (
     IMAGE_REQUEST_TIMEOUT,
     MODELS_REQUEST_TIMEOUT,
 )
-from .helpers import chat_completion, image_generation, list_models
+from .helpers import chat_completion, image_generation, list_models, web_search_completion
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
@@ -95,6 +95,9 @@ class OpenAICompatibleProvider(PluginProvider):
     # image models that turned out to refuse being asked for an inline image, so later
     # requests ask them plainly
     _no_format_models: set[str]
+    # text models that turned out to be unable to search the web, so later requests ask
+    # them without a search
+    _no_search_models: set[str]
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
@@ -103,6 +106,7 @@ class OpenAICompatibleProvider(PluginProvider):
             raise SetupFailedError(msg)
         self._images_endpoint_models = set()
         self._no_format_models = set()
+        self._no_search_models = set()
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the (options) config entries to configure this provider instance."""
@@ -143,14 +147,24 @@ class OpenAICompatibleProvider(PluginProvider):
         if model is None:
             msg = "No model is selected for this provider"
             raise UnsupportedFeaturedException(msg)
-        return await chat_completion(
+        if web_search == "disabled":
+            return await chat_completion(
+                self.mass,
+                self._base_url,
+                self._api_key,
+                model=model,
+                prompt=query,
+                timeout=CHAT_REQUEST_TIMEOUT,
+            )
+        return await web_search_completion(
             self.mass,
             self._base_url,
             self._api_key,
             model=model,
             prompt=query,
             timeout=CHAT_REQUEST_TIMEOUT,
-            web_search=web_search,
+            force=web_search == "force",
+            no_search_models=self._no_search_models,
         )
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:

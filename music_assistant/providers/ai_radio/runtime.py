@@ -935,9 +935,7 @@ class AIRadioRuntimeMixin:
             query,
             timeout=AI_QUERY_TIMEOUT_SECONDS,
             engine=engine,
-            web_search=cast("WebSearchMode", web_mode)
-            if web_mode in ("allow", "force")
-            else "disabled",
+            web_search=cast("WebSearchMode", web_mode),
         )
         if not response or not str(response).strip():
             raise MusicAssistantError(
