@@ -1692,6 +1692,13 @@ class TestCanGroupWith:
 
         assert state.can_group_with == set()
 
+    @pytest.mark.parametrize("locked", [True, False])
+    def test_state_tells_whether_grouping_is_locked(self, locked: bool) -> None:
+        """Clients can tell a player that no group can take from any other player."""
+        state = _derive(grouping_locked=locked)
+
+        assert state.to_dict()["grouping_locked"] is locked
+
     def test_linked_protocols_add_their_candidates(self) -> None:
         """What an audio protocol of the player can group with, the player can group with."""
         state = _derive(
