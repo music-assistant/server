@@ -72,7 +72,6 @@ def resident_buffer(*, duration_available: float = 45.0, eof: bool = True) -> Au
     audio_buffer.cancelled = False
     audio_buffer.eof = eof
     audio_buffer.max_size_seconds = 300
-    audio_buffer.retain_seconds = 60
     audio_buffer.is_valid.return_value = True
     audio_buffer.duration_available = duration_available
     audio_buffer.ready = asyncio.Event()

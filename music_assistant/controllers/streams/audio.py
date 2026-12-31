@@ -158,7 +158,6 @@ from music_assistant.controllers.streams.constants import (
     NEXT_ITEM_LEAD_SECONDS,
     NORMALIZATION_LIMITER_CEILING_DB,
     OUTCOME_ONLY_NORMALIZATION_MODES,
-    READ_AHEAD_MARGIN,
     STREAM_HEAD_START,
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
@@ -809,7 +808,8 @@ class ReadAhead:
 
     The stream reports nothing to its provider until its reader calls ``start_playback``, as
     the first audio goes out to the player. A stream that ends before that leaves its item as
-    if it never streamed.
+    if it never streamed. Until then the stream reads no further than its buffer keeps the
+    audio it starts at.
     """
 
     def __init__(
@@ -825,12 +825,12 @@ class ReadAhead:
         self._audio = audio
         self._streamdetails = streamdetails
         self._from_item_start = from_item_start
-        self.playing = False
+        self.playing = asyncio.Event()
         self.start_reported = False
 
     def start_playback(self) -> None:
         """Report the start of the playback, as the first audio of the stream goes out."""
-        self.playing = True
+        self.playing.set()
         self.start_reported = self._audio._notify_provider_stream_started(
             self._streamdetails, self._from_item_start
         )
@@ -936,9 +936,6 @@ class _IncomingFadePrefetcher:
         # also what is left of the stream.
         seek_position = int(streamdetails.seek_position)
         overlap = min(overlap, (streamdetails.duration - seek_position) / 2)
-        # the fade needs the start of the track to be in its buffer still, and the rest of
-        # the overlap can arrive while the fade plays
-        overlap = min(overlap, audio_buffer.retain_seconds - READ_AHEAD_MARGIN)
         if overlap <= 0:
             return
         self._target = int(self._pcm_format.pcm_sample_size * overlap)
@@ -2828,6 +2825,7 @@ class StreamsAudio:
                 start_on_lead_in=not streamdetails.fade_in and playback_speed == 1.0,
                 # a gain stage has given its gain ahead of the filters
                 filter_gain=(gain_correct or 0.0) if gain_stage is None else 0.0,
+                playing=read_ahead.playing if read_ahead else None,
             )
 
             first_chunk_received = False
@@ -2921,7 +2919,7 @@ class StreamsAudio:
                     seconds_streamed,
                 )
                 # a stream read ahead of a playback that never started was never heard
-                if read_ahead is None or read_ahead.playing:
+                if read_ahead is None or read_ahead.playing.is_set():
                     streamdetails.seconds_streamed = seconds_streamed
                     if finished:
                         self._new_playback_pending[id(streamdetails)] = streamdetails

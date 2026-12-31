@@ -772,7 +772,7 @@ async def test_the_tracks_of_an_album_play_as_one_in_a_queue_that_crossfades(
     ]
 
 
-@pytest.mark.parametrize(("next_track", "reads"), [("in a full buffer", 2), ("not seekable", 1)])
+@pytest.mark.parametrize("next_track", ["in a full buffer", "not seekable"])
 async def test_a_track_of_an_album_starts_on_the_end_before_it_whatever_its_buffer_keeps(
     mass: MusicAssistant,
     wide_player: PlayerProtocol,
@@ -781,13 +781,12 @@ async def test_a_track_of_an_album_starts_on_the_end_before_it_whatever_its_buff
     stream_log: list[tuple[str, str]],
     monkeypatch: pytest.MonkeyPatch,
     next_track: str,
-    reads: int,
 ) -> None:
     """
     The read ahead for a fade that does not play leaves the start of the track in its buffer.
 
     A full buffer of a minute keeps the 12 seconds behind its reader, and one that is not
-    seekable keeps nothing, so that one is not read ahead.
+    seekable hands out each second once.
     """
     _play_in(mass, 6, "all_speakers")
     _crossfade(mass, 3)
@@ -827,7 +826,7 @@ async def test_a_track_of_an_album_starts_on_the_end_before_it_whatever_its_buff
             if queue_item is items[0]:
                 # the buffer is full, and the read ahead has long had its seconds
                 await _until(lambda: next_buffer.filled_up.is_set())
-                await _until(lambda: next_buffer._read_position >= 8)
+                await _until(lambda: next_buffer._read_position >= 11)
 
         monkeypatch.setattr(audio, "get_queue_item_stream", _at_the_pace_of_a_player)
 
@@ -841,7 +840,7 @@ async def test_a_track_of_an_album_starts_on_the_end_before_it_whatever_its_buff
     )
     assert _opened_files(built_args) == ["0.flac", "1.flac"]
     assert [stream_log.count((event, "1.flac")) for event in ("read", "started", "streamed")] == [
-        reads,
+        2,
         1,
         1,
     ]

@@ -766,7 +766,7 @@ Smart crossfade uses the analysis (`StreamsController.smart_fades_use_analysis`)
 
 The minimal buffer holds 60 seconds, of which it keeps 12 behind the playback position. A source that is ahead of the player fills it, so once such a source has delivered the whole track there are 36 to 48 seconds left to play: a tail of 45 seconds does not fit, while one of 25 seconds leaves the player at least 11 seconds of the track before it. With a source that is not that far ahead, or audio that takes more memory than the buffer has for 60 seconds of it, the tail is what is left to hold back, as with any buffer size. The planner does work with a shorter tail, but finds fewer and shorter blends in it, so it is left out there and smart crossfade only follows the ending.
 
-A flow stream reads the next track ahead while it holds the tail back, so that it has the start of it in hand when the fade begins. It stops 4 seconds (`READ_AHEAD_MARGIN`) short of the played audio that the buffer of that track keeps (`AudioBuffer.retain_seconds`), which is 8 seconds into the track with the minimal buffer. The fade needs the start of the track to be in its buffer still, and the rest of the overlap arrives while the fade plays. A buffer that is not seekable keeps nothing, so its track is not read ahead.
+A flow stream reads the next track ahead while it holds the tail back, so that it has the start of it in hand when the fade begins. The fade needs that start to be in the buffer of the track still. So the read ahead waits once it has read as much as the buffer keeps behind the playback position, which is 12 seconds with the minimal buffer and nothing with a buffer that is not seekable, until the track plays. The rest of the overlap then comes from the buffer.
 
 An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless and gets its next item ahead of time, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`, so that a flow stream blends its items from its start. That leaves the playback method alone: a player that does not mix item boundaries plays such an item whole, without the overlap.
 
@@ -1122,8 +1122,7 @@ to 192 kHz.
   started on nothing. It is read again from its buffer when it would have started on the
   end that is held for it and its buffer still holds its start. Else the read that is open
   plays on and the track starts on nothing, as reading it again would open its source a
-  second time. A buffer that is not seekable hands out each second once, so its track is not
-  read ahead.
+  second time.
 - Starting on nothing is right for the first item of a stream, an item that fades in (over
   the item before it, or after a resume), an item that plays again from its start after a mix
   that failed, an item behind one that was not placed or that has another PCM format, and a

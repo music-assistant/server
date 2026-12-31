@@ -1299,7 +1299,7 @@ async def test_seekable_buffer_backpressure() -> None:
     """SEEKABLE mode waits on put when full until playback moves past the retained audio."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
     max_size = buf.max_size_seconds
-    retain = buf.retain_seconds
+    retain = buf._retain_seconds
 
     buf.fill(_make_source(max_size + 5), source_name="test")
     async with asyncio.timeout(5):
@@ -1318,6 +1318,38 @@ async def test_seekable_buffer_backpressure() -> None:
         async with buf._data_available:
             await buf._data_available.wait_for(lambda: buf._discarded_chunks == 1)
     assert buf.seconds_available == max_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "read_before_it_plays"), [(BufferMode.SEEKABLE, 12), (BufferMode.ROLLING, 0)]
+)
+async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer(
+    mode: BufferMode, read_before_it_plays: int
+) -> None:
+    """A read ahead of a full buffer waits where it would lose its start, until it plays."""
+    buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL, mode=mode)
+    length = buf.max_size_seconds + 30
+    buf.fill(_make_source(length), source_name="test")
+    playing = asyncio.Event()
+    received: list[bytes] = []
+
+    async def _read_ahead() -> None:
+        async for chunk in buf.get_raw_stream(playing=playing):
+            received.append(chunk)
+
+    async with asyncio.timeout(5):
+        await buf.filled_up.wait()
+        reading = asyncio.create_task(_read_ahead())
+        while len(received) < read_before_it_plays:
+            await asyncio.sleep(0)
+    await asyncio.sleep(0.05)
+    assert len(received) == read_before_it_plays
+    assert buf.is_valid(0)
+
+    playing.set()
+    await asyncio.wait_for(reading, 5)
+    assert received == [_make_chunk(number) for number in range(length)]
 
 
 @pytest.mark.asyncio
@@ -1350,7 +1382,7 @@ async def test_seekable_buffer_keeps_played_audio_for_a_skip_back() -> None:
     """A full window keeps the retained seconds behind playback and fills the rest ahead."""
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.BALANCED)
     max_size = buf.max_size_seconds
-    assert buf.retain_seconds == PLAYED_AUDIO_RETENTION
+    assert buf._retain_seconds == PLAYED_AUDIO_RETENTION
 
     buf.fill(_make_source(max_size * 3), source_name="test")
     position = max_size
@@ -1420,7 +1452,7 @@ async def test_seekable_retention_stays_within_the_window(
     buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=preset)
     buf.max_size_seconds = max_size
     buf.playback_position = lambda b: max(0, b._read_position - lag)
-    assert 0 <= buf.retain_seconds < max_size
+    assert 0 <= buf._retain_seconds < max_size
 
     buf.fill(_tiny_source(), source_name="test")
     chunk_number = 0

@@ -160,7 +160,6 @@ def _buffer(duration_available: float, ready: bool, eof: bool = False) -> AudioB
     audio_buffer.has_error = False
     audio_buffer.is_valid.return_value = True
     audio_buffer.duration_available = duration_available
-    audio_buffer.retain_seconds = 60
     audio_buffer.eof = eof
     audio_buffer.ready = asyncio.Event()
     if ready:

@@ -404,10 +404,6 @@ SEEK_WAIT_THRESHOLD: Final[int] = 20
 # back is served without refetching.
 PLAYED_AUDIO_RETENTION: Final[int] = 60
 
-# Seconds a track that is read ahead for a fade stays short of the played audio its buffer
-# keeps: the filters of that read take some audio before they give any.
-READ_AHEAD_MARGIN: Final[int] = 4
-
 # Seconds a player that closed a stream it plays gets to ask for it again, before its
 # queue restarts where it plays now.
 LOST_STREAM_GRACE: Final[int] = 15

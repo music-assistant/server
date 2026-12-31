@@ -433,14 +433,6 @@ class AudioBuffer:
         return self._discarded_chunks - len(self._last_handed_out)
 
     @property
-    def retain_seconds(self) -> int:
-        """Return how many seconds of played audio a full window keeps for a skip back."""
-        if self.mode == BufferMode.ROLLING:
-            return 0
-        # a fraction of the window, so most of it stays available for audio ahead
-        return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
-
-    @property
     def source_name(self) -> str:
         """Return the name of the source that fills this buffer, for log lines."""
         return self._source_name
@@ -538,6 +530,7 @@ class AudioBuffer:
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
         lead_in_frames: int = 0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get raw (unprocessed) PCM audio from the buffer.
@@ -548,6 +541,8 @@ class AudioBuffer:
             stage's output format.
         :param lead_in_frames: Start this many frames ahead of the position, with silence
             for the frames the buffer does not hold.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
@@ -568,9 +563,12 @@ class AudioBuffer:
         self.reader_start = (
             chunk_number if self.mode == BufferMode.SEEKABLE else self._discarded_chunks
         )
+        read_ahead_end = chunk_number + self._retain_seconds
         try:
             while True:
                 try:
+                    if playing is not None and chunk_number >= read_ahead_end:
+                        await playing.wait()
                     self._last_access_time = time.time()
                     chunk = await self._get(chunk_number=chunk_number)
                     if gain_stage is not None:
@@ -641,6 +639,7 @@ class AudioBuffer:
         lead_in: FilterLeadIn | None = None,
         start_on_lead_in: bool = True,
         filter_gain: float = 0.0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -662,6 +661,8 @@ class AudioBuffer:
             the number of frames.
         :param filter_gain: The gain in dB the filters give the audio of the read. The end
             of the read before it, which they start on, keeps the gain it played at.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
@@ -686,6 +687,7 @@ class AudioBuffer:
             exact_seek=exact_seek,
             gain_stage=gain_stage,
             lead_in_frames=own_frames,
+            playing=playing,
         )
         if lead_in is not None:
             stream = lead_in.keep_end(
@@ -1213,6 +1215,14 @@ class AudioBuffer:
             raise AudioError(msg)
         return self._chunks[buffer_index]
 
+    @property
+    def _retain_seconds(self) -> int:
+        """Return how many seconds of played audio a full window keeps for a skip back."""
+        if self.mode == BufferMode.ROLLING:
+            return 0
+        # a fraction of the window, so most of it stays available for audio ahead
+        return min(PLAYED_AUDIO_RETENTION, self.max_size_seconds // 5)
+
     async def _wait_for_space(self) -> None:
         """
         Wait until buffer has space. Must be called while holding _lock.
@@ -1236,10 +1246,10 @@ class AudioBuffer:
         keep_from = read
         if self.playback_position and (position := self.playback_position(self)) is not None:
             keep_from = min(read, int(position))
-        min_ahead = max(self.retain_seconds, self.max_size_seconds - 2 * self.retain_seconds, 1)
+        min_ahead = max(self._retain_seconds, self.max_size_seconds - 2 * self._retain_seconds, 1)
         # the second term keeps room ahead of the reader however far it runs ahead of
         # playback, so a reader waiting on the producer is never deadlocked
-        return max(keep_from - self.retain_seconds, read - self.max_size_seconds + min_ahead)
+        return max(keep_from - self._retain_seconds, read - self.max_size_seconds + min_ahead)
 
     def _attach_producer_task(self, task: asyncio.Task[Any]) -> None:
         """Attach a background task that fills the buffer."""
