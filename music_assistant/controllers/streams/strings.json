@@ -105,9 +105,19 @@
       "label": "Fixed/fallback gain for tracks (dB)",
       "description": "Used for tracks, podcast episodes and audiobooks. Automatic also plays one at this gain when nothing is known about its loudness yet."
     },
-    "background_scan_concurrency": {
-      "label": "Background analysis concurrency",
-      "description": "Maximum number of tracks analyzed concurrently during the nightly background scan (1-16). Defaults to 1, or 2 on machines with 4 or more cores. Raise it for faster overnight scans at the cost of more CPU; analysis still never uses more than half the cores."
+    "analysis_speed": {
+      "label": "Analysis speed",
+      "description": "How fast the nightly background scan analyzes your local music files. Playback always comes first: the scan slows down while music plays.",
+      "options": {
+        "slow": "Slow",
+        "balanced": "Balanced",
+        "fast": "Fast"
+      },
+      "option_descriptions": {
+        "slow": "Always work at a gentle pace that keeps the processor cool. A large music library takes many nights.",
+        "balanced": "Use about half of the processor while nothing plays, and the gentle pace of Slow while music plays.",
+        "fast": "Use the whole processor while nothing plays, and about a quarter of it while music plays. The processor can get warm."
+      }
     }
   },
   "manifest": {

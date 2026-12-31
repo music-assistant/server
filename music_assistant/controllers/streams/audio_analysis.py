@@ -14,14 +14,14 @@ import logging
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from functools import partial
 from itertools import batched
 from math import isfinite, log10
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from music_assistant_models.audio_analysis import AudioAnalysisCoverage
@@ -32,7 +32,7 @@ from music_assistant_models.errors import ProviderUnavailableError
 from music_assistant_models.media_items import PodcastEpisode, Track
 
 from music_assistant.constants import (
-    CONF_BACKGROUND_SCAN_CONCURRENCY,
+    CONF_ANALYSIS_SPEED,
     DB_TABLE_ARTISTS,
     DB_TABLE_PROVIDER_MAPPINGS,
     DB_TABLE_TRACK_ARTISTS,
@@ -41,6 +41,7 @@ from music_assistant.constants import (
     LOUDNESS_MEASUREMENT_MIN_LUFS,
     MASS_LOGGER_NAME,
     UNKNOWN_ARTIST,
+    AnalysisSpeed,
 )
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
@@ -61,6 +62,8 @@ from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import fold_pcm_to_stereo, pcm_container_bit_depth
 from music_assistant.helpers.datetime import local_clock_time_to_utc, utc_timestamp
 from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
+from music_assistant.helpers.process import lowered_process_priority
+from music_assistant.helpers.processor_budget import ProcessorBudget
 from music_assistant.helpers.util import inference_thread_budget, is_arm
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -93,12 +96,23 @@ BACKGROUND_SCAN_RUN_BUDGET_SECONDS = 4 * 3600
 # treated as stuck and evicted. Generous because analysis runs one offload at a time while a
 # player streams, so a chunk may wait behind other work before it computes.
 CHUNK_HANG_GUARD_SECONDS = 120.0
-# Floor on wall-seconds between consecutive background chunk dispatches (one chunk = one
-# audio-second), capping each scanned track at ~4x realtime so a background analyse doesn't
-# consume all resources. Nice and slow is preferred for nightly background scans.
+# Slowest pace of the background scan: wall-seconds between consecutive chunk dispatches of a
+# track (one chunk = one audio-second), capping it at ~4x realtime so a background analyse
+# doesn't consume all resources.
 BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR = 0.250
-# OS nice value for analysis worker threads (Linux): keeps analysis below playback so the
-# scheduler favors the event loop and ffmpeg under contention.
+# Share of the cores the server may use on average during a background scan, by the analysis
+# speed and whether a player streams. At a combination that is not listed the scan keeps its
+# slowest pace, except that Fast takes no rests while nothing plays.
+BACKGROUND_SCAN_CORE_SHARES: Final[dict[tuple[AnalysisSpeed, bool], float]] = {
+    (AnalysisSpeed.BALANCED, False): 0.5,
+    (AnalysisSpeed.FAST, True): 0.25,
+}
+# Wall-seconds between two looks of a worker of the background scan at whether it may go on, while
+# fewer tracks are analyzed at once than the scan has workers.
+BACKGROUND_SCAN_WORKER_RECHECK_SECONDS = 1.0
+# OS nice value for analysis worker threads (Linux) and the ffmpeg processes of the background
+# scan: keeps analysis below playback so the scheduler favors the event loop and the ffmpeg of
+# a stream under contention.
 ANALYSIS_THREAD_NICE = 10
 # Cap on concurrent realtime analysis sessions (the playing track plus the preloaded next).
 # Rapid track skipping would otherwise spawn an analysis per abandoned track; the oldest is
@@ -451,9 +465,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # per queue (concurrent queues don't evict each other's still-playing analysis).
         self._session_queues: dict[str, str] = {}
         self._inference_runtime_configured = False
-        # Bounds how many analysis offloads run concurrently to half the cores; created in
-        # ensure_inference_runtime_configured once the core count is known (None until then),
-        # and honored by AudioAnalysisProvider._run_offloaded.
+        # Bounds how many analysis offloads run concurrently (see _get_analysis_step_cap);
+        # created in ensure_inference_runtime_configured once the core count is known (None
+        # until then), and honored by AudioAnalysisProvider._run_offloaded.
         self.analysis_semaphore: InstrumentedSemaphore | None = None
         # Held by an analysis offload while any player streams, capping analysis to one offload
         # at a time; honored by AudioAnalysisProvider._run_offloaded.
@@ -466,6 +480,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._idle_unload_task: asyncio.Task[None] | None = None
         # In-flight provider finalizes: their session is already gone, but the models are not.
         self._finalize_tasks: set[asyncio.Task[None]] = set()
+        # Processor budget of the running background scan, None while it works without one.
+        self._scan_budget: ProcessorBudget | None = None
         # Live source sessions by session key, from their start until their worker ends.
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
@@ -540,8 +556,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                 torch.backends.nnpack.set_flags(False)  # type: ignore[no-untyped-call]
         # Cap concurrent analysis offloads to half the cores so analysis (live or background)
         # never occupies the whole box and starves playback/the host — slow and steady on any
-        # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded.
-        concurrency_cap = max(1, self._cpu_count() // 2)
+        # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded. A
+        # background scan at the Fast analysis speed raises it while it runs.
+        concurrency_cap = self._get_analysis_step_cap(AnalysisSpeed.BALANCED)
         self.analysis_semaphore = InstrumentedSemaphore(concurrency_cap)
         self.analysis_solo_lock = asyncio.Lock()
         # Niced pool sized to the idle cap plus headroom; the semaphore and solo lock bound
@@ -1718,9 +1735,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             BACKGROUND_SCAN_RUN_BUDGET_SECONDS / 3600,
         )
 
-        concurrency = self._get_scan_concurrency()
+        speed = self._get_analysis_speed()
         provider_by_domain = {p.domain: p for p in providers}
-        pending = iter(candidates)
+        pending = deque(candidates)
 
         processed = 0
 
@@ -1764,17 +1781,28 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             )
             processed += 1
 
-        async def _worker() -> None:
-            while time.monotonic() < run_deadline:
-                candidate = next(pending, None)
-                if candidate is None:
-                    return
-                await _run_one(candidate)
+        async def _worker(index: int) -> None:
+            while pending and time.monotonic() < run_deadline:
+                # the workers beyond the number of tracks that fits now wait between two tracks
+                if index >= self._get_scan_track_count(
+                    self._get_analysis_speed(), playing=self.playback_active()
+                ):
+                    await asyncio.sleep(BACKGROUND_SCAN_WORKER_RECHECK_SECONDS)
+                else:
+                    await _run_one(pending.popleft())
+                    # a skipped candidate returns without suspending
+                    await asyncio.sleep(0)
 
-        await asyncio.gather(*(_worker() for _ in range(concurrency)))
+        self._apply_analysis_step_cap(speed)
+        try:
+            await asyncio.gather(
+                *(_worker(i) for i in range(self._get_scan_track_count(speed, playing=False)))
+            )
+        finally:
+            self._apply_analysis_step_cap(AnalysisSpeed.BALANCED)
 
         # Whatever the workers never pulled is what the run budget cut short.
-        deferred = sum(1 for _ in pending)
+        deferred = len(pending)
 
         elapsed = time.monotonic() - scan_started
         if deferred:
@@ -1872,32 +1900,60 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             channels=min(streamdetails.audio_format.channels, 2),
         )
 
-        accepted = await self._start_analysis_on_providers(
-            session_key, streamdetails, pcm_format, providers
-        )
+        with lowered_process_priority(ANALYSIS_THREAD_NICE):
+            accepted = await self._start_analysis_on_providers(
+                session_key, streamdetails, pcm_format, providers
+            )
         if not accepted:
             self.logger.debug("No providers accepted background analysis for %s", session_key)
             return
         self._active_sessions[session_key] = accepted
 
         audio_source = self.mass.streams.audio.get_media_stream(streamdetails, pcm_format)
-        next_allowed = time.monotonic()
-        # aclosing guarantees the source (and any provider stream slot it holds)
-        # is released promptly when the loop breaks out early
-        async with contextlib.aclosing(audio_source):
-            async for chunk in audio_source:
-                if session_key not in self._active_sessions:
-                    # all providers evicted — bail early
-                    break
-                now = time.monotonic()
-                if now < next_allowed:
-                    await asyncio.sleep(next_allowed - now)
-                await self._distribute_chunk(
-                    session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
-                )
-                next_allowed = time.monotonic() + BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR
+        last_dispatch: float | None = None
+        # the first read starts the decoder. Finalizing is left out, as the updates it sends
+        # can start work for playback.
+        with lowered_process_priority(ANALYSIS_THREAD_NICE):
+            # aclosing guarantees the source (and any provider stream slot it holds)
+            # is released promptly when the loop breaks out early
+            async with contextlib.aclosing(audio_source):
+                async for chunk in audio_source:
+                    if session_key not in self._active_sessions:
+                        # all providers evicted — bail early
+                        break
+                    if last_dispatch is not None:
+                        await self._pace_background_scan(last_dispatch)
+                    await self._distribute_chunk(
+                        session_key, chunk, max_interval=CHUNK_HANG_GUARD_SECONDS
+                    )
+                    last_dispatch = time.monotonic()
         if session_key in self._active_sessions:
             self._finalize_providers(session_key)
+
+    async def _pace_background_scan(self, last_dispatch: float) -> None:
+        """
+        Rest before the next second of a scanned track, as the analysis speed asks.
+
+        :param last_dispatch: Monotonic time at which the previous second was analyzed.
+        """
+        speed, playing = self._get_analysis_speed(), self.playback_active()
+        if speed == AnalysisSpeed.FAST and not playing:
+            self._scan_budget = None
+            return
+        rest = last_dispatch + BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR - time.monotonic()
+        core_share = BACKGROUND_SCAN_CORE_SHARES.get((speed, playing))
+        if core_share is None:
+            self._scan_budget = None
+        else:
+            cores = self._cpu_count() * core_share
+            if self._scan_budget is None or self._scan_budget.cores != cores:
+                # a budget starts from zero, so the time before it is not made up for
+                self._scan_budget = ProcessorBudget(cores)
+            # other work of the server can use up the budget for a long time: the scan then
+            # goes on at its slowest pace, which its per-track timeout allows for
+            rest = min(rest, await self._scan_budget.get_rest_seconds())
+        if rest > 0:
+            await asyncio.sleep(rest)
 
     def _available_filesystem_domains(self) -> tuple[str, ...]:
         """Return configured filesystem provider domains that are currently available."""
@@ -2881,20 +2937,54 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Shared with the native BLAS cap applied at process start, so torch and BLAS agree.
         return inference_thread_budget()
 
-    def _get_scan_concurrency(self) -> int:
-        """Read background scan concurrency from config, clamped to [1, 16]."""
+    def _get_scan_track_count(self, speed: AnalysisSpeed, playing: bool) -> int:
+        """
+        Return how many tracks the background scan analyzes at once.
+
+        :param speed: The analysis speed of the scan.
+        :param playing: Whether a player streams.
+        """
+        if speed == AnalysisSpeed.FAST and not playing:
+            return max(DEFAULT_BACKGROUND_SCAN_CONCURRENCY, self._get_steps_to_fill_cores())
+        return DEFAULT_BACKGROUND_SCAN_CONCURRENCY
+
+    def _get_analysis_step_cap(self, speed: AnalysisSpeed) -> int:
+        """
+        Return how many analysis offloads may run at once while no player streams.
+
+        :param speed: The analysis speed of the background scan.
+        """
+        half_the_cores = max(1, self._cpu_count() // 2)
+        if speed == AnalysisSpeed.FAST:
+            return max(half_the_cores, self._get_steps_to_fill_cores())
+        return half_the_cores
+
+    def _get_steps_to_fill_cores(self) -> int:
+        """Return how many analysis offloads, each on its own thread budget, use all cores."""
+        return self._cpu_count() // self._aa_thread_budget()
+
+    def _apply_analysis_step_cap(self, speed: AnalysisSpeed) -> None:
+        """
+        Set how many analysis offloads may run at once to what an analysis speed allows.
+
+        :param speed: The analysis speed of the background scan.
+        """
+        semaphore = self.analysis_semaphore
+        step_cap = self._get_analysis_step_cap(speed)
+        if semaphore is not None and semaphore.capacity != step_cap:
+            # an offload that is running or waiting stays with the semaphore it started on
+            self.analysis_semaphore = InstrumentedSemaphore(step_cap)
+
+    def _get_analysis_speed(self) -> AnalysisSpeed:
+        """Return the analysis speed from the config, the default for an unknown value."""
         try:
-            value = int(
+            return AnalysisSpeed(
                 self.mass.config.get_raw_core_config_value(
-                    "streams",
-                    CONF_BACKGROUND_SCAN_CONCURRENCY,
-                    DEFAULT_BACKGROUND_SCAN_CONCURRENCY,
+                    "streams", CONF_ANALYSIS_SPEED, AnalysisSpeed.BALANCED
                 )
-                or DEFAULT_BACKGROUND_SCAN_CONCURRENCY
             )
-        except ValueError, TypeError:
-            value = DEFAULT_BACKGROUND_SCAN_CONCURRENCY
-        return max(1, min(value, 16))
+        except ValueError:
+            return AnalysisSpeed.BALANCED
 
     def _analysis_provider_key(self, provider_instance_id_or_domain: str) -> str | None:
         """Return the provider key analysis rows are stored under, or None when not loaded."""

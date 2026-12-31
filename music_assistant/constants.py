@@ -305,7 +305,7 @@ CONF_PROTOCOL_KEY_SPLITTER: Final[str] = "||protocol||"
 CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
 CONF_PLUGIN_KEY_SPLITTER: Final[str] = "||plugin||"
 CONF_DEFAULT_PROVIDERS_SETUP: Final[str] = "default_providers_setup"
-CONF_BACKGROUND_SCAN_CONCURRENCY: Final[str] = "background_scan_concurrency"
+CONF_ANALYSIS_SPEED: Final[str] = "analysis_speed"
 CONF_TAKE_OVER_PLAYBACK: Final[str] = "take_over_playback"
 
 # Tri-state option VALUES for per-queue settings that can follow the global (queue controller)
@@ -324,8 +324,7 @@ CONF_VALUE_ALL_NETWORKS: Final[str] = "all"
 
 
 def _default_background_scan_concurrency() -> int:
-    # Slow and steady by default: at most 2 tracks at once even on big machines. Users who
-    # want faster overnight scans can raise it (up to 16) at the cost of more CPU at night.
+    # At most 2 tracks at once even on big machines; only the Fast analysis speed goes higher.
     cpu_count = os.process_cpu_count() or os.cpu_count() or 4
     if cpu_count >= 4:
         return 2
@@ -691,6 +690,14 @@ CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     depends_on=CONF_CROSSFADE_MODE,
     depends_on_value=CrossfadeMode.STANDARD_CROSSFADE,
 )
+
+
+class AnalysisSpeed(StrEnum):
+    """How fast the background scan of the audio analysis works."""
+
+    SLOW = "slow"
+    BALANCED = "balanced"
+    FAST = "fast"
 
 
 class PlaybackQuality(StrEnum):
