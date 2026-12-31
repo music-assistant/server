@@ -17,9 +17,9 @@ from music_assistant.controllers.room_correction.constants import (
     RECORDINGS_ROUTE_PREFIX,
 )
 from music_assistant.controllers.streams.live_announcements import LIVE_ANNOUNCEMENT_ROUTE
+from music_assistant.controllers.streams.visualizer.relay import RELAY_ROUTE, MilkdropRelay
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.datetime import utc
-from music_assistant.providers.milkdrop_visualizer.relay import RELAY_ROUTE, MilkdropRelay
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant

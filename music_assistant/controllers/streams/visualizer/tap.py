@@ -38,8 +38,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.streams.audio_buffer import AudioBuffer
     from music_assistant.models.audio_analysis import AudioAnalysisData
     from music_assistant.models.player import Player
-
-    from .provider import MilkdropVisualizerProvider
+    from music_assistant.providers.milkdrop_visualizer.provider import MilkdropVisualizerProvider
 
 WAVE_SAMPLES = 1024
 # Derived from the model, so a field added upstream is forwarded automatically.

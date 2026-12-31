@@ -10,7 +10,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from music_assistant_models.enums import PlaybackState
 
-from music_assistant.providers.milkdrop_visualizer.relay import RELAY_ROUTE, MilkdropRelay
+from music_assistant.controllers.streams.visualizer.relay import RELAY_ROUTE, MilkdropRelay
 
 
 def _relay(players: list[Mock], queues: dict[str, Mock] | None = None) -> MilkdropRelay:

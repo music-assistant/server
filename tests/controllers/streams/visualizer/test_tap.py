@@ -9,8 +9,7 @@ import numpy as np
 from music_assistant_models.media_items import AudioFormat, MediaItemPalette
 
 from music_assistant.controllers.streams.audio_buffer import AudioBufferDiscarded, AudioBufferEOF
-from music_assistant.models.audio_analysis import AudioAnalysisData
-from music_assistant.providers.milkdrop_visualizer.tap import (
+from music_assistant.controllers.streams.visualizer.tap import (
     PENDING_FRAMES,
     RING_PAST_SECONDS,
     WAVE_SAMPLES,
@@ -24,6 +23,7 @@ from music_assistant.providers.milkdrop_visualizer.tap import (
     server_now_us,
     wave_frame_timestamp,
 )
+from music_assistant.models.audio_analysis import AudioAnalysisData
 
 PCM_FORMAT = AudioFormat(sample_rate=44100, bit_depth=16, channels=2)
 

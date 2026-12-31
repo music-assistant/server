@@ -37,8 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from music_assistant.models.player import Player
-
-    from .provider import MilkdropVisualizerProvider
+    from music_assistant.providers.milkdrop_visualizer.provider import MilkdropVisualizerProvider
 
 RELAY_ROUTE = "/milkdrop_visualizer"
 RELAY_WEBRTC_CHANNEL = "milkdrop_visualizer"

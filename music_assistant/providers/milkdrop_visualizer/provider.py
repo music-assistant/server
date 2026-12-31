@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING
 from music_assistant_models.auth import Scope
 from music_assistant_models.enums import DashboardType
 
+from music_assistant.controllers.streams.visualizer.relay import MilkdropRelay
 from music_assistant.models.plugin import PluginProvider
-
-from .relay import MilkdropRelay
 
 if TYPE_CHECKING:
     from collections.abc import Callable
