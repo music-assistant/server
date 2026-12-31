@@ -45,7 +45,7 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Audio overlay: a sound effect (e.g. rain) mixed into queue playback
 - Announcement and live source streaming
 - Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
-- Guards of the usage policy: every stream of provider audio to a player paced to about playback speed, a limit on the streams a provider runs at once, and background analysis of local files only (see [Pacing](#pacing) and [Audio Analysis](#audio-analysis))
+- Guards of the usage policy: every stream of provider audio to a player paced to about playback speed, a limit on the streams a provider runs at once, background analysis of local files only, and no audio for a community provider that asks another provider directly (see [Pacing](#pacing), [Audio Analysis](#audio-analysis) and [An Item outside a Queue](#an-item-outside-a-queue))
 
 ## Network Architecture
 
@@ -597,6 +597,8 @@ Some renderers ask for every url as they ask for a file: with a `Range` request 
 - **Failover**: a source that has no free stream slot, plays on a device outside Music Assistant, can not start at the position asked for or delivers nothing gives way to the next one, until there is audio. After that an error ends the stream.
 - **Stream slot**: the stream holds a slot of its source until it ends or is closed. For a queue that is the slot the source keeps for it, if there is one.
 - **Pace**: playback speed after a head start, see [Pacing](#pacing).
+
+A community provider gets the audio of another provider in no other way. `get_stream_details()` and `get_audio_stream()` of a provider refuse a call from the code of another provider that comes from the community (`AudioStreamMixin`), as audio that is asked for directly goes around the stream slots and the pacing. The user's own files are the exception: a provider with `allow_file_download` may be asked directly, to copy a file to a device for example. The check goes by the module that makes the call. All code runs in one process, so it stops mistakes, not intent.
 
 ### Pacing
 
