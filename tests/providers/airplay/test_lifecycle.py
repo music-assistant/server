@@ -25,6 +25,7 @@ from music_assistant.providers.airplay.constants import (
     CONF_AIRPLAY_CREDENTIALS,
     CONF_HOMEPODS_ONLY,
     CONF_STORED_VOLUME,
+    FALLBACK_VOLUME,
     RAOP_DISCOVERY_TYPE,
 )
 from music_assistant.providers.airplay.control_player import AirPlayControlPlayer
@@ -170,6 +171,60 @@ async def test_the_stored_volume_comes_back_with_the_receiver(
     assert back.volume_level == 33
     assert _player_of(back).player_id == player_id
     assert _player_of(back).available is True
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "stored", "level"),
+    [
+        ("Samsung", 0, 0),
+        ("Samsung", 20, 3),
+        ("Samsung", 57, 20),
+        ("Samsung", 58, 21),
+        ("Samsung", 100, 100),
+        ("Acme", 57, 57),
+    ],
+)
+async def test_a_stored_whole_volume_is_read_on_the_even_scale(
+    scenario: Scenario, provider: AirPlayProvider, manufacturer: str, stored: int, level: int
+) -> None:
+    """A receiver starts at the level it plays a stored volume of the even AirPlay scale at."""
+    info = _service(manufacturer=manufacturer)
+    await _announce(scenario, provider, info)
+    scenario.mass.config.set_protocol_value(PROTOCOL_ID, CONF_STORED_VOLUME, stored)
+    await _announce(scenario, provider, info, ServiceStateChange.Removed)
+
+    protocol = await _announce(scenario, provider, info)
+
+    assert protocol is not None
+    assert protocol.volume_level == level
+
+
+@pytest.mark.parametrize(("manufacturer", "stored"), [("Samsung", 56.85), ("Acme", 20)])
+@pytest.mark.parametrize("from_device", [False, True])
+async def test_a_level_is_stored_on_the_even_scale_and_comes_back(
+    scenario: Scenario,
+    provider: AirPlayProvider,
+    manufacturer: str,
+    stored: float,
+    from_device: bool,
+) -> None:
+    """A level set or reported on a receiver is stored on the even scale and comes back as it is."""
+    info = _service(manufacturer=manufacturer)
+    protocol = await _announce(scenario, provider, info)
+    assert protocol is not None
+    assert protocol.volume_level == FALLBACK_VOLUME
+
+    if from_device:
+        protocol.update_volume_from_device(20)
+    else:
+        await protocol.volume_set(20)
+    assert scenario.mass.config.get_protocol_value(PROTOCOL_ID, CONF_STORED_VOLUME) == stored
+
+    for _ in range(2):
+        await _announce(scenario, provider, info, ServiceStateChange.Removed)
+        back = await _announce(scenario, provider, info)
+        assert back is not None
+        assert back.volume_level == 20
 
 
 async def test_an_attached_receiver_is_left_alone_by_a_repeated_record(

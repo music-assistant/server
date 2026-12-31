@@ -8,6 +8,7 @@ import select
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
@@ -32,7 +33,6 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_QUEUED_VOLUME_COMMAND_S,
     AIRPLAY_START_ACK_TIMEOUT_MS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AP2_NTP,
@@ -44,6 +44,7 @@ from music_assistant.providers.airplay.constants import (
     StreamingProtocol,
 )
 from music_assistant.providers.airplay.helpers import RemoteControls
+from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.stream import AirPlayStream, CliError
 from tests.common import use_queue_id_binding
 
@@ -74,7 +75,7 @@ def _make_cli_proc(*, quiesced: bool = True, calls: list[str] | None = None) -> 
     return MagicMock(closed=False, stdin_quiesced=_stdin_quiesced)
 
 
-def _make_player() -> MagicMock:
+def _make_player() -> MagicMock:  # noqa: PLR0915
     """Build a mock AirPlay player with both discovery records present."""
     player = MagicMock()
     player.protocol_id = "apaabbccddeeff"
@@ -83,7 +84,9 @@ def _make_player() -> MagicMock:
     player.address = "192.168.1.50"
     player.protocol = StreamingProtocol.AIRPLAY2
     player.protocol_override = None
+    player.buffer_depth_ms = 0
     player.volume_level = 40
+    player.volume_command = partial(AirPlayPlayer.volume_command, player)
     player.native_start_volume = None
     player.refresh_native_start_volume = AsyncMock()
     player.commanded_start_volume = MagicMock(return_value=None)
@@ -373,39 +376,10 @@ async def test_cli_args_no_ptp_shared_when_daemon_alive_but_not_ready() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cli_args_no_family_buffer_defaults() -> None:
-    """
-    Every device family stays on Automatic depth: no --latency by default.
-
-    The LinkPlay generations that used to get a deepened realtime queue from
-    the family table manage their own buffer on the buffered stream, so the
-    table ships empty and only the per-player setting adds the argument.
-    """
+async def test_cli_args_buffer_depth() -> None:
+    """The binary is started with the buffer depth that is set for the player."""
     player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    args = await _build_args(player)
-    assert "--latency" not in args
-    assert "--ptp-shared" in args
-
-    player = _make_player()
-    player.device_info.manufacturer = "Edifier Inc"
-    player.airplay_discovery_info.decoded_properties["fv"] = "p20.Linkplay.4.6.430230"
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-    player = _make_player()
-    args = await _build_args(player)
-    assert "--latency" not in args
-
-
-@pytest.mark.asyncio
-async def test_cli_args_buffer_depth_config_overrides_auto() -> None:
-    """A configured buffer depth wins over the device-family default."""
-    player = _make_player()
-    player.device_info.manufacturer = "Linkplay Technology Inc."
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 1500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 1500
     args = await _build_args(player)
     assert _arg_value(args, "--latency") == "1500"
 
@@ -880,9 +854,7 @@ def test_delivery_lead_follows_the_route(
 async def test_delivery_lead_knows_the_queue_depth_the_binary_was_started_with() -> None:
     """A buffered stream reports no depth, so the one handed to the binary is what counts."""
     player = _make_player()
-    player.config.get_value = MagicMock(
-        side_effect=lambda key, default=None: 2500 if key == CONF_BUFFER_DEPTH else default
-    )
+    player.buffer_depth_ms = 2500
     stream = AirPlayStream(player)
     with patch(
         "music_assistant.providers.airplay.stream.get_cli_binary",
@@ -2537,6 +2509,27 @@ async def test_start_failure_does_not_outlive_its_command() -> None:
             f"[STATUS] started requested_unix_ms={START_UNIX_MS} at_unix_ms={START_UNIX_MS}"
         )
         assert await start_task == START_UNIX_MS
+
+
+@pytest.mark.asyncio
+async def test_stream_counts_as_started_once_its_start_is_answered() -> None:
+    """A connected stream only counts as started when the binary answered its START."""
+    stream = AirPlayStream(_make_player())
+    stream._cli_proc = _make_cli_proc()
+    stream._handle_status_line("[STATUS] connected")
+    assert stream.connected
+    assert not stream.started
+
+    with patch.object(stream, "_write_cli_command", new_callable=AsyncMock, return_value=True):
+        start_task = asyncio.create_task(stream.start(START_UNIX_MS, 0))
+        await asyncio.sleep(0)
+        assert not stream.started
+        stream._handle_status_line(
+            f"[STATUS] started requested_unix_ms={START_UNIX_MS} at_unix_ms={START_UNIX_MS}"
+        )
+        await start_task
+
+    assert stream.started
 
 
 @pytest.mark.asyncio

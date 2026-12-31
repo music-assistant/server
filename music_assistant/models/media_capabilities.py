@@ -274,6 +274,10 @@ class AudioStreamMixin(Provider):
         that Music Assistant decodes. Release any per-session state in a ``try/finally``: the
         consumer closes the generator when playback ends or another queue takes over.
 
+        As the audio overlay of a queue, a sound effect has to be raw PCM. It is mixed into the
+        stream of the queue ``streamdetails.queue_id`` from its first sample on and is not
+        looped. That stream is built ahead of playback, so do not pace it.
+
         :param streamdetails: The StreamDetails previously returned by get_stream_details.
         :param seek_position: Position in seconds to start from; ignored for live sources.
         """
@@ -407,10 +411,12 @@ class AudioSourceMixin(AudioStreamMixin):
     @property
     def gives_play_times(self) -> bool:
         """
-        Return whether the AudioSources of this provider come with play times.
+        Return whether the AudioSources of this provider have to be heard at set times.
 
-        Players ask this before they open a stream; the times of an open stream come from
-        ``get_audio_source_timing``.
+        Such as in step with the other speakers of the device that sends them. Players ask this
+        before they open a stream; the times of an open stream come from
+        ``get_audio_source_timing``. A source that can be heard at any time leaves this False,
+        also when it gives times to have its audio played at an even pace.
         """
         return False
 
@@ -566,8 +572,9 @@ class AudioSourceMixin(AudioStreamMixin):
         device's volume slider with MA (e.g. Spotify Connect updating the
         Spotify app's volume display, Yandex Ynison forwarding the new
         level back to the Yandex device). Fired only on the direct queue
-        owner — group volume changes fire once at the group level, not
-        per child.
+        owner — on a group with the volume of the group, also when a single
+        child changed it, never with the volume of a child. The same volume
+        can be passed more than once.
 
         :param source_id: The AudioSource.item_id currently streaming.
         :param volume: The new volume level (0-100).

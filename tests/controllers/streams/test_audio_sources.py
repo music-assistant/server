@@ -1495,6 +1495,8 @@ def _ready_streams_audio(mass: MusicAssistant) -> StreamsAudio:
     """
     mass.player_queues = MagicMock()
     mass.player_queues.queue_data_or_none = MagicMock(return_value=None)
+    # the queue has no player
+    mass.player_queues.player_id_for = MagicMock(return_value=None)
     mass.streams = MagicMock()
     mass.streams.get_config_value = MagicMock(
         side_effect=lambda key, *_a, **_k: (

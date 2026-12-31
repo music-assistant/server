@@ -2,7 +2,7 @@
   "config_entries": {
     "bind_port": {
       "label": "Receiver: UDP Port",
-      "description": "The UDP port the VBAN receiver will listen on for connections. Make sure that this server can be reached on the given IP and UDP port by remote VBAN senders."
+      "description": "The UDP port the VBAN receiver will listen on for connections. Make sure that this server can be reached on the given UDP port by remote VBAN senders."
     },
     "vban_stream_name": {
       "label": "Sender: VBAN Stream Name",
@@ -23,10 +23,6 @@
     "audio_channels": {
       "label": "Channels",
       "description": "The number of audio channels"
-    },
-    "bind_ip": {
-      "label": "Receiver: Bind to IP/interface",
-      "description": "Start the VBAN receiver on this specific interface. \nUse 0.0.0.0 to bind to all interfaces, which is the default. \nThis is an advanced setting that should normally not be adjusted in regular setups."
     },
     "vban_queue_strategy": {
       "label": "Receiver: VBAN queue strategy",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -22,11 +23,24 @@ class Clock:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Replace the clock of the AI controller, not the one of the event loop."""
         self.now = 1000.0
-        for module in ("controller", "helpers", "search"):
+        # the waits asked for, a wait ends once the test moves the clock past it
+        self.waits: list[float] = []
+        monkeypatch.setattr(
+            "music_assistant.controllers.ai.helpers.asyncio",
+            SimpleNamespace(Lock=asyncio.Lock, sleep=self._sleep),
+        )
+        for module in ("helpers", "search"):
             monkeypatch.setattr(
                 f"music_assistant.controllers.ai.{module}.time",
                 SimpleNamespace(monotonic=lambda: self.now),
             )
+
+    async def _sleep(self, delay: float) -> None:
+        """Wait until the test moved the clock by a number of seconds."""
+        self.waits.append(delay)
+        wake_at = self.now + delay
+        while self.now < wake_at:
+            await asyncio.sleep(0)
 
 
 def create_text_plugin(*engine_ids: str) -> MagicMock:

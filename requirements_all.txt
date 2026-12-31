@@ -13,7 +13,7 @@ aiohttp-socks==0.12.0
 aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
-aiosendspin[server]==14.0.1
+aiosendspin[server]==14.0.2
 aioslimproto==3.7.2
 aiosonos==0.5.2
 aiosqlite==0.22.1
@@ -25,7 +25,7 @@ audible==0.13.1
 auntie-sounds==3.4.1
 av==19.0.2
 awesomeversion>=24.6.0
-bandcamp-async-api==0.4.0
+bandcamp-async-api==0.4.1
 beat-this==1.1.0
 bidict==0.24.1
 certifi==2026.10.19
@@ -36,6 +36,7 @@ deezer-python-gql==0.25.1
 defusedxml==0.7.1
 deno==2.9.6
 duration-parser==1.0.1
+fido2==2.3.0
 getmac==0.9.6
 gql[all]==4.4.0
 hass-client==1.4.1
@@ -53,8 +54,8 @@ mashumaro==3.23
 meteorjson==3.13.0
 meteorjson-orjson==0.1.0
 modern_colorthief==0.3.0
-music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.417/music_assistant_frontend-2.17.417-py3-none-any.whl#sha256=c9f4527acc7884a8ef883a9d7340297d104c0d7aa2cf2e6a4183690111489433
-music-assistant-models==1.1.276
+music-assistant-frontend @ https://github.com/music-assistant/frontend/releases/download/2.17.424/music_assistant_frontend-2.17.424-py3-none-any.whl#sha256=5f3e4bf58f4071b8988230738f8f9b492777910f4a4173cf580cb3da75a26261
+music-assistant-models==1.1.284
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4

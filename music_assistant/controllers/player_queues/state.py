@@ -29,6 +29,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     MASS_LOGGER_NAME,
 )
 from music_assistant.controllers.player_queues.constants import CACHE_FORMAT_VERSION
@@ -76,6 +77,16 @@ class QueueStep(Enum):
     WAITING = auto()  # the queue shows the item, its start on the player is still to come
     STARTING = auto()  # the item starts on the player; a further step takes its place
     DROPPED = auto()  # the step gave way to another command, which ends the transition to the item
+
+
+class DetachedPosition(NamedTuple):
+    """Where a player is in a stream session, for when it comes back from a detach without a position."""
+
+    session_id: str
+    elapsed_time: float
+    elapsed_time_last_updated: float
+    # a paused player stays where it is
+    paused: bool
 
 
 @dataclass(slots=True)
@@ -157,6 +168,9 @@ class PlayerQueueData:
     # the play log entry the player's flow stream position was last found in; each pass of a
     # repeating item has an entry of its own
     flow_log_entry_playing: PlayLogEntry | None = None
+    # the position in the flow stream its player had when its protocol detached: a device that
+    # plays on meanwhile can come back without one
+    detached_position: DetachedPosition | None = None
     # the play of the current item that runs on while the stream details of an item that repeats
     # itself already start its next play
     running_play: RunningPlay | None = None
@@ -328,6 +342,8 @@ class PlayerQueueData:
                 item.userid = state_data.get("userid")
             if queue_id is not None:
                 item.queue_id = queue_id
+            # whatever hid the item ended with the restart, so nothing would show it again
+            item.extra_attributes.pop(ATTR_SHOWN_AS, None)
             if item.media_type == MediaType.AUDIO_SOURCE:
                 # a live source plays when it is selected on a player, never from a queue: one
                 # that a stored queue still holds stays in its place as an unavailable item
@@ -473,6 +489,7 @@ FIELDS_RESET_BY_A_MOVE: Final = frozenset(
         "prev_state",
         "flow_mode_stream_log",
         "flow_log_entry_playing",
+        "detached_position",
         "transitioning",
         "step",
         "last_step_time",

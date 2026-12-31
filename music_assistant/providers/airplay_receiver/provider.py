@@ -208,6 +208,8 @@ class _ReceiverDaemon:
     first_volume_event_received: bool = False  # Track if we've received the first volume event
     # an AirPlay client streams to this receiver (shairport-sync's active state)
     client_active: bool = False
+    # an AirPlay client has a session with this receiver, which it keeps while it is paused
+    client_connected: bool = False
     # the player a failed playback start waits for, until it can play
     waiting_player_id: str | None = None
     unsubscribe_waiting: Callable[[], None] | None = None
@@ -926,6 +928,8 @@ class AirPlayReceiverProvider(PluginProvider):
                 eager_start=False,
             )
         else:
+            # the client's session ended with the process
+            daemon.client_connected = False
             daemon.runner_error_count += 1
             self.mass.call_later(2, self._setup_shairport_daemon, daemon)
 
@@ -1170,6 +1174,10 @@ class AirPlayReceiverProvider(PluginProvider):
             self.mass.create_task(
                 self._publish_mdns_service(daemon, daemon.shairport_proc, metadata["mdns_service"])
             )
+            return
+
+        if "client_connected" in metadata:
+            daemon.client_connected = metadata["client_connected"]
             return
 
         # Handle play state changes (shairport-sync's active state begin/end)
@@ -1552,19 +1560,19 @@ class AirPlayReceiverProvider(PluginProvider):
         await ptp_daemon.acquire(self.instance_id, self.logger, nqptp_compat=True)
         if await ptp_daemon.wait_ready() and ptp_daemon.nqptp_active:
             self._ptp_daemon = ptp_daemon
-            # The daemon restarts on a new rate of the timeline, which drops the clock
-            # shairport-sync follows, so the rate waits until no AirPlay 2 client streams.
+            # The daemon restarts on a new rate of the timeline. Only the start of a session
+            # tells it which client's clock to follow, so the rate waits until none is open.
             self._unsub_timeline_rate = self.mass.timeline_clock.add_rate_listener(
-                pinned=self._receiving_airplay2
+                pinned=self._has_airplay2_session
             )
             return True
         self.logger.warning("The PTP daemon cannot time AirPlay 2 reception")
         await ptp_daemon.release(self.instance_id)
         return False
 
-    def _receiving_airplay2(self) -> bool:
-        """Return whether an AirPlay 2 client streams to one of the receivers."""
-        return any(daemon.smi_name and daemon.client_active for daemon in self._daemons.values())
+    def _has_airplay2_session(self) -> bool:
+        """Return whether an AirPlay 2 client has a session with one of the receivers."""
+        return any(daemon.smi_name and daemon.client_connected for daemon in self._daemons.values())
 
     async def _get_service_lines(self, daemon: _ReceiverDaemon) -> str:
         """Build the shairport-sync ``general`` lines selecting AirPlay 1 or AirPlay 2."""

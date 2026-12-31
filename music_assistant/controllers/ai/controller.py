@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from collections import defaultdict
 from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.auth import Scope
-from music_assistant_models.errors import ResourceTemporarilyUnavailable
+from music_assistant_models.errors import InvalidDataError, ResourceTemporarilyUnavailable
 
 from music_assistant.constants import CONF_AI
 from music_assistant.helpers.api import api_command
@@ -16,17 +16,16 @@ from music_assistant.helpers.plugin_engines import (
     EngineKind,
     EngineUsage,
     create_default_engine_config_entries,
-    get_default_engine,
     list_engine_usage,
     list_engines,
+    resolve_ai_engine,
+    resolve_ai_engine_setting,
 )
-from music_assistant.helpers.throttle_retry import MAX_RETRY_AFTER
 from music_assistant.models.core_controller import CoreController
 
 from .helpers import (
-    CallLimit,
+    TextEngineGate,
     no_text_engine_error,
-    text_engine_busy_error,
     text_engine_failed_error,
 )
 from .search import AISearch, AISearchInfo, AISearchSuggestion
@@ -36,10 +35,12 @@ if TYPE_CHECKING:
     from music_assistant_models.enums import MediaType
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.plugin import AIEngine
 
+# per engine
 MAX_TEXT_ENGINE_CALLS_PER_MINUTE: Final[int] = 10
-# seconds without calls to an engine that failed, unless it asked for a longer wait
-TEXT_ENGINE_BACKOFF: Final[int] = 60
+# the part of those that calls no person waits for can use, so they leave room for the others
+MAX_BACKGROUND_TEXT_ENGINE_CALLS_PER_MINUTE: Final[int] = 5
 
 
 class AIController(CoreController):
@@ -53,9 +54,12 @@ class AIController(CoreController):
         self.manifest.name = "AI"
         self.manifest.description = "The default AI engines the features of Music Assistant use."
         self.manifest.icon = "creation"
-        self._text_engine_limit = CallLimit(MAX_TEXT_ENGINE_CALLS_PER_MINUTE)
-        # until when (monotonic) an engine that failed is not called, by engine uid
-        self._text_engine_backoff: dict[str, float] = {}
+        # by engine uid
+        self._text_engine_gates: defaultdict[str, TextEngineGate] = defaultdict(
+            lambda: TextEngineGate(
+                MAX_TEXT_ENGINE_CALLS_PER_MINUTE, MAX_BACKGROUND_TEXT_ENGINE_CALLS_PER_MINUTE
+            )
+        )
         self._search = AISearch(self)
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
@@ -106,27 +110,49 @@ class AIController(CoreController):
         """
         return await self._search.get_suggestions(search_query, media_types)
 
-    async def query_text_engine(self, prompt: str, *, timeout: float) -> str:
+    async def query_text_engine(
+        self,
+        prompt: str,
+        *,
+        timeout: float,
+        engine: AIEngine | None = None,
+        background: bool = False,
+    ) -> str:
         """
-        Return the reply of the default text engine to a prompt.
+        Return the reply of a text engine to a prompt.
 
         :param prompt: The prompt.
         :param timeout: How many seconds the engine gets to reply.
-        :raises ActionUnavailable: When no default text engine is available.
-        :raises ResourceBusyError: When the engine is not called, because it was called too often
-            in the last minute or failed a moment ago.
+        :param engine: The engine to ask, None for the default text engine.
+        :param background: Whether no person waits for the reply. Such a call waits for its turn
+            when the engine was called too often in the last minute, on top of the timeout.
+        :raises ActionUnavailable: When no engine is given and there is no default text engine,
+            or when the engine is gone by the time a background call gets its turn.
+        :raises ResourceBusyError: When the engine is not called, because it keeps failing
+            or asked for a wait. Also when it was called too often in the last minute, unless
+            this is a background call.
         :raises ResourceTemporarilyUnavailable: When the engine failed or did not reply in time.
+            For an engine that failed, its backoff_time tells how many seconds it is not called,
+            0 when it can be called again right away.
         """
-        engine = await get_default_engine(self.mass, EngineKind.TEXT)
+        if engine is None:
+            # no selection follows the default
+            engine = await resolve_ai_engine_setting(self.mass, None)
         if engine is None:
             raise no_text_engine_error()
-        backs_off = time.monotonic() < self._text_engine_backoff.get(engine.uid, 0)
-        if backs_off or not self._text_engine_limit.take():
-            raise text_engine_busy_error()
+        gate = self._text_engine_gates[engine.uid]
+        if background:
+            await gate.enter_background()
+            # the plugin of the engine can be unloaded during the wait
+            engine = await resolve_ai_engine(self.mass, engine.uid)
+            if engine is None:
+                raise no_text_engine_error()
+        else:
+            gate.enter()
         deadline = asyncio.timeout(timeout)
         try:
             async with deadline:
-                return await engine.provider.ai_query(prompt, engine_id=engine.id)
+                reply = await engine.provider.ai_query(prompt, engine_id=engine.id)
         # the engine is a plugin, it can fail in any way
         except (Exception, asyncio.CancelledError) as err:
             # an engine that loses its connection can cancel the reply it waits for, which is no
@@ -142,9 +168,12 @@ class AIController(CoreController):
                     translation_key="text_engine_timeout",
                     translation_owner=self.translation_owner,
                 ) from None
-            backoff = TEXT_ENGINE_BACKOFF
-            if isinstance(err, ResourceTemporarilyUnavailable):
-                backoff = max(backoff, min(err.backoff_time, MAX_RETRY_AFTER))
-            self._text_engine_backoff[engine.uid] = time.monotonic() + backoff
+            # an engine that refuses the request itself works, so that is not held against it
+            if not isinstance(err, InvalidDataError):
+                gate.report_error(
+                    err.backoff_time if isinstance(err, ResourceTemporarilyUnavailable) else None
+                )
             self.logger.warning("The AI engine %s failed: %s", engine.uid, type(err).__name__)
-            raise text_engine_failed_error() from None
+            raise text_engine_failed_error(gate.get_back_off()) from None
+        gate.report_reply()
+        return reply

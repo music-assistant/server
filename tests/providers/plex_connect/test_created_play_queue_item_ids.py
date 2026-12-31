@@ -35,6 +35,8 @@ class _QueueHandler(QueueSyncMixin, QueueCommandsMixin):
         self.play_queue_id: str | None = None
         self.play_queue_version = 0
         self.play_queue_item_ids: dict[int, int] = {}
+        self.timeline_signal = Mock()
+        self._signal_timeline_change = self.timeline_signal  # type: ignore[method-assign]
 
 
 def _playqueue(keys: list[str], window_start: int, selected: int) -> SimpleNamespace:
@@ -83,6 +85,7 @@ async def test_every_track_of_a_long_album_gets_its_play_queue_item_id() -> None
     await _create(handler, window_start=0, create_end=CREATE_WINDOW)
 
     assert handler.play_queue_item_ids == {n: 900000 + n for n in range(TRACK_COUNT)}
+    handler.timeline_signal.assert_called_once_with()
 
 
 async def test_window_starting_mid_queue_maps_by_queue_position() -> None:
@@ -93,3 +96,4 @@ async def test_window_starting_mid_queue_maps_by_queue_position() -> None:
 
     assert handler.play_queue_item_ids[15] == 900015
     assert handler.play_queue_item_ids[22] == 900022
+    handler.timeline_signal.assert_called_once_with()

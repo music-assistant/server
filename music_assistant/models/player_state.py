@@ -29,9 +29,11 @@ from music_assistant.constants import (
     ACTIVE_PROTOCOL_FEATURES,
     EXTERNAL_SOURCES,
     FOREIGN_PROTOCOL_FEATURES,
+    MASS_LOGO_ONLINE,
     OUTPUT_PROTOCOL_NATIVE,
     PROTOCOL_FEATURES,
 )
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.util import html_to_markdown
 
 if TYPE_CHECKING:
@@ -619,6 +621,19 @@ def queue_item_media(
     :param item_image_url: Url of the image of the queue item.
     :param media_item_image_url: Url of the image of the media item it holds.
     """
+    media_item = queue_item.media_item
+    if shown_as := get_shown_as(queue_item):
+        return PlayerMedia(
+            uri=queue_item.uri,
+            media_type=queue_item.media_type,
+            title=shown_as,
+            image_url=MASS_LOGO_ONLINE,
+            duration=media_item.duration if media_item else queue_item.duration,
+            source_id=queue.queue_id,
+            queue_item_id=queue_item.queue_item_id,
+            elapsed_time=queue.elapsed_time,
+            elapsed_time_last_updated=queue.elapsed_time_last_updated,
+        )
     if stream_metadata:
         # handle stream metadata (e.g. for radio stream)
         image_url = stream_metadata.image_url or item_image_url
@@ -645,7 +660,7 @@ def queue_item_media(
             elapsed_time=elapsed_time,
             elapsed_time_last_updated=elapsed_time_last_updated,
         )
-    if media_item := queue_item.media_item:
+    if media_item:
         # normal media item
         # we use getattr here to avoid issues with different media item types
         version = getattr(media_item, "version", None)

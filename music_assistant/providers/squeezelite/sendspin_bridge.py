@@ -17,10 +17,9 @@ reports, and once it has little left to correct the bridge keeps the stream seco
 of what the player plays, as far as Sendspin delivered its audio, so the player plays on
 through a stall of its network.
 
-The stream is FLAC or PCM, by the playback quality setting of the player and what the player
-says it plays, in no more bits than the audio of its playback session has, and mono for a
-player set to play one channel. A player whose FLAC stream fails before it played
-``MIN_PLAYED_US`` is sent PCM from then on.
+The stream is MP3, FLAC or PCM, by the playback quality setting of the player and what the
+player says it plays, in no more bits than the audio of its playback session has, and mono
+for a player set to play one channel. A stream that fails is restarted in the format it had.
 
 Audio flow:
 Sendspin PushStream -> BridgePlayerRole.on_audio_chunk -> session -> HTTP stream -> player
@@ -34,6 +33,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
@@ -65,6 +65,7 @@ from music_assistant.providers.sendspin.helpers import (
 )
 
 from .bridge_flac import BLOCK_FRAMES, FlacEncoder
+from .bridge_mp3 import MP3_SAMPLE_RATES, Mp3Encoder
 from .bridge_role import SLIMPROTO_BRIDGE_ROLE_ID, SlimprotoBridgeRole
 from .bridge_sync import MAX_START_JUMP_MS, START_JUMP_MS, START_TOLERANCE_MS, PlayerClock, SyncLoop
 from .player import is_bridge_tool
@@ -193,7 +194,7 @@ MAX_FLAC_BLOCKS: int = 12
 # While Sendspin has nothing to play, silence keeps the stream this far ahead, so the
 # player does not run dry and stays on the timeline.
 STARVED_LEAD_US: int = 500_000
-# And what the player can decode of a FLAC stream at least this far, so it decodes the
+# And what the player can decode of a FLAC or MP3 stream at least this far, so it decodes the
 # end of the audio before it plays it. Audio Sendspin delivers its buffer ahead leaves at
 # most a second and a half of it undecoded, so it can be decoded half a second ahead: no
 # silence takes its place.
@@ -259,7 +260,7 @@ class BridgeSession:
     stream: frame ``n`` of that timeline is due at ``start_us + n / sample rate``.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0915
         self,
         audio_format: AudioFormat,
         timeline_shift_us: int,
@@ -268,7 +269,7 @@ class BridgeSession:
         """
         Initialize a session that waits for its player and its first chunk.
 
-        :param audio_format: The format of the stream to the player: FLAC, or PCM.
+        :param audio_format: The format of the stream to the player: MP3, FLAC, or PCM.
         :param timeline_shift_us: How much later than its Sendspin timestamp audio is due
             on this player.
         :param chunks: Chunks a session before this one did not play yet.
@@ -287,7 +288,9 @@ class BridgeSession:
             f"audio/pcm;rate={audio_format.sample_rate};bitrate={audio_format.bit_depth}"
             f";channels={audio_format.channels}"
         )
-        self._encoder: FlacEncoder | None = None
+        self._encoder: FlacEncoder | Mp3Encoder | None = None
+        # encoding takes too long for the event loop
+        self.encodes_in_thread = False
         self._header = b""
         preroll_frames = self.frames(PREROLL_US)
         # the most frames the writer prepares at a time
@@ -302,6 +305,13 @@ class BridgeSession:
             )
             self._header = self._encoder.header
             # the player holds the preroll, and has to decode that much of it
+            preroll_frames += self._encoder.silence_held
+        elif audio_format.content_type == ContentType.MP3:
+            self.mime_type = "audio/mpeg"
+            self.encodes_in_thread = True
+            self._encoder = Mp3Encoder(audio_format.sample_rate, audio_format.channels)
+            self._header = self._encoder.header
+            # as with FLAC, and that is also more than the bytes the player waits for
             preroll_frames += self._encoder.silence_held
         self.preroll = bytes(preroll_frames * self.frame_size)
         self.chunks: deque[AudioChunk] = deque()
@@ -426,7 +436,7 @@ class BridgeSession:
         Return what goes to the player for the next PCM of the stream.
 
         :param pcm: The next PCM of the stream, a whole number of frames.
-        :return: The bytes to write, nothing while a FLAC stream waits for more PCM.
+        :return: The bytes to write, nothing while a FLAC or MP3 stream waits for more PCM.
         """
         if (encoder := self._encoder) is None:
             return pcm
@@ -434,7 +444,7 @@ class BridgeSession:
         return header + encoder.encode(pcm)
 
     def flush(self) -> bytes:
-        """Return what is left to write of a stream that ended: the PCM a FLAC stream waited with."""
+        """Return what is left to write of a stream that ended: the PCM an encoder waited with."""
         return self._encoder.flush() if self._encoder else b""
 
     @property
@@ -442,7 +452,7 @@ class BridgeSession:
         """
         Return the number of frames at the end of what went out that the player can not decode yet.
 
-        A player decodes a FLAC stream only as far as more of it follows.
+        A player decodes a FLAC or MP3 stream only as far as more of it follows.
         """
         return self._encoder.frames_held if self._encoder else 0
 
@@ -552,8 +562,6 @@ class SendspinSqueezeliteBridge:
         # put back into a group by the bridge, with no stream that played long enough and
         # no other change of its group since
         self._rejoined = False
-        # a FLAC stream failed before it played long enough: the player is sent PCM
-        self._flac_failed = False
 
     @property
     def is_registered(self) -> bool:
@@ -672,6 +680,7 @@ class SendspinSqueezeliteBridge:
                 on_explicit_stop=self._on_explicit_stop,
                 initial_volume=self._client.volume_level,
             )
+            self._bridge_role.follow_formats(lambda: _supported_formats(self.protocol))
             self._bridge_role.limit_bit_depth(self._bit_depth_limit)
             # its default format, until Sendspin prefers another one for a session
             self._bridge_role.set_preferred_format(None)
@@ -820,8 +829,8 @@ class SendspinSqueezeliteBridge:
                 session.buffer_ready = True
                 self._decide_start(session)
         elif event.type == SlimEventType.PLAYER_OUTPUT_UNDERRUN:
-            if (loop := session.loop) is not None:
-                self._recover(session, f"it ran out of audio ({self._supply(session, loop)})")
+            if session.loop is not None:
+                self._recover(session, "it ran out of audio")
         elif session.stream_requested:
             self._follow_player(session)
 
@@ -846,13 +855,15 @@ class SendspinSqueezeliteBridge:
         session.claimed = True
         try:
             await resp.prepare(request)
-            await self._write(session, resp, session.encode(session.preroll))
+            await self._write(session, resp, await self._encode(session, session.preroll))
             session.preroll_sent = True
             while not session.ended:
-                if (block := self._next_block(session)) and (data := session.encode(block)):
+                if (block := self._next_block(session)) and (
+                    data := await self._encode(session, block)
+                ):
                     await self._write(session, resp, data)
                 await asyncio.sleep(WRITE_INTERVAL)
-            if data := session.flush():
+            if data := await self._encode(session, None):
                 await self._write(session, resp, data)
         except ConnectionError:
             pass
@@ -996,7 +1007,9 @@ class SendspinSqueezeliteBridge:
             self.protocol.display_name,
             audio_format.sample_rate,
             audio_format.bit_depth,
-            "FLAC" if audio_format.content_type == ContentType.FLAC else "PCM",
+            {ContentType.MP3: "MP3", ContentType.FLAC: "FLAC"}.get(
+                audio_format.content_type, "PCM"
+            ),
         )
         # Started on the next loop iteration, when the session is in place.
         session.tasks = [
@@ -1042,8 +1055,8 @@ class SendspinSqueezeliteBridge:
 
         That is what a lossless output of its playback session has: the bits of its first
         item, and for a track all of them once volume normalization or DSP works on it. A
-        player whose playback quality is a lossy codec gets PCM in its place, in 16 bits
-        whatever plays.
+        player whose playback quality is a lossy codec gets 16 bits whatever plays, as MP3 or
+        as PCM in its place.
         """
         if not self.protocol.output_codec.is_lossless():
             return 16
@@ -1057,23 +1070,25 @@ class SendspinSqueezeliteBridge:
         Return the format of a new stream.
 
         That is the PCM format the role of the bridge asks Sendspin for, in one channel for
-        a player whose output channels are not stereo, sent as FLAC to a player that is set
-        to it and says that it plays it, unless a FLAC stream failed on it before it played
-        ``MIN_PLAYED_US``.
+        a player whose output channels are not stereo, sent as MP3 or FLAC to a player that
+        is set to it and says that it plays it.
         """
         requirements = self._bridge_role.preferred_format if self._bridge_role else None
         sample_rate = requirements.sample_rate if requirements else BRIDGE_SAMPLE_RATE
         bit_depth = requirements.bit_depth if requirements else BRIDGE_BIT_DEPTH
-        flac = (
+        content_type = ContentType.from_bit_depth(bit_depth)
+        if _plays_mp3(self.protocol) and sample_rate in MP3_SAMPLE_RATES:
+            content_type = ContentType.MP3
+        elif (
             self.protocol.output_codec == ContentType.FLAC
             and "flc" in self._client.supported_codecs
-            and not self._flac_failed
-        )
+        ):
+            content_type = ContentType.FLAC
         output_channels = two_channel_output_mode(
             self.mass.streams.audio.get_output_channels(self.protocol, self.protocol.protocol_id)
         )
         return AudioFormat(
-            content_type=ContentType.FLAC if flac else ContentType.from_bit_depth(bit_depth),
+            content_type=content_type,
             sample_rate=sample_rate,
             bit_depth=bit_depth,
             channels=BRIDGE_CHANNELS if output_channels == "stereo" else 1,
@@ -1230,13 +1245,27 @@ class SendspinSqueezeliteBridge:
                 )
         return loop.process(pcm)
 
+    async def _encode(self, session: BridgeSession, pcm: bytes | None) -> bytes:
+        """
+        Return what goes to the player for the next PCM of a stream.
+
+        A codec that takes long to encode does that in a thread.
+
+        Only the writer of the stream calls this, which waits for it before the next PCM.
+
+        :param session: The session of the stream.
+        :param pcm: The next PCM of the stream, None for what is left at its end.
+        """
+        encode = session.flush if pcm is None else partial(session.encode, pcm)
+        return await asyncio.to_thread(encode) if session.encodes_in_thread else encode()
+
     async def _write(self, session: BridgeSession, resp: web.StreamResponse, data: bytes) -> None:
         """
         Write the next part of the stream of a session to its player.
 
         :param session: The session of the stream.
         :param resp: The response the player reads the stream from.
-        :param data: The bytes to write: PCM, or the frames of a FLAC stream.
+        :param data: The bytes to write: PCM, or the frames of a FLAC or MP3 stream.
         """
         session.write_started_us = started_us = self._clock.now_us()
         # waits while the player and the connection to it hold all they can
@@ -1471,9 +1500,7 @@ class SendspinSqueezeliteBridge:
                 held = loop.output_shown and loop.start_error_ms is None
                 if held:
                     self._learn_start(session, report_ms, held=True)
-                self._recover(
-                    session, f"it stays {report_ms:.0f} ms off its timeline", keep_format=held
-                )
+                self._recover(session, f"it stays {report_ms:.0f} ms off its timeline")
 
     def _take_start(self, session: BridgeSession, loop: SyncLoop) -> bool:
         """
@@ -1504,8 +1531,7 @@ class SendspinSqueezeliteBridge:
         if learned:
             self._learn_start(session, start_error_ms, held=held)
         if too_far:
-            reason = f"it started {start_error_ms:.0f} ms off its timeline"
-            self._recover(session, reason, keep_format=learned)
+            self._recover(session, f"it started {start_error_ms:.0f} ms off its timeline")
         return too_far
 
     def _learn_start(self, session: BridgeSession, start_error_ms: float, *, held: bool) -> None:
@@ -1574,36 +1600,22 @@ class SendspinSqueezeliteBridge:
                 "Failed to handle the pause of %s: %s", self.protocol.display_name, err
             )
 
-    def _recover(self, session: BridgeSession, reason: str, *, keep_format: bool = False) -> None:
+    def _recover(self, session: BridgeSession, reason: str) -> None:
         """
         Restart a session that failed, unless the player keeps failing before it plays.
 
-        A FLAC stream that failed before it played ``MIN_PLAYED_US`` is restarted as PCM.
-
         :param session: The session that failed.
         :param reason: What the player did, for the log.
-        :param keep_format: The format of the stream has no part in it: it stays FLAC.
         """
         if session is not self._session or session.ended:
             return
+        if (loop := session.loop) is not None:
+            reason = f"{reason} ({self._supply(session, loop)})"
         played_us = session.played_us
         if quick := played_us < MIN_PLAYED_US:
             self._quick_failures += 1
         played_s = played_us / 1_000_000
         min_played_s = MIN_PLAYED_US / 1_000_000
-        audio_format = session.audio_format
-        if quick and not keep_format and audio_format.content_type == ContentType.FLAC:
-            # the decoder of the player may be what kept it from playing: PCM needs none
-            self._flac_failed = True
-            audio_format = replace(
-                audio_format, content_type=ContentType.from_bit_depth(audio_format.bit_depth)
-            )
-            self.logger.warning(
-                "%s is sent PCM instead of FLAC from now on: its FLAC stream failed before "
-                "it played %.0f s",
-                self.protocol.display_name,
-                min_played_s,
-            )
         if self._quick_failures >= MAX_QUICK_FAILURES:
             self.logger.error(
                 "Giving up on %s and taking it out of the Sendspin session: its stream failed "
@@ -1632,7 +1644,7 @@ class SendspinSqueezeliteBridge:
             count,
             reason,
         )
-        self._begin_session(session.unplayed(self._clock.now_us()), audio_format)
+        self._begin_session(session.unplayed(self._clock.now_us()), session.audio_format)
 
     async def _leave_sendspin_session(self, *, rejoin: bool = True) -> None:
         """
@@ -1964,16 +1976,28 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         super()._on_player_state_updated(updated_player, changed_values)
 
 
+def _plays_mp3(protocol: SqueezelitePlayer) -> bool:
+    """
+    Return whether a player is set to MP3 and says that it plays it.
+
+    :param protocol: The squeezelite player.
+    """
+    return protocol.output_codec == ContentType.MP3 and "mp3" in protocol.client.supported_codecs
+
+
 def _supported_formats(protocol: SqueezelitePlayer) -> list[SupportedAudioFormat]:
     """
-    Return the PCM formats of a player, for the hello of its bridge client.
+    Return the PCM formats the bridge of a player takes from Sendspin now.
 
     The first one is what the bridge plays when Sendspin prefers no format: the CD sample
-    rate where the player plays it, at its highest bit depth.
+    rate where the player plays it, at its highest bit depth. For a player that is sent MP3
+    they have the sample rates of that, so Sendspin resamples what is higher.
 
     :param protocol: The squeezelite player the bridge is for.
     """
     formats = protocol.get_supported_sample_rates() or [(BRIDGE_SAMPLE_RATE, BRIDGE_BIT_DEPTH)]
+    if _plays_mp3(protocol):
+        formats = [fmt for fmt in formats if fmt[0] in MP3_SAMPLE_RATES] or formats
     return [
         SupportedAudioFormat(
             codec=AudioCodec.PCM,

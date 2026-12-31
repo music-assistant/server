@@ -141,8 +141,8 @@ class LiveHlsStream:
         """
         Start to cut the segments of the stream from its encode.
 
-        :param encoded: The encode of the stream: FLAC in fragmented MP4, cut into fragments
-            of a segment each (see `hls_stream.encoder_args`).
+        :param encoded: The encode of the stream: fragmented MP4, cut into fragments of a
+            segment each (see `hls_stream.encoder_args`).
         """
         self._task = asyncio.get_running_loop().create_task(self._produce(encoded))
 

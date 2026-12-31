@@ -88,7 +88,7 @@ class ChromecastDashboards:
         :param uuid: Cast device uuid, as reported by discovery.
         :param cast_info: Discovery info for the Cast device.
         """
-        if self._unloaded or not _has_display(cast_info, self.mass.discovery.aiozc.zeroconf):
+        if self._unloaded or not _has_display(cast_info, self.mass.discovery.player_aiozc.zeroconf):
             return
         self._register_device(str(uuid), cast_info)
 
@@ -234,7 +234,7 @@ class ChromecastDashboards:
         def _connect() -> pychromecast.Chromecast:
             """Create the Chromecast connection and wait for it to come up (blocking)."""
             chromecast = pychromecast.get_chromecast_from_cast_info(
-                disc_info, self.mass.discovery.aiozc.zeroconf
+                disc_info, self.mass.discovery.player_aiozc.zeroconf
             )
             chromecast.wait(timeout=DASHBOARD_CONNECT_TIMEOUT)
             if not chromecast.socket_client.is_connected:

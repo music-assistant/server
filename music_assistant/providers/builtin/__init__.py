@@ -107,7 +107,7 @@ from music_assistant.helpers.playlists import (
 )
 from music_assistant.helpers.provider_access import has_visible_source, hidden_music_sources
 from music_assistant.helpers.security import is_safe_path
-from music_assistant.helpers.tags import AudioTags, async_parse_tags
+from music_assistant.helpers.tags import AudioTags, async_parse_tags, get_embedded_image
 from music_assistant.helpers.track_filter import filter_tracks, get_track_filter
 from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES, parse_uri
 from music_assistant.models.music_provider import PROVIDER_FETCH_ERRORS, MusicProvider
@@ -947,8 +947,8 @@ class BuiltinProvider(MusicProvider):
                 provider_mappings=provider_mappings,
             )
 
-        # embedded art is served from the stream's own URL, which the image loader
-        # only fetches over http(s)
+        # embedded art is referenced by the stream's own URL, from which resolve_image
+        # only extracts it over http(s)
         if media_info.has_cover_image and url.startswith(("http://", "https://")):
             media_item.metadata.images = UniqueList(
                 [
@@ -964,12 +964,13 @@ class BuiltinProvider(MusicProvider):
             self._apply_stored_details(media_item)
         return media_item
 
-    async def resolve_image(self, path: str) -> str | bytes:
+    async def resolve_image(self, path: str) -> str | bytes | None:
         """
         Resolve an image from an image path.
 
         Returns the file path of a bundled image, the raw bytes of a custom uploaded image,
-        a remote URL / data URI as is, or a bundled provider asset inside our own package
+        the embedded cover of a track URL (None if it can not be extracted), any other
+        remote URL / data URI as is, or a bundled provider asset inside our own package
         directory. Any other local path is user-supplied and refused: it would let the image
         route read an arbitrary server file.
         """
@@ -994,6 +995,8 @@ class BuiltinProvider(MusicProvider):
             # restricted by the extension allowlist of the local file handling
             async with aiofiles.open(os.path.join(images_base, file_name), "rb") as imgfile:
                 return cast("bytes", await imgfile.read())
+        if path.startswith(("http://", "https://")) and await self._has_embedded_cover(path):
+            return await get_embedded_image(path) or None
         if path.startswith(REMOTE_IMAGE_PREFIXES):
             return path
         # bundled provider assets (e.g. the AI Radio cover) are local files served through
@@ -1681,6 +1684,21 @@ class BuiltinProvider(MusicProvider):
             url, media_info.raw, provider=self.instance_id, category=CACHE_CATEGORY_MEDIA_INFO
         )
         return media_info
+
+    async def _has_embedded_cover(self, url: str) -> bool:
+        """Return whether url is already known as a stream with a cover inside."""
+        # only look in the cache: the url may just as well be a picture, which must not be probed
+        cached_info = await self.mass.cache.get(
+            url,
+            provider=self.instance_id,
+            category=CACHE_CATEGORY_MEDIA_INFO,
+            allow_bypass=False,
+        )
+        if not cached_info:
+            return False
+        media_info = AudioTags.parse(cached_info)
+        # extracting a cover reads the stream to its end, which a live stream does not have
+        return media_info.has_cover_image and not _is_live_stream(media_info)
 
     async def _get_builtin_playlist_random_favorite_tracks(self) -> list[Track]:
         # favorites are personal, so the cached playlist is keyed on the user asking

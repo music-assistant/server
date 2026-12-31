@@ -2818,10 +2818,9 @@ async def test_a_found_host_that_does_not_answer_is_not_taken() -> None:
         assert provider._host_address == "192.168.1.23"
 
 
-async def test_a_failing_search_keeps_the_address() -> None:
-    """A network that cannot be searched leaves the stored address."""
-    with _moved_host([], set()) as (provider, search):
-        search.side_effect = OSError
+async def test_a_search_without_an_answer_keeps_the_address() -> None:
+    """A network on which no host answers leaves the stored address."""
+    with _moved_host([], set()) as (provider, _search):
         assert not await provider._follow_moved_host()
         assert provider._host_address == "192.168.1.23"
 

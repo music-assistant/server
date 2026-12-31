@@ -60,6 +60,7 @@ from music_assistant.controllers.streams.stream_sources import rank_provider_map
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import fold_pcm_to_stereo, pcm_container_bit_depth
 from music_assistant.helpers.datetime import local_clock_time_to_utc, utc_timestamp
+from music_assistant.helpers.ffmpeg import get_stereo_mix_offset
 from music_assistant.helpers.util import inference_thread_budget, is_arm
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -215,6 +216,28 @@ def album_loudness_from_tracks(
     # the mean energy, weighted by duration, comes close to a measurement of the whole album,
     # where a plain mean of the values can be off by several dB
     return round(10 * log10(energy / known_seconds), 2)
+
+
+def is_same_loudness(first: float | None, second: float | None) -> bool:
+    """Return whether two loudness values in LUFS are one, at the two decimals tags hold."""
+    return first is not None and second is not None and round(first, 2) == round(second, 2)
+
+
+def stereo_mix_loudness(
+    provided: float | None, measured: float | None, channels: int
+) -> float | None:
+    """
+    Return the loudness of the stereo mix of an item in LUFS, or None when it has no value.
+
+    :param provided: The loudness from tags or the music provider, which wins over the measured
+        one and is that of the audio in its own layout.
+    :param measured: The measured loudness, which is that of the stereo mix.
+    :param channels: Channel count of the audio.
+    """
+    # a tag can hold the measurement itself, and so the loudness of the stereo mix
+    if provided is None or is_same_loudness(provided, measured):
+        return measured
+    return provided + get_stereo_mix_offset(channels)
 
 
 def _get_row_value(row: Mapping[str, Any], key: str) -> Any:
@@ -1059,9 +1082,15 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :returns: One entry per given track, in the same order; None where no analysis exists.
         """
         results: list[AudioMetadata | None] = []
-        for analyses in await self._get_tracks_analysis(tracks, TRACK_EXPORT_AA_PRIORITY):
+        for copies in await self._get_tracks_analysis(tracks, TRACK_EXPORT_AA_PRIORITY):
             metadata: AudioMetadata | None = None
-            for analysis in analyses:
+            for _, by_domain in copies:
+                analysis = AudioAnalysisData()
+                # lowest priority first, so the first-listed domain wins each field,
+                # as in _merged_from_rows
+                for domain in reversed(TRACK_EXPORT_AA_PRIORITY):
+                    if (domain_analysis := by_domain.get(domain)) is not None:
+                        analysis.update(domain_analysis)
                 if (metadata := analysis.as_audio_metadata()) is not None:
                     break
             results.append(metadata)
@@ -1069,7 +1098,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
     async def get_album_loudness(self, tracks: Sequence[Track]) -> float | None:
         """
-        Return the integrated loudness of an album from the stored loudness of its tracks.
+        Return the integrated loudness of the stereo mix of an album from that of its tracks.
 
         Per track the value from tags or its provider wins over the measured one, as in
         playback. See album_loudness_from_tracks for how much of the album must be known.
@@ -1078,15 +1107,22 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         :returns: The loudness of the album in LUFS, or None when too little of it is known.
         """
         track_loudness: list[tuple[float | None, float | None]] = []
-        for track, analyses in zip(
+        for track, copies in zip(
             tracks,
             await self._get_tracks_analysis(tracks, LOUDNESS_PROVIDER_PRIORITY),
             strict=True,
         ):
-            loudness = next(
-                (a.loudness_integrated for a in analyses if a.loudness_integrated is not None),
-                None,
-            )
+            loudness = None
+            for mapping, by_domain in copies:
+                provided = by_domain.get(PROVIDER_LOUDNESS_DOMAIN)
+                measured = by_domain.get(LOUDNESS_ANALYSIS_DOMAIN)
+                loudness = stereo_mix_loudness(
+                    provided.loudness_integrated if provided else None,
+                    measured.loudness_integrated if measured else None,
+                    mapping.audio_format.channels,
+                )
+                if loudness is not None:
+                    break
             track_loudness.append((loudness, track.duration))
         return album_loudness_from_tracks(track_loudness)
 
@@ -1151,6 +1187,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         Persists the values under the virtual provider_loudness AA domain; during
         playback they take precedence over the builtin loudness measurement.
+
+        The values are the loudness of the audio as the source carries it: that of a 5.1 or
+        7.1 track in its own layout, not of its stereo mix.
 
         :param item_id: Provider-native item ID.
         :param provider_instance_id_or_domain: Music provider instance ID or domain.
@@ -2283,7 +2322,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         failure: tuple[str, datetime | None] | None = None
         try:
             await asyncio.wait_for(
-                provider.process_pcm_chunk(session_key, pcm_data),
+                provider.feed_pcm_chunk(session_key, pcm_data),
                 timeout=max_interval,
             )
             return
@@ -2659,44 +2698,43 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         live.reported = live.reported_by = None
 
     async def _get_tracks_analysis(
-        self, tracks: Sequence[Track], priority: tuple[str, ...]
-    ) -> list[list[AudioAnalysisData]]:
-        """Return the stored scalar analysis of each track's copies, in playback order."""
-        results: list[list[AudioAnalysisData]] = [[] for _ in tracks]
+        self, tracks: Sequence[Track], aa_domains: tuple[str, ...]
+    ) -> list[list[tuple[ProviderMapping, dict[str, AudioAnalysisData]]]]:
+        """Return the stored scalar analysis by AA domain of each track's copies, in play order."""
+        results: list[list[tuple[ProviderMapping, dict[str, AudioAnalysisData]]]] = [
+            [] for _ in tracks
+        ]
         if not self._database_ready or not tracks:
             return results
         available_aa_domains = self._available_aa_domains()
-        wanted_domains = [d for d in priority if d in available_aa_domains]
+        wanted_domains = [d for d in aa_domains if d in available_aa_domains]
         if not wanted_domains:
             return results
 
         prov_keys: dict[str, str | None] = {}
-        ranked_keys: list[list[tuple[str, str]]] = []
+        ranked_keys: list[list[tuple[ProviderMapping, tuple[str, str]]]] = []
         item_ids_by_prov_key: dict[str, set[str]] = defaultdict(set)
         for track in tracks:
-            track_keys: list[tuple[str, str]] = []
+            track_keys: list[tuple[ProviderMapping, tuple[str, str]]] = []
             for mapping in rank_provider_mappings(track.provider_mappings):
                 instance = mapping.provider_instance
                 if instance not in prov_keys:
                     prov_keys[instance] = self._analysis_provider_key(instance)
                 if (prov_key := prov_keys[instance]) is None:
                     continue
-                track_keys.append((prov_key, mapping.item_id))
+                track_keys.append((mapping, (prov_key, mapping.item_id)))
                 item_ids_by_prov_key[prov_key].add(mapping.item_id)
             ranked_keys.append(track_keys)
 
         domain_params = {f"domain{i}": domain for i, domain in enumerate(wanted_domains)}
         domain_placeholders = ",".join(f":{name}" for name in domain_params)
-        # rows arrive lowest priority first, so folding them in order lets the
-        # first-listed domain win each field, as in _merged_from_rows
-        priority_order = " ".join(f"WHEN :{name} THEN {i}" for i, name in enumerate(domain_params))
-        analysis_by_key: dict[tuple[str, str], AudioAnalysisData] = defaultdict(AudioAnalysisData)
+        analysis_by_key: dict[tuple[str, str], dict[str, AudioAnalysisData]] = defaultdict(dict)
         for prov_key, item_ids in item_ids_by_prov_key.items():
             for chunk in batched(item_ids, _AUDIO_METADATA_BATCH_SIZE, strict=False):
                 params: dict[str, Any] = {f"id{i}": item_id for i, item_id in enumerate(chunk)}
                 id_placeholders = ",".join(f":id{i}" for i in range(len(chunk)))
                 rows = await self.database.get_rows_from_query(
-                    "SELECT item_id, json_extract(header, '$.bpm') AS bpm, "
+                    "SELECT item_id, aa_provider_domain, json_extract(header, '$.bpm') AS bpm, "
                     "json_extract(header, '$.key') AS key, json_extract(header, '$.mode') AS mode, "
                     "json_extract(header, '$.brightness') AS brightness, "
                     "json_extract(header, '$.arousal') AS arousal, "
@@ -2704,8 +2742,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     f"FROM {AA_TABLE_ANALYSIS} "
                     "WHERE provider = :provider AND media_type = :media_type "
                     f"AND aa_provider_domain IN ({domain_placeholders}) "
-                    f"AND item_id IN ({id_placeholders}) AND json_valid(header) "
-                    f"ORDER BY CASE aa_provider_domain {priority_order} END DESC",
+                    f"AND item_id IN ({id_placeholders}) AND json_valid(header)",
                     {
                         **params,
                         **domain_params,
@@ -2715,19 +2752,22 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
                     limit=0,
                 )
                 for row in rows:
-                    analysis_by_key[(prov_key, row["item_id"])].update(
-                        AudioAnalysisData(
-                            bpm=_float_or_none(row["bpm"]),
-                            key=row["key"],
-                            mode=row["mode"],
-                            brightness=_float_or_none(row["brightness"]),
-                            arousal=_float_or_none(row["arousal"]),
-                            loudness_integrated=_float_or_none(row["loudness_integrated"]),
-                        )
+                    by_domain = analysis_by_key[(prov_key, row["item_id"])]
+                    by_domain[row["aa_provider_domain"]] = AudioAnalysisData(
+                        bpm=_float_or_none(row["bpm"]),
+                        key=row["key"],
+                        mode=row["mode"],
+                        brightness=_float_or_none(row["brightness"]),
+                        arousal=_float_or_none(row["arousal"]),
+                        loudness_integrated=_float_or_none(row["loudness_integrated"]),
                     )
 
         for index, track_keys in enumerate(ranked_keys):
-            results[index] = [analysis_by_key[key] for key in track_keys if key in analysis_by_key]
+            results[index] = [
+                (mapping, analysis_by_key[key])
+                for mapping, key in track_keys
+                if key in analysis_by_key
+            ]
         return results
 
     def _stream_item_key(self, streamdetails: StreamDetails) -> tuple[MediaType, str, str] | None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import pytest
 from aiohttp.test_utils import make_mocked_request
 
@@ -66,6 +68,29 @@ def test_build_code_redirect_url_trailing_separator() -> None:
         build_code_redirect_url("https://example.com/cb?foo=bar&", "tok")
         == "https://example.com/cb?foo=bar&code=tok"
     )
+
+
+@pytest.mark.parametrize(
+    ("return_url", "own_query"),
+    [
+        ("https://example.com/cb?next=https://example.com/page?", "next=https://example.com/page?"),
+        ("https://example.com/cb?a=1&next=/page?", "a=1&next=/page?"),
+        ("https://example.com/cb?next=/page?#/x", "next=/page?"),
+    ],
+    ids=["address_as_value", "after_another_parameter", "before_a_fragment"],
+)
+def test_build_code_redirect_url_keeps_a_value_that_ends_in_a_question_mark(
+    return_url: str, own_query: str
+) -> None:
+    """
+    A ? at the end of a parameter's value stays part of that value.
+
+    :param return_url: The URL, whose last parameter has a value that ends in a ?.
+    :param own_query: The query of that URL.
+    """
+    redirect_url = urlsplit(build_code_redirect_url(return_url, "tok"))
+
+    assert redirect_url.query == f"{own_query}&code=tok"
 
 
 def test_build_code_redirect_url_encodes_token() -> None:
@@ -141,15 +166,18 @@ def test_is_allowed_redirect_url_blocks_ambiguous_urls(url: str) -> None:
     [
         ("musicassistant://auth/callback", (True, "trusted")),
         ("https://my.home-assistant.io/redirect/oauth?x=1", (True, "trusted")),
-        ("http://homeassistant.local/", (True, "trusted")),
-        ("https://homeassistant.local/lovelace", (True, "trusted")),
         ("http://localhost:8095/#/home", (True, "trusted")),
         ("http://127.0.0.1:8095/?a=1&b=2", (True, "trusted")),
         ("http://[::1]:8095/x?a=1", (True, "trusted")),
-        ("http://[fd00::1]:8095/", (True, "trusted")),
-        ("http://192.168.1.20:8095/path?q=1#/frag", (True, "trusted")),
-        ("http://10.0.0.1/", (True, "trusted")),
+        ("http://192.168.1.10:8095/path?q=1#/frag", (True, "trusted")),
         ("https://ma.example.com/#/home", (True, "trusted")),
+        ("http://192.168.1.10:3000/", (True, "external")),
+        ("http://192.168.1.20:8095/path?q=1#/frag", (True, "external")),
+        ("http://homeassistant.local/", (True, "external")),
+        ("https://homeassistant.local/lovelace", (True, "external")),
+        ("http://10.0.0.1/", (True, "external")),
+        ("http://[fd00::1]:8095/", (True, "external")),
+        ("http://127.0.0.2:8095/", (True, "external")),
         ("https://other.example.com/cb?a=%40b%5C", (True, "external")),
         ("https://other.example.com/cb?email=a@b.example", (True, "external")),
         ("/relative/path", (False, "blocked")),

@@ -26,6 +26,7 @@ from music_assistant.constants import (
     PlaybackQuality,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.delivery import ItemDelivery
 from music_assistant.providers.chromecast.player import ChromecastPlayer
 from music_assistant.providers.sonos.player import SonosPlayer
@@ -52,6 +53,7 @@ def _controller(values: dict[str, str]) -> StreamsController:
     controller._base_url = "http://mass:8097"
     controller._boundary_mix_owners = {}
     controller.mass = mass = MagicMock()
+    controller.audio = StreamsAudio(mass)
     controller._item_delivery = ItemDelivery(controller)
     mass.player_queues.get.return_value = SimpleNamespace(
         crossfade_enabled=False,

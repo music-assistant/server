@@ -7,7 +7,7 @@ import socket
 import time
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
@@ -60,6 +60,7 @@ from music_assistant.providers.airplay.constants import (
 )
 from music_assistant.providers.airplay.player import AirPlayPlayer
 from music_assistant.providers.airplay.provider import AirPlayProvider
+from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 from tests.common import use_player_registry
 
@@ -1449,6 +1450,57 @@ async def test_volume_unmute_restores_volume(airplay_player: AirPlayPlayer) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("manufacturer", ["Samsung", "Samsung Electronics", "SAMSUNG"])
+async def test_a_samsung_is_sent_the_volume_it_reads_as_the_level(
+    airplay_player: AirPlayPlayer, manufacturer: str
+) -> None:
+    """A volume command and an unmute send a Samsung receiver the dB value of its own scale."""
+    airplay_player.device_info.manufacturer = manufacturer
+    send_cmd = _setup_running_stream(airplay_player)
+
+    await airplay_player.volume_set(20)
+    send_cmd.assert_awaited_once_with("VOLUME_DB=-12.944845")
+
+    airplay_player._attr_volume_muted = True
+    await airplay_player.volume_mute(False)
+    assert send_cmd.await_args_list[1:] == [call("VOLUME_DB=-12.944845")]
+
+
+@pytest.mark.asyncio
+async def test_a_samsung_is_silenced_by_a_mute_and_by_level_zero(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A mute and level 0 reach a Samsung receiver as silence, not as the end of its scale."""
+    airplay_player.device_info.manufacturer = "Samsung"
+    send_cmd = _setup_running_stream(airplay_player)
+
+    await airplay_player.volume_set(0)
+    await airplay_player.volume_mute(True)
+
+    assert send_cmd.await_args_list == [call("VOLUME=0"), call("VOLUME=0")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("manufacturer", "command"),
+    [("Samsung", "VOLUME_DB=-12.579308"), ("Test Manufacturer", "VOLUME=21")],
+)
+async def test_a_stream_starts_at_the_level_on_the_scale_of_the_receiver(
+    airplay_player: AirPlayPlayer, manufacturer: str, command: str
+) -> None:
+    """The level sent when a stream starts is on the volume scale of the receiver."""
+    airplay_player.device_info.manufacturer = manufacturer
+    airplay_player.device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
+    airplay_player._attr_volume_level = 21
+    stream = AirPlayStream(airplay_player)
+
+    with patch.object(stream, "send_cli_command", new_callable=AsyncMock) as send_command:
+        await stream._send_current_volume()
+
+    send_command.assert_awaited_once_with(command)
+
+
+@pytest.mark.asyncio
 async def test_volume_mute_no_stream(airplay_player: AirPlayPlayer) -> None:
     """Muting without a running stream should update state without CLI commands."""
     airplay_player.stream = None
@@ -1786,7 +1838,7 @@ def test_update_volume_from_device_keeps_native_parent_feedback(
 
 
 async def _report_device_level(
-    airplay_player: AirPlayPlayer, native_domain: str, volume: int, airplay_volume: float
+    airplay_player: AirPlayPlayer, native_domain: str, volume: int, airplay_volume: float | None
 ) -> MagicMock:
     """
     Have the device report a level while its native protocol owns the volume.
@@ -1794,7 +1846,7 @@ async def _report_device_level(
     :param airplay_player: The AirPlay protocol the device reports on.
     :param native_domain: Domain of the provider of the native protocol.
     :param volume: The reported level on the 0-100 scale.
-    :param airplay_volume: The reported AirPlay volume in dB.
+    :param airplay_volume: The reported AirPlay volume in dB, None for a report without one.
     :return: The running stream the level is set on.
     """
     player = _attach_to_player(airplay_player, own=_native_protocol(native_domain))
@@ -1841,6 +1893,17 @@ async def test_a_device_level_goes_back_exactly_as_the_device_reported_it(
 
     stream.send_cli_command.assert_awaited_once_with("VOLUME_DB=-28.650000")
     assert airplay_player._attr_volume_level == 5
+
+
+@pytest.mark.asyncio
+async def test_a_samsung_level_without_an_airplay_volume_goes_back_on_its_scale(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """A level a Samsung receiver reports without a dB value goes back as the dB value for it."""
+    airplay_player.device_info.manufacturer = "Samsung"
+    stream = await _report_device_level(airplay_player, "samsung", 20, None)
+
+    stream.send_cli_command.assert_awaited_once_with("VOLUME_DB=-12.944845")
 
 
 @pytest.mark.asyncio
@@ -2135,6 +2198,56 @@ async def test_adopting_a_device_level_keeps_the_next_report_visible(
         await adoptions.pop()
 
     assert airplay_player._attr_volume_level == 70
+
+
+@pytest.mark.asyncio
+async def test_a_mute_of_the_device_is_undone_by_an_unmute_right_after(
+    airplay_player: AirPlayPlayer,
+) -> None:
+    """
+    A mute and an unmute the device reports are both handed back, however soon they follow.
+
+    A Sonos muted with its own control reports -144 dB and, once unmuted, the level it had.
+    It stays silent until that level is set over AirPlay.
+    """
+    airplay_player.config.get_value.return_value = False  # type: ignore[attr-defined]
+    airplay_player._attr_volume_level = 3
+    stream = MagicMock(running=True)
+
+    def _deliver(_command: str) -> None:
+        # what the running stream does for every level it delivers
+        airplay_player.last_command_sent = time.time()
+        airplay_player.suppress_volume_reports()
+
+    stream.send_cli_command = AsyncMock(side_effect=_deliver)
+    airplay_player.stream = stream
+    adoptions: list[Coroutine[Any, Any, None]] = []
+    airplay_player.mass.create_task = MagicMock(side_effect=adoptions.append)  # type: ignore[method-assign]
+    sync_volume = cast("MagicMock", airplay_player.provider).bridge_manager.sync_volume
+
+    airplay_player.update_volume_from_device(0, -144.0)
+    while adoptions:
+        await adoptions.pop()
+
+    stream.send_cli_command.assert_awaited_once_with("VOLUME=0")
+    assert airplay_player.volume_muted is True
+    assert airplay_player._attr_volume_level == 3
+    sync_volume.assert_called_once_with(airplay_player.protocol_id)
+
+    # a device that echoes the zero does not get it again
+    airplay_player.update_volume_from_device(0, -144.0)
+    assert not adoptions
+
+    airplay_player.update_volume_from_device(3, -29.1)
+    while adoptions:
+        await adoptions.pop()
+
+    assert [call.args[0] for call in stream.send_cli_command.await_args_list] == [
+        "VOLUME=0",
+        "VOLUME_DB=-29.100000",
+    ]
+    assert airplay_player._attr_volume_muted is False
+    assert airplay_player._attr_volume_level == 3
 
 
 @pytest.mark.asyncio
@@ -3354,6 +3467,23 @@ def test_pin_pairing_keeps_its_own_setup_reason(airplay_player: AirPlayPlayer) -
 
     assert airplay_player.needs_setup is True
     assert airplay_player.setup_reason == "pairing_required"
+
+
+@pytest.mark.parametrize(
+    ("buffer_depth", "depth_ms"), [(0, 1000), (1500, 1500)], ids=["automatic", "set"]
+)
+def test_automatic_buffer_depth_is_that_of_the_device_family(
+    airplay_player: AirPlayPlayer, buffer_depth: int, depth_ms: int
+) -> None:
+    """A device whose family needs a deeper buffer gets it, unless a depth is set."""
+    _configure_player(airplay_player, {CONF_BUFFER_DEPTH: buffer_depth})
+    assert airplay_player.buffer_depth_ms == buffer_depth
+
+    with patch(
+        "music_assistant.providers.airplay.helpers.AIRPLAY_BUFFER_DEPTH_DEFAULTS",
+        (("*", "*", "*", 1000),),
+    ):
+        assert airplay_player.buffer_depth_ms == depth_ms
 
 
 @pytest.mark.parametrize(

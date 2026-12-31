@@ -314,6 +314,8 @@ class AudioBuffer:
         self._producer_error: Exception | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
         self.ready = asyncio.Event()
+        # set once the source had to wait for room, so it goes on at the pace of its reader
+        self.filled_up = asyncio.Event()
         self._cancel_callbacks: list[CancelCallback] = []
         self._ready_wait_lock = asyncio.Lock()
         # media second currently heard from this buffer (None if unknown),
@@ -365,6 +367,16 @@ class AudioBuffer:
     def is_buffering(self) -> bool:
         """Return whether the upstream source producer is still active."""
         return self._producer_task is not None and not self._producer_task.done()
+
+    @property
+    def paced_by_playback(self) -> bool:
+        """
+        Return whether the source only goes on as fast as its audio is played.
+
+        That is a realtime source, or one whose buffer filled up. Its provider stream slot stays
+        taken for about as long as its item plays.
+        """
+        return self.is_realtime or self.filled_up.is_set()
 
     @property
     def eof(self) -> bool:
@@ -1177,6 +1189,7 @@ class AudioBuffer:
                 self._chunks.popleft()
                 self._discarded_chunks += 1
                 continue
+            self.filled_up.set()
             await self._space_available.wait()
 
     def _evict_floor(self) -> int:

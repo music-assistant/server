@@ -12,8 +12,10 @@ from music_assistant_models.provider import ProviderManifest
 
 from music_assistant import providers
 from music_assistant.constants import CONF_PROVIDERS
+from music_assistant.controllers.config.migrations import migrate
 from music_assistant.controllers.webserver import WebserverController
 from music_assistant.helpers.util import load_provider_module
+from music_assistant.models.auth_provider import AuthProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.testing import full_mass_context
 
@@ -139,15 +141,50 @@ async def test_the_sign_in_loads_before_the_other_dependents_of_hass(
     assert hass_players.sign_in_listed_at_init is True
 
 
+async def test_the_stored_self_registration_becomes_the_create_users_option(
+    mass_with_manifests: MusicAssistant,
+) -> None:
+    """Settings with self-registration off and no sign-in config yet start with create users off."""
+    mass = mass_with_manifests
+    await mass.config.create_builtin_provider_config("hass_auth")
+    default_config = mass.config.get(f"{CONF_PROVIDERS}/hass_auth")
+    mass.config.remove(f"{CONF_PROVIDERS}/hass_auth")
+    mass.config.set("core/webserver/values/auth_allow_self_registration", False)
+
+    await migrate(mass.config._data)
+    await mass.config.create_builtin_provider_config("hass")
+    await mass._load_builtin_providers()
+    await mass.load_provider("hass")
+
+    sign_in = mass.get_provider("hass_auth")
+    assert isinstance(sign_in, AuthProvider)
+    assert sign_in.get_config_value("create_users") is False
+    config = await mass.config.get_provider_config("hass_auth")
+    assert config.to_raw() == {
+        **default_config,
+        "values": {"create_users": False},
+        "default_name": default_config["name"],
+    }
+
+
 async def test_safe_mode_starts_without_the_sign_in(tmp_path: Path) -> None:
     """In safe mode hass is not loaded, so the server starts without the sign-in or an error."""
     data_path = tmp_path / "data"
     data_path.mkdir()
     hass_conf = {"type": "plugin", "domain": "hass", "instance_id": "hass", "enabled": True}
-    (data_path / "settings.json").write_text(json.dumps({CONF_PROVIDERS: {"hass": hass_conf}}))
+    (data_path / "settings.json").write_text(
+        json.dumps(
+            {
+                CONF_PROVIDERS: {"hass": hass_conf},
+                "core": {"webserver": {"values": {"auth_allow_self_registration": False}}},
+            }
+        )
+    )
 
     async with full_mass_context(tmp_path, safe_mode=True) as mass:
         assert mass.get_provider("hass") is None
+        # the options of a sign-in that is not loaded are kept as they are stored
+        assert mass.config.get(f"{CONF_PROVIDERS}/hass_auth/values") == {"create_users": False}
         assert (await mass.config.get_provider_config("hass_auth")).last_error is None
         assert await _listed_sign_ins(mass) == ["builtin"]
 

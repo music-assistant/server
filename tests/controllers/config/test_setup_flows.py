@@ -386,6 +386,22 @@ async def test_finish_step_id_reflects_library_import(
     assert finish_step.step_id == expected_step_id
 
 
+async def test_a_flow_that_chooses_its_ending_keeps_it(flow_mass: MusicAssistant) -> None:
+    """The FINISH step a flow sets is not replaced when its provider is created."""
+
+    async def run_setup(session: SetupSession) -> None:
+        session.finish_step_id = "finish_own"
+        await session.finish({})
+
+    with (
+        _use_flow(flow_mass, run_setup),
+        _use_provider_module((), {ProviderFeature.LIBRARY_TRACKS}),
+    ):
+        step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
+    assert step.type == FlowStepType.FINISH
+    assert step.step_id == "finish_own"
+
+
 async def test_zero_input_library_provider_finish_step_id(flow_mass: MusicAssistant) -> None:
     """A flow-less provider's synthesized FINISH step carries the library-import copy too."""
     with (
@@ -2582,11 +2598,10 @@ async def test_spotify_flow_hosted_bounce_roundtrip(
         assert step.flow_id in base64.urlsafe_b64decode(state + "=" * (-len(state) % 4)).decode()
         session = flow_mass.config._setup_flows[step.flow_id].session
         await _fire_callback(flow_mass, step.flow_id, "code=auth_code&state=xyz")
-        # playback needs an explicit backend choice; stay on librespot here
+        # the soloist step holds the backend choice; stay on librespot here
         await _wait_for(
             lambda: (
-                session.current_step is not None
-                and session.current_step.step_id == "playback_backend"
+                session.current_step is not None and session.current_step.step_id == "soloist_terms"
             )
         )
         await flow_mass.config.submit_setup_flow(
@@ -3086,11 +3101,10 @@ async def test_spotify_flow_rejects_playback_authorized_by_another_account(
         step = await flow_mass.config.setup_provider(FAKE_DOMAIN)
         session = flow_mass.config._setup_flows[step.flow_id].session
         await _fire_callback(flow_mass, step.flow_id, "code=auth_code&state=xyz")
-        # playback needs an explicit backend choice; stay on librespot here
+        # the soloist step holds the backend choice; stay on librespot here
         await _wait_for(
             lambda: (
-                session.current_step is not None
-                and session.current_step.step_id == "playback_backend"
+                session.current_step is not None and session.current_step.step_id == "soloist_terms"
             )
         )
         await flow_mass.config.submit_setup_flow(

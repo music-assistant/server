@@ -13,9 +13,9 @@ from music_assistant_models.enums import ConfigEntryType, MediaType
 
 from music_assistant.constants import LOUDNESS_MEASUREMENT_MIN_LUFS
 from music_assistant.controllers.streams.audio_analysis import PROVIDER_LOUDNESS_DOMAIN
-from music_assistant.helpers.audio import parse_ebur128_metrics
+from music_assistant.helpers.audio import arriving_audio_format, parse_ebur128_metrics
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.ffmpeg import FFMpeg
+from music_assistant.helpers.ffmpeg import FFMpeg, get_stereo_mix_offset
 from music_assistant.helpers.tags import write_replaygain_track_gain
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
@@ -207,8 +207,11 @@ class LoudnessAnalysisProvider(AudioAnalysisProvider):
             return
         if analysis.loudness_integrated is None:
             return
+        # the measurement is that of the stereo mix, the tag is for the audio as the file holds it
+        mix_offset = get_stereo_mix_offset(arriving_audio_format(streamdetails).channels)
+        loudness = analysis.loudness_integrated - mix_offset
         # ReplayGain 2.0: track_gain_db = -18 - loudness_lufs
-        track_gain_db = -18.0 - analysis.loudness_integrated
+        track_gain_db = -18.0 - loudness
         ok = await write_replaygain_track_gain(streamdetails.path, track_gain_db)
         if ok:
             self.logger.debug(

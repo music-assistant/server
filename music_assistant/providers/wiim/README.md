@@ -230,7 +230,10 @@ the [Player Controller README](../../controllers/players/README.md)).
 A stereo pair made in the WiiM Home app (a native set) is one player: the leader's. Its leader
 reports the set channel of each set speaker while the pair plays alone, and the left or right
 channel while the pair is part of a larger group. The coordinator keeps the set per leader in the
-persistent cache, so it is still known after a restart while the pair is grouped. The leader then
+persistent cache, so it is still known after a restart while the pair is grouped, and while the
+leader is offline or disabled. The set is forgotten when the player of its leader is removed for
+good (`on_protocol_removed`), and at the provider start when its leader has no stored config; its
+other speakers can then get a player of their own. The leader of a known set
 reports the set's channel layout (stereo for a pair) and the multi-channel player type. The player
 of a set speaker is removed (`remove_absorbed_players`), and discovery looks again for a speaker
 that left the set. Set speakers are no group members and no grouping candidates. A pair can only

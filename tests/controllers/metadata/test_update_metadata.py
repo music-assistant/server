@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
@@ -132,3 +133,15 @@ async def test_update_still_fails_on_a_missing_item_while_the_item_exists(
         pytest.raises(MediaNotFoundError),
     ):
         await mass.metadata.update_metadata(artist, force_refresh=True)
+
+
+async def test_updates_follow_each_other_without_a_wait(mass: MusicAssistant) -> None:
+    """A second update starts right after the first, the providers pace their own lookups."""
+    artist = await _add_artist(mass)
+
+    with patch.object(mass.metadata, "_update_artist_metadata", AsyncMock()) as update:
+        async with asyncio.timeout(2):
+            await mass.metadata.update_metadata(artist)
+            await mass.metadata.update_metadata(artist)
+
+    assert update.await_count == 2

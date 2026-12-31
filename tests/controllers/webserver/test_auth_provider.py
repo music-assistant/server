@@ -7,9 +7,10 @@ import html
 import json
 import re
 from dataclasses import replace
+from importlib import resources
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from aiohttp import web
@@ -22,6 +23,7 @@ from music_assistant_models.provider import ProviderManifest
 
 from music_assistant.constants import CONF_PROVIDERS, HOMEASSISTANT_SYSTEM_USER
 from music_assistant.controllers.webserver import WebserverController
+from music_assistant.controllers.webserver.controller import SIGN_IN_CONSENT_HEADERS
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     _parse_provider_user_arg,
     set_current_user,
@@ -59,6 +61,10 @@ CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 TRUSTED_RETURN_URL = "http://192.168.1.50:8095/?view=login#/home"
 APP_RETURN_URL = "musicassistant://auth/callback"
 EXTERNAL_RETURN_URL = 'https://other.example.com:8443/app?a=1&b="2"#/home'
+# the English texts that translated clients show, which the reason of a refusal has as well
+SOURCE_ERRORS: dict[str, str] = json.loads(
+    resources.files("music_assistant").joinpath("strings.json").read_text(encoding="utf-8")
+)["errors"]
 STORED_CONF = {"type": "auth", "domain": DOMAIN, "instance_id": INSTANCE_ID, "enabled": True}
 
 
@@ -189,6 +195,7 @@ async def idp(mass_auth: MusicAssistant) -> AsyncGenerator[IdentityAuthProvider]
     """Load an identity provider on a server whose auth manager is set up."""
     webserver = mass_auth.webserver
     webserver.config = await mass_auth.config.get_core_config("webserver")
+    webserver._auto_base_url = "{0.scheme}://{0.netloc}".format(urlsplit(TRUSTED_RETURN_URL))
     # creating a user migrates playlog rows through the music controller
     music = MagicMock(unschedule_provider_sync=AsyncMock())
     music.database.execute = AsyncMock()
@@ -331,7 +338,7 @@ async def test_redirect_sign_in_refuses_an_unknown_method(idp: IdentityAuthProvi
     callback = await auth.handle_oauth_callback("code", pending.state)
 
     assert callback == AuthResult(success=False, error="Invalid provider")
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider) -> None:
@@ -353,7 +360,7 @@ async def test_a_sign_in_that_can_not_start_tells_why(idp: IdentityAuthProvider)
     }
     assert response.status == 400
     assert response.text == "The identity provider is not available"
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 async def test_redirect_sign_in_dispatches_to_the_auth_provider(
@@ -447,7 +454,7 @@ async def test_unload_drops_a_sign_in_started_with_the_method_id(
     await mass.unload_provider(INSTANCE_ID)
 
     assert auth.pending_logins.pop(started[1].state) is None
-    assert not auth.authorization_codes._codes
+    assert not auth.authorization_codes._codes._entries
 
 
 @pytest.mark.parametrize(
@@ -456,7 +463,7 @@ async def test_unload_drops_a_sign_in_started_with_the_method_id(
         (None, "The identity provider refused", "idp_refused"),
         (
             ExternalIdentity(provider_type=AuthProviderType.OIDC, issuer="i", subject="s"),
-            "No Music Assistant account belongs to this sign-in",
+            SOURCE_ERRORS["login_no_account"],
             "login_no_account",
         ),
     ],
@@ -512,9 +519,7 @@ async def test_a_username_or_an_unverified_email_never_links(
 
     result = await _sign_in(idp, _identity("sub-1", username="alice", email=email))
 
-    assert result == AuthResult(
-        success=False, error="No Music Assistant account belongs to this sign-in"
-    )
+    assert result == AuthResult(success=False, error=SOURCE_ERRORS["login_no_account"])
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert len(await auth.list_users()) == 1
 
@@ -542,6 +547,26 @@ async def test_a_verified_email_links_the_identity_to_its_user(idp: IdentityAuth
     assert len(await auth.list_users()) == 1
 
 
+async def test_a_user_created_without_a_password_signs_in_with_its_verified_email(
+    idp: IdentityAuthProvider,
+) -> None:
+    """The first sign-in finds the user, which then lists the id that sign-in starts with."""
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user_with_api("alice", email="alice@example.com")
+
+    result = await _sign_in(idp, _identity("sub-1", email="alice@example.com", email_verified=True))
+
+    assert result.user is not None
+    assert result.user.user_id == user.user_id
+    assert not result.user.has_password
+    for login_methods in (["idp"], ["password", "idp"]):
+        user_info = await auth.get_user_info(user.user_id)
+        assert user_info is not None
+        assert user_info.login_methods == login_methods
+        assert [listed.login_methods for listed in await auth.list_users()] == [login_methods]
+        await auth.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
+
+
 @pytest.mark.parametrize("first", ["linked_user", "created_user"])
 async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
     idp: IdentityAuthProvider, caplog: pytest.LogCaptureFixture, first: str
@@ -563,10 +588,7 @@ async def test_a_verified_email_does_not_add_a_second_account_of_an_issuer(
 
     result = await _sign_in(idp, _identity("sub-2", username="somebody", **email))
 
-    assert result == AuthResult(
-        success=False,
-        error="The Music Assistant account with this email address belongs to another sign-in",
-    )
+    assert result == AuthResult(success=False, error=SOURCE_ERRORS["login_email_linked_elsewhere"])
     assert "user 'alice' has its email address" in caplog.text
     assert await auth.identities.get_identity(ISSUER, "sub-2") is None
     assert [user.user_id for user in await auth.list_users()] == [holder.user_id]
@@ -590,11 +612,7 @@ async def test_an_administrator_is_never_linked_by_email(
 
     refused = await _sign_in(idp, identity)
 
-    assert refused == AuthResult(
-        success=False,
-        error="This sign-in has to be linked to the administrator account with this email "
-        "address first",
-    )
+    assert refused == AuthResult(success=False, error=SOURCE_ERRORS["login_admin_not_linked"])
     assert "administrator 'admin' has its email address" in caplog.text
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
     assert [user.user_id for user in await auth.list_users()] == [admin.user_id]
@@ -840,7 +858,7 @@ async def test_a_sign_in_to_link_is_not_completed_by_a_browser(
     }
     assert not result.success
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("starter", [None, UserRole.GUEST, "unknown_purpose"])
@@ -869,7 +887,7 @@ async def test_a_sign_in_to_link_needs_a_user_who_can_link(
         if starter == "unknown_purpose"
         else "purpose link requires the connection of a user who can link a sign-in",
     }
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("linked_to", ["another_user", "the_same_user", "a_deleted_user"])
@@ -971,7 +989,7 @@ async def test_a_sign_in_test_hands_its_identity_to_the_one_who_started_it(
     create_token.assert_not_awaited()
     assert await auth.list_users() == []
     assert await auth.identities.get_identity(ISSUER, "sub-1") is None
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
     assert not auth._sign_in_tests
 
 
@@ -1004,7 +1022,7 @@ async def test_a_failed_sign_in_test_tells_the_one_who_started_it(
             await test.identity
         assert error.value.translation_key == "idp_refused"
     auth.end_sign_in_test(test)
-    assert not auth.pending_logins._pending
+    assert not auth.pending_logins._pending._entries
     assert not auth._sign_in_tests
 
 
@@ -1146,18 +1164,39 @@ async def test_the_callback_asks_before_it_returns_to_another_site(
     assert response.headers["Referrer-Policy"] == "no-referrer"
     assert response.headers["Cache-Control"] == "no-store"
     page = response.text or ""
-    assert "<b>https://other.example.com:8443</b>" in page
-    assert "is requesting access to your Music Assistant instance" in page
+    assert ">https://other.example.com:8443</p>" in page
+    assert "Your sign-in to Music Assistant goes to:" in page
+    assert "Set this address as the External URL" in page
+    assert "requesting access" not in page
+    assert "uthorize" not in page
     assert "<script" not in page
-    links = [html.unescape(link) for link in re.findall(r'href="([^"]*)"', page)]
+    links = _get_links(page)
     assert len(links) == 2
     base, code = links[0].split("&code=")
     code = code.split("&", maxsplit=1)[0]
     assert base == 'https://other.example.com:8443/app?a=1&b="2"'
     assert links[0] == f"{base}&code={code}&state={state}#/home"
-    assert links[1] == "/"
+    assert links[1] == (
+        f"{base}&error=access_denied&error_description=The%20sign-in%20was%20cancelled"
+        f"&state={state}#/home"
+    )
+    assert code not in links[1]
     entry = idp.mass.webserver.auth.authorization_codes.redeem(code, state, CLIENT_VERIFIER)
     assert entry is not None
+
+
+async def test_the_callback_asks_before_it_returns_to_another_private_address(
+    idp: IdentityAuthProvider,
+) -> None:
+    """A client on an address of the local network other than the base URL is asked first."""
+    idp.identity = _identity("sub-1")
+    state = await _start_direct_sign_in(idp, return_url="http://192.168.1.66:8095/")
+
+    response = await _callback(idp, state, "code=idp_code")
+
+    assert response.status == 200
+    assert "Location" not in response.headers
+    assert ">http://192.168.1.66:8095</p>" in (response.text or "")
 
 
 async def test_the_callback_does_not_return_to_a_blocked_address(
@@ -1188,8 +1227,8 @@ async def test_the_callback_does_not_return_to_a_blocked_address(
         (
             "error=access_denied&error_description=idp-text",
             "idp_refused",
-            "The identity provider refused the sign-in",
-            "The sign-in was cancelled or refused",
+            SOURCE_ERRORS["idp_refused"],
+            SOURCE_ERRORS["idp_refused"],
         ),
         (
             "code=idp_code",
@@ -1240,10 +1279,12 @@ async def test_a_failed_callback_tells_the_client_why(
     else:
         assert response.status == 400
         assert "Location" not in response.headers
-        assert page_text in (response.text or "")
-        assert "other.example.com" not in (response.text or "")
-    assert not idp.mass.webserver.auth.pending_logins._pending
-    assert not idp.mass.webserver.auth.authorization_codes._codes
+        page = response.text or ""
+        assert page_text in page
+        assert "Back to https://other.example.com:8443<" in page
+        assert _get_links(page) == [EXTERNAL_RETURN_URL]
+    assert not idp.mass.webserver.auth.pending_logins._pending._entries
+    assert not idp.mass.webserver.auth.authorization_codes._codes._entries
 
 
 async def test_the_client_is_told_when_too_many_codes_are_open(idp: IdentityAuthProvider) -> None:
@@ -1252,7 +1293,7 @@ async def test_the_client_is_told_when_too_many_codes_are_open(idp: IdentityAuth
     idp.identity = _identity("sub-1")
     for _ in range(MAX_AUTHORIZATION_CODES):
         auth.authorization_codes.issue(_start_pending(idp.mass, INSTANCE_ID), idp.identity)
-        auth.pending_logins._pending.clear()
+        auth.pending_logins._pending._entries.clear()
     state = await _start_direct_sign_in(idp)
 
     response = await _callback(idp, state, "code=idp_code")
@@ -1279,7 +1320,7 @@ async def test_a_one_time_code_that_does_not_match_fails_alike(
     state = await _start_direct_sign_in(idp)
     code = _returned_code(await _callback(idp, state, "code=idp_code"))
     if wrong == "expired":
-        next(iter(auth.authorization_codes._codes.values())).expires_at = 0
+        next(iter(auth.authorization_codes._codes._entries.values())).expires_at = 0
 
     failure = await auth.exchange_authorization_code(
         "w.other" if wrong == "state" else state,
@@ -1390,7 +1431,7 @@ async def test_a_one_time_code_links_only_for_the_user_who_started_it(
             "This sign-in was started by another user", "authentication_failed"
         )
         assert stored is None
-    assert not auth.authorization_codes._codes
+    assert not auth.authorization_codes._codes._entries
 
 
 @pytest.mark.parametrize(
@@ -1432,8 +1473,15 @@ async def test_a_sign_in_to_link_asks_before_it_returns_to_another_address(
         assert response.status == 200
         assert "Location" not in response.headers
         page = response.text or ""
-        assert "wants to add the account you just signed in with" in page
-        assert "is requesting access" not in page
+        assert "You are adding the account you just signed in with" in page
+        assert "Continue only if you started this yourself" in page
+        assert f">{urlsplit(return_url).scheme}://{urlsplit(return_url).netloc}</p>" in page
+        assert "Your sign-in to Music Assistant goes to" not in page
+        assert "wants to add" not in page
+        assert "consent-hint" not in page
+        cancel = _get_links(page)[1]
+        assert parse_qs(urlsplit(cancel).query)["error"] == ["access_denied"]
+        assert "code=" not in cancel
     else:
         assert response.status == 302
         assert _returned_code(response)
@@ -1469,7 +1517,221 @@ async def test_a_refused_sign_in_without_a_one_time_code_gets_the_error_page(
     assert response.status == 400
     assert "Location" not in response.headers
     assert "The sign-in was cancelled or refused" in (response.text or "")
-    assert not auth.pending_logins._pending
+    assert _get_links(response.text or "") == [TRUSTED_RETURN_URL]
+    assert not auth.pending_logins._pending._entries
+
+
+@pytest.mark.parametrize(
+    "return_url",
+    [
+        "https://my.home-assistant.io/redirect/oauth?state=abc%2B1&x=2",
+        APP_RETURN_URL,
+        TRUSTED_RETURN_URL,
+        EXTERNAL_RETURN_URL,
+    ],
+    ids=["home_assistant", "mobile_app", "private_address", "address_that_is_asked_about"],
+)
+async def test_a_sign_in_started_on_the_sign_in_page_leads_back_there_when_it_fails(
+    idp: IdentityAuthProvider, return_url: str
+) -> None:
+    """
+    The error page of a sign-in that the sign-in page started leads back to that page.
+
+    :param return_url: The URL the client that opened the sign-in page returns to.
+    """
+    query = urlencode({"provider_id": "idp", "return_url": return_url})
+    request = make_mocked_request("GET", f"/auth/authorize?{query}", app=web.Application())
+    started = await idp.mass.webserver._handle_auth_authorize(request)
+    assert started.status == 200
+    authorization_url = json.loads(started.text or "")["authorization_url"]
+    (state,) = parse_qs(urlsplit(authorization_url).query)["state"]
+
+    response = await _callback(idp, state, "error=access_denied")
+
+    assert response.status == 400
+    page = response.text or ""
+    assert ">Back to the sign-in page<" in page
+    assert _get_sign_in_page_return_url(page) == return_url
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["signed_in", "refused"])
+@pytest.mark.parametrize(
+    "return_url", [TRUSTED_RETURN_URL, EXTERNAL_RETURN_URL], ids=["trusted", "asked_about"]
+)
+async def test_a_client_with_a_challenge_on_the_sign_in_page_gets_the_outcome(
+    idp: IdentityAuthProvider, return_url: str, fails: bool
+) -> None:
+    """
+    The code or the reason goes to the client, by the rules of auth/authorization_url.
+
+    :param return_url: The URL the client that opened the sign-in page returns to.
+    :param fails: Whether the identity provider refuses the sign-in.
+    """
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user(username="alice")
+    idp.identity = _identity("sub-1")
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    query = urlencode(
+        {
+            "provider_id": "idp",
+            "return_url": return_url,
+            "code_challenge": pkce_challenge(CLIENT_VERIFIER),
+            "code_challenge_method": "S256",
+        }
+    )
+    request = make_mocked_request("GET", f"/auth/authorize?{query}", app=web.Application())
+    started = await idp.mass.webserver._handle_auth_authorize(request)
+    authorization_url = json.loads(started.text or "")["authorization_url"]
+    (state,) = parse_qs(urlsplit(authorization_url).query)["state"]
+
+    with patch.object(auth, "create_token", AsyncMock(return_value="token")) as create_token:
+        response = await _callback(idp, state, "error=access_denied" if fails else "code=idp_code")
+
+    create_token.assert_not_awaited()
+    page = response.text or ""
+    if fails and return_url == EXTERNAL_RETURN_URL:
+        assert response.status == 400
+        assert "Back to https://other.example.com:8443<" in page
+        assert _get_links(page) == [EXTERNAL_RETURN_URL]
+        return
+    if return_url == TRUSTED_RETURN_URL:
+        assert response.status == 302
+        location = response.headers["Location"]
+    else:
+        assert response.status == 200
+        assert 'id="consentCard"' in page
+        location = _get_links(page)[0]
+    returned = parse_qs(urlsplit(location).query)
+    assert returned["state"] == [state]
+    if fails:
+        assert "error" in returned
+        assert "code" not in returned
+    else:
+        redeemed = await auth.redeem_sign_in_code(state, returned["code"][0], CLIENT_VERIFIER)
+        assert redeemed.user_id == user.user_id
+
+
+@pytest.mark.parametrize("with_challenge", [True, False], ids=["one_time_code", "token"])
+@pytest.mark.parametrize(
+    ("return_url", "has_hint"),
+    [
+        (EXTERNAL_RETURN_URL, True),
+        ("http://musicassistant.local:8095/", False),
+        ("http://100.64.0.5:8095/", False),
+    ],
+    ids=["public_address", "local_name", "local_ip_address"],
+)
+async def test_the_page_that_asks_names_the_external_url_only_for_an_address_it_accepts(
+    idp: IdentityAuthProvider, return_url: str, has_hint: bool, with_challenge: bool
+) -> None:
+    """
+    Both pages that ask point at the External URL setting only for a public address.
+
+    :param return_url: The URL the client returns to.
+    :param has_hint: Whether the page points at the setting.
+    :param with_challenge: Whether the client gets a one-time code, else a token.
+    """
+    auth = idp.mass.webserver.auth
+    user = await auth.create_user(username="alice")
+    idp.identity = _identity("sub-1")
+    await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    if with_challenge:
+        state = await _start_direct_sign_in(idp, return_url=return_url)
+    else:
+        started = await auth.get_auth_url("idp", return_url)
+        assert started["state"] is not None
+        state = started["state"]
+
+    page = (await _callback(idp, state, "code=idp_code")).text or ""
+
+    assert 'id="consentCard"' in page
+    assert ("const requiresConsent = true;" in page) is not with_challenge
+    assert ("Set this address as the External URL" in page) is has_hint
+    assert ("consent-hint" in page) is has_hint
+    assert "{HINT}" not in page
+
+
+@pytest.mark.parametrize("outcome", ["asks", "does_not_ask", "refused"])
+async def test_a_sign_in_without_a_challenge_asks_like_one_with_a_challenge(
+    idp: IdentityAuthProvider, outcome: str
+) -> None:
+    """
+    The page that carries the token asks first for an address the server does not know.
+
+    :param outcome: What the callback answers the sign-in with.
+    """
+    auth = idp.mass.webserver.auth
+    idp.identity = _identity("sub-1")
+    if outcome != "refused":
+        user = await auth.create_user(username="alice")
+        await auth.identities.add_identity(user.user_id, INSTANCE_ID, idp.identity)
+    return_url = TRUSTED_RETURN_URL if outcome == "does_not_ask" else EXTERNAL_RETURN_URL
+    state = (await auth.get_auth_url("idp", return_url))["state"]
+    assert state is not None
+
+    with patch.object(auth, "create_token", AsyncMock(return_value="the-token")):
+        response = await _callback(idp, state, "code=idp_code")
+
+    page = response.text or ""
+    links = _get_links(page)
+    if outcome == "does_not_ask":
+        assert response.status == 200
+        assert not response.headers.keys() & SIGN_IN_CONSENT_HEADERS.keys()
+        assert "const requiresConsent = false;" in page
+        assert links == []
+        assert "consent-card" not in page
+    elif outcome == "asks":
+        assert response.status == 200
+        assert SIGN_IN_CONSENT_HEADERS.items() <= response.headers.items()
+        assert "const requiresConsent = true;" in page
+        assert ">https://other.example.com:8443</p>" in page
+        assert "Your sign-in to Music Assistant goes to:" in page
+        assert "requesting access" not in page
+        base = 'https://other.example.com:8443/app?a=1&b="2"'
+        assert links == [
+            f"{base}&code=the-token#/home",
+            f"{base}&error=access_denied&error_description=The%20sign-in%20was%20cancelled"
+            f"&state={state}#/home",
+        ]
+    else:
+        assert response.status == 400
+        assert SOURCE_ERRORS["login_no_account"] in page
+        assert "Back to https://other.example.com:8443<" in page
+        assert links == [EXTERNAL_RETURN_URL]
+
+
+@pytest.mark.parametrize("failure", ["unknown_state", "blocked_address", "unexpected_error"])
+async def test_a_failed_sign_in_without_a_usable_address_leads_to_the_start_page(
+    idp: IdentityAuthProvider, failure: str
+) -> None:
+    """
+    The error page leads to the server itself when the client has no address to return to.
+
+    :param failure: Why there is no address.
+    """
+    pending = idp.mass.webserver.auth.pending_logins.start(
+        INSTANCE_ID,
+        AuthTransport.DIRECT,
+        "http://localhost/callback",
+        "v" * 43,
+        return_url="javascript:alert(1)",
+        client_code_challenge=pkce_challenge(CLIENT_VERIFIER),
+    )
+    error = RuntimeError("bug") if failure == "unexpected_error" else LoginFlowError("key", "<b>")
+    state = "unknown" if failure == "unknown_state" else pending.state
+
+    with patch.object(idp, "complete_authorization", AsyncMock(side_effect=error)):
+        response = await _callback(idp, state, "code=idp_code")
+
+    page = response.text or ""
+    assert response.status == (500 if failure == "unexpected_error" else 400)
+    assert "Sign-in failed" in page
+    assert ">Back to Music Assistant<" in page
+    assert _get_links(page) == ["/"]
+    assert "javascript:" not in page
+    assert "<b>" not in page
+    if failure == "unknown_state":
+        assert SOURCE_ERRORS["sign_in_expired"] in page
 
 
 async def test_a_malformed_code_never_reaches_the_provider(idp: IdentityAuthProvider) -> None:
@@ -1515,10 +1777,40 @@ async def _callback(idp: IdentityAuthProvider, state: str, query: str) -> web.Re
     :param state: The state of the sign-in.
     :param query: The query the browser returns with, next to the state.
     """
+    webserver = idp.mass.webserver
+    # the browser comes back on the callback address the sign-in was started with
+    pending = webserver.auth.pending_logins._pending._entries.get(state)
+    callback_url = pending.redirect_uri if pending else webserver.base_url
     request = make_mocked_request(
-        "GET", f"/auth/callback?{query}&state={state}", app=web.Application()
+        "GET",
+        f"/auth/callback?{query}&state={state}",
+        headers={"Host": urlsplit(callback_url).netloc},
+        app=web.Application(),
     )
-    return await idp.mass.webserver._handle_auth_callback(request)
+    return await webserver._handle_auth_callback(request)
+
+
+def _get_links(page: str) -> list[str]:
+    """
+    Return the addresses the links of a page lead to.
+
+    :param page: The HTML of the page.
+    """
+    return [html.unescape(link) for link in re.findall(r'<a [^>]*href="([^"]*)"', page)]
+
+
+def _get_sign_in_page_return_url(page: str) -> str:
+    """
+    Return the return_url of the sign-in page that the only link of a page leads to.
+
+    :param page: The HTML of the page.
+    """
+    (link,) = _get_links(page)
+    parts = urlsplit(link)
+    assert (parts.scheme, parts.netloc, parts.path, parts.fragment) == ("", "", "/login", "")
+    query = parse_qs(parts.query)
+    assert query.keys() == {"return_url"}
+    return query["return_url"][0]
 
 
 def _returned_code(response: web.Response) -> str:

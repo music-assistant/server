@@ -36,23 +36,27 @@ from music_assistant.providers.spotify.helpers import (
     pair_soloist_session,
     soloist_session_account,
 )
-from music_assistant.providers.spotify_connect.soloist import UnsupportedPlatformError
+from music_assistant.providers.spotify_connect.soloist import (
+    UnsupportedPlatformError,
+    setup_steps,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
+
+_SOLOIST_WITH_CONSENT = {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST, CONF_SOLOIST_CONSENT: True}
 
 
 async def test_soloist_branch_collects_consent_key_and_pairing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The soloist branch stores consent, API key and the flow-private session dir."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     paired_dirs = _record_pairing(monkeypatch)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
         ],
     )
@@ -65,28 +69,27 @@ async def test_soloist_branch_collects_consent_key_and_pairing(
     # a leftover librespot credential is of no further use
     assert setup_data[CONF_LIBRESPOT_CREDENTIALS] is None
     assert paired_dirs == [tmp_path / "spotify" / "pairing" / "flow1"]
-    assert _step_ids(session) == ["playback_backend", "soloist_terms", "soloist_api_key"]
+    assert _step_ids(session) == ["soloist_terms", "soloist_api_key"]
 
 
-async def test_consent_refusal_returns_to_the_backend_choice(
+async def test_soloist_without_consent_stays_on_the_soloist_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Refusing the soloist terms re-offers the backend choice with a clear error."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    """Going on with soloist without the download consent re-shows the step with an error."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: False},
-            {CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT},
+            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST, CONF_SOLOIST_CONSENT: False},
+            {CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT, CONF_SOLOIST_CONSENT: False},
         ],
     )
     setup_data: dict[str, Any] = {}
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    retry_call = session.form.await_args_list[2]
-    assert retry_call.kwargs["step_id"] == "playback_backend"
-    assert retry_call.kwargs["errors"] == {"base": "soloist_consent_required"}
+    assert _step_ids(session) == ["soloist_terms", "soloist_terms"]
+    retry_call = session.form.await_args_list[1]
+    assert retry_call.kwargs["errors"] == {CONF_SOLOIST_CONSENT: "soloist_consent_required"}
     assert setup_data[CONF_PLAYBACK_BACKEND] == BACKEND_LIBRESPOT
     assert setup_data[CONF_LIBRESPOT_CREDENTIALS] == "creds"
     # switching away from soloist wipes its secrets
@@ -98,9 +101,9 @@ async def test_consent_refusal_returns_to_the_backend_choice(
 async def test_unsupported_platform_falls_back_to_librespot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Picking soloist on an unsupported platform re-shows the choice with an error."""
+    """Where soloist cannot run the step says so, before and after soloist is picked."""
     monkeypatch.setattr(
-        setup_flow,
+        setup_steps,
         "verify_platform_supported",
         MagicMock(side_effect=UnsupportedPlatformError("x")),
     )
@@ -108,15 +111,21 @@ async def test_unsupported_platform_falls_back_to_librespot(
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
+            _SOLOIST_WITH_CONSENT,
             {CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT},
         ],
     )
     setup_data: dict[str, Any] = {}
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    retry_call = session.form.await_args_list[1]
-    assert retry_call.kwargs["step_id"] == "playback_backend"
-    assert retry_call.kwargs["errors"] == {"base": "soloist_unsupported_platform"}
+    assert _step_ids(session) == ["soloist_terms", "soloist_terms"]
+    for call in session.form.await_args_list:
+        assert call.kwargs["errors"] == {"base": "soloist_unsupported_platform"}
+        # the way out is on the form without asking for the advanced settings
+        backend_entry = call.args[0][0]
+        assert backend_entry.value == BACKEND_LIBRESPOT
+        assert backend_entry.advanced is False
+    # what was filled in stays on the form
+    assert session.form.await_args_list[1].args[0][1].value is True
     assert setup_data[CONF_PLAYBACK_BACKEND] == BACKEND_LIBRESPOT
 
 
@@ -124,13 +133,12 @@ async def test_short_api_key_is_rejected_and_reasked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A partial API key paste re-shows the key form until a plausible key is entered."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     _record_pairing(monkeypatch)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "short"},
             {CONF_SOLOIST_API_KEY: "k" * 20},
         ],
@@ -150,13 +158,12 @@ async def test_pairing_timeout_reshows_the_key_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A pairing step that expires re-shows the key form; a retry can then complete."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     paired_dirs = _record_pairing(monkeypatch)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
             # the stored key is kept on the retry by leaving the field empty
             {},
@@ -189,15 +196,14 @@ async def test_reconfigure_keeps_the_existing_paired_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Declining a re-pair keeps the existing session and skips the pairing step."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     paired_dirs = _record_pairing(monkeypatch)
     canonical = tmp_path / "spotify" / "spotify--test" / SOLOIST_DATA_DIR_NAME
     (canonical / "settings" / "Users" / "spotify-user-user").mkdir(parents=True)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {setup_flow.CONF_SOLOIST_REPAIR: False},
             # keep the stored API key
             {},
@@ -210,29 +216,25 @@ async def test_reconfigure_keeps_the_existing_paired_session(
         CONF_SOLOIST_API_KEY: "k" * 20,
     }
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    assert _step_ids(session) == [
-        "playback_backend",
-        "soloist_terms",
-        "soloist_repair",
-        "soloist_api_key",
-    ]
+    assert _step_ids(session) == ["soloist_terms", "soloist_repair", "soloist_api_key"]
     assert paired_dirs == []
     # the kept session stays where it is; no freshly paired dir is left to adopt
     assert setup_data[CONF_SOLOIST_SESSION_DIR] is None
     assert setup_data[CONF_SOLOIST_API_KEY] == "k" * 20
 
 
-async def test_a_key_set_up_elsewhere_skips_consent_and_key(
+async def test_a_key_set_up_elsewhere_prefills_consent_and_skips_the_key_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A key from another Soloist setup is taken over with its consent; pairing still runs."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     monkeypatch.setattr(setup_flow, "find_reusable_api_key", MagicMock(return_value="r" * 20))
     paired_keys = _record_pairing_keys(monkeypatch)
-    session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST}])
+    session = _make_session(tmp_path, [_SOLOIST_WITH_CONSENT])
     setup_data: dict[str, Any] = {}
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    assert _step_ids(session) == ["playback_backend"]
+    assert _step_ids(session) == ["soloist_terms"]
+    assert _consent_entry(session).value is True
     assert paired_keys == ["r" * 20]
     assert setup_data[CONF_SOLOIST_API_KEY] == "r" * 20
     assert setup_data[CONF_SOLOIST_CONSENT] is True
@@ -243,20 +245,20 @@ async def test_a_taken_over_key_is_asked_again_when_pairing_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failed pairing with a taken-over key re-shows the key step, which keeps it."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     monkeypatch.setattr(setup_flow, "find_reusable_api_key", MagicMock(return_value="r" * 20))
     paired_keys = _record_pairing_keys(monkeypatch, fail_first=True)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
+            _SOLOIST_WITH_CONSENT,
             # keep the taken-over key by leaving the field empty
             {},
         ],
     )
     setup_data: dict[str, Any] = {}
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    assert _step_ids(session) == ["playback_backend", "soloist_api_key"]
+    assert _step_ids(session) == ["soloist_terms", "soloist_api_key"]
     key_call = session.form.await_args_list[1]
     assert key_call.kwargs["errors"] == {"base": "soloist_pairing_failed"}
     assert paired_keys == ["r" * 20, "r" * 20]
@@ -266,16 +268,15 @@ async def test_a_taken_over_key_is_asked_again_when_pairing_fails(
 async def test_a_stored_key_takes_over_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A reconfigure with a stored key runs the consent and key steps as before."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    """A reconfigure with a stored key asks for the key, whatever other setups hold."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     find_key = MagicMock(return_value="r" * 20)
     monkeypatch.setattr(setup_flow, "find_reusable_api_key", find_key)
     _record_pairing(monkeypatch)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {},
         ],
     )
@@ -286,7 +287,7 @@ async def test_a_stored_key_takes_over_nothing(
         CONF_SOLOIST_API_KEY: "k" * 20,
     }
     await setup_flow._setup_playback(session, setup_data, "spotify-user")
-    assert _step_ids(session) == ["playback_backend", "soloist_terms", "soloist_api_key"]
+    assert _step_ids(session) == ["soloist_terms", "soloist_api_key"]
     find_key.assert_not_called()
     assert setup_data[CONF_SOLOIST_API_KEY] == "k" * 20
 
@@ -316,13 +317,12 @@ async def test_pairing_from_another_account_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pairing from a Spotify app signed in as someone else is refused and re-asked."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     paired_dirs = _record_pairing(monkeypatch, account="someoneelse")
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
             # the second attempt pairs with the right account
             {CONF_SOLOIST_API_KEY: "k" * 20},
@@ -349,13 +349,12 @@ async def test_a_matching_pairing_is_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Pairing from the same account completes on the first attempt."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     _record_pairing(monkeypatch, account="spotify-user")
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
         ],
     )
@@ -369,13 +368,12 @@ async def test_an_unknown_account_never_blocks_pairing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sign-in whose account could not be read must not turn a good pairing away."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     _record_pairing(monkeypatch, account="someoneelse")
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
         ],
     )
@@ -387,15 +385,14 @@ async def test_a_kept_session_on_another_account_forces_a_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Keeping a pairing that belongs to another account is not offered: it is redone."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     _record_pairing(monkeypatch, account="spotify-user")
     stored = tmp_path / "spotify" / "spotify--test" / SOLOIST_DATA_DIR_NAME / "settings" / "Users"
     (stored / "someoneelse-user").mkdir(parents=True)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {setup_flow.CONF_SOLOIST_REPAIR: False},
             {CONF_SOLOIST_API_KEY: "k" * 20},
             {CONF_SOLOIST_API_KEY: "k" * 20},
@@ -412,7 +409,7 @@ async def test_a_fresh_setup_preselects_soloist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A fresh install lands on soloist, the engine that serves every account."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
     monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
     await setup_flow._setup_playback(session, {}, "spotify-user")
@@ -424,7 +421,7 @@ async def test_a_reconfigure_without_a_stored_choice_preselects_librespot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An instance predating the backend choice runs librespot, so a reconfigure keeps it there."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
     session.context.kind = "reconfigure"
     monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
@@ -433,39 +430,127 @@ async def test_a_reconfigure_without_a_stored_choice_preselects_librespot(
     assert entries[0].value == BACKEND_LIBRESPOT
 
 
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_SOLOIST, True),
+        ("reconfigure", BACKEND_LIBRESPOT, False),
+        # an instance predating the choice runs librespot
+        ("reconfigure", None, False),
+    ],
+)
+async def test_the_backend_choice_is_advanced_unless_the_setup_is_on_librespot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    stored: str | None,
+    advanced: bool,
+) -> None:
+    """Librespot is only offered without asking to a setup that already runs on it."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
+    session.context.kind = kind
+    setup_data = {CONF_PLAYBACK_BACKEND: stored} if stored else {}
+    await setup_flow._setup_playback(session, setup_data, "spotify-user")
+    entries = session.form.await_args_list[0].args[0]
+    assert entries[0].advanced is advanced
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "advanced"),
+    [
+        ("setup", None, True),
+        ("reconfigure", BACKEND_LIBRESPOT, False),
+    ],
+)
+async def test_the_backend_choice_after_soloist_without_consent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    stored: str | None,
+    advanced: bool,
+) -> None:
+    """Only a setup on librespot keeps the choice in sight when the consent is missing."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    session = _make_session(
+        tmp_path,
+        [
+            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST, CONF_SOLOIST_CONSENT: False},
+            {CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT},
+        ],
+    )
+    session.context.kind = kind
+    setup_data = {CONF_PLAYBACK_BACKEND: stored} if stored else {}
+    await setup_flow._setup_playback(session, setup_data, "spotify-user")
+    retry_call = session.form.await_args_list[1]
+    assert retry_call.kwargs["errors"] == {CONF_SOLOIST_CONSENT: "soloist_consent_required"}
+    retry_entry = retry_call.args[0][0]
+    assert retry_entry.value == BACKEND_SOLOIST
+    assert retry_entry.advanced is advanced
+
+
 async def test_backend_choice_uses_expanded_options_for_card_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     The backend choice shows options as expanded cards with descriptions.
 
-    The single ConfigEntry uses expanded_options=True for visual grouping,
+    Its ConfigEntry uses expanded_options=True for visual grouping,
     preselects the stored choice or soloist by default.
     """
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
     monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
     await setup_flow._setup_playback(session, {}, "spotify-user")
     entries = session.form.await_args_list[0].args[0]
-    assert len(entries) == 1
+    assert [entry.key for entry in entries] == [CONF_PLAYBACK_BACKEND, CONF_SOLOIST_CONSENT]
     entry = entries[0]
-    assert entry.key == CONF_PLAYBACK_BACKEND
     assert entry.expanded_options is True
     assert [opt.value for opt in entry.options] == [BACKEND_SOLOIST, BACKEND_LIBRESPOT]
     assert entry.default_value == BACKEND_SOLOIST
+
+
+async def test_the_consent_belongs_to_the_soloist_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The download consent can only be given while soloist is the picked backend."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
+    session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    await setup_flow._setup_playback(session, {}, "spotify-user")
+    consent_entry = _consent_entry(session)
+    assert consent_entry.depends_on == CONF_PLAYBACK_BACKEND
+    assert consent_entry.depends_on_value == BACKEND_SOLOIST
+    # a new setup has given no consent yet
+    assert consent_entry.value is False
+
+
+async def test_a_consent_given_earlier_is_prefilled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reconfigure shows the consent the setup already holds."""
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
+    session = _make_session(tmp_path, [{CONF_PLAYBACK_BACKEND: BACKEND_LIBRESPOT}])
+    session.context.kind = "reconfigure"
+    monkeypatch.setattr(setup_flow, "_authorize_playback", AsyncMock(return_value="creds"))
+    setup_data = {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST, CONF_SOLOIST_CONSENT: True}
+    await setup_flow._setup_playback(session, setup_data, "spotify-user")
+    assert _consent_entry(session).value is True
 
 
 async def test_a_stored_choice_is_preselected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A reconfigure preselects whatever this instance already uses."""
-    monkeypatch.setattr(setup_flow, "verify_platform_supported", MagicMock())
+    monkeypatch.setattr(setup_steps, "verify_platform_supported", MagicMock())
     _record_pairing(monkeypatch)
     session = _make_session(
         tmp_path,
         [
-            {CONF_PLAYBACK_BACKEND: BACKEND_SOLOIST},
-            {CONF_SOLOIST_CONSENT: True},
+            _SOLOIST_WITH_CONSENT,
             {CONF_SOLOIST_API_KEY: "k" * 20},
         ],
     )
@@ -493,7 +578,8 @@ async def test_pairing_captures_its_output_and_redacts_the_api_key(
     (tmp_path / "data").mkdir()
     with caplog.at_level(logging.DEBUG):
         await pair_soloist_session(MagicMock(), api_key, tmp_path / "data")
-    _args, kwargs = spawns[0]
+    args, kwargs = spawns[0]
+    assert args[args.index("--integrator-name") + 1] == "music-assistant"
     # an unset stdout is inherited, which would put the argv on the server console
     assert kwargs["stdout"] is True
     assert kwargs["stderr"] == asyncio.subprocess.STDOUT
@@ -570,6 +656,12 @@ def _make_session(tmp_path: Path, form_answers: list[dict[str, Any]]) -> MagicMo
 def _step_ids(session: MagicMock) -> list[str]:
     """Return the step ids of every form shown, in order."""
     return [call.kwargs["step_id"] for call in session.form.await_args_list]
+
+
+def _consent_entry(session: MagicMock) -> Any:
+    """Return the download consent entry of the first form shown."""
+    entries = session.form.await_args_list[0].args[0]
+    return next(entry for entry in entries if entry.key == CONF_SOLOIST_CONSENT)
 
 
 def _record_pairing(monkeypatch: pytest.MonkeyPatch, account: str | None = None) -> list[Path]:

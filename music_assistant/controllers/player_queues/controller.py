@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_QUEUE_IDS,
@@ -135,6 +136,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
@@ -849,7 +851,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 
@@ -2017,21 +2019,38 @@ class PlayerQueuesController(
             data=queue.elapsed_time,
         )
 
-    def on_player_detached(self, player_id: str) -> None:
+    def on_player_detached(self, player_id: str, provider_unloading: bool = False) -> None:
         """
         Call when the protocol that rendered the audio of a player is detached from it.
 
-        The queue stays, with its items and the position to resume from: only its audio
-        and the work that was pending for it are released.
+        The queue stays, with its items and the position to resume from: only its audio, the
+        processing details of that audio and the work that was pending for it are released.
+        The audio and its details are kept while the provider unloads and the device still
+        fetches the stream of the queue.
 
         :param player_id: The player whose playback path is gone.
+        :param provider_unloading: The protocol goes because its provider unloads, not because
+            the provider lost the device.
         """
         queue_id = self.queue_id_for(player_id)
-        self.mass.streams.audio_processing.clear(queue_id)
+        queue_data = self._queue_data.get(queue_id)
+        # only the control of the device is gone then: without its audio the stream would
+        # cut the track off and go on with the next one
+        keep_audio = (
+            provider_unloading
+            and queue_data is not None
+            and queue_data.session_id is not None
+            and bool(self.mass.streams.requested_item_ids(queue_id, queue_data.session_id))
+        )
+        if not keep_audio:
+            self.mass.streams.audio_processing.clear(queue_id)
         self._cancel_pending_playback(queue_id)
         self._set_transitioning(queue_id, False)
-        if (queue_data := self._queue_data.get(queue_id)) is not None:
-            self._release_queue_audio(queue_id, queue_data)
+        if queue_data is not None:
+            if player := self.mass.players.get_player(player_id):
+                self._keep_detached_position(queue_data, player)
+            if not keep_audio:
+                self._release_queue_audio(queue_id, queue_data)
 
     def on_player_remove(self, player_id: str, permanent: bool) -> None:
         """
@@ -2452,6 +2471,26 @@ class PlayerQueuesController(
         # per-track updates during playback collapse into a single cache write
         self._schedule_queue_save(queue_id)
 
+    def set_shown_as(self, queue_id: str, queue_item_id: str, title: str | None) -> None:
+        """
+        Hide what a queue item is on every display that shows it, or show it again.
+
+        A hidden item shows the given title and the Music Assistant logo, without an artist or
+        album. An item that is not on the queue is ignored.
+
+        :param queue_id: The queue that holds the item.
+        :param queue_item_id: The item to hide or show.
+        :param title: The title to show instead, None to show the item itself.
+        """
+        queue_item = self.get_item(queue_id, queue_item_id)
+        if queue_item is None or get_shown_as(queue_item) == title:
+            return
+        if title is None:
+            del queue_item.extra_attributes[ATTR_SHOWN_AS]
+        else:
+            queue_item.extra_attributes[ATTR_SHOWN_AS] = title
+        self.signal_update(queue_id, items_changed=True)
+
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds, or None if it holds none."""
         if (queue_data := self.queue_data_or_none(queue_id)) is None:
@@ -2536,10 +2575,11 @@ class PlayerQueuesController(
             duration = queue_item.duration
         if queue_data.session_id is None:
             raise InvalidDataError("Queue session_id is None")
+        shown_as = get_shown_as(queue_item)
         media = PlayerMedia(
             uri=queue_item.uri,
             media_type=queue_item.media_type,
-            title=queue_item.name,
+            title=shown_as or queue_item.name,
             image_url=MASS_LOGO_ONLINE,
             duration=duration,
             stream_duration=stream_duration,
@@ -2550,7 +2590,7 @@ class PlayerQueuesController(
                 "original_uri": queue_item.uri,
             },
         )
-        if media_item := queue_item.media_item:
+        if not shown_as and (media_item := queue_item.media_item):
             media.title = (
                 f"{media_item.name} ({media_item.version})"
                 if media_item.version

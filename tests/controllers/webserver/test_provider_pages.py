@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiohttp import WSMsgType
-from music_assistant_models.auth import User, UserRole
+from music_assistant_models.auth import AuthProviderType, User, UserRole
 from music_assistant_models.enums import ProviderTier
 from music_assistant_models.errors import (
     ActionUnavailable,
@@ -404,6 +404,7 @@ async def test_role_change_ends_open_websockets(mass: MusicAssistant, location: 
     """A role change drops the user's addresses and ends the WebSockets open on them."""
     instance_id = await _register(mass, location)
     user, token = await _user(mass, UserRole.USER)
+    await mass.webserver.auth.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
     address = await _open(mass, token, instance_id)
     _, admin_token = await _user(mass, UserRole.ADMIN)
 

@@ -8,11 +8,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
@@ -22,7 +24,8 @@ from music_assistant.models.audio_analysis_provider import (
 from tests.common import collect_loop_errors
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import AudioFormat
+    from collections.abc import Awaitable, Callable
+
     from music_assistant_models.streamdetails import StreamDetails
 
 
@@ -41,7 +44,8 @@ class _StubProvider(AudioAnalysisProvider):
         return None
 
 
-def _make_provider() -> _StubProvider:
+def _provider_arguments() -> tuple[MagicMock, MagicMock, MagicMock]:
+    """Return a mocked server, manifest and config for a provider."""
     mass = MagicMock()
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
@@ -51,7 +55,11 @@ def _make_provider() -> _StubProvider:
     manifest.domain = "test_stub_provider"
     config = MagicMock()
     config.get_value = MagicMock(return_value="GLOBAL")
-    return _StubProvider(mass, manifest, config, supported_features=set())
+    return mass, manifest, config
+
+
+def _make_provider() -> _StubProvider:
+    return _StubProvider(*_provider_arguments(), supported_features=set())
 
 
 @pytest.mark.asyncio
@@ -893,3 +901,292 @@ async def test_ensure_models_loaded_declines_when_queued_behind_unload() -> None
     assert await loader is False
     assert loaded is False
     assert provider._models_loaded is False
+
+
+class _RecordingProvider(_StubProvider):
+    """Provider that takes the analysis audio and keeps what its hooks are handed."""
+
+    takes_analysis_audio = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.audio_format: AudioFormat | None = None
+        self.chunks: list[bytes] = []
+        self.chunks_at_finalize: list[int] = []
+        self.on_chunk: Callable[[str], Awaitable[None]] | None = None
+
+    async def _start_analysis(
+        self, session_id: str, streamdetails: StreamDetails, audio_format: AudioFormat
+    ) -> bool:
+        self.audio_format = audio_format
+        return True
+
+    async def process_pcm_chunk(self, session_id: str, pcm_chunk: bytes) -> None:
+        self.chunks.append(pcm_chunk)
+        if self.on_chunk is not None:
+            await self.on_chunk(session_id)
+
+    async def _finalize(self, session_id: str) -> AudioAnalysisData | None:
+        self.chunks_at_finalize.append(len(self.chunks))
+        return AudioAnalysisData(duration=1.0) if session_id in self._sessions else None
+
+
+def _encode(samples: np.ndarray, content_type: ContentType) -> bytes:
+    """Return integer samples at 16-bit scale as PCM in a sample format."""
+    if content_type == ContentType.PCM_S16LE:
+        return samples.astype("<i2").tobytes()
+    if content_type == ContentType.PCM_S32LE:
+        return (samples.astype(np.int64) << 16).astype("<i4").tobytes()
+    if content_type == ContentType.PCM_F32LE:
+        return (samples / 32768).astype("<f4").tobytes()
+    wide = (samples.astype(np.int32) << 8).astype("<i4").reshape(-1, 1)
+    return wide.view(np.uint8)[:, :3].tobytes()
+
+
+def _stream_format(
+    sample_rate: int, content_type: ContentType = ContentType.PCM_S16LE, channels: int = 2
+) -> AudioFormat:
+    bit_depth = {ContentType.PCM_S16LE: 16, ContentType.PCM_S24LE: 24}.get(content_type, 32)
+    return AudioFormat(
+        content_type=content_type, sample_rate=sample_rate, bit_depth=bit_depth, channels=channels
+    )
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+@pytest.mark.parametrize(
+    "content_type",
+    [ContentType.PCM_S16LE, ContentType.PCM_S24LE, ContentType.PCM_S32LE, ContentType.PCM_F32LE],
+)
+async def test_analysis_audio_is_the_mean_of_the_channels(
+    content_type: ContentType, channels: int
+) -> None:
+    """A stream up to 48 kHz arrives chunk for chunk as mono float, sample for sample."""
+    provider = _RecordingProvider(*_provider_arguments())
+    samples = np.random.default_rng(1).integers(-32768, 32768, size=(4410, channels))
+    pcm = _encode(samples, content_type)
+
+    await provider.start_analysis("s", MagicMock(), _stream_format(44100, content_type, channels))
+    await provider.feed_pcm_chunk("s", pcm)
+    await provider.feed_pcm_chunk("s", pcm)
+
+    assert provider.audio_format == _stream_format(44100, ContentType.PCM_F32LE, 1)
+    expected = (samples.sum(axis=1) / (32768 * channels)).astype("<f4").tobytes()
+    assert provider.chunks == [expected, expected]
+
+
+@pytest.mark.parametrize("stray", [1, 2, 3, 4, 5])
+async def test_a_partial_frame_at_the_end_of_a_chunk_is_dropped(stray: int) -> None:
+    """A 24-bit stereo chunk with stray bytes gives the same analysis audio as without them."""
+    provider = _RecordingProvider(*_provider_arguments())
+    samples = np.random.default_rng(1).integers(-32768, 32768, size=(4410, 2))
+    pcm = _encode(samples, ContentType.PCM_S24LE)
+
+    await provider.start_analysis("s", MagicMock(), _stream_format(44100, ContentType.PCM_S24LE))
+    await provider.feed_pcm_chunk("s", pcm)
+    await provider.feed_pcm_chunk("s", pcm + bytes(range(1, stray + 1)))
+    await provider.feed_pcm_chunk("s", pcm)
+
+    assert len(provider.chunks) == 3
+    assert set(provider.chunks) == {provider.chunks[0]}
+
+
+@pytest.mark.parametrize(
+    ("stream_rate", "analysis_rate"),
+    [
+        (22050, 22050),
+        (44100, 44100),
+        (48000, 48000),
+        (88200, 44100),
+        (96000, 48000),
+        (176400, 44100),
+        (192000, 48000),
+    ],
+)
+async def test_analysis_audio_is_halved_to_at_most_48_khz(
+    stream_rate: int, analysis_rate: int
+) -> None:
+    """The provider starts at the halved rate and gets whole seconds, the rest at the end."""
+    provider = _RecordingProvider(*_provider_arguments())
+    time_axis = np.arange(int(stream_rate * 3.5)) / stream_rate
+    tone = np.sin(2 * np.pi * 1000 * time_axis) * 16384
+    pcm = _encode(np.column_stack([tone, tone]), ContentType.PCM_S16LE)
+    second = stream_rate * 4
+
+    await provider.start_analysis("s", MagicMock(), _stream_format(stream_rate))
+    for start in range(0, len(pcm), second):
+        await provider.feed_pcm_chunk("s", pcm[start : start + second])
+    await provider.finalize("s")
+
+    assert provider.audio_format == _stream_format(analysis_rate, ContentType.PCM_F32LE, 1)
+    assert [len(chunk) // 4 for chunk in provider.chunks] == [
+        *[analysis_rate] * 3,
+        analysis_rate // 2,
+    ]
+    # _finalize came once, after the last of the audio
+    assert provider.chunks_at_finalize == [4]
+    audio = np.frombuffer(b"".join(provider.chunks), dtype="<f4")
+    expected = np.sin(2 * np.pi * 1000 * np.arange(len(audio)) / analysis_rate) * 0.5
+    edge = analysis_rate // 100
+    assert np.abs(audio - expected)[edge:-edge].max() < 1e-3
+
+
+async def test_a_provider_that_finalizes_itself_gets_the_held_back_audio_first() -> None:
+    """Audio still held back reaches a provider that finalizes from process_pcm_chunk."""
+    provider = _RecordingProvider(*_provider_arguments())
+
+    # as a provider at its cap does: on every chunk, so on the held back ones too
+    provider.on_chunk = provider.finalize
+    second = b"\x00" * 96000 * 4
+    await provider.start_analysis("s", MagicMock(), _stream_format(96000))
+    for _ in range(4):
+        await provider.feed_pcm_chunk("s", second)
+
+    # finalized during the second chunk of the stream: all of its two seconds arrived
+    assert sum(len(chunk) for chunk in provider.chunks) == 2 * 48000 * 4
+    assert provider.chunks_at_finalize == [2]
+    audio_analysis = provider.mass.streams.audio_analysis
+    cast("AsyncMock", audio_analysis.set_audio_analysis).assert_awaited_once()
+    cast("AsyncMock", audio_analysis.record_analysis_failure).assert_not_awaited()
+
+
+async def _start_with_a_held_back_second(provider: _RecordingProvider) -> None:
+    """Start a session of 1.001 s at 96 kHz: a whole second and a short tail are held back."""
+    await provider.start_analysis("s", MagicMock(), _stream_format(96000))
+    await provider.feed_pcm_chunk("s", b"\x00" * 96000 * 4)
+    await provider.feed_pcm_chunk("s", b"\x00" * 96 * 4)
+    assert provider.chunks == []
+
+
+async def test_a_provider_that_finalizes_itself_on_held_back_audio_finalizes_once() -> None:
+    """The end of the stream does not finalize again what the provider finalized itself."""
+    provider = _RecordingProvider(*_provider_arguments())
+    provider.on_chunk = provider.finalize
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert [len(chunk) for chunk in provider.chunks] == [48000 * 4]
+    assert provider.chunks_at_finalize == [1]
+    audio_analysis = provider.mass.streams.audio_analysis
+    cast("AsyncMock", audio_analysis.set_audio_analysis).assert_awaited_once()
+    cast("AsyncMock", audio_analysis.record_analysis_failure).assert_not_awaited()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_an_ending_session_leaves_a_new_one_under_its_id_alone(fails: bool) -> None:
+    """A session started under the id of an ending one gets none of its audio or failures."""
+    provider = _RecordingProvider(*_provider_arguments())
+
+    async def _replace_session(session_id: str) -> None:
+        await provider.cancel(session_id)
+        await provider.start_analysis(session_id, MagicMock(), _stream_format(96000))
+        if fails:
+            raise RuntimeError("boom")
+
+    provider.on_chunk = _replace_session
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert [len(chunk) for chunk in provider.chunks] == [48000 * 4]
+    assert provider.chunks_at_finalize == []
+    assert "s" in provider._sessions
+    record_failure = provider.mass.streams.audio_analysis.record_analysis_failure
+    cast("AsyncMock", record_failure).assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "retry_at"),
+    [
+        (
+            AudioAnalysisError("no beat", retry_at=datetime(2030, 1, 1, tzinfo=UTC)),
+            "no beat",
+            datetime(2030, 1, 1, tzinfo=UTC),
+        ),
+        (RuntimeError("boom"), "audio processing failed (boom)", None),
+    ],
+)
+async def test_a_failure_on_held_back_audio_aborts_the_session(
+    error: Exception, reason: str, retry_at: datetime | None
+) -> None:
+    """The provider cleans up its own state and the failure is recorded once."""
+    own_state = {"s"}
+
+    class _StatefulProvider(_RecordingProvider):
+        async def cancel(self, session_id: str) -> None:
+            own_state.discard(session_id)
+            await super().cancel(session_id)
+
+    provider = _StatefulProvider(*_provider_arguments())
+    provider.on_chunk = AsyncMock(side_effect=error)
+    await _start_with_a_held_back_second(provider)
+
+    await provider.finalize("s")
+
+    assert own_state == set()
+    assert provider._sessions == {}
+    assert len(provider.chunks) == 1
+    assert provider.chunks_at_finalize == []
+    audio_analysis = provider.mass.streams.audio_analysis
+    record_failure = cast("AsyncMock", audio_analysis.record_analysis_failure)
+    record_failure.assert_awaited_once()
+    assert record_failure.await_args is not None
+    assert record_failure.await_args.kwargs["reason"] == reason
+    assert record_failure.await_args.kwargs["retry_at"] == retry_at
+    cast("AsyncMock", audio_analysis.set_audio_analysis).assert_not_awaited()
+
+
+async def test_analysis_audio_is_made_off_the_event_loop() -> None:
+    """Both the conversion of a chunk and the flush at the end run in a thread."""
+    provider = _RecordingProvider(*_provider_arguments())
+    threads: list[int] = []
+
+    def _record(func: Callable[..., Any]) -> Callable[..., Any]:
+        def _wrapped(*args: Any) -> Any:
+            threads.append(threading.get_ident())
+            return func(*args)
+
+        return _wrapped
+
+    await provider.start_analysis("s", MagicMock(), _stream_format(96000))
+    analysis_audio = provider._sessions["s"].analysis_audio
+    assert analysis_audio is not None
+    with (
+        patch.object(analysis_audio, "convert", _record(analysis_audio.convert)),
+        patch.object(analysis_audio, "flush", _record(analysis_audio.flush)),
+    ):
+        await provider.feed_pcm_chunk("s", b"\x00" * 96000 * 4)
+        await provider.finalize("s")
+
+    assert len(threads) == 2
+    assert threading.get_ident() not in threads
+
+
+async def test_a_cancelled_session_gets_no_more_analysis_audio() -> None:
+    """A chunk that arrives after the session ended is not handed to the provider."""
+    provider = _RecordingProvider(*_provider_arguments())
+    await provider.start_analysis("s", MagicMock(), _stream_format(44100))
+    await provider.cancel("s")
+
+    await provider.feed_pcm_chunk("s", b"\x00" * 44100 * 4)
+
+    assert provider.chunks == []
+
+
+async def test_a_provider_without_analysis_audio_gets_the_stream_as_it_is() -> None:
+    """By default the format and the chunks of the stream reach the provider untouched."""
+    provider = _RecordingProvider(*_provider_arguments())
+    provider.takes_analysis_audio = False
+    stream_format = _stream_format(96000, ContentType.PCM_S24LE)
+    chunk = b"\x01\x02\x03" * 2 * 96000
+
+    await provider.start_analysis("s", MagicMock(), stream_format)
+    with patch.object(provider, "_run_offloaded") as run_offloaded:
+        await provider.feed_pcm_chunk("s", chunk)
+        await provider.finalize("s")
+
+    assert provider.audio_format is stream_format
+    assert provider._sessions == {}
+    assert len(provider.chunks) == 1
+    assert provider.chunks[0] is chunk
+    run_offloaded.assert_not_called()

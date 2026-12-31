@@ -139,12 +139,15 @@ from .constants import (
     CONF_CHAPTER_FOLDER_REPARSE_DONE,
     CONF_CONTENT_TYPE,
     CONF_ENTRY_CONTENT_TYPE,
+    CONF_ENTRY_DISLIKE_UP_TO_RATING,
     CONF_ENTRY_IGNORE_ALBUM_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
     CONF_ENTRY_LIBRARY_SYNC_PLAYLISTS,
     CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
     CONF_ENTRY_LIBRARY_SYNC_TRACKS,
+    CONF_ENTRY_LIKE_FROM_RATING,
     CONF_ENTRY_PROPAGATE_GENRES,
+    CONF_ENTRY_RATINGS_AS_LIKES,
     CONF_ENTRY_REREAD_ALL_FILES,
     CONF_FILE_NAME_ORDER_REPARSE_DONE,
     CONF_FILE_NAMES_REREAD_DUE,
@@ -284,6 +287,9 @@ class LocalFileSystemProvider(MusicProvider):
 
     # parallel workers per sync; subclasses lower this for slower transports
     _SYNC_CONCURRENCY: ClassVar[int] = 16
+    # whether the rating in the tags of a file can be read; ffprobe does not report it, so not
+    # for the subclasses that read their files over HTTP
+    _READS_RATINGS: ClassVar[bool] = True
     _sync_tracks: bool = True
     _sync_playlists: bool = True
     # set for the single sync that has to reparse an audiobook library that was
@@ -365,6 +371,15 @@ class LocalFileSystemProvider(MusicProvider):
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS,
             CONF_ENTRY_LIBRARY_SYNC_AUDIOBOOKS,
             CONF_ENTRY_PROPAGATE_GENRES,
+            *(
+                (
+                    CONF_ENTRY_RATINGS_AS_LIKES,
+                    CONF_ENTRY_LIKE_FROM_RATING,
+                    CONF_ENTRY_DISLIKE_UP_TO_RATING,
+                )
+                if self._READS_RATINGS
+                else ()
+            ),
             CONF_ENTRY_REREAD_ALL_FILES,
         )
 
@@ -426,6 +441,11 @@ class LocalFileSystemProvider(MusicProvider):
     def is_streaming_provider(self) -> bool:
         """Return True if the provider is a streaming provider."""
         return False
+
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return self._READS_RATINGS
 
     @property
     def instance_name_postfix(self) -> str | None:
@@ -1195,7 +1215,9 @@ class LocalFileSystemProvider(MusicProvider):
 
         file_item = await self.resolve(prov_track_id)
         tags = await self._parse_tags(file_item)
-        return await self._parse_track(file_item, tags=tags, full_album_metadata=True)
+        track = await self._parse_track(file_item, tags=tags, full_album_metadata=True)
+        await self._leave_new_rating_to_sync(track)
+        return track
 
     async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
         """Get (full) podcast episode details by id."""
@@ -3172,7 +3194,6 @@ class LocalFileSystemProvider(MusicProvider):
                     track = await self._parse_track(item, tags)
                 finally:
                     self._album_tracks.processed(item.relative_path)
-                # TODO: implement favorite status based on rating ?
                 await self._add_track_to_library(track, changed=prev_checksum is not None)
                 if self._sync_lyrics_changes:
                     await self._record_lyrics_file(item.relative_path.rpartition(".")[0])
@@ -3466,7 +3487,10 @@ class LocalFileSystemProvider(MusicProvider):
     async def _add_track_to_library(self, track: Track, changed: bool) -> None:
         """Add a track parsed from a file to the library, replacing it for a changed file."""
         if not changed:
-            await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=False)
+            library_track = await self.mass.music.tracks.add_item_to_library(
+                track, overwrite_existing=False
+            )
+            await self._apply_rating(track, library_track, None)
             return
         if isinstance(track.album, Album) and track.album.provider == self.instance_id:
             self._changed_albums[track.album.item_id] = track.album
@@ -3485,9 +3509,72 @@ class LocalFileSystemProvider(MusicProvider):
                 }
                 if others and compare_track(replace(prior, provider_mappings=others), track):
                     track.provider_mappings.update(others)
-            await self.mass.music.tracks.add_item_to_library(track, overwrite_existing=True)
+            library_track = await self.mass.music.tracks.add_item_to_library(
+                track, overwrite_existing=True
+            )
             if prior is not None:
                 await self._drop_stale_album_links(track, prior)
+            await self._apply_rating(track, library_track, prior)
+
+    async def _apply_rating(self, track: Track, library_track: Track, prior: Track | None) -> None:
+        """Like or dislike a library track by the rating in its file, when the settings ask so."""
+        rating = track.metadata.rating
+        if rating is None or not self.config.get_value(CONF_ENTRY_RATINGS_AS_LIKES.key):
+            return
+        favorite: bool | None = None
+        if rating >= cast("float", self.config.get_value(CONF_ENTRY_LIKE_FROM_RATING.key)):
+            favorite = True
+        elif rating <= cast("float", self.config.get_value(CONF_ENTRY_DISLIKE_UP_TO_RATING.key)):
+            favorite = False
+        prior_rating = prior.metadata.rating if prior else None
+        # with more than one local file on the library track, also one of another source, or with
+        # a media server that rates it too, it can not be told which of those gave the rating it had
+        if (
+            prior is not None
+            and prior_rating not in (None, rating)
+            and sum(self._gives_ratings(x) for x in prior.provider_mappings) == 1
+        ):
+            await self.mass.music.favorites.replace_from_provider(
+                self.instance_id, MediaType.TRACK, int(library_track.item_id), favorite
+            )
+        elif favorite is not None:
+            # also for a rating that did not change: it may date from before the settings asked
+            # to use it, and a user who has a state keeps it
+            await self.mass.music.favorites.record_from_provider(
+                self.instance_id, MediaType.TRACK, int(library_track.item_id), favorite
+            )
+
+    def _gives_ratings(self, mapping: ProviderMapping) -> bool:
+        """Return True if the source of a mapping gives its tracks a rating."""
+        provider = self.mass.get_provider(mapping.provider_instance, return_unavailable=True)
+        return isinstance(provider, MusicProvider) and provider.provides_ratings
+
+    async def _leave_new_rating_to_sync(self, track: Track) -> None:
+        """Keep the stored rating on a track read from one file, when ratings are used as likes."""
+        if not (self._READS_RATINGS and self.config.get_value(CONF_ENTRY_RATINGS_AS_LIKES.key)):
+            return
+        stored = await self.mass.music.tracks.get_library_item_by_prov_id(
+            track.item_id, self.instance_id
+        )
+        if stored is None or stored.metadata.rating == track.metadata.rating:
+            return
+        synced_checksum = next(
+            (
+                x.details
+                for x in stored.provider_mappings
+                if x.provider_instance == self.instance_id and x.item_id == track.item_id
+            ),
+            None,
+        )
+        if any(x.details == synced_checksum for x in track.provider_mappings):
+            # a sync read the file as it is now, so the stored rating is that of another file
+            return
+        # a sync tells a changed rating from the one stored on the track, so a refresh that
+        # stores this track must not get ahead of it. The stored checksum makes the next sync
+        # read the file as changed
+        track.metadata.rating = stored.metadata.rating
+        for mapping in track.provider_mappings:
+            mapping.details = synced_checksum
 
     async def _drop_stale_album_links(self, track: Track, prior: Track) -> None:
         """
@@ -4073,6 +4160,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4160,6 +4248,7 @@ class LocalFileSystemProvider(MusicProvider):
         # parse other info
         track.duration = tags.duration or 0
         track.metadata.genres = set(tags.genres)
+        track.metadata.rating = tags.rating
         track.metadata.copyright = tags.get("copyright")
         track.metadata.release_date = tags.release_date
         track.metadata.lyrics = tags.lyrics
@@ -4524,6 +4613,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum if embedded_chapters else None,
                     in_library=True,
@@ -4641,6 +4731,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4772,6 +4863,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -5194,6 +5286,7 @@ class LocalFileSystemProvider(MusicProvider):
                 bit_depth=tags.bits_per_sample,
                 channels=tags.channels,
                 bit_rate=tags.bit_rate,
+                spatial_format=tags.spatial_format,
             ),
             media_type=MediaType.PODCAST_EPISODE,
             stream_type=StreamType.LOCAL_FILE,
