@@ -6,6 +6,7 @@ import asyncio
 import math
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import CrossfadeMode
@@ -296,11 +297,11 @@ class SmartFadesMixer:
     ) -> EndingFade | None:
         """Attempt to build an EndingFade, return ``None`` when the tail has no usable ending."""
         try:
+            # without padding: the decay of the last word can play under the next track
             retained_vocal = self._get_vocal_retention_bytes(
-                fade_out_analysis, len(fade_out_data), pcm_format
+                fade_out_analysis, len(fade_out_data), pcm_format, right_padding=0.0
             )
-            # the padding holds the decay of the last word, which can play under the next track
-            vocal_end = retained_vocal / pcm_format.pcm_sample_size - VOCAL_RIGHT_PADDING
+            vocal_end = retained_vocal / pcm_format.pcm_sample_size
             start, end = await asyncio.to_thread(
                 find_ending,
                 fade_out_data,
@@ -393,6 +394,7 @@ class SmartFadesMixer:
         analysis: AudioAnalysisData | None,
         fade_out_bytes_len: int,
         pcm_format: AudioFormat,
+        right_padding: float = VOCAL_RIGHT_PADDING,
     ) -> int:
         """
         Return the frame-aligned outgoing length needed to retain an audible vocal.
@@ -404,6 +406,7 @@ class SmartFadesMixer:
         :param analysis: Outgoing track analysis retained from the smart path.
         :param fade_out_bytes_len: Full outgoing PCM buffer length in bytes.
         :param pcm_format: Audio format of the outgoing buffer.
+        :param right_padding: Seconds to retain after the vocal, as far as they are audible.
         """
         if analysis is None or analysis.rms_energy is None:
             return 0
@@ -430,7 +433,7 @@ class SmartFadesMixer:
             buffer_offset,
             track_duration,
             beat_duration=60.0 / analysis.bpm if analysis.bpm and analysis.bpm > 0.0 else None,
-            config=PROTECTIVE_VOCAL_CONFIG,
+            config=replace(PROTECTIVE_VOCAL_CONFIG, right_padding=right_padding),
         )
         if not vocal_mask.windows:
             return 0

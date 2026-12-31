@@ -137,17 +137,22 @@ async def _build(
     )
 
 
-def _analysis_with_vocals(tail_seconds: float, *sung: tuple[float, float]) -> AudioAnalysisData:
+def _analysis_with_vocals(
+    tail_seconds: float, *sung: tuple[float, float], silent_from: float | None = None
+) -> AudioAnalysisData:
     """Return an analysis without beats, of a track that is sung at the given seconds of its tail."""
     bins = 1800
+    offset = TRACK_SECONDS - tail_seconds
+    scale = bins / TRACK_SECONDS
     vocal_activity = np.full(bins, 0.05)
     for first, last in sung:
-        offset = TRACK_SECONDS - tail_seconds
-        scale = bins / TRACK_SECONDS
         vocal_activity[int((offset + first) * scale) : int((offset + last) * scale)] = 0.9
+    rms_energy = np.full(bins, 0.5)
+    if silent_from is not None:
+        rms_energy[int((offset + silent_from) * scale) :] = 0.0
     return AudioAnalysisData(
         duration=TRACK_SECONDS,
-        rms_energy=[0.5] * bins,
+        rms_energy=rms_energy.tolist(),
         vocal_activity=vocal_activity.tolist(),
     )
 
@@ -304,6 +309,19 @@ async def test_next_track_waits_for_the_last_word() -> None:
     assert isinstance(fade, EndingFade)
     assert fade.start == pytest.approx(13.5, abs=0.2)
     assert fade.end == pytest.approx(16.25, abs=0.06)
+
+
+@pytest.mark.parametrize("silence_after", [0, 3])
+async def test_next_track_waits_for_a_word_at_the_very_end(silence_after: float) -> None:
+    """A quiet last word is not talked over when the track, or its audio, ends right behind it."""
+    # sung until 0.4 seconds before the audio ends
+    quiet_word = (2, USUAL - 12, USUAL - 12)
+    tail = _audio((10, MUSIC, MUSIC), quiet_word, (silence_after, SILENT, SILENT))
+    analysis = _analysis_with_vocals(12 + silence_after, (5, 11.6), silent_from=12)
+    fade = await _build(_mixer(analysis), tail)
+    assert isinstance(fade, EndingFade)
+    assert fade.start == pytest.approx(11.6, abs=0.15)
+    assert fade.end == pytest.approx(12, abs=0.06)
 
 
 async def test_next_track_does_not_wait_for_a_singer_who_fades_out() -> None:
