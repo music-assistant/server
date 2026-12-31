@@ -530,6 +530,7 @@ class AudioBuffer:
         exact_seek: bool = False,
         gain_stage: GainStage | None = None,
         lead_in_frames: int = 0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get raw (unprocessed) PCM audio from the buffer.
@@ -540,6 +541,8 @@ class AudioBuffer:
             stage's output format.
         :param lead_in_frames: Start this many frames ahead of the position, with silence
             for the frames the buffer does not hold.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         seek_position_ms = read_position_ms(seek_position_ms, exact_seek)
         chunk_number = seek_position_ms // 1000
@@ -560,9 +563,12 @@ class AudioBuffer:
         self.reader_start = (
             chunk_number if self.mode == BufferMode.SEEKABLE else self._discarded_chunks
         )
+        read_ahead_end = chunk_number + self._retain_seconds
         try:
             while True:
                 try:
+                    if playing is not None and chunk_number >= read_ahead_end:
+                        await playing.wait()
                     self._last_access_time = time.time()
                     chunk = await self._get(chunk_number=chunk_number)
                     if gain_stage is not None:
@@ -633,6 +639,7 @@ class AudioBuffer:
         lead_in: FilterLeadIn | None = None,
         start_on_lead_in: bool = True,
         filter_gain: float = 0.0,
+        playing: asyncio.Event | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get processed audio from the buffer.
@@ -654,6 +661,8 @@ class AudioBuffer:
             the number of frames.
         :param filter_gain: The gain in dB the filters give the audio of the read. The end
             of the read before it, which they start on, keeps the gain it played at.
+        :param playing: For a read ahead of playback: set once its audio plays. Until then
+            the read goes no further than the buffer keeps the audio it starts at.
         """
         input_format = gain_stage.output_format if gain_stage else self.pcm_format
         needs_ffmpeg = bool(filter_params) or input_format != output_format
@@ -678,6 +687,7 @@ class AudioBuffer:
             exact_seek=exact_seek,
             gain_stage=gain_stage,
             lead_in_frames=own_frames,
+            playing=playing,
         )
         if lead_in is not None:
             stream = lead_in.keep_end(

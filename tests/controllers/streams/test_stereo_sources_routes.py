@@ -33,6 +33,7 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.players import config_changes
 from music_assistant.controllers.streams import audio as audio_module
+from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.constants import (
     CONF_BUFFER_SIZE,
     STREAM_HEAD_START,
@@ -771,8 +772,8 @@ async def test_the_tracks_of_an_album_play_as_one_in_a_queue_that_crossfades(
     ]
 
 
-@pytest.mark.parametrize("next_track", ["in a full buffer", "not seekable", "in 5.1"])
-async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_as_it_is(
+@pytest.mark.parametrize(("next_track", "reads"), [("in a full buffer", 2), ("not seekable", 1)])
+async def test_a_track_of_an_album_starts_on_the_end_before_it_whatever_its_buffer_keeps(
     mass: MusicAssistant,
     wide_player: PlayerProtocol,
     tmp_path: Path,
@@ -780,13 +781,13 @@ async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_a
     stream_log: list[tuple[str, str]],
     monkeypatch: pytest.MonkeyPatch,
     next_track: str,
+    reads: int,
 ) -> None:
     """
-    A track read ahead for a fade that does not play is only read again to start on an end.
+    The read ahead for a fade that does not play leaves the start of the track in its buffer.
 
-    A full buffer of a minute that was read 15 seconds ahead, and one that is not seekable,
-    no longer hold the start of the track: reading it again would open its file a second
-    time. A track in 5.1 is not placed, so it starts on nothing either way.
+    A full buffer of a minute keeps the 12 seconds behind its reader. One that is not seekable
+    hands out each second once, so its track is not read ahead.
     """
     _play_in(mass, 6, "all_speakers")
     _crossfade(mass, 3)
@@ -797,17 +798,8 @@ async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_a
         seconds = (20, 64)
         # the test does not wait for a minute of audio at the pace of a player
         monkeypatch.setitem(STREAM_HEAD_START, PacingProfile.BUFFERED, sum(seconds))
-    files: list[tuple[Path, AudioFormat, float]] = [
-        (tmp_path / "0.flac", _write_flac(tmp_path / "0.flac", _bass(seconds[0])), seconds[0]),
-        (
-            tmp_path / "1.flac",
-            write_tones(tmp_path / "1.flac", 6, seconds[1])
-            if next_track == "in 5.1"
-            else _write_flac(tmp_path / "1.flac", _bass(seconds[1])),
-            seconds[1],
-        ),
-    ]
-    items = await load_files(mass, wide_player, files)
+    whole = _bass(sum(seconds))
+    items = await _load_cut(mass, wide_player, tmp_path, whole, [seconds[0] * RATE])
     album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
     for item in items:
         item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
@@ -820,10 +812,11 @@ async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_a
     )
     assert preparation is not None
     await preparation
-    if next_track != "in 5.1":
+    if next_track == "in a full buffer":
         audio = mass.streams.audio
         get_queue_item_stream = audio.get_queue_item_stream
         next_buffer = items[1].streamdetails.buffer
+        assert isinstance(next_buffer, AudioBuffer)
 
         async def _at_the_pace_of_a_player(
             queue_item: QueueItem, *args: Any, **kwargs: Any
@@ -832,14 +825,56 @@ async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_a
                 async for chunk in stream:
                     yield chunk
             if queue_item is items[0]:
-                # the read ahead has long had its seconds when the track before it ends
-                await _until(lambda: not next_buffer.is_valid())
+                # the buffer is full, and the read ahead has long had its seconds
+                await _until(lambda: next_buffer.filled_up.is_set())
+                await _until(lambda: next_buffer._read_position >= 11)
 
         monkeypatch.setattr(audio, "get_queue_item_stream", _at_the_pace_of_a_player)
 
     pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
 
-    assert len(pcm) == sum(seconds) * pcm_format.pcm_sample_size
+    _assert_joined(
+        "all_speakers",
+        _frames(pcm, pcm_format),
+        _place("all_speakers", whole, 6),
+        seconds[0] * RATE,
+    )
+    assert _opened_files(built_args) == ["0.flac", "1.flac"]
+    assert [stream_log.count((event, "1.flac")) for event in ("read", "started", "streamed")] == [
+        reads,
+        1,
+        1,
+    ]
+
+
+async def test_a_track_in_surround_that_was_read_ahead_stays_as_it_is(
+    mass: MusicAssistant,
+    wide_player: PlayerProtocol,
+    tmp_path: Path,
+    built_args: list[list[str]],
+    stream_log: list[tuple[str, str]],
+) -> None:
+    """A track in 5.1 is not placed, so it starts on nothing and is not read again."""
+    _play_in(mass, 6, "all_speakers")
+    _crossfade(mass, 3)
+    files: list[tuple[Path, AudioFormat, float]] = [
+        (tmp_path / "0.flac", _write_flac(tmp_path / "0.flac", _bass(8)), 8),
+        (tmp_path / "1.flac", write_tones(tmp_path / "1.flac", 6, 8), 8),
+    ]
+    items = await load_files(mass, wide_player, files)
+    album = Album(item_id="1", provider="library", name="Album", provider_mappings=set())
+    for item in items:
+        item.origin = QueueItemOrigin(container=ItemMapping.from_item(album))
+    mass.player_queues.set_crossfade(items[0].queue_id, True)
+    preparation = mass.player_queues.prepare_next_audio_buffer(
+        items[0].queue_id, items[0].queue_item_id
+    )
+    assert preparation is not None
+    await preparation
+
+    pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)
+
+    assert len(pcm) == 16 * pcm_format.pcm_sample_size
     assert _opened_files(built_args) == ["0.flac", "1.flac"]
     # the read that was started ahead is the one that plays, and its play is reported once
     assert [stream_log.count((event, "1.flac")) for event in ("read", "started", "streamed")] == [
@@ -848,7 +883,7 @@ async def test_a_track_read_ahead_that_cannot_start_on_the_end_before_it_stays_a
         1,
     ]
     placed = [graph for graph in _buffer_reads(built_args) if "asplit" in graph]
-    assert len(placed) == (1 if next_track == "in 5.1" else 2)
+    assert len(placed) == 1
     assert not any("atrim" in graph for graph in placed)
 
 

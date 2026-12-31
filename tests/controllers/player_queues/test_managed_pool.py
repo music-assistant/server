@@ -664,6 +664,32 @@ async def test_fill_reconciles_after_smart_fade_reordering(
 
 
 @pytest.mark.asyncio
+async def test_fill_keeps_the_picked_order_without_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Smart crossfade without the analysis of the tracks has nothing to order a refill by."""
+    queues = MagicMock()
+    queues.mass.streams.smart_fades_use_analysis = False
+    pool = ManagedPool(queues)
+    queue = MagicMock(queue_id="q1", current_index=None, smart_fades_active=True)
+    queues.queue_data_or_none.return_value = SimpleNamespace(queue=queue, userid=None, items=[])
+    queues.recency_windows.return_value = RecencyWindows()
+    queues.mass.music.recency.snapshot = AsyncMock(return_value=_snapshot())
+    source = _source(["a", "b"], fill_mode=DynamicFillMode.TRACKS)
+    pool._collect_sources = AsyncMock(return_value=[source])  # type: ignore[method-assign]
+    pool._reconcile_tracks = AsyncMock()  # type: ignore[method-assign]
+    order_tracks = AsyncMock()
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.managed_pool.order_tracks", order_tracks
+    )
+
+    result = await pool.fill("q1", is_initial=False)
+
+    order_tracks.assert_not_awaited()
+    assert _tracks(result) == list(source.candidates)
+
+
+@pytest.mark.asyncio
 async def test_reconcile_rotates_only_tracks_held_back() -> None:
     """A singleton's track within the gap rotates to the back; one heard this week keeps its place."""
     pool = ManagedPool(MagicMock())

@@ -1373,6 +1373,7 @@ async def test_flow_fades_a_realtime_item_that_delivered_its_audio(
         fade_in=False,
         stream_error=False,
         uri="test://next",
+        allow_seek=True,
         seek_position=0,
         seconds_streamed=0,
         duration=20,

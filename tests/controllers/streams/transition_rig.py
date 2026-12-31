@@ -91,6 +91,7 @@ def flow_queue_item(item_id: str, name: str, duration: int = 300) -> SimpleNames
         seek_position=0,
         seconds_streamed=0,
         duration=duration,
+        allow_seek=True,
         is_realtime=False,
         volume_normalization_mode=None,
     )

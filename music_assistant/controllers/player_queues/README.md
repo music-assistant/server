@@ -771,9 +771,10 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When Smart crossfade is active, Smart Shuffle uses the analysis Smart Fades already has to improve
-the order of upcoming tracks. There is no separate setting for it. Recency stays in charge and no
-new tracks are selected.
+When Smart crossfade is active and uses the analysis of the tracks
+(`StreamsController.smart_fades_use_analysis`), Smart Shuffle uses the analysis Smart Fades already
+has to improve the order of upcoming tracks. There is no separate setting for it. Recency stays in
+charge and no new tracks are selected.
 
 On a queue without dynamic sources, MA leaves the current/buffered part of the queue alone and
 reorders only the future part it already considers safe to move, one batch of
@@ -1057,7 +1058,7 @@ the global value.
 | `autoplay_mode` | global and per queue | `auto` | `autoplay.py` |
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
-| `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `crossfade_mode` | global and per queue | smart crossfade where it uses the analysis of the tracks, else standard | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |

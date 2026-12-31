@@ -266,6 +266,23 @@ async def test_boundary_without_a_smart_plan_gets_the_ending_fade(
     assert isinstance(await _build(mixer, _audio(*HARD_STOP)), EndingFade)
 
 
+async def test_smart_fade_is_only_planned_where_the_analysis_is_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that does not use the analysis follows the ending, also with an analysis at hand."""
+    monkeypatch.setattr(SmartCrossFade, "build", MagicMock())
+    analysis = AudioAnalysisData(
+        duration=TRACK_SECONDS, bpm=120.0, beats=np.arange(0, TRACK_SECONDS, 0.5).tolist()
+    )
+    for use_analysis, expected in ((True, SmartCrossFade), (False, EndingFade)):
+        mixer = _mixer()
+        monkeypatch.setattr(mixer.streams, "smart_fades_use_analysis", use_analysis)
+        load = AsyncMock(return_value=(analysis, analysis))
+        monkeypatch.setattr(mixer, "_load_analyses", load)
+        assert isinstance(await _build(mixer, _audio(*HARD_STOP)), expected)
+        assert load.await_count == use_analysis
+
+
 @pytest.mark.parametrize("source", ["item gain", "fixed gain", "running measurement", "unknown"])
 async def test_usual_level_is_the_loudness_at_the_gain_of_the_track(source: str) -> None:
     """A tail that is mostly outro is measured against the level the track itself played at."""

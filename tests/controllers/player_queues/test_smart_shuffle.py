@@ -203,13 +203,19 @@ async def test_smart_fade_ordering_runs_inside_smart_shuffle(
 
 
 @pytest.mark.asyncio
-async def test_smart_shuffle_without_smart_crossfade_orders_nothing_for_smart_fades(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("smart_fades_active", "use_analysis"),
+    [(False, True), (True, False)],
+    ids=["standard crossfade", "no analysis"],
+)
+async def test_smart_shuffle_without_planned_fades_orders_nothing_for_smart_fades(
+    monkeypatch: pytest.MonkeyPatch, smart_fades_active: bool, use_analysis: bool
 ) -> None:
-    """Without Smart crossfade, SmartShuffle.arrange keeps the regular smart shuffle order."""
+    """Without Smart crossfade or its analysis, SmartShuffle.arrange keeps its regular order."""
     queues = MagicMock()
     smart_shuffle = SmartShuffle(queues)
-    queue = MagicMock(queue_id="q1", smart_fades_active=False)
+    queue = MagicMock(queue_id="q1", smart_fades_active=smart_fades_active)
+    queues.mass.streams.smart_fades_use_analysis = use_analysis
     items = [_item("a"), _item("b")]
 
     queues.queue_data.return_value.userid = None

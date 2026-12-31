@@ -189,7 +189,10 @@ from music_assistant.controllers.streams.passthrough import (
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
-from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.helpers import (
+    ENDING_FADE_TAIL_DURATION,
+    SMART_CROSSFADE_DURATION,
+)
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     confirmed_source_length,
@@ -619,15 +622,18 @@ def frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat) -> int:
     return int(pcm_format.pcm_sample_size * seconds) // frame_size * frame_size
 
 
-def fade_window_seconds(crossfade_mode: CrossfadeMode, standard_crossfade_duration: float) -> float:
+def fade_window_seconds(
+    crossfade_mode: CrossfadeMode, standard_crossfade_duration: float, *, with_analysis: bool
+) -> float:
     """
     Return the longest overlap a crossfade mode fades over, in seconds.
 
     :param crossfade_mode: The crossfade mode.
     :param standard_crossfade_duration: The configured standard crossfade duration.
+    :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
     """
     if crossfade_mode == CrossfadeMode.SMART_CROSSFADE:
-        return SMART_CROSSFADE_DURATION
+        return SMART_CROSSFADE_DURATION if with_analysis else ENDING_FADE_TAIL_DURATION
     return standard_crossfade_duration
 
 
@@ -636,6 +642,8 @@ def held_tail_seconds(
     crossfade_mode: CrossfadeMode,
     standard_crossfade_duration: float,
     item_duration: float | None,
+    *,
+    with_analysis: bool,
 ) -> float:
     """
     Return how many seconds of an item's tail to hold back for the fade into the next item.
@@ -647,13 +655,16 @@ def held_tail_seconds(
     :param crossfade_mode: The mode of the fade out of the item.
     :param standard_crossfade_duration: The configured standard crossfade duration.
     :param item_duration: The duration of the item, if known.
+    :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
     """
     if tail_overlap is not None:
         # a declared overlap is held back exactly
         if tail_overlap.duration < MIN_VOICE_OVER_DURATION:
             return 0
         return tail_overlap.duration
-    window = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+    window = fade_window_seconds(
+        crossfade_mode, standard_crossfade_duration, with_analysis=with_analysis
+    )
     window = min(window, int(item_duration / 2) if item_duration else window)
     # skip crossfade if buffer would be too small to be meaningful
     if window < MIN_CROSSFADE_DURATION:
@@ -804,7 +815,8 @@ class ReadAhead:
 
     The stream reports nothing to its provider until its reader calls ``start_playback``, as
     the first audio goes out to the player. A stream that ends before that leaves its item as
-    if it never streamed.
+    if it never streamed. Until then the stream reads no further than its buffer keeps the
+    audio it starts at.
     """
 
     def __init__(
@@ -820,12 +832,12 @@ class ReadAhead:
         self._audio = audio
         self._streamdetails = streamdetails
         self._from_item_start = from_item_start
-        self.playing = False
+        self.playing = asyncio.Event()
         self.start_reported = False
 
     def start_playback(self) -> None:
         """Report the start of the playback, as the first audio of the stream goes out."""
-        self.playing = True
+        self.playing.set()
         self.start_reported = self._audio._notify_provider_stream_started(
             self._streamdetails, self._from_item_start
         )
@@ -863,6 +875,7 @@ class _IncomingFadePrefetcher:
         self._flow_layout = flow_layout
         self._queue_item_id: str | None = None
         self._streamdetails: StreamDetails | None = None
+        self._audio_buffer: AudioBuffer | None = None
         self._seek_position = 0
         self._stream: AsyncGenerator[bytes] | None = None
         self._read_ahead: ReadAhead | None = None
@@ -911,6 +924,8 @@ class _IncomingFadePrefetcher:
             or (streamdetails := next_item.streamdetails) is None
             # without a duration the read below cannot be kept clear of the track's end
             or not streamdetails.duration
+            # its buffer hands out each second once, and the fade needs the first ones
+            or not streamdetails.allow_seek
             or (audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
             or audio_buffer.has_error
             or not audio_buffer.is_valid()
@@ -920,7 +935,11 @@ class _IncomingFadePrefetcher:
         if tail_overlap is not None:
             overlap = tail_overlap.duration + VOICE_OVER_RAMP
         else:
-            overlap = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+            overlap = fade_window_seconds(
+                crossfade_mode,
+                standard_crossfade_duration,
+                with_analysis=self._audio.mass.streams.smart_fades_use_analysis,
+            )
         # never read a track to its end in the background: that would report it to its
         # provider as streamed before a single second of it has reached the player.
         # A track always plays at its own pace, so what is left of it after the seek is
@@ -932,6 +951,7 @@ class _IncomingFadePrefetcher:
         self._target = int(self._pcm_format.pcm_sample_size * overlap)
         self._queue_item_id = next_item.queue_item_id
         self._streamdetails = streamdetails
+        self._audio_buffer = audio_buffer
         self._seek_position = seek_position
         self._chunks = deque()
         self._read_ahead = ReadAhead(self._audio, streamdetails, from_item_start=not seek_position)
@@ -981,7 +1001,14 @@ class _IncomingFadePrefetcher:
         # delivers just in time completes up to a chunk later: the flow stream takes that
         # read over and continues the same generator from there
         await self._stop_collecting()
-        if self._failed or (self._streamdetails is not None and self._streamdetails.stream_error):
+        assert self._audio_buffer is not None
+        if (
+            self._failed
+            or (self._streamdetails is not None and self._streamdetails.stream_error)
+            # a read that waits for the track to play does not see that its audio is gone
+            or self._audio_buffer.has_error
+            or self._audio_buffer.cancelled
+        ):
             await self.close()
             return None
         chunks, stream, read_ahead = self._chunks, self._stream, self._read_ahead
@@ -1032,6 +1059,7 @@ class _IncomingFadePrefetcher:
         self._lead_in = None
         self._queue_item_id = None
         self._streamdetails = None
+        self._audio_buffer = None
         self._seek_position = 0
         self._chunks = deque()
         self._target = 0
@@ -2816,6 +2844,7 @@ class StreamsAudio:
                 start_on_lead_in=not streamdetails.fade_in and playback_speed == 1.0,
                 # a gain stage has given its gain ahead of the filters
                 filter_gain=(gain_correct or 0.0) if gain_stage is None else 0.0,
+                playing=read_ahead.playing if read_ahead else None,
             )
 
             first_chunk_received = False
@@ -2909,7 +2938,7 @@ class StreamsAudio:
                     seconds_streamed,
                 )
                 # a stream read ahead of a playback that never started was never heard
-                if read_ahead is None or read_ahead.playing:
+                if read_ahead is None or read_ahead.playing.is_set():
                     streamdetails.seconds_streamed = seconds_streamed
                     if finished:
                         self._new_playback_pending[id(streamdetails)] = streamdetails
@@ -3049,7 +3078,11 @@ class StreamsAudio:
             crossfade_buffer_duration = 0
         else:
             crossfade_buffer_duration = held_tail_seconds(
-                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
+                tail_overlap,
+                crossfade_mode,
+                standard_crossfade_duration,
+                streamdetails.duration,
+                with_analysis=self.mass.streams.smart_fades_use_analysis,
             )
         frame_size = pcm_frame_size(pcm_format)
         crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
@@ -3577,8 +3610,6 @@ class StreamsAudio:
         else:
             crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
             standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
-        # note: get_crossfade_mode() already falls back to standard when smart fades aren't
-        # available (no analysis provider / minimal buffer), so crossfade_mode is safe to use.
         self.logger.info(
             "Start Queue Flow stream for Queue %s - crossfade: %s %s",
             queue.display_name,
@@ -3692,6 +3723,7 @@ class StreamsAudio:
                     item_crossfade_mode,
                     standard_crossfade_duration,
                     queue_track.streamdetails.duration,
+                    with_analysis=self.mass.streams.smart_fades_use_analysis,
                 )
                 frame_size = pcm_frame_size(pcm_format)
                 crossfade_buffer_size = frame_aligned_pcm_size(
@@ -6490,7 +6522,14 @@ class StreamsAudio:
         voice_over = crossfade_mode == CrossfadeMode.VOICE_OVER
         window = fade_out_seconds
         if not voice_over:
-            window = min(fade_window_seconds(crossfade_mode, standard_crossfade_duration), window)
+            window = min(
+                fade_window_seconds(
+                    crossfade_mode,
+                    standard_crossfade_duration,
+                    with_analysis=self.mass.streams.smart_fades_use_analysis,
+                ),
+                window,
+            )
         if audio_buffer.eof:
             # the source is done, so what is resident is all there will ever be
             window = min(window, audio_buffer.duration_available / playback_speed)

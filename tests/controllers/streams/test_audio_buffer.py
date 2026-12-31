@@ -1321,6 +1321,33 @@ async def test_seekable_buffer_backpressure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_read_ahead_of_playback_leaves_its_start_in_the_buffer() -> None:
+    """A read ahead of a full buffer waits where it would lose its start, until it plays."""
+    buf = AudioBuffer(TEST_PCM_FORMAT, buffer_size=BufferSize.MINIMAL)
+    length = buf.max_size_seconds + 30
+    buf.fill(_make_source(length), source_name="test")
+    playing = asyncio.Event()
+    received: list[bytes] = []
+
+    async def _read_ahead() -> None:
+        async for chunk in buf.get_raw_stream(playing=playing):
+            received.append(chunk)
+
+    async with asyncio.timeout(5):
+        await buf.filled_up.wait()
+        reading = asyncio.create_task(_read_ahead())
+        while len(received) < 12:
+            await asyncio.sleep(0)
+    await asyncio.sleep(0.05)
+    assert len(received) == 12
+    assert buf.is_valid(0)
+
+    playing.set()
+    await asyncio.wait_for(reading, 5)
+    assert received == [_make_chunk(number) for number in range(length)]
+
+
+@pytest.mark.asyncio
 async def test_a_source_is_paced_by_playback_once_it_had_to_wait_for_room() -> None:
     """A source that fits in its buffer is not; one that filled it up stays so as it is read."""
     assert AudioBuffer(TEST_PCM_FORMAT, is_realtime=True).paced_by_playback

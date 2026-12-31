@@ -446,9 +446,7 @@ class PlayerQueuesController(
         Return the per-queue config entries.
 
         The autoplay_mode select disables the 'similar' option when no provider can supply
-        similar tracks. The crossfade_mode select's options and default depend on whether smart
-        fades are available: the smart option is disabled (shown but not selectable) and the
-        default falls back to standard crossfade when smart fades can't be used on this server.
+        similar tracks.
 
         :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
             Only populated when serving the entries to the UI; the parse path can omit it.

@@ -139,8 +139,7 @@ def queue_config_entries(
     part of this per-queue schema.
 
     The autoplay_mode select disables the 'similar' option when no provider can supply similar
-    tracks. The crossfade_mode select's smart option is disabled (shown but not selectable) when
-    smart fades can't be used on this server.
+    tracks.
 
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
@@ -403,16 +402,15 @@ def _autoplay_entries(
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
     """Crossfade entries: the global on/off default, mode select and global-only duration."""
-    smart_fades_available = mass.streams.smart_fades_available
     mode_options = [
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
-        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
     global_default = (
         CrossfadeMode.SMART_CROSSFADE.value
-        if smart_fades_available
+        if mass.streams.smart_fades_use_analysis
         else CrossfadeMode.STANDARD_CROSSFADE.value
     )
     entries: list[ConfigEntry] = []
