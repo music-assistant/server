@@ -701,6 +701,8 @@ class YandexMusicClient:
         try:
             tracks = await self._call_with_retry(lambda c: c.tracks([track_id]))
             return tracks[0] if tracks else None
+        except UnauthorizedError as err:
+            raise LoginFailed("Yandex Music denied access to track details") from err
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching track %s: %s", track_id, err)
             return None
