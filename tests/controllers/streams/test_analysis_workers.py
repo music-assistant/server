@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -16,7 +16,7 @@ from music_assistant_models.enums import ContentType, MediaType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import ENCRYPT_SUFFIX
-from music_assistant.controllers.streams import analysis_link
+from music_assistant.controllers.streams import analysis_link, analysis_workers
 from music_assistant.controllers.streams.analysis_link import (
     CLOSE_NOT_PAIRED,
     CLOSE_UNSUPPORTED_PROTOCOL,
@@ -784,6 +784,126 @@ async def test_stuck_worker_is_dropped_by_the_hang_guard(rig: _Rig) -> None:
     for provider in (rig.provider, rig.other):
         await _until(lambda provider=provider: streamdetails.uri not in provider._sessions)  # type: ignore[misc]
     assert rig.nothing_recorded()
+
+
+@pytest.mark.parametrize(("least", "due_in"), [(300.0, 300.0), (1.0, 3)], ids=["least", "length"])
+async def test_worker_that_never_answers_loses_its_link_in_time(
+    rig: _Rig, caplog: pytest.LogCaptureFixture, least: float, due_in: float
+) -> None:
+    """A worker that takes the end of the audio and then never answers is not waited on forever."""
+    worker = await rig.connect_idle()
+    worker.may_answer.clear()
+    (connection,) = rig.pool.connections_of(WORKER_ID)
+    timers = cast("MagicMock", rig.controller.mass.loop.call_later)
+    with patch.object(analysis_workers, "LINK_ANSWER_SECONDS", least):
+        await _start("track", rig.provider, rig.other)
+        for chunk in STREAM_CHUNKS:
+            await rig.provider.feed_pcm_chunk("track", chunk)
+            await rig.other.feed_pcm_chunk("track", chunk)
+        waiting = asyncio.gather(rig.provider.finalize("track"), rig.other.finalize("track"))
+        await _until(lambda: connection._ended)
+    due = [
+        call.args
+        for call in timers.call_args_list
+        if getattr(call.args[1], "__self__", None) is connection
+    ]
+    # the three seconds of audio that were sent, or the least a worker gets when that is more
+    assert [seconds for seconds, _ in due] == [due_in]
+    assert not waiting.done()
+
+    due[0][1]()
+
+    assert connection.closed
+    await waiting
+    assert "analysis worker Worker: it did not answer in time" in caplog.text
+    timers.return_value.cancel.assert_called_with()
+    await _until(lambda: not rig.pool.connections_of(WORKER_ID))
+    assert "track" not in rig.provider._sessions
+    assert "track" not in rig.other._sessions
+    assert rig.nothing_recorded()
+
+
+async def test_start_that_is_cancelled_releases_the_link(rig: _Rig) -> None:
+    """A session whose start is cancelled half-way ends on the providers that had accepted it."""
+    worker = await rig.connect_idle({DOMAIN: VERSIONS[DOMAIN]})
+    (connection,) = rig.pool.connections_of(WORKER_ID)
+    loading = asyncio.Event()
+
+    async def _load_models() -> bool:
+        loading.set()
+        await asyncio.Event().wait()
+        return True
+
+    rig.other.has_unloadable_models = True
+    rig.other.ensure_models_loaded = _load_models  # type: ignore[method-assign]
+    rig.other.cancel = AsyncMock()  # type: ignore[method-assign]
+    streamdetails = _streamdetails("remote")
+    start = asyncio.ensure_future(
+        rig.controller.start_analysis(AudioBuffer(STREAM_FORMAT), streamdetails)
+    )
+    await loading.wait()
+    assert rig.provider._sessions[streamdetails.uri].worker is connection
+
+    start.cancel()
+    await asyncio.gather(start, return_exceptions=True)
+
+    assert start.cancelled()
+    assert streamdetails.uri not in rig.provider._sessions
+    # it had not accepted the session, and may hold another one under this key
+    rig.other.cancel.assert_not_awaited()
+    assert connection.closed
+    await worker.task
+    assert worker.ended is not None
+    assert worker.received == []
+    await _until(lambda: not rig.pool.connections_of(WORKER_ID))
+    await rig.connect_idle()
+    assert rig.pool.take("next", DOMAIN, VERSIONS[DOMAIN]) is not None
+    assert rig.nothing_recorded()
+
+
+@pytest.mark.parametrize("stage", ["handshake", "hello"])
+async def test_handshake_has_one_deadline_that_a_ping_does_not_move(rig: _Rig, stage: str) -> None:
+    """A peer that only pings, before its handshake or before its hello, is closed in time."""
+    noise = analysis_link._start_noise(WORKER_ID, rig.paired.key, initiator=True)
+    frame = None
+    with patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0.01):
+        async with rig.http_session.ws_connect(
+            f"{rig.url}{LINK_PATH}", autoping=False
+        ) as websocket:
+            if stage == "hello":
+                await websocket.send_bytes(WORKER_ID.encode())
+                await websocket.send_bytes(bytes(noise.write_message()))
+            # far more pings than the time of a handshake has room for
+            for _ in range(20000):
+                await websocket.ping()
+                frame = await websocket.receive()
+                if frame.type is aiohttp.WSMsgType.CLOSE:
+                    break
+
+    assert frame is not None
+    assert frame.type is aiohttp.WSMsgType.CLOSE
+    assert rig.pool.connections_of(WORKER_ID) == []
+
+
+async def test_worker_gives_up_on_a_server_that_says_nothing() -> None:
+    """A worker does not wait on a server that opens the WebSocket and never answers."""
+
+    async def _silent(request: web.Request) -> web.WebSocketResponse:
+        websocket = web.WebSocketResponse()
+        await websocket.prepare(request)
+        async for _ in websocket:
+            pass
+        return websocket
+
+    app = web.Application()
+    app.router.add_get(LINK_PATH, _silent)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
+        url = str(server.make_url(""))
+        with (
+            patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0),
+            pytest.raises(AnalysisLinkError, match="not completed in time"),
+        ):
+            await AnalysisLink.connect(http_session, url, WORKER_ID, bytes(32), VERSIONS)
 
 
 async def test_paired_workers_are_stored_with_their_key_encrypted(rig: _Rig) -> None:

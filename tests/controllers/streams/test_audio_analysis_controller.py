@@ -886,6 +886,7 @@ async def test_provider_start_analysis_uses_media_type_for_version_gating() -> N
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.mass = MagicMock()
     provider.mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
+    provider.mass.streams.audio_analysis.worker_pool.take.return_value = None
     provider._sessions = {}
     provider._start_analysis = AsyncMock(return_value=True)
     provider.domain = "test_domain"

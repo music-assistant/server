@@ -15,6 +15,7 @@ from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import CONF_CORE, MASS_LOGGER_NAME
 from music_assistant.controllers.streams.analysis_link import (
+    LINK_ANSWER_SECONDS,
     LINK_HEARTBEAT_SECONDS,
     LINK_KEY_SIZE,
     LINK_PATH,
@@ -92,6 +93,8 @@ class WorkerConnection:
         # keeps the stream in order: its start, each chunk once, its end
         self._lock = asyncio.Lock()
         self._chunks_sent = 0
+        # ends the wait for the answers, set once the end of the audio is sent
+        self._answers_due: asyncio.TimerHandle | None = None
         self._started = False
         self._ended = False
         self._closed = False
@@ -245,6 +248,10 @@ class WorkerConnection:
         await self._send_audio(await offload(self._audio.flush))
         await self._link.send(MessageType.END)
         self._ended = True
+        # a chunk of the stream is a second of audio
+        self._answers_due = self._mass.loop.call_later(
+            max(LINK_ANSWER_SECONDS, self._chunks_sent), self._close_unanswered
+        )
 
     async def _send_audio(self, chunks: list[bytes]) -> None:
         """Send chunks of analysis audio, after the start message when they are the first."""
@@ -263,9 +270,20 @@ class WorkerConnection:
         for chunk in chunks:
             await self._link.send(MessageType.AUDIO, chunk)
 
+    def _close_unanswered(self) -> None:
+        """Close the link of a worker whose answers did not come in time."""
+        LOGGER.warning(
+            "Closing a link of analysis worker %s: it did not answer in time after the end "
+            "of the audio",
+            self.worker.name,
+        )
+        self.close()
+
     def _end(self) -> None:
         """Mark the link as ended: a provider without an answer gets none."""
         self._closed = True
+        if self._answers_due is not None:
+            self._answers_due.cancel()
         for answer in self._answers.values():
             if not answer.done():
                 answer.set_result(None)

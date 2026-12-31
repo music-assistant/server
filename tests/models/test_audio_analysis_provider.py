@@ -67,7 +67,7 @@ def _make_provider() -> _StubProvider:
 async def test_abort_records_a_blocking_failure_and_drops_the_session() -> None:
     """abort() records the failure with no retry time so the track stays skipped."""
     provider = _make_provider()
-    session = MagicMock()
+    session = MagicMock(worker=None)
     provider._sessions["sess"] = session
     provider._record_failure = AsyncMock()  # type: ignore[method-assign]
 
@@ -83,7 +83,7 @@ async def test_abort_records_a_blocking_failure_and_drops_the_session() -> None:
 async def test_abort_forwards_the_retry_time() -> None:
     """A retry time given to abort() reaches the failure record unchanged."""
     provider = _make_provider()
-    session = MagicMock()
+    session = MagicMock(worker=None)
     provider._sessions["sess"] = session
     provider._record_failure = AsyncMock()  # type: ignore[method-assign]
     retry_at = datetime(2026, 9, 2, tzinfo=UTC)
@@ -794,7 +794,7 @@ async def test_finalize_is_skipped_while_unloading() -> None:
     """A finalize issued while unloading runs no inference, registers nothing, clears its session."""
     provider = _make_provider()
     provider._finalize = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    provider._sessions["s-gate"] = MagicMock()
+    provider._sessions["s-gate"] = MagicMock(worker=None)
     provider.unloading = True
 
     await provider.finalize("s-gate")
