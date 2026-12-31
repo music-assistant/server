@@ -3466,6 +3466,8 @@
   "provider.theaudiodb.config_entries.enable_images.label": "Enable retrieval of artist/album/track images",
   "provider.theaudiodb.config_entries.enable_track_metadata.label": "Enable retrieval of track metadata.",
   "provider.theaudiodb.manifest.description": "Provides artist images, album art, and rich textual metadata from TheAudioDB for use in the Music Assistant UI.",
+  "provider.tidal.config_entries.dolby_atmos.description": "Show the Dolby Atmos versions of albums and tracks, and play them in surround sound. Meant for players that play more than two channels: on a stereo player such a version is mixed down to stereo.",
+  "provider.tidal.config_entries.dolby_atmos.label": "Dolby Atmos",
   "provider.tidal.config_entries.library_sync_back.description": "When you add or remove an item in the Music Assistant library, also add or remove it in your Tidal library. On Tidal the tracks in your library are your favorite tracks: when this source belongs to one user (it has an owner, or only one user can use it), a like on a track in Music Assistant also adds it to your favorite tracks on Tidal, and removing the like or disliking the track removes it there. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on.",
   "provider.tidal.config_entries.quality.description": "The maximum streaming quality to request from Tidal.",
   "provider.tidal.config_entries.quality.label": "Quality setting for Tidal:",

@@ -25,6 +25,8 @@ from music_assistant_models.media_items import (
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
 from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.controllers.music.constants import CACHE_CATEGORY_SEARCH_RESULTS
+from music_assistant.controllers.music.listing_cache import invalidate_all_listings
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 
@@ -34,6 +36,8 @@ from .constants import (
     CACHE_CATEGORY_COLLECTION_ORIGINAL_ID,
     CACHE_CATEGORY_ISRC_MAP,
     CONF_AUTH_TOKEN,
+    CONF_DOLBY_ATMOS,
+    CONF_DOLBY_ATMOS_APPLIED,
     CONF_EXPIRY_TIME,
     CONF_QUALITY,
     CONF_REFRESH_TOKEN,
@@ -88,6 +92,9 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
 
     # Tidal playlists reject adding a track that is already in the playlist
     playlist_duplicates_supported = False
+    # whether the Dolby Atmos editions are listed and played as such; fixed for as long as the
+    # provider runs, so all it stores is made with the same setting
+    dolby_atmos_enabled: bool = False
 
     def __init__(self, mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig):
         """Initialize Tidal provider."""
@@ -129,8 +136,8 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         """
         Return the configuration (options) entries for the Tidal provider.
 
-        Authentication runs in the interactive setup flow (see ``setup_flow.py``); the only
-        genuine option configured here is the preferred streaming quality.
+        Authentication runs in the interactive setup flow (see ``setup_flow.py``); the
+        options configured here are the preferred streaming quality and Dolby Atmos.
         """
         return (
             CONF_ENTRY_UNOFFICIAL_PROVIDER,
@@ -143,6 +150,11 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
                     ConfigValueOption("HI_RES_LOSSLESS"),
                 ],
                 default_value="HI_RES_LOSSLESS",
+            ),
+            ConfigEntry(
+                key=CONF_DOLBY_ATMOS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
             ),
         )
 
@@ -177,6 +189,7 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         user_info = await self.api.get("sessions")
         logged_in_user = await self.get_user(str(user_info.get("userId")))
         await self.auth.update_user_info(logged_in_user, str(user_info.get("sessionId")))
+        await self._apply_dolby_atmos_setting()
 
     async def get_user(self, prov_user_id: str) -> dict[str, Any]:
         """Get user information."""
@@ -538,6 +551,32 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
     async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
         """Fetch and parse the full recommendations payload (folders WITH items)."""
         return await self.recommendations_manager.get_recommendations()
+
+    async def _apply_dolby_atmos_setting(self) -> None:
+        """Take over the Dolby Atmos setting, dropping what was cached or supplied with another."""
+        self.dolby_atmos_enabled = bool(self.config.get_value(CONF_DOLBY_ATMOS))
+        if self.get_setup_value(CONF_DOLBY_ATMOS_APPLIED, False) == self.dolby_atmos_enabled:
+            return
+        applied: bool | None = self.dolby_atmos_enabled
+        try:
+            await self.mass.cache.delete(None, category=0, provider=self.instance_id)
+            for provider in (self.instance_id, self.mass.music.domain):
+                await self.mass.cache.delete(
+                    None, category=CACHE_CATEGORY_SEARCH_RESULTS, provider=provider
+                )
+            await invalidate_all_listings(self.mass)
+            # the gain supplied under an Atmos edition's id can be that of its stereo version
+            await self.mass.streams.audio_analysis.delete_supplied_loudness(self.domain)
+        except Exception as err:  # noqa: BLE001 - a failed clean-up does not stop the start
+            self.logger.warning(
+                "Could not drop the cached items and supplied loudness of the previous "
+                "Dolby Atmos setting, trying again at the next start: %s",
+                err,
+            )
+            # what is stored now can be made with either setting, so the next start cleans up
+            # whatever the setting is by then
+            applied = None
+        self._update_setup_data(CONF_DOLBY_ATMOS_APPLIED, applied)
 
     def _update_auth_config(self, auth_info: dict[str, Any]) -> None:
         """Update the persisted auth setup data with new (rotated) auth info."""
