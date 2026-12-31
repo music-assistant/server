@@ -442,7 +442,6 @@ STREAMDETAILS_STATION_TITLE_KEY: Final[str] = "station_stream_title"
 # live edge an HLS radio stream started (None when its playlist gave no segment durations),
 # so the title shown follows what the listener hears.
 STREAMDETAILS_HLS_START_SECONDS_KEY: Final[str] = "hls_start_seconds"
-STREAMDETAILS_HLS_VARIANT_KEY: Final[str] = "hls_radio_variant"
 
 # The analysis tables live in their own SQLite file, on a connection of their own.
 AA_DB_FILENAME: Final[str] = "audio_analysis.db"

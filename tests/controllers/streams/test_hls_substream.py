@@ -324,9 +324,16 @@ class TestHlsRadioTitle:
             RadioArtworkMixin.normalize_radio_artist_name
         )
         mass.metadata.get_radio_stream_station_image.return_value = None
-        details = _radio_details()
-        details.data = {"hls_media_playlist_url": "https://a.example"}
-        details.queue_id = "queue1"
+        details = StreamDetails(
+            item_id="radio1",
+            provider="test",
+            audio_format=AudioFormat(content_type=ContentType.AAC),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.HLS,
+            path="https://a.example/master.m3u8",
+            data={"hls_media_playlist_url": "https://a.example"},
+            queue_id="queue1",
+        )
 
         for poll_artist, poll_title in [(artist, title)] * 3 + [("Daft Punk", "One More Time")]:
             playlist = f'#EXTM3U\n#EXTINF:4,title="{poll_title}",artist="{poll_artist}"\nseg.aac\n'
@@ -339,126 +346,110 @@ class TestHlsRadioTitle:
         assert mass.call_later.call_count == 2
 
 
-_MASTER = "https://radio.example.com/master.m3u8"
-_VARIANT = '#EXT-X-STREAM-INF:BANDWIDTH=324857,CODECS="mp4a.40.2"'
-_BACKUP = "https://radio.example.com/b.m3u8"
+class TestHlsRadioBackup:
+    """A radio station plays the equal backup of its variant while that one answers 404."""
 
+    MASTER = "https://radio.example.com/master.m3u8"
+    MAIN = "https://radio.example.com/main.m3u8"
+    BACKUP = "https://radio.example.com/backup.m3u8"
 
-def _master_response(other: str = "b.m3u8", info: str = _VARIANT) -> _FakeResponse:
-    playlist = f"#EXTM3U\n{_VARIANT}\na.m3u8\n{info}\n{other}\n"
-    return _FakeResponse(playlist.encode(), "utf-8", _MASTER)
+    INFO = '#EXT-X-STREAM-INF:BANDWIDTH=324857,CODECS="mp4a.40.2"\n'
 
+    def _audio(
+        self, playlists: dict[str, str], backup_entry: str = f"{INFO}backup.m3u8", info: str = INFO
+    ) -> StreamsAudio:
+        """Return a controller for a station with these media playlists, others answer 404."""
+        master = f"#EXTM3U\n{info}main.m3u8\n{backup_entry}\n"
 
-def _radio_details() -> StreamDetails:
-    return StreamDetails(
-        provider="test",
-        item_id="radio",
-        audio_format=AudioFormat(content_type=ContentType.AAC),
-        media_type=MediaType.RADIO,
-        stream_type=StreamType.HLS,
-        path=_MASTER,
+        def _get(url: URL | str, **_kwargs: Any) -> _FakeResponse:
+            playlist = master if str(url) == self.MASTER else playlists.get(str(url))
+            if playlist is None:
+                raise aiohttp.ClientResponseError(MagicMock(), (), status=404)
+            return _FakeResponse(playlist.encode(), "utf-8", str(url))
+
+        mass = MagicMock()
+        mass.http_session_no_ssl.get = _get
+        return StreamsAudio(mass)
+
+    def _details(self) -> StreamDetails:
+        return StreamDetails(
+            item_id="radio1",
+            provider="test",
+            audio_format=AudioFormat(content_type=ContentType.AAC),
+            media_type=MediaType.RADIO,
+            stream_type=StreamType.HLS,
+            path=self.MASTER,
+        )
+
+    @pytest.mark.asyncio
+    async def test_backup_plays_when_the_main_playlist_is_missing(self) -> None:
+        """The backup plays from its own start, and the title is read from it."""
+        audio = self._audio({self.BACKUP: _playlist([6.0] * 8)})
+        details = self._details()
+
+        path, _, args = await audio._resolve_media_stream_source(details, 0, [])
+
+        assert path == self.BACKUP
+        assert args[args.index("-live_start_index") + 1] == "-4"
+        assert details.data == {"hls_start_seconds": 24.0, "hls_media_playlist_url": self.BACKUP}
+
+    @pytest.mark.asyncio
+    async def test_main_playlist_plays_when_it_answers(self) -> None:
+        """A backup is left alone while the main playlist is there."""
+        audio = self._audio({self.MAIN: _playlist([4.0] * 8), self.BACKUP: _playlist([6.0] * 8)})
+
+        path, _, _ = await audio._resolve_media_stream_source(self._details(), 0, [])
+
+        assert path == self.MAIN
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("info", "backup_entry"),
+        [
+            (INFO, "#EXT-X-STREAM-INF:BANDWIDTH=96000\nbackup.m3u8"),
+            ("", "backup.m3u8"),
+            (INFO, f"{INFO}file:/data/live.m3u8"),
+        ],
+        ids=["other-quality", "no-stream-info", "unsupported-scheme"],
     )
+    async def test_without_an_equal_backup_the_main_playlist_plays(
+        self, info: str, backup_entry: str
+    ) -> None:
+        """Without an equal backup ffmpeg gets to try the missing main playlist."""
+        others = dict.fromkeys([self.BACKUP, "file:/data/live.m3u8"], _playlist([6.0] * 8))
+        audio = self._audio(others, backup_entry, info)
 
+        path, _, args = await audio._resolve_media_stream_source(self._details(), 0, [])
 
-@pytest.mark.asyncio
-async def test_hls_radio_uses_the_backup_start_and_stays_on_it() -> None:
-    """On a 404, use the other encoder's durations and prefer it on the next restart."""
-    mass = MagicMock()
-    audio = StreamsAudio(mass)
-    details = _radio_details()
-    backup = _FakeResponse(_playlist([6.0] * 8).encode(), "utf-8", _BACKUP)
-    missing = aiohttp.ClientResponseError(MagicMock(), (), status=404)
-    mass.http_session_no_ssl.get.side_effect = [
-        _master_response(),
-        missing,
-        backup,
-        _master_response(),
-        missing,
-        missing,
-        _FakeResponse(f"#EXTM3U\n{_VARIANT}\nb.m3u8\n".encode(), None, _MASTER),
-        backup,
-        _master_response(),
-        backup,
-        _master_response("new.m3u8"),
-        backup,
-    ]
-    path, _, args = await audio._resolve_media_stream_source(details, 0, [])
-    assert path == _BACKUP
-    assert args[args.index("-live_start_index") + 1] == "-4"
-    assert details.data is not None
-    assert details.data["hls_start_seconds"] == 24.0
-    assert details.data["hls_media_playlist_url"] == _BACKUP
-    for _ in range(3):
-        path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
-        assert path == _BACKUP
-    path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
-    assert path == "https://radio.example.com/a.m3u8"
+        assert path == self.MAIN
+        assert args[args.index("-live_start_index") + 1] == "-3"
 
+    @pytest.mark.asyncio
+    async def test_every_restart_tries_the_main_playlist_first(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A restart during an outage plays the backup, one after it the main playlist again."""
+        playlists = {self.MAIN: _playlist([4.0] * 8), self.BACKUP: _playlist([6.0] * 8)}
+        audio = self._audio(playlists)
+        provider = cast("MagicMock", audio.mass).get_provider.return_value
+        provider.get_stream_details = AsyncMock(side_effect=lambda *_args: self._details())
+        monkeypatch.setattr(audio._radio, "resolve_radio_stream_details", AsyncMock())
+        monkeypatch.setattr("music_assistant.controllers.streams.audio.RADIO_RESTART_DELAY", 0)
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("other", "info", "status"),
-    [
-        ("b.m3u8", _VARIANT, 200),
-        ("b.m3u8", _VARIANT, 403),
-        ("b.m3u8", _VARIANT.replace("324857", "96000"), 404),
-        ("b.m3u8", _VARIANT.replace("mp4a.40.2", "ac-3"), 404),
-        ("a.m3u8", _VARIANT, 404),
-        ("file:/tmp/no.m3u8", _VARIANT, 404),
-        ("https://[invalid", _VARIANT, 404),
-    ],
-)
-async def test_hls_radio_only_tries_an_equivalent_backup_on_404(
-    other: str, info: str, status: int
-) -> None:
-    """A healthy variant, a different error or no matching mirror keeps the original path."""
-    mass = MagicMock()
-    get = mass.http_session_no_ssl.get
-    get.side_effect = [
-        _master_response(other, info),
-        _FakeResponse(b"", None, _MASTER)
-        if status == 200
-        else aiohttp.ClientResponseError(MagicMock(), (), status=status),
-    ]
-    path, _, _ = await StreamsAudio(mass)._resolve_media_stream_source(_radio_details(), 0, [])
-    assert path == "https://radio.example.com/a.m3u8"
-    assert get.call_count == 2
+        async def _failing_run(details: StreamDetails, *_args: Any) -> AsyncGenerator[bytes]:
+            path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
+            yield str(path).encode()
+            raise AudioError("Lost stream")
 
+        monkeypatch.setattr(audio, "_get_media_stream", _failing_run)
+        details = self._details()
+        stream = audio.get_media_stream(details, AudioFormat(content_type=ContentType.PCM_S16LE))
 
-@pytest.mark.asyncio
-async def test_hls_radio_switches_on_restart_and_keeps_playing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The restart loop resolves the actual playlist again and keeps the backup on refresh."""
-    mass = MagicMock()
-    audio = StreamsAudio(mass)
-    mass.get_provider.return_value.get_stream_details = AsyncMock(
-        side_effect=[_radio_details(), _radio_details()]
-    )
-    monkeypatch.setattr(audio._radio, "resolve_radio_stream_details", AsyncMock())
-    monkeypatch.setattr("music_assistant.controllers.streams.audio.RADIO_RESTART_DELAY", 0)
-    media = _FakeResponse(b"", None, _MASTER)
-    mass.http_session_no_ssl.get.side_effect = [
-        _master_response(),
-        media,
-        _master_response(),
-        aiohttp.ClientResponseError(MagicMock(), (), status=404),
-        media,
-        _master_response(),
-        media,
-    ]
-
-    async def _run(details: StreamDetails, *_args: Any) -> AsyncGenerator[bytes]:
-        path, _, _ = await audio._resolve_media_stream_source(details, 0, [])
-        assert isinstance(path, str)
-        yield path.encode()
-        raise AudioError("Lost stream")
-
-    monkeypatch.setattr(audio, "_get_media_stream", _run)
-    stream = audio.get_media_stream(
-        _radio_details(), AudioFormat(content_type=ContentType.PCM_S16LE)
-    )
-    assert await anext(stream) == b"https://radio.example.com/a.m3u8"
-    assert await anext(stream) == _BACKUP.encode()
-    assert await anext(stream) == _BACKUP.encode()
-    await stream.aclose()
+        assert await anext(stream) == self.MAIN.encode()
+        main_playlist = playlists.pop(self.MAIN)
+        assert await anext(stream) == self.BACKUP.encode()
+        playlists[self.MAIN] = main_playlist
+        assert await anext(stream) == self.MAIN.encode()
+        assert details.data is not None
+        assert details.data["hls_media_playlist_url"] == self.MAIN
+        await stream.aclose()

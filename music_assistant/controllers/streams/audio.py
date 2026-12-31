@@ -149,6 +149,7 @@ from music_assistant.controllers.streams.constants import (
     STREAM_SLOT_MATCH_TIMEOUT,
     STREAM_SLOT_PLAYBACK_WAIT_TIMEOUT,
     STREAM_SLOT_WAIT_TIMEOUT,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
@@ -157,7 +158,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.dsp_loudness import PlayerDspLoudness
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.inband_titles import keep_radio_state
+from music_assistant.controllers.streams.inband_titles import keep_title_state
 from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
@@ -5902,7 +5903,7 @@ class StreamsAudio:
         streamdetails.path = fresh.path
         streamdetails.stream_type = fresh.stream_type
         streamdetails.audio_format = fresh.audio_format
-        streamdetails.data = keep_radio_state(streamdetails.data, fresh.data)
+        streamdetails.data = keep_title_state(streamdetails.data, fresh.data)
 
     def _report_crossfade_mode(
         self,
@@ -6292,26 +6293,38 @@ class StreamsAudio:
             return audio_source, 0, extra_input_args
         if stream_type == StreamType.HLS:
             assert isinstance(streamdetails.path, str)  # for type checking
-            if streamdetails.media_type != MediaType.RADIO:
-                substream = await self._radio.get_hls_substream(streamdetails.path)
-                return substream.path, seek_position, extra_input_args
-            path, start_segments = await self._radio.get_hls_radio_source(streamdetails)
-            # Some HLS stations (especially the BBC) stop after a few minutes without looping.
-            extra_input_args += [
-                "-stream_loop",
-                "-1",
-                "-live_start_index",
-                str(-start_segments),
-                "-seg_max_retry",
-                str(HLS_RADIO_SEGMENT_RETRIES),
-                "-readrate",
-                "1",
-                "-readrate_initial_burst",
-                str(HLS_RADIO_INPUT_BURST),
-                "-readrate_catchup",
-                str(HLS_RADIO_INPUT_CATCHUP),
-            ]
-            return path, seek_position, extra_input_args
+            if streamdetails.media_type == MediaType.RADIO:
+                # HLS streams (especially the BBC) struggle when they're played directly
+                # with ffmpeg, where they just stop after some minutes,
+                # so we tell ffmpeg to loop around in this case.
+                (
+                    media_playlist_url,
+                    start_segments,
+                    start_seconds,
+                ) = await self._radio.get_hls_radio_source(streamdetails.path)
+                if streamdetails.data is None:
+                    streamdetails.data = {}
+                if isinstance(streamdetails.data, dict):
+                    streamdetails.data[STREAMDETAILS_HLS_START_SECONDS_KEY] = start_seconds
+                    # the title is read from the playlist that plays
+                    streamdetails.data["hls_media_playlist_url"] = media_playlist_url
+                extra_input_args += [
+                    "-stream_loop",
+                    "-1",
+                    "-live_start_index",
+                    str(-start_segments),
+                    "-seg_max_retry",
+                    str(HLS_RADIO_SEGMENT_RETRIES),
+                    "-readrate",
+                    "1",
+                    "-readrate_initial_burst",
+                    str(HLS_RADIO_INPUT_BURST),
+                    "-readrate_catchup",
+                    str(HLS_RADIO_INPUT_CATCHUP),
+                ]
+                return media_playlist_url, seek_position, extra_input_args
+            substream = await self._radio.get_hls_substream(streamdetails.path)
+            return substream.path, seek_position, extra_input_args
 
         # all other stream types (HTTP, FILE, etc)
         if stream_type == StreamType.ENCRYPTED_HTTP:
