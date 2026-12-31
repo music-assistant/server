@@ -149,6 +149,8 @@ class PlayerQueueData:
     pending_skip_seconds: int = 0
     pending_skip_item_id: str | None = None
     last_counted_play: str | None = None
+    # queue_item_id whose skip was already counted; same purpose as the play guard
+    last_counted_skip: str | None = None
     # session_id whose flow stream was fully generated
     flow_buffer_completed: str | None = None
     # session_id whose flow stream ended because the queue ran out of items, as opposed
@@ -446,6 +448,7 @@ FIELDS_THAT_MOVE: Final = frozenset(
         "play_action_refcount",
         "running_play",
         "last_counted_play",
+        "last_counted_skip",
         "flow_buffer_completed",
         "flow_queue_exhausted",
         "flow_started_over",

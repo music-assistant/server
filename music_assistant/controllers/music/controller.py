@@ -2391,6 +2391,43 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
                 ids.add(db_artist.item_id)
         return ids
 
+    async def mark_item_skipped(
+        self,
+        media_item: MediaItemType | ItemMapping,
+        userid: str | None = None,
+        queue_id: str | None = None,
+    ) -> None:
+        """
+        Count one skip of a track in the library.
+
+        A skip is a hearing that started in earnest and was abandoned before
+        halfway (see _judge_play). It credits no play and touches neither
+        last_played nor resume progress: the only effect is the track's
+        skip counter, resolved through its library twin like play crediting.
+
+        :param media_item: The skipped item, as referenced by the caller.
+        :param userid: The user who skipped it, when known.
+        :param queue_id: The queue it was skipped on, for parity with mark_item_played.
+        """
+        if media_item.media_type is not MediaType.TRACK:
+            return
+        if media_item.provider.startswith("builtin"):
+            return
+        db_item = await self.tracks.get_library_item_by_prov_id(
+            media_item.item_id, media_item.provider
+        )
+        if db_item is None:
+            return
+        await self.database.execute_write(
+            f"UPDATE {DB_TABLE_TRACKS} SET skip_count = COALESCE(skip_count, 0) + 1 "
+            "WHERE item_id = :item_id",
+            {"item_id": int(db_item.item_id)},
+        )
+        await self.database.commit()
+        self.logger.debug("Credited skip for track '%s'", media_item.name)
+        fetched = await self.tracks.get_library_item(db_item.item_id)
+        self.mass.signal_event(EventType.MEDIA_ITEM_UPDATED, fetched.uri, fetched)
+
     @api_command("music/mark_unplayed", required_scope=Scope.LIBRARY_WRITE)
     async def mark_item_unplayed(
         self,

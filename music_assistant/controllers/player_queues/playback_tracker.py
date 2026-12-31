@@ -1190,7 +1190,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # whatever position the player reports for it
             return
 
-        duration, record_play, fully_played, percentage_played = self._judge_play(
+        duration, record_play, fully_played, percentage_played, skipped = self._judge_play(
             queue_data,
             item_to_report,
             is_current_item,
@@ -1226,6 +1226,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 fully_played,
                 seconds_played,
                 is_playing,
+                skipped=skipped,
             )
 
         album: Album | ItemMapping | None = getattr(media_item, "album", None)
@@ -1316,8 +1317,13 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         prev_state: CompareState,
         new_state: CompareState,
         record_play: bool,
-    ) -> tuple[float, bool, bool, int]:
-        """Return the length, record play, fully played and percentage played for the item."""
+    ) -> tuple[float, bool, bool, int, bool]:
+        """
+        Return length, record play, fully played, percentage played and skipped for the item.
+
+        Skipped means the item genuinely started, was heard at least the anti-bounce
+        floor, and was abandoned before halfway: the mirror image of a counted play.
+        """
         # a preloaded item is only probed once it actually streams
         self._apply_probed_duration(item_to_report)
 
@@ -1343,6 +1349,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # this also filters out a bounce effect where the previous item
             # gets reported with 0 elapsed seconds after a new item starts playing
             record_play = False
+        heard_enough_to_skip = seconds_played >= 5 and not played_to_end
 
         if (
             prev_state.get("state") != PlaybackState.PLAYING.value
@@ -1372,7 +1379,20 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             fully_played = percentage_played >= 90
         else:
             fully_played = seconds_played >= duration - 10
-        return duration, record_play, fully_played, percentage_played
+        # a skip is a hearing that was started in earnest and then abandoned early:
+        # past the anti-bounce floor, short of halfway, and not a completion. Spoken
+        # word (resume semantics) and unbounded streams (radio/live) never skip.
+        skipped = (
+            heard_enough_to_skip
+            and not fully_played
+            and percentage_played < 50
+            and item_to_report.media_type
+            not in (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE, MediaType.RADIO)
+            and item_to_report.media_type is not MediaType.AUDIO_SOURCE
+            and duration <= 3 * 3600
+            and not is_current_item
+        )
+        return duration, record_play, fully_played, percentage_played, skipped
 
     def _record_play(
         self,
@@ -1383,8 +1403,15 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         fully_played: bool,
         seconds_played: int,
         is_playing: bool,
+        skipped: bool = False,
     ) -> None:
-        """Add the play to the playlog, keep a book or episode resume point, credit its album."""
+        """
+        Add the play to the playlog, keep a book or episode resume point, credit its album.
+
+        A skipped item still lands in the playlog (as not fully played, so resume and
+        statistics keep working) and additionally increments the track's skip counter;
+        it never credits a play, an album play or artist plays.
+        """
         self.mass.create_task(
             self.mass.music.mark_item_played(
                 media_item,
@@ -1399,6 +1426,14 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 else None,
             )
         )
+        if skipped and not is_playing and self._should_count_skip(queue_data, item_to_report):
+            self.mass.create_task(
+                self.mass.music.mark_item_skipped(
+                    media_item,
+                    userid=item_to_report.userid,
+                    queue_id=queue.queue_id,
+                )
+            )
         if not is_playing and isinstance(media_item, Audiobook | PodcastEpisode):
             # a later pass over the queue resumes from this, not from the enqueue-time bookmark
             media_item.fully_played = fully_played
@@ -1524,6 +1559,22 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # so re-arm the guard to count its next completion
         if not fully_played and queue_data.last_counted_play == queue_item_id:
             queue_data.last_counted_play = None
+        return True
+
+    @staticmethod
+    def _should_count_skip(queue_data: PlayerQueueData, item_to_report: QueueItem) -> bool:
+        """
+        Return whether this departure should increment the item's skip counter.
+
+        Mirrors the completed-play guard: the end-of-queue double report must not
+        count twice, and a restart of the same queue item re-arms the guard.
+
+        :param queue_data: The queue's server-side state.
+        :param item_to_report: The queue item that departed.
+        """
+        if queue_data.last_counted_skip == item_to_report.queue_item_id:
+            return False
+        queue_data.last_counted_skip = item_to_report.queue_item_id
         return True
 
 

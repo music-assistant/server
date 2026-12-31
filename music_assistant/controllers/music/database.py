@@ -417,6 +417,7 @@ class MusicDatabaseSetupMixin:
             [duration] INTEGER,
             [metadata] json NOT NULL,
             [play_count] INTEGER DEFAULT 0,
+            [skip_count] INTEGER DEFAULT 0,
             [last_played] INTEGER DEFAULT 0,
             [timestamp_added] INTEGER DEFAULT (cast(strftime('%s','now') as int)),
             [timestamp_modified] INTEGER NOT NULL DEFAULT 0,
