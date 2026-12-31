@@ -28,13 +28,19 @@ changes — at the cost of a managed binary download and a per-user API key.
 - **`runtime.py`** — everything needed to run the daemon: `SoloistBinaryManager` (managed
   binary install), `SoloistClient` (local WebSocket API) and the typed wire models. Also
   the import surface for other providers — the Spotify music provider's own soloist
-  playback backend reuses it rather than shipping a second copy.
+  playback backend reuses it rather than shipping a second copy. `INTEGRATOR_ARGS` belongs
+  on every launch of the engine, pairing included: it tells Spotify that Music Assistant is
+  the integration running it.
 - **`prefs.py`** — `write_audio_prefs`: the classic desktop-client prefs stores the engine
   reads at startup (crossfade, normalization, quality tier).
 - **`api_key.py`** — `find_reusable_api_key`: the key and download consent a new Soloist
   setup takes over from another one, as the server counts as one Soloist user. The
   caller's own personal Spotify instances come first, then the shared setups; another
   user's personal key is never taken.
+- **`setup_steps.py`** — `ask_soloist_terms` and `ask_soloist_api_key`: the setup steps for
+  the download consent (with the backend choice) and the API key. The setup flows of this
+  provider and the Spotify music provider both show them; each provider keeps the texts in
+  its own `strings.json`.
 
 ## Binary management (`SoloistBinaryManager`)
 

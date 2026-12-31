@@ -830,6 +830,12 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if playlist_obj.get("description"):
             playlist.metadata.description = playlist_obj["description"]
         artwork_url = playlist_obj.get("artwork_url") or playlist_obj.get("calculated_artwork_url")
+        if not artwork_url:
+            # fall back to the artwork of the first track that has one
+            for track_obj in playlist_obj.get("tracks", []):
+                if track_obj.get("artwork_url"):
+                    artwork_url = track_obj["artwork_url"]
+                    break
         if artwork_url:
             playlist.metadata.images = UniqueList(
                 [
@@ -841,12 +847,6 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     )
                 ]
             )
-        if not artwork_url:
-            # fall back to the artwork of the first track that has one
-            for track_obj in playlist_obj.get("tracks", []):
-                if track_obj.get("artwork_url"):
-                    artwork_url = track_obj["artwork_url"]
-                    break
         if playlist_obj.get("genre"):
             playlist.metadata.genres = {playlist_obj["genre"]}
         if playlist_obj.get("tag_list"):

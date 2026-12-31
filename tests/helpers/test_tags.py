@@ -18,6 +18,7 @@ import mutagen
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from music_assistant_models.enums import SpatialFormat
 from music_assistant_models.errors import InvalidDataError
 from mutagen._vorbis import VCommentDict
 from mutagen.apev2 import APEv2
@@ -119,6 +120,27 @@ async def test_parse_tags_skips_tls_verify_on_request(probe_process: MagicMock) 
     tls_index = args.index("-tls_verify")
     assert args[tls_index + 1] == "0"
     assert tls_index < args.index("-i")
+
+
+@pytest.mark.parametrize(
+    ("verify_ssl", "expect_skip"), [(True, False), (False, True)], ids=["verify", "skip"]
+)
+async def test_get_embedded_image_skips_tls_verify_on_request(
+    probe_process: MagicMock, verify_ssl: bool, expect_skip: bool
+) -> None:
+    """Embedded art of an https source is read without certificate verification when asked."""
+    probe_process.return_value.read = AsyncMock(return_value=b"\xff\xd8cover")
+
+    img_data = await get_embedded_image("https://192.168.1.10/a.mp3", verify_ssl=verify_ssl)
+
+    assert img_data == b"\xff\xd8cover"
+    args = probe_process.call_args.args[0]
+    if expect_skip:
+        tls_index = args.index("-tls_verify")
+        assert args[tls_index + 1] == "0"
+        assert tls_index < args.index("-i")
+    else:
+        assert "-tls_verify" not in args
 
 
 async def test_parse_tags_identifies_as_music_assistant_on_urls(probe_process: MagicMock) -> None:
@@ -224,6 +246,29 @@ def test_parse_rejects_file_without_audio_channels() -> None:
     }
     with pytest.raises(InvalidDataError, match="No audio channels found"):
         tags.AudioTags.parse(raw)
+
+
+@pytest.mark.parametrize(
+    ("audio_stream", "spatial_format"),
+    [
+        ({"profile": "Dolby Digital Plus + Dolby Atmos"}, SpatialFormat.DOLBY_ATMOS),
+        ({}, None),
+    ],
+    ids=["atmos", "no-profile"],
+)
+def test_parse_reads_the_spatial_format_of_the_audio_stream(
+    audio_stream: dict[str, str], spatial_format: SpatialFormat | None
+) -> None:
+    """The audio stream tells the spatial format, also when a cover is the first stream."""
+    raw = {
+        "format": {"filename": "track.m4a", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+        "streams": [
+            {"codec_type": "video", "codec_name": "mjpeg", "profile": "Baseline"},
+            {"codec_type": "audio", "codec_name": "eac3", "channels": 6, **audio_stream},
+        ],
+    }
+
+    assert tags.AudioTags.parse(raw).spatial_format is spatial_format
 
 
 async def test_parse_tags_reads_a_probe_that_finished_before_it_was_read(

@@ -443,6 +443,16 @@ class LocalFileSystemProvider(MusicProvider):
         return False
 
     @property
+    def allow_file_download(self) -> bool:
+        """Return True if the audio of this provider may be copied out of Music Assistant."""
+        return True
+
+    @property
+    def provides_ratings(self) -> bool:
+        """Return True if the items of this provider carry the rating the user gave them."""
+        return self._READS_RATINGS
+
+    @property
     def instance_name_postfix(self) -> str | None:
         """Return the end of the folder path that tells this source apart from its siblings."""
         own = Path(self.base_path).parts
@@ -3522,12 +3532,12 @@ class LocalFileSystemProvider(MusicProvider):
         elif rating <= cast("float", self.config.get_value(CONF_ENTRY_DISLIKE_UP_TO_RATING.key)):
             favorite = False
         prior_rating = prior.metadata.rating if prior else None
-        # with more than one local file on the library track, also one of another source, it can
-        # not be told which of those files gave the rating it had
+        # with more than one local file on the library track, also one of another source, or with
+        # a media server that rates it too, it can not be told which of those gave the rating it had
         if (
             prior is not None
             and prior_rating not in (None, rating)
-            and sum(x.provider_domain == self.domain for x in prior.provider_mappings) == 1
+            and sum(self._gives_ratings(x) for x in prior.provider_mappings) == 1
         ):
             await self.mass.music.favorites.replace_from_provider(
                 self.instance_id, MediaType.TRACK, int(library_track.item_id), favorite
@@ -3538,6 +3548,11 @@ class LocalFileSystemProvider(MusicProvider):
             await self.mass.music.favorites.record_from_provider(
                 self.instance_id, MediaType.TRACK, int(library_track.item_id), favorite
             )
+
+    def _gives_ratings(self, mapping: ProviderMapping) -> bool:
+        """Return True if the source of a mapping gives its tracks a rating."""
+        provider = self.mass.get_provider(mapping.provider_instance, return_unavailable=True)
+        return isinstance(provider, MusicProvider) and provider.provides_ratings
 
     async def _leave_new_rating_to_sync(self, track: Track) -> None:
         """Keep the stored rating on a track read from one file, when ratings are used as likes."""
@@ -4150,6 +4165,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4602,6 +4618,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum if embedded_chapters else None,
                     in_library=True,
@@ -4719,6 +4736,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4850,6 +4868,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -5272,6 +5291,7 @@ class LocalFileSystemProvider(MusicProvider):
                 bit_depth=tags.bits_per_sample,
                 channels=tags.channels,
                 bit_rate=tags.bit_rate,
+                spatial_format=tags.spatial_format,
             ),
             media_type=MediaType.PODCAST_EPISODE,
             stream_type=StreamType.LOCAL_FILE,

@@ -1,9 +1,9 @@
 """
-Convert the rating a file carries in its tags to stars.
+Convert the rating in the tags of a file, or on the scale of a media server, to stars.
 
 Every tag format has its own scale, and some programs write a scale of their own into it. The
 functions here return the stars of a value, 0.5 to 5.0 in half-star steps, or None when the
-value says that the file is not rated.
+value says that the item is not rated.
 """
 
 from __future__ import annotations
@@ -82,6 +82,18 @@ def stars_from_fraction(value: str | None) -> float | None:
     """
     number = _parse_number(value)
     return _to_half_stars(number * MAX_STARS) if number <= 1 else None
+
+
+def stars_from_scale(value: float | None, highest: float) -> float | None:
+    """
+    Return the stars of a rating on a scale that starts at 0 (not rated).
+
+    :param value: The rating, or None when there is none.
+    :param highest: The highest value of the scale, which stands for five stars.
+    """
+    if value is None or value > highest:
+        return None
+    return _to_half_stars(value * MAX_STARS / highest)
 
 
 def _parse_number(value: str | None) -> float:

@@ -63,6 +63,45 @@ def test_track_without_image_tag_has_no_image(provider: Mock) -> None:
     assert _image_path(track) is None
 
 
+def test_track_has_its_album(provider: Mock) -> None:
+    """A track on an album points to that album."""
+    item: dict[str, Any] = {
+        "Id": "track-1",
+        "Name": "Track",
+        "AlbumId": "album-1",
+        "Album": "Album",
+        "MediaStreams": [{"Type": "Audio", "Codec": "flac"}],
+    }
+    track = parse_track(INSTANCE_ID, provider, item)
+    assert track.album is not None
+    assert track.album.item_id == "album-1"
+    assert track.album.name == "Album"
+
+
+def test_track_without_album_has_no_album(provider: Mock) -> None:
+    """A song without an album tag gets no album, not one called "None"."""
+    item: dict[str, Any] = {
+        "Id": "track-1",
+        "Name": "Track",
+        "MediaStreams": [{"Type": "Audio", "Codec": "flac"}],
+    }
+    track = parse_track(INSTANCE_ID, provider, item)
+    assert track.album is None
+
+
+def test_track_with_unnamed_album_gets_placeholder_name(provider: Mock) -> None:
+    """A track whose album has an id but no name gets a readable album name."""
+    item: dict[str, Any] = {
+        "Id": "track-1",
+        "Name": "Track",
+        "AlbumId": "album-1",
+        "MediaStreams": [{"Type": "Audio", "Codec": "flac"}],
+    }
+    track = parse_track(INSTANCE_ID, provider, item)
+    assert track.album is not None
+    assert track.album.name == "Unknown Album (album-1)"
+
+
 def test_artist_image_url_carries_tag(provider: Mock) -> None:
     """The artist image URL must carry the image tag."""
     item: dict[str, Any] = {

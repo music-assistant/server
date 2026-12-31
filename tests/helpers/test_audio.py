@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import struct
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -23,11 +24,12 @@ from music_assistant.helpers.audio import (
     create_streaming_wave_header,
     get_measured_duration,
     get_mime_type,
+    pcm_to_float,
     realtime_pcm_pacer,
     resolve_output_player_ids,
     store_measured_duration,
 )
-from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE
+from music_assistant.helpers.ffmpeg import DEFAULT_MP3_BIT_RATE, get_ffmpeg_stream
 from tests.common import MockProvider, attach_mock, mock_player_mass, virtual_loop_clock
 
 if TYPE_CHECKING:
@@ -736,6 +738,45 @@ def test_normalization_mode_of_a_track_played_on_its_own_ignores_its_album(
 def test_content_length_of_one_second(fmt: AudioFormat, expected: int) -> None:
     """AIFF counts as raw audio, a known bit rate gives the size directly, FLAC is estimated."""
     assert audio_helper.calculate_content_length(fmt) == expected
+
+
+@pytest.mark.parametrize(
+    ("content_type", "sample_size"),
+    [(ContentType.PCM_S16LE, 2), (ContentType.PCM_S24LE, 3), (ContentType.PCM_S32LE, 4)],
+)
+async def test_integer_pcm_becomes_the_floats_ffmpeg_makes(
+    content_type: ContentType, sample_size: int
+) -> None:
+    """Each sample is the one ffmpeg makes of it, also at both ends of the scale."""
+    extremes = b"\x00" * (sample_size - 1) + b"\x80" + b"\xff" * (sample_size - 1) + b"\x7f"
+    pcm = extremes + bytes(i * i // 7 % 256 for i in range(4800 * sample_size))
+
+    async def _source() -> AsyncGenerator[bytes]:
+        yield pcm
+
+    converted = get_ffmpeg_stream(
+        audio_input=_source(),
+        input_format=AudioFormat(content_type=content_type, bit_depth=sample_size * 8),
+        output_format=AudioFormat(content_type=ContentType.PCM_F32LE, bit_depth=32),
+    )
+    assert pcm_to_float(pcm, content_type).tobytes() == b"".join(
+        [chunk async for chunk in converted]
+    )
+
+
+def test_floating_point_pcm_becomes_a_writable_copy() -> None:
+    """The samples can be changed without changing the audio they come from."""
+    pcm = struct.pack("<2f", 0.5, -1.0)
+    samples = pcm_to_float(pcm, ContentType.PCM_F32LE)
+    samples *= 0.5
+    assert samples.tolist() == [0.25, -0.5]
+    assert pcm == struct.pack("<2f", 0.5, -1.0)
+
+
+def test_only_pcm_becomes_floats() -> None:
+    """Audio in another encoding is refused rather than read as samples."""
+    with pytest.raises(ValueError, match="No PCM samples"):
+        pcm_to_float(bytes(8), ContentType.FLAC)
 
 
 async def test_a_measured_duration_is_written_only_when_it_changes(mass: MusicAssistant) -> None:

@@ -87,3 +87,19 @@ async def test_only_a_refresh_of_the_episodes_retrieves_the_feed() -> None:
             BYPASS_CACHE.reset(token)
     assert [episode.item_id for episode in listed] == ["b", "a"]
     assert [episode.item_id for episode in refreshed] == ["c", "b", "a"]
+
+
+async def test_refresh_of_a_feed_behind_a_login_sends_the_login() -> None:
+    """A refresh of a podcast whose feed needs a login retrieves the feed with that login."""
+    provider = _provider(_feed("a"))
+    provider.feed_authorization = "Basic dXNlcjpwYXNz"
+    token = BYPASS_CACHE.set(True)
+    try:
+        with patch(
+            "music_assistant.providers.podcastfeed.refresh_cached_podcast",
+            AsyncMock(return_value=_feed("a", "b")),
+        ) as refresh:
+            await provider.get_podcast("testpodcast")
+    finally:
+        BYPASS_CACHE.reset(token)
+    assert refresh.call_args.kwargs["authorization"] == "Basic dXNlcjpwYXNz"

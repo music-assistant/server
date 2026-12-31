@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
+import time
 from abc import ABC, abstractmethod
+from base64 import b64encode
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -14,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 from hass_client.exceptions import NotConnected
 from mashumaro import DataClassDictMixin, field_options
 from music_assistant_models.auth import AuthProviderType, User, UserRole
-from music_assistant_models.errors import AuthenticationFailed, RateLimited
+from music_assistant_models.errors import AuthenticationFailed, InvalidDataError, RateLimited
 from music_assistant_models.translations import resolve_translation
 
 from music_assistant.constants import (
@@ -22,6 +25,11 @@ from music_assistant.constants import (
     MASS_LOGGER_NAME,
 )
 from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.images import (
+    detect_image_content_format,
+    get_image_thumb,
+    invalidate_cached_image,
+)
 from music_assistant.helpers.util import join_task
 
 if TYPE_CHECKING:
@@ -41,6 +49,15 @@ PRUNE_THRESHOLD: Final = 128
 # Salt for the password hash of a login with an unknown username
 UNKNOWN_USER_ID: Final = "unknown-user"
 USERNAME_MIN_LENGTH: Final = 2
+# Longest username and password a password sign-in accepts
+CREDENTIAL_MAX_LENGTH: Final = 1024
+# The longest side in pixels, and the longest data URL, of a stored Home Assistant picture
+HA_PICTURE_SIZE: Final = 128
+HA_PICTURE_MAX_LENGTH: Final = 32 * 1024
+# Seconds before a Home Assistant picture that could not be stored is read again
+HA_PICTURE_RETRY_DELAY: Final = 300
+HA_UPLOADED_PICTURE_PREFIX: Final = "/api/image/serve/"
+HTTP_URL_RE: Final = re.compile(r"https?://[^/]+(?P<path>/.*)")
 HA_LINK_REFUSED_MESSAGE: Final = (
     "This Home Assistant account can not be linked to the Music Assistant account with the "
     "same username. Please ask an administrator."
@@ -65,7 +82,7 @@ async def get_ha_user_details(
     mass: MusicAssistant, ha_user_id: str, wait_timeout: float = 10.0
 ) -> tuple[str | None, str | None, str | None]:
     """
-    Get user username, display name and avatar URL from Home Assistant.
+    Get user username, display name and picture path from Home Assistant.
 
     Uses the existing HA provider connection (which has admin access) to fetch
     user details from config/auth/list and the person entity.
@@ -73,7 +90,7 @@ async def get_ha_user_details(
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
     :param wait_timeout: Maximum time to wait for HA provider to become available (default 10s).
-    :return: Tuple of (username, display_name, avatar_url) or all None if not found.
+    :return: Tuple of (username, display_name, picture_path) or all None if not found.
     """
     # Wait for the HA provider to become available using event-based signaling
     try:
@@ -145,7 +162,7 @@ async def get_or_create_ha_user(
     ha_user_id: str,
     username: str,
     display_name: str | None,
-    avatar_url: str | None,
+    picture_path: str | None,
     *,
     allow_create: bool,
     match_username: bool = True,
@@ -154,14 +171,17 @@ async def get_or_create_ha_user(
     Get the user of a Home Assistant account, linking or creating it as needed.
 
     A user not yet linked to the Home Assistant account is matched by username, unless
-    match_username is False. An enabled user gets its display name and avatar refreshed from
-    the given details, a disabled user is returned untouched for the caller to refuse.
+    match_username is False. An enabled user gets its display name refreshed from the given
+    details, a disabled user is returned untouched for the caller to refuse.
+
+    An enabled user without a picture gets the one of Home Assistant, which is stored in the
+    background: the returned user does not have it yet.
 
     :param mass: MusicAssistant instance.
     :param ha_user_id: Home Assistant user ID.
     :param username: Username to match an unlinked user by, and to create a new user with.
     :param display_name: Display name from Home Assistant, if any.
-    :param avatar_url: Avatar URL from Home Assistant, if any.
+    :param picture_path: Path of the user's picture on Home Assistant, if any.
     :param allow_create: Whether to create a user when none matches.
     :param match_username: Whether an unlinked user may be matched by username. When False the
         username is only used to create a new user, and a user that already holds it is refused.
@@ -194,12 +214,9 @@ async def get_or_create_ha_user(
                 user.user_id,
             )
         # Update user with HA details if available (HA is source of truth)
-        if display_name or avatar_url:
-            user = await auth.update_user(
-                user,
-                display_name=display_name,
-                avatar_url=avatar_url,
-            )
+        if display_name:
+            user = await auth.update_user(user, display_name=display_name)
+        _schedule_ha_picture(mass, user, picture_path)
         return user
 
     if not allow_create:
@@ -232,12 +249,12 @@ async def get_or_create_ha_user(
         username=username,
         role=role,
         display_name=display_name or username,
-        avatar_url=avatar_url,
     )
 
     # Link to Home Assistant
     await auth.link_user_to_provider(user, AuthProviderType.HOME_ASSISTANT, ha_user_id)
 
+    _schedule_ha_picture(mass, user, picture_path)
     return user
 
 
@@ -304,27 +321,22 @@ class LoginRateLimiter:
         :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
         """
         async with self._lock:
-            self._cleanup_old_attempts(key)
+            return self._check_limit(key)
 
-            if key not in self._failed_attempts or not self._failed_attempts[key]:
-                return True, 0
+    async def start_attempt(self, key: str) -> tuple[bool, int]:
+        """
+        Check if an attempt is allowed and, if so, count it as failed from this moment on.
 
-            # Get the most recent failed attempt
-            last_attempt = self._failed_attempts[key][-1]
-            required_delay = self.get_delay(key)
+        Call clear_attempts when the attempt succeeds. A refused attempt is not counted.
 
-            if required_delay == 0:
-                return True, 0
-
-            # Calculate how much time has passed since last attempt
-            time_since_last = (utc() - last_attempt).total_seconds()
-
-            if time_since_last < required_delay:
-                # Still in cooldown period
-                remaining_delay = int(required_delay - time_since_last)
-                return False, remaining_delay
-
-            return True, 0
+        :param key: The key attempting to authenticate.
+        :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
+        """
+        async with self._lock:
+            allowed, remaining_delay = self._check_limit(key)
+            if allowed:
+                self._add_failed_attempt(key)
+            return allowed, remaining_delay
 
     async def record_failed_attempt(self, key: str) -> None:
         """
@@ -333,37 +345,7 @@ class LoginRateLimiter:
         :param key: The key that failed to authenticate.
         """
         async with self._lock:
-            self._cleanup_old_attempts(key)
-
-            if key not in self._failed_attempts:
-                self._failed_attempts[key] = []
-
-            self._failed_attempts[key].append(utc())
-
-            # Log warning for suspicious activity
-            attempt_count = len(self._failed_attempts[key])
-            if attempt_count == self._warn_threshold:
-                LOGGER.warning(
-                    "Suspicious activity: %d failed attempts (%s=%s)",
-                    attempt_count,
-                    self._subject,
-                    key,
-                )
-            elif attempt_count == self._alert_threshold:
-                LOGGER.warning(
-                    "High suspicious activity: %d failed attempts (%s=%s). "
-                    "Manual intervention may be needed.",
-                    attempt_count,
-                    self._subject,
-                    key,
-                )
-
-            # A key is only cleaned up when it is used again, and most keys (a one-off
-            # connection, a made-up username) never come back, so sweep the whole map once
-            # it grows past what any legitimate burst of callers produces.
-            if len(self._failed_attempts) > PRUNE_THRESHOLD:
-                for tracked_key in list(self._failed_attempts):
-                    self._cleanup_old_attempts(tracked_key)
+            self._add_failed_attempt(key)
 
     async def clear_attempts(self, key: str) -> None:
         """
@@ -374,6 +356,73 @@ class LoginRateLimiter:
         async with self._lock:
             if key in self._failed_attempts:
                 del self._failed_attempts[key]
+
+    def _check_limit(self, key: str) -> tuple[bool, int]:
+        """
+        Check if an attempt is allowed, to be called with the lock held.
+
+        :param key: The key attempting to authenticate.
+        :return: Tuple of (allowed, delay_seconds). If not allowed, includes remaining delay.
+        """
+        self._cleanup_old_attempts(key)
+
+        if key not in self._failed_attempts or not self._failed_attempts[key]:
+            return True, 0
+
+        # Get the most recent failed attempt
+        last_attempt = self._failed_attempts[key][-1]
+        required_delay = self.get_delay(key)
+
+        if required_delay == 0:
+            return True, 0
+
+        # Calculate how much time has passed since last attempt
+        time_since_last = (utc() - last_attempt).total_seconds()
+
+        if time_since_last < required_delay:
+            # Still in cooldown period
+            remaining_delay = int(required_delay - time_since_last)
+            return False, remaining_delay
+
+        return True, 0
+
+    def _add_failed_attempt(self, key: str) -> None:
+        """
+        Add a failed attempt, to be called with the lock held.
+
+        :param key: The key to count the attempt for.
+        """
+        self._cleanup_old_attempts(key)
+
+        if key not in self._failed_attempts:
+            self._failed_attempts[key] = []
+
+        self._failed_attempts[key].append(utc())
+
+        # Log warning for suspicious activity
+        attempt_count = len(self._failed_attempts[key])
+        if attempt_count == self._warn_threshold:
+            LOGGER.warning(
+                "Suspicious activity: %d failed attempts (%s=%s)",
+                attempt_count,
+                self._subject,
+                key,
+            )
+        elif attempt_count == self._alert_threshold:
+            LOGGER.warning(
+                "High suspicious activity: %d failed attempts (%s=%s). "
+                "Manual intervention may be needed.",
+                attempt_count,
+                self._subject,
+                key,
+            )
+
+        # A key is only cleaned up when it is used again, and most keys (a one-off
+        # connection, a made-up username) never come back, so sweep the whole map once
+        # it grows past what any legitimate burst of callers produces.
+        if len(self._failed_attempts) > PRUNE_THRESHOLD:
+            for tracked_key in list(self._failed_attempts):
+                self._cleanup_old_attempts(tracked_key)
 
     def _cleanup_old_attempts(self, key: str) -> None:
         """
@@ -466,11 +515,6 @@ class LoginProvider(ABC):
         self.logger = LOGGER
 
     @property
-    def allow_self_registration(self) -> bool:
-        """Return whether self-registration is allowed for this provider."""
-        return False
-
-    @property
     def auth_manager(self) -> AuthenticationManager:
         """Get auth manager from webserver."""
         return self.mass.webserver.auth
@@ -540,10 +584,19 @@ class BuiltinLoginProvider(LoginProvider):
         if not username or not password:
             return AuthResult(success=False, error="Username and password required")
 
+        # Refused before the username is kept by the rate limiter or logged
+        if len(username) > CREDENTIAL_MAX_LENGTH or len(password) > CREDENTIAL_MAX_LENGTH:
+            return AuthResult(
+                success=False,
+                error="Invalid username or password",
+                translation_key="login_failed",
+            )
+
         username = normalize_username(username)
 
-        # Check rate limit before attempting authentication
-        allowed, remaining_delay = await self._rate_limiter.check_rate_limit(username)
+        # The attempt counts as failed until it succeeds, so attempts that arrive at the same
+        # time share one limit
+        allowed, remaining_delay = await self._rate_limiter.start_attempt(username)
         if not allowed:
             self.logger.warning(
                 "Rate limit exceeded for username '%s'. %d seconds remaining.",
@@ -570,8 +623,6 @@ class BuiltinLoginProvider(LoginProvider):
         )
 
         if not user_row or not user:
-            # Record failed attempt
-            await self._rate_limiter.record_failed_attempt(username)
             return AuthResult(
                 success=False,
                 error="Invalid username or password",
@@ -580,12 +631,21 @@ class BuiltinLoginProvider(LoginProvider):
 
         # Check if user is enabled
         if not user.enabled:
-            # Record failed attempt for disabled accounts too
-            await self._rate_limiter.record_failed_attempt(username)
             return AuthResult(
                 success=False,
                 error="User account is disabled",
                 translation_key="user_account_disabled",
+            )
+
+        # Check if the sign-in policy lets this user in with a password
+        if (
+            user.role != UserRole.ADMIN
+            and not await self.auth_manager.policy.is_password_login_enabled()
+        ):
+            return AuthResult(
+                success=False,
+                error="Signing in with a password is disabled",
+                translation_key="password_login_disabled",
             )
 
         # Successful login - clear any failed attempts
@@ -739,3 +799,79 @@ async def _ensure_ha_username_link_allowed(
     raise HomeAssistantLinkRefused(
         HA_LINK_REFUSED_MESSAGE, translation_key="home_assistant_link_refused"
     )
+
+
+def _schedule_ha_picture(mass: MusicAssistant, user: User, picture_path: str | None) -> None:
+    """
+    Store the Home Assistant picture of a user in the background, if the user needs one.
+
+    :param mass: MusicAssistant instance.
+    :param user: The user that signs in.
+    :param picture_path: Path of the user's picture on Home Assistant, if any.
+    """
+    if not picture_path or not _takes_ha_picture(user, picture_path):
+        return
+    # this runs on every Ingress request, so a picture that can not be stored has to wait
+    if time.monotonic() < mass.webserver.auth.ha_picture_retry_at.get(user.user_id, 0):
+        return
+    mass.create_task(
+        _store_ha_picture(mass, user.user_id, picture_path),
+        task_id=f"ha_picture.{user.user_id}",
+        task_name="store Home Assistant picture",
+    )
+
+
+async def _store_ha_picture(mass: MusicAssistant, user_id: str, picture_path: str) -> None:
+    """
+    Read the picture of a user from Home Assistant and store it with the user.
+
+    :param mass: MusicAssistant instance.
+    :param user_id: The ID of the user.
+    :param picture_path: Path of the user's picture on Home Assistant.
+    """
+    auth = mass.webserver.auth
+    try:
+        picture = await _read_ha_picture(mass, picture_path)
+        # the user may have set another picture during the read
+        user = await auth.get_user(user_id)
+        if user and _takes_ha_picture(user, picture_path):
+            await auth.update_user(user, avatar_url=picture)
+        auth.ha_picture_retry_at.pop(user_id, None)
+    except Exception as err:  # noqa: BLE001 - the picture is optional, a sign-in works without
+        auth.ha_picture_retry_at[user_id] = time.monotonic() + HA_PICTURE_RETRY_DELAY
+        LOGGER.debug("Could not store the Home Assistant picture of user %s: %s", user_id, err)
+
+
+async def _read_ha_picture(mass: MusicAssistant, picture_path: str) -> str:
+    """
+    Return a picture on the connected Home Assistant as the data URL of a small JPEG.
+
+    :param mass: MusicAssistant instance.
+    :param picture_path: Path of the picture on Home Assistant.
+    :raises InvalidDataError: If the picture does not become a JPEG within the size limit.
+    """
+    # a file in the www folder of Home Assistant can be replaced under the same path
+    await invalidate_cached_image(mass, "hass", picture_path)
+    thumb = await get_image_thumb(
+        mass, picture_path, HA_PICTURE_SIZE, "hass", "JPEG", flatten_transparency=True
+    )
+    if detect_image_content_format(thumb) != "jpg":
+        raise InvalidDataError("the picture can not be converted to JPEG")
+    data_url = f"data:image/jpeg;base64,{b64encode(thumb).decode('ascii')}"
+    if len(data_url) > HA_PICTURE_MAX_LENGTH:
+        raise InvalidDataError("the picture is too large")
+    return data_url
+
+
+def _takes_ha_picture(user: User, picture_path: str) -> bool:
+    """
+    Return whether the user has no picture, or only the address of one on Home Assistant.
+
+    :param user: The user.
+    :param picture_path: Path of the user's picture on Home Assistant.
+    """
+    if not user.avatar_url:
+        return True
+    if not (url := HTTP_URL_RE.fullmatch(user.avatar_url)):
+        return False
+    return url["path"] == picture_path or url["path"].startswith(HA_UPLOADED_PICTURE_PREFIX)

@@ -698,7 +698,9 @@ class TracksController(MediaControllerBase[Track]):
         sort_field, sort_direction = resolve_listing_sort(
             ListingType.TRACK_ALBUMS, sort_field, sort_direction
         )
-        full_track = await self.get(item_id, provider_instance_id_or_domain)
+        full_track = await self.get(
+            item_id, provider_instance_id_or_domain, allow_update_metadata=False
+        )
         db_items = (
             await self.get_library_track_albums(full_track.item_id)
             if full_track.provider == "library"
@@ -2448,6 +2450,7 @@ class TracksController(MediaControllerBase[Track]):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
             has_album=bool(db_row["has_album"]),
             has_artists=bool(db_row["has_artists"]),
             recording_ids=frozenset(
@@ -2488,7 +2491,7 @@ class TracksController(MediaControllerBase[Track]):
         self, item_id: str, provider_instance_id_or_domain: str
     ) -> Listing[Track]:
         """Return all versions of a track we can find on all providers."""
-        track = await self.get(item_id, provider_instance_id_or_domain)
+        track = await self.get(item_id, provider_instance_id_or_domain, allow_update_metadata=False)
         search_query = f"{track.artist_str} - {track.name}"
 
         async def _find_versions(provider: MusicProvider) -> list[Track]:
@@ -2529,7 +2532,9 @@ class TracksController(MediaControllerBase[Track]):
             When provided, these are tried first among the track's own music providers.
         :raises MusicAssistantError: When no provider can complete the request.
         """
-        ref_item = await self.get(item_id, provider_instance_id_or_domain)
+        ref_item = await self.get(
+            item_id, provider_instance_id_or_domain, allow_update_metadata=False
+        )
 
         # Sort provider mappings to prefer user's provider instances
         def sort_key(mapping: ProviderMapping) -> tuple[int, int]:

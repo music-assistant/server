@@ -9,6 +9,9 @@
         "6": "CD Quality 44.1kHz/16 bit",
         "5": "MP3 320kbps"
       }
+    },
+    "library_sync_back": {
+      "description": "When you add or remove an item in the Music Assistant library, also add or remove it in your Qobuz library. On Qobuz the tracks in your library are your favorite tracks: when this source belongs to one user (it has an owner, or only one user can use it), a like on a track in Music Assistant also adds it to your favorite tracks on Qobuz, and removing the like or disliking the track removes it there. If this is off, an item you removed comes back at the next sync, as long as syncing that kind of item from this source is on."
     }
   },
   "setup_flow": {

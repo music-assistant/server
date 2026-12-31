@@ -111,6 +111,11 @@ class TidalProvider(RecommendationPayloadMixin, MusicProvider):
         return True
 
     @property
+    def library_tracks_are_likes(self) -> bool:
+        """Return True: the library tracks of a Tidal account are its favorite tracks."""
+        return True
+
+    @property
     def account_id(self) -> str | None:
         """Return the Tidal user id of the logged-in account."""
         return str(self.auth.user_id) if self.auth.user_id else None

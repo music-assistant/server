@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from functools import partial
@@ -38,11 +38,16 @@ from music_assistant_models.enums import (
     PlayerType,
     ProtocolRole,
 )
-from music_assistant_models.errors import PlayerUnavailableError, UnsupportedFeaturedException
+from music_assistant_models.errors import (
+    AudioError,
+    PlayerUnavailableError,
+    UnsupportedFeaturedException,
+)
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 from music_assistant_models.player_control import PlayerControl
 from music_assistant_models.player_queue import PlayerQueue
+from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import (
     CONF_GROUP_MEMBERS,
@@ -187,12 +192,18 @@ def _make_member(
     synced_to: str | None = None,
     playback_state: PlaybackState = PlaybackState.IDLE,
     player_type: PlayerType = PlayerType.PLAYER,
+    protocol_class: type[MockProtocol] = MockProtocol,
 ) -> Player:
     """Create a member player with a native protocol that can power its device."""
     if not isinstance(provider := getattr(mass, "member_provider", None), MockProvider):
         provider = mass.member_provider = MockProvider("sonos", instance_id="sonos", mass=mass)
     player, protocol = attach_mock(
-        provider, f"sonos_{player_id}", player_id, player_id=player_id, player_type=player_type
+        provider,
+        f"sonos_{player_id}",
+        player_id,
+        player_id=player_id,
+        player_type=player_type,
+        protocol_class=protocol_class,
     )
     protocol._attr_supported_features = {PlayerFeature.PLAY_MEDIA, PlayerFeature.POWER}
     protocol._attr_available = available
@@ -303,6 +314,15 @@ async def _serve_member(
     return encoded[0], response.call_args.kwargs["headers"]
 
 
+class _LockedProtocol(MockProtocol):
+    """Protocol that refuses grouping (e.g. a station that only plays its own queue)."""
+
+    @property
+    def grouping_locked(self) -> bool:
+        """Return True to keep this player out of groups."""
+        return True
+
+
 async def test_config_members_exclude_groups_and_unknown_players() -> None:
     """Only known non-group player types should be offered as universal group members."""
     mass = _make_mock_mass()
@@ -326,6 +346,41 @@ async def test_config_members_exclude_groups_and_unknown_players() -> None:
         "visualizer",
         "display",
     }
+
+
+async def test_config_members_exclude_grouping_locked_players() -> None:
+    """Grouping-locked players and source players should not be offered as new members."""
+    mass = _make_mock_mass()
+    ugp = _make_ugp(mass)
+    players = [
+        _make_member(mass, "speaker"),
+        _make_member(mass, "source-only", player_type=PlayerType.SOURCE),
+        _make_member(mass, "locked-station", protocol_class=_LockedProtocol),
+    ]
+    assert ugp.player is not None
+    mass.players.all_players.return_value = [*players, ugp.player]
+
+    entries = await ugp.get_config_entries()
+    members_entry = next(entry for entry in entries if entry.key == CONF_GROUP_MEMBERS)
+
+    assert {option.value for option in members_entry.options} == {"speaker"}
+
+
+async def test_config_members_keep_saved_grouping_locked_player() -> None:
+    """Already saved members stay listed so users can see their names and remove them."""
+    mass = _make_mock_mass()
+    ugp = _make_ugp(mass, members=["locked-station"])
+    players = [
+        _make_member(mass, "speaker"),
+        _make_member(mass, "locked-station", protocol_class=_LockedProtocol),
+    ]
+    assert ugp.player is not None
+    mass.players.all_players.return_value = [*players, ugp.player]
+
+    entries = await ugp.get_config_entries()
+    members_entry = next(entry for entry in entries if entry.key == CONF_GROUP_MEMBERS)
+
+    assert {option.value for option in members_entry.options} == {"speaker", "locked-station"}
 
 
 class TestStreamRoutes:
@@ -519,6 +574,7 @@ class TestPowerlessLifecycle:
         member = _make_member(mass, "m1", active_group="pl_other_group")
         other_group = _make_member(mass, "pl_other_group", player_type=PlayerType.GROUP)
         other_group.state.supported_features = {PlayerFeature.SET_MEMBERS}
+        other_group.state.group_members = UniqueList(["m1", "m2"])
         _group_members_of(mass, member)
 
         with patch.object(ugp, "update_state"):
@@ -639,6 +695,7 @@ class TestSetMembers:
         """A removed member that plays the group stream is stopped by player id."""
         mass = _make_mock_mass()
         ugp = _make_ugp(mass, dynamic=True)
+        ugp.stream = MagicMock(done=False)
         _make_member(mass, "m1", playback_state=PlaybackState.PLAYING)
         ugp._attr_group_members = ["m1"]
 
@@ -1097,7 +1154,7 @@ class TestFollowsItsMembers:
         mass = _make_mock_mass()
         ugp = _make_ugp(mass, dynamic=True)
         ugp.stream = MagicMock(done=False, stop=AsyncMock())
-        ugp._attr_static_group_members = ["m1"]
+        ugp._dynamic_members = ["m1", "m2"]
         ugp._attr_group_members = ["m1", "m2"]
         members = [
             _make_member(mass, member_id, active_group=GROUP_PLAYER_ID)
@@ -1112,7 +1169,7 @@ class TestFollowsItsMembers:
             else:
                 await TestIdleGraceTimer._run_grace(ugp)
 
-        assert ugp._attr_group_members == ["m1"]
+        assert ugp._attr_group_members == ["m1", "m2"]
         assert {call.args[0] for call in trigger_player_update.call_args_list} == {"m1", "m2"}
 
 
@@ -1325,6 +1382,13 @@ class TestSupportedFeaturesSetMembers:
         ugp = _make_ugp(_make_mock_mass(), members=["m1", "m2"])
         await ugp.on_config_updated()
         assert ugp.static_group_members == ["m1", "m2"]
+        assert ugp._attr_group_members == ["m1", "m2"]
+
+    async def test_the_configured_members_of_a_dynamic_group_are_not_static(self) -> None:
+        """The configured members of a dynamic group are its members, and each of them can leave."""
+        ugp = _make_ugp(_make_mock_mass(), dynamic=True, members=["m1", "m2"])
+        await ugp.on_config_updated()
+        assert ugp.static_group_members == []
         assert ugp._attr_group_members == ["m1", "m2"]
 
 
@@ -1633,19 +1697,21 @@ class TestTakenOverMember:
 
     @staticmethod
     def _playing_group(
-        *states: PlaybackState,
+        *states: PlaybackState, dynamic: bool = False
     ) -> tuple[MagicMock, UniversalGroupPlayer, list[Player]]:
         """
         Return a group that plays its stream to the members m1, m2, ..., as they play it.
 
         :param states: The playback state of each member.
+        :param dynamic: Whether the group allows changing its members.
         """
         mass = _make_mock_mass()
         # the members of the group, as its player publishes them
         mass.players.iter_group_members = partial(PlayerController.iter_group_members, mass.players)
         member_ids = [f"m{index}" for index in range(1, len(states) + 1)]
-        ugp = _make_ugp(mass, members=member_ids)
-        ugp._attr_static_group_members = member_ids.copy()
+        ugp = _make_ugp(mass, dynamic=dynamic, members=member_ids)
+        ugp._attr_static_group_members = [] if dynamic else member_ids.copy()
+        ugp._dynamic_members = member_ids.copy()
         ugp._attr_group_members = member_ids.copy()
         members = [
             _make_member(mass, member_id, playback_state=state, active_group=GROUP_PLAYER_ID)
@@ -1740,6 +1806,21 @@ class TestTakenOverMember:
             "m1",
             "m2",
         }
+
+    async def test_the_next_play_of_a_dynamic_group_leaves_the_member_alone(self) -> None:
+        """The member has left a dynamic group, which plays on without it from then on."""
+        mass, ugp, (taken_over, _) = self._playing_group(
+            PlaybackState.PLAYING, PlaybackState.PLAYING, dynamic=True
+        )
+        ugp.leave_shared_stream(ugp._member_media(taken_over))
+
+        await ugp.play_media(
+            PlayerMedia(uri="track://x", media_type=MediaType.TRACK, source_id="src")
+        )
+
+        assert ugp._attr_group_members == ["m2"]
+        mass.players._handle_cmd_stop.assert_not_awaited()
+        assert [call.args[0] for call in mass.players._handle_play_media.await_args_list] == ["m2"]
 
 
 class TestMemberStream:
@@ -2120,3 +2201,127 @@ class TestStreamContentLength:
         resp = await self._serve(member_requires_it=True, member_id="ghost")
 
         assert resp.content_length is None
+
+
+class TestLateMember:
+    """A member that asks for the stream once it was handed out, long before it is played."""
+
+    # three seconds of recognisable audio, eight bytes in each chunk
+    AUDIO = bytes(range(30 * 8))
+
+    @asynccontextmanager
+    async def _handed_out(self, media_type: MediaType) -> AsyncIterator[UniversalGroupPlayer]:
+        """
+        Play media on a group, of which member m1 took the whole stream a second ago.
+
+        :param media_type: The type of the media.
+        """
+        mass = _make_mock_mass()
+        _real_output_formats(mass)
+        ugp = _make_ugp(mass)
+        ugp._attr_static_group_members = ["m1", "m2"]
+        _group_members_of(mass, _make_member(mass, "m1"), _make_member(mass, "m2"))
+
+        async def _source() -> AsyncIterator[bytes]:
+            for start in range(0, len(self.AUDIO), 8):
+                yield self.AUDIO[start : start + 8]
+
+        async def _unchanged(**kwargs: Any) -> AsyncIterator[bytes]:
+            async for chunk in kwargs["audio_input"]:
+                yield chunk
+
+        mass.streams.get_stream.return_value = _source()
+        with (
+            patch(
+                "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream", _unchanged
+            ),
+            patch.object(
+                mass.streams.audio,
+                "get_player_output_plan",
+                return_value=MagicMock(filter_params=[]),
+            ),
+            patch.object(ugp, "update_state"),
+            virtual_loop_clock(),
+        ):
+            async with asyncio.timeout(60):
+                await ugp.play_media(
+                    MagicMock(
+                        uri="x://y",
+                        source_id="src",
+                        queue_session_id="session-1",
+                        media_type=media_type,
+                    )
+                )
+                assert await self._serve(ugp, "m1") == self.AUDIO
+                await asyncio.sleep(1.02)
+                assert ugp.stream is not None
+                assert ugp.stream.done
+                yield ugp
+
+    async def _serve(
+        self,
+        ugp: UniversalGroupPlayer,
+        member_id: str,
+        on_prepare: Callable[[Any], None] | None = None,
+    ) -> bytes:
+        """
+        Serve the stream of a group to a member and return the audio it gets.
+
+        :param ugp: The group.
+        :param member_id: The member that asks for the stream.
+        :param on_prepare: Called when the response starts.
+        """
+        request = MagicMock(
+            path=f"/ugp/{GROUP_PROTOCOL_ID}.mp3", query={"player_id": member_id}, method="GET"
+        )
+        response = MagicMock(prepare=AsyncMock(side_effect=on_prepare), write=AsyncMock())
+        with patch(
+            "music_assistant.providers.universal_group.player.web.StreamResponse",
+            return_value=response,
+        ):
+            await ugp._serve_ugp_stream(request)
+        return b"".join(call.args[0] for call in response.write.await_args_list)
+
+    @pytest.mark.parametrize(
+        ("media_type", "starts_at"),
+        [(MediaType.ANNOUNCEMENT, 0), (MediaType.FLOW_STREAM, 10 * 8)],
+        ids=["announcement", "music"],
+    )
+    async def test_a_late_member_is_served_the_ended_stream_once(
+        self, media_type: MediaType, starts_at: int
+    ) -> None:
+        """It gets an announcement in full and the rest of music, and a 404 when it asks again."""
+        async with self._handed_out(media_type) as ugp:
+            assert await self._serve(ugp, "m2") == self.AUDIO[starts_at:]
+            for member_id in ("m1", "m2"):
+                with pytest.raises(web.HTTPNotFound):
+                    await self._serve(ugp, member_id)
+
+    async def test_a_late_member_is_served_while_the_group_lets_go_of_the_stream(self) -> None:
+        """The others may have played the stream to its end while the response starts."""
+        async with self._handed_out(MediaType.ANNOUNCEMENT) as ugp:
+
+            def _let_go(_request: Any) -> None:
+                ugp.stream = None
+
+            assert await self._serve(ugp, "m2", _let_go) == self.AUDIO
+
+    @pytest.mark.parametrize(
+        "pcm_format",
+        [
+            PIVOT_FORMAT,
+            AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=48000, bit_depth=16),
+        ],
+        ids=["format of the group", "other format"],
+    )
+    async def test_a_late_member_that_takes_pcm_gets_the_ended_stream_once(
+        self, pcm_format: AudioFormat
+    ) -> None:
+        """A member that does not fetch the stream over HTTP is refused when it asks again."""
+        media = PlayerMedia(uri=f"http://test/ugp/{GROUP_PROTOCOL_ID}.mp3?player_id=m2")
+        async with self._handed_out(MediaType.ANNOUNCEMENT) as ugp:
+            audio = ugp.get_shared_stream(media, pcm_format)
+            assert audio is not None
+            assert b"".join([chunk async for chunk in audio]) == self.AUDIO
+            with pytest.raises(AudioError):
+                ugp.get_shared_stream(media, pcm_format)

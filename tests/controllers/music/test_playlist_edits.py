@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
+from music_assistant_models.config_entries import ProviderAccess
 from music_assistant_models.enums import (
     EventType,
     ListingType,
     MediaType,
     ProviderFeature,
+    ProviderType,
     TaskStatus,
 )
 from music_assistant_models.errors import ResourceTemporarilyUnavailable
@@ -23,11 +27,15 @@ from music_assistant.constants import DB_TABLE_CACHE
 from music_assistant.controllers.cache.helpers import forget_cached, use_cache
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_LISTINGS
 from music_assistant.controllers.tasks.context import report_current_task_failure
+from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.models.music_provider import MusicProvider
+from tests.common import set_music_source_access
 
 from .helpers import create_track, media_item_events
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from music_assistant.mass import MusicAssistant
 
 INSTANCE = "spotify_1"
@@ -98,7 +106,7 @@ class _EditablePlaylistProvider(MusicProvider):
         tracks = []
         start = page * 2
         for position, track_id in enumerate(self.track_ids[start : start + 2], start=start + 1):
-            track = create_track(INSTANCE, track_id)
+            track = create_track(self.instance_id, track_id)
             track.position = position
             tracks.append(track)
         return tracks
@@ -147,6 +155,55 @@ class _ForgetFailingProvider(_EditablePlaylistProvider):
     async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
         """Fail to drop the kept pages."""
         raise RuntimeError("the cache is not available")
+
+
+class _MediaServerAccount(_EditablePlaylistProvider):
+    """Account of one user on a media server, which lists the same playlist to every account."""
+
+    def __init__(self, mass: MusicAssistant, user: User, server: list[str]) -> None:
+        """
+        Initialize the stub provider.
+
+        :param mass: The MusicAssistant instance, whose cache keeps the pages.
+        :param user: The user that owns the account.
+        :param server: The ids of the tracks of the playlist, as the media server holds them.
+        """
+        self.server = server
+        super().__init__(mass, server)
+        self._supported_features.add(ProviderFeature.PLAYLIST_TRACKS_MOVE)
+        self.config.instance_id = f"opensubsonic--{user.user_id}"
+        self.manifest.domain = "opensubsonic"
+        self.manifest.type = ProviderType.MUSIC
+        self.initialized = asyncio.Event()
+        self.initialized.set()
+        self.playlist_id = f"playlist-of-{user.user_id}"
+        self.forget_error: Exception | None = None
+
+    @property
+    def track_ids(self) -> list[str]:
+        """Return the ids of the tracks of the playlist."""
+        return self.server
+
+    @track_ids.setter
+    def track_ids(self, track_ids: list[str]) -> None:
+        self.server[:] = track_ids
+
+    @property
+    def is_streaming_provider(self) -> bool:
+        """Return False, as a media server holds a library of its own."""
+        return False
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the kept pages, unless told to fail."""
+        if self.forget_error:
+            raise self.forget_error
+        await super().forget_playlist_tracks(prov_playlist_id)
+
+    async def move_playlist_track(
+        self, prov_playlist_id: str, from_position: int, to_position: int
+    ) -> None:
+        """Move one track of the playlist to another position, both 1-based."""
+        self.server.insert(to_position - 1, self.server.pop(from_position - 1))
 
 
 @pytest.fixture(name="mass")
@@ -215,12 +272,15 @@ async def _wait_for(condition: Callable[[], bool]) -> None:
     pytest.fail("condition was never met")
 
 
-async def _wait_for_kept(mass: MusicAssistant, count: int) -> None:
+async def _wait_for_kept(mass: MusicAssistant, count: int, instance_id: str = INSTANCE) -> None:
     """Wait until the provider keeps the given number of results in the cache."""
     assert mass.cache.database is not None
     query = f"SELECT key FROM {DB_TABLE_CACHE} WHERE provider = :provider"
     for _ in range(200):
-        if await mass.cache.database.get_count_from_query(query, {"provider": INSTANCE}) == count:
+        if (
+            await mass.cache.database.get_count_from_query(query, {"provider": instance_id})
+            == count
+        ):
             return
         await asyncio.sleep(0.01)
     pytest.fail(f"the provider never kept {count} results")
@@ -496,3 +556,127 @@ async def test_an_add_to_a_playlist_on_a_service_names_what_it_left_out(
     assert task.report is not None
     assert "| Test Artist - Test Track | Already in the playlist |" in task.report
     assert "1 item(s) could not be added" in task.report
+
+
+USERS = {
+    user_id: User(user_id=user_id, username=user_id, role=UserRole.USER)
+    for user_id in ("user-a", "user-b", "user-c")
+}
+
+
+@contextmanager
+def _as_user(user_id: str) -> Iterator[None]:
+    """Run the enclosed block as the given user."""
+    set_current_user(USERS[user_id])
+    try:
+        yield
+    finally:
+        set_current_user(None)
+
+
+@pytest.fixture
+async def accounts(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, _MediaServerAccount]:
+    """Load an account of every user on one media server, private to that user, by user id."""
+    server = ["t1", "t2"]
+    accounts = {user_id: _MediaServerAccount(mass, user, server) for user_id, user in USERS.items()}
+    monkeypatch.setattr(mass, "_providers", {x.instance_id: x for x in accounts.values()})
+    monkeypatch.setattr(mass.webserver.auth, "get_user", AsyncMock(side_effect=USERS.get))
+    set_music_source_access(
+        mass, {x.instance_id: ProviderAccess(owner=user_id) for user_id, x in accounts.items()}
+    )
+    return accounts
+
+
+async def _listed_by_all(
+    mass: MusicAssistant, playlist: Playlist, accounts: dict[str, _MediaServerAccount]
+) -> list[list[str]]:
+    """Return the ids the playlist page lists for every user."""
+    listed = []
+    for user_id in accounts:
+        with _as_user(user_id):
+            listed.append(await _listed(mass, playlist))
+    return listed
+
+
+async def _shared_playlist(
+    mass: MusicAssistant, accounts: dict[str, _MediaServerAccount]
+) -> Playlist:
+    """Add the playlist of the media server to the library, listed and kept for every user."""
+    account = next(iter(accounts.values()))
+    playlist = await mass.music.playlists.add_item_to_library(
+        Playlist(
+            item_id=account.playlist_id,
+            provider=account.instance_id,
+            name="Shared",
+            provider_mappings={
+                ProviderMapping(
+                    item_id=x.playlist_id,
+                    provider_domain=x.domain,
+                    provider_instance=x.instance_id,
+                    in_library=True,
+                )
+                for x in accounts.values()
+            },
+            is_editable=True,
+        )
+    )
+    assert await _listed_by_all(mass, playlist, accounts) == [["t1", "t2"]] * 3
+    for account in accounts.values():
+        # the page with the tracks and the empty one that ends the playlist
+        await _wait_for_kept(mass, 2, account.instance_id)
+    return playlist
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        ("add", ["t1", "t2", "t3"]),
+        ("remove", ["t2"]),
+        ("move", ["t2", "t1"]),
+        ("move-block", ["t2", "t1"]),
+    ],
+)
+async def test_a_change_of_one_user_is_listed_for_the_others(
+    mass: MusicAssistant,
+    accounts: dict[str, _MediaServerAccount],
+    edit: str,
+    expected: list[str],
+) -> None:
+    """Every user lists the playlist through an account of their own, and sees the change."""
+    playlists = mass.music.playlists
+    playlist = await _shared_playlist(mass, accounts)
+
+    own = accounts["user-b"].instance_id
+    with _as_user("user-b"):
+        if edit == "add":
+            uris = [f"{own}://track/t3"]
+            await playlists._handle_add_playlist_tracks(playlist.item_id, uris, "user-b")
+        elif edit == "remove":
+            items = {(1, f"{own}://track/t1")}
+            await playlists._handle_remove_playlist_tracks(playlist.item_id, items, "user-b")
+        elif edit == "move":
+            await playlists.move_playlist_track(playlist.item_id, 1, 2)
+        else:
+            await playlists.move_playlist_tracks(playlist.item_id, [1])
+
+    assert await _listed_by_all(mass, playlist, accounts) == [expected] * 3
+
+
+@pytest.mark.parametrize("failing", ["user-a", "user-b"], ids=["another-account", "edited-account"])
+async def test_an_account_that_can_not_forget_does_not_stop_the_others(
+    mass: MusicAssistant, accounts: dict[str, _MediaServerAccount], failing: str
+) -> None:
+    """The change is listed through every account but the failing one, and is announced."""
+    playlist = await _shared_playlist(mass, accounts)
+    accounts[failing].forget_error = RuntimeError("the cache is not available")
+
+    uris = [f"{accounts['user-b'].instance_id}://track/t3"]
+    with patch.object(mass, "signal_event") as signal_event, _as_user("user-b"):
+        await mass.music.playlists._handle_add_playlist_tracks(playlist.item_id, uris, "user-b")
+
+    assert media_item_events(signal_event) == [EventType.MEDIA_ITEM_UPDATED]
+    listed = dict(zip(accounts, await _listed_by_all(mass, playlist, accounts), strict=True))
+    assert listed.pop(failing) == ["t1", "t2"]
+    assert list(listed.values()) == [["t1", "t2", "t3"]] * 2

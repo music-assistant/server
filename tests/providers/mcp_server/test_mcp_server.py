@@ -91,6 +91,14 @@ async def test_refuses_wrong_media_types(
     assert response.status == status
 
 
+async def test_client_disconnects_before_its_request_is_complete(
+    mass: MusicAssistant, admin_token: str
+) -> None:
+    """A client that goes away while its request is read does not raise an error."""
+    response = await _post(mass, _rpc("ping"), admin_token, connection_lost=True)
+    assert response.status == 400
+
+
 async def test_notification_and_batch(mass: MusicAssistant, admin_token: str) -> None:
     """A notification is accepted without a body, a batch is refused."""
     notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -427,18 +435,29 @@ async def test_meta_impersonates_linked_home_assistant_user(mass: MusicAssistant
     ]
 
 
-async def test_meta_ignored_with_token(mass: MusicAssistant) -> None:
-    """With a bearer token the _meta user is ignored and the call runs as the token's user."""
-    admin = await _create_admin(mass)
-    token = await mass.webserver.auth.create_token(admin, "test")
+@pytest.mark.parametrize(
+    ("role", "impersonates"),
+    [(UserRole.ADMIN, True), (UserRole.SERVICE, True), (UserRole.USER, False)],
+)
+async def test_meta_impersonation_follows_the_scope_of_the_token(
+    mass: MusicAssistant, role: UserRole, impersonates: bool
+) -> None:
+    """On the public site the _meta user is only impersonated for a token that may do so."""
+    await _create_admin(mass)
+    caller = await mass.webserver.auth.create_user(username="caller", role=role)
+    token = await mass.webserver.auth.create_token(caller, "test")
     member = await mass.webserver.auth.create_user(username="member")
     await mass.webserver.auth.link_user_to_provider(
         member, AuthProviderType.HOME_ASSISTANT, "ha-member"
     )
     seen = _capture_user(mass)
     with seen.patch:
-        await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: "ha-member"}), token)
-    assert [user.user_id if user else None for user in seen.users] == [admin.user_id]
+        for ha_user_id in ("ha-member", "ha-unknown"):
+            await _post(mass, _call("get_players", {}, meta={META_HA_USER_ID: ha_user_id}), token)
+    assert [user.user_id if user else None for user in seen.users] == [
+        member.user_id if impersonates else caller.user_id,
+        caller.user_id,
+    ]
 
 
 async def test_home_assistant_token_refused_on_public_site(mass: MusicAssistant) -> None:
@@ -654,6 +673,7 @@ async def _post(
     headers: dict[str, str] | None = None,
     peer: str = LAN_IP,
     ingress: bool = False,
+    connection_lost: bool = False,
 ) -> web.Response:
     """
     Send a message to the MCP endpoint and return the response.
@@ -664,6 +684,7 @@ async def _post(
     :param headers: Extra headers, which replace the default ones.
     :param peer: The address the request comes from.
     :param ingress: Whether the request arrives on the internal (ingress) site.
+    :param connection_lost: Whether the client disconnects before its message is complete.
     """
     all_headers = dict(JSON_HEADERS)
     if token:
@@ -679,7 +700,10 @@ async def _post(
     transport.get_extra_info.side_effect = extra_info.get
     payload = StreamReader(MagicMock(), 2**16, loop=asyncio.get_running_loop())
     payload.feed_data(json_dumps(message).encode())
-    payload.feed_eof()
+    if connection_lost:
+        payload.set_exception(ConnectionResetError("Connection lost"))
+    else:
+        payload.feed_eof()
     request = make_mocked_request(
         "POST", "/mcp", headers=all_headers, app=app, transport=transport, payload=payload
     )

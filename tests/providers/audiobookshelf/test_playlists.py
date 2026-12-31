@@ -7,8 +7,11 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aioaudiobookshelf.exceptions import NotFoundError
 from aioaudiobookshelf.schema.media_progress import MediaProgress
 from aioaudiobookshelf.schema.playlist import PlaylistItem, PlaylistItemExpandedBook
+from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import InsufficientPermissions
 
 from .abs_items import expanded_book
 
@@ -63,6 +66,35 @@ async def test_playlist_of_a_library_not_synced_yet(provider: Audiobookshelf) ->
     await provider._socket_abs_playlist_changed(abs_playlist)
 
     assert provider.libraries.playlists_audiobooks == {"lib1": {"playlist1"}}
+
+
+async def test_a_playlist_that_is_gone_leaves_the_library(provider: Audiobookshelf) -> None:
+    """The provider takes it out of the library itself, also for a user who may not remove it."""
+    provider._client.get_playlist = AsyncMock(side_effect=NotFoundError)  # type: ignore[method-assign]
+    music = provider.mass.music = Mock()
+    music.get_library_item_by_prov_id = AsyncMock(return_value=Mock(item_id="42"))
+    music.remove_item_from_library = AsyncMock(side_effect=InsufficientPermissions("not yours"))
+    music.playlists.remove_item_from_library = AsyncMock()
+
+    assert await provider.get_playlist_tracks("playlist1") == []
+
+    music.playlists.remove_item_from_library.assert_awaited_once_with("42")
+
+
+async def test_a_book_the_server_removed_leaves_the_library(provider: Audiobookshelf) -> None:
+    """The server's own removal is not checked against the user who last loaded the provider."""
+    provider.libraries.audiobooks["lib1"].item_ids.add("book1")
+    provider.mass.cache.set = AsyncMock()  # type: ignore[method-assign]
+    music = provider.mass.music = Mock()
+    music.get_library_item_by_prov_id = AsyncMock(return_value=Mock(item_id="42"))
+    music.remove_item_from_library = AsyncMock(side_effect=InsufficientPermissions("not yours"))
+    controller = music.get_controller.return_value
+    controller.remove_item_from_library = AsyncMock()
+
+    await provider._socket_abs_item_removed(Mock(id_="book1"))
+
+    music.get_controller.assert_called_once_with(MediaType.AUDIOBOOK)
+    controller.remove_item_from_library.assert_awaited_once_with("42")
 
 
 def _stub_playlist(provider: Audiobookshelf) -> Mock:

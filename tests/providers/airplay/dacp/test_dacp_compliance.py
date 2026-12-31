@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -216,26 +215,25 @@ async def test_device_volume_updates_volume(
     player.update_volume_from_device.assert_called_once_with(50, -15.0)
 
 
-async def test_device_volume_mute_threshold_mutes(
+@pytest.mark.parametrize(("airplay_volume", "level"), [(-12.94, 20), (-17.82, 10)])
+async def test_device_volume_of_a_samsung_is_the_level_of_the_device(
+    airplay_provider: AirPlayProvider, mock_mass: MagicMock, airplay_volume: float, level: int
+) -> None:
+    """dmcp.device-volume of a Samsung receiver becomes the level the device itself shows."""
+    player = make_player(mock_mass, manufacturer="Samsung")
+    raw = build_dacp_request(f"/ctrl-int/1/setproperty?dmcp.device-volume={airplay_volume:.6f}")
+    await replay(airplay_provider, raw)
+    player.update_volume_from_device.assert_called_once_with(level, airplay_volume)
+
+
+async def test_device_volume_reports_a_mute(
     airplay_provider: AirPlayProvider, mock_mass: MagicMock
 ) -> None:
-    """dmcp.device-volume at/below the mute threshold mutes the player and sends VOLUME=0."""
+    """dmcp.device-volume of a muted device reaches the player with its dB value."""
     player = make_player(mock_mass)
     raw = build_dacp_request("/ctrl-int/1/setproperty?dmcp.device-volume=-144.000000")
     await replay(airplay_provider, raw)
-    assert player._attr_volume_muted is True
-    player.stream.send_cli_command.assert_called_once_with("VOLUME=0")
-
-
-async def test_device_volume_mute_reaches_the_sendspin_bridge(
-    airplay_provider: AirPlayProvider, mock_mass: MagicMock
-) -> None:
-    """A mute the device reports reaches the bridge of its AirPlay protocol."""
-    player = make_player(mock_mass)
-    raw = build_dacp_request("/ctrl-int/1/setproperty?dmcp.device-volume=-144.000000")
-    await replay(airplay_provider, raw)
-    sync_volume = cast("MagicMock", airplay_provider.bridge_manager).sync_volume
-    sync_volume.assert_called_once_with(player.protocol_id)
+    player.update_volume_from_device.assert_called_once_with(0, -144.0)
 
 
 async def test_device_volume_ignored_for_apple_device(

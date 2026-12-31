@@ -42,8 +42,9 @@ serves. Only a sync does this, never reading a single file to show or play it:
   rated the file changed their mind, so the state follows the new rating, also over a like set in
   Music Assistant, and a rating in between clears it;
 - a file without a rating, or one whose rating was removed, changes nothing;
-- a track with more than one local file keeps to filling in, as it can not be told which of the
-  files gave the stored rating;
+- a track with more than one local file, or one that a media server which gives ratings
+  (`provides_ratings`) holds too, keeps to filling in, as it can not be told which of them gave
+  the stored rating;
 - reading a single file that changed since the last sync, as a refresh of its library track does,
   keeps the stored rating and checksum when the file is rated otherwise. The next sync then reads
   the file as changed and brings the new rating in together with its like.

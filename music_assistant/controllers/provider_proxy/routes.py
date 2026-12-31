@@ -34,6 +34,9 @@ class Route:
     # domains whose subdomains MA calls the provider at, on the default port, for a provider
     # whose host varies; the domain itself does not match
     subdomains_of: frozenset[str] = frozenset()
+    # whether the first label of the host goes into the proxy's path, as its first segment, for a
+    # provider with a host per language
+    subdomain_in_path: bool = False
     # the paths that go through the proxy; one without a trailing slash matches whole segments
     path_prefixes: tuple[str, ...]
     # the points the proxy charges for a request that leads a fetch from the provider
@@ -55,10 +58,16 @@ class Route:
     # cookies the provider sets on its callers that carry no login, matched by exact name: like
     # Cloudflare's bot cookies, they do not keep a request direct
     non_login_cookies: frozenset[str] = frozenset()
-    # whether the direct call spends a key that all installs share; only a route whose direct
-    # call does not (no key, or the user's own) may fall back to it once the budget is used up
+    # whether the direct call spends a limit that all installs share, such as an app's key or the
+    # rate limit of the User-Agent they all send; only a route whose direct call does not (no such
+    # limit, or the user's own key) may fall back to it once the budget is used up
     direct_spends_shared_key: bool = True
 
+
+# the cookies Wikimedia sets on every caller, for its statistics and the caller's region
+_WIKIMEDIA_COOKIES: Final = frozenset(
+    {"GeoIP", "NetworkProbeLimit", "WMF-Last-Access", "WMF-Last-Access-Global", "WMF-Uniq"}
+)
 
 ROUTES: Final[tuple[Route, ...]] = (
     Route(
@@ -167,6 +176,26 @@ ROUTES: Final[tuple[Route, ...]] = (
         # the direct call carries the user's login, but spends the quota of MA's own app
         direct_spends_shared_key=True,
     ),
+    Route(
+        key="wikipedia",
+        # an edition per language, such as en.wikipedia.org
+        subdomains_of=frozenset({"wikipedia.org"}),
+        subdomain_in_path=True,
+        path_prefixes=("/w/api.php",),
+        miss_cost=1,
+        non_login_cookies=_WIKIMEDIA_COOKIES,
+        # no key, but Wikimedia limits all installs together by the User-Agent they share
+        direct_spends_shared_key=True,
+    ),
+    Route(
+        key="wikidata",
+        hosts=frozenset({"www.wikidata.org"}),
+        path_prefixes=("/w/api.php",),
+        miss_cost=1,
+        non_login_cookies=_WIKIMEDIA_COOKIES,
+        # no key, but Wikimedia limits all installs together by the User-Agent they share
+        direct_spends_shared_key=True,
+    ),
 )
 
 # set while a provider sends requests on its shared app, see on_shared_app
@@ -249,7 +278,10 @@ def proxied_url(base_url: str, route: Route, url: URL) -> URL:
     :param url: The provider URL.
     """
     query = _without_params(url.raw_query_string, route.app_key_params)
-    target = f"{base_url}/v1/{route.key}{url.raw_path}"
+    path = url.raw_path
+    if route.subdomain_in_path and url.raw_host:
+        path = f"/{url.raw_host.partition('.')[0]}{path}"
+    target = f"{base_url}/v1/{route.key}{path}"
     return URL(f"{target}?{query}" if query else target, encoded=True)
 
 

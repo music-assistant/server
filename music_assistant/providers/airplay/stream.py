@@ -45,7 +45,6 @@ from music_assistant.providers.airplay.constants import (
     AIRPLAY_STOP_ACK_TIMEOUT,
     CLI_PROBLEM_MARKERS,
     CONF_AIRPLAY_CREDENTIALS,
-    CONF_BUFFER_DEPTH,
     CONF_ENCRYPTION,
     CONF_RAOP_CREDENTIALS,
     IOS_APP_BUNDLE_ID,
@@ -60,10 +59,8 @@ from music_assistant.providers.airplay.constants import (
 from music_assistant.providers.airplay.helpers import (
     cli_clock_args,
     cli_clock_time,
-    default_buffer_depth,
     generate_active_remote_id,
     get_cli_binary,
-    get_decoded_property,
     serialize_txt_records,
 )
 
@@ -1185,14 +1182,15 @@ class AirPlayStream:
         ):
             self._forget_remote_controls(controls)
 
-    def handle_stream_loss(self, *, rejoin: bool = True) -> bool:
+    def handle_stream_loss(self, *, rejoin: bool = True, group_id: str | None = None) -> bool:
         """
         Take the player of a stream that was lost out of its group, and line up its return.
 
         A speaker of a set takes its set along. A set that plays on its own stops: it plays on
         all of its speakers or not at all.
 
-        :param rejoin: Whether to line up its return, which a join that failed does not get.
+        :param rejoin: Whether to line up its return, which a failed attempt to return does not get.
+        :param group_id: Id of the group player it was joining, as it does not show up in it yet.
         :return: Whether the player led its group, whose state the player controller settles.
         """
         player = self.player
@@ -1205,7 +1203,8 @@ class AirPlayStream:
         # the ungroup below mutates the group state (create_task
         # starts eagerly).
         was_leader = bool(owner.group_members)
-        group_id = owner.player.active_group if owner.player else None
+        if group_id is None and owner.player:
+            group_id = owner.player.active_group
         if owner.synced_to:
             rejoin_candidates = [owner.synced_to]
             if leader := owner.provider.get_protocol(owner.synced_to):
@@ -1495,18 +1494,8 @@ class AirPlayStream:
         # the daemon publishing its clock there is nothing to attach to, and a
         # stream that asks anyway silently takes its own timing instead.
         if target_protocol == StreamingProtocol.AIRPLAY2:
-            # Deeper receiver queue for devices whose pipeline starves at the
-            # stock depth. The stored value wins; Automatic (0) resolves
-            # through the same device-family table that seeds the config
-            # entry default, so selecting it never downgrades a device.
-            depth_ms = cast("int", self.player.settings.get_value(CONF_BUFFER_DEPTH) or 0)
-            if not depth_ms:
-                depth_ms = default_buffer_depth(
-                    self.player.device_info.manufacturer or "",
-                    self.player.device_info.model or "",
-                    get_decoded_property(airplay_info, "fv") if airplay_info else None,
-                )
-            self._queue_depth_ms = depth_ms
+            # Deeper receiver queue for devices whose pipeline starves at the stock depth.
+            depth_ms = self._queue_depth_ms = self.player.buffer_depth_ms
             if depth_ms:
                 args += ["--latency", str(depth_ms)]
             shared_ptp = prov.ptp_daemon_ready if use_shared_ptp is None else use_shared_ptp
@@ -2307,7 +2296,7 @@ class AirPlayStream:
     async def _send_current_volume(self) -> None:
         """Send the player's current volume level to the device, muted as zero."""
         volume = 0 if self.player.volume_muted else self.player.volume_level
-        await self.send_cli_command(f"VOLUME={volume}")
+        await self.send_cli_command(self.player.volume_command(volume or 0))
 
     async def _resend_native_start_volume(self, volume: float, level_at: float) -> None:
         """

@@ -133,6 +133,45 @@ async def test_every_configured_entity_gets_a_player_of_its_own(
     assert bedroom.player_id != _player(provider, KITCHEN).player_id
 
 
+async def test_live_radio_drops_the_previous_songs_position(
+    scenario: Scenario, provider: HomeAssistantPlayerProvider
+) -> None:
+    """Live radio has no playback position once the entity removes both timing attributes."""
+    song = {
+        "media_content_id": "spotify:track:42",
+        "media_title": "Some Song",
+        "media_position": 150,
+        "media_position_updated_at": "2025-01-01T00:00:00+00:00",
+    }
+    provider._on_entity_state_update({"c": {BEDROOM: {"+": {"s": "playing", "a": song}}}})
+    await scenario.settle()
+    before = _player(provider, BEDROOM).state
+    assert before.current_media is not None
+    assert before.elapsed_time == before.current_media.elapsed_time == 150
+    assert before.elapsed_time_last_updated is not None
+    assert before.current_media.elapsed_time_last_updated == before.elapsed_time_last_updated
+
+    radio = {
+        "media_content_id": "radio:live",
+        "media_title": "Live Radio",
+        "media_content_type": "radio",
+    }
+    diff: dict[str, Any] = {
+        "+": {"a": radio},
+        "-": {"a": ["media_position", "media_position_updated_at"]},
+    }
+    provider._on_entity_state_update({"c": {BEDROOM: diff}})
+    await scenario.settle()
+
+    after = _player(provider, BEDROOM).state
+    assert after.current_media is not None
+    assert after.current_media.title == "Live Radio"
+    assert after.elapsed_time is None
+    assert after.elapsed_time_last_updated is None
+    assert after.current_media.elapsed_time is None
+    assert after.current_media.elapsed_time_last_updated is None
+
+
 async def test_discovery_leaves_an_attached_entity_alone(
     scenario: Scenario, provider: HomeAssistantPlayerProvider
 ) -> None:

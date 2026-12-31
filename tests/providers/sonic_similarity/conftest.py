@@ -83,19 +83,28 @@ def mock_mass(tmp_path: Path) -> MagicMock:
     mass._iter_audio_analysis_rows_data = []
     mass._iter_merged_audio_analysis_rows_data = []
 
-    async def _iter_rows(*_args: Any, **_kwargs: Any) -> Any:
-        for row in mass._iter_audio_analysis_rows_data:
-            yield row
+    # the position of a row in the list serves as its id
+    async def _iter_ids(*_args: Any, **_kwargs: Any) -> Any:
+        for row_id, row in enumerate(mass._iter_audio_analysis_rows_data):
+            yield row["item_id"], row["provider"], row_id
+
+    async def _iter_rows(*_args: Any, analysis_ids: Any = None, **_kwargs: Any) -> Any:
+        for row_id, row in enumerate(mass._iter_audio_analysis_rows_data):
+            if analysis_ids is None or row_id in analysis_ids:
+                yield {**row, "id": row_id}
 
     async def _iter_merged(*_args: Any, **_kwargs: Any) -> Any:
         for entry in mass._iter_merged_audio_analysis_rows_data:
             yield entry
 
+    mass.streams.audio_analysis.iter_audio_analysis_ids = MagicMock(side_effect=_iter_ids)
     mass.streams.audio_analysis.iter_audio_analysis_rows = MagicMock(side_effect=_iter_rows)
     mass.streams.audio_analysis.iter_merged_audio_analysis_rows = MagicMock(
         side_effect=_iter_merged
     )
-    mass.streams.audio_analysis.get_audio_analysis_count = AsyncMock(return_value=0)
+    mass.streams.audio_analysis.get_audio_analysis_count_and_latest_id = AsyncMock(
+        return_value=(0, 0)
+    )
     return mass
 
 
@@ -176,7 +185,9 @@ def make_plugin(
             clap_index = MagicMock()
             clap_index.__len__ = MagicMock(return_value=0)
             clap_index.contains = MagicMock(return_value=False)
+            clap_index.get_analysis_id = MagicMock(return_value=None)
             clap_index.add = AsyncMock()
+            clap_index.retain = AsyncMock(return_value=0)
             clap_index.save = AsyncMock()
             clap_index.search = AsyncMock(return_value=[])
             clap_index.get_embedding_by_item_id = MagicMock(return_value=None)

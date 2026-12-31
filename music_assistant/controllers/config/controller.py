@@ -28,6 +28,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_ONBOARD_DONE,
     CONF_SENDSPIN_ONE_OUTPUT_MIGRATED,
     CONF_SERVER_ID,
@@ -372,6 +373,9 @@ class ConfigController(
         # and with their Safety Limiter
         # TODO: remove after 2.13 release
         self._data[CONF_DSP_LIMITER_MIGRATED] = True
+        # and registers the missing metadata scan hourly from the start
+        # TODO: remove after 2.13 release
+        self._data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] = True
 
     async def _backup_before_player_split(self, loaded_filename: str) -> None:
         """

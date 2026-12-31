@@ -39,6 +39,7 @@ from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
     MediaItemChapter,
+    MediaItemCollection,
     MediaItemImage,
     Podcast,
     PodcastEpisode,
@@ -232,6 +233,7 @@ class AudibleHelper:
             "product_desc",
             "product_details",
             "product_extended_attrs",
+            "series",
         ]
 
         async for item in self._fetch_library_items(
@@ -263,7 +265,7 @@ class AudibleHelper:
             f"library/{asin}",
             response_groups="""
                 contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs,is_finished
+                product_extended_attrs,is_finished,series
                 """,
         )
 
@@ -833,7 +835,10 @@ class AudibleHelper:
 
         try:
             if cached_book is not None:
-                return self._parse_audiobook(cached_book)
+                # the listing holds the current series, the cached details may predate them
+                return self._parse_audiobook(
+                    {**cached_book, "series": audiobook_data.get("series")}
+                )
             return self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
             self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
@@ -1093,6 +1098,11 @@ class AudibleHelper:
             str(audiobook_data.get("extended_product_description", ""))
         )
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
+        # a book without a series has no series key, one without a volume number an empty sequence
+        book.metadata.collections = UniqueList(
+            MediaItemCollection(title=series["title"], sequence=series.get("sequence") or None)
+            for series in audiobook_data.get("series") or []
+        )
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
                 parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)

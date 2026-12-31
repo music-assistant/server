@@ -417,7 +417,8 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
 
         :param player_id: Id of the player.
         :param exclude_protocol_id: Id of a protocol of the player to leave out.
-        :param attached_only: Leave out what the protocols that are away reported.
+        :param attached_only: Leave out what the protocols that are away reported, but
+            the zone of an own protocol of the player.
         """
         parts: list[DeviceIdentity] = []
         domains: set[str] = set()
@@ -431,14 +432,22 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
             stored = self.mass.config.get_protocol_record(protocol_id) or {}
             domain = str(stored.get("provider") or "").split("--", maxsplit=1)[0]
             domains.add(domain)
-            if attached_only:
-                continue
+            native = stored.get("role") in (ProtocolRole.NATIVE, ProtocolRole.CONTROL)
             values = stored.get("values") or {}
             identifiers = {
                 (IdentifierType(identifier_type), str(value))
                 for identifier_type, value in values.get(CONF_PROTOCOL_IDENTIFIERS) or ()
                 if identifier_type != IdentifierType.IP_ADDRESS
             }
+            if attached_only:
+                # the zone of the player's own protocol still rules out the output of another
+                # zone of its chassis while it is away
+                zones = frozenset(item for item in identifiers if item[0] == IdentifierType.ZONE)
+                if native and zones:
+                    parts.append(
+                        DeviceIdentity(identifiers=zones, domains=frozenset({domain}), native=True)
+                    )
+                continue
             for mac_address in (values.get(CONF_CACHED_ARP_MAC), values.get(CONF_REPORTED_MAC)):
                 if mac_address:
                     identifiers.add((IdentifierType.MAC_ADDRESS, str(mac_address)))
@@ -446,7 +455,7 @@ class ProtocolLinkingMixin(_PlayerControllerBase):
                 DeviceIdentity(
                     identifiers=frozenset(identifiers),
                     domains=frozenset({domain}),
-                    native=stored.get("role") in (ProtocolRole.NATIVE, ProtocolRole.CONTROL),
+                    native=native,
                 )
             )
         if not attached_only:

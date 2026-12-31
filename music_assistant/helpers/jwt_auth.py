@@ -14,6 +14,7 @@ Future OIDC Support:
 
 from __future__ import annotations
 
+import hmac
 import secrets
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -48,6 +49,7 @@ class JWTHelper:
         token_name: str,
         expires_at: datetime,
         is_long_lived: bool = False,
+        resource: str | None = None,
     ) -> str:
         """
         Encode a JWT token for a user.
@@ -57,6 +59,7 @@ class JWTHelper:
         :param token_name: Human-readable token name.
         :param expires_at: Token expiration datetime.
         :param is_long_lived: Whether this is a long-lived token.
+        :param resource: The URL of the only resource the token is for, None for all of the server.
         :return: Encoded JWT token string.
         """
         now = utc()
@@ -72,6 +75,8 @@ class JWTHelper:
             "iss": JWT_ISSUER,
             "aud": JWT_AUDIENCE,
         }
+        if resource is not None:
+            payload["resource"] = resource
 
         return jwt.encode(payload, self.secret_key, algorithm=self.algorithm)
 
@@ -100,6 +105,14 @@ class JWTHelper:
             if payload.get("iss") != JWT_ISSUER:
                 raise jwt.InvalidIssuerError("Invalid issuer")
         return payload
+
+    def derive_key(self, purpose: str) -> bytes:
+        """
+        Return a key for signing something else than tokens, which stays the same over restarts.
+
+        :param purpose: What the key is for. Every purpose has a key of its own.
+        """
+        return hmac.digest(self.secret_key.encode(), purpose.encode(), "sha256")
 
     @staticmethod
     def generate_secret_key() -> str:

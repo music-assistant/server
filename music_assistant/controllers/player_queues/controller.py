@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    ATTR_SHOWN_AS,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_QUEUE_IDS,
@@ -135,6 +136,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
@@ -849,7 +851,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 
@@ -2469,6 +2471,26 @@ class PlayerQueuesController(
         # per-track updates during playback collapse into a single cache write
         self._schedule_queue_save(queue_id)
 
+    def set_shown_as(self, queue_id: str, queue_item_id: str, title: str | None) -> None:
+        """
+        Hide what a queue item is on every display that shows it, or show it again.
+
+        A hidden item shows the given title and the Music Assistant logo, without an artist or
+        album. An item that is not on the queue is ignored.
+
+        :param queue_id: The queue that holds the item.
+        :param queue_item_id: The item to hide or show.
+        :param title: The title to show instead, None to show the item itself.
+        """
+        queue_item = self.get_item(queue_id, queue_item_id)
+        if queue_item is None or get_shown_as(queue_item) == title:
+            return
+        if title is None:
+            del queue_item.extra_attributes[ATTR_SHOWN_AS]
+        else:
+            queue_item.extra_attributes[ATTR_SHOWN_AS] = title
+        self.signal_update(queue_id, items_changed=True)
+
     def committed_index(self, queue_id: str) -> int | None:
         """Return the highest queue index the player holds, or None if it holds none."""
         if (queue_data := self.queue_data_or_none(queue_id)) is None:
@@ -2553,10 +2575,11 @@ class PlayerQueuesController(
             duration = queue_item.duration
         if queue_data.session_id is None:
             raise InvalidDataError("Queue session_id is None")
+        shown_as = get_shown_as(queue_item)
         media = PlayerMedia(
             uri=queue_item.uri,
             media_type=queue_item.media_type,
-            title=queue_item.name,
+            title=shown_as or queue_item.name,
             image_url=MASS_LOGO_ONLINE,
             duration=duration,
             stream_duration=stream_duration,
@@ -2567,7 +2590,7 @@ class PlayerQueuesController(
                 "original_uri": queue_item.uri,
             },
         )
-        if media_item := queue_item.media_item:
+        if not shown_as and (media_item := queue_item.media_item):
             media.title = (
                 f"{media_item.name} ({media_item.version})"
                 if media_item.version
@@ -3961,6 +3984,8 @@ class PlayerQueuesController(
         attempts = 0
         refilled = False
         loaded_item: QueueItem | None = None
+        last_err: MediaNotFoundError | AudioError | None = None
+        msg = "No playable item found to start playback"
         while attempts < _MAX_LOAD_ATTEMPTS:
             queue_item = self.get_item(queue_id, index)
             if not queue_item:
@@ -4007,7 +4032,7 @@ class PlayerQueuesController(
                         self.logger.error("%s", load_err)
                         await self._end_failed_start(queue_data)
                         raise
-                    err = load_err
+                    err = last_err = load_err
                     attempts += 1
                     # Only MediaNotFoundError (item unreachable) is persistent;
                     # keep AudioError items available so a retry can resurface
@@ -4022,15 +4047,9 @@ class PlayerQueuesController(
                 # the refilled items get their own budget
                 attempts = 0
             if next_index is None:
-                # Surface an AudioError's own (actionable) message;
-                # MediaNotFoundError gets the generic wording.
-                if isinstance(err, AudioError) and str(err):
-                    msg = str(err)
-                else:
-                    msg = f"Playback failed for {queue_item.name} - no more tracks available"
-                self.logger.error(msg)
-                await self._end_failed_start(queue_data)
-                raise MediaNotFoundError(msg) from err
+                msg = f"Playback failed for {queue_item.name} - no more tracks available"
+                self.logger.error("%s", last_err if isinstance(last_err, AudioError) else msg)
+                break
             self.logger.warning(
                 "Skipping unplayable item %s: %s",
                 queue_item.name,
@@ -4041,7 +4060,11 @@ class PlayerQueuesController(
             queue.index_in_buffer = index
         if loaded_item is None:
             await self._end_failed_start(queue_data)
-            raise MediaNotFoundError("No playable item found to start playback")
+            # Surface an AudioError itself, with its own (actionable) message;
+            # MediaNotFoundError gets the generic wording.
+            if isinstance(last_err, AudioError):
+                raise last_err
+            raise MediaNotFoundError(msg) from last_err
         return index, loaded_item
 
     def _make_start_item_current(

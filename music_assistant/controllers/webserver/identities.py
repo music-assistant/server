@@ -7,7 +7,7 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
 from sqlite3 import IntegrityError
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit
 
 from music_assistant_models.auth import AuthProviderType, User, UserIdentity, UserRole
@@ -30,6 +30,10 @@ if TYPE_CHECKING:
     )
     from music_assistant.models.auth_provider import ProvisioningSettings
 
+# The id of the sign-in with a passkey, in User.login_methods and on the login page
+PASSKEY_SIGN_IN_METHOD_ID: Final = "passkey"
+# The ids of the sign-ins of the server itself, which an auth provider can not have
+RESERVED_SIGN_IN_METHOD_IDS: Final = frozenset({"builtin", "password", PASSKEY_SIGN_IN_METHOD_ID})
 # The longest username taken over from an identity provider for a new user
 PROVISIONED_USERNAME_MAX_LENGTH = 64
 # The roles whose accounts never sign in at an identity provider: a guest account is shared
@@ -67,8 +71,9 @@ class IdentityManager:
         """
         self._auth = auth
         # Holds finding the user of an identity and linking or creating it together, so two
-        # sign-ins of one new identity cannot both create a user
-        self._lock = asyncio.Lock()
+        # sign-ins of one new identity cannot both create a user. Also holds checking for another
+        # way in and removing an identity or a passkey together
+        self.lock = asyncio.Lock()
 
     async def get_identity(self, issuer: str, subject: str) -> StoredIdentity | None:
         """
@@ -177,8 +182,9 @@ class IdentityManager:
         """
         Set the login_methods of users to the ways each of them can sign in.
 
-        That is "password" for a user who has one, then the id clients start a sign-in with for
-        each linked identity that can sign in, in the order they were linked.
+        That is "password" for a user who has one, "passkey" for a user who has a usable passkey,
+        then the id clients start a sign-in with for each linked identity that can sign in, in the
+        order they were linked.
 
         :param users: The users to set them on.
         """
@@ -187,6 +193,9 @@ class IdentityManager:
         methods: dict[str, list[str]] = {
             user.user_id: ["password"] if user.has_password else [] for user in users
         }
+        for user_id in await self._auth.passkeys.get_usable_user_ids(match.get("user_id")):
+            if user_id in methods:
+                methods[user_id].append(PASSKEY_SIGN_IN_METHOD_ID)
         for identity in await self._get_linked_identities(match):
             user_methods = methods.get(identity.user_id)
             method_id = self._get_sign_in_method_id(identity)
@@ -207,28 +216,48 @@ class IdentityManager:
         :raises InvalidDataError: If the user has no such identity, or it is the last way in.
         """
         # under the lock, so two unlinks at once can not each leave the other as the last way in
-        async with self._lock:
+        async with self.lock:
             linked = await self.get_linked_identities(user_id)
             identity = next((one for one in linked if one.identity_id == identity_id), None)
             if not identity:
                 raise InvalidDataError(
                     "This sign-in is not linked to the user", translation_key="identity_not_found"
                 )
-            others = (one for one in linked if one.identity_id != identity_id)
-            if (
-                keep_last
-                and not any(self._get_sign_in_method_id(one) for one in others)
-                and not await self._has_password(user_id)
-            ):
-                raise InvalidDataError(
-                    "This is the only way the user can sign in, a password has to be set first",
-                    translation_key="last_sign_in_method",
-                )
+            if keep_last:
+                await self.ensure_other_way_in(user_id, identity_id)
             if identity.provider_type == AuthProviderType.HOME_ASSISTANT:
                 await self._auth.database.delete("user_auth_providers", {"link_id": identity_id})
             else:
                 await self.delete_identity(identity_id)
             return identity
+
+    async def ensure_other_way_in(self, user_id: str, without: str) -> None:
+        """
+        Raise when a user can not sign in any more without one of its identities or passkeys.
+
+        The caller holds the lock until the identity or passkey is removed.
+
+        :param user_id: The user ID.
+        :param without: The identity_id or credential_id that is about to be removed.
+        :raises InvalidDataError: If it is the last way in.
+        """
+        if (
+            await self._can_use_password(user_id)
+            or any(
+                self._get_sign_in_method_id(one)
+                for one in await self.get_linked_identities(user_id)
+                if one.identity_id != without
+            )
+            or any(
+                one.usable
+                for one in await self._auth.passkeys.list_passkeys(user_id)
+                if one.credential_id != without
+            )
+        ):
+            return
+        raise InvalidDataError(
+            "This is the only way the user can sign in", translation_key="last_sign_in_method"
+        )
 
     async def resolve_federated_user(
         self, identity: ExternalIdentity, pending: PendingLogin, provisioning: ProvisioningSettings
@@ -248,13 +277,13 @@ class IdentityManager:
         """
         if pending.purpose == "link":
             return await self.link_identity(pending.link_user_id, pending.provider_id, identity)
-        async with self._lock:
+        async with self.lock:
             stored = await self.get_identity(identity.issuer, identity.subject)
             if stored:
                 user = await self._auth.get_user(stored.user_id, include_disabled=True)
                 if user:
                     if not user.enabled:
-                        raise _user_disabled_error()
+                        raise user_disabled_error()
                     await self.update_identity_snapshot(
                         stored.identity_id, pending.provider_id, identity
                     )
@@ -286,7 +315,7 @@ class IdentityManager:
         :raises AuthenticationFailed: If the identity is linked to another user, or the user
             can not have a sign-in linked.
         """
-        async with self._lock:
+        async with self.lock:
             user = await self.get_linkable_user(user_id)
             stored = await self.get_identity(identity.issuer, identity.subject)
             if stored and stored.user_id == user.user_id:
@@ -397,14 +426,19 @@ class IdentityManager:
             return AuthProviderType.HOME_ASSISTANT.value
         return self._auth.get_sign_in_method_id(identity.provider_id)
 
-    async def _has_password(self, user_id: str) -> bool:
+    async def _can_use_password(self, user_id: str) -> bool:
         """
-        Return whether a user can sign in with a password.
+        Return whether a password is a lasting way for a user to sign in.
 
         :param user_id: The user ID.
         """
         user = await self._auth.get_user(user_id, include_disabled=True)
-        return bool(user and user.has_password)
+        if not user or not user.has_password:
+            return False
+        if user.role == UserRole.ADMIN:
+            return True
+        # the stored setting decides: what is in force can let a password in for a while only
+        return (await self._auth.policy.get_policy()).password_login_enabled
 
     async def _get_user_by_verified_email(self, identity: ExternalIdentity) -> User | None:
         """
@@ -420,7 +454,7 @@ class IdentityManager:
         if not user:
             return None
         if not user.enabled:
-            raise _user_disabled_error()
+            raise user_disabled_error()
         if not can_have_identities(user):
             return None
         # an email address is only as good as the identity provider that verified it, which is
@@ -527,7 +561,7 @@ def can_have_identities(user: User) -> bool:
     return user.role not in IDENTITY_FREE_ROLES
 
 
-def _user_disabled_error() -> AuthenticationFailed:
+def user_disabled_error() -> AuthenticationFailed:
     """Return the error that refuses the sign-in of a disabled user."""
     return AuthenticationFailed("User account is disabled", translation_key="user_account_disabled")
 
