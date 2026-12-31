@@ -83,6 +83,7 @@ from music_assistant.controllers.streams.announcements import (
 from music_assistant.controllers.streams.audio import (
     StreamsAudio,
     bit_depth_of_source,
+    fade_window_seconds,
     overlay_mixed_in,
     tail_crossfade_mode,
 )
@@ -166,7 +167,6 @@ from music_assistant.controllers.streams.queue_stream_requests import (
     REQUEST_QUEUE_ITEM_ID,
     QueueStreamRequests,
 )
-from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
     source_length_is_pending,
@@ -470,12 +470,13 @@ class StreamsController(CoreController):
         return self._configured_publish_ip
 
     @property
-    def smart_fades_available(self) -> bool:
+    def smart_fades_use_analysis(self) -> bool:
         """
-        Return whether smart crossfade can be used on this server.
+        Return whether smart crossfade uses the analysis of the tracks on this server.
 
         Requires a large-enough audio buffer (at least balanced) and a loaded
-        smart fades audio analysis provider.
+        smart fades audio analysis provider. Otherwise smart crossfade only follows
+        how a track ends.
         """
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
@@ -490,24 +491,22 @@ class StreamsController(CoreController):
         """
         Return the effective crossfade mode for a queue.
 
-        Combines the per-play on/off toggle with the crossfade_mode setting and smart fades
-        availability: smart when enabled, selected and available; standard when enabled but smart
-        is not selected/available; disabled otherwise.
+        Disabled while crossfade is off for the queue, else the crossfade_mode setting. Smart
+        is the default where it uses the analysis of the tracks, standard elsewhere.
 
         :param queue: The queue to return the crossfade mode for.
         """
         if not queue.crossfade_enabled:
             return CrossfadeMode.DISABLED
-        # default to smart when this server can use it, else standard
         default_mode = (
             CrossfadeMode.SMART_CROSSFADE
-            if self.smart_fades_available
+            if self.smart_fades_use_analysis
             else CrossfadeMode.STANDARD_CROSSFADE
         )
         mode = self.mass.config.get_effective_player_queue_config_value(
             queue.queue_id, CONF_CROSSFADE_MODE, default_mode
         )
-        if mode == CrossfadeMode.SMART_CROSSFADE and self.smart_fades_available:
+        if mode == CrossfadeMode.SMART_CROSSFADE:
             return CrossfadeMode.SMART_CROSSFADE
         return CrossfadeMode.STANDARD_CROSSFADE
 
@@ -2923,7 +2922,12 @@ class StreamsController(CoreController):
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
         if mix_mode == CrossfadeMode.SMART_CROSSFADE:
-            tail_ms = end_ms - (SMART_CROSSFADE_DURATION + 1) * 1000
+            window = fade_window_seconds(
+                mix_mode,
+                standard_crossfade_duration,
+                with_analysis=self.smart_fades_use_analysis,
+            )
+            tail_ms = end_ms - (int(window) + 1) * 1000
             frames += SMART_FADE_STRETCH * output_format.sample_rate
             end_ms += SMART_FADE_STRETCH * 1000
         if mix_mode is None:

@@ -367,6 +367,17 @@ def test_the_next_batch_is_only_scheduled_for_a_smart_fades_shuffled_queue(
     cast("Mock", ctrl.mass.call_later).assert_not_called()
 
 
+def test_the_next_batch_is_not_scheduled_without_analysis() -> None:
+    """Smart crossfade without the analysis of the tracks has nothing to order a batch by."""
+    ctrl, queue_data = _controller(current_index=20)
+    queue_data.fade_ordered_until = "t22"
+    cast("MagicMock", ctrl.mass.streams).smart_fades_use_analysis = False
+
+    ctrl._smart_shuffle.schedule_next_batch(queue_data.queue)
+
+    cast("Mock", ctrl.mass.call_later).assert_not_called()
+
+
 def test_a_track_change_asks_for_the_next_batch() -> None:
     """Every change of the playing item checks whether the next batch is due, nothing else does."""
     ctrl, queue_data = _controller(count=10)

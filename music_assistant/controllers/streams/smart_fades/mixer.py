@@ -71,8 +71,8 @@ class SmartFadesMixer:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
 
-        A smart crossfade that can not be planned becomes an ending fade, and a standard
-        crossfade when that can not be built either.
+        A smart crossfade that can not be planned, or on a server where no analysis is used,
+        becomes an ending fade, and a standard crossfade when that can not be built either.
 
         For the standard crossfade path (explicit mode or smart-crossfade fallback)
         the trailing silence in ``fade_out_data`` is measured so that ``timing_info``
@@ -102,13 +102,14 @@ class SmartFadesMixer:
         smart_fade: SmartFade | None = None
         fade_out_analysis: AudioAnalysisData | None = None
         if mode == CrossfadeMode.SMART_CROSSFADE:
-            smart_fade, fade_out_analysis = await self._build_smart_crossfade(
-                fade_in_streamdetails=fade_in_streamdetails,
-                fade_out_streamdetails=fade_out_streamdetails,
-                fade_out_bytes_len=len(fade_out_data),
-                fade_in_bytes_len=fade_in_bytes_len,
-                pcm_format=pcm_format,
-            )
+            if self.streams.smart_fades_use_analysis:
+                smart_fade, fade_out_analysis = await self._build_smart_crossfade(
+                    fade_in_streamdetails=fade_in_streamdetails,
+                    fade_out_streamdetails=fade_out_streamdetails,
+                    fade_out_bytes_len=len(fade_out_data),
+                    fade_in_bytes_len=fade_in_bytes_len,
+                    pcm_format=pcm_format,
+                )
             if smart_fade is None:
                 smart_fade = await self._build_ending_fade(
                     fade_in_streamdetails=fade_in_streamdetails,

@@ -77,7 +77,7 @@ def _mass(*, similar_tracks: bool, smart_fades: bool) -> Mock:
     mass.get_providers_supporting_feature.side_effect = lambda feature: (
         [provider] if feature in provider.supported_features else []
     )
-    mass.streams.smart_fades_available = smart_fades
+    mass.streams.smart_fades_use_analysis = smart_fades
     return mass
 
 
@@ -253,8 +253,8 @@ def test_queue_config_entries_offer_global_option() -> None:
     assert CONF_PAUSE_TIMEOUT not in by_key
 
 
-def test_queue_config_smart_crossfade_unavailable() -> None:
-    """Without smart fades the smart option is disabled and standard is the global default."""
+def test_queue_config_smart_crossfade_without_analysis() -> None:
+    """Without analysis standard is the global default and smart crossfade can be chosen."""
     mass = _mass(similar_tracks=True, smart_fades=False)
     core = _by_key(core_config_entries(mass))
     assert core[CONF_CROSSFADE_MODE].default_value == CrossfadeMode.STANDARD_CROSSFADE.value
@@ -262,11 +262,11 @@ def test_queue_config_smart_crossfade_unavailable() -> None:
     smart = next(
         opt for opt in queue_crossfade.options if opt.value == CrossfadeMode.SMART_CROSSFADE.value
     )
-    assert smart.disabled is True
+    assert smart.disabled is False
 
 
-def test_queue_config_smart_crossfade_available() -> None:
-    """With smart fades available, smart crossfade is the global default and stays enabled."""
+def test_queue_config_smart_crossfade_with_analysis() -> None:
+    """With analysis smart crossfade is the global default."""
     mass = _mass(similar_tracks=True, smart_fades=True)
     core = _by_key(core_config_entries(mass))
     assert core[CONF_CROSSFADE_MODE].default_value == CrossfadeMode.SMART_CROSSFADE.value
@@ -324,7 +324,7 @@ async def test_similar_autoplay_provider_availability(
     """Both schemas detect available, eligible providers separately for each similarity feature."""
     mass = mass_minimal
     mass.music = MusicController(mass)
-    mass.streams = Mock(smart_fades_available=False)
+    mass.streams = Mock(smart_fades_use_analysis=False)
     mass._providers = {
         "search": Mock(
             type=ProviderType.MUSIC,
@@ -371,7 +371,7 @@ async def test_similar_autoplay_uses_server_provider_capabilities(
     """Similarity availability reflects server capabilities regardless of music source visibility."""
     mass = mass_minimal
     mass.music = MusicController(mass)
-    mass.streams = Mock(smart_fades_available=False)
+    mass.streams = Mock(smart_fades_use_analysis=False)
     mass._providers = {
         "similar": Mock(
             type=ProviderType.MUSIC,

@@ -13,6 +13,10 @@ if TYPE_CHECKING:
 # Buffer size in seconds for crossfade analysis
 SMART_CROSSFADE_DURATION = 45
 
+# Seconds of tail to hold back for an ending fade that no analysis is used for: nearly every
+# track drops within it, and the smallest audio buffer has room for it.
+ENDING_FADE_TAIL_DURATION = 25
+
 # Below this many seconds of audible tail there is no room to place a musical
 # blend; the planner leaves such a boundary to a simpler fade.
 MIN_EFFECTIVE_FADE_BUFFER = 8.0

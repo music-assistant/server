@@ -189,7 +189,10 @@ from music_assistant.controllers.streams.passthrough import (
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
-from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.helpers import (
+    ENDING_FADE_TAIL_DURATION,
+    SMART_CROSSFADE_DURATION,
+)
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     confirmed_source_length,
@@ -612,15 +615,18 @@ def frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat) -> int:
     return int(pcm_format.pcm_sample_size * seconds) // frame_size * frame_size
 
 
-def fade_window_seconds(crossfade_mode: CrossfadeMode, standard_crossfade_duration: float) -> float:
+def fade_window_seconds(
+    crossfade_mode: CrossfadeMode, standard_crossfade_duration: float, *, with_analysis: bool
+) -> float:
     """
     Return the longest overlap a crossfade mode fades over, in seconds.
 
     :param crossfade_mode: The crossfade mode.
     :param standard_crossfade_duration: The configured standard crossfade duration.
+    :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
     """
     if crossfade_mode == CrossfadeMode.SMART_CROSSFADE:
-        return SMART_CROSSFADE_DURATION
+        return SMART_CROSSFADE_DURATION if with_analysis else ENDING_FADE_TAIL_DURATION
     return standard_crossfade_duration
 
 
@@ -629,6 +635,8 @@ def held_tail_seconds(
     crossfade_mode: CrossfadeMode,
     standard_crossfade_duration: float,
     item_duration: float | None,
+    *,
+    with_analysis: bool,
 ) -> float:
     """
     Return how many seconds of an item's tail to hold back for the fade into the next item.
@@ -640,13 +648,16 @@ def held_tail_seconds(
     :param crossfade_mode: The mode of the fade out of the item.
     :param standard_crossfade_duration: The configured standard crossfade duration.
     :param item_duration: The duration of the item, if known.
+    :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
     """
     if tail_overlap is not None:
         # a declared overlap is held back exactly
         if tail_overlap.duration < MIN_VOICE_OVER_DURATION:
             return 0
         return tail_overlap.duration
-    window = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+    window = fade_window_seconds(
+        crossfade_mode, standard_crossfade_duration, with_analysis=with_analysis
+    )
     window = min(window, int(item_duration / 2) if item_duration else window)
     # skip crossfade if buffer would be too small to be meaningful
     if window < MIN_CROSSFADE_DURATION:
@@ -913,7 +924,11 @@ class _IncomingFadePrefetcher:
         if tail_overlap is not None:
             overlap = tail_overlap.duration + VOICE_OVER_RAMP
         else:
-            overlap = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+            overlap = fade_window_seconds(
+                crossfade_mode,
+                standard_crossfade_duration,
+                with_analysis=self._audio.mass.streams.smart_fades_use_analysis,
+            )
         # never read a track to its end in the background: that would report it to its
         # provider as streamed before a single second of it has reached the player.
         # A track always plays at its own pace, so what is left of it after the seek is
@@ -3042,7 +3057,11 @@ class StreamsAudio:
             crossfade_buffer_duration = 0
         else:
             crossfade_buffer_duration = held_tail_seconds(
-                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
+                tail_overlap,
+                crossfade_mode,
+                standard_crossfade_duration,
+                streamdetails.duration,
+                with_analysis=self.mass.streams.smart_fades_use_analysis,
             )
         frame_size = pcm_frame_size(pcm_format)
         crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
@@ -3568,8 +3587,6 @@ class StreamsAudio:
         else:
             crossfade_mode = self.mass.streams.get_crossfade_mode(queue)
             standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
-        # note: get_crossfade_mode() already falls back to standard when smart fades aren't
-        # available (no analysis provider / minimal buffer), so crossfade_mode is safe to use.
         self.logger.info(
             "Start Queue Flow stream for Queue %s - crossfade: %s %s",
             queue.display_name,
@@ -3683,6 +3700,7 @@ class StreamsAudio:
                     item_crossfade_mode,
                     standard_crossfade_duration,
                     queue_track.streamdetails.duration,
+                    with_analysis=self.mass.streams.smart_fades_use_analysis,
                 )
                 frame_size = pcm_frame_size(pcm_format)
                 crossfade_buffer_size = frame_aligned_pcm_size(
@@ -6481,7 +6499,14 @@ class StreamsAudio:
         voice_over = crossfade_mode == CrossfadeMode.VOICE_OVER
         window = fade_out_seconds
         if not voice_over:
-            window = min(fade_window_seconds(crossfade_mode, standard_crossfade_duration), window)
+            window = min(
+                fade_window_seconds(
+                    crossfade_mode,
+                    standard_crossfade_duration,
+                    with_analysis=self.mass.streams.smart_fades_use_analysis,
+                ),
+                window,
+            )
         if audio_buffer.eof:
             # the source is done, so what is resident is all there will ever be
             window = min(window, audio_buffer.duration_available / playback_speed)
