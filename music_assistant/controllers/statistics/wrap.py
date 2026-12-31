@@ -12,6 +12,7 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import ItemMapping
 from music_assistant_models.media_items.metadata import MediaItemImage
 from music_assistant_models.statistics import (
+    DistributionItem,
     ListeningSummary,
     SeasonalWrap,
     TimeSeriesPoint,
@@ -96,7 +97,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
         genres = await self._get_genre_distribution(
             user_ids, start_timestamp, end_timestamp, MAX_STATISTICS_RESULT_LIMIT
         )
-        summary.top_genre = genres[0].name if genres else None
+        _set_top_genre(summary, genres)
 
         day_counts: dict[date, int] = {}
         async for local_time, count in self._iter_local_play_counts(
@@ -135,7 +136,7 @@ class WrapMixin(RankingsMixin, TimeSeriesMixin):
             previous_genres = await self._get_genre_distribution(
                 user_ids, previous_start_timestamp, start_timestamp, 1
             )
-            previous_summary.top_genre = previous_genres[0].name if previous_genres else None
+            _set_top_genre(previous_summary, previous_genres)
             wrap.previous_summary = previous_summary
             new_artist_keys = await self._get_new_artist_keys(
                 user_ids, start_timestamp, end_timestamp
@@ -358,6 +359,13 @@ def _longest_streak(days: Iterable[date]) -> int:
         longest = max(longest, current)
         previous = day
     return longest
+
+
+def _set_top_genre(summary: ListeningSummary, genres: list[DistributionItem]) -> None:
+    """Set the first of the ranked genres as the top genre, if there is one."""
+    if genres:
+        summary.top_genre = genres[0].name
+        summary.top_genre_translation_key = genres[0].translation_key
 
 
 def _artist_result(row: Mapping[str, Any]) -> TopItemResult:

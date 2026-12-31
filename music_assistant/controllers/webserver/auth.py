@@ -14,12 +14,16 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlencode
 
 import jwt as pyjwt
 from music_assistant_models.auth import (
     AuthPolicy,
     AuthProviderType,
     AuthToken,
+    DeviceSignIn,
+    DeviceSignInRequest,
+    PasskeyInfo,
     Role,
     Scope,
     SignInOptions,
@@ -46,6 +50,11 @@ from music_assistant.constants import (
     HOMEASSISTANT_SYSTEM_USER,
     MASS_LOGGER_NAME,
 )
+from music_assistant.controllers.webserver.device_sign_in import (
+    DeviceSignInFailure,
+    DeviceSignInManager,
+    DeviceSignInStatus,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     CUSTOM_ROLE_FORBIDDEN_SCOPES,
     ROLE_SCOPES,
@@ -68,7 +77,7 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AUTH_CODE_RE,
-    PKCE_CHALLENGE_RE,
+    SHORT_CODE_CHARSET,
     AuthorizationCodeStore,
     AuthTransport,
     ExternalIdentity,
@@ -79,13 +88,18 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     RedirectTarget,
     SignInAuthorizer,
     SignInTest,
+    is_valid_code_challenge,
     verify_pkce,
 )
 from music_assistant.controllers.webserver.identities import (
     IDENTITY_FREE_ROLES,
+    PASSKEY_SIGN_IN_METHOD_ID,
+    RESERVED_SIGN_IN_METHOD_IDS,
     IdentityManager,
     can_have_identities,
+    user_disabled_error,
 )
+from music_assistant.controllers.webserver.passkeys import APP_SIGN_IN_PAGE_URL, PasskeyManager
 from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
@@ -93,7 +107,11 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
-from music_assistant.helpers.redirect_validation import is_allowed_redirect_url
+from music_assistant.helpers.redirect_validation import (
+    NATIVE_APP_CALLBACK_URL,
+    build_query_redirect_url,
+    is_allowed_redirect_url,
+)
 from music_assistant.models.auth_provider import AuthProvider
 
 if TYPE_CHECKING:
@@ -134,7 +152,6 @@ ROLE_NAME_MAX_LENGTH = 50
 
 # Join code constants (short codes for QR/link-based login)
 JOIN_CODE_LENGTH = 12
-JOIN_CODE_CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # No I/O/0/1 for readability
 JOIN_CODE_DEFAULT_EXPIRY_HOURS = 8
 # Failed exchanges are throttled per calling websocket connection, so one guest fumbling a
 # stale QR code cannot lock out every other guest at a party. Callers that reach the API
@@ -149,6 +166,15 @@ JOIN_CODE_GLOBAL_FAILURE_CEILING = 1000
 JOIN_CODE_GLOBAL_COOLDOWN_SECONDS = 60
 # Shown to the user when the browser returns for a sign-in that is not pending (any more)
 SIGN_IN_EXPIRED_MESSAGE = "This sign-in has expired or was already used. Please sign in again."
+
+# The tables that hold rows of a user, by its user_id
+USER_LINKED_TABLES = (
+    "auth_tokens",
+    "join_codes",
+    "user_auth_providers",
+    "user_identities",
+    "webauthn_credentials",
+)
 
 # The rows a User is built from: a user has a password when it has a builtin auth provider row.
 # The + keeps SQLite on the user_id index, else it reads the builtin rows of all users per user.
@@ -193,12 +219,18 @@ class AuthenticationManager:
         self.pending_logins = PendingLoginStore()
         self.authorization_codes = AuthorizationCodeStore()
         self.identities = IdentityManager(self)
+        self.passkeys = PasskeyManager(self)
+        self.device_sign_ins = DeviceSignInManager(self)
         self.policy = SignInPolicyManager(self)
         # The sign-ins that setup flows wait for, by state
         self._sign_in_tests: dict[
             str, tuple[SignInAuthorizer, asyncio.Future[ExternalIdentity]]
         ] = {}
         self._auth_exchange_rate_limiter = LoginRateLimiter(subject="client")
+        self._passkey_rate_limiter = LoginRateLimiter(subject="client")
+        # When (monotonic) a Home Assistant picture that could not be stored may be read again,
+        # by user id
+        self.ha_picture_retry_at: dict[str, float] = {}
         # Serialises the read-modify-write of the user access filters
         self._user_filter_lock = asyncio.Lock()
         # Holds the last-admin check and the write that takes admin access away together, so
@@ -267,13 +299,15 @@ class AuthenticationManager:
 
         return await provider.authenticate(credentials)
 
-    async def authenticate_with_token(self, token: str) -> User | None:
+    async def authenticate_with_token(self, token: str, resource: str | None = None) -> User | None:
         """
         Authenticate a user with an access token (JWT or legacy).
 
         Supports both JWT tokens and legacy hash-based tokens for backward compatibility.
 
         :param token: The access token (JWT or legacy hash token).
+        :param resource: The URL of the resource the token is used for. A token that was created for
+            one resource only works with that one, any other token works with or without it.
         """
         # Try to decode as JWT first
         try:
@@ -282,6 +316,9 @@ class AuthenticationManager:
             token_user_id = payload.get("sub")
 
             if not token_id or not token_user_id:
+                return None
+
+            if "resource" in payload and payload["resource"] != resource:
                 return None
 
             token_row = await self.database.get_row("auth_tokens", {"token_id": token_id})
@@ -374,8 +411,9 @@ class AuthenticationManager:
         """
         Get user by ID (requires the users.read scope).
 
-        The login_methods are the ways the user can sign in: "password", and for each linked
-        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
+        The login_methods are the ways the user can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
 
         :param user_id: The user ID.
         :return: User object or None if not found.
@@ -806,7 +844,9 @@ class AuthenticationManager:
             # Create new link
             await self.link_user_to_provider(user, provider_type, provider_user_id)
 
-    async def create_token(self, user: User, name: str, is_long_lived: bool = False) -> str:
+    async def create_token(
+        self, user: User, name: str, is_long_lived: bool = False, resource: str | None = None
+    ) -> str:
         """
         Create a new JWT access token for a user.
 
@@ -817,6 +857,8 @@ class AuthenticationManager:
             capped at an absolute maximum lifetime from creation (see TOKEN_ABSOLUTE_MAX_EXPIRATION).
             Tokens for guest users get a short fixed lifetime instead and never renew.
             Long-lived tokens (True): No auto-renewal, expire after 1 year.
+        :param resource: The URL of the only resource the token works with, None for all of the
+            server (see authenticate_with_token).
         :return: JWT token string.
         """
         # Generate unique token ID
@@ -844,10 +886,13 @@ class AuthenticationManager:
             token_name=name,
             expires_at=jwt_expires_at,
             is_long_lived=is_long_lived,
+            resource=resource,
         )
 
-        # Store token hash in database for revocation checking
-        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        # Store token hash in database for revocation checking. A token for one resource is
+        # accepted by its claims only, so its row is not found by the hash of the token itself.
+        hash_input = token if resource is None else f"{resource} {token}"
+        token_hash = hashlib.sha256(hash_input.encode()).hexdigest()
         token_data = {
             "token_id": token_id,
             "user_id": user.user_id,
@@ -980,8 +1025,9 @@ class AuthenticationManager:
         Get all users (requires the users.read scope).
 
         The Home Assistant system user is listed as well, with the service role. The
-        login_methods of a user are the ways it can sign in: "password", and for each linked
-        identity whose auth provider is loaded the provider_id that auth/authorization_url takes.
+        login_methods of a user are the ways it can sign in: "password", "passkey" when it has a
+        usable one, and for each linked identity whose auth provider is loaded the provider_id
+        that auth/authorization_url takes.
 
         :return: List of user objects.
         """
@@ -1237,31 +1283,13 @@ class AuthenticationManager:
         if not auth_result.user:
             return AuthFailure("Authentication failed: no user returned")
 
-        # Create short-lived access token with device name if provided
-        token_name = device_name or f"WebSocket Session - {auth_result.user.username}"
-        token = await self.create_token(
-            auth_result.user,
-            is_long_lived=False,
-            name=token_name,
-        )
-
+        session = await self._create_session(auth_result.user, device_name)
         self.logger.info(
             "User '%s' logged in via provider '%s'",
             auth_result.user.username,
             provider_id,
         )
-
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": auth_result.user.user_id,
-                "username": auth_result.user.username,
-                "display_name": auth_result.user.display_name,
-                "role": auth_result.user.role,
-                "has_password": auth_result.user.has_password,
-            },
-        }
+        return session
 
     @api_command("auth/providers", authenticated=False)
     async def get_providers(self) -> list[dict[str, Any]]:
@@ -1284,8 +1312,15 @@ class AuthenticationManager:
         that can not be used right now is listed with the reason. password_enabled tells whether
         every user can sign in with a password; an administrator always can. The method in
         auto_launch_provider_id is the one to start right away, None to show the login page.
+
+        passkey_rp_id is the host name that passkeys work on over this connection, None when they
+        do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
+        that host, start it with auth/passkey/login/options. Any other client starts it like a
+        redirect method, with auth/authorization_url, when it has requires_redirect true. Over
+        Remote Access that is false, but the mobile app can start it there with redirect_target
+        "app".
         """
-        return await self.policy.get_sign_in_options()
+        return await self.policy.get_sign_in_options(self._get_calling_transport())
 
     @api_command("auth/policy", required_scope=Scope.USERS_READ)
     async def get_policy(self) -> AuthPolicy:
@@ -1294,6 +1329,8 @@ class AuthenticationManager:
 
         The auto_launch_provider_id is also returned while its auth provider is not loaded;
         auth/signin_methods tells what the login page opens right now.
+        can_disable_password_login tells whether password sign-in can be switched off right now or,
+        while it is switched off, whether that is in force.
         """
         return await self.policy.get_policy()
 
@@ -1332,7 +1369,10 @@ class AuthenticationManager:
         For OAuth providers (like Home Assistant), this returns the URL that
         the user should visit in their browser to authorize the application.
 
-        :param provider_id: The provider ID (e.g., "hass").
+        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for a page that signs
+            in with a passkey, with purpose "login" only: the page of this server on a direct
+            connection, or that of the remote app with redirect_target "app", which only returns
+            to "musicassistant://auth/callback".
         :param return_url: URL to redirect to after OAuth completes, with the result in its
             query. With a code_challenge that is a one-time code (code) and the state of the
             sign-in (state), to complete it with auth/exchange within 5 minutes, or the
@@ -1362,8 +1402,8 @@ class AuthenticationManager:
             )
             if not is_valid:
                 return {"authorization_url": None, "error": "Invalid return_url"}
-        if (code_challenge or code_challenge_method) and (
-            code_challenge_method != "S256" or not PKCE_CHALLENGE_RE.fullmatch(code_challenge or "")
+        if (code_challenge or code_challenge_method) and not is_valid_code_challenge(
+            code_challenge, code_challenge_method
         ):
             return {"authorization_url": None, "error": "Invalid code_challenge"}
         if redirect_target not in ("server", "app"):
@@ -1392,8 +1432,12 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self.get_auth_provider(provider_id)
-            if not provider or not await provider.supports_remote_app():
+            if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+                supports_app = purpose == "login" and return_url == NATIVE_APP_CALLBACK_URL
+            else:
+                provider = self.get_auth_provider(provider_id)
+                supports_app = bool(provider and await provider.supports_remote_app())
+            if not supports_app:
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
@@ -1457,6 +1501,25 @@ class AuthenticationManager:
         :raises LoginFlowError: If the sign-in can not be started, with the reason.
         :raises RateLimited: If too many sign-ins are pending.
         """
+        if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+            if link_user_id:
+                return None
+            if redirect_target == "app":
+                return self._start_app_passkey_sign_in(return_url, code_challenge)
+            page_url = self.passkeys.get_sign_in_page_url(transport)
+            if not page_url:
+                return None
+            pending = self.pending_logins.start(
+                provider_id,
+                transport,
+                page_url,
+                return_url=return_url,
+                client_code_challenge=code_challenge,
+                from_sign_in_page=from_sign_in_page,
+                idp_code_verifier="",
+            )
+            return build_query_redirect_url(page_url, {"state": pending.state}), pending
+
         provider = self.get_auth_provider(provider_id)
         if not provider or not provider.requires_redirect:
             return None
@@ -1594,12 +1657,104 @@ class AuthenticationManager:
             user = await self._complete_redirect_sign_in(provider, pending, params)
         except AuthenticationFailed as err:
             return _get_failed_sign_in(pending, str(err))
-        return AuthResult(
-            success=True,
-            user=user,
-            return_url=pending.return_url,
-            provider_id=provider.sign_in_method_id,
+        return _get_completed_sign_in(pending, provider.sign_in_method_id, user)
+
+    def get_passkey_page_sign_in(self, state: str) -> PendingLogin | None:
+        """
+        Return the sign-in that the passkey page of the server is opened for.
+
+        :param state: The state of the sign-in.
+        :return: The sign-in, None when it is unknown, expired, not one with a passkey or one
+            that returns to the app.
+        """
+        pending = self.pending_logins.get(state)
+        if (
+            not pending
+            or pending.provider_id != PASSKEY_SIGN_IN_METHOD_ID
+            or pending.redirect_target != "server"
+        ):
+            return None
+        return pending
+
+    async def finish_passkey_page_sign_in(
+        self, state: str, challenge_id: str, credential: dict[str, Any]
+    ) -> AuthResult:
+        """
+        Finish a sign-in with what the passkey page of the server returned.
+
+        The result is that of handle_oauth_callback. After a refused passkey the sign-in stays
+        open, so the user can try again.
+
+        :param state: The state of the sign-in.
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        """
+        if not self.get_passkey_page_sign_in(state):
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        verified = await self._verify_passkey(challenge_id, credential, state)
+        if (
+            isinstance(verified, AuthFailure)
+            and verified.translation_key != user_disabled_error().translation_key
+        ):
+            return AuthResult(
+                success=False, error=verified.error, translation_key=verified.translation_key
+            )
+        # another answer may have used the sign-in up while this one was verified
+        pending = self.pending_logins.pop(state)
+        if not pending:
+            return AuthResult(success=False, error=SIGN_IN_EXPIRED_MESSAGE)
+        if isinstance(verified, AuthFailure):
+            return _get_failed_sign_in(pending, verified.error, verified.translation_key)
+        if pending.uses_one_time_code:
+            return self._get_one_time_code_result(
+                pending, PASSKEY_SIGN_IN_METHOD_ID, verified.user_id
+            )
+        return _get_completed_sign_in(pending, PASSKEY_SIGN_IN_METHOD_ID, verified)
+
+    def issue_sign_in_code(
+        self, provider_id: str, user: User, return_url: str, code_challenge: str
+    ) -> tuple[str, str]:
+        """
+        Issue a one-time code for the client of a user who signed in with credentials.
+
+        The client completes the sign-in with it (auth/exchange), like a redirect sign-in.
+
+        :param provider_id: The id of the login provider that verified the credentials.
+        :param user: The user who signed in.
+        :param return_url: The (validated) URL the client gets the code at.
+        :param code_challenge: The client's (validated) PKCE S256 code challenge.
+        :return: The state of the sign-in and its one-time code.
+        :raises RateLimited: If too many sign-ins are pending or waiting to be completed.
+        """
+        pending = self.pending_logins.start(
+            provider_id,
+            AuthTransport.DIRECT,
+            redirect_uri="",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            from_sign_in_page=True,
+            idp_code_verifier="",
         )
+        # the user is verified already, so the browser does not return for this sign-in
+        self.pending_logins.pop(pending.state)
+        return pending.state, self.authorization_codes.issue(pending, user.user_id)
+
+    async def redeem_sign_in_code(self, state: str, code: str, code_verifier: str) -> User:
+        """
+        Complete a sign-in for a caller inside the server and return its user, without a token.
+
+        The code works once, as with auth/exchange: any attempt uses it up. Attempts are not
+        throttled here.
+
+        :param state: The state the browser returned with.
+        :param code: The one-time code the browser returned with.
+        :param code_verifier: The PKCE code verifier of the code_challenge the caller started the
+            sign-in with.
+        :raises AuthenticationFailed: If the sign-in can not be completed or the user may not
+            sign in.
+        """
+        user, _ = await self._complete_exchange(state, code, code_verifier)
+        return user
 
     @api_command("auth/exchange", authenticated=False)
     async def exchange_authorization_code(
@@ -1621,19 +1776,10 @@ class AuthenticationManager:
             and its translation_key.
         """
         rate_limit_key, key_is_exclusive = _client_rate_limit_key()
-        allowed, remaining_delay = await self._auth_exchange_rate_limiter.check_rate_limit(
-            rate_limit_key
-        )
-        if not allowed:
-            self.logger.warning(
-                "Sign-in exchange throttled (client=%s). %d seconds remaining.",
-                rate_limit_key,
-                remaining_delay,
-            )
-            return AuthFailure(
-                f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
-                RateLimited.translation_key,
-            )
+        if throttled := await self._get_throttled_failure(
+            self._auth_exchange_rate_limiter, rate_limit_key, "Sign-in exchange"
+        ):
+            return throttled
 
         try:
             user, purpose = await self._complete_exchange(state, code, code_verifier)
@@ -1646,21 +1792,144 @@ class AuthenticationManager:
         if purpose == "link":
             return {"success": True}
 
-        token = await self.create_token(
-            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
-        )
+        session = await self._create_session(user, device_name)
         self.logger.info("User '%s' completed a redirect sign-in", user.username)
-        return {
-            "success": True,
-            "access_token": token,
-            "user": {
-                "user_id": user.user_id,
-                "username": user.username,
-                "display_name": user.display_name,
-                "role": user.role,
-                "has_password": user.has_password,
-            },
-        }
+        return session
+
+    @api_command("auth/passkey/login/options", authenticated=False)
+    async def start_passkey_sign_in(self) -> dict[str, Any]:
+        """
+        Start a sign-in with a passkey.
+
+        On a direct connection the browser gets the options as they are. Over Remote Access the
+        client first replaces the challenge in the options, so the answer counts for this server
+        only: the new challenge is the SHA-256 digest of the bytes of the challenge (decoded from
+        base64url) followed by the Remote ID the client connected to (26 ASCII characters).
+
+        :return: The challenge_id for auth/passkey/login/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialRequestOptionsJSON).
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        return self.passkeys.start_sign_in(self._get_calling_transport())
+
+    @api_command("auth/passkey/login/verify", authenticated=False)
+    async def finish_passkey_sign_in(
+        self, challenge_id: str, credential: dict[str, Any], device_name: str | None = None
+    ) -> dict[str, Any] | AuthFailure:
+        """
+        Sign in with the answer of the browser to auth/passkey/login/options.
+
+        A challenge_id can be used once: after a refused passkey a new one is needed. An answer
+        that says to wait (rate_limited) leaves it usable.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param device_name: Optional device name for the token (e.g., "iPhone 15").
+        :return: The same result as auth/login on success, else success False with an error
+            and its translation_key.
+        """
+        user = await self._verify_passkey(challenge_id, credential)
+        if isinstance(user, AuthFailure):
+            return user
+        session = await self._create_session(user, device_name)
+        self.logger.info("User '%s' signed in with a passkey", user.username)
+        return session
+
+    @api_command("auth/device/start", authenticated=False)
+    async def start_device_sign_in(self, device_name: str) -> DeviceSignIn:
+        """
+        Start signing in a device on which typing is hard, such as a TV.
+
+        The device shows the user_code and the verification_url as a QR code. A user who is
+        signed in on another device approves it there, and the device gets signed in as that
+        user. Meanwhile the device asks for the outcome with auth/device/poll.
+
+        :param device_name: The name of the device, 1 to 64 characters. The user who approves
+            the sign-in gets to see it, and it becomes the name of the token.
+        :return: The codes to go on with. They last for expires_in seconds.
+        :raises InvalidDataError: If the name is not valid.
+        :raises RateLimited: If too many sign-ins of devices are pending.
+        """
+        return self.device_sign_ins.start(device_name)
+
+    @api_command("auth/device/poll", authenticated=False)
+    async def poll_device_sign_in(self, device_code: str) -> dict[str, Any] | AuthFailure:
+        """
+        Get the outcome of a sign-in that was started with auth/device/start.
+
+        The status is "pending" for as long as the user has not decided: ask again after the
+        interval. Any other status is given once and ends the sign-in: "approved", "denied" or
+        "expired", which is also the status of an unknown device_code.
+
+        :param device_code: The device_code of auth/device/start.
+        :return: The status with, when it is "approved", the same result as auth/login. For any
+            other status success is False, and once the sign-in has ended there is an error and
+            its translation_key.
+        """
+        sign_in = self.device_sign_ins.poll(device_code)
+        if sign_in is None:
+            return DeviceSignInFailure(
+                "This sign-in is invalid or has expired",
+                "sign_in_expired",
+                status=DeviceSignInStatus.EXPIRED,
+            )
+        if sign_in.status is DeviceSignInStatus.PENDING:
+            return {"success": False, "status": sign_in.status}
+        if not sign_in.approved_by:
+            return DeviceSignInFailure("This sign-in was denied", "device_sign_in_denied")
+        try:
+            user = await self._get_verified_user(sign_in.approved_by)
+        except AuthenticationFailed as err:
+            return DeviceSignInFailure(str(err), err.translation_key)
+        session = await self._create_session(user, sign_in.device_name)
+        self.logger.info("Device '%s' signed in as user '%s'", sign_in.device_name, user.username)
+        return {**session, "status": sign_in.status}
+
+    @api_command("auth/device/get")
+    async def get_device_sign_in(self, user_code: str) -> DeviceSignInRequest:
+        """
+        Get the sign-in of a device that waits for approval, to show it to the current user.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.device_sign_ins.get_request(user, user_code)
+
+    @api_command("auth/device/approve")
+    async def approve_device_sign_in(self, user_code: str) -> None:
+        """
+        Sign in a device as the current user. This can not be taken back with auth/device/deny.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.approve(user, user_code)
+
+    @api_command("auth/device/deny")
+    async def deny_device_sign_in(self, user_code: str) -> None:
+        """
+        Refuse the sign-in of a device.
+
+        :param user_code: The code the device shows. Case, spaces and dashes do not matter.
+        :raises InsufficientPermissions: If the user can not sign in a device, such as a guest.
+        :raises InvalidDataError: If no sign-in with this code waits for approval.
+        :raises RateLimited: If the user gave too many wrong codes.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.device_sign_ins.deny(user, user_code)
 
     @api_command("auth/token/create")
     async def create_long_lived_token(self, name: str, user_id: str | None = None) -> str:
@@ -1814,12 +2083,7 @@ class AuthenticationManager:
 
             # The ON DELETE CASCADE clauses on the dependent tables never fire, since foreign
             # key enforcement is off on our connections, so remove those rows here.
-            for table in (
-                "auth_tokens",
-                "join_codes",
-                "user_auth_providers",
-                "user_identities",
-            ):
+            for table in USER_LINKED_TABLES:
                 await self.database.delete(table, {"user_id": user_id})
             await self.mass.music.database.delete(DB_TABLE_MEDIA_PROGRESS, {"userid": user_id})
             await self.mass.music.database.delete(DB_TABLE_PLAY_HISTORY, {"userid": user_id})
@@ -2316,8 +2580,8 @@ class AuthenticationManager:
         refused. An administrator is never linked again by email address.
 
         Users can not unlink their own last way to sign in: they keep a password they can
-        sign in with, or another identity whose auth provider is loaded. That does not hold
-        for unlinking an identity of another user.
+        sign in with, another identity whose auth provider is loaded, or a usable passkey. That
+        does not hold for unlinking an identity of another user.
 
         :param identity_id: The identity_id of the identity, as auth/user/identities returns it.
         :param user_id: The user the identity is linked to, defaults to the current user.
@@ -2337,6 +2601,116 @@ class AuthenticationManager:
             identity.provider_id,
             user.username,
             current_user.username,
+        )
+
+    @api_command("auth/passkey/register/options")
+    async def start_passkey_registration(self) -> dict[str, Any]:
+        """
+        Start adding a passkey to the current user.
+
+        The passkey works on the address of this connection: the domain of the External URL, or
+        the remote app for a connection over Remote Access.
+
+        :return: The challenge_id for auth/passkey/register/verify, which takes the answer within
+            5 minutes, and the options for the browser (PublicKeyCredentialCreationOptionsJSON).
+        :raises InsufficientPermissions: If the user can not add a passkey, such as a guest.
+        :raises InvalidDataError: If passkeys do not work over this connection.
+        :raises RateLimited: If too many passkey prompts are open.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.start_registration(user, self._get_calling_transport())
+
+    @api_command("auth/passkey/register/verify")
+    async def finish_passkey_registration(
+        self, challenge_id: str, credential: dict[str, Any], name: str | None = None
+    ) -> PasskeyInfo:
+        """
+        Add the passkey that the browser made to the current user.
+
+        A challenge_id can be used once: after a refused passkey a new one is needed. Only a
+        refused name leaves it usable.
+
+        :param challenge_id: The challenge_id of auth/passkey/register/options, asked for by the
+            same user.
+        :param credential: The credential the browser made (RegistrationResponseJSON).
+        :param name: The name of the passkey, 1 to 64 characters. Defaults to "Passkey".
+        :return: The new passkey.
+        :raises InvalidDataError: If the name is not valid or the passkey can not be added.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        return await self.passkeys.finish_registration(user, challenge_id, credential, name)
+
+    @api_command("auth/passkey/addresses")
+    async def get_passkey_addresses(self) -> list[str]:
+        """
+        Get the addresses that passkeys of this server work on right now.
+
+        :return: The origin of the External URL when passkeys work there, and that of the remote
+            app while Remote Access is enabled.
+        """
+        return self.passkeys.get_addresses()
+
+    @api_command("auth/passkey/list")
+    async def get_passkeys(self, user_id: str | None = None) -> list[PasskeyInfo]:
+        """
+        Get the passkeys of a user.
+
+        A passkey only works on the host name in its rp_id. One that is not usable was made for
+        an address that this server does not have right now.
+
+        :param user_id: The user to get the passkeys of, defaults to the current user.
+            Another user requires the users.read scope.
+        :return: The passkeys of the user, oldest first.
+        :raises InsufficientPermissions: If the caller may not read other users.
+        :raises InvalidDataError: If the user does not exist.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_READ)
+        return await self.passkeys.list_passkeys(user.user_id)
+
+    @api_command("auth/passkey/rename")
+    async def rename_passkey(self, credential_id: str, name: str) -> None:
+        """
+        Give a passkey of the current user another name.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param name: The new name, 1 to 64 characters.
+        :raises InvalidDataError: If the name is not valid or the user has no such passkey.
+        """
+        user = get_current_user()
+        if not user:
+            raise AuthenticationRequired("Not authenticated")
+        await self.passkeys.rename_passkey(user.user_id, credential_id, name)
+
+    @api_command("auth/passkey/delete")
+    async def delete_passkey(self, credential_id: str, user_id: str | None = None) -> None:
+        """
+        Remove a passkey from a user, so it no longer signs that user in.
+
+        Sessions that are signed in stay signed in: use auth/token/revoke or
+        auth/user/disable to end them.
+
+        Users can not remove their own last way to sign in, by the rule of
+        auth/user/identity/unlink. That does not hold for a passkey of another user.
+
+        :param credential_id: The credential_id of the passkey, as auth/passkey/list returns it.
+        :param user_id: The user that has the passkey, defaults to the current user.
+            Another user requires the users.manage scope.
+        :raises InsufficientPermissions: If the caller may not manage other users.
+        :raises InvalidDataError: If the user does not exist, has no such passkey, or would lose
+            its own last way to sign in.
+        """
+        user = await self._get_identity_user(user_id, Scope.USERS_MANAGE)
+        current_user = get_current_user()
+        assert current_user is not None  # the lookup above raises without a user
+        await self.passkeys.delete_passkey(
+            user.user_id, credential_id, keep_last=user.user_id == current_user.user_id
+        )
+        self.logger.info(
+            "Passkey removed from user '%s' by user '%s'", user.username, current_user.username
         )
 
     # ==================== Join Code Methods ====================
@@ -2372,7 +2746,7 @@ class AuthenticationManager:
         expires_at = now + timedelta(hours=expires_in_hours)
 
         for _ in range(3):  # Try up to 3 times to avoid code collisions
-            code = "".join(secrets.choice(JOIN_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
+            code = "".join(secrets.choice(SHORT_CODE_CHARSET) for _ in range(JOIN_CODE_LENGTH))
             code_data = {
                 "code_id": secrets.token_urlsafe(32),
                 "code": code,
@@ -2680,6 +3054,23 @@ class AuthenticationManager:
             )
             """
         )
+        # Passkeys of users
+        await self.database.execute(
+            """
+            CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                credential_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                rp_id TEXT NOT NULL,
+                -- AttestedCredentialData of the fido2 library, which holds the public key
+                public_key BLOB NOT NULL,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                transports json NOT NULL DEFAULT '[]',
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT
+            )
+            """
+        )
         await self.database.commit()
 
     async def _create_database_indexes(self) -> None:
@@ -2707,6 +3098,10 @@ class AuthenticationManager:
         )
         await self.database.execute(
             "CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities(user_id)"
+        )
+        await self.database.execute(
+            "CREATE INDEX IF NOT EXISTS idx_webauthn_credentials_user "
+            "ON webauthn_credentials(user_id)"
         )
 
     async def _migrate_database(self, from_version: int) -> None:
@@ -2826,7 +3221,10 @@ class AuthenticationManager:
         return [
             provider
             for provider in self.mass.providers
-            if isinstance(provider, AuthProvider) and provider.available and not provider.unloading
+            if isinstance(provider, AuthProvider)
+            and provider.available
+            and not provider.unloading
+            and provider.sign_in_method_id not in RESERVED_SIGN_IN_METHOD_IDS
         ]
 
     def _get_auth_provider_by_instance_id(self, instance_id: str) -> AuthProvider | None:
@@ -2880,14 +3278,29 @@ class AuthenticationManager:
         """
         try:
             identity = await provider.complete_authorization(pending, params)
-            authorization_code = self.authorization_codes.issue(pending, identity)
-        except (LoginFlowError, RateLimited) as err:
+        except LoginFlowError as err:
+            return _get_failed_sign_in(pending, str(err), err.translation_key)
+        return self._get_one_time_code_result(pending, provider.sign_in_method_id, identity)
+
+    def _get_one_time_code_result(
+        self, pending: PendingLogin, provider_id: str, signed_in: ExternalIdentity | str
+    ) -> AuthResult:
+        """
+        Return the result of a verified redirect sign-in with a one-time code for its client.
+
+        :param pending: The sign-in.
+        :param provider_id: The id clients start the sign-in with.
+        :param signed_in: The verified identity, or the user_id of the user who signed in.
+        """
+        try:
+            authorization_code = self.authorization_codes.issue(pending, signed_in)
+        except RateLimited as err:
             return _get_failed_sign_in(pending, str(err), err.translation_key)
         return AuthResult(
             success=True,
             authorization_code=authorization_code,
             return_url=pending.return_url,
-            provider_id=provider.sign_in_method_id,
+            provider_id=provider_id,
             purpose=pending.purpose,
         )
 
@@ -2988,6 +3401,42 @@ class AuthenticationManager:
             if not auth_url:
                 self.pending_logins.pop(pending.state)
         return auth_url
+
+    def _start_app_passkey_sign_in(
+        self, return_url: str | None, code_challenge: str | None
+    ) -> tuple[str, PendingLogin]:
+        """
+        Start a sign-in with a passkey that returns to the mobile app over Remote Access.
+
+        :param return_url: The (validated) URL the page of the remote app returns to.
+        :param code_challenge: The (validated) PKCE S256 code challenge of the app.
+        :return: The URL of the page, and the started sign-in.
+        :raises RateLimited: If too many sign-ins are pending or too many passkey prompts are open.
+        """
+        pending = self.pending_logins.start(
+            PASSKEY_SIGN_IN_METHOD_ID,
+            AuthTransport.REMOTE,
+            APP_SIGN_IN_PAGE_URL,
+            redirect_target="app",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            idp_code_verifier="",
+        )
+        try:
+            started = self.passkeys.start_sign_in(AuthTransport.REMOTE)
+        except Exception:
+            self.pending_logins.pop(pending.state)
+            raise
+        pending.passkey_challenge_id = started["challenge_id"]
+        values = urlencode(
+            {
+                "state": pending.state,
+                "challenge": started["options"]["challenge"],
+                "remote_id": self.webserver.remote_access.remote_id,
+            }
+        )
+        # a browser keeps the fragment to itself, so the web host never receives the values
+        return f"{APP_SIGN_IN_PAGE_URL}#{values}", pending
 
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""
@@ -3142,7 +3591,7 @@ class AuthenticationManager:
 
     async def _get_identity_user(self, user_id: str | None, scope: Scope) -> User:
         """
-        Return the user whose identities the current user asks for.
+        Return the user whose identities or passkeys the current user asks for.
 
         :param user_id: The ID of the user, None for the current user.
         :param scope: The scope the current user needs when it asks for another user.
@@ -3157,7 +3606,7 @@ class AuthenticationManager:
             return current_user
         if not has_scope(current_user, scope):
             raise InsufficientPermissions(
-                f"The {scope} scope is required for the identities of other users"
+                f"The {scope} scope is required for the sign-ins of other users"
             )
         user = await self.get_user(user_id, include_disabled=True)
         if not user:
@@ -3186,7 +3635,7 @@ class AuthenticationManager:
         # this is optional hygiene, so a failure must never take the server down with it
         try:
             total = 0
-            for table in ("auth_tokens", "join_codes", "user_auth_providers", "user_identities"):
+            for table in USER_LINKED_TABLES:
                 cursor = await self.database.execute(
                     f"DELETE FROM {table} WHERE user_id NOT IN (SELECT user_id FROM users)"
                 )
@@ -3532,6 +3981,54 @@ class AuthenticationManager:
         client_id = get_current_client_id()
         return next((c for c in self.webserver.clients if c.client_id == client_id), None)
 
+    def _get_calling_transport(self) -> AuthTransport:
+        """Return how the client of the current command reaches the server."""
+        client = self._get_calling_client()
+        return client.auth_transport if client else AuthTransport.DIRECT
+
+    async def _create_session(self, user: User, device_name: str | None) -> dict[str, Any]:
+        """
+        Create the access token of a user who signed in and return the answer for the client.
+
+        :param user: The user.
+        :param device_name: The name for the token, None for a default one.
+        """
+        token = await self.create_token(
+            user, is_long_lived=False, name=device_name or f"WebSocket Session - {user.username}"
+        )
+        return {
+            "success": True,
+            "access_token": token,
+            "user": {
+                "user_id": user.user_id,
+                "username": user.username,
+                "display_name": user.display_name,
+                "role": user.role,
+                "has_password": user.has_password,
+            },
+        }
+
+    async def _get_throttled_failure(
+        self, limiter: LoginRateLimiter, key: str, action: str
+    ) -> AuthFailure | None:
+        """
+        Return the failure for a client that has to wait after failed attempts, else None.
+
+        :param limiter: The rate limiter that counts the failed attempts.
+        :param key: The rate limit key of the client.
+        :param action: What the client does, for the log.
+        """
+        allowed, remaining_delay = await limiter.check_rate_limit(key)
+        if allowed:
+            return None
+        self.logger.warning(
+            "%s throttled (client=%s). %d seconds remaining.", action, key, remaining_delay
+        )
+        return AuthFailure(
+            f"Too many failed attempts. Please try again in {remaining_delay} seconds.",
+            RateLimited.translation_key,
+        )
+
     async def _complete_exchange(
         self, state: str, code: str, code_verifier: str
     ) -> tuple[User, LoginPurpose]:
@@ -3553,8 +4050,15 @@ class AuthenticationManager:
                 raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
             if not verify_pkce(code_verifier, pending.client_code_challenge):
                 raise AuthenticationFailed("The code_verifier does not match the code_challenge")
+            if pending.passkey_challenge_id:
+                # the code is the answer of the passkey, which no auth provider has a part in
+                user = await self.passkeys.finish_app_sign_in(pending.passkey_challenge_id, code)
+                return user, pending.purpose
         elif verified := self.authorization_codes.redeem(code, state, code_verifier):
-            pending, identity = verified.pending, verified.identity
+            pending = verified.pending
+            if isinstance(verified.signed_in, str):
+                return await self._get_verified_user(verified.signed_in), pending.purpose
+            identity = verified.signed_in
         else:
             raise AuthenticationFailed(
                 "This sign-in is invalid or has expired", translation_key="sign_in_expired"
@@ -3572,6 +4076,63 @@ class AuthenticationManager:
         else:
             user = await self._complete_redirect_sign_in(provider, pending, {"code": code})
         return user, pending.purpose
+
+    async def _get_verified_user(self, user_id: str) -> User:
+        """
+        Return the user of a sign-in that was verified before, if it may still sign in.
+
+        :param user_id: The ID of the user.
+        :raises AuthenticationFailed: If the user is gone or disabled by now.
+        """
+        user = await self.get_user(user_id, include_disabled=True)
+        if not user:
+            raise AuthenticationFailed("The user of this sign-in does not exist")
+        if not user.enabled:
+            raise user_disabled_error()
+        return user
+
+    async def _verify_passkey(
+        self, challenge_id: str, credential: dict[str, Any], state: str | None = None
+    ) -> User | AuthFailure:
+        """
+        Return the user whose passkey answered a challenge, or why it is refused.
+
+        :param challenge_id: The challenge_id of auth/passkey/login/options.
+        :param credential: The credential the browser returned (AuthenticationResponseJSON).
+        :param state: The state of the pending sign-in to count failed tries for, None to count
+            them for the calling client.
+        """
+        if state:
+            # hashed, as the log names the key of a throttled try
+            rate_limit_key = f"page:{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+            key_is_exclusive = True
+        else:
+            rate_limit_key, key_is_exclusive = _client_rate_limit_key()
+        if throttled := await self._get_throttled_failure(
+            self._passkey_rate_limiter, rate_limit_key, "Sign-in with a passkey"
+        ):
+            return throttled
+        try:
+            user = await self.passkeys.finish_sign_in(challenge_id, credential)
+        except AuthenticationFailed as err:
+            await self._passkey_rate_limiter.record_failed_attempt(rate_limit_key)
+            return AuthFailure(str(err), err.translation_key)
+        if key_is_exclusive:
+            await self._passkey_rate_limiter.clear_attempts(rate_limit_key)
+        return user
+
+
+def _get_completed_sign_in(pending: PendingLogin, provider_id: str, user: User) -> AuthResult:
+    """
+    Return the result of a redirect sign-in that signs a user in without a one-time code.
+
+    :param pending: The sign-in.
+    :param provider_id: The id clients start the sign-in with.
+    :param user: The user who signed in.
+    """
+    return AuthResult(
+        success=True, user=user, return_url=pending.return_url, provider_id=provider_id
+    )
 
 
 def _get_failed_sign_in(

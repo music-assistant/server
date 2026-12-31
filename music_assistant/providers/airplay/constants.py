@@ -95,6 +95,7 @@ STREAMING_MODE_AP2_PTP: Final[str] = "ap2_ptp"
 STREAMING_MODE_AP2_NTP: Final[str] = "ap2_ntp"
 STREAMING_MODE_AP2_COMPAT: Final[str] = "ap2_compat"
 STREAMING_MODE_RAOP: Final[str] = "raop"
+# A level on the even AirPlay scale, fractional for a receiver with a scale of its own.
 CONF_STORED_VOLUME: Final[str] = "stored_volume"
 # Player option of an Apple TV with HomePods as its speakers, stored on its protocol (absent
 # is off): play on the HomePods only, without a session to the Apple TV.
@@ -504,6 +505,7 @@ BASE_PLAYER_FEATURES: Final[set[PlayerFeature]] = {
     PlayerFeature.MULTI_DEVICE_DSP,
     PlayerFeature.VOLUME_SET,
     PlayerFeature.VOLUME_MUTE,
+    PlayerFeature.SMOOTH_VOLUME,
 }
 
 

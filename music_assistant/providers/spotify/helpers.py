@@ -25,6 +25,7 @@ from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.process import AsyncProcess, check_output
 from music_assistant.helpers.throttle_retry import parse_retry_after, rate_limit_translation
 from music_assistant.providers.spotify_connect.soloist import SoloistBinaryManager
+from music_assistant.providers.spotify_connect.soloist.runtime import INTEGRATOR_ARGS
 
 from .constants import (
     CHECK_AUTH_TIMEOUT,
@@ -180,6 +181,7 @@ async def pair_soloist_session(mass: MusicAssistant, api_key: str, data_dir: Pat
             str(data_dir),
             "--cache-dir",
             cache_dir,
+            *INTEGRATOR_ARGS,
         ]
         # the daemon writes all of its logging to stdout and only ever puts
         # argument-parsing complaints on stderr, so the two are merged into one

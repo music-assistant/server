@@ -443,6 +443,11 @@ class LocalFileSystemProvider(MusicProvider):
         return False
 
     @property
+    def allow_file_download(self) -> bool:
+        """Return True if the audio of this provider may be copied out of Music Assistant."""
+        return True
+
+    @property
     def provides_ratings(self) -> bool:
         """Return True if the items of this provider carry the rating the user gave them."""
         return self._READS_RATINGS
@@ -4160,6 +4165,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4612,6 +4618,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum if embedded_chapters else None,
                     in_library=True,
@@ -4729,6 +4736,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -4860,6 +4868,7 @@ class LocalFileSystemProvider(MusicProvider):
                         bit_depth=tags.bits_per_sample,
                         channels=tags.channels,
                         bit_rate=tags.bit_rate,
+                        spatial_format=tags.spatial_format,
                     ),
                     details=file_item.checksum,
                     in_library=True,
@@ -5282,6 +5291,7 @@ class LocalFileSystemProvider(MusicProvider):
                 bit_depth=tags.bits_per_sample,
                 channels=tags.channels,
                 bit_rate=tags.bit_rate,
+                spatial_format=tags.spatial_format,
             ),
             media_type=MediaType.PODCAST_EPISODE,
             stream_type=StreamType.LOCAL_FILE,

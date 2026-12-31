@@ -444,10 +444,14 @@ async def test_a_player_that_needs_a_head_start_gets_the_live_source_with_one(
     player.live_stream_head_start.assert_called_once_with(ContentType.WAV)
     if head_start:
         with_head_start.assert_called_once_with("audio-input", pcm_format, head_start)
-        passthrough.assert_called_once_with("head-started", output_format, zero_wav_data_size=False)
+        passthrough.assert_called_once_with(
+            "head-started", output_format, zero_wav_data_size=False, wav_data_size=None
+        )
     else:
         with_head_start.assert_not_called()
-        passthrough.assert_called_once_with("audio-input", output_format, zero_wav_data_size=False)
+        passthrough.assert_called_once_with(
+            "audio-input", output_format, zero_wav_data_size=False, wav_data_size=None
+        )
 
 
 @pytest.mark.parametrize(

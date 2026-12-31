@@ -7,7 +7,7 @@ import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -411,7 +411,9 @@ async def test_partial_playlist_tracks_are_enriched_through_track_api() -> None:
 
     await quiz.initialize()
 
-    mass.music.tracks.get.assert_awaited_once_with(partial.item_id, partial.provider)
+    mass.music.tracks.get.assert_awaited_once_with(
+        partial.item_id, partial.provider, allow_update_metadata=False
+    )
     assert quiz._eligible_tracks is not None
     assert {track.item_id for track in quiz._eligible_tracks} == {"partial", "other"}
 
@@ -439,7 +441,7 @@ async def test_track_enrichment_stops_after_game_requirement_and_reserve() -> No
     target_count = round_count + 1 + PLAYBACK_REPLACEMENT_RESERVE
     expected_enrichments = target_count - len(ready)
     quiz, mass = _quiz([*ready, *partial], round_count=round_count)
-    mass.music.tracks.get.side_effect = lambda item_id, _provider: enriched[item_id]
+    mass.music.tracks.get.side_effect = lambda item_id, _provider, **_kwargs: enriched[item_id]
 
     await quiz.initialize()
 
@@ -470,7 +472,7 @@ async def test_bounded_enrichment_samples_across_the_whole_source_pool() -> None
     round_count = 3
     target_count = round_count + 1 + PLAYBACK_REPLACEMENT_RESERVE
     quiz, mass = _quiz(partial, round_count=round_count)
-    mass.music.tracks.get.side_effect = lambda item_id, _provider: enriched[item_id]
+    mass.music.tracks.get.side_effect = lambda item_id, _provider, **_kwargs: enriched[item_id]
 
     with patch(
         "music_assistant.providers.music_quiz.quiz_types.music_timeline.SYSTEM_RANDOM.shuffle",
@@ -551,7 +553,9 @@ async def test_enrichment_excludes_tracks_revealed_as_compilations() -> None:
 
     await quiz.initialize()
 
-    mass.music.tracks.get.assert_awaited_once_with(mapped.item_id, mapped.provider)
+    mass.music.tracks.get.assert_awaited_once_with(
+        mapped.item_id, mapped.provider, allow_update_metadata=False
+    )
     assert quiz._eligible_tracks is not None
     assert {track.item_id for track in quiz._eligible_tracks} == {"resolved-0", "resolved-1"}
 
@@ -626,7 +630,7 @@ async def test_album_mappings_stay_eligible_when_enrichment_cannot_resolve_them(
     target_count = round_count + 1 + PLAYBACK_REPLACEMENT_RESERVE
     tracks_by_id = {track.item_id: track for track in mapped}
     quiz, mass = _quiz(mapped, round_count=round_count)
-    mass.music.tracks.get.side_effect = lambda item_id, _provider: tracks_by_id[item_id]
+    mass.music.tracks.get.side_effect = lambda item_id, _provider, **_kwargs: tracks_by_id[item_id]
 
     await quiz.initialize()
 
@@ -649,7 +653,7 @@ async def test_insufficient_enrichment_exhausts_unresolved_tracks() -> None:
         _track(f"partial-{index}", f"Partial {index}", f"Artist {index}") for index in range(12)
     ]
     quiz, mass = _quiz([*ready, *unresolved], round_count=4)
-    mass.music.tracks.get.side_effect = lambda item_id, _provider: next(
+    mass.music.tracks.get.side_effect = lambda item_id, _provider, **_kwargs: next(
         track for track in unresolved if track.item_id == item_id
     )
 
@@ -701,7 +705,7 @@ async def test_track_enrichment_concurrency_is_bounded() -> None:
     active_calls = 0
     max_active_calls = 0
 
-    async def _get_track(item_id: str, _provider: str) -> Track:
+    async def _get_track(item_id: str, _provider: str, **_kwargs: Any) -> Track:
         nonlocal active_calls, max_active_calls
         active_calls += 1
         max_active_calls = max(max_active_calls, active_calls)
@@ -1272,7 +1276,7 @@ async def test_compilation_tracks_are_excluded_from_the_eligible_pool() -> None:
     tracks = [*dated, *compilations]
     quiz, mass = _quiz(tracks, round_count=1)
     tracks_by_id = {track.item_id: track for track in tracks}
-    mass.music.tracks.get.side_effect = lambda item_id, _provider: tracks_by_id[item_id]
+    mass.music.tracks.get.side_effect = lambda item_id, _provider, **_kwargs: tracks_by_id[item_id]
 
     await quiz.initialize()
 

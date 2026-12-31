@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from music_assistant_models.auth import AuthProviderType, UserRole
@@ -369,4 +369,28 @@ async def test_a_version_7_database_stamped_back_to_6_upgrades_again(
     assert _get_stored_version(db_path) == str(DB_SCHEMA_VERSION)
     assert _schema(db_path) == fresh_schema
     assert _rows(db_path, "user_identities") == identities
+    await auth_manager.setup()
+
+
+async def test_a_version_7_database_without_the_passkey_table_gets_it(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The next start creates the table and its index, without a version step."""
+    await _populate(auth_manager)
+    await auth_manager.close()
+    db_path = _db_path(auth_manager)
+    fresh_schema = _schema(db_path)
+    _execute(db_path, "DROP INDEX idx_webauthn_credentials_user", "DROP TABLE webauthn_credentials")
+    _set_stored_version(db_path, "7")
+    rows = {table: _rows(db_path, table) for table in USER_TABLES}
+
+    with patch.object(auth_manager, "_migrate_database") as migrate:
+        await auth_manager.setup()
+    await auth_manager.close()
+
+    migrate.assert_not_called()
+    assert _get_stored_version(db_path) == "7"
+    assert _schema(db_path) == fresh_schema
+    assert {table: _rows(db_path, table) for table in USER_TABLES} == rows
+    assert _rows(db_path, "webauthn_credentials") == []
     await auth_manager.setup()

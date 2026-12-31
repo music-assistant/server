@@ -10,7 +10,9 @@ and the fake controller records every load_module/unload_module/volume call.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import os
+import sys
 import threading
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
@@ -247,6 +249,34 @@ async def test_unique_sinks_and_module_args(server: PulseCaptureServer) -> None:
         assert "rate=44100" in argument
         assert "channels=2" in argument
     finally:
+        await server.release()
+
+
+async def test_fifo_capacity_is_the_same_on_every_host(
+    server: PulseCaptureServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sink's FIFO holds no more on a host with large memory pages than on any other."""
+    if sys.platform != "linux":
+        pytest.skip("the capacity of a pipe can only be set on Linux")
+    fds: list[int] = []
+
+    def load_module(_self: FakeVolumeController, _name: str, argument: str) -> int:
+        """Create the FIFO like the module does, as large as with 16 KB memory pages."""
+        fifo_path = dict(part.split("=", 1) for part in argument.split())["file"]
+        os.mkfifo(fifo_path)
+        fds.append(os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK))
+        fcntl.fcntl(fds[0], fcntl.F_SETPIPE_SZ, 262144)
+        return 1
+
+    monkeypatch.setattr(FakeVolumeController, "load_module", load_module)
+    await server.acquire()
+    try:
+        await PipeSink.create(server, "soloist")
+
+        assert fcntl.fcntl(fds[0], fcntl.F_GETPIPE_SZ) == 65536
+    finally:
+        for fd in fds:
+            os.close(fd)
         await server.release()
 
 

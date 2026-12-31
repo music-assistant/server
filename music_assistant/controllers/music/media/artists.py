@@ -1569,11 +1569,43 @@ class ArtistsController(MediaControllerBase[Artist]):
             artist_types.append(ArtistType(row["artist_type"]))
         return artist_types
 
+    async def get_sources_of_items_removed_with(self, item: Artist) -> list[set[str]]:
+        """
+        Return which music sources hold the library items that are removed along with an artist.
+
+        :param item: The library artist that would be removed, together with the albums and
+            tracks of a singer or the audiobooks of an author or narrator.
+        """
+        # must select exactly what remove_item_from_library removes
+        if item.artist_type == ArtistType.SINGER:
+            album_ids = (
+                f"SELECT album_id FROM {DB_TABLE_ALBUM_ARTISTS} WHERE artist_id = :artist_id"
+            )
+            item_ids_queries = {
+                MediaType.ALBUM: album_ids,
+                MediaType.TRACK: (
+                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id IN ({album_ids}) "
+                    f"UNION SELECT track_id FROM {DB_TABLE_TRACK_ARTISTS} "
+                    "WHERE artist_id = :artist_id"
+                ),
+            }
+        else:
+            item_ids_queries = {
+                MediaType.AUDIOBOOK: (
+                    f"SELECT audiobook_id FROM {DB_TABLE_AUDIOBOOK_ARTISTS} "
+                    "WHERE artist_id = :artist_id"
+                )
+            }
+        return await self._get_sources_by_library_item(
+            item_ids_queries, {"artist_id": int(item.item_id)}
+        )
+
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete record from the database."""
         db_id = int(item_id)  # ensure integer
         library_item = await self.get_library_item(db_id)
 
+        # get_sources_of_items_removed_with must match what is removed here
         if library_item.artist_type == ArtistType.SINGER:
             await self._remove_music_artist_from_library(db_id=db_id, recursive=recursive)
         elif library_item.artist_type in (ArtistType.AUTHOR, ArtistType.NARRATOR):

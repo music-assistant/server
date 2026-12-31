@@ -475,33 +475,29 @@ async def test_the_oldest_answer_makes_room(
     assert plugin.ai_query.await_count == 5
 
 
-async def test_one_request_at_a_time_per_user(mass_minimal: MusicAssistant) -> None:
-    """A user who waits for an answer can not ask another question, another user can."""
+async def test_another_question_while_the_first_waits(mass_minimal: MusicAssistant) -> None:
+    """A user gets the answer to a new question while the engine still works on the last one."""
     plugin = create_text_plugin("alpha")
     asked = asyncio.Event()
     answer = asyncio.Event()
 
-    async def reply_later(*_args: str, **_kwargs: str) -> str:
+    async def reply(prompt: str, **_kwargs: str) -> str:
+        if "first question" not in prompt:
+            return _reply()
         asked.set()
         await answer.wait()
         return _reply(QUEEN)
 
-    plugin.ai_query.side_effect = reply_later
+    plugin.ai_query.side_effect = reply
     controller = await set_up_controller(mass_minimal, plugin)
     first = asyncio.create_task(controller.get_search_suggestions("first question"))
     await asked.wait()
 
-    with pytest.raises(ResourceBusyError) as exc_info:
-        await controller.get_search_suggestions("second question")
-    assert exc_info.value.translation_key == "text_engine_busy"
-    assert plugin.ai_query.await_count == 1
+    assert await controller.get_search_suggestions("second question") == []
+    assert not first.done()
 
     answer.set()
-    set_current_user(_user("other"))
-    await controller.get_search_suggestions("second question")
-    set_current_user(_user("member"))
     assert await first == [QUEEN_SUGGESTION]
-    await controller.get_search_suggestions("third question")
 
 
 async def test_calls_per_minute_per_user(mass_minimal: MusicAssistant, clock: Clock) -> None:
@@ -512,8 +508,9 @@ async def test_calls_per_minute_per_user(mass_minimal: MusicAssistant, clock: Cl
         await controller.get_search_suggestions(f"question {number}")
 
     clock.now += 59
-    with pytest.raises(ResourceBusyError):
+    with pytest.raises(ResourceBusyError) as exc_info:
         await controller.get_search_suggestions("question 6")
+    assert exc_info.value.translation_key == "text_engine_busy"
     assert plugin.ai_query.await_count == 6
 
     set_current_user(_user("other"))

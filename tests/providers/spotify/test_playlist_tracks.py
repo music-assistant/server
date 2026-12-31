@@ -10,6 +10,7 @@ import pytest
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import PodcastEpisode, Track
 
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.spotify.provider import (
     _PLAYLIST_PAGINATION_STATE_LIMIT,
     SpotifyProvider,
@@ -530,7 +531,7 @@ async def test_playlist_identities_do_not_share_pagination_metadata() -> None:
         "private-b-snapshot",
         "liked-etag",
     ]
-    assert harness.get_playlist.await_count == 2
+    harness.get_playlist.assert_not_awaited()
     assert harness.requires_global.await_count == 2
 
 
@@ -602,6 +603,60 @@ async def test_restricted_playlist_page_retries_with_global_session() -> None:
     ] == [("snapshot-1", False), ("snapshot-1", True)]
     harness.set_global.assert_awaited_once_with(PLAYLIST_ID)
     assert tracks[0].item_id == "global-track"
+
+
+@pytest.mark.parametrize("needs_global_session", [False, True])
+async def test_refresh_of_an_unchanged_playlist_takes_one_request(
+    mass_minimal: MusicAssistant, needs_global_session: bool
+) -> None:
+    """A refresh only asks for the snapshot, on the session that may read the playlist."""
+    await mass_minimal.cache._setup_database()
+    harness = _make_provider()
+    provider = harness.provider
+    provider.mass = mass_minimal
+    for method in (
+        "get_playlist",
+        "_playlist_requires_global_token",
+        "_set_playlist_requires_global_token",
+        "_get_playlist_snapshot",
+        "_get_data_with_caching",
+    ):
+        provider.__dict__.pop(method)
+
+    async def get_data(endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        if needs_global_session and not kwargs.get("use_global_session"):
+            raise MediaNotFoundError("developer session forbidden")
+        if endpoint == f"playlists/{PLAYLIST_ID}":
+            return {
+                "id": PLAYLIST_ID,
+                "name": "Playlist",
+                "owner": {"id": "owner", "display_name": "Owner"},
+                "collaborative": False,
+                "external_urls": {"spotify": f"https://open.spotify.com/playlist/{PLAYLIST_ID}"},
+                "images": [],
+                "snapshot_id": "s1",
+                "items": {"total": 120},
+            }
+        return _playlist_page(120, f"track-{kwargs['offset']}")
+
+    async def list_playlist() -> list[str]:
+        pages = [await provider.get_playlist_tracks(PLAYLIST_ID, page=page) for page in range(4)]
+        return [track.item_id for page in pages for track in page]
+
+    get_data_mock = AsyncMock(side_effect=get_data)
+    provider._get_data = get_data_mock  # type: ignore[method-assign]
+    listed = await list_playlist()
+    get_data_mock.reset_mock()
+
+    async with mass_minimal.cache.handle_refresh(True):
+        refreshed = await list_playlist()
+
+    get_data_mock.assert_awaited_once_with(
+        f"playlists/{PLAYLIST_ID}",
+        fields="snapshot_id,items(total)",
+        use_global_session=needs_global_session,
+    )
+    assert refreshed == listed == ["track-0", "track-50", "track-100"]
 
 
 async def test_playlist_entries_withheld_from_developer_session_are_read_globally() -> None:

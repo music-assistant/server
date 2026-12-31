@@ -10,6 +10,10 @@
     "sendspin_static_delay_disconnected": {
       "label": "You can adjust the playback delay again once this device is back."
     },
+    "smooth_transitions": {
+      "label": "Smooth transitions",
+      "description": "Fade the music out when you pause or skip, instead of cutting it off."
+    },
     "playback_quality": {
       "disabled_reasons": {
         "lossless_uncompressed": "This player does not accept the format of this level (uncompressed PCM).",

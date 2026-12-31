@@ -470,6 +470,20 @@ async def test_every_part_of_a_live_stream_allows_any_origin(live_rig: _LiveRig)
     assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
 
 
+async def test_a_live_stream_has_one_playlist(live_rig: _LiveRig) -> None:
+    """The playlist a multivariant one names is a 404, also while the stream runs."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_item(rig, "media.m3u8")
+
+    assert "STREAM-INF" not in playlist
+
+
 async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> None:
     """A probe starts nothing, and a part of a stream that is not there is a 404."""
     rig = live_rig

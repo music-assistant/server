@@ -6,7 +6,8 @@ user in the favorites table. A row with favorite 1 is a like, 0 a dislike and NU
 that was explicitly cleared; no row at all means the user never expressed anything. The
 NULL row is what keeps a provider sync, which only ever fills in what it has not seen
 before, from re-liking something the user removed or from overriding a dislike. Only a state
-that changed at its source, such as the rating in a file, replaces what the user has.
+that changed at its source, such as the rating in a file or a like on a track new in the library
+of a service whose library tracks are its likes, replaces what the user has.
 
 This store owns every statement on that table; reading a user's own state into the media
 items themselves happens in the listing queries of the media controllers.
@@ -18,6 +19,7 @@ import builtins
 import time
 from typing import TYPE_CHECKING
 
+from music_assistant_models.auth import UserRole
 from music_assistant_models.enums import MediaType
 from music_assistant_models.media_items import MediaItem
 
@@ -110,7 +112,7 @@ class FavoritesStore:
         :param item_id: Library (database) id of the item.
         :param favorite: True for a like, False for a dislike.
         """
-        if not (user_ids := await self._user_ids_of_source(provider_instance_id)):
+        if not (user_ids := await self.user_ids_of_source(provider_instance_id)):
             return
         timestamp = int(time.time())
         rows = ", ".join(
@@ -147,7 +149,7 @@ class FavoritesStore:
         :param item_id: Library (database) id of the item.
         :param favorite: True for a like, False for a dislike, None to clear the state.
         """
-        user_ids = await self._user_ids_of_source(provider_instance_id)
+        user_ids = await self.user_ids_of_source(provider_instance_id)
         if favorite is None:
             # a user without a state has nothing to clear, and a cleared state would keep
             # another source from filling one in
@@ -342,12 +344,23 @@ class FavoritesStore:
             )
         await self.release_user(PENDING_USER_ID)
 
-    async def _user_ids_of_source(self, provider_instance_id: str) -> list[str]:
-        """Return the users that get the states a source reports: its owner, else all it serves."""
+    async def user_ids_of_source(
+        self, provider_instance_id: str, people_only: bool = False
+    ) -> list[str]:
+        """
+        Return the users whose likes and dislikes a music source holds.
+
+        That is the owner of the source, or every user it serves when it has no owner.
+
+        :param provider_instance_id: The music source.
+        :param people_only: Leave out service users, such as the Home Assistant system user.
+        """
         access = source_access(self.mass, provider_instance_id)
         if access and access.owner:
             return [access.owner]
         users = await self._recent_users()
+        if people_only:
+            users = [user for user in users if user.role != UserRole.SERVICE]
         return [user.user_id for user in users if _holds_favorites_for(access, user)]
 
     async def _recent_users(self) -> list[User]:

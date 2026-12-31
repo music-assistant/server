@@ -1431,6 +1431,39 @@ async def test_resolve_image_rejects_paths_outside_the_image_endpoints(path: str
         get.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("picture", "expected"),
+    [
+        ("/api/image/serve/0a1b2c/512x512", "/api/image/serve/0a1b2c/512x512"),
+        ("/local/alice.jpg", "/local/alice.jpg"),
+        ("https://example.com/alice.jpg", None),
+        ("/api/states", None),
+        (None, None),
+    ],
+)
+async def test_user_details_hold_the_picture_path_on_home_assistant(
+    picture: str | None, expected: str | None
+) -> None:
+    """
+    The picture of a user is its path on the connected Home Assistant, never another address.
+
+    :param picture: The picture of the person entity.
+    :param expected: The picture path that is returned.
+    """
+    answers: dict[str, Any] = {
+        "config/auth/list": [{"id": "ha_alice", "username": "alice", "name": "Alice"}],
+        "network/url": {"external": "https://ha.example.com", "internal": "http://ha.local:8123"},
+        "person/list": {
+            "storage": [{"user_id": "ha_alice", "name": "Alice", "picture": picture}],
+            "config": [],
+        },
+    }
+    async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):
+        hass.send_command = AsyncMock(side_effect=answers.get)
+
+        assert await provider.get_user_details("ha_alice") == ("alice", "Alice", expected)
+
+
 async def test_registry_update_refreshes_the_engines() -> None:
     """Pick up a feature entity that Home Assistant adds after startup."""
     async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):
@@ -2279,6 +2312,24 @@ async def test_control_role_change_is_applied() -> None:
         control = (provider._player_controls or {})["media_player.kitchen"]
         assert control.supports_volume is True
         assert control.supports_power is False
+
+
+async def test_control_volume_is_rounded_to_percent() -> None:
+    """A volume that Home Assistant reports just below a whole percent keeps that percent."""
+    state = _state("media_player.kitchen", "Kitchen")
+    state["attributes"]["volume_level"] = 0.29
+    async with _start_provider([state], **{CONF_VOLUME_CONTROLS: ["media_player.kitchen"]}) as (
+        provider,
+        hass,
+    ):
+        await provider.loaded_in_mass()
+        control = (provider._player_controls or {})["media_player.kitchen"]
+        assert control.volume_level == 29
+
+        hass.push_states(
+            {"c": {"media_player.kitchen": {"+": {"a": {"volume_level": 0.03999999910593033}}}}}
+        )
+        assert control.volume_level == 4
 
 
 async def test_control_takes_over_the_name_home_assistant_reports() -> None:

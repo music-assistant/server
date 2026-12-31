@@ -101,8 +101,11 @@ as `BackendEvent`s through a single async callback and answers `get_stream_sourc
 | Volume | Two modes: pin at 100% (default) or sync with compensation | `external_volume`: MA owns volume |
 | Risk profile | Binary downloaded from Spotify's CDN, 90-day build expiry | Phased out by Spotify, which can refuse it at any time |
 
-The setup flow defaults new setups to Soloist and presents both engines as expanded
-choices. Existing pre-backend-split configs migrate to go-librespot. Loudness normalization,
+The setup flow defaults new setups to Soloist. Its first step asks for the Soloist
+download consent and presents both engines as expanded choices, as an advanced setting for
+a new setup and a setup on Soloist: go-librespot is only offered openly to a setup that is
+on it or to a system Soloist cannot run on. Existing
+pre-backend-split configs migrate to go-librespot. Loudness normalization,
 crossfade and streaming quality are provider settings, applied by the engines themselves
 (see the per-engine READMEs for the mechanics). Streaming quality is a ceiling, not a
 guarantee: Spotify still downshifts on a slow connection and falls back when a track or the

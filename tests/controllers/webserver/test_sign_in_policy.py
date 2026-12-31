@@ -30,6 +30,7 @@ from music_assistant_models.errors import (
 )
 from music_assistant_models.provider import ProviderManifest
 
+from music_assistant.constants import CONF_PROVIDERS
 from music_assistant.controllers.webserver.auth import AuthenticationManager
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.controllers.webserver.helpers.auth_providers import AuthFailure
@@ -138,31 +139,52 @@ def _load_provider(
     auth: AuthenticationManager, instance_id: str = OIDC, name: str = "Company login"
 ) -> FakeAuthProvider:
     """
-    Load an auth provider on the server and return it.
+    Set up and load an auth provider on the server and return it.
 
     :param auth: The authentication manager.
     :param instance_id: The instance id of the provider.
     :param name: The label of its sign-in button.
     """
+    manifest, conf = _set_up_provider(auth, instance_id, name)
+    provider = FakeAuthProvider(auth.mass, manifest, conf)
+    provider.available = True
+    auth.mass._providers[instance_id] = provider
+    return provider
+
+
+def _set_up_provider(
+    auth: AuthenticationManager,
+    instance_id: str,
+    name: str,
+    provider_type: ProviderType = ProviderType.AUTH,
+) -> tuple[ProviderManifest, ProviderConfig]:
+    """
+    Store the config of an enabled provider and make its manifest known, without loading it.
+
+    :param auth: The authentication manager.
+    :param instance_id: The instance id of the provider.
+    :param name: The name of the provider.
+    :param provider_type: The type of the provider.
+    """
     domain = instance_id.split("--", maxsplit=1)[0]
     manifest = ProviderManifest.from_dict(
         {
-            "type": "auth",
+            "type": provider_type.value,
             "domain": domain,
             "name": name,
             "description": "Signs nobody in",
             "codeowners": [],
             "icon": "mdi-key",
             "multi_instance": True,
+            "depends_on": "hass" if domain == "hass_auth" else None,
         }
     )
     conf = ProviderConfig(
-        values={}, type=ProviderType.AUTH, domain=domain, instance_id=instance_id, enabled=True
+        values={}, type=provider_type, domain=domain, instance_id=instance_id, name=name
     )
-    provider = FakeAuthProvider(auth.mass, manifest, conf)
-    provider.available = True
-    auth.mass._providers[instance_id] = provider
-    return provider
+    auth.mass._provider_manifests[domain] = manifest
+    auth.mass.config.set(f"{CONF_PROVIDERS}/{instance_id}", conf.to_raw())
+    return manifest, conf
 
 
 def _load_home_assistant(auth: AuthenticationManager) -> FakeAuthProvider:
@@ -171,6 +193,7 @@ def _load_home_assistant(auth: AuthenticationManager) -> FakeAuthProvider:
 
     :param auth: The authentication manager.
     """
+    _set_up_provider(auth, "hass", "Home Assistant", ProviderType.PLUGIN)
     provider = _load_provider(auth, "hass_auth", "Home Assistant")
     provider.method_id = provider.method_type = AuthProviderType.HOME_ASSISTANT.value
     return provider
@@ -220,6 +243,17 @@ async def _unlink_all(auth: AuthenticationManager, user: User) -> None:
     """
     for identity in await auth.identities.get_linked_identities(user.user_id):
         await auth.identities.unlink_identity(user.user_id, identity.identity_id, keep_last=False)
+
+
+def _set_enabled(auth: AuthenticationManager, instance_id: str, enabled: bool) -> None:
+    """
+    Store whether a provider is enabled.
+
+    :param auth: The authentication manager.
+    :param instance_id: The instance id of the provider.
+    :param enabled: The new value.
+    """
+    auth.mass.config.set(f"{CONF_PROVIDERS}/{instance_id}/enabled", enabled)
 
 
 async def _login(auth: AuthenticationManager, username: str, password: str = PASSWORD) -> str:
@@ -550,11 +584,11 @@ async def test_a_password_that_works_for_a_while_is_no_way_in_when_unlinking(
     auth_manager: AuthenticationManager,
 ) -> None:
     """Users keep their last identity while passwords only work because the rule does not hold."""
-    provider = _load_provider(auth_manager)
-    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    _load_provider(auth_manager)
+    admin = await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
     person = await _create_user(auth_manager, "person", provider_id=OIDC)
     await auth_manager.update_policy(False, None)
-    provider.usable = False
+    await _unlink_all(auth_manager, admin)
     assert await _login(auth_manager, "person") == "ok"
 
     set_current_user(person)
@@ -614,6 +648,125 @@ async def test_passwords_work_again_while_no_administrator_can_sign_in_elsewhere
 
     assert await _login(auth_manager, "person") == "ok"
     assert caplog.text.count(WARNING) == 2
+
+
+async def test_an_unavailable_provider_keeps_passwords_off(
+    auth_manager: AuthenticationManager, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only administrators use a password while the identity provider can not be reached."""
+    provider = _load_provider(auth_manager)
+    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    await _create_user(auth_manager, "person")
+    await auth_manager.update_policy(False, None)
+
+    provider.usable = False
+
+    assert await _login(auth_manager, "person") == "password_login_disabled"
+    assert await _login(auth_manager, "admin") == "ok"
+    assert not (await auth_manager.get_sign_in_options()).password_enabled
+    assert await auth_manager.get_policy() == AuthPolicy(
+        password_login_enabled=False, can_disable_password_login=True
+    )
+    assert WARNING not in caplog.text
+
+
+async def test_passwords_stay_off_until_the_provider_has_loaded(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A provider that is set up counts from the start of the server."""
+    _load_provider(auth_manager)
+    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    await _create_user(auth_manager, "person")
+    await auth_manager.update_policy(False, None)
+
+    await auth_manager.close()
+    del auth_manager.mass._providers[OIDC]
+    auth_manager.policy = SignInPolicyManager(auth_manager)
+    await auth_manager.setup()
+
+    assert await _login(auth_manager, "person") == "password_login_disabled"
+    assert await _login(auth_manager, "admin") == "ok"
+    assert not (await auth_manager.get_sign_in_options()).password_enabled
+
+
+@pytest.mark.parametrize("removed", [True, False], ids=["removed", "disabled"])
+async def test_passwords_work_again_without_the_provider(
+    auth_manager: AuthenticationManager, caplog: pytest.LogCaptureFixture, removed: bool
+) -> None:
+    """A provider that was removed or disabled is no way in, whatever else is set up."""
+    _load_provider(auth_manager)
+    _load_provider(auth_manager, "oidc--other")
+    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    await _create_user(auth_manager, "person", provider_id="oidc--other")
+    await auth_manager.update_policy(False, None)
+
+    if removed:
+        auth_manager.mass.config.remove(f"{CONF_PROVIDERS}/{OIDC}")
+    else:
+        _set_enabled(auth_manager, OIDC, False)
+    del auth_manager.mass._providers[OIDC]
+
+    assert await _login(auth_manager, "person") == "ok"
+    assert await _login(auth_manager, "admin") == "ok"
+    assert (await auth_manager.get_sign_in_options()).password_enabled
+    assert await auth_manager.get_policy() == AuthPolicy(
+        password_login_enabled=False, cannot_disable_reason=NO_ADMIN_IDENTITY
+    )
+    assert caplog.text.count(WARNING) == 1
+
+
+async def test_a_home_assistant_account_keeps_passwords_off_while_hass_is_set_up(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The Home Assistant sign-in is set up while it and the hass provider are both enabled."""
+    _load_home_assistant(auth_manager)
+    admin = await _create_user(auth_manager, "admin", UserRole.ADMIN)
+    await auth_manager.link_user_to_provider(admin, AuthProviderType.HOME_ASSISTANT, "ha-admin")
+    await _create_user(auth_manager, "person")
+    await auth_manager.update_policy(False, None)
+
+    # it unloads along with hass
+    del auth_manager.mass._providers["hass_auth"]
+    assert not (await auth_manager.get_sign_in_options()).password_enabled
+
+    for instance_id in ("hass", "hass_auth"):
+        _set_enabled(auth_manager, instance_id, False)
+        assert (await auth_manager.get_sign_in_options()).password_enabled, instance_id
+        _set_enabled(auth_manager, instance_id, True)
+        assert not (await auth_manager.get_sign_in_options()).password_enabled, instance_id
+
+    auth_manager.mass.config.remove(f"{CONF_PROVIDERS}/hass")
+    assert await _login(auth_manager, "person") == "ok"
+
+
+async def test_passwords_are_not_switched_off_while_the_provider_is_unavailable(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """To switch passwords off, an administrator has to be able to sign in elsewhere right now."""
+    provider = _load_provider(auth_manager)
+    await _create_user(auth_manager, "admin", UserRole.ADMIN, OIDC)
+    provider.usable = False
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_policy(False, None)
+
+    assert excinfo.value.translation_key == NO_ADMIN_IDENTITY
+    assert (await auth_manager.get_policy()).password_login_enabled
+
+
+async def test_a_disabled_administrator_does_not_keep_passwords_off(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The administrator whose identity keeps passwords off has to be enabled."""
+    _load_provider(auth_manager)
+    set_current_user(await _create_user(auth_manager, "admin", UserRole.ADMIN))
+    linked = await _create_user(auth_manager, "linked", UserRole.ADMIN, OIDC)
+    await auth_manager.update_policy(False, None)
+    assert not (await auth_manager.get_sign_in_options()).password_enabled
+
+    await auth_manager.disable_user(linked.user_id)
+
+    assert (await auth_manager.get_sign_in_options()).password_enabled
 
 
 async def test_the_other_setting_can_change_while_passwords_work_again(

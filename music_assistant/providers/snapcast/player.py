@@ -525,9 +525,11 @@ class SnapCastPlayer(PlayerProtocol):
                 )
                 is not None
             ):
-                await self.mass.player_queues.play_index(
-                    resume_queue.queue_id, resume_item.queue_item_id, resume_pos
-                )
+                # resumed by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        resume_queue.queue_id, resume_item.queue_item_id, resume_pos
+                    )
             else:
                 await self._restore_snap_stream(player_group, prev_snap_stream_id)
         finally:

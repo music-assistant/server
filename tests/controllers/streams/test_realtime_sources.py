@@ -182,6 +182,7 @@ def _stream_details_provider(streamdetails: StreamDetails) -> StreamsAudio:
     mass.providers = []
     mass.player_queues.queue_data_or_none.return_value = None
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     return StreamsAudio(mass)
 
 

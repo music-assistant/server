@@ -533,6 +533,7 @@ async def test_flow_keeps_the_prefetch_clear_of_the_end_after_a_seek(
     assert opened.count("item-2") == 1
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_flow_starts_the_transition_without_waiting_for_the_next_incoming_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -600,10 +601,11 @@ async def _collecting_prefetcher(
     prefetcher._task = asyncio.create_task(prefetcher._collect(stream, prefetcher._chunks))
     async with asyncio.timeout(1):
         while not prefetcher._chunks:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     return prefetcher, queue_item
 
 
+@pytest.mark.usefixtures("virtual_clock")
 async def test_prefetch_handover_does_not_wait_for_a_stalled_source() -> None:
     """A source that stopped delivering must not hold the handover open."""
     source_resumed = asyncio.Event()
@@ -631,6 +633,7 @@ async def test_prefetch_handover_does_not_wait_for_a_stalled_source() -> None:
     assert [chunk async for chunk in handed_over] == []
 
 
+@pytest.mark.usefixtures("virtual_clock")
 @pytest.mark.parametrize("release", ["prefetch_closed", "stream_closed", "reader_cancelled"])
 async def test_a_read_in_flight_is_released_with_the_stream(release: str) -> None:
     """The incoming source is released while a read of it is still in flight."""

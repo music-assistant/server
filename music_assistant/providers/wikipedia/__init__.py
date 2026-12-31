@@ -43,6 +43,9 @@ if TYPE_CHECKING:
 SUPPORTED_FEATURES: set[ProviderFeature] = {ProviderFeature.ARTIST_METADATA}
 
 WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
+WIKIPEDIA_API_URL = "https://{edition}.wikipedia.org/w/api.php"
+# Music Assistant's language codes whose Wikipedia edition goes by another code
+WIKIPEDIA_EDITIONS = {"nb": "no"}
 
 
 async def setup(
@@ -84,6 +87,8 @@ class WikipediaMetadataProvider(MetadataProvider):
         languages: list[str] = [preferred_lang]
         if preferred_lang != "en":
             languages.append("en")
+        # MusicBrainz and Wikidata name an article by the code of its Wikipedia edition
+        editions = {lang: WIKIPEDIA_EDITIONS.get(lang, lang) for lang in languages}
 
         relations = await self._musicbrainz_relations(artist.mbid)
         if not relations:
@@ -93,15 +98,15 @@ class WikipediaMetadataProvider(MetadataProvider):
 
         # only query Wikidata for languages MusicBrainz didn't already provide, saving a
         # request whenever the MusicBrainz relations already cover the wanted languages
-        missing = [lang for lang in languages if lang not in titles_by_lang]
+        missing = [edition for edition in editions.values() if edition not in titles_by_lang]
         if missing and (qid := _wikidata_qid(relations)):
             sitelinks = await self._wikidata_sitelinks(qid, tuple(sorted(missing)))
             for lang, sitelink_title in sitelinks.items():
                 titles_by_lang.setdefault(lang, sitelink_title)
 
-        for lang in languages:
-            if title := titles_by_lang.get(lang):
-                if extract := await self._fetch_bio(lang, title):
+        for lang, edition in editions.items():
+            if title := titles_by_lang.get(edition):
+                if extract := await self._fetch_bio(edition, title):
                     self.logger.debug("Found bio for %s on Wikipedia in %s", artist.name, lang)
                     return MediaItemMetadata(description=extract, description_language=lang)
         return None
@@ -117,13 +122,13 @@ class WikipediaMetadataProvider(MetadataProvider):
             return None
         return details.relations
 
-    @use_cache(86400 * 90, persistent=True)
+    @use_cache(86400 * 90, persistent=True, allow_bypass=True)
     async def _wikidata_sitelinks(self, qid: str, languages: tuple[str, ...]) -> dict[str, str]:
         """
-        Return Wikipedia article titles for a Wikidata entity keyed by language.
+        Return Wikipedia article titles for a Wikidata entity keyed by edition.
 
         :param qid: Wikidata entity id (e.g. ``"Q12345"``).
-        :param languages: ISO 639-1 codes to request sitelinks for.
+        :param languages: Wikipedia editions (``"en"``, ``"no"``, ...) to request sitelinks for.
         """
         sitefilter = "|".join(f"{lang}wiki" for lang in languages)
         data = await self._get_json(
@@ -149,7 +154,7 @@ class WikipediaMetadataProvider(MetadataProvider):
                 result[lang] = title
         return result
 
-    @use_cache(86400 * 90, persistent=True)
+    @use_cache(86400 * 90, persistent=True, allow_bypass=True)
     async def _fetch_bio(self, lang: str, title: str) -> str | None:
         """
         Return the plain-text lead section of a Wikipedia article.
@@ -158,7 +163,7 @@ class WikipediaMetadataProvider(MetadataProvider):
         :param title: Article title as it appears in the URL.
         """
         data = await self._get_json(
-            f"https://{lang}.wikipedia.org/w/api.php",
+            WIKIPEDIA_API_URL.format(edition=lang),
             params={
                 "action": "query",
                 "prop": "extracts",

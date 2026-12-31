@@ -42,6 +42,7 @@ from music_assistant.providers.tidal.constants import AUTH_URL as TIDAL_AUTH_URL
 from music_assistant.providers.tidal.constants import OPEN_API_URL as TIDAL_OPEN_API_URL
 from music_assistant.providers.tidal.constants import WEB_BASE_URL as TIDAL_WEB_URL
 from music_assistant.providers.tunein import API_URL as TUNEIN_API_URL
+from music_assistant.providers.wikipedia import WIKIDATA_API_URL, WIKIPEDIA_API_URL
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -109,6 +110,33 @@ TUNEIN_BOT_COOKIE = (
 )
 # a Tidal playlist, which MA reads from the unofficial API
 TIDAL_PLAYLIST = "abd35446-6a67-4f2b-9f92-0636742c63cb"
+# the lookups of the Wikipedia provider: the lead of an article and the titles of an entity
+WIKIPEDIA_LOOKUP = {
+    "action": "query",
+    "prop": "extracts",
+    "exintro": "true",
+    "explaintext": "true",
+    "redirects": "1",
+    "titles": "Nirvana (band)",
+    "format": "json",
+}
+WIKIDATA_LOOKUP = {
+    "action": "wbgetentities",
+    "ids": "Q11649",
+    "props": "sitelinks",
+    "sitefilter": "enwiki|nowiki",
+    "format": "json",
+}
+# the cookies Wikimedia sets on an answer of en.wikipedia.org, with shortened values and
+# relative lifetimes, so that no cookie is ever expired when the test runs
+WIKIPEDIA_COOKIES = [
+    "WMF-Last-Access=30-Dec-2026;Path=/;HttpOnly;secure;Max-Age=2764800",
+    "WMF-Last-Access-Global=30-Dec-2026;Path=/;Domain=.wikipedia.org;HttpOnly;secure;"
+    "Max-Age=2764800",
+    "GeoIP=XX:YY:Town:0.00:0.00:v4; Path=/; secure; Domain=.wikipedia.org",
+    "NetworkProbeLimit=0.001;Path=/;Secure;SameSite=None;Max-Age=3600",
+    "WMF-Uniq=a1;Domain=.wikipedia.org;Path=/;HttpOnly;secure;SameSite=None;Max-Age=31536000",
+]
 
 
 class _Matched(Exception):
@@ -708,6 +736,76 @@ async def test_tidal_login_stays_direct(endpoint: str) -> None:
     """The device login and the token refresh at Tidal's auth host stay direct."""
     url = f"{TIDAL_AUTH_URL}/{endpoint}"
     assert await _route_of(url, hdrs.METH_POST, data={"client_id": "app"}) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "params", "key"),
+    [
+        (WIKIPEDIA_API_URL.format(edition="en"), WIKIPEDIA_LOOKUP, "wikipedia"),
+        (WIKIPEDIA_API_URL.format(edition="no"), WIKIPEDIA_LOOKUP, "wikipedia"),
+        (WIKIDATA_API_URL, WIKIDATA_LOOKUP, "wikidata"),
+    ],
+)
+async def test_wikimedia_lookup_is_routed(url: str, params: dict[str, str], key: str) -> None:
+    """The lead of an article and the titles of an entity go through the proxy."""
+    route = await _route_of(url, params=params)
+    assert route is not None
+    assert route.key == key
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://en.wikipedia.org/wiki/Nirvana_(band)",
+        "https://en.wikipedia.org/w/index.php",
+        "https://wikipedia.org/w/api.php",
+        "https://www.wikidata.org/wiki/Q11649",
+    ],
+)
+async def test_wikimedia_request_beyond_the_api_stays_direct(url: str) -> None:
+    """Only the API of an edition and of Wikidata goes through the proxy."""
+    assert await _route_of(url, params=WIKIPEDIA_LOOKUP) is None
+
+
+async def test_wikipedia_lookup_with_the_cookies_of_an_earlier_answer_is_routed() -> None:
+    """A lookup is routed with the cookies an earlier answer of Wikipedia left in the jar."""
+    cookies: list[str] = []
+
+    async def raise_matched(req: ClientRequest, _handler: ClientHandlerType) -> ClientResponse:
+        cookies.extend(req.headers.getall(hdrs.COOKIE, ()))
+        raise _Matched(match_route(ROUTES, req))
+
+    url = WIKIPEDIA_API_URL.format(edition="en")
+    async with aiohttp.ClientSession(middlewares=(raise_matched,)) as session:
+        session.cookie_jar.update_cookies_from_headers(WIKIPEDIA_COOKIES, URL(url))
+        with pytest.raises(_Matched) as matched:
+            await session.get(url, params=WIKIPEDIA_LOOKUP)
+    sent = {pair.partition("=")[0] for value in cookies for pair in value.split("; ")}
+    assert sent == {
+        "GeoIP",
+        "NetworkProbeLimit",
+        "WMF-Last-Access",
+        "WMF-Last-Access-Global",
+        "WMF-Uniq",
+    }
+    assert matched.value.route is not None
+    assert matched.value.route.key == "wikipedia"
+
+
+async def test_wikipedia_lookup_with_a_login_cookie_stays_direct() -> None:
+    """A Wikimedia login among the cookies keeps a lookup direct."""
+    url = WIKIPEDIA_API_URL.format(edition="en")
+    cookie = {hdrs.COOKIE: "WMF-Uniq=a1; centralauth_Session=s1"}
+    assert await _route_of(url, params=WIKIPEDIA_LOOKUP, headers=cookie) is None
+
+
+def test_url_puts_the_subdomain_in_the_path() -> None:
+    """A route with a host per language names the language as the first segment of the path."""
+    route = next(route for route in ROUTES if route.key == "wikipedia")
+    url = URL("https://no.wikipedia.org/w/api.php?titles=A%26B&format=json", encoded=True)
+    assert str(proxied_url("https://proxy.test", route, url)) == (
+        "https://proxy.test/v1/wikipedia/no/w/api.php?titles=A%26B&format=json"
+    )
 
 
 def test_url_keeps_path_and_query_byte_for_byte() -> None:

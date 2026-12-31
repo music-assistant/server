@@ -1114,10 +1114,12 @@ class WiimPlayer(PlayerProtocol):
                 queue = self.mass.player_queues.get(watch.queue_id)
                 if queue is None or queue.current_item is None:
                     return
-                # a seek would go to the device, which is reloading the file from its start
-                await self.mass.player_queues.play_index(
-                    watch.queue_id, queue.current_item.queue_item_id, seek_position=position
-                )
+                # a seek would go to the device, which is reloading the file from its start;
+                # restarted by the server itself, so it takes no other player's stream
+                with self.mass.players.without_member_power_on():
+                    await self.mass.player_queues.play_index(
+                        watch.queue_id, queue.current_item.queue_item_id, seek_position=position
+                    )
         except MusicAssistantError as err:
             self.logger.warning(
                 "Failed to resume %s after the stream restart: %s", self._attr_name, err
