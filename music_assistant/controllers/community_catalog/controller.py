@@ -147,7 +147,7 @@ class CommunityCatalogController(CoreController):
             ConfigEntry(
                 key=CONF_AUTO_UPDATE,
                 type=ConfigEntryType.BOOLEAN,
-                default_value=False,
+                default_value=True,
                 required=False,
                 hidden=True,
                 depends_on=CONF_ENABLED,
