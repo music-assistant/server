@@ -347,7 +347,8 @@ class GenreController(MediaControllerBase[Genre]):
         :param hide_empty: Only applies when media_type is not set.
             True: only return genres that have at least one media mapping.
             False: return all genres including unmapped ones.
-            None (default): only return default genres (those with a translation_key).
+            None (default): return only default genres (those with a translation_key), or
+            mapped genres when ``use_genre_tags_as_is`` is enabled (as no defaults exist).
         :param media_type: When set, return all genres (including non-defaults) that have
             at least one mapping for this media type. Takes precedence over hide_empty.
         :param content_type: When set, restrict to genres of one taxonomy: "music" (the
@@ -402,6 +403,43 @@ class GenreController(MediaControllerBase[Genre]):
                 summary=summary,
                 random_seed=random_seed,
             )
+        return items
+
+    async def search(
+        self,
+        search_query: str,
+        provider_instance_id_or_domain: str,
+        limit: int = 25,
+    ) -> list[Genre]:
+        """
+        Search genres in the library or on a provider.
+
+        Library search includes default genres as well as non-default genres that have
+        at least one media mapping, in both curated and as-tagged modes.
+
+        :param search_query: Query string to match against genre names and aliases.
+        :param provider_instance_id_or_domain: Provider instance/domain, or "library".
+        :param limit: Maximum number of genres to return.
+        """
+        if provider_instance_id_or_domain != "library":
+            return await super().search(search_query, provider_instance_id_or_domain, limit=limit)
+        cleaned = search_query.replace("/", " ").replace("'", "")
+        extra_params: dict[str, Any] = {}
+        extra_parts = self._searchable_item_conditions(extra_params)
+        if cleaned:
+            extra_params["search_raw"] = f"%{cleaned.strip().lower()}%"
+        field, direction = self.resolve_sort(None, None, None)
+        items = await self.get_library_items_by_query(
+            search=cleaned,
+            limit=limit,
+            sort_field=field,
+            sort_direction=direction,
+            extra_query_params=extra_params,
+            extra_query_parts=extra_parts,
+            summary=False,
+        )
+        if cleaned and not items:
+            return await self._localized_search_fallback(cleaned, limit=limit, summary=False)
         return items
 
     async def tracks(
@@ -1473,7 +1511,15 @@ class GenreController(MediaControllerBase[Genre]):
             )
             query_params["filter_media_type"] = media_type.value
         elif hide_empty is None:
-            query_parts.append(f"{self.db_table}.translation_key IS NOT NULL")
+            if self.mass.music.use_genre_tags_as_is:
+                # As-tagged mode has no default catalog (translation_key is always NULL),
+                # so show mapped genres instead of returning an empty listing.
+                gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+                query_parts.append(
+                    f"EXISTS(SELECT 1 FROM {gm} gm WHERE gm.genre_id = {self.db_table}.item_id)"
+                )
+            else:
+                query_parts.append(f"{self.db_table}.translation_key IS NOT NULL")
         elif hide_empty:
             gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
             query_parts.append(
@@ -1584,8 +1630,14 @@ class GenreController(MediaControllerBase[Genre]):
 
     def _searchable_item_conditions(self, query_params: dict[str, Any]) -> list[str]:
         """Return the SQL conditions an item must meet to be found by a library search."""
-        # genres have no provider mappings to filter on
-        return self._listing_query_parts(query_params)
+        # Include default genres as well as non-default genres with mapped media so global
+        # search finds tag-created and promoted genres in both curated and as-tagged modes.
+        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
+        return [
+            f"{self.db_table}.is_excluded = 0",
+            f"({self.db_table}.translation_key IS NOT NULL "
+            f"OR EXISTS(SELECT 1 FROM {gm} gm WHERE gm.genre_id = {self.db_table}.item_id))",
+        ]
 
     def _search_filter_clause(self, search: str, query_params: dict[str, Any]) -> str:
         """Return search filter that also matches genre aliases."""

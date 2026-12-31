@@ -374,24 +374,44 @@ class TestGenreCRUD:
         assert "HideEmptyFalseGenre" in names
 
     async def test_library_items_hide_empty_none_returns_default_genres(
-        self, genre_ctrl: GenreController
+        self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
         """
-        hide_empty=None (default) returns only default genres (translation_key IS NOT NULL).
+        hide_empty=None (default) returns only default genres in curated mode.
 
-        Default genres are seeded via restore_default_genres (translation_key IS NOT NULL).
-        Non-default genres created via _find_genres_for_alias mirror the library scan path
-        and store translation_key=NULL in the DB.
+        Even when a non-default genre has mapped media, hide_empty=None keeps the
+        default-only filter contract used by the UI's "Show only default genres" option.
         """
         await genre_ctrl.restore_default_genres()
         scanned_name = "ScannedNonDefaultGenreXyz"
-        await genre_ctrl._find_genres_for_alias(scanned_name, None)
+        mapped_ids = await genre_ctrl._find_genres_for_alias(scanned_name, None)
+        track = await _add_test_track(mass, "DefaultFilterTrack")
+        await genre_ctrl.add_media_mapping(mapped_ids[0], MediaType.TRACK, track.item_id)
 
         default_genre_name = DEFAULT_GENRE_MAPPING[0]["genre"]
         items = await genre_ctrl.library_items(hide_empty=None)
         names = {g.name for g in items}
         assert default_genre_name in names
         assert scanned_name not in names
+
+    async def test_search_finds_mapped_non_default_genres_and_skips_unmapped(
+        self, mass: MusicAssistant, genre_ctrl: GenreController
+    ) -> None:
+        """Both literal and tolerant library search find mapped non-default genres."""
+        mapped_name = "SearchableCustomTagXyz"
+        unmapped_name = "UnmappedCustomTagXyz"
+        mapped_ids = await genre_ctrl._find_genres_for_alias(mapped_name, None)
+        await genre_ctrl._find_genres_for_alias(unmapped_name, None)
+        track = await _add_test_track(mass, "SearchableCustom Track")
+        await genre_ctrl.add_media_mapping(mapped_ids[0], MediaType.TRACK, track.item_id)
+
+        literal_found = await genre_ctrl.search("SearchableCustomTag", "library")
+        assert [g.name for g in literal_found] == [mapped_name]
+        assert await genre_ctrl.search("UnmappedCustomTag", "library") == []
+
+        tolerant_found = await genre_ctrl.search_library_tolerant("SearchableCustomTegXyz")
+        assert [g.name for g in tolerant_found] == [mapped_name]
+        assert await genre_ctrl.search_library_tolerant("UnmappedCustomTegXyz") == []
 
     async def test_library_items_default_is_hide_empty_none(
         self, genre_ctrl: GenreController
