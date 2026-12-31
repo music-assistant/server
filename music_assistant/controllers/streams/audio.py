@@ -4691,7 +4691,7 @@ class StreamsAudio:
                 item_gain = self.item_gains.get_or_create(
                     streamdetails, start.gain, start.album_estimate
                 )
-            # an album keeps one gain for all of its tracks, so theirs is never corrected
+            # an album keeps one estimate for all of its tracks, so their gain is never corrected
             if not streamdetails.prefer_album_loudness and GainStage.supports(
                 audio_buffer.pcm_format
             ):
