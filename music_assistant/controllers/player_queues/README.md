@@ -941,9 +941,10 @@ The scrobbler plugins also receive the reports that do not count as a play, so a
 announced as now playing on its start rather than at the completion threshold, and its playback
 ending is reported before that threshold. A track whose stream failed is never announced as
 playing, but the end of its playback is still reported: a display already showing it is told it
-stopped rather than left on the failed track until something else plays. The controller also
-computes and applies resume positions for audiobooks and podcast episodes; a finished one starts
-over from the beginning.
+stopped rather than left on the failed track until something else plays. While an item is hidden
+(`set_shown_as`), the scrobbler plugins hear of it only once it no longer plays and counts as fully
+played. The controller also computes and applies resume positions for audiobooks and podcast
+episodes; a finished one starts over from the beginning.
 
 Data flow: playback-progress reports / idle transitions → should-count decision → record play count;
 resume-position lookups → seek/resume.

@@ -67,6 +67,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.util import get_changed_keys, percentage
 from music_assistant.models.music_provider import MusicProvider
@@ -1284,9 +1285,12 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # now-playing updates, and a transition out of playing needs one so displays can
         # clear it even before 5s elapsed. Keep fully-played reports on the existing
         # record_play path: short tracks can meet the completion threshold at position zero.
-        if record_play or (
+        report_is_due = record_play or (
             ((is_playing and not has_stream_error) or stopped_playing) and not fully_played
-        ):
+        )
+        # a scrobbler can show what plays, so it only hears of a hidden item once that ended
+        is_finished_play = fully_played and not is_playing
+        if report_is_due and (is_finished_play or not get_shown_as(item_to_report)):
             self._report_to_scrobblers(report)
         state = (
             queue.state

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
+import pytest
 from music_assistant_models.enums import (
     EventType,
     MediaType,
@@ -24,6 +25,7 @@ from music_assistant_models.enums import (
 from music_assistant_models.media_items import ProviderMapping, Track
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 
+from music_assistant.constants import ATTR_SHOWN_AS
 from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.playback_tracker import PlaybackTrackerMixin
 from music_assistant.models.plugin import PluginProvider
@@ -207,6 +209,7 @@ def _report_tracker(
         _apply_probed_duration=Mock(),
         _should_mark_played=Mock(return_value=True),
         _is_user_initiated_play=Mock(return_value=True),
+        _claim_album_credit=Mock(return_value=None),
         _report_to_scrobblers=Mock(),
         _report_to_streaming_provider=Mock(),
         logger=logger,
@@ -408,3 +411,34 @@ def test_resuming_from_a_pause_is_announced_as_playing() -> None:
 
     tracker._report_to_scrobblers.assert_called_once()
     assert tracker._report_to_scrobblers.call_args.args[0].is_playing
+
+
+@pytest.mark.parametrize(
+    ("new_playback_state", "elapsed", "record_play", "reaches_scrobblers"),
+    [
+        pytest.param(PlaybackState.PLAYING, 0, False, False, id="starts"),
+        pytest.param(PlaybackState.PLAYING, 60, True, False, id="periodic"),
+        pytest.param(PlaybackState.IDLE, 2, True, False, id="stops-early"),
+        pytest.param(PlaybackState.PLAYING, 195, True, False, id="fully-played-still-playing"),
+        pytest.param(PlaybackState.IDLE, 195, True, True, id="fully-played-ended"),
+    ],
+)
+def test_a_hidden_item_is_only_reported_once_it_ended_fully_played(
+    new_playback_state: PlaybackState,
+    elapsed: int,
+    record_play: bool,
+    reaches_scrobblers: bool,
+) -> None:
+    """The scrobblers hear of a hidden item only once it stopped playing and is fully played."""
+    item = _item()
+    item.extra_attributes[ATTR_SHOWN_AS] = "Music Quiz"
+    tracker = _report_tracker(item, halted_by_command=True)
+    queue = SimpleNamespace(queue_id=QUEUE_ID, display_name="Q", state=new_playback_state)
+    playing = _state(item, PlaybackState.PLAYING, elapsed=elapsed)
+    new_state = CompareState({**playing, "state": new_playback_state})
+
+    _run_report(tracker, queue, playing, new_state, record_play=record_play)
+
+    reports = [call.args[0] for call in tracker._report_to_scrobblers.call_args_list]
+    assert [report.fully_played for report in reports] == ([True] if reaches_scrobblers else [])
+    tracker._report_to_streaming_provider.assert_called_once()
