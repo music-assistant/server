@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from sqlite3 import IntegrityError, OperationalError
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlencode
 
 import jwt as pyjwt
 from music_assistant_models.auth import (
@@ -97,7 +98,7 @@ from music_assistant.controllers.webserver.identities import (
     can_have_identities,
     user_disabled_error,
 )
-from music_assistant.controllers.webserver.passkeys import PasskeyManager
+from music_assistant.controllers.webserver.passkeys import APP_SIGN_IN_PAGE_URL, PasskeyManager
 from music_assistant.controllers.webserver.sign_in_policy import SignInPolicyManager
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.database import DatabaseConnection
@@ -106,6 +107,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.jwt_auth import JWTHelper
 from music_assistant.helpers.provider_access import own_music_sources, with_derived_provider_filter
 from music_assistant.helpers.redirect_validation import (
+    NATIVE_APP_CALLBACK_URL,
     build_query_redirect_url,
     is_allowed_redirect_url,
 )
@@ -1313,7 +1315,9 @@ class AuthenticationManager:
         passkey_rp_id is the host name that passkeys work on over this connection, None when they
         do not. When a user has a passkey for it, the method "passkey" comes first. On a page of
         that host, start it with auth/passkey/login/options. Any other client starts it like a
-        redirect method, with auth/authorization_url, when it has requires_redirect true.
+        redirect method, with auth/authorization_url, when it has requires_redirect true. Over
+        Remote Access that is false, but the mobile app can start it there with redirect_target
+        "app".
         """
         return await self.policy.get_sign_in_options(self._get_calling_transport())
 
@@ -1364,9 +1368,10 @@ class AuthenticationManager:
         For OAuth providers (like Home Assistant), this returns the URL that
         the user should visit in their browser to authorize the application.
 
-        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for the page of this
-            server that signs in with a passkey: on a direct connection only, with purpose
-            "login" and redirect_target "server".
+        :param provider_id: The provider ID (e.g., "hass"), or "passkey" for a page that signs
+            in with a passkey, with purpose "login" only: the page of this server on a direct
+            connection, or that of the remote app with redirect_target "app", which only returns
+            to "musicassistant://auth/callback".
         :param return_url: URL to redirect to after OAuth completes, with the result in its
             query. With a code_challenge that is a one-time code (code) and the state of the
             sign-in (state), to complete it with auth/exchange within 5 minutes, or the
@@ -1426,8 +1431,12 @@ class AuthenticationManager:
                     "authorization_url": None,
                     "error": "redirect_target app requires Remote Access and a code_challenge",
                 }
-            provider = self.get_auth_provider(provider_id)
-            if not provider or not await provider.supports_remote_app():
+            if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+                supports_app = purpose == "login" and return_url == NATIVE_APP_CALLBACK_URL
+            else:
+                provider = self.get_auth_provider(provider_id)
+                supports_app = bool(provider and await provider.supports_remote_app())
+            if not supports_app:
                 return {
                     "authorization_url": None,
                     "error": "Provider does not support the remote app",
@@ -1492,8 +1501,12 @@ class AuthenticationManager:
         :raises RateLimited: If too many sign-ins are pending.
         """
         if provider_id == PASSKEY_SIGN_IN_METHOD_ID:
+            if link_user_id:
+                return None
+            if redirect_target == "app":
+                return self._start_app_passkey_sign_in(return_url, code_challenge)
             page_url = self.passkeys.get_sign_in_page_url(transport)
-            if not page_url or link_user_id or redirect_target != "server":
+            if not page_url:
                 return None
             pending = self.pending_logins.start(
                 provider_id,
@@ -1650,10 +1663,17 @@ class AuthenticationManager:
         Return the sign-in that the passkey page of the server is opened for.
 
         :param state: The state of the sign-in.
-        :return: The sign-in, None when it is unknown, expired or not one with a passkey.
+        :return: The sign-in, None when it is unknown, expired, not one with a passkey or one
+            that returns to the app.
         """
         pending = self.pending_logins.get(state)
-        return pending if pending and pending.provider_id == PASSKEY_SIGN_IN_METHOD_ID else None
+        if (
+            not pending
+            or pending.provider_id != PASSKEY_SIGN_IN_METHOD_ID
+            or pending.redirect_target != "server"
+        ):
+            return None
+        return pending
 
     async def finish_passkey_page_sign_in(
         self, state: str, challenge_id: str, credential: dict[str, Any]
@@ -3380,6 +3400,42 @@ class AuthenticationManager:
                 self.pending_logins.pop(pending.state)
         return auth_url
 
+    def _start_app_passkey_sign_in(
+        self, return_url: str | None, code_challenge: str | None
+    ) -> tuple[str, PendingLogin]:
+        """
+        Start a sign-in with a passkey that returns to the mobile app over Remote Access.
+
+        :param return_url: The (validated) URL the page of the remote app returns to.
+        :param code_challenge: The (validated) PKCE S256 code challenge of the app.
+        :return: The URL of the page, and the started sign-in.
+        :raises RateLimited: If too many sign-ins are pending or too many passkey prompts are open.
+        """
+        pending = self.pending_logins.start(
+            PASSKEY_SIGN_IN_METHOD_ID,
+            AuthTransport.REMOTE,
+            APP_SIGN_IN_PAGE_URL,
+            redirect_target="app",
+            return_url=return_url,
+            client_code_challenge=code_challenge,
+            idp_code_verifier="",
+        )
+        try:
+            started = self.passkeys.start_sign_in(AuthTransport.REMOTE)
+        except Exception:
+            self.pending_logins.pop(pending.state)
+            raise
+        pending.passkey_challenge_id = started["challenge_id"]
+        values = urlencode(
+            {
+                "state": pending.state,
+                "challenge": started["options"]["challenge"],
+                "remote_id": self.webserver.remote_access.remote_id,
+            }
+        )
+        # a browser keeps the fragment to itself, so the web host never receives the values
+        return f"{APP_SIGN_IN_PAGE_URL}#{values}", pending
+
     async def _has_non_system_users(self) -> bool:
         """Check if any non-system users exist."""
         user_rows = await self.database.get_rows("users", limit=10)
@@ -3992,6 +4048,10 @@ class AuthenticationManager:
                 raise AuthenticationFailed("This sign-in can not be completed with auth/exchange")
             if not verify_pkce(code_verifier, pending.client_code_challenge):
                 raise AuthenticationFailed("The code_verifier does not match the code_challenge")
+            if pending.passkey_challenge_id:
+                # the code is the answer of the passkey, which no auth provider has a part in
+                user = await self.passkeys.finish_app_sign_in(pending.passkey_challenge_id, code)
+                return user, pending.purpose
         elif verified := self.authorization_codes.redeem(code, state, code_verifier):
             pending = verified.pending
             if isinstance(verified.signed_in, str):

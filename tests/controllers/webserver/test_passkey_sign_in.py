@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
 import pytest
 from fido2.utils import websafe_decode, websafe_encode
@@ -14,13 +16,20 @@ from music_assistant_models.enums import EventType
 from music_assistant_models.errors import AuthenticationFailed, InvalidDataError, RateLimited
 
 from music_assistant.controllers.webserver import passkeys
+from music_assistant.controllers.webserver.helpers import login_flow
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_client_id,
     set_current_user,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import AuthFailure
-from music_assistant.controllers.webserver.helpers.login_flow import AuthTransport, ExternalIdentity
+from music_assistant.controllers.webserver.helpers.login_flow import (
+    MAX_PENDING_LOGINS,
+    PENDING_LOGIN_TTL,
+    AuthTransport,
+    ExternalIdentity,
+)
 from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.models.auth_provider import AuthProvider
 from tests.controllers.webserver.soft_authenticator import (
     GET_FLAGS,
@@ -46,6 +55,9 @@ REMOTE_ID = "ABCDEFGHIJKLMNOPQRSTUVWXY9"
 OIDC = "oidc--main"
 REFUSED = "passkey_sign_in_failed"
 PASSWORD = "password123"
+VERIFIER = "v" * 64
+APP_RETURN_URL = "musicassistant://auth/callback"
+APP_PAGE_URL = "https://app.music-assistant.io/auth/passkey/"
 PASSKEY_METHOD = SignInMethod(
     provider_id="passkey",
     provider_type="passkey",
@@ -100,6 +112,75 @@ def _remote_challenge(options: dict[str, Any], remote_id: str = REMOTE_ID) -> di
     """
     digest = hashlib.sha256(websafe_decode(options["challenge"]) + remote_id.encode()).digest()
     return {"challenge": websafe_encode(digest)}
+
+
+async def _start_app_sign_in(auth: AuthenticationManager, **args: Any) -> dict[str, Any]:
+    """
+    Start a sign-in with a passkey as the mobile app does over Remote Access.
+
+    :param auth: The authentication manager, with the sign-in commands on the API.
+    :param args: Arguments that replace those of the app, and the transport.
+    """
+    transport = args.pop("transport", AuthTransport.REMOTE)
+    user = args.pop("user", None)
+    answer = await _send(
+        auth,
+        user,
+        "auth/authorization_url",
+        transport,
+        **{
+            "provider_id": "passkey",
+            "return_url": APP_RETURN_URL,
+            "redirect_target": "app",
+            "code_challenge": pkce_challenge(VERIFIER),
+            "code_challenge_method": "S256",
+            **args,
+        },
+    )
+    result: dict[str, Any] = answer["result"]
+    return result
+
+
+def _app_code(
+    started: dict[str, Any], authenticator: SoftAuthenticator, remote_id: str | None = None
+) -> str:
+    """
+    Use a passkey on the page of the remote app and return the code the app gets from it.
+
+    :param started: The answer to the start of the sign-in.
+    :param authenticator: The passkey.
+    :param remote_id: The Remote ID to sign, that in the address of the page if omitted.
+    """
+    values = parse_qs(started["authorization_url"].partition("#")[2], strict_parsing=True)
+    options = {"challenge": values["challenge"][0], "rpId": APP_RP_ID}
+    answer = authenticator.get(
+        options,
+        APP_ORIGIN,
+        client_data=_remote_challenge(options, remote_id or values["remote_id"][0]),
+    )
+    response = answer["response"]
+    members = ("clientDataJSON", "authenticatorData", "signature", "userHandle")
+    return ".".join([answer["id"], *(response[member] for member in members)])
+
+
+async def _assert_exchange_refused(
+    auth: AuthenticationManager, state: str, code: str, translation_key: str = REFUSED
+) -> None:
+    """
+    Check that the app gets no token for a code.
+
+    :param auth: The authentication manager.
+    :param state: The state of the sign-in.
+    :param code: The code.
+    :param translation_key: The translation key of the reason.
+    """
+    # the refusals of one test do not make the next one wait
+    auth._auth_exchange_rate_limiter._failed_attempts.clear()
+    result = await auth.exchange_authorization_code(state, code, VERIFIER)
+    assert isinstance(result, AuthFailure)
+    assert result.translation_key == translation_key
+    assert auth.pending_logins.get(state) is None
+    assert await auth.database.get_rows("auth_tokens") == []
 
 
 async def _assert_refused(
@@ -167,6 +248,8 @@ def commands(auth_manager: AuthenticationManager) -> AuthenticationManager:
     commands: tuple[Any, ...] = (
         auth_manager.start_passkey_sign_in,
         auth_manager.finish_passkey_sign_in,
+        auth_manager.get_auth_url,
+        auth_manager.exchange_authorization_code,
         auth_manager.get_providers,
         auth_manager.login,
     )
@@ -267,6 +350,248 @@ async def test_the_remote_challenge_has_a_fixed_form() -> None:
     assert passkeys.get_remote_challenge(bytes(range(32)), REMOTE_ID) == (
         hashlib.sha256(bytes(range(32)) + b"ABCDEFGHIJKLMNOPQRSTUVWXY9").digest()
     )
+
+
+async def test_the_app_signs_in_through_the_page_of_the_remote_app(
+    commands: AuthenticationManager,
+) -> None:
+    """The app gets the answer of the passkey as its code and trades it for its token once."""
+    user = await commands.create_user(username="anna", display_name="Anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+
+    started = await _start_app_sign_in(commands)
+    page_url, _, fragment = started["authorization_url"].partition("#")
+    state, challenge = started["state"], parse_qs(fragment)["challenge"][0]
+    code = _app_code(started, authenticator)
+    answer = await _send(
+        commands,
+        None,
+        "auth/exchange",
+        AuthTransport.REMOTE,
+        state=state,
+        code=code,
+        code_verifier=VERIFIER,
+        device_name="Phone",
+    )
+
+    # the values are not in what a browser sends to the host of the page
+    assert page_url == APP_PAGE_URL
+    assert fragment == f"state={state}&challenge={challenge}&remote_id={REMOTE_ID}"
+    assert state.startswith("n.")
+    assert len(challenge) == 43
+    result = answer["result"]
+    token = result.pop("access_token")
+    assert result == {
+        "success": True,
+        "user": {
+            "user_id": user.user_id,
+            "username": "anna",
+            "display_name": "Anna",
+            "role": "user",
+            "has_password": False,
+        },
+    }
+    signed_in = await commands.authenticate_with_token(token)
+    assert signed_in is not None
+    assert signed_in.user_id == user.user_id
+    (row,) = await commands.database.get_rows("auth_tokens")
+    assert row["name"] == "Phone"
+    again = await commands.exchange_authorization_code(state, code, VERIFIER)
+    assert isinstance(again, AuthFailure)
+    assert again.translation_key == "sign_in_expired"
+
+
+async def test_only_the_app_that_started_it_gets_the_sign_in(
+    commands: AuthenticationManager,
+) -> None:
+    """A wrong verifier ends the sign-in before the passkey is looked at."""
+    user = await commands.create_user(username="anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+    started = await _start_app_sign_in(commands)
+    code = _app_code(started, authenticator)
+
+    refused = await commands.exchange_authorization_code(started["state"], code, "w" * 64)
+
+    assert isinstance(refused, AuthFailure)
+    assert "code_verifier" in refused.error
+    await _assert_exchange_refused(commands, started["state"], code, "sign_in_expired")
+    (passkey,) = await commands.passkeys.list_passkeys(user.user_id)
+    assert passkey.last_used_at is None
+
+
+async def test_the_app_answers_the_challenge_of_its_own_sign_in(
+    commands: AuthenticationManager,
+) -> None:
+    """An answer for another server or another sign-in is refused, and ends the sign-in."""
+    user = await commands.create_user(username="anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+
+    started = await _start_app_sign_in(commands)
+    code = _app_code(started, authenticator, REMOTE_ID.replace("9", "8"))
+    await _assert_exchange_refused(commands, started["state"], code)
+
+    started, other = await _start_app_sign_in(commands), await _start_app_sign_in(commands)
+    code = _app_code(other, authenticator)
+    await _assert_exchange_refused(commands, started["state"], code)
+    assert isinstance(
+        await commands.exchange_authorization_code(other["state"], code, VERIFIER), dict
+    )
+
+
+async def test_the_challenge_of_the_app_expires_before_its_sign_in(
+    commands: AuthenticationManager,
+) -> None:
+    """After 5 minutes the passkey is refused, after 10 the sign-in is not there any more."""
+    user = await commands.create_user(username="anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+    with (
+        patch.object(passkeys, "time") as challenge_clock,
+        patch.object(login_flow, "time") as sign_in_clock,
+    ):
+        challenge_clock.monotonic.return_value = sign_in_clock.monotonic.return_value = 1000.0
+        late, later = await _start_app_sign_in(commands), await _start_app_sign_in(commands)
+
+        now = 1000.0 + passkeys.CHALLENGE_TTL
+        challenge_clock.monotonic.return_value = sign_in_clock.monotonic.return_value = now
+        await _assert_exchange_refused(commands, late["state"], _app_code(late, authenticator))
+
+        now = 1000.0 + PENDING_LOGIN_TTL
+        challenge_clock.monotonic.return_value = sign_in_clock.monotonic.return_value = now
+        await _assert_exchange_refused(
+            commands, later["state"], _app_code(later, authenticator), "sign_in_expired"
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda parts: parts[:4],
+        lambda parts: [*parts, "AAAA"],
+        lambda parts: [*parts[:4], ""],
+        lambda parts: ["", *parts[1:]],
+        lambda parts: [*parts[:3], parts[3] + "=", parts[4]],
+        lambda parts: [*parts[:3], parts[3] + "+", parts[4]],
+        lambda parts: ["A", *parts[1:]],
+        lambda parts: [parts[0], "AAAA", *parts[2:]],
+        lambda _: ["x"],
+    ],
+    ids=[
+        "four_parts",
+        "six_parts",
+        "no_user_handle",
+        "no_credential_id",
+        "padding",
+        "not_base64url",
+        "impossible_length",
+        "no_client_data",
+        "one_part",
+    ],
+)
+async def test_a_malformed_code_of_the_app_is_refused(
+    commands: AuthenticationManager, change: Any
+) -> None:
+    """
+    A code that is not a readable answer is refused like a wrong passkey.
+
+    :param change: Changes the parts of a good code.
+    """
+    user = await commands.create_user(username="anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+    started = await _start_app_sign_in(commands)
+    code = ".".join(change(_app_code(started, authenticator).split(".")))
+
+    await _assert_exchange_refused(commands, started["state"], code)
+
+
+async def test_a_code_of_the_app_has_a_maximum_length(commands: AuthenticationManager) -> None:
+    """The limit is that of every code, so nothing longer is decoded."""
+    longest = ".".join(["A", "A", "A", "A", "A" * 4088])
+
+    for code, reason in ((longest, REFUSED), (f"{longest}A", "authentication_failed")):
+        started = await _start_app_sign_in(commands)
+        await _assert_exchange_refused(commands, started["state"], code, reason)
+
+
+async def test_the_app_is_told_about_a_disabled_user(commands: AuthenticationManager) -> None:
+    """The reason is that of any other sign-in of the user."""
+    admin = await commands.create_user(username="admin", role=UserRole.ADMIN)
+    user = await commands.create_user(username="anna")
+    authenticator = await _add_passkey(commands, user, AuthTransport.REMOTE)
+    started = await _start_app_sign_in(commands)
+    set_current_user(admin)
+    await commands.disable_user(user.user_id)
+    set_current_user(None)
+
+    await _assert_exchange_refused(
+        commands, started["state"], _app_code(started, authenticator), "user_account_disabled"
+    )
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ({"return_url": "http://localhost/"}, "Provider does not support the remote app"),
+        ({"return_url": ORIGIN}, "Provider does not support the remote app"),
+        ({"return_url": None}, "Provider does not support the remote app"),
+        ({"return_url": f"{APP_RETURN_URL}/"}, "Provider does not support the remote app"),
+        ({"return_url": f"{APP_RETURN_URL}?a=b"}, "Provider does not support the remote app"),
+        ({"return_url": "musicassistant://app"}, "Provider does not support the remote app"),
+        ({"purpose": "link"}, "Provider does not support the remote app"),
+        ({"transport": AuthTransport.DIRECT}, "redirect_target app requires Remote Access"),
+        ({"transport": AuthTransport.INGRESS}, "redirect_target app requires Remote Access"),
+        (
+            {"code_challenge": None, "code_challenge_method": None},
+            "redirect_target app requires Remote Access and a code_challenge",
+        ),
+        ({"code_challenge_method": "plain"}, "Invalid code_challenge"),
+        ({"redirect_target": "server"}, "Provider does not support OAuth or does not exist"),
+    ],
+)
+async def test_the_page_of_the_remote_app_is_for_a_sign_in_of_the_app_only(
+    commands: AuthenticationManager, args: dict[str, Any], error: str
+) -> None:
+    """
+    Any other request is refused and starts nothing.
+
+    :param args: What differs from the request of the app.
+    :param error: The error.
+    """
+    # purpose link needs the connection of a user
+    user = await commands.create_user(username="anna")
+
+    refused = await _start_app_sign_in(commands, user=user, **args)
+
+    assert refused["authorization_url"] is None
+    assert refused["error"].startswith(error)
+    assert commands.pending_logins._pending._entries == {}
+    assert commands.passkeys._challenges == {}
+
+
+async def test_the_app_starts_a_sign_in_and_its_challenge_together(
+    commands: AuthenticationManager,
+) -> None:
+    """Without room for one of the two, the other one is not left open either."""
+
+    async def _assert_too_many() -> None:
+        with pytest.raises(RateLimited):
+            await commands.get_authorization_url(
+                "passkey",
+                APP_RETURN_URL,
+                transport=AuthTransport.REMOTE,
+                redirect_target="app",
+                code_challenge=pkce_challenge(VERIFIER),
+            )
+
+    for _ in range(passkeys.MAX_CHALLENGES):
+        commands.passkeys.start_sign_in(AuthTransport.REMOTE)
+    await _assert_too_many()
+    assert commands.pending_logins._pending._entries == {}
+
+    commands.passkeys._challenges.clear()
+    for _ in range(MAX_PENDING_LOGINS):
+        commands.pending_logins.start(OIDC, AuthTransport.DIRECT, "https://x", "v")
+    await _assert_too_many()
+    assert commands.passkeys._challenges == {}
 
 
 @pytest.mark.parametrize(
@@ -578,6 +903,20 @@ async def test_the_login_page_offers_a_passkey_that_works_there(
     await commands.enable_user(user.user_id)
     _set_external_url(commands, "https://other.example.com")
     assert await _offered() == [OIDC]
+
+
+async def test_the_listing_over_remote_access_names_no_redirect(
+    commands: AuthenticationManager,
+) -> None:
+    """A client that follows the listing only offers the passkey on a page of the remote app."""
+    user = await commands.create_user(username="anna")
+    await _add_passkey(commands, user, AuthTransport.REMOTE)
+
+    answer = await _send(commands, None, "auth/signin_methods", AuthTransport.REMOTE)
+
+    options = answer["result"]
+    assert options["methods"] == [replace(PASSKEY_METHOD, requires_redirect=False).to_dict()]
+    assert options["passkey_rp_id"] == APP_RP_ID
 
 
 async def test_the_passkey_method_is_not_an_auth_provider(
