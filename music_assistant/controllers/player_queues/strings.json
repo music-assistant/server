@@ -42,14 +42,14 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nStandard crossfade is a fixed overlap: the same number of seconds at every track change. Smart crossfade follows how a song ends: the next one comes in when the song winds down, whether it stops at once or fades out slowly. With the Smart Fades analysis it also looks at the beat, key and vocals of both songs, for a transition that suits them. That needs the Smart Fades provider and an audio buffer size of Balanced or Maximum.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nStandard crossfade is a fixed overlap, for the number of seconds you set. Smart crossfade follows how a song ends: the next one comes in when the song winds down, whether it stops at once or fades out slowly. With the Smart Fades analysis it also looks at the beat, key and vocals of both songs, for a transition that suits them. That needs the Smart Fades provider and an audio buffer size of Balanced or Maximum.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
         "global": "Global"
       },
       "option_descriptions": {
-        "standard_crossfade": "A fixed overlap, the same at every track change.",
+        "standard_crossfade": "A fixed overlap, for the number of seconds you set.",
         "smart_crossfade": "Follows how a song ends. With the Smart Fades analysis it also looks at beat, key and vocals.",
         "global": "Follow the default for all players."
       }

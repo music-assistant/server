@@ -2922,14 +2922,15 @@ class StreamsController(CoreController):
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
         if mix_mode == CrossfadeMode.SMART_CROSSFADE:
+            with_analysis = self.smart_fades_use_analysis
             window = fade_window_seconds(
-                mix_mode,
-                standard_crossfade_duration,
-                with_analysis=self.smart_fades_use_analysis,
+                mix_mode, standard_crossfade_duration, with_analysis=with_analysis
             )
             tail_ms = end_ms - (int(window) + 1) * 1000
-            frames += SMART_FADE_STRETCH * output_format.sample_rate
-            end_ms += SMART_FADE_STRETCH * 1000
+            if with_analysis:
+                # only a planned fade slows the end of the track down
+                frames += SMART_FADE_STRETCH * output_format.sample_rate
+                end_ms += SMART_FADE_STRETCH * 1000
         if mix_mode is None:
             return frames, None
         session_id = request.match_info["session_id"]

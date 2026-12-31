@@ -13,6 +13,7 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant.constants import CONF_CROSSFADE_MODE, CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
 from music_assistant.controllers.streams.audio_analysis import AudioAnalysisController
 from music_assistant.controllers.streams.constants import CONF_BUFFER_SIZE, BufferSize
+from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH
 from tests.controllers.streams.route_rig import (
     PCM_16,
     TRACK_SECONDS,
@@ -148,19 +149,22 @@ async def test_a_smart_fade_without_analysis_holds_back_less_of_a_track(
         await audio._crossfade_handover.pop(QUEUE_ID).close()
 
 
-@pytest.mark.parametrize(("provider", "held_back"), [(True, 45), (False, 25)])
-async def test_a_mixed_file_knows_which_part_of_the_track_its_mix_can_take(
-    provider: bool, held_back: int
+@pytest.mark.parametrize(
+    ("provider", "held_back", "stretch"), [(True, 45, SMART_FADE_STRETCH), (False, 25, 0)]
+)
+async def test_a_mixed_file_counts_on_the_smart_fade_of_its_server(
+    provider: bool, held_back: int, stretch: int
 ) -> None:
-    """A file counts on the tail that the smart fade of its server holds back."""
+    """A file knows the tail its smart fade takes, and only a planned one makes it longer."""
     rig = CrossfadeQueueRig(
         make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16, crossfade_mode=SMART
     )
     rig.ctrl._audio_analysis = MagicMock(smart_fades_provider_available=provider)
     await rig.decode()
 
-    await rig.fetch("a", method="HEAD")
+    resp, _ = await rig.fetch("a", method="HEAD")
 
+    assert resp.content_length == rig.offset(TRACK_SECONDS + stretch)
     mix = rig.file("a").mix
     assert mix is not None
     # one second more, for a track that is shorter than it says
