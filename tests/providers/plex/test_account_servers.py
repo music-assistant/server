@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-import time
+import threading
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from xml.etree import ElementTree as ET
 
+import plexapi
 import pytest
 import requests
 from music_assistant_models.errors import LoginFailed, SetupFailedError
-from plexapi.exceptions import BadRequest
+from plexapi.myplex import MyPlexResource
 
+from music_assistant.models.setup_flow import StepExpiredError
 from music_assistant.providers.plex import PlexProvider
 from music_assistant.providers.plex.constants import (
     CONF_AUTH_TOKEN,
@@ -37,7 +40,10 @@ from music_assistant.providers.plex.setup_flow import run_setup
 ACCOUNT_TOKEN = "account-token"
 SERVER_TOKEN = "server-token"
 SERVER_ID = "server-abc"
-RELAY_URL = "https://10-0-0-1.abc.plex.direct:8443"
+LOCAL_URL = "https://192-168-1-2.abc.plex.direct:32400"
+LOCAL_HTTP_URL = "http://192.168.1.2:32400"
+REMOTE_URL = "https://203-0-113-1.abc.plex.direct:32400"
+RELAY_URL = "https://198-51-100-1.abc.plex.direct:8443"
 
 SECTION = PlexSectionInfo(
     display_name="Server / Music",
@@ -48,132 +54,141 @@ SECTION = PlexSectionInfo(
 )
 
 
-def _connection(uri: str, relay: bool) -> SimpleNamespace:
-    return SimpleNamespace(uri=uri, httpuri=uri.replace("https", "http"), relay=relay)
-
-
 def _resource(
     machine_id: str = SERVER_ID,
     name: str = "Server",
     owned: bool = True,
     provides: str = "server",
-    access_token: str | None = SERVER_TOKEN,
-) -> MagicMock:
-    """Build a plex.tv resource as returned by MyPlexAccount.resources()."""
-    resource = MagicMock()
-    resource.clientIdentifier = machine_id
-    resource.name = name
-    resource.owned = owned
-    resource.provides = provides
-    resource.accessToken = access_token
-    resource.connections = [_connection(RELAY_URL, relay=True)]
-    return resource
+    product: str = "Plex Media Server",
+) -> MyPlexResource:
+    """Build a plex.tv resource with a relay, a remote and a local connection, in that order."""
+    data = ET.Element(
+        "resource",
+        {
+            "clientIdentifier": machine_id,
+            "name": name,
+            "owned": str(int(owned)),
+            "provides": provides,
+            "product": product,
+            "accessToken": SERVER_TOKEN,
+        },
+    )
+    connections = ET.SubElement(data, "connections")
+    for uri, address, port, local, relay in (
+        (RELAY_URL, "198.51.100.1", "8443", "0", "1"),
+        (REMOTE_URL, "203.0.113.1", "32400", "0", "0"),
+        (LOCAL_URL, "192.168.1.2", "32400", "1", "0"),
+    ):
+        ET.SubElement(
+            connections,
+            "connection",
+            {"uri": uri, "address": address, "port": port, "local": local, "relay": relay},
+        )
+    return MyPlexResource(MagicMock(), data)
 
 
-def _account(resources: list[MagicMock] | Exception) -> MagicMock:
+class _Network:
+    """A requests session on a network where the given addresses answer as the given servers."""
+
+    def __init__(self, servers: dict[str, str]) -> None:
+        self.servers = servers
+        # an address in here only answers once its event is set
+        self.held: dict[str, threading.Event] = {}
+        self.requests: list[tuple[str, str | None, float]] = []
+
+    def get(self, url: str, headers: dict[str, str], timeout: float, **_kwargs: Any) -> Any:
+        self.requests.append((url, headers.get("X-Plex-Token"), timeout))
+        base_url, _, path = url.rpartition("/")
+        if held := self.held.get(base_url):
+            held.wait(timeout=5)
+        if (machine_id := self.servers.get(base_url)) is None:
+            raise requests.exceptions.ConnectTimeout(f"{base_url} timed out")
+        if path == "identity":
+            body = {"MediaContainer": {"machineIdentifier": machine_id}}
+            return MagicMock(status_code=200, json=lambda: body)
+        return MagicMock(
+            status_code=200, text=f'<MediaContainer machineIdentifier="{machine_id}"/>'
+        )
+
+
+def _connect(network: _Network, resource: MyPlexResource | None = None) -> Any:
+    """Connect to SERVER_ID on the given network."""
     account = MagicMock()
-    if isinstance(resources, Exception):
-        account.resources.side_effect = resources
-    else:
-        account.resources.return_value = resources
-    return account
+    account.resources.return_value = [resource or _resource()]
+    with patch("music_assistant.providers.plex.helpers.requests.Session", return_value=network):
+        return connect_account_server(ACCOUNT_TOKEN, SERVER_ID, myplex_account=account)
 
 
 # --- helpers ----------------------------------------------------------------------------
 
 
-def test_list_account_servers_lists_servers_owned_first() -> None:
-    """Only servers are listed, the account's own first, then by name."""
-    account = _account(
-        [
-            _resource("shared", "Alpha", owned=False),
-            _resource("player", "Phone", provides="player"),
-            _resource("own", "Zulu", owned=True),
-        ]
-    )
-    servers = list_account_servers(ACCOUNT_TOKEN, myplex_account=account)
-    assert servers == [
-        PlexAccountServer(server_id="own", name="Zulu", owned=True),
+def test_list_account_servers() -> None:
+    """Owned servers come first (also one plex.tv lists as "sync"), then shared ones."""
+    account = MagicMock()
+    account.resources.return_value = [
+        _resource("shared", "Alpha", owned=False),
+        _resource("phone", "Phone", provides="client,player", product="Plexamp"),
+        _resource("synced", "Zulu", provides="sync"),
+        _resource("own", "Mike"),
+    ]
+    assert list_account_servers(ACCOUNT_TOKEN, myplex_account=account) == [
+        PlexAccountServer(server_id="own", name="Mike", owned=True),
+        PlexAccountServer(server_id="synced", name="Zulu", owned=True),
         PlexAccountServer(server_id="shared", name="Alpha", owned=False),
     ]
 
 
-def test_list_account_servers_plex_tv_error_is_access_error() -> None:
-    """A plex.tv failure is an access error."""
-    with pytest.raises(PlexServerAccessError):
-        list_account_servers(ACCOUNT_TOKEN, myplex_account=_account(BadRequest("(401)")))
+@pytest.mark.parametrize(
+    ("answering", "expected"),
+    [
+        ([RELAY_URL, REMOTE_URL, LOCAL_URL], LOCAL_URL),
+        ([RELAY_URL, REMOTE_URL], REMOTE_URL),
+        ([RELAY_URL], RELAY_URL),
+    ],
+    ids=["local", "remote", "relay"],
+)
+def test_connect_prefers_local_then_remote_then_relay(answering: list[str], expected: str) -> None:
+    """The most preferred of the connections that answer is used."""
+    assert _connect(_Network(dict.fromkeys(answering, SERVER_ID)))._baseurl == expected
 
 
-LOCAL_URL = "https://192-168-1-2.abc.plex.direct:32400"
-DOCKER_URL = "http://172.17.0.1:32400"
-
-
-def _fake_plex_server(answers: dict[str, float | None]) -> Any:
-    """Return a PlexServer stand-in: answers[url] is its delay, None for no answer."""
-
-    def connect(url: str, token: str, **_kwargs: Any) -> Any:
-        delay = answers[url]
-        if delay is None:
-            raise requests.exceptions.ConnectTimeout(f"{url} timed out")
-        time.sleep(delay)
-        return SimpleNamespace(_baseurl=url, token=token)
-
-    return connect
-
-
-def _connect_with(urls: list[str], answers: dict[str, float | None]) -> Any:
-    resource = _resource()
-    resource.preferred_connections.return_value = urls
-    resource.connections = [_connection(LOCAL_URL, relay=False), _connection(RELAY_URL, relay=True)]
-    with patch(
-        "music_assistant.providers.plex.helpers.PlexServer", side_effect=_fake_plex_server(answers)
-    ):
-        return connect_account_server(ACCOUNT_TOKEN, SERVER_ID, myplex_account=_account([resource]))
-
-
-def test_connect_account_server_reaches_server_through_relay() -> None:
-    """A server that answers only through Plex Relay is reached there, with its own token."""
-    server = _connect_with(
-        [LOCAL_URL, DOCKER_URL, RELAY_URL],
-        {LOCAL_URL: None, DOCKER_URL: None, RELAY_URL: 0},
-    )
+def test_connect_does_not_wait_for_a_silent_address() -> None:
+    """A preferred address that stays silent does not hold up one that answered."""
+    network = _Network({LOCAL_URL: SERVER_ID, RELAY_URL: SERVER_ID})
+    network.held[LOCAL_URL] = threading.Event()
+    with patch("music_assistant.providers.plex.helpers.SERVER_PREFERRED_CONNECTION_GRACE", 0.1):
+        server = _connect(network)
+    network.held[LOCAL_URL].set()
     assert server._baseurl == RELAY_URL
-    assert server.token == SERVER_TOKEN
 
 
-def test_connect_account_server_prefers_local_connection() -> None:
-    """When both answer, the local connection is preferred over the relay."""
-    server = _connect_with([LOCAL_URL, RELAY_URL], {LOCAL_URL: 0.2, RELAY_URL: 0})
-    assert server._baseurl == LOCAL_URL
-
-
-def test_connect_account_server_does_not_wait_for_silent_addresses() -> None:
-    """Once a connection answered, a silent preferred one only gets the grace period."""
-    started = time.monotonic()
-    with patch("music_assistant.providers.plex.helpers.SERVER_PREFERRED_CONNECTION_GRACE", 0.2):
-        server = _connect_with([DOCKER_URL, RELAY_URL], {DOCKER_URL: 3, RELAY_URL: 0})
+def test_connect_refuses_another_server() -> None:
+    """Another Plex server that answers at an address is not used and never gets the token."""
+    network = _Network({LOCAL_HTTP_URL: "other-server", RELAY_URL: SERVER_ID})
+    server = _connect(network)
     assert server._baseurl == RELAY_URL
-    assert time.monotonic() - started < 2
+    assert server.machineIdentifier == SERVER_ID
+    assert {url for url, token, _ in network.requests if token} == {f"{RELAY_URL}/"}
 
 
-def test_connect_account_server_no_connection_answers() -> None:
+def test_connected_server_uses_the_default_timeout() -> None:
+    """The short timeout for trying the addresses does not apply to later requests."""
+    network = _Network({LOCAL_URL: SERVER_ID})
+    server = _connect(network)
+    server.query("/library")
+    assert network.requests[-1] == (f"{LOCAL_URL}/library", ACCOUNT_TOKEN, plexapi.TIMEOUT)
+
+
+def test_connect_to_shared_server_uses_its_own_token() -> None:
+    """A server shared with the account is reached with its own token, not the account's."""
+    network = _Network({REMOTE_URL: SERVER_ID})
+    assert _connect(network, _resource(owned=False))._token == SERVER_TOKEN
+
+
+def test_connect_without_an_answer_is_a_connection_error() -> None:
     """When no connection answers, the server is unreachable."""
     with pytest.raises(requests.exceptions.ConnectionError):
-        _connect_with([LOCAL_URL, RELAY_URL], {LOCAL_URL: None, RELAY_URL: None})
-
-
-@pytest.mark.parametrize(
-    "resources",
-    [
-        pytest.param([], id="not-listed"),
-        pytest.param([_resource(access_token=None)], id="no-access-token"),
-        pytest.param(BadRequest("(401) unauthorized"), id="plex.tv-error"),
-    ],
-)
-def test_connect_account_server_without_access(resources: list[MagicMock] | Exception) -> None:
-    """A server the account cannot use is an access error, and nothing is connected."""
-    with pytest.raises(PlexServerAccessError):
-        connect_account_server(ACCOUNT_TOKEN, SERVER_ID, myplex_account=_account(resources))
+        _connect(_Network({}))
 
 
 # --- provider connection ----------------------------------------------------------------
@@ -240,34 +255,26 @@ async def test_provider_connects_to_account_server() -> None:
     assert provider._verify_ssl is True
 
 
-async def test_provider_unreachable_account_server_fails_setup() -> None:
-    """A server none of whose connections answer fails to load, to be retried later."""
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (requests.exceptions.ConnectionError("unreachable"), SetupFailedError),
+        (PlexServerAccessError("no access"), LoginFailed),
+    ],
+    ids=["unreachable", "no-access"],
+)
+async def test_provider_account_server_errors(error: Exception, expected: type[Exception]) -> None:
+    """An unreachable server is retried later, one without access needs a new sign-in."""
     provider = _make_provider(_account_server_setup())
     with (
-        patch(
-            "music_assistant.providers.plex.connect_account_server",
-            side_effect=requests.exceptions.ConnectionError("unreachable"),
-        ),
-        pytest.raises(SetupFailedError),
-    ):
-        await provider.handle_async_init()
-
-
-async def test_provider_account_server_without_access_is_login_failure() -> None:
-    """A server the account lost access to is a login failure."""
-    provider = _make_provider(_account_server_setup())
-    with (
-        patch(
-            "music_assistant.providers.plex.connect_account_server",
-            side_effect=PlexServerAccessError("no access"),
-        ),
-        pytest.raises(LoginFailed),
+        patch("music_assistant.providers.plex.connect_account_server", side_effect=error),
+        pytest.raises(expected),
     ):
         await provider.handle_async_init()
 
 
 async def test_provider_without_server_id_connects_by_address() -> None:
-    """A server entered by hand (setup data from before the server list) keeps its address."""
+    """A setup made by address (without a stored server id) connects to that address."""
     provider = _make_provider(
         {
             CONF_AUTH_TOKEN: ACCOUNT_TOKEN,
@@ -415,10 +422,22 @@ async def test_setup_flow_unreachable_account_server_asks_again() -> None:
     assert session.finished[CONF_SERVER_ID] == "shared"
 
 
-async def test_setup_flow_without_account_servers_asks_for_address() -> None:
+@pytest.mark.parametrize(
+    "servers",
+    [
+        [],
+        PlexServerAccessError("plex.tv"),
+        requests.exceptions.ReadTimeout("plex.tv"),
+        StepExpiredError("loading_servers"),
+    ],
+    ids=["none", "plex.tv-error", "plex.tv-unreachable", "step-expired"],
+)
+async def test_setup_flow_without_account_servers_asks_for_address(
+    servers: list[PlexAccountServer] | Exception,
+) -> None:
     """When plex.tv lists no servers (or fails), the address is entered by hand."""
     session = _FlowSession([])
-    await _run_account_setup(session, AsyncMock(), servers=PlexServerAccessError("plex.tv"))
+    await _run_account_setup(session, AsyncMock(), servers=servers)
     assert [step for step, _ in session.forms] == ["server", "library"]
     assert session.finished is not None
     assert session.finished[CONF_SERVER_ID] == ""

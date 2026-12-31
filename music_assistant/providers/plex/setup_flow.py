@@ -11,7 +11,7 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 from plexapi.myplex import MyPlexPinLogin
 
-from music_assistant.models.setup_flow import AbortFlow, SetupFlowError
+from music_assistant.models.setup_flow import AbortFlow, SetupFlowError, StepExpiredError
 
 from .constants import (
     AUTH_TOKEN_UNAUTH,
@@ -152,7 +152,7 @@ async def _account_servers(session: SetupSession, token: str) -> list[PlexAccoun
             text="loading_servers",
             expires_in=30,
         )
-    except Exception:
+    except PlexServerAccessError, requests.exceptions.RequestException, StepExpiredError:
         LOGGER.warning("Could not load the Plex servers of this account", exc_info=True)
         return []
 

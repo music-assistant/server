@@ -18,7 +18,7 @@
     },
     "server_id": {
       "label": "Plex server",
-      "description": "The Plex servers of your Plex account. Music Assistant reaches the server you pick on your network, over the internet, or through Plex Relay, whichever answers.",
+      "description": "The Plex servers of your Plex account. Music Assistant connects to your own server on your network if it can, and otherwise over the internet or through Plex Relay. Plex limits Relay to 2 Mbit/s, which is enough for CD quality but not for high resolution audio. A server that someone shared with you is always reached over the internet or through Plex Relay: to use it on your own network, enter its address yourself.",
       "options": {
         "manual": "Enter the server address myself"
       }
@@ -130,6 +130,7 @@
       "progress_text": "Completing sign-in with Plex..."
     },
     "loading_servers": {
+      "title": "Choose a Plex server",
       "progress_text": "Loading the Plex servers of your account..."
     },
     "account_server": {

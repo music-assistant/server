@@ -47,9 +47,9 @@ AUTH_TOKEN_UNAUTH = "local_auth"  # noqa: S105 - placeholder value
 # server choice in the setup flow for entering the server address by hand
 SERVER_CHOICE_MANUAL = "manual"
 
-# seconds to wait for each of a server's plex.tv connections (local, remote, relay)
+# seconds to wait for a Plex server to identify itself at an address
 SERVER_CONNECT_TIMEOUT = 10
-# seconds to keep waiting for a more preferred connection once one has answered
+# seconds to keep waiting for a more preferred address once one has answered
 SERVER_PREFERRED_CONNECTION_GRACE = 2
 
 # item_id prefix used for Plex collections imported as playlists
