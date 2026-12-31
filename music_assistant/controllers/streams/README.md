@@ -98,8 +98,10 @@ controllers/streams/
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
-  analysis_link.py     - AnalysisLink: the encrypted link between the server and an analysis worker, with both of its ends
+  analysis_link.py     - AnalysisLink, PairRequest: the encrypted link between the server and an analysis worker and the request to be paired, each with both of its ends
   analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of the session of a track on one
+  analysis_pairing.py  - PairRequests: the pair requests of analysis workers that wait for an approval
+  analysis_worker_settings.py - the lines of the analysis workers in the settings of the streams controller: pair requests and paired workers
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants: buffer sizes, the pacing of streams to players (`PacingProfile`, head starts, `output_pacing_args`), timeouts and config keys
