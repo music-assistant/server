@@ -188,6 +188,13 @@ LEGACY_ZEROCONF_INTERFACES_KEY = "zeroconf_interfaces"
 # by its migration
 LEGACY_BACKGROUND_SCAN_CONCURRENCY_KEY = "background_scan_concurrency"
 
+# removed network settings of single providers by provider domain, only referenced by their
+# migration
+LEGACY_PROVIDER_NETWORK_KEYS = {
+    "lifx_entertainment": "broadcast_address",
+    "vban_receiver": CONF_BIND_IP,
+}
+
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
 # its migration
@@ -986,9 +993,9 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     if _migrate_missing_metadata_scan_hourly(data):
         changed = True
 
-    # Drop the stored value of the removed bind address of the VBAN receiver.
+    # Drop the stored values of the removed network settings of the VBAN receiver and LIFX.
     # TODO: remove after 2.13 release
-    if _migrate_drop_vban_bind_ip(data):
+    if _migrate_drop_provider_network_settings(data):
         changed = True
 
     # Move a stored number of tracks the background scan analyzes at once to the analysis speed
@@ -3103,22 +3110,24 @@ def _migrate_zeroconf_interfaces_to_player_network(data: dict[str, Any]) -> bool
     return True
 
 
-def _migrate_drop_vban_bind_ip(data: dict[str, Any]) -> bool:
-    """Drop the stored value of the removed bind address from the VBAN receiver configs."""
+def _migrate_drop_provider_network_settings(data: dict[str, Any]) -> bool:
+    """Drop the stored values of the removed network settings from the provider configs."""
     if not isinstance(provider_configs := data.get(CONF_PROVIDERS), dict):
         return False
     changed = False
     for provider_cfg in provider_configs.values():
-        if not isinstance(provider_cfg, dict) or provider_cfg.get("domain") != "vban_receiver":
+        if not isinstance(provider_cfg, dict):
+            continue
+        if not (key := LEGACY_PROVIDER_NETWORK_KEYS.get(str(provider_cfg.get("domain")))):
             continue
         # it lives in the values until the setup data is moved out of them
         for section in ("values", "setup_data"):
             stored = provider_cfg.get(section)
-            if isinstance(stored, dict) and CONF_BIND_IP in stored:
-                del stored[CONF_BIND_IP]
+            if isinstance(stored, dict) and key in stored:
+                del stored[key]
                 changed = True
     if changed:
-        LOGGER.info("Dropped the removed bind address setting from the VBAN receiver configuration")
+        LOGGER.info("Dropped the removed network settings from the provider configurations")
     return changed
 
 
