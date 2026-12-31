@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -1186,12 +1187,44 @@ async def test_the_own_loudness_of_a_track_stands_in_for_that_of_its_album(
 
 
 @pytest.mark.asyncio
-async def test_an_album_is_never_turned_up_on_an_estimate(harness: _Harness) -> None:
-    """An album that is estimated to be quiet plays at its own level until it is measured."""
+@pytest.mark.parametrize(
+    ("channels", "loudness", "expected"),
+    [
+        pytest.param(1, -29.2, ["volume=0.0dB"], id="mono"),
+        pytest.param(2, -29.2, ["volume=0.0dB"], id="stereo"),
+        pytest.param(6, -29.2, ["volume=7.66dB", LIMITER], id="5.1"),
+        pytest.param(8, -29.2, ["volume=9.89dB", LIMITER], id="7.1"),
+        # -14 - (-19) = 5 dB
+        pytest.param(6, -19.0, ["volume=5.0dB", LIMITER], id="5.1 under the limit"),
+        pytest.param(6, -10.0, ["volume=-4.0dB"], id="5.1 turned down"),
+    ],
+)
+async def test_an_album_never_plays_louder_than_mastered_on_an_estimate(
+    harness: _Harness, channels: int, loudness: float, expected: list[str]
+) -> None:
+    """A quiet album is turned up by no more than the fold to its stereo mix turned it down."""
     harness.album_loudness.return_value = None
-    harness.related.return_value = RelatedLoudness(-20.0, RelatedLoudnessBasis.ALBUM, 1)
+    harness.related.return_value = RelatedLoudness(loudness, RelatedLoudnessBasis.ALBUM, 1)
+    queue_item = harness.album_item()
+    queue_item.streamdetails.audio_format = replace(PCM_FORMAT, channels=channels)
 
-    assert await harness.stream_filters(harness.album_item()) == ["volume=0.0dB"]
+    assert await harness.stream_filters(queue_item) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_stereo_track_keeps_its_own_limit_after_a_multi_channel_one(
+    harness: _Harness,
+) -> None:
+    """A stereo track is not turned up by the gain a 5.1 track of its album started at."""
+    harness.album_loudness.return_value = None
+    harness.related.return_value = RelatedLoudness(-29.2, RelatedLoudnessBasis.ALBUM, 1)
+    harness.queue = [harness.album_item(), harness.album_item()]
+    harness.queue[0].streamdetails.audio_format = replace(PCM_FORMAT, channels=6)
+
+    applied = [await harness.stream_filters(queue_item) for queue_item in harness.queue]
+
+    assert applied == [["volume=7.66dB", LIMITER], ["volume=0.0dB"]]
+    harness.related.assert_awaited_once()
 
 
 @pytest.mark.asyncio

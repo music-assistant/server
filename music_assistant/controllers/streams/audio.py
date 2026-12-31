@@ -258,6 +258,7 @@ from music_assistant.helpers.ffmpeg import (
     get_ffmpeg_stereo_source_filter,
     get_ffmpeg_stream,
     get_fold_scale,
+    get_stereo_mix_offset,
     get_stereo_source_lead_in,
     mask_ffmpeg_log,
     seeks_by_byte_offset,
@@ -4820,6 +4821,7 @@ class StreamsAudio:
         index = self.mass.player_queues.index_by_id(queue_id, queue_item.queue_item_id)
         if index is None:
             return None
+        limit = self._album_estimate_gain_limit(queue_item.streamdetails)
         for item in self._get_album_run_items(queue_id, index, album):
             if (
                 (details := item.streamdetails) is not None
@@ -4828,6 +4830,9 @@ class StreamsAudio:
                 # a target changed since then needs a new gain
                 and item_gain.target_loudness == queue_item.streamdetails.target_loudness
             ):
+                if self._album_estimate_gain_limit(details) > limit:
+                    # the gain of a track of more channels can lie above the limit of this one
+                    return min(item_gain.start_gain, limit)
                 return item_gain.start_gain
         return None
 
@@ -4953,7 +4958,7 @@ class StreamsAudio:
         if streamdetails.prefer_album_loudness:
             # the whole album plays at this gain and nothing corrects it: turned up on a guess,
             # a loud album with a quiet intro would end up far too loud
-            gain = min(gain, 0.0)
+            gain = min(gain, self._album_estimate_gain_limit(streamdetails))
         self.logger.debug(
             "Loudness of %s estimated at %.1f LUFS from its %s (%d items), starting at %s dB",
             streamdetails.uri,
@@ -4963,6 +4968,12 @@ class StreamsAudio:
             gain,
         )
         return gain
+
+    def _album_estimate_gain_limit(self, streamdetails: StreamDetails) -> float:
+        """Return the highest gain in dB a track of an album plays at on an estimate."""
+        # a gain applies to the stereo mix, whose fold turned every channel of a multi-channel
+        # track down: with that much gain the track plays as mastered, not louder
+        return abs(get_stereo_mix_offset(arriving_audio_format(streamdetails).channels))
 
     async def _get_related_loudness(
         self, streamdetails: StreamDetails, media_item: PlayableMediaItemType | None
