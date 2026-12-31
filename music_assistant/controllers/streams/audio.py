@@ -133,6 +133,7 @@ from music_assistant.controllers.streams.audio_buffer import (
     AudioNotWanted,
     BufferUser,
     FilterLeadIn,
+    max_buffer_seconds,
     read_position_ms,
 )
 from music_assistant.controllers.streams.audio_processing import (
@@ -140,7 +141,6 @@ from music_assistant.controllers.streams.audio_processing import (
     get_normalization_details,
 )
 from music_assistant.controllers.streams.constants import (
-    BUFFER_SIZE_MAP,
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
     CONF_BUFFER_SIZE,
     CONF_BUFFER_SIZE_DEFAULT,
@@ -1636,11 +1636,11 @@ class StreamsAudio:
                 "streams", CONF_BUFFER_SIZE, CONF_BUFFER_SIZE_DEFAULT
             )
         )
-        # read as many seconds ahead as the buffer of a queue holds: a source gives its stream
-        # slot back once it is read, which at playback speed would take as long as the item
+        # read as far ahead as the buffer of a queue does, in chunks of a second: a source gives
+        # its stream slot back once it is read, which at playback speed takes as long as the item
         item_audio = buffered(
             self._get_item_audio(media_item, pcm_format, seek_position, queue_id, user),
-            buffer_size=BUFFER_SIZE_MAP[buffer_size],
+            buffer_size=max_buffer_seconds(buffer_size, pcm_format),
             min_buffer_before_yield=1,
         )
         # Do not remove this pacing to "fix" slow buffering. See the usage policy.

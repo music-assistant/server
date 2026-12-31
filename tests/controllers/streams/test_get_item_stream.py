@@ -45,6 +45,7 @@ from music_assistant.controllers.streams.constants import (
     BUFFER_SIZE_MAP,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
+    DSD_BUFFER_MAX_BYTES,
     STREAM_SLOT_WAIT_TIMEOUT,
     BufferSize,
 )
@@ -471,6 +472,23 @@ async def test_a_source_that_is_read_ahead_gives_its_slot_back() -> None:
             assert not _holds_slot(source)
             assert await _played(controller.get_item_stream(track, PCM_FORMAT)) == everything
             assert [first.rstrip(b"\x00").decode(), *await _played(stream)] == everything
+
+
+async def test_surround_audio_is_read_ahead_within_the_memory_of_a_queue_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audio of more than two channels is read ahead by its size, not only by its length."""
+    controller = _controller(source := _Source(HOME_DEEZER))
+    source.seconds = 10
+    surround = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, channels=6)
+    monkeypatch.setitem(DSD_BUFFER_MAX_BYTES, BufferSize.MINIMAL, 3 * surround.pcm_sample_size)
+
+    with virtual_loop_clock():
+        track = _track(_mapping(HOME_DEEZER, channels=6))
+        async with aclosing(controller.get_item_stream(track, surround)) as stream:
+            await anext(stream)
+            await asyncio.sleep(1)
+            assert _holds_slot(source)
 
 
 async def test_the_slot_kept_for_a_queue_is_there_for_its_audio(
