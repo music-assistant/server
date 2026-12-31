@@ -382,7 +382,7 @@ async def test_every_part_allows_any_origin() -> None:
 
 
 async def test_every_part_names_the_item() -> None:
-    """A Bluesound player shows the title it reads from the playlist response."""
+    """The playlist, the init segment and the segments name the item they play."""
     rig = await _hls_rig()
     rig.queue_item.name = "Artist - Title"
 
