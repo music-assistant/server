@@ -320,6 +320,9 @@ class AudioBuffer:
         # what a live stream handed out last, as much as its start takes: a player that asks
         # twice at the start (a Sonos does) drops this, and starts from it on its second request
         self._last_handed_out: deque[bytes] = deque(maxlen=ready_threshold)
+        # the chunk the last playback reader started at. On a live stream the position of the
+        # player counts from there, as a player that asks again joins this buffer where it is
+        self.reader_start = 0
         # furthest chunk a playback reader has requested
         self._read_position = 0
         self._lock = asyncio.Lock()
@@ -423,6 +426,11 @@ class AudioBuffer:
     def first_buffered_chunk(self) -> int:
         """Return the chunk number of the oldest chunk still retained in the buffer."""
         return self._discarded_chunks
+
+    @property
+    def first_readable_chunk(self) -> int:
+        """Return the chunk number of the oldest chunk `read_chunk_for_analysis` serves."""
+        return self._discarded_chunks - len(self._last_handed_out)
 
     @property
     def source_name(self) -> str:
@@ -548,6 +556,10 @@ class AudioBuffer:
         reader = BufferUser("reader")
         reader.attach(self)
         self._take_back_last_handed_out()
+        # a rolling buffer hands out its oldest chunk, whatever was asked
+        self.reader_start = (
+            chunk_number if self.mode == BufferMode.SEEKABLE else self._discarded_chunks
+        )
         try:
             while True:
                 try:
@@ -585,7 +597,8 @@ class AudioBuffer:
 
         A read-only accessor: it leaves the buffer untouched — no discard, no producer-space
         signalling, no inactivity-timer reset — so an analysis reader never affects playback's
-        buffering.
+        buffering. A live stream also serves the last seconds it handed out to playback, as it
+        keeps no played audio beyond those.
 
         :param chunk_number: Absolute chunk index to read.
         :raises AudioBufferEOF: the stream ended before this chunk.
@@ -596,9 +609,11 @@ class AudioBuffer:
             while True:
                 if self.cancelled:
                     raise AudioBufferDiscarded
-                if chunk_number < self._discarded_chunks:
+                if chunk_number < self.first_readable_chunk:
                     raise AudioBufferDiscarded
                 index = chunk_number - self._discarded_chunks
+                if index < 0:
+                    return self._last_handed_out[index]
                 if index < len(self._chunks):
                     return self._chunks[index]
                 if self._producer_error:

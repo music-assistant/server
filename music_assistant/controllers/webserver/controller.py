@@ -278,6 +278,8 @@ class WebserverController(CoreController):
         self._forwarded_sendspin_connections: dict[
             tuple[str, int], _ForwardedSendspinConnection
         ] = {}
+        # who is connected to a websocket route that is not part of the API
+        self._route_connections: set[_RouteConnection] = set()
         # the URL that the "auto" base_url setting resolves to, detected at setup
         self._auto_base_url: str = ""
         # whether SSL is switched on in the config, resolved at setup
@@ -747,18 +749,21 @@ class WebserverController(CoreController):
         """
         Disconnect all WebSocket clients that authenticated with the given token.
 
-        The Sendspin connections forwarded for that token are closed as well.
+        The Sendspin connections forwarded for that token, and its connections to a route that
+        uses `route_connection`, are closed as well.
 
         :param token_id: Id of the token that is no longer valid.
         """
         self._disconnect_websockets(lambda client: client.token_id == token_id, "token revocation")
         self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.token_id == token_id)
+        self._close_route_connections(lambda connection: connection.token_id == token_id)
 
     def disconnect_websockets_for_user(self, user_id: str) -> None:
         """
         Disconnect all WebSocket clients of the given user, and drop its provider page addresses.
 
-        The Sendspin connections forwarded for that user are closed as well.
+        The Sendspin connections forwarded for that user, and its connections to a route that
+        uses `route_connection`, are closed as well.
 
         Call this whenever the access of the user changes, so that nothing it opened before goes
         on with the access it had.
@@ -773,6 +778,7 @@ class WebserverController(CoreController):
             "user action",
         )
         self._close_forwarded_sendspin_connections(lambda forwarded: forwarded.user_id == user_id)
+        self._close_route_connections(lambda connection: connection.user.user_id == user_id)
         self.provider_pages.drop_user(user_id)
 
     def update_active_user(self, user: User) -> None:
@@ -799,7 +805,35 @@ class WebserverController(CoreController):
             live_user.preferences = dict(user.preferences)
             live_user.player_filter[:] = user.player_filter
             self.logger.debug("Updated a live session of %s", live_user.username)
+        self._close_route_connections(
+            lambda connection: (
+                connection.user.user_id == user.user_id
+                and set(connection.user.player_filter) != set(user.player_filter)
+            )
+        )
         self.mass.signal_event(EventType.USER_UPDATED, object_id=user.user_id)
+
+    @contextmanager
+    def route_connection(
+        self, ws: web.WebSocketResponse, user: User, token_id: str | None = None
+    ) -> Iterator[None]:
+        """
+        Hold this while a user is connected to a websocket route that is not part of the API.
+
+        The connection is closed together with the API connections of the user or token, and when
+        the players the user may use change. A client that connects again signs in with the access
+        it has by then.
+
+        :param ws: The connection of the client.
+        :param user: The user it signed in as.
+        :param token_id: Id of the token it signed in with, None when it did without one.
+        """
+        connection = _RouteConnection(ws, user, token_id)
+        self._route_connections.add(connection)
+        try:
+            yield
+        finally:
+            self._route_connections.discard(connection)
 
     @contextmanager
     def forwarded_sendspin_connection(
@@ -2170,6 +2204,20 @@ class WebserverController(CoreController):
             # whoever forwards the connection closes the client's side once this side ends
             self.mass.create_task(forwarded.forwarded_ws.close())
 
+    def _close_route_connections(self, predicate: Callable[[_RouteConnection], bool]) -> None:
+        """
+        Close every connection to a route outside the API that the given predicate selects.
+
+        :param predicate: Returns True for each connection that must be closed.
+        """
+        for connection in self._route_connections:
+            if predicate(connection):
+                self.logger.debug(
+                    "Closing a connection of %s, as the access of the user changed",
+                    connection.user.username,
+                )
+                self.mass.create_task(connection.ws.close())
+
 
 async def render_template(name: str, values: dict[str, str]) -> str:
     """
@@ -2273,6 +2321,16 @@ class _ForwardedSendspinConnection:
     token_id: str | None
     # the player that connected over it
     player_id: str | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _RouteConnection:
+    """The connection of a signed-in user to a websocket route that is not part of the API."""
+
+    ws: web.WebSocketResponse
+    # as it was at the sign-in
+    user: User
+    token_id: str | None
 
 
 def _socket_address(address: tuple[Any, ...]) -> tuple[str, int]:
