@@ -106,6 +106,7 @@ def mass_mock() -> Mock:
     mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
     mass.streams.audio_analysis.playback_active = Mock(return_value=False)
+    mass.streams.audio_analysis.worker_pool.take = Mock(return_value=None)
     mass.config = Mock()
     mass.config.get = Mock(return_value={})
     return mass

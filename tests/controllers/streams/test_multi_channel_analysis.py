@@ -231,7 +231,7 @@ async def test_a_wide_buffer_gives_analysis_audio_of_its_stereo_mix(
     provider._sessions = {}
 
     async def _start(session_id: str, audio_format: AudioFormat, **_: object) -> bool:
-        session = MagicMock(analysis_audio=AnalysisAudio(audio_format))
+        session = MagicMock(analysis_audio=AnalysisAudio(audio_format), worker=None)
         provider._sessions[session_id] = session
         return True
 

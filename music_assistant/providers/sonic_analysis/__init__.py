@@ -265,6 +265,7 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
     max_analysis_duration = ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS
     has_unloadable_models = True
     takes_analysis_audio = True
+    analysis_settings = (CONF_CLAP_SAMPLING,)
 
     def __init__(
         self,

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
+    from music_assistant.controllers.streams.analysis_workers import WorkerConnection
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.audio_analysis import AudioAnalysisData
 
@@ -171,8 +172,10 @@ class AnalysisSessionData:
     streamdetails: StreamDetails
     # the format of the PCM the provider receives
     audio_format: AudioFormat
-    # set by the base class for a provider that takes the analysis audio
+    # set by the base class for a provider that takes the analysis audio and analyses itself
     analysis_audio: AnalysisAudio | None = field(default=None, init=False, repr=False)
+    # the link of the analysis worker that runs this session, None when this server does
+    worker: WorkerConnection | None = field(default=None, init=False, repr=False)
 
     @property
     def stored(self) -> bool:
@@ -206,6 +209,10 @@ class AudioAnalysisProvider(Provider):
     # 32-bit float PCM at the sample rate of the stream, halved until it is no higher than
     # 48 kHz. _start_analysis is handed that format. False gives the PCM of the stream as is.
     takes_analysis_audio: bool = False
+
+    # Keys of the config entries of this provider whose value changes the result of an
+    # analysis. An analysis worker that runs a session gets their values with it.
+    analysis_settings: tuple[str, ...] = ()
 
     # Whether this provider holds heavy ML models that can be unloaded while idle and reloaded
     # on demand. Providers that load such models set this True (see _load_models/_free_models).
@@ -268,6 +275,18 @@ class AudioAnalysisProvider(Provider):
             )
             if stored_version is not None and stored_version >= self.analysis_version:
                 return False
+        if self.takes_analysis_audio:
+            worker = self.mass.streams.audio_analysis.worker_pool.take(
+                session_id, self.domain, self.analysis_version
+            )
+            if worker is not None:
+                # the worker analyses: its link makes the analysis audio, and no models load here
+                settings = {key: self.config.get_value(key) for key in self.analysis_settings}
+                worker.join(self.domain, settings, audio_format, streamdetails.duration)
+                session = AnalysisSessionData(streamdetails, audio_format)
+                session.worker = worker
+                self._sessions[session_id] = session
+                return True
         if self.has_unloadable_models and not await self.ensure_models_loaded():
             return False
         analysis_audio: AnalysisAudio | None = None
@@ -317,7 +336,14 @@ class AudioAnalysisProvider(Provider):
             await self.process_pcm_chunk(session_id, pcm_chunk)
             return
         session = self._sessions.get(session_id)
-        if session is None or session.analysis_audio is None:
+        if session is None:
+            return
+        if session.worker is not None:
+            if not await session.worker.feed(self.domain, pcm_chunk, self._run_offloaded):
+                # the answer of the worker is in, or its link has ended
+                await self.finalize(session_id)
+            return
+        if session.analysis_audio is None:
             return
         for chunk in await self._run_offloaded(session.analysis_audio.convert, pcm_chunk):
             await self.process_pcm_chunk(session_id, chunk)
@@ -349,7 +375,9 @@ class AudioAnalysisProvider(Provider):
         """
         if self.unloading:
             # Too late to be cancelled by unload(); the models are about to be freed.
-            self._sessions.pop(session_id, None)
+            session = self._sessions.pop(session_id, None)
+            if session is not None and session.worker is not None:
+                session.worker.leave(self.domain)
             return
         task = asyncio.current_task()
         if task is not None:
@@ -363,7 +391,10 @@ class AudioAnalysisProvider(Provider):
                     # the session ended on the held back audio: finalized, failed or cancelled
                     return
             try:
-                analysis = await self._finalize(session_id)
+                if session is not None and session.worker is not None:
+                    analysis = await session.worker.result(self.domain, self._run_offloaded)
+                else:
+                    analysis = await self._finalize(session_id)
             except AudioAnalysisError as err:
                 if session is not None:
                     await self._record_failure(session, err.reason, err.retry_at)
@@ -403,7 +434,9 @@ class AudioAnalysisProvider(Provider):
                         self.logger.warning(
                             "post_analysis raised for %s: %s", self.domain, err, exc_info=err
                         )
-            self._sessions.pop(session_id, None)
+            # a worker can answer after the same item started a session again
+            if self._sessions.get(session_id) is session:
+                self._sessions.pop(session_id, None)
         finally:
             if task is not None:
                 self._finalize_tasks.discard(task)
@@ -465,7 +498,9 @@ class AudioAnalysisProvider(Provider):
 
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress analysis session."""
-        self._sessions.pop(session_id, None)
+        session = self._sessions.pop(session_id, None)
+        if session is not None and session.worker is not None:
+            session.worker.leave(self.domain)
 
     async def abort(self, session_id: str, reason: str, retry_at: datetime | None = None) -> None:
         """

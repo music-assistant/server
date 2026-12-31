@@ -59,6 +59,7 @@ music-assistant-models==1.1.285
 mutagen==1.48.1
 niconico.py-ma==3.0.0
 nnAudio==0.3.4
+noiseprotocol==0.3.1
 numkong==7.8.7
 numpy==2.3.5
 onedrive-personal-sdk==0.1.7

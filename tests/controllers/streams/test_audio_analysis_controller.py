@@ -869,7 +869,7 @@ async def test_finalize_cleans_up_provider_sessions() -> None:
     """Verify provider._sessions is cleaned up after finalize."""
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(return_value=None)
@@ -886,6 +886,7 @@ async def test_provider_start_analysis_uses_media_type_for_version_gating() -> N
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.mass = MagicMock()
     provider.mass.streams.audio_analysis.get_audio_analysis_version = AsyncMock(return_value=None)
+    provider.mass.streams.audio_analysis.worker_pool.take.return_value = None
     provider._sessions = {}
     provider._start_analysis = AsyncMock(return_value=True)
     provider.domain = "test_domain"
@@ -924,7 +925,7 @@ async def test_finalize_swallows_finalize_exception_and_cleans_up() -> None:
     """
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(side_effect=RuntimeError("analysis failed"))

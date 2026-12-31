@@ -43,6 +43,7 @@ from music_assistant.constants import (
     UNKNOWN_ARTIST,
     AnalysisSpeed,
 )
+from music_assistant.controllers.streams.analysis_workers import AnalysisWorkerPool
 from music_assistant.controllers.streams.audio_analysis_codec import (
     decode,
     decode_extra_data,
@@ -488,6 +489,9 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         self._live_sources: dict[str, _LiveSourceAnalysis] = {}
         # Radio sessions by station uri, from their start until their last buffer ends.
         self._radio_analyses: dict[str, _RadioAnalysis] = {}
+        # The paired analysis workers: a provider that takes the analysis audio runs a
+        # session on a free link of one instead of on this server.
+        self.worker_pool = AnalysisWorkerPool(self.mass)
 
     def setup(self) -> None:
         """Register the nightly background scan task."""
@@ -504,6 +508,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
     async def close(self) -> None:
         """Drain in-flight sessions and chunk workers on shutdown."""
         try:
+            self.worker_pool.close()
             tasks = list(self._workers.values())
             self._workers.clear()
             if self._idle_unload_task is not None:
@@ -2239,22 +2244,29 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             # emptied, the format string is made again for two channels
             audio_format = dataclasses.replace(audio_format, channels=2, output_format_str="")
         provider_ids: set[str] = set()
-        for provider in providers:
-            if not self._is_offered(provider, streamdetails, source):
-                continue
-            try:
-                if await provider.start_analysis(
-                    session_id=session_key,
-                    streamdetails=streamdetails,
-                    audio_format=audio_format,
-                ):
-                    provider_ids.add(provider.instance_id)
-            except Exception as err:  # noqa: BLE001 - see the comment below
-                # provider.start_analysis is provider-implemented; skip the one that
-                # fails to start and keep the rest of the session going.
-                self.logger.warning(
-                    "Failed to start analysis on provider %s: %s", provider.name, err
-                )
+        try:
+            for provider in providers:
+                if not self._is_offered(provider, streamdetails, source):
+                    continue
+                try:
+                    if await provider.start_analysis(
+                        session_id=session_key,
+                        streamdetails=streamdetails,
+                        audio_format=audio_format,
+                    ):
+                        provider_ids.add(provider.instance_id)
+                except Exception as err:  # noqa: BLE001 - see the comment below
+                    # provider.start_analysis is provider-implemented; skip the one that
+                    # fails to start and keep the rest of the session going.
+                    self.logger.warning(
+                        "Failed to start analysis on provider %s: %s", provider.name, err
+                    )
+        except asyncio.CancelledError:
+            # the session is not tracked yet, so nothing else ends it on those that accepted
+            for provider in providers:
+                if provider.instance_id in provider_ids:
+                    self.mass.create_task(provider.cancel(session_key))
+            raise
         return provider_ids
 
     @staticmethod
