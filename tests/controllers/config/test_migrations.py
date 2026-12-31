@@ -47,10 +47,10 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_fixed_content_length,
     _migrate_drop_flow_mode_sample_rate,
     _migrate_drop_http_profile,
+    _migrate_drop_provider_network_settings,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
     _migrate_drop_upnp_network_scan,
-    _migrate_drop_vban_bind_ip,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -4006,26 +4006,34 @@ def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, 
 
 
 @pytest.mark.parametrize("section", ["values", "setup_data"])
-async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
+@pytest.mark.parametrize(
+    ("domain", "key"),
+    [("vban_receiver", "bind_ip"), ("lifx_entertainment", "broadcast_address")],
+)
+async def test_migrate_drops_the_network_setting_of_a_provider(
+    domain: str, key: str, section: str
+) -> None:
     """
-    The removed bind address is dropped from the VBAN receivers, not from another provider.
+    The removed network setting is dropped from its own provider, not from another one.
 
-    :param section: Where the receiver keeps what its setup collected.
+    :param domain: The provider that had the setting.
+    :param key: The removed setting.
+    :param section: Where the provider keeps what its setup collected.
     """
-    stored: dict[str, Any] = {"bind_ip": "192.0.2.2", "bind_port": 6981}
-    other: dict[str, Any] = {"domain": "other", section: {"bind_ip": "192.0.2.2"}}
+    stored: dict[str, Any] = {key: "192.0.2.2", "kept": 6981}
+    other: dict[str, Any] = {"domain": "other", section: {key: "192.0.2.2"}}
     data: dict[str, Any] = {
         "providers": {
-            "vban_receiver--1": {"domain": "vban_receiver", section: stored},
+            f"{domain}--1": {"domain": domain, section: stored},
             "other--1": deepcopy(other),
         }
     }
 
     assert await migrate(data) is True
 
-    assert stored == {"bind_port": 6981}
+    assert stored == {"kept": 6981}
     assert data["providers"]["other--1"] == other
-    assert _migrate_drop_vban_bind_ip(data) is False
+    assert _migrate_drop_provider_network_settings(data) is False
 
 
 @pytest.mark.parametrize(
@@ -4037,9 +4045,12 @@ async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver"}}},
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "setup_data": "broken"}}},
         {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "values": {"a": 1}}}},
+        {"providers": {"odd--1": {"domain": ["odd"], "values": {"bind_ip": "192.0.2.2"}}}},
     ],
 )
-def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any]) -> None:
+def test_migrate_drop_provider_network_settings_leaves_other_data_alone(
+    data: dict[str, Any],
+) -> None:
     """
     A missing or malformed provider config, or one without the setting, is left as it is.
 
@@ -4047,7 +4058,7 @@ def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any])
     """
     before = deepcopy(data)
 
-    assert _migrate_drop_vban_bind_ip(data) is False
+    assert _migrate_drop_provider_network_settings(data) is False
 
     assert data == before
 

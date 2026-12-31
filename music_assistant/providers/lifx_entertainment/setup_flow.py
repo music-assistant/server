@@ -10,23 +10,22 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from lifx_entertainment import LifxDevice, discover_devices
+from lifx_entertainment import LifxDevice
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.models.setup_flow import SetupFlowError, StepExpiredError
 
 from .constants import (
-    CONF_BROADCAST,
     CONF_DEVICES,
     CONF_EXTRA_HOSTS,
     CONF_GROUPING,
     CONF_LIGHTS,
-    DEFAULT_BROADCAST,
     DEFAULT_GROUPING,
     DISCOVERY_TIMEOUT_S,
     GROUPINGS,
 )
+from .discovery import discover_lights
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
@@ -40,7 +39,6 @@ _DISCOVERY_STEP_TIMEOUT = DISCOVERY_TIMEOUT_S + 12.0
 async def run_setup(session: SetupSession) -> None:
     """Run the LIFX discovery + light selection flow."""
     setup_data = session.context.setup_data
-    broadcast_default = str(setup_data.get(CONF_BROADCAST) or DEFAULT_BROADCAST)
     hosts_default = str(setup_data.get(CONF_EXTRA_HOSTS) or "")
     previous = {d.serial for d in parse_devices(setup_data.get(CONF_DEVICES))}
     grouping_default = str(setup_data.get(CONF_GROUPING) or DEFAULT_GROUPING)
@@ -49,13 +47,6 @@ async def run_setup(session: SetupSession) -> None:
         values = await session.form(
             [
                 ConfigEntry(key="discover_intro", type=ConfigEntryType.LABEL),
-                ConfigEntry(
-                    key=CONF_BROADCAST,
-                    type=ConfigEntryType.STRING,
-                    required=False,
-                    default_value=DEFAULT_BROADCAST,
-                    value=broadcast_default,
-                ),
                 ConfigEntry(
                     key=CONF_EXTRA_HOSTS,
                     type=ConfigEntryType.STRING,
@@ -66,15 +57,10 @@ async def run_setup(session: SetupSession) -> None:
             step_id="user",
             errors=errors,
         )
-        broadcast_default = str(values.get(CONF_BROADCAST) or DEFAULT_BROADCAST).strip()
         hosts_default = str(values.get(CONF_EXTRA_HOSTS) or "").strip()
         try:
             devices = await session.progress_until(
-                discover_devices(
-                    timeout=DISCOVERY_TIMEOUT_S,
-                    broadcast=broadcast_default,
-                    hosts=parse_hosts(hosts_default),
-                ),
+                discover_lights(session.mass, parse_hosts(hosts_default)),
                 step_id="discovering",
                 text="discovering",
                 expires_in=_DISCOVERY_STEP_TIMEOUT,
@@ -123,7 +109,6 @@ async def run_setup(session: SetupSession) -> None:
             continue
         grouping_default = str(selection.get(CONF_GROUPING) or DEFAULT_GROUPING)
         collected: dict[str, ConfigValueType] = {
-            CONF_BROADCAST: broadcast_default,
             CONF_EXTRA_HOSTS: hosts_default,
             CONF_GROUPING: grouping_default,
             CONF_DEVICES: json.dumps([d.to_dict() for d in picked]),
