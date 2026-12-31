@@ -311,7 +311,8 @@ def connect_account_server(
     Connect to a server of the account through the connections plex.tv lists for it.
 
     A local connection is preferred over a remote one, and that one over Plex Relay. A server
-    shared with the account is never reached locally.
+    shared with the account is never reached locally, and a remote or relay connection is only
+    used over HTTPS.
 
     Blocking IO: run in an executor thread.
 
@@ -323,7 +324,7 @@ def connect_account_server(
     :raises requests.ConnectionError: None of the server's connections answered.
     """
     resource, server_token = _find_account_server(auth_token, server_id, myplex_account)
-    urls: list[str] = resource.preferred_connections()
+    urls = _connection_urls(resource)
     session = requests.Session()
     # plexapi's own resource.connect() waits for every address to answer or time out, and
     # does not check which server answered
@@ -659,6 +660,20 @@ def _find_account_server(
     if not resource.accessToken:
         raise PlexServerAccessError("plex.tv returned no access token for this Plex server")
     return resource, str(resource.accessToken)
+
+
+def _connection_urls(resource: MyPlexResource) -> list[str]:
+    """
+    Return the addresses to try for a server, most preferred first.
+
+    :param resource: The plex.tv resource of the server.
+    """
+    # plain http would send the token unencrypted, which is only acceptable on the local
+    # network: tried at once, a remote address answering over http could get it even where
+    # https works
+    local_urls: list[str] = resource.preferred_connections(locations=["local"])
+    remote_urls: list[str] = resource.preferred_connections(ssl=True, locations=["remote", "relay"])
+    return local_urls + remote_urls
 
 
 def _connect_verified(

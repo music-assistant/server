@@ -171,6 +171,25 @@ def test_connect_refuses_another_server() -> None:
     assert {url for url, token, _ in network.requests if token} == {f"{RELAY_URL}/"}
 
 
+@pytest.mark.parametrize(
+    "http_url",
+    ["http://203.0.113.1:32400", "http://198.51.100.1:8443"],
+    ids=["remote", "relay"],
+)
+def test_remote_and_relay_connections_need_https(http_url: str) -> None:
+    """A remote or relay address is never tried over http, so the token is never sent there."""
+    network = _Network({http_url: SERVER_ID})
+    with pytest.raises(requests.exceptions.ConnectionError):
+        _connect(network)
+    assert not [url for url, _, _ in network.requests if url.startswith(f"{http_url}/")]
+
+
+def test_local_connection_may_use_http() -> None:
+    """On the local network a server without https is still reached over http."""
+    network = _Network({LOCAL_HTTP_URL: SERVER_ID})
+    assert _connect(network)._baseurl == LOCAL_HTTP_URL
+
+
 def test_connected_server_uses_the_default_timeout() -> None:
     """The short timeout for trying the addresses does not apply to later requests."""
     network = _Network({LOCAL_URL: SERVER_ID})
