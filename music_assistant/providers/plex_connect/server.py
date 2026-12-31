@@ -9,9 +9,10 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from aiohttp import web
+from aiohttp import hdrs, web
 from music_assistant_models.enums import EventType
 
+from music_assistant.helpers.util import format_ip_for_url
 from music_assistant.providers.plex.helpers import compute_client_id
 
 from .gdm import PlexGDMAdvertiser
@@ -309,7 +310,10 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             queue = self.provider.mass.players.get_active_queue(player)
             state = self._resolve_plex_state(player, queue)
 
-        local_ip = self.provider.mass.streams.publish_ip
+        # The address the app itself used, as it can be on another network than the players.
+        # Not the local address of the connection: that is the container's behind a port mapping.
+        address = request.url.host if hdrs.HOST in request.headers else None
+        address = address or self.provider.mass.streams.publish_ip
         version = build_version(self.provider.mass.version)
 
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -324,12 +328,12 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             platformVersion="{platform.release()}"
             deviceClass="{self.device_class}"
             state="{state}"
-            address="{local_ip}"
+            address="{address}"
             port="{self.port}"
             version="{version}"
             provides="client,player,pubsub-player">
-        <Connection protocol="http" address="{local_ip}" port="{self.port}"
-                    uri="http://{local_ip}:{self.port}" local="1"/>
+        <Connection protocol="http" address="{address}" port="{self.port}"
+                    uri="http://{format_ip_for_url(address)}:{self.port}" local="1"/>
     </Player>
 </MediaContainer>"""
         return web.Response(
