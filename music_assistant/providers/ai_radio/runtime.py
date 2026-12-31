@@ -78,6 +78,7 @@ from .helpers import (
     track_songinfo,
 )
 from .models import (
+    DJQueueState,
     PlannedSection,
     Slot,
 )
@@ -107,7 +108,7 @@ class AIRadioRuntimeMixin:
         config: ProviderConfig
         logger: logging.Logger
         _stations: dict[str, dict[str, Any]]
-        _armed_show_queues: dict[str, str]
+        _dj_queues: dict[str, DJQueueState]
 
         def get_setup_value(self, key: str, default: ConfigValueType = None) -> ConfigValueType:
             """Return a value collected by this provider's setup flow."""
@@ -499,7 +500,8 @@ class AIRadioRuntimeMixin:
             },
         )
         # read live, so a picture uploaded mid-show shows on the next clip
-        station = self._stations.get(self._armed_show_queues.get(queue_id, ""))
+        state = self._dj_queues.get(queue_id)
+        station = self._stations.get(state.station_id) if state is not None else None
         clip.metadata.images = UniqueList(
             [
                 station_custom_image(station)

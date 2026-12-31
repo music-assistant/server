@@ -32,7 +32,7 @@ from music_assistant.providers.ai_radio.constants import (
     CONF_WEATHER_PROVIDER,
     TTS_PRONUNCIATION_INSTRUCTIONS,
 )
-from music_assistant.providers.ai_radio.models import PlannedSection, Slot
+from music_assistant.providers.ai_radio.models import DJQueueState, PlannedSection, Slot
 from music_assistant.providers.ai_radio.runtime import AIRadioRuntimeMixin
 from tests.common import use_ai_controller
 
@@ -59,7 +59,7 @@ class DummyRuntime(ProviderEventRecorder, AIRadioRuntimeMixin):
         self.logger = logging.getLogger("tests.ai_radio.runtime")
         self._sections: dict[str, dict[str, Any]] = {}
         self._stations: dict[str, dict[str, Any]] = {}
-        self._armed_show_queues: dict[str, str] = {}
+        self._dj_queues: dict[str, DJQueueState] = {}
         self.config = cast("Any", StubConfig())
         self.instance_id = "ai_radio_test"
         self.domain = "ai_radio"
@@ -1207,7 +1207,9 @@ def test_clip_item_shows_the_picture_of_the_show_on_its_queue() -> None:
     )
     # the DJ plans a show's clips with a program that names no station
     program = {"id": "", "host_id": "rick"}
-    runtime._armed_show_queues = {"queue-1": "station_a"}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a")
+    }
     runtime._stations = {"station_a": {"id": "station_a", "image": uploaded.to_dict()}}
 
     item = runtime._section_to_clip_item("queue-1", "sess", program, _transition_section())
@@ -1220,7 +1222,10 @@ def test_clip_item_without_a_station_picture_shows_the_ai_radio_cover() -> None:
     """A clip of a show without an upload, or of a plain queue DJ, shows the AI Radio cover."""
     runtime = DummyRuntime()
     runtime._stations = {"station_a": {"id": "station_a"}}
-    runtime._armed_show_queues = {"queue-1": "station_a"}
+    runtime._dj_queues = {
+        "queue-1": DJQueueState("queue-1", "rick", "sess", station_id="station_a"),
+        "queue-2": DJQueueState("queue-2", "rick", "sess"),
+    }
     program = {"id": "", "host_id": "rick"}
 
     for queue_id in ("queue-1", "queue-2"):
