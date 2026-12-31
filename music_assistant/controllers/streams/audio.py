@@ -6449,18 +6449,21 @@ class StreamsAudio:
             return audio_source, 0, extra_input_args
         if stream_type == StreamType.HLS:
             assert isinstance(streamdetails.path, str)  # for type checking
-            substream = await self._radio.get_hls_substream(streamdetails.path)
             if streamdetails.media_type == MediaType.RADIO:
                 # HLS streams (especially the BBC) struggle when they're played directly
                 # with ffmpeg, where they just stop after some minutes,
                 # so we tell ffmpeg to loop around in this case.
-                start_segments, start_seconds = await self._radio.get_hls_radio_start(
-                    substream.path
-                )
+                (
+                    media_playlist_url,
+                    start_segments,
+                    start_seconds,
+                ) = await self._radio.get_hls_radio_source(streamdetails.path)
                 if streamdetails.data is None:
                     streamdetails.data = {}
                 if isinstance(streamdetails.data, dict):
                     streamdetails.data[STREAMDETAILS_HLS_START_SECONDS_KEY] = start_seconds
+                    # the title is read from the playlist that plays
+                    streamdetails.data["hls_media_playlist_url"] = media_playlist_url
                 extra_input_args += [
                     "-stream_loop",
                     "-1",
@@ -6475,6 +6478,8 @@ class StreamsAudio:
                     "-readrate_catchup",
                     str(HLS_RADIO_INPUT_CATCHUP),
                 ]
+                return media_playlist_url, seek_position, extra_input_args
+            substream = await self._radio.get_hls_substream(streamdetails.path)
             return substream.path, seek_position, extra_input_args
 
         # all other stream types (HTTP, FILE, etc)
