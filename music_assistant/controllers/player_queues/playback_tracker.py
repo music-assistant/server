@@ -74,6 +74,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.compare import compare_item_ids
 from music_assistant.helpers.json import serialize_to_json
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.helpers.util import get_changed_keys, percentage
 from music_assistant.models.music_provider import MusicProvider
@@ -1244,7 +1245,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         :param queue: The queue whose playback progressed.
         :param prev_state: The queue state before this update.
         :param new_state: The queue state after this update.
-        :param record_play: False to only report to the provider that streamed the item.
+        :param record_play: False when the item does not count as played: no play is recorded,
+            only the provider that streamed the item and the scrobblers hear about it.
         """
         queue_data = self._queue_data[queue.queue_id]
         # detect change in current index to report that a item has been played
@@ -1265,7 +1267,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             return
         assert media_item.uri is not None  # uri is set in __post_init__
 
-        if item_to_report.streamdetails and item_to_report.streamdetails.stream_error:
+        has_stream_error = bool(
+            item_to_report.streamdetails and item_to_report.streamdetails.stream_error
+        )
+        if has_stream_error:
             # an item that had a stream error is not recorded as played, but the provider that
             # streamed it still learns that its playback ended
             record_play = False
@@ -1351,13 +1356,27 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             player_id=self.player_id_for(queue.queue_id),
         )
         if record_play:
-            # signal 'media item played' event for external clients (e.g. Home Assistant);
-            # scrobbler plugins receive the same report through their own hook
+            # signal 'media item played' event for external clients (e.g. Home Assistant)
             self.mass.signal_event(
                 EventType.MEDIA_ITEM_PLAYED,
                 object_id=media_item.uri,
                 data=report,
             )
+
+        stopped_playing = (
+            prev_state["state"] == PlaybackState.PLAYING
+            and new_state["state"] != PlaybackState.PLAYING
+        )
+        # A newly active, not-yet-fully-played item also needs an immediate report for
+        # now-playing updates, and a transition out of playing needs one so displays can
+        # clear it even before 5s elapsed. Keep fully-played reports on the existing
+        # record_play path: short tracks can meet the completion threshold at position zero.
+        report_is_due = record_play or (
+            ((is_playing and not has_stream_error) or stopped_playing) and not fully_played
+        )
+        # a scrobbler can show what plays, so it only hears of a hidden item once that ended
+        is_finished_play = fully_played and not is_playing
+        if report_is_due and (is_finished_play or not get_shown_as(item_to_report)):
             self._report_to_scrobblers(report)
         state = (
             queue.state

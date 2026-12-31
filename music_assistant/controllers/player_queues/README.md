@@ -935,10 +935,16 @@ track is not double-counted on the end-of-queue idle transition.
 A play counts for the user of its queue item: the user whose request put it there, or the user a
 refill ran as. Every progress report goes to the music provider that streamed the item (never to
 another account of the same service). A report that counts as a play, while the item plays and
-once it ended, also goes to every scrobbler plugin and out as a `MEDIA_ITEM_PLAYED` event; a
-report after a stream error, of an item under 5 seconds that did not play to its end, or on
-resuming from idle or a pause does not. The controller also computes and applies resume positions
-for audiobooks and podcast episodes; a finished one starts over from the beginning.
+once it ended, also goes out as a `MEDIA_ITEM_PLAYED` event; a report after a stream error, of an
+item under 5 seconds that did not play to its end, or on resuming from idle or a pause does not.
+The scrobbler plugins also receive the reports that do not count as a play, so a track is
+announced as now playing on its start rather than at the completion threshold, and its playback
+ending is reported before that threshold. A track whose stream failed is never announced as
+playing, but the end of its playback is still reported: a display already showing it is told it
+stopped rather than left on the failed track until something else plays. While an item is hidden
+(`set_shown_as`), the scrobbler plugins hear of it only once it no longer plays and counts as fully
+played. The controller also computes and applies resume positions for audiobooks and podcast
+episodes; a finished one starts over from the beginning.
 
 Listening time is wall-clock time, kept only for audiobooks and podcasts (`listening_session`).
 A session runs while the queue plays one book, or episodes of one podcast, for one user, and
