@@ -25,11 +25,19 @@ from music_assistant.controllers.streams.analysis_link import (
     message_fields,
 )
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
+from music_assistant.models.audio_analysis_provider import AnalysisAudio
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable, Coroutine
+
+    from music_assistant_models.media_items import AudioFormat
 
     from music_assistant.mass import MusicAssistant
+
+    # Runs a blocking function off the event loop, as a provider does for its analysis work.
+    type _Offload = Callable[..., Awaitable[Any]]
+    # What a provider gets for a session: its result, the error of the worker or nothing.
+    type _Answer = AudioAnalysisData | AudioAnalysisError | None
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.audio_analysis.workers")
 
@@ -51,9 +59,10 @@ class PairedWorker:
 
 class WorkerConnection:
     """
-    A link that a paired worker keeps open, and the server end of the one session it carries.
+    A link that a paired worker keeps open, and the server end of the session it carries.
 
-    Nothing of the track is sent but what start() and send_audio() take.
+    A session is the analysis of one track by every provider that joins it before its audio
+    starts. Nothing of the track is sent but its analysis audio and what join() takes.
     """
 
     def __init__(self, mass: MusicAssistant, worker: PairedWorker, link: AnalysisLink) -> None:
@@ -67,94 +76,199 @@ class WorkerConnection:
         self.worker = worker
         # the analysis_version per provider domain the worker runs
         self.providers = link.providers
-        # whether a session took this link; a link is used once
-        self.in_use = False
+        # the session that took this link, None while it is idle; a link is used once
+        self.session_id: str | None = None
         self._mass = mass
         self._link = link
-        # the answer of the worker, None when the link ends without one
-        self._answer: asyncio.Future[tuple[MessageType, bytes] | None] = (
-            asyncio.get_running_loop().create_future()
-        )
+        self._audio: AnalysisAudio | None = None
+        self._duration: float | None = None
+        # per provider of the session: its settings, the chunks it fed and its answer
+        # (None when it left, has no result or the link ended)
+        self._settings: dict[str, dict[str, Any]] = {}
+        self._fed: dict[str, int] = {}
+        self._answers: dict[str, asyncio.Future[_Answer]] = {}
+        # the providers of the start message whose answer the worker still owes
+        self._owed: set[str] = set()
+        # keeps the stream in order: its start, each chunk once, its end
+        self._lock = asyncio.Lock()
+        self._chunks_sent = 0
+        self._started = False
+        self._ended = False
+        self._closed = False
 
-    async def start(
-        self, provider: str, sample_rate: int, duration: float | None, settings: dict[str, Any]
-    ) -> bool:
+    @property
+    def started(self) -> bool:
+        """Return whether the start message is sent, after which no provider can join."""
+        return self._started
+
+    @property
+    def closed(self) -> bool:
+        """Return whether the link has ended."""
+        return self._closed
+
+    def join(
+        self,
+        domain: str,
+        settings: dict[str, Any],
+        stream_format: AudioFormat,
+        duration: float | None,
+    ) -> None:
         """
-        Start the session on the worker, returning whether the worker still takes it.
+        Add a provider to the session, which is possible until its start message is sent.
 
-        :param provider: Domain of the provider that analyses.
-        :param sample_rate: Sample rate of the analysis audio that follows.
-        :param duration: Duration of the audio in seconds, if known.
+        :param domain: Domain of the provider.
         :param settings: The provider's settings that change the result.
+        :param stream_format: PCM format of the stream that is fed.
+        :param duration: Duration of the audio in seconds, if known.
         """
-        return await self._send(
-            MessageType.START,
-            {
-                "provider": provider,
-                "sample_rate": sample_rate,
-                "duration": duration,
-                "settings": settings,
-            },
-        )
+        if self._audio is None:
+            self._audio = AnalysisAudio(stream_format)
+            self._duration = duration
+        self._settings[domain] = settings
+        self._fed[domain] = 0
+        self._answers[domain] = asyncio.get_running_loop().create_future()
 
-    async def send_audio(self, chunk: bytes) -> bool:
+    async def feed(self, domain: str, pcm_chunk: bytes, offload: _Offload) -> bool:
         """
-        Send a chunk of analysis audio, returning whether the worker still takes audio.
+        Take the next chunk of the stream from a provider of the session.
 
-        Returns once the worker has room for it, so a slow worker slows down its sender.
+        Every provider feeds every chunk; the worker gets it once, as analysis audio. Returns
+        once the worker has room for it, so a slow worker slows down the session. Returns
+        False when the provider has its answer or the link has ended.
 
-        :param chunk: Mono 32-bit float PCM at the sample rate given to start().
+        :param domain: Domain of the provider that feeds.
+        :param pcm_chunk: PCM of the stream, in the format given to join().
+        :param offload: Runs a blocking function off the event loop.
         """
-        return await self._send(MessageType.AUDIO, chunk)
+        answer = self._answers[domain]
+        # the providers are fed the same chunks in the same order, so the count names the chunk
+        index = self._fed[domain]
+        self._fed[domain] = index + 1
+        async with self._lock:
+            if index == self._chunks_sent and not (self._ended or self._closed):
+                await self._send_in_order(self._send_chunk(pcm_chunk, offload))
+        return not answer.done()
 
-    async def result(self) -> AudioAnalysisData | None:
+    async def result(self, domain: str, offload: _Offload) -> AudioAnalysisData | None:
         """
-        Tell the worker that the audio is complete and return its result.
+        Return the result of a provider, after telling the worker that the audio is complete.
 
-        Returns None when the worker has no result or its link is lost.
+        Returns None when the worker has no result for it or the link has ended.
 
+        :param domain: Domain of the provider.
+        :param offload: Runs a blocking function off the event loop.
         :raises AudioAnalysisError: When the worker reports that the analysis failed.
         """
-        await self._send(MessageType.END)
-        if (answer := await self._answer) is None:
-            return None
-        try:
-            return await asyncio.to_thread(_read_answer, *answer)
-        except (AnalysisLinkError, LookupError, TypeError, ValueError, OverflowError) as err:
-            LOGGER.warning("Worker %s sent an answer that is not valid: %s", self.worker.name, err)
-            return None
+        answer = self._answers[domain]
+        async with self._lock:
+            # a provider that has its answer early leaves the audio going for the others
+            if not (answer.done() or self._ended or self._closed):
+                await self._send_in_order(self._send_end(offload))
+        outcome = await answer
+        if isinstance(outcome, AudioAnalysisError):
+            raise outcome
+        return outcome
+
+    def leave(self, domain: str) -> None:
+        """
+        Take a provider out of the session; the link closes when no provider waits any more.
+
+        :param domain: Domain of the provider.
+        """
+        if not self._started:
+            self._settings.pop(domain, None)
+        if not self._answers[domain].done():
+            self._answers[domain].set_result(None)
+        if all(answer.done() for answer in self._answers.values()):
+            self.close()
 
     def close(self) -> None:
         """Close the link, which cancels its session on the worker."""
-        self._set_answer(None)
+        self._end()
         self._mass.create_task(self._link.close())
 
     async def run(self) -> None:
         """
-        Read the link until its session ends: by the worker's answer or by the end of the link.
+        Read the link until its session is done or the link ends.
 
-        :raises AnalysisLinkError: When the link ends without an answer.
+        :raises AnalysisLinkError: When the link ends before every provider has its answer.
         """
         try:
-            # a worker only ever answers its session: whatever it sends ends its link
-            self._set_answer(await self._link.receive())
+            while True:
+                answer = await self._read_answer(*await self._link.receive())
+                if answer is None:
+                    LOGGER.warning(
+                        "Closing a link of analysis worker %s: it sent a message that is no "
+                        "answer of its session",
+                        self.worker.name,
+                    )
+                    return
+                domain, outcome = answer
+                self._owed.discard(domain)
+                # dropped for a provider that left
+                if not self._answers[domain].done():
+                    self._answers[domain].set_result(outcome)
+                if all(answer.done() for answer in self._answers.values()):
+                    return
         finally:
-            self._set_answer(None)
+            self._end()
 
-    def _set_answer(self, answer: tuple[MessageType, bytes] | None) -> None:
-        """Set what ended the session, None for the end of the link: the first call counts."""
-        if not self._answer.done():
-            self._answer.set_result(answer)
-
-    async def _send(self, kind: MessageType, payload: dict[str, Any] | bytes = b"") -> bool:
-        """Send a message, returning False when the session has ended or the link is lost."""
-        if self._answer.done():
-            return False
+    async def _read_answer(self, kind: MessageType, body: bytes) -> tuple[str, _Answer] | None:
+        """Return the provider and the answer of a message, None when it is no owed answer."""
         try:
-            await self._link.send(kind, payload)
+            domain, outcome = await asyncio.to_thread(_parse_answer, kind, body)
+        except AnalysisLinkError, LookupError, TypeError, ValueError, OverflowError:
+            return None
+        # nothing is owed before the start message: a worker cannot ask for anything
+        return (domain, outcome) if domain in self._owed else None
+
+    async def _send_in_order(self, part: Coroutine[Any, Any, None]) -> None:
+        """Send the next part of the stream; a part that is not sent whole ends the link."""
+        try:
+            await part
         except AnalysisLinkError:
-            return False
-        return True
+            self.close()
+        except BaseException:
+            # the stream now misses audio or holds half a message
+            self.close()
+            raise
+
+    async def _send_chunk(self, pcm_chunk: bytes, offload: _Offload) -> None:
+        """Send a chunk of the stream as analysis audio."""
+        assert self._audio is not None  # for type checking
+        await self._send_audio(await offload(self._audio.convert, pcm_chunk))
+        self._chunks_sent += 1
+
+    async def _send_end(self, offload: _Offload) -> None:
+        """Send the analysis audio that is still held back, then the end of the audio."""
+        assert self._audio is not None  # for type checking
+        await self._send_audio(await offload(self._audio.flush))
+        await self._link.send(MessageType.END)
+        self._ended = True
+
+    async def _send_audio(self, chunks: list[bytes]) -> None:
+        """Send chunks of analysis audio, after the start message when they are the first."""
+        assert self._audio is not None  # for type checking
+        if not self._started:
+            self._started = True
+            self._owed = set(self._settings)
+            await self._link.send(
+                MessageType.START,
+                {
+                    "sample_rate": self._audio.audio_format.sample_rate,
+                    "duration": self._duration,
+                    "providers": self._settings,
+                },
+            )
+        for chunk in chunks:
+            await self._link.send(MessageType.AUDIO, chunk)
+
+    def _end(self) -> None:
+        """Mark the link as ended: a provider without an answer gets none."""
+        self._closed = True
+        for answer in self._answers.values():
+            if not answer.done():
+                answer.set_result(None)
 
 
 class AnalysisWorkerPool:
@@ -224,18 +338,28 @@ class AnalysisWorkerPool:
         """
         return [conn for conn in self._connections if conn.worker.id == worker_id]
 
-    def take(self, domain: str, analysis_version: int) -> WorkerConnection | None:
+    def take(self, session_id: str, domain: str, analysis_version: int) -> WorkerConnection | None:
         """
-        Return an idle link for a session of a provider, None when no worker has one.
+        Return the link a provider joins for a session, None when it runs on this server.
 
-        A worker is used for a provider only when it runs it at the same analysis_version.
+        The providers of a session share one link, until its start message is sent. A worker
+        is used for a provider only when it runs it at the same analysis_version.
 
+        :param session_id: The analysis session ID.
         :param domain: Domain of the provider.
         :param analysis_version: The analysis_version of the provider on this server.
         """
-        for connection in self._connections:
-            if not connection.in_use and connection.providers.get(domain) == analysis_version:
-                connection.in_use = True
+        joinable = [conn for conn in self._connections if not (conn.started or conn.closed)]
+        for connection in joinable:
+            if connection.session_id == session_id:
+                # a track is on one worker: what that worker does not run stays here
+                runs_it = connection.providers.get(domain) == analysis_version
+                return connection if runs_it else None
+        for connection in joinable:
+            if connection.session_id is None and (
+                connection.providers.get(domain) == analysis_version
+            ):
+                connection.session_id = session_id
                 return connection
         return None
 
@@ -302,16 +426,17 @@ class AnalysisWorkerPool:
         )
 
 
-def _read_answer(kind: MessageType, body: bytes) -> AudioAnalysisData | None:
-    """Return the result a worker answered with, raising the error it reported instead."""
+def _parse_answer(kind: MessageType, body: bytes) -> tuple[str, _Answer]:
+    """Return the provider domain and the result or error a worker answered with."""
+    if kind not in (MessageType.RESULT, MessageType.ERROR):
+        raise ValueError(f"unexpected {kind.name} message")
+    fields = message_fields(body)
+    domain = str(fields["provider"])
     if kind is MessageType.RESULT:
-        analysis = message_fields(body)["analysis"]
-        return None if analysis is None else AudioAnalysisData.from_dict(analysis)
-    if kind is MessageType.ERROR:
-        fields = message_fields(body)
-        retry_at = fields.get("retry_at")
-        raise AudioAnalysisError(
-            str(fields["reason"]),
-            None if retry_at is None else datetime.fromtimestamp(retry_at, UTC),
-        )
-    raise ValueError(f"unexpected {kind.name} message")
+        analysis = fields["analysis"]
+        return domain, None if analysis is None else AudioAnalysisData.from_dict(analysis)
+    retry_at = fields.get("retry_at")
+    return domain, AudioAnalysisError(
+        str(fields["reason"]),
+        None if retry_at is None else datetime.fromtimestamp(retry_at, UTC),
+    )

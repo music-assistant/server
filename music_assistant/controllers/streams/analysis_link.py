@@ -49,16 +49,18 @@ class MessageType(IntEnum):
 
     # worker: its "protocol" number and "providers", the analysis_version per provider domain
     HELLO = 1
-    # server: the "provider" domain, the "sample_rate" and "duration" of the audio, and the
-    # "settings" of the provider that change the result
+    # server: the "sample_rate" and "duration" of the audio, and the "providers" of the
+    # session: per provider domain its settings that change the result
     START = 2
     # server: a chunk of analysis audio (mono 32-bit float PCM)
     AUDIO = 3
     # server: the audio is complete
     END = 4
-    # worker: the "analysis" as AudioAnalysisData.to_dict(), None when it has no result
+    # worker, once per provider: its "provider" domain and the "analysis" as
+    # AudioAnalysisData.to_dict(), None when it has no result
     RESULT = 5
-    # worker: the "reason" the analysis failed and "retry_at", a Unix time or None
+    # worker, in place of a result: the "provider" domain, the "reason" the analysis failed
+    # and "retry_at", a Unix time or None
     ERROR = 6
 
 

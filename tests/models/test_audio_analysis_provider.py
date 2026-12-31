@@ -51,6 +51,7 @@ def _provider_arguments() -> tuple[MagicMock, MagicMock, MagicMock]:
     mass.streams.audio_analysis.set_audio_analysis = AsyncMock()
     mass.streams.audio_analysis.record_analysis_failure = AsyncMock()
     mass.streams.audio_analysis.clear_analysis_failure = AsyncMock()
+    mass.streams.audio_analysis.worker_pool.take.return_value = None
     manifest = MagicMock()
     manifest.domain = "test_stub_provider"
     config = MagicMock()

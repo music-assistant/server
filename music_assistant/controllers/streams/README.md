@@ -99,7 +99,7 @@ controllers/streams/
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
   analysis_link.py     - AnalysisLink: the encrypted link between the server and an analysis worker, with both of its ends
-  analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of a session on one
+  analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of the session of a track on one
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants: buffer sizes, the pacing of streams to players (`PacingProfile`, head starts, `output_pacing_args`), timeouts and config keys
@@ -662,33 +662,37 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 ### Analysis Workers
 
-A provider that takes the analysis audio can run a session on an analysis worker: another machine that is paired with this server and opens links to it. The server keeps the rest of the session: it decides what is analysed, makes the analysis audio, stores the result and records a failure. Loudness and AcoustID always run on the server.
+A provider that takes the analysis audio can run a session on an analysis worker: another machine that is paired with this server and opens links to it. The providers of a track share one link, so its audio is sent once. The server keeps the rest of the session: it decides what is analysed, makes the analysis audio, stores the result and records a failure. Loudness and AcoustID always run on the server.
 
 - `analysis_link.py` is the link, with both of its ends: `AnalysisLink.accept()` for the server and `AnalysisLink.connect()` for a worker.
-- `analysis_workers.py` holds the paired workers and their open links (`AnalysisWorkerPool`, on the analysis controller as `worker_pool`) and the server end of a session on a link (`WorkerConnection`).
+- `analysis_workers.py` holds the paired workers and their open links (`AnalysisWorkerPool`, on the analysis controller as `worker_pool`) and the server end of the session of a track on a link (`WorkerConnection`).
 - `AudioAnalysisProvider` chooses between a worker and the server when a session starts, for every provider alike.
 
 **The link.** A worker opens a WebSocket to `LINK_PATH` on the web port of the server. The route asks for no sign-in: a worker has no user, and proves that it holds the key it was paired with. It sends its id in clear and starts a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) with that key as the pre-shared key. An id that is not paired and a wrong key fail the handshake the same way, and the server closes the WebSocket (`CLOSE_NOT_PAIRED`). Nothing else is read before the handshake is done, and every message after it is encrypted. A Noise message holds at most 65,535 bytes and a second of analysis audio is up to 192,000, so a message is split over as many WebSocket frames as it needs and joined at the other end.
 
-**A session.** A link carries one session and is not used again, so a worker keeps as many links open as it runs sessions at once.
+**A session.** A link carries the session of one track, for every provider the worker runs for it, and is not used again. So a worker keeps as many links open as it analyses tracks at once.
 
 | Message | From | Holds |
 |---|---|---|
 | hello | worker | The protocol number (`LINK_PROTOCOL`) and the `analysis_version` of every provider it runs |
-| start | server | The provider domain, the sample rate, the duration and the provider's `analysis_settings` |
+| start | server | The sample rate, the duration and the providers of the session, each with the values of its `analysis_settings` |
 | audio | server | A chunk of analysis audio |
 | end | server | Nothing: the audio is complete |
-| result or error | worker | The analysis, or the reason it failed and when a retry is allowed |
+| result or error | worker | One per provider of the start message, with its domain: the analysis, or the reason it failed and when a retry is allowed |
 
-A hello with another protocol number is refused with a reason the worker can show (`CLOSE_UNSUPPORTED_PROTOCOL`). After its hello a link waits in the pool. `AudioAnalysisProvider.start_analysis()` takes an idle link of a worker that runs the provider at the `analysis_version` of the server. A result of another version would be stored under the wrong one, so such a worker is not used for that provider; its links stay in the pool, where `connections_of()` shows what it runs. Without a matching idle link the session runs on the server. A session stays where it started.
+A hello with another protocol number is refused with a reason the worker can show (`CLOSE_UNSUPPORTED_PROTOCOL`). After its hello a link waits in the pool. The analysis controller offers a session to every provider before its first audio, and each `AudioAnalysisProvider.start_analysis()` asks the pool for a link (`take()`). The first provider that a worker runs at the `analysis_version` of the server takes an idle link for the track, and the providers after it join that link. A result of another version would be stored under the wrong one, so a provider that the worker of the track does not run at that version runs on the server: a track is on one worker. Without a matching idle link a provider runs on the server as well. A provider stays where it started. `connections_of()` shows what the links of a worker run.
 
-A session on a worker sends each chunk of analysis audio where a local one calls `process_pcm_chunk()`, and `finalize()` waits for the answer of the worker where a local one calls `_finalize()`. The same code stores the result, or records the error with its reason and retry time, as for a local session. A send returns once the worker has room for the audio, so a slow worker slows down its own session only and a stuck one runs into `CHUNK_HANG_GUARD_SECONDS`. Closing the link is what cancels a session: a session that is cancelled or aborted and a provider that unloads close it. A link that is lost ends its session without a result and without a failure, so the track is analysed on a later play or scan. Both ends ping (`LINK_HEARTBEAT_SECONDS`), so the links of a worker that is gone are dropped within a minute. An end answers a ping only while it reads its link, so a worker keeps reading while it computes.
+`WorkerConnection` owns the stream of the track. The start message goes out with the first audio and lists the providers that joined; none can join after it, and a track that starts a session again while its last one waits for answers gets a fresh link. Every provider feeds every chunk at its own pace, as the controller hands it out. The connection makes the analysis audio of a chunk the first time it is fed and sends it once, in order. The end message follows when the first provider without an answer finalizes.
+
+A worker answers per provider, and may answer before the end of the audio. That provider is finalized at its next chunk, while the audio goes on for the others. The same code stores the result, or records the error with its reason and retry time, as for a local session. The link is done once every provider has its answer.
+
+A send returns once the worker has room for the audio, so a slow worker slows down its own track only and a stuck one runs into `CHUNK_HANG_GUARD_SECONDS`. A chunk that is not sent whole, because that guard cancelled it or the link failed, leaves a broken stream and ends the link. A link that ends early or is lost ends its providers without a result and without a failure, so the track is analysed on a later play or scan. A provider that is cancelled or aborted, or that unloads, leaves the session: before the start message it is left out of it, after it its answer is dropped. There is no cancel message: the link closes when no provider waits any more, which ends the work on the worker. Both ends ping (`LINK_HEARTBEAT_SECONDS`), so the links of a worker that is gone are dropped within a minute. An end answers a ping only while it reads its link, so a worker keeps reading while it computes.
 
 **What a worker gets.** These limits follow from the [usage policy](https://github.com/music-assistant/.github/blob/main/USAGE_POLICY.md) and must stay:
 
 - Only analysis audio leaves the server: mono and never above 48 kHz. Never the PCM a player gets.
 - Nothing that names the track: no item id, name, artist, uri, provider or address. The start message is all a worker is told.
-- The server pushes. A worker cannot ask for anything: the one message it sends after its hello is the answer of its session, and a message from an idle worker ends its link.
+- The server pushes. A worker cannot ask for anything: the only messages it sends after its hello are the answers of its session, and any other message ends its link.
 - Only a paired worker gets audio, and only after the handshake.
 
 **Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker.

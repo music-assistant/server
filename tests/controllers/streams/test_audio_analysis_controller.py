@@ -869,7 +869,7 @@ async def test_finalize_cleans_up_provider_sessions() -> None:
     """Verify provider._sessions is cleaned up after finalize."""
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(return_value=None)
@@ -924,7 +924,7 @@ async def test_finalize_swallows_finalize_exception_and_cleans_up() -> None:
     """
     provider = MagicMock(spec=AudioAnalysisProvider)
     provider.logger = MagicMock()
-    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData)}
+    provider._sessions = {"test_session": MagicMock(spec=AnalysisSessionData, worker=None)}
     provider._finalize_tasks = set()
     provider.unloading = False
     provider._finalize = AsyncMock(side_effect=RuntimeError("analysis failed"))
