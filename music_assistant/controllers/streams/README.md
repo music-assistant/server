@@ -308,7 +308,8 @@ A live source skips the buffer and the steps up to the encode: `get_audio_source
 | `GET /info` | `_handle_info_request` | The reachability probe (see [Network Architecture](#network-architecture)) |
 | `get_stream()` | | Raw PCM of the same media, for player providers that consume it directly (see [Players by Trait](#players-by-trait)) |
 | `open_audio_source_stream()` | | Selects a live source that plays on a player, so a raw PCM consumer can pick its format first |
-| `get_item_stream()` | | Raw PCM of one item, for a provider that needs its audio outside a queue (see [An Item outside a Queue](#an-item-outside-a-queue)) |
+| `get_item_stream()` | | The audio of one item as raw PCM, WAV, FLAC, MP3 or AAC, for a provider that needs it outside a queue (see [An Item outside a Queue](#an-item-outside-a-queue)) |
+| `get_item_download()` | | The same audio as fast as it can be read, only from the user's own files (see [An Item outside a Queue](#an-item-outside-a-queue)) |
 
 The flow, single and source routes also serve the parts of an HLS stream, under their url plus `/index.m3u8`, `/init.mp4` or `/<n>.m4s`, and plus `/media.m3u8` for a track as HLS (see [Audio Passthrough](#audio-passthrough)).
 
