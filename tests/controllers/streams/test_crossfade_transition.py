@@ -72,6 +72,7 @@ async def test_flow_repeat_preload_preserves_progress_and_duration(
     controller._queue_data = {queue.queue_id: data}
     mass.player_queues.queue_data.return_value = data
     mass.player_queues.get.return_value = queue
+    mass.streams.start_after_fade.return_value = None
     tasks: list[asyncio.Task[None]] = []
     mass.create_task.side_effect = lambda coro, **_kwargs: tasks.append(asyncio.create_task(coro))
     controller._enqueue_next_item = MagicMock()  # type: ignore[method-assign]

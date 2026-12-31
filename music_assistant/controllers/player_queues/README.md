@@ -396,7 +396,9 @@ player after a restart of Home Assistant: the queue then counts on from the posi
 the player is not paused.
 
 Outside flow mode the player reports the time of its play of the current item, which is added to
-the position that play started at (`current_play_start`). A track that repeats itself shares its
+the position that play started at (`current_play_start`). A next item that its player already
+fetched, with the fade out of the item before it, starts where that fade left it, also when the
+queue loads it again (`StreamsController.start_after_fade`). A track that repeats itself shares its
 stream details between its plays, and the next play loads (or a fade into it starts) while the
 play before it runs on: the queue keeps the start of that play (`running_play`) until the player
 counts back from its last seconds, or reports a time past the end of the track. After a seek

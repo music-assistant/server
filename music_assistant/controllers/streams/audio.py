@@ -402,7 +402,14 @@ class CrossfadeHandover:
 
 
 class ItemStreamMarks(Protocol):
-    """Takes the two points that divide the stream of a queue item with a fade at either end."""
+    """Takes the points that divide the stream of a queue item with a fade at either end."""
+
+    def lead_in_started(self, start_position: float) -> None:
+        """
+        Take the start of the item, for a stream that starts with the fade into it.
+
+        :param start_position: The position in the item its stream counts from, in seconds.
+        """
 
     def lead_in_ended(self, size: int, position_ms: int) -> None:
         """
@@ -3069,6 +3076,8 @@ class StreamsAudio:
                 self.mass.player_queues.keep_play_start(queue_item, handover.elapsed_time_offset)
             # reported media-time (TRIM + CF) is decoupled from the raw buffer seek below (X)
             streamdetails.seek_position = handover.elapsed_time_offset
+            if marks is not None:
+                marks.lead_in_started(handover.elapsed_time_offset)
             # continue the boundary mix live where the outgoing stream stopped
             # consuming it (the POST portion, this item's blended intro)
             if (mix := handover.stream) is not None:
