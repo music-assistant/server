@@ -48,6 +48,16 @@ MAX_ERROR_DETAIL_CHARS = 200
 class RequestRefusedError(InvalidDataError):
     """The endpoint refused the request itself, such as for a path or a tool it does not have."""
 
+    def __init__(self, message: str, status: int) -> None:
+        """
+        Initialize the error.
+
+        :param message: What the endpoint answered.
+        :param status: The HTTP status of its answer.
+        """
+        super().__init__(message)
+        self.status = status
+
 
 async def list_models(mass: MusicAssistant, base_url: str, api_key: str, timeout: int) -> list[str]:
     """
@@ -148,6 +158,7 @@ async def web_search_completion(
     """
     if model in no_search_models:
         return await chat_completion(mass, base_url, api_key, model, prompt, timeout)
+    # the error text of an endpoint can quote the prompt, so the logged reason is a fixed one
     reason = "the endpoint has no Responses API"
     try:
         payload = await _request(
@@ -164,9 +175,11 @@ async def web_search_completion(
                 "tool_choice": "required" if force else "auto",
             },
         )
+    except RequestRefusedError as err:
+        payload, reason = {}, f"the endpoint refused the search request ({err.status})"
     # an API key can be allowed to use chat completions only, which is refused as a login
-    except (RequestRefusedError, LoginFailed) as err:
-        payload, reason = {}, str(err)
+    except LoginFailed:
+        payload, reason = {}, "the endpoint refused the API key for the search request"
     # some servers answer a path they do not have with a success status and an error object
     if not isinstance(payload.get("output"), list):
         answer = await chat_completion(mass, base_url, api_key, model, prompt, timeout)
@@ -490,7 +503,7 @@ async def _request(
         raise ProviderUnavailableError(msg)
     if status >= 400:
         msg = f"The endpoint returned an error ({status}): {_error_detail(body)}"
-        raise RequestRefusedError(msg)
+        raise RequestRefusedError(msg, status)
     try:
         payload = json_loads(body)
     except JSON_DECODE_EXCEPTIONS as err:

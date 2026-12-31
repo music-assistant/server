@@ -1280,7 +1280,7 @@ async def test_the_citations_of_a_web_search_are_cut(
 @pytest.mark.parametrize(
     ("status", "reply"),
     [
-        (400, {}),
+        (400, {"error": {"message": "Can not search for: news"}}),
         (404, {}),
         (401, {}),
         (200, {"error": "Unexpected endpoint. (POST /v1/responses)"}),
@@ -1292,7 +1292,8 @@ async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
     """
     Later queries of a model that can not search go to chat completions directly.
 
-    That includes an API key that may only use chat completions, and the log says so once.
+    That includes an API key that may only use chat completions. The log says so once, without
+    the error text of the endpoint, which can quote the prompt.
     """
     provider = await _provider_replying(mass, status, reply)
 
@@ -1302,6 +1303,7 @@ async def test_a_model_refusing_a_web_search_is_asked_without_one_from_then_on(
     refused = ["/responses", "/chat/completions"]
     assert _asked_paths(mass) == [*refused, "/chat/completions", *refused]
     assert caplog.text.count("answers without a web search") == 2
+    assert "news" not in caplog.text
 
 
 @pytest.mark.parametrize(
