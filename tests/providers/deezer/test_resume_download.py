@@ -86,13 +86,20 @@ async def _stream(monkeypatch: pytest.MonkeyPatch, cdn: _Cdn, received: bytearra
 async def test_dropped_download_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
     """The audio is the same as without the drops, also when one falls inside a chunk."""
     undisturbed, resumed = bytearray(), bytearray()
-    cdn = _Cdn(dropped_at=[5000, 12288])
+    # more drops than there are resume delays, each after new audio
+    cdn = _Cdn(dropped_at=[5000, 12288, 14000, 16000])
 
     await _stream(monkeypatch, _Cdn(dropped_at=[]), undisturbed)
     await _stream(monkeypatch, cdn, resumed)
 
     assert resumed == undisturbed
-    assert cdn.requested_ranges == [None, "bytes=5000-", "bytes=12288-"]
+    assert cdn.requested_ranges == [
+        None,
+        "bytes=5000-",
+        "bytes=12288-",
+        "bytes=14000-",
+        "bytes=16000-",
+    ]
 
 
 async def test_gives_up_when_resuming_brings_no_audio(monkeypatch: pytest.MonkeyPatch) -> None:
