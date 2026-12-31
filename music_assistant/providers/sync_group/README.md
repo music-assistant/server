@@ -267,7 +267,8 @@ leader does not report playing on the input, the group dissolves after the idle 
 ```
 
 The group's queue pauses the same way when its leader has no pause of its own, or one that would
-stop it: the group reports `stops_on_pause` from the protocol of its session.
+stop it: the group reports `stops_on_pause` from the protocol of its session. That includes a leader
+that can pause, but not on that protocol, such as an AirPlay speaker that leads a Sendspin session.
 
 ### Stopping Playback
 
