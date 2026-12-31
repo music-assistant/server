@@ -157,6 +157,7 @@ def test_sync_updates_only_a_winning_resume_point(
         item_id=1,
         date_added=OLD,
         images=[],
+        rating=None,
         provider_mappings={mapping},
         artist_links=frozenset(),
         authors=(),

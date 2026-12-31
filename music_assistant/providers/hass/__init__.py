@@ -43,6 +43,7 @@ from music_assistant_models.enums import (
     StreamType,
 )
 from music_assistant_models.errors import (
+    InvalidDataError,
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
@@ -589,18 +590,19 @@ class HomeAssistantProvider(PluginProvider):
 
     async def get_user_details(self, ha_user_id: str) -> tuple[str | None, str | None, str | None]:
         """
-        Get user username, display name and avatar URL from Home Assistant.
+        Get user username, display name and picture path from Home Assistant.
 
         Looks up the user in config/auth/list for username, and the person entity
-        for display name and picture URL.
+        for display name and picture. The picture path can be passed to resolve_image; a
+        picture that is not served by Home Assistant itself is left out.
 
         :param ha_user_id: Home Assistant user ID.
-        :return: Tuple of (username, display_name, avatar_url) or all None if not found.
+        :return: Tuple of (username, display_name, picture_path) or all None if not found.
         """
         try:
             username: str | None = None
             display_name: str | None = None
-            avatar_url: str | None = None
+            picture_path: str | None = None
 
             # Get username from config/auth/list (admin endpoint, we have admin access)
             try:
@@ -615,16 +617,7 @@ class HomeAssistantProvider(PluginProvider):
             except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
                 self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA user list: %s", err)
 
-            # Get external URL for building avatar URL
-            ha_url: str | None = None
-            try:
-                network_urls = await self.hass.send_command("network/url")
-                if network_urls:
-                    ha_url = network_urls.get("external") or network_urls.get("internal")
-            except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
-                self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA network URLs: %s", err)
-
-            # Find person linked to this HA user ID for display name and avatar
+            # Find person linked to this HA user ID for display name and picture
             try:
                 persons = await self.hass.send_command("person/list")
                 # person/list returns {storage: [...], config: [...]}
@@ -634,21 +627,22 @@ class HomeAssistantProvider(PluginProvider):
                         # Person name takes priority for display name
                         if person_name := person.get("name"):
                             display_name = person_name
-                        if (person_picture := person.get("picture")) and ha_url:
-                            avatar_url = f"{ha_url.rstrip('/')}{person_picture}"
+                        person_picture = person.get("picture") or ""
+                        if person_picture.startswith(IMAGE_PATH_PREFIXES):
+                            picture_path = person_picture
                         break
             except Exception as err:  # noqa: BLE001 - optional detail, HA errors vary
                 self.logger.log(VERBOSE_LOG_LEVEL, "Failed to get HA person details: %s", err)
 
             self.logger.log(
                 VERBOSE_LOG_LEVEL,
-                "get_user_details for %s: username=%s, display_name=%s, avatar_url=%s",
+                "get_user_details for %s: username=%s, display_name=%s, picture_path=%s",
                 ha_user_id,
                 username,
                 display_name,
-                avatar_url,
+                picture_path,
             )
-            return username, display_name, avatar_url
+            return username, display_name, picture_path
         except Exception as err:  # noqa: BLE001 - any failure means no user details
             self.logger.warning("Failed to get HA user details: %s", err)
             return None, None, None
@@ -728,7 +722,7 @@ class HomeAssistantProvider(PluginProvider):
         data = response.get("data") if isinstance(response, dict) else None
         if not data:
             msg = f"AI Task returned no data in response: {result}"
-            raise MusicAssistantError(msg)
+            raise InvalidDataError(msg)
         return str(data)
 
     async def ai_generate_image(self, prompt: str, engine_id: str | None = None) -> bytes:
@@ -987,7 +981,7 @@ class HomeAssistantProvider(PluginProvider):
             if not hass_state:
                 control.volume_level = 0
             elif entity_platform == "media_player":
-                control.volume_level = int(hass_state["attributes"].get("volume_level", 0) * 100)
+                control.volume_level = round(hass_state["attributes"].get("volume_level", 0) * 100)
             else:
                 control.volume_level = try_parse_int(hass_state["state"]) or 0
             control.volume_set = partial(self._handle_player_control_volume_set, entity_id)
@@ -1086,7 +1080,7 @@ class HomeAssistantProvider(PluginProvider):
             if "friendly_name" in attributes:
                 player_control.name = get_control_name(entity_id, attributes["friendly_name"])
             if player_control.supports_volume and "volume_level" in attributes:
-                player_control.volume_level = int(attributes.get("volume_level", 0) * 100)
+                player_control.volume_level = round(attributes.get("volume_level", 0) * 100)
             if player_control.supports_mute and "is_volume_muted" in attributes:
                 player_control.volume_muted = bool(attributes.get("is_volume_muted"))
         self.mass.players.update_player_control(entity_id)

@@ -7,7 +7,6 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 import aiohttp
 import defusedxml.ElementTree as DefusedET
-from async_upnp_client.search import async_search
 from music_assistant_models.enums import ChannelLayout, PlayerType, RepeatMode
 
 from music_assistant.helpers.util import try_parse_duration
@@ -16,6 +15,8 @@ from .constants import HOST_CHECK_TIMEOUT, PROTOCOL_ID_PREFIX, RENDERER_QUERY_TI
 
 if TYPE_CHECKING:
     from async_upnp_client.utils import CaseInsensitiveDict
+
+    from music_assistant.mass import MusicAssistant
 
 # Only the Raumfeld host publishes this UPnP device, so searching for it finds the host and
 # none of the speakers.
@@ -207,11 +208,11 @@ def parse_control_url(description_xml: str | None, service: str) -> str | None:
     return None
 
 
-async def discover_hosts() -> list[str]:
+async def discover_hosts(mass: MusicAssistant) -> list[str]:
     """
     Return the addresses of the Raumfeld hosts that answer a search of the network.
 
-    :raises OSError: When the network cannot be searched.
+    :param mass: The MusicAssistant instance to search with.
     """
     found: list[str] = []
 
@@ -222,7 +223,9 @@ async def discover_hosts() -> list[str]:
         if (host := urlparse(headers.get("location") or "").hostname) and host not in found:
             found.append(host)
 
-    await async_search(on_response, timeout=_DISCOVERY_TIMEOUT, search_target=_HOST_SEARCH_TARGET)
+    await mass.discovery.search_upnp_devices(
+        on_response, _HOST_SEARCH_TARGET, timeout=_DISCOVERY_TIMEOUT
+    )
     return found
 
 

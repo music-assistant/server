@@ -20,6 +20,7 @@ from music_assistant.providers.filesystem_google_drive.provider import (
     _translate_errors,
 )
 from music_assistant.providers.filesystem_local import LocalFileSystemProvider
+from music_assistant.providers.filesystem_local.constants import CONF_ENTRY_RATINGS_AS_LIKES
 
 
 def _make_provider(
@@ -158,7 +159,7 @@ async def test_async_init_with_whole_drive_root() -> None:
 
 
 async def test_options_match_local_files() -> None:
-    """The options are those of a Local files source."""
+    """The options are those of a Local files source, without the ratings it can not read."""
     provider, mocks = _make_provider()
     mocks.mass.config.get.return_value = {"content_type": "podcasts"}
     mocks.mass.config.decrypt_string.side_effect = lambda value: value
@@ -166,3 +167,4 @@ async def test_options_match_local_files() -> None:
     entries = await provider.get_config_entries()
 
     assert entries == await LocalFileSystemProvider.get_config_entries(provider)
+    assert CONF_ENTRY_RATINGS_AS_LIKES.key not in {entry.key for entry in entries}

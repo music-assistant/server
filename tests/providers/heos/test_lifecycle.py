@@ -63,6 +63,7 @@ async def _register(scenario: Scenario, device: MagicMock) -> HeosPlayer:
     """Register the protocol of a HEOS device the way discovery sets it up."""
     provider: Any = scenario.mass.get_provider("heos") or await scenario.add_provider("heos")
     provider._heos_queue = MagicMock()
+    provider.wait_for_reconnect = AsyncMock()
     protocol = HeosPlayer(provider, device)
     protocol.set_device_info()
     await scenario.mass.players.register(protocol)

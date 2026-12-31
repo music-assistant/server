@@ -24,6 +24,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     current_user,
     sendspin_player_id,
 )
+from tests.common import bare_queue_controller
 
 ALLOWED_PLAYER = "kitchen"
 OTHER_PLAYER = "living_room"
@@ -92,7 +93,7 @@ def _controller(
     *players: SimpleNamespace, leaders: dict[str, str] | None = None
 ) -> PlayerQueuesController:
     """Build a bare queue controller over a registry of players, without any queue."""
-    controller = PlayerQueuesController.__new__(PlayerQueuesController)
+    controller = bare_queue_controller()
     controller.mass = SimpleNamespace(  # type: ignore[assignment]
         players=_Players(players, leaders or {})
     )

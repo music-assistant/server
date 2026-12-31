@@ -23,10 +23,18 @@ from music_assistant.constants import (
 from music_assistant.models.player import Player
 
 from .base import _PlayerControllerBase
-from .grouping import apply_group_change
-from .grouping_plan import ChangeKind, GroupChange, first_grouped_protocol
+from .grouping import apply_group_change, grouping_snapshot
+from .grouping_plan import (
+    ChangeKind,
+    GroupChange,
+    GroupRules,
+    ProtocolLeg,
+    first_grouped_protocol,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from music_assistant_models.player import OutputProtocol
 
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -76,6 +84,74 @@ class OutputsMixin(_PlayerControllerBase):
             # nothing can be played to right now, such as while the device is away
             return player.resolve_output_protocol()
         return protocol
+
+    def get_fresh_start_protocol(self, player: Player) -> PlayerProtocol | None:
+        """
+        Return the protocol a player would play through if it started to play now.
+
+        Unlike `get_playback_protocol` this leaves out what it plays on or played on last, as a
+        player that starts to play selects its output anew. While nothing can be played to, such
+        as while the device is away, that is the last one known.
+
+        :param player: The player.
+        """
+        try:
+            protocol, _ = self._select_best_output_protocol(player)
+        except PlayerCommandFailed:
+            return player.last_output_protocol or player.resolve_output_protocol()
+        return protocol
+
+    def get_next_play_protocol(self, player: Player) -> PlayerProtocol | None:
+        """
+        Return the protocol a player would play through if it was told to play now.
+
+        That is the output of the session it plays or has paused, and what a fresh start picks
+        (see `get_fresh_start_protocol`) for a player that does neither.
+
+        :param player: The player.
+        """
+        # the rule play_media selects its output by
+        active = player.active_output_protocol
+        if (
+            player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and active
+            and active != OUTPUT_PROTOCOL_NATIVE
+            and (protocol := player.attached_protocols.get(active)) is not None
+        ):
+            return protocol
+        return self.get_fresh_start_protocol(player)
+
+    def get_next_group_protocols(
+        self, leader: Player, member_ids: Sequence[str]
+    ) -> tuple[PlayerProtocol | None, list[PlayerProtocol]]:
+        """
+        Return the protocols a leader and its members would play through if they grouped now.
+
+        Nothing is grouped by asking.
+
+        :param leader: The player that would lead.
+        :param member_ids: The players that would join it, which it can group with.
+        :return: The protocol of the leader, None when it has none to play on, and the
+            protocols that would join that one.
+        """
+        # the rules a join goes by
+        rules = GroupRules(grouping_snapshot(self), note=lambda _note: None)
+        view = rules.held_player(leader.player_id)
+        lists = rules.translate(view, member_ids, ())
+        leg = rules.protocol_leg(view, lists)
+        if isinstance(leg, ProtocolLeg) and leg.add:
+            # a play picks the grouped protocol
+            protocol = self.get_protocol(leg.protocol_id)
+            joining = leg.add
+        else:
+            protocol = self.get_next_play_protocol(leader)
+            native = rules.native_leg(view, lists.native_add, ())
+            joining = (
+                native.add
+                if native and protocol and native.protocol_id == protocol.protocol_id
+                else ()
+            )
+        return protocol, [x for x in map(self.get_protocol, joining) if x is not None]
 
     def _get_transport_protocol(self, player: Player) -> PlayerProtocol:
         """

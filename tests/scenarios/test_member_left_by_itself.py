@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock
 
 import pytest
+from music_assistant_models.constants import PLAYER_CONTROL_FAKE
 from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature
+from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerSource
+
+from music_assistant.models.player_protocol import PlayerProtocol
 
 from .harness import DEFAULT_FEATURES, FakeProtocol, Scenario
 
@@ -100,6 +105,39 @@ async def _leave_at_the_device(
     )
     # past any debounce of the group
     await scenario.advance(5)
+    await scenario.idle()
+
+
+async def _come_back(scenario: Scenario, speaker: FakeProtocol, **state: object) -> None:
+    """
+    Let a speaker that dropped off the network come back, and let its group take it.
+
+    :param speaker: The protocol of the speaker.
+    :param state: What it reports once it is back; by default it is at rest.
+    """
+    await scenario.report(
+        speaker,
+        available=True,
+        group_members=[],
+        **(state or {"playback_state": PlaybackState.IDLE, "current_media": None}),
+    )
+    # past any debounce of the group
+    await scenario.advance(5)
+    await scenario.idle()
+
+
+async def _switch_on_at_rest(scenario: Scenario, group_id: str) -> None:
+    """Switch a group on that plays and has Fake power control, and stop what it plays."""
+    await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
+    await scenario.mass.players.cmd_power(group_id, True)
+    await _stop(scenario, group_id)
+
+
+async def _switch_off(scenario: Scenario, group_id: str) -> None:
+    """Switch a group off that was switched on, and let that run out."""
+    switch_off = await scenario.command(scenario.mass.players.cmd_power(group_id, False))
+    await scenario.advance(10)
+    await switch_off
     await scenario.idle()
 
 
@@ -355,32 +393,285 @@ async def test_a_member_that_rejoins_by_itself_is_taken_back_on_a_new_play(
     await _stop(scenario, group_id)
 
 
+@pytest.mark.parametrize("still_listed", [True, False])
 async def test_a_member_that_drops_off_the_network_is_taken_back_once_it_is_back(
-    scenario: Scenario,
+    scenario: Scenario, still_listed: bool
 ) -> None:
     """
-    A member that drops off the network stays in the group while its leader lets it go.
+    A member that drops off the network stays in the group, and joins it once it is back.
 
-    Playing the group again once it is back takes it back.
+    The group plays on meanwhile. It goes the same way when the member drops off once more.
+
+    :param still_listed: Whether its leader still holds the member when that reports it is gone.
     """
     kitchen, office, _den, group_id = await _playing_group(scenario)
-    await scenario.report(
-        kitchen, group_members=[x for x in kitchen.group_members if x != office.protocol_id]
-    )
-    # the member reports it is gone a moment after its leader let it go
-    await scenario.advance(0.5)
+    office_id = _player_id(scenario, office)
+    for _outage in range(2):
+        if not still_listed:
+            await scenario.report(
+                kitchen, group_members=[x for x in kitchen.group_members if x != office.protocol_id]
+            )
+            await scenario.advance(0.5)
+        await scenario.report(office, available=False)
+        await scenario.advance(5)
+        await scenario.idle()
+        assert office_id not in _state(scenario, group_id).group_members
+        kitchen.commands.clear()
+
+        await _come_back(scenario, office)
+
+        assert kitchen.commands == [("set_members", ["sonos_office"], None)]
+        assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+        assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+async def test_a_member_that_is_back_but_switched_off_joins_once_it_is_switched_on(
+    scenario: Scenario,
+) -> None:
+    """A group does not switch a member on that was away, but takes it back once it is on."""
+    kitchen, office, _den, group_id = await _playing_group(scenario)
+    office_id = _player_id(scenario, office)
+    await scenario.report(office, supported_features={*GROUPING, PlayerFeature.POWER}, powered=True)
     await scenario.report(office, available=False)
     await scenario.advance(5)
-    await scenario.idle()
-    await scenario.report(office, available=True)
-    await scenario.idle()
     kitchen.commands.clear()
+
+    await _come_back(
+        scenario, office, playback_state=PlaybackState.IDLE, current_media=None, powered=False
+    )
+    await scenario.report(kitchen, volume_level=20)
+    await scenario.advance(5)
+    assert kitchen.commands == []
+    assert _state(scenario, office_id).powered is False
+
+    await scenario.report(office, powered=True)
+    await scenario.report(kitchen, volume_level=21)
+    await scenario.advance(5)
+    assert kitchen.commands == [("set_members", ["sonos_office"], None)]
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("dynamic", [True, False])
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_a_member_its_leader_let_go_is_judged_once_it_tells_itself_what_happened(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, dynamic: bool, restarted: bool
+) -> None:
+    """
+    A member that restarted plays along again; one that was taken out at the device stays out.
+
+    The leader lets it go in both cases, seconds before the member itself says anything: it
+    loses its old connection and comes back, or reports that it follows no one any more.
+
+    :param dynamic: Whether the members of the group can change.
+    :param restarted: Whether the device of the member restarted.
+    """
+    silent: set[str] = set()
+    derived = PlayerProtocol.synced_to
+    monkeypatch.setattr(
+        FakeProtocol,
+        "synced_to",
+        property(
+            lambda protocol: (
+                "sonos_kitchen"
+                if protocol.protocol_id in silent
+                else derived.__get__(protocol, FakeProtocol)
+            )
+        ),
+    )
+    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=dynamic)
+    office_id = _player_id(scenario, office)
+    silent.add(office.protocol_id)
+    await scenario.report(kitchen, group_members=[kitchen.protocol_id, den.protocol_id])
+    await scenario.advance(10)
+    kitchen.commands.clear()
+
+    silent.clear()
+    if restarted:
+        await scenario.report(office, available=False)
+        await scenario.advance(5)
+        await _come_back(scenario, office)
+    else:
+        await scenario.report(office, playback_state=PlaybackState.IDLE, current_media=None)
+        await scenario.advance(5)
+        # the leader reports on, as at a change of volume or track
+        await scenario.report(kitchen, volume_level=30)
+        await scenario.advance(5)
+        await scenario.idle()
+
+    assert (("set_members", ["sonos_office"], None) in kitchen.commands) is restarted
+    leader_id = _player_id(scenario, kitchen) if restarted else None
+    assert _state(scenario, office_id).synced_to == leader_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+    is_member = office_id in _state(scenario, group_id).group_members
+    assert is_member is (restarted or not dynamic)
+
+
+@pytest.mark.parametrize("plays_on", [True, False])
+async def test_a_leader_that_drops_off_the_network_is_taken_back_once_it_is_back(
+    scenario: Scenario, plays_on: bool
+) -> None:
+    """
+    A leader that drops off the network follows the member that leads by then once it is back.
+
+    :param plays_on: Whether it plays the music of the group by itself then, as on Snapcast.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    office_id = _player_id(scenario, office)
+    media = kitchen.current_media
+    assert media is not None
+    scenario.expect_log("is not available")
+    await scenario.report(kitchen, available=False)
+    await scenario.advance(5)
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [office_id, _player_id(scenario, den)]
+
+    playing: dict[str, object] = {
+        "playback_state": PlaybackState.PLAYING,
+        "current_media": media,
+        "active_source": media.source_id,
+    }
+    await _come_back(scenario, kitchen, **(playing if plays_on else {}))
+
+    assert _state(scenario, _player_id(scenario, kitchen)).synced_to == office_id
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+async def test_a_leader_that_can_not_hand_over_any_more_keeps_its_place(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A leader whose protocol takes no command once it is off the network stays in the group."""
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    refused = AsyncMock(side_effect=PlayerUnavailableError("Kitchen is not available"))
+    scenario.expect_log("is not available")
+    with monkeypatch.context() as patch:
+        patch.setattr(kitchen, "set_members", refused)
+        await scenario.report(kitchen, available=False)
+        # past the end of what the group plays
+        await scenario.advance(30)
+    refused.assert_any_await(player_ids_to_remove=[kitchen.protocol_id])
+    await _come_back(scenario, kitchen)
 
     await scenario.play(group_id)
     await scenario.idle()
 
-    assert ("set_members", ["sonos_office"], None) in kitchen.commands
-    assert _player_id(scenario, office) in _state(scenario, group_id).group_members
+    assert set(_state(scenario, group_id).group_members) == {
+        _player_id(scenario, x) for x in (kitchen, office, den)
+    }
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await _stop(scenario, group_id)
+
+
+@pytest.mark.parametrize("at_rest", [False, True])
+@pytest.mark.parametrize("leader_first", [True, False])
+@pytest.mark.parametrize("still_grouped", [True, False])
+async def test_a_group_whose_speakers_all_drop_off_the_network_plays_once_they_are_back(
+    scenario: Scenario, at_rest: bool, leader_first: bool, still_grouped: bool
+) -> None:
+    """
+    A group keeps its speakers when they all drop off the network, as when a router restarts.
+
+    The same speaker leads it again.
+
+    :param at_rest: Whether the group is switched on and at rest then, or plays.
+    :param leader_first: Whether the leader is the first to drop off, or the last.
+    :param still_grouped: Whether the leader's device holds the others again once they are back.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    if at_rest:
+        await _switch_on_at_rest(scenario, group_id)
+    speakers = [kitchen, office, den] if leader_first else [den, office, kitchen]
+    scenario.expect_log("is not available")
+    for speaker in speakers:
+        await scenario.report(speaker, available=False)
+    await scenario.advance(5)
+    await scenario.idle()
+    assert _state(scenario, group_id).playback_state == PlaybackState.IDLE
+    for speaker in speakers:
+        await _come_back(scenario, speaker)
+    if still_grouped:
+        await scenario.report(
+            kitchen, group_members=[x.protocol_id for x in (kitchen, office, den)]
+        )
+
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert _state(scenario, group_id).group_members == [
+        _player_id(scenario, x) for x in (kitchen, office, den)
+    ]
+    assert _state(scenario, group_id).playback_state == PlaybackState.PLAYING
+    await (_switch_off if at_rest else _stop)(scenario, group_id)
+
+
+@pytest.mark.parametrize("away_before", [False, True])
+async def test_a_speaker_off_the_network_is_taken_out_of_a_group_that_is_switched_on(
+    scenario: Scenario, away_before: bool
+) -> None:
+    """
+    A speaker the user takes out while it is off the network stays out once it is back.
+
+    :param away_before: Whether it was gone, as all speakers, before the group was switched on.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario)
+    kitchen_id = _player_id(scenario, kitchen)
+    scenario.expect_log("is not available")
+    if away_before:
+        await _stop(scenario, group_id)
+        for speaker in (kitchen, office, den):
+            await scenario.report(speaker, available=False)
+        await scenario.configure_player(group_id, power_control=PLAYER_CONTROL_FAKE)
+        await scenario.mass.players.cmd_power(group_id, True)
+    else:
+        await _switch_on_at_rest(scenario, group_id)
+        await scenario.report(kitchen, available=False)
+    await scenario.advance(5)
+    await scenario.idle()
+    assert kitchen_id in _state(scenario, group_id).group_members
+
+    await scenario.mass.players.cmd_set_members(group_id, player_ids_to_remove=[kitchen_id])
+    await scenario.idle()
+    assert kitchen_id not in _state(scenario, group_id).group_members
+    for speaker in (kitchen, office, den):
+        await _come_back(scenario, speaker)
+    await scenario.play(group_id)
+    await scenario.idle()
+
+    assert _state(scenario, group_id).group_members == [
+        _player_id(scenario, x) for x in (office, den)
+    ]
+    await _switch_off(scenario, group_id)
+
+
+async def test_a_member_off_the_network_is_left_alone_when_another_member_takes_the_lead(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The member that leads once the leader is taken out does not get a member that is gone.
+
+    It takes that member once it is back.
+    """
+    monkeypatch.setattr(FakeProtocol, "can_hand_over_session", property(lambda _: True))
+    kitchen, office, den, group_id = await _playing_group(scenario, "airplay")
+    den_id, office_id = _player_id(scenario, den), _player_id(scenario, office)
+    await scenario.report(office, available=False)
+    await scenario.advance(5)
+    await scenario.idle()
+    den.commands.clear()
+
+    await scenario.mass.players.cmd_ungroup(_player_id(scenario, kitchen))
+    await scenario.advance(5)
+    await scenario.idle()
+
+    assert den.commands == []
+    assert _state(scenario, group_id).group_members == [den_id]
+    await _come_back(scenario, office)
+    assert den.commands == [("set_members", ["airplay_office"], None)]
+    assert _state(scenario, office_id).synced_to == den_id
     await _stop(scenario, group_id)
 
 
@@ -582,16 +873,37 @@ async def test_a_member_of_a_fixed_group_that_drops_off_the_network_is_taken_bac
     await _stop(scenario, group_id)
 
 
-async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads(
+async def test_a_member_that_reconnects_before_the_fixed_group_reforms_rejoins(
     scenario: Scenario,
 ) -> None:
-    """
-    A fixed group that follows another member once its leader left leaves out the member that left.
+    """A Sendspin speaker that restarts quickly rejoins while the group plays on."""
+    kitchen, office, den, group_id = await _playing_group(scenario, "sendspin", dynamic=False)
+    office_id = _player_id(scenario, office)
+    kitchen.commands.clear()
 
-    Right after Office is taken out in the vendor's app, Kitchen leaves the group by itself as
-    well, and Den holds the session.
+    await scenario.report(kitchen, group_members=[kitchen.protocol_id, den.protocol_id])
+    await scenario.unregister(office)
+    await scenario.advance(1)
+    await scenario.register(office)
+    await scenario.advance(5)
+    await scenario.idle()
+
+    assert _state(scenario, office_id).synced_to == _player_id(scenario, kitchen)
+    assert ("set_members", [office.protocol_id], None) in kitchen.commands
+    await _stop(scenario, group_id)
+
+
+async def _take_out_a_member_and_its_leader(
+    scenario: Scenario, *, dynamic: bool
+) -> tuple[FakeProtocol, FakeProtocol, str]:
     """
-    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=False)
+    Take Office out of a playing group in the vendor's app, and Kitchen, which leads, right after.
+
+    Den holds the session then. Returns the protocols of Office and Den, and the group's player id.
+
+    :param dynamic: Whether the group's members can change.
+    """
+    kitchen, office, den, group_id = await _playing_group(scenario, dynamic=dynamic)
     await scenario.report(kitchen, group_members=["sonos_kitchen", "sonos_den"])
     await scenario.report(office, playback_state=PlaybackState.IDLE, current_media=None)
     group = scenario.mass.players.get_player(group_id)
@@ -606,10 +918,32 @@ async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member
     await scenario.report(den, volume_level=30)
     await scenario.advance(30)
     await scenario.idle()
+    return office, den, group_id
+
+
+async def test_a_member_taken_out_of_a_fixed_group_stays_out_when_another_member_leads(
+    scenario: Scenario,
+) -> None:
+    """A fixed group that follows another member leaves out one that left before its leader did."""
+    office, den, group_id = await _take_out_a_member_and_its_leader(scenario, dynamic=False)
 
     assert ("set_members", ["sonos_office"], None) not in den.commands
     assert _state(scenario, _player_id(scenario, office)).synced_to is None
     assert _state(scenario, _player_id(scenario, den)).synced_to is None
+    await _stop(scenario, group_id)
+
+
+async def test_a_member_taken_out_at_the_device_right_before_its_leader_is_no_member_any_more(
+    scenario: Scenario,
+) -> None:
+    """A dynamic group that follows another member does not take it back, on a new play neither."""
+    _, den, group_id = await _take_out_a_member_and_its_leader(scenario, dynamic=True)
+
+    assert ("set_members", ["sonos_office"], None) not in den.commands
+    await _stop(scenario, group_id)
+    await scenario.play(group_id)
+    await scenario.idle()
+    assert _state(scenario, group_id).group_members == [_player_id(scenario, den)]
     await _stop(scenario, group_id)
 
 

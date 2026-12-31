@@ -31,6 +31,7 @@ from music_assistant.controllers.player_queues.helpers import (
     get_sleep_timer_stop_position,
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from tests.common import bare_queue_controller
 
 BOOK_CHAPTERS = [
     MediaItemChapter(position=1, name="One", start=0, end=100),
@@ -60,7 +61,7 @@ def _controller(
     repeat_mode: RepeatMode = RepeatMode.OFF,
 ) -> tuple[PlayerQueuesController, PlayerQueue, MagicMock]:
     """Build a bare controller whose queue "q1" plays the first of two books at 40 seconds."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     mass = MagicMock()
     mass.players.get_player.return_value.extra_data = {}
     mass.players.get_player.return_value.offline_by_power_control = False

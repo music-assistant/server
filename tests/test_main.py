@@ -19,6 +19,7 @@ import pytest
 
 from music_assistant import __main__ as main_module
 from music_assistant.constants import MASS_LOGGER_NAME
+from music_assistant.helpers.diagnostics import sanitize_log
 
 
 def _arguments(monkeypatch: pytest.MonkeyPatch, *argv: str) -> Any:
@@ -60,6 +61,35 @@ def test_default_directories_follow_the_xdg_variables(monkeypatch: pytest.Monkey
 def test_data_dir_option(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
     """Each spelling of the data directory option sets the data directory."""
     assert _arguments(monkeypatch, flag, "/data").data_dir == "/data"
+
+
+@pytest.mark.parametrize("flag", ["--data-dir", "-c", "--config"])
+def test_cache_follows_the_data_dir_option(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    """Without a cache directory of its own, the cache lives inside the given data directory."""
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    assert _arguments(monkeypatch, flag, "/data").cache_dir == "/data/.cache"
+
+
+def test_xdg_cache_home_wins_over_the_data_dir_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The XDG cache directory is used, also when a data directory is given."""
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+    args = _arguments(monkeypatch, "--data-dir", "/data")
+
+    assert args.data_dir == "/data"
+    assert args.cache_dir == "/xdg/cache/music-assistant"
+
+
+def test_cache_dir_option_wins_over_the_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A given cache directory is used as is, whatever the data and XDG directories are."""
+    monkeypatch.setenv("XDG_CACHE_HOME", "/xdg/cache")
+
+    args = _arguments(monkeypatch, "--data-dir", "/data", "--cache-dir", "/cache")
+
+    assert args.data_dir == "/data"
+    assert args.cache_dir == "/cache"
 
 
 def test_other_options(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,6 +155,24 @@ def test_setup_logger_writes_to_a_log_file_in_the_data_directory(tmp_path: Path)
     assert "hello from the test" in (tmp_path / "musicassistant.log").read_text()
     assert logging.getLogger(MASS_LOGGER_NAME).level == logging.DEBUG
     assert logging.getLogger("aiosqlite").level == logging.WARNING
+
+
+@pytest.mark.usefixtures("restored_logging")
+def test_log_file_is_sanitized_per_record(tmp_path: Path) -> None:
+    """What sanitize_log() takes for a record is one in the format of the log file."""
+    with patch.object(main_module, "install_diagnostics_log_handler"):
+        main_module.setup_logger(str(tmp_path), "INFO")
+    logger = logging.getLogger(MASS_LOGGER_NAME)
+    # without its closing quote, only the end of the record tells where the password ends
+    logger.info('password="open sesame')
+    logger.info("Music Assistant is ready")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    log = sanitize_log((tmp_path / "musicassistant.log").read_text())
+
+    assert "sesame" not in log
+    assert "Music Assistant is ready" in log
 
 
 @pytest.mark.usefixtures("restored_logging")

@@ -12,6 +12,7 @@ from music_assistant_models.errors import LoginFailed
 from music_assistant.providers.bookorbit.client import (
     BookOrbitClient,
     BookOrbitIncompleteError,
+    BookOrbitReadOnlyKeyError,
 )
 from music_assistant.providers.bookorbit.constants import AIOHTTP_TIMEOUT
 from music_assistant.providers.bookorbit.helpers import is_audio_format, normalize_base_url
@@ -712,3 +713,306 @@ async def test_get_continue_listening_book_ids(aiohttp_client: Any) -> None:
     bo = _make(client)
     bo.access_token = "t"
     assert await bo.get_continue_listening_book_ids(50) == [11, 22]
+
+
+def _make_api_key(client: Any, api_key: str = "bok_test_key") -> BookOrbitClient:
+    return BookOrbitClient(
+        base_url=str(client.make_url("/")).rstrip("/"),
+        api_key=api_key,
+        verify_ssl=True,
+        session=client.session,
+    )
+
+
+@pytest.mark.asyncio
+async def test_api_key_login_verifies_via_auth_me_without_password_login(
+    aiohttp_client: Any,
+) -> None:
+    """API key login verifies via GET /api/v1/auth/me and never calls /auth/login."""
+    seen_auth: list[str | None] = []
+    password_logins = 0
+
+    async def auth_me(request: web.Request) -> web.Response:
+        seen_auth.append(request.headers.get("Authorization"))
+        return web.json_response({"id": 1, "authenticationMethod": "api_key"})
+
+    async def login(_request: web.Request) -> web.Response:
+        nonlocal password_logins
+        password_logins += 1
+        return web.json_response({"accessToken": "should-not-run"})
+
+    app = web.Application()
+    app.router.add_get("/api/v1/auth/me", auth_me)
+    app.router.add_post("/api/v1/auth/login", login)
+    client = await aiohttp_client(app)
+
+    bo = _make_api_key(client, "  bok_test_key  ")
+    assert bo.api_key == "bok_test_key"
+    await bo.login()
+    assert seen_auth == ["Bearer bok_test_key"]
+    assert password_logins == 0
+    assert bo.access_token is None
+    assert bo.refresh_token is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_api_key_login_credential_errors_are_auth_errors(
+    aiohttp_client: Any, status: int
+) -> None:
+    """HTTP 401/403 from /auth/me raises LoginFailed."""
+
+    async def auth_me(_request: web.Request) -> web.Response:
+        return web.Response(status=status)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/auth/me", auth_me)
+    client = await aiohttp_client(app)
+
+    with pytest.raises(LoginFailed, match=str(status)):
+        await _make_api_key(client).login()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 503])
+async def test_api_key_login_temporary_http_errors_are_retryable(
+    aiohttp_client: Any, status: int
+) -> None:
+    """HTTP 429/5xx from /auth/me stays ClientResponseError for provider retries."""
+
+    async def auth_me(_request: web.Request) -> web.Response:
+        return web.Response(status=status)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/auth/me", auth_me)
+    client = await aiohttp_client(app)
+
+    with pytest.raises(ClientResponseError) as err:
+        await _make_api_key(client).login()
+    assert err.value.status == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, []])
+async def test_api_key_login_rejects_empty_or_non_dict_auth_me(
+    aiohttp_client: Any, payload: Any
+) -> None:
+    """Empty or non-object /auth/me JSON is rejected as LoginFailed."""
+
+    async def auth_me(_request: web.Request) -> web.Response:
+        return web.json_response(payload)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/auth/me", auth_me)
+    client = await aiohttp_client(app)
+
+    with pytest.raises(LoginFailed, match="invalid response"):
+        await _make_api_key(client).login()
+
+
+@pytest.mark.asyncio
+async def test_api_key_request_sends_bearer_without_login(aiohttp_client: Any) -> None:
+    """Requests with an API key send it as the bearer token without calling /auth/login."""
+    seen_auth: list[str | None] = []
+    password_logins = 0
+
+    async def libraries(request: web.Request) -> web.Response:
+        seen_auth.append(request.headers.get("Authorization"))
+        return web.json_response([{"id": 1, "name": "Audiobooks"}])
+
+    async def login(_request: web.Request) -> web.Response:
+        nonlocal password_logins
+        password_logins += 1
+        return web.json_response({"accessToken": "should-not-run"})
+
+    app = web.Application()
+    app.router.add_get("/api/v1/libraries", libraries)
+    app.router.add_post("/api/v1/auth/login", login)
+    client = await aiohttp_client(app)
+
+    bo = BookOrbitClient(
+        base_url=str(client.make_url("/")).rstrip("/"),
+        username="u",
+        password="p",
+        api_key="bok_precedence",
+        session=client.session,
+    )
+    assert await bo.list_libraries() == [{"id": 1, "name": "Audiobooks"}]
+    assert seen_auth == ["Bearer bok_precedence"]
+    assert password_logins == 0
+
+
+@pytest.mark.asyncio
+async def test_api_key_request_401_fails_immediately_without_reauth(aiohttp_client: Any) -> None:
+    """A 401 with an API key raises LoginFailed immediately without refresh or login."""
+    calls = {"libraries": 0, "refresh": 0, "login": 0}
+
+    async def libraries(_request: web.Request) -> web.Response:
+        calls["libraries"] += 1
+        return web.Response(status=401)
+
+    async def refresh(_request: web.Request) -> web.Response:
+        calls["refresh"] += 1
+        return web.json_response({"accessToken": "should-not-run"})
+
+    async def login(_request: web.Request) -> web.Response:
+        calls["login"] += 1
+        return web.json_response({"accessToken": "should-not-run"})
+
+    app = web.Application()
+    app.router.add_get("/api/v1/libraries", libraries)
+    app.router.add_post("/api/v1/auth/refresh", refresh)
+    app.router.add_post("/api/v1/auth/login", login)
+    client = await aiohttp_client(app)
+
+    bo = _make_api_key(client)
+    with pytest.raises(LoginFailed, match="API key rejected"):
+        await bo.list_libraries()
+    assert calls == {"libraries": 1, "refresh": 0, "login": 0}
+    assert await bo.refresh() is False
+    assert calls["refresh"] == 0
+
+
+@pytest.mark.asyncio
+async def test_api_key_open_file_sends_bearer_and_401_does_not_reauth(
+    aiohttp_client: Any,
+) -> None:
+    """Streaming with an API key sends it as bearer and does not retry/login on 401."""
+    asset_id = "aud_11111111-1111-4111-8111-111111111111"
+    seen: list[tuple[str | None, str | None]] = []
+    login_calls = 0
+
+    async def login(_request: web.Request) -> web.Response:
+        nonlocal login_calls
+        login_calls += 1
+        return web.json_response({"accessToken": "should-not-run"})
+
+    async def serve(request: web.Request) -> web.Response:
+        auth = request.headers.get("Authorization")
+        seen.append((auth, request.headers.get("Range")))
+        if auth == "Bearer bok_valid":
+            return web.Response(status=206, body=b"abc")
+        return web.Response(status=401)
+
+    app = web.Application()
+    app.router.add_post("/api/v1/auth/login", login)
+    app.router.add_get("/api/v1/audiobooks/{book_id}/assets/{asset_id}/content", serve)
+    client = await aiohttp_client(app)
+
+    bo_ok = _make_api_key(client, "bok_valid")
+    resp = await bo_ok.open_file(7, asset_id, range_header="bytes=0-2")
+    async with resp:
+        assert resp.status == 206
+        assert await resp.read() == b"abc"
+
+    bo_bad = _make_api_key(client, "bok_revoked")
+    with pytest.raises(LoginFailed, match="API key rejected"):
+        await bo_bad.open_file(7, asset_id, range_header="bytes=0-2")
+
+    assert seen == [("Bearer bok_valid", "bytes=0-2"), ("Bearer bok_revoked", "bytes=0-2")]
+    assert login_calls == 0
+
+
+def test_blank_api_key_is_treated_as_unset() -> None:
+    """Whitespace-only API keys normalize to None."""
+    bo = BookOrbitClient(base_url="http://host:3000", username="u", password="p", api_key="   ")
+    assert bo.api_key is None
+
+
+@pytest.mark.asyncio
+async def test_api_key_read_only_write_raises_dedicated_error(aiohttp_client: Any) -> None:
+    """HTTP 403 with errorCode API_KEY_READ_ONLY on writes raises BookOrbitReadOnlyKeyError."""
+
+    async def put_state(_request: web.Request) -> web.Response:
+        return web.json_response({"errorCode": "API_KEY_READ_ONLY"}, status=403)
+
+    async def patch_progress(_request: web.Request) -> web.Response:
+        return web.json_response({"errorCode": "API_KEY_READ_ONLY"}, status=403)
+
+    app = web.Application()
+    app.router.add_put("/api/v1/audiobooks/{id}/playback-state", put_state)
+    app.router.add_patch("/api/v1/books/{id}/audio-progress", patch_progress)
+    client = await aiohttp_client(app)
+
+    bo = _make_api_key(client, "bok_readonly")
+    with pytest.raises(BookOrbitReadOnlyKeyError, match="API_KEY_READ_ONLY"):
+        await bo.put_playback_state(
+            7,
+            asset_id="aud_1",
+            position_ms=1000,
+            captured_at="2026-12-17T00:00:00Z",
+            operation_id="op-1",
+            base_revision=0,
+            manifest_revision="rev-1",
+        )
+    with pytest.raises(BookOrbitReadOnlyKeyError, match="API_KEY_READ_ONLY"):
+        await bo.upsert_audio_progress(
+            7,
+            percentage=10.0,
+            current_file_id=1,
+            position_seconds=10.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_non_read_only_403_stays_client_response_error(aiohttp_client: Any) -> None:
+    """Read 403s, non-read-only write 403s, and JWT 403s stay ClientResponseError."""
+
+    async def get_manifest(_request: web.Request) -> web.Response:
+        return web.json_response({"errorCode": "API_KEY_READ_ONLY"}, status=403)
+
+    async def put_state(request: web.Request) -> web.Response:
+        if request.match_info["id"] == "8":
+            return web.json_response({"errorCode": "FORBIDDEN"}, status=403)
+        if request.match_info["id"] == "9":
+            return web.Response(status=403, text="forbidden")
+        return web.json_response({"errorCode": "API_KEY_READ_ONLY"}, status=403)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/audiobooks/{id}/manifest", get_manifest)
+    app.router.add_put("/api/v1/audiobooks/{id}/playback-state", put_state)
+    client = await aiohttp_client(app)
+
+    bo_key = _make_api_key(client, "bok_key")
+    with pytest.raises(ClientResponseError) as err_get:
+        await bo_key.get_audiobook_manifest(7)
+    assert err_get.value.status == 403
+
+    with pytest.raises(ClientResponseError) as err_other_code:
+        await bo_key.put_playback_state(
+            8,
+            asset_id="aud_1",
+            position_ms=1000,
+            captured_at="2026-12-17T00:00:00Z",
+            operation_id="op-1",
+            base_revision=0,
+            manifest_revision="rev-1",
+        )
+    assert err_other_code.value.status == 403
+
+    with pytest.raises(ClientResponseError) as err_plain:
+        await bo_key.put_playback_state(
+            9,
+            asset_id="aud_1",
+            position_ms=1000,
+            captured_at="2026-12-17T00:00:00Z",
+            operation_id="op-1",
+            base_revision=0,
+            manifest_revision="rev-1",
+        )
+    assert err_plain.value.status == 403
+
+    # JWT auth (no api_key) must not raise BookOrbitReadOnlyKeyError even on API_KEY_READ_ONLY.
+    bo_jwt = _make(client)
+    bo_jwt.access_token = "jwt"
+    with pytest.raises(ClientResponseError) as err_jwt:
+        await bo_jwt.put_playback_state(
+            7,
+            asset_id="aud_1",
+            position_ms=1000,
+            captured_at="2026-12-17T00:00:00Z",
+            operation_id="op-1",
+            base_revision=0,
+            manifest_revision="rev-1",
+        )
+    assert err_jwt.value.status == 403

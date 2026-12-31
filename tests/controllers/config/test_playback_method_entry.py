@@ -208,14 +208,11 @@ async def test_method_specific_entries_depend_on_the_playback_method(
     entries = await _protocol_entries(
         mass_minimal, {*features, PlayerFeature.GAPLESS_PLAYBACK}, domain="dlna"
     )
-    continuous = PlaybackMethod.CONTINUOUS.value
 
+    # radio stations and live sources carry their titles with every playback method
     icy_metadata = _entry(entries, CONF_ENABLE_ICY_METADATA)
     assert icy_metadata is not None
-    assert (icy_metadata.depends_on, icy_metadata.depends_on_value) == (
-        CONF_PLAYBACK_METHOD,
-        continuous,
-    )
+    assert icy_metadata.depends_on is None
     crossfade = _entry(entries, CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES.key)
     assert crossfade is not None
     assert (crossfade.depends_on, crossfade.depends_on_value, crossfade.depends_on_value_not) == (

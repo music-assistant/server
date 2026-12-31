@@ -13,6 +13,7 @@ import aiofiles
 from music_assistant_models.enums import EventType, PlaybackState
 from music_assistant_models.errors import InvalidDataError
 
+from music_assistant.controllers.player_queues.constants import QUEUE_ID_PATTERN
 from music_assistant.helpers.json import async_json_loads, json_loads
 
 from .constants import (
@@ -41,8 +42,6 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 QUEUE_PAGE_SIZE = 500
-# how far back the per hour guard of a section looks
-GUARD_WINDOW_SECONDS = 3600
 # song position of a break that aired outside the queue as it stands, far enough back that
 # the songs guard never holds on it
 AIRED_ELSEWHERE_SONG = -1_000_000
@@ -77,14 +76,14 @@ class AIRadioQueueDJMixin:
 
         :param queue_id: The queue to change.
         :param host_id: The host to enable, or None to disable.
-        :return: The full per-queue DJ status after the change.
+        :return: The DJ status of every queue after the change, by player.
         :raises InvalidCommand: When enabling a host that talks over the start of the next track
             while the playback method of the queue's player does not mix one track into the next.
         """
         queue_id = str(queue_id).strip()
         if not queue_id:
             raise InvalidDataError("queue_id is required")
-        check_player_access(queue_id)
+        check_player_access(self.mass.player_queues.player_id_for(queue_id))
         if host_id is not None:
             host_id = str(host_id).strip()
             if self._host_posts(host_id):
@@ -99,12 +98,15 @@ class AIRadioQueueDJMixin:
         return await self._set_queue_dj(queue_id, host_id)
 
     async def get_queue_dj_status(self) -> dict[str, dict[str, str]]:
-        """Return, for the queues the calling user may see, the armed host and show station."""
-        return {
-            queue_id: {"host_id": state.host_id, "station_id": state.station_id}
-            for queue_id, state in self._dj_queues.items()
-            if has_player_access(queue_id)
-        }
+        """Return, by player, the armed host and show station of the queues the user may see."""
+        status: dict[str, dict[str, str]] = {}
+        for queue_id, state in self._dj_queues.items():
+            player_id = self.mass.player_queues.player_id_for(queue_id)
+            # a client knows a queue only by its player
+            if QUEUE_ID_PATTERN.fullmatch(player_id) or not has_player_access(player_id):
+                continue
+            status[player_id] = {"host_id": state.host_id, "station_id": state.station_id}
+        return status
 
     async def on_queue_start(self, queue_id: str, start_index: int) -> None:
         """
@@ -135,7 +137,7 @@ class AIRadioQueueDJMixin:
         )
         state = self._arm_dj_state(queue_id, host_id, station_id)
         self._armed_show_queues[queue_id] = station_id
-        self.mass.players.keep_player(queue_id)
+        self.mass.players.keep_player(self.mass.player_queues.player_id_for(queue_id))
         self._remove_dj_clips_from(queue_id, start_index)
         try:
             await self._replan_queue(queue_id, start_index=start_index)
@@ -155,7 +157,7 @@ class AIRadioQueueDJMixin:
         :param host_id: The host to enable, or None to disable.
         :param station_id: The show an automatic arm binds the DJ to. Such an arm leaves a DJ
             the queue already has alone.
-        :return: The full per-queue DJ status after the change.
+        :return: The DJ status of every queue after the change, by player.
         """
         armed: DJQueueState | None = None
         try:
@@ -198,7 +200,7 @@ class AIRadioQueueDJMixin:
                 # flipped after cleanup so a racing pass doesn't mark old clips' gaps served
                 armed.ready = True
             # the DJ is set up for its player, which is kept also while a browser or app is away
-            self.mass.players.keep_player(queue_id)
+            self.mass.players.keep_player(self.mass.player_queues.player_id_for(queue_id))
             self._schedule_replan(queue_id)
         return await self.get_queue_dj_status()
 
@@ -247,6 +249,35 @@ class AIRadioQueueDJMixin:
         await self._write_json_file(self._dj_file, payload)
         self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
 
+    async def _move_queue_djs_to_queue_ids(self, keys: tuple[str, ...]) -> None:
+        """
+        Move the DJ stored under a player's id to the id its queue has of its own, and store that.
+
+        A DJ the queue has under its own id already stays, and the one under the player's id goes.
+
+        :param keys: The keys of the DJs to check, such as the id of a player that registered.
+        """
+        queue_id_for = self.mass.player_queues.queue_id_for
+        if not any(key in self._dj_queues and queue_id_for(key) != key for key in keys):
+            return
+        async with self._dj_lock:
+            moved = False
+            for key in keys:
+                if key not in self._dj_queues or (queue_id := queue_id_for(key)) == key:
+                    continue
+                state = self._dj_queues.pop(key)
+                moved = True
+                if queue_id not in self._dj_queues:
+                    state.queue_id = queue_id
+                    self._dj_queues[queue_id] = state
+            if not moved:
+                return
+            try:
+                await self._write_queue_dj()
+            except OSError as err:
+                # the move holds in memory and reaches the file with its next write
+                self.logger.warning("Failed to store the queue DJs under their queue ids: %s", err)
+
     def _arm_dj_state(self, queue_id: str, host_id: str, station_id: str = "") -> DJQueueState:
         """Create fresh in-memory DJ state for a queue."""
         # a fresh session id per arm keeps clip ids from colliding with clips
@@ -255,6 +286,7 @@ class AIRadioQueueDJMixin:
             queue_id=queue_id,
             host_id=host_id,
             dj_session_id=f"dj{uuid4().hex[:12]}",
+            player_id=self.mass.player_queues.player_id_for(queue_id),
             station_id=station_id,
         )
         self._dj_queues[queue_id] = state
@@ -339,6 +371,21 @@ class AIRadioQueueDJMixin:
     async def _on_dj_queue_event(self, event: MassEvent) -> None:
         """Handle queue and player events for the queues that run a DJ."""
         queue_id = str(event.object_id or "")
+        if event.event == EventType.PLAYER_REMOVED:
+            # the event names the player, while the records go by the queue it had
+            player_id_for = self.mass.player_queues.player_id_for
+            queue_id = next(
+                (
+                    recorded_queue_id
+                    for recorded_queue_id in (*self._dj_queues, *self._armed_show_queues)
+                    if player_id_for(recorded_queue_id) == queue_id
+                ),
+                queue_id,
+            )
+        else:
+            await self._move_queue_djs_to_queue_ids(
+                (self.mass.player_queues.player_id_for(queue_id),)
+            )
         await self._ensure_show_dj(queue_id)
         if queue_id in self._dj_queues:
             if event.event == EventType.PLAYER_REMOVED:
@@ -347,6 +394,14 @@ class AIRadioQueueDJMixin:
                     await self._write_queue_dj()
                 self.logger.debug("Dropped queue DJ for removed player %s", queue_id)
             else:
+                armed = self._dj_queues[queue_id]
+                player_id = self.mass.player_queues.player_id_for(queue_id)
+                if armed.player_id != player_id:
+                    # the queue moved to another player, so the DJ shows on that one now, which
+                    # is kept as an arm keeps its player
+                    armed.player_id = player_id
+                    self.mass.players.keep_player(player_id)
+                    self.signal_provider_event({"event": EVENT_QUEUE_DJ_UPDATED})
                 self._stamp_airing_dj_clip(queue_id)
                 self._schedule_replan(queue_id)
                 await self._maybe_detach_show_dj(queue_id)
@@ -452,7 +507,7 @@ class AIRadioQueueDJMixin:
         guard_index = self._dj_guard_index(queue) if start_index is None else start_index - 1
         items = self._dj_queue_items(queue_id)
         if items and not state.history_restored:
-            self._restore_dj_history(state, items, now)
+            self._restore_dj_history(state, items)
         # After a rewind the next clip can be a replay. Include its preceding song to
         # re-evaluate that gap, but never touch a clip the player already owns.
         if start_index is None and self._dj_replay_next(items, guard_index):
@@ -791,16 +846,16 @@ class AIRadioQueueDJMixin:
                 pass
         return value.split(",") if value else []
 
-    def _restore_dj_history(self, state: DJQueueState, items: list[QueueItem], now: float) -> None:
-        """Remember recent airings even if a restored clip later leaves the queue."""
+    def _restore_dj_history(self, state: DJQueueState, items: list[QueueItem]) -> None:
+        """Remember each section's latest airing even if a restored clip later leaves the queue."""
         for item in items:
             stamp = item.extra_attributes.get(ATTR_AIRED_AT)
-            if stamp is None or now - float(stamp) >= GUARD_WINDOW_SECONDS:
+            if stamp is None:
                 continue
             for section_id in self._dj_section_ids(item):
-                times = state.aired_sections.setdefault(section_id, [])
-                if stamp not in times:
-                    times.append(float(stamp))
+                state.aired_sections[section_id] = max(
+                    float(stamp), state.aired_sections.get(section_id, float(stamp))
+                )
         state.history_restored = True
 
     def _dj_window(self, items: list[QueueItem], guard_index: int) -> list[QueueItem]:
@@ -820,7 +875,7 @@ class AIRadioQueueDJMixin:
         timing_head: int | None,
         elapsed: float,
         now: float,
-        aired_sections: dict[str, list[float]],
+        aired_sections: dict[str, float],
     ) -> tuple[dict[str, list[tuple[int, float]]], int]:
         """Return the guard history of the breaks before the window and its song count."""
         history: dict[str, list[tuple[int, float]]] = {}
@@ -848,15 +903,13 @@ class AIRadioQueueDJMixin:
             for section_id in section_ids:
                 history.setdefault(section_id, []).append((songs, minute))
         # a break whose clip left the queue, or plays again, still aired: it counts for the
-        # per hour guard and goes in front, so the songs guard keeps reading the queue's own
-        for section_id, aired_times in aired_sections.items():
-            earlier = [
-                (AIRED_ELSEWHERE_SONG, aired_at / 60.0)
-                for aired_at in aired_times
-                if aired_at not in aired_in_queue
-            ]
-            if earlier:
-                history[section_id] = earlier + history.get(section_id, [])
+        # minutes guard and goes in front, so the songs guard keeps reading the queue's own
+        for section_id, aired_at in aired_sections.items():
+            if aired_at not in aired_in_queue:
+                history[section_id] = [
+                    (AIRED_ELSEWHERE_SONG, aired_at / 60.0),
+                    *history.get(section_id, []),
+                ]
         return history, songs
 
     def _dj_seconds_until(
@@ -889,15 +942,10 @@ class AIRadioQueueDJMixin:
         state.airing_clip_id = current.queue_item_id
         aired_at = time.time()
         if not state.history_restored:
-            self._restore_dj_history(state, self._dj_queue_items(queue_id), aired_at)
+            self._restore_dj_history(state, self._dj_queue_items(queue_id))
         current.extra_attributes[ATTR_AIRED_AT] = aired_at
         for section_id in self._dj_section_ids(current):
-            last_hour = [
-                earlier
-                for earlier in state.aired_sections.get(section_id, [])
-                if aired_at - earlier < GUARD_WINDOW_SECONDS
-            ]
-            state.aired_sections[section_id] = [*last_hour, aired_at]
+            state.aired_sections[section_id] = aired_at
         # the signal is what marks the items cache dirty and schedules the persist
         self.mass.player_queues.signal_update(queue_id, items_changed=True)
 

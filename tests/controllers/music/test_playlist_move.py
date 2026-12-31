@@ -553,29 +553,12 @@ async def test_move_of_the_listed_items_is_accepted(
     provider.move_playlist_track.assert_awaited_once_with(prov_item_id, 2, 1)
 
 
-async def test_removal_from_a_changed_playlist_is_refused(
-    playlists: PlaylistController, music_mass_module: MusicAssistant
-) -> None:
-    """A removal by a position that now holds another item is never queued."""
-    added = await _add(playlists)
-
-    with (
-        _as_user(OWNER),
-        patch.object(playlists, "tracks", AsyncMock(return_value=_listed("a", "c"))),
-        patch.object(music_mass_module, "signal_event"),
-        patch.object(music_mass_module.tasks, "run_background_task") as run_task,
-        pytest.raises(InvalidDataError),
-    ):
-        await playlists.remove_playlist_tracks(added.item_id, (2,), uris=["b"])
-
-    run_task.assert_not_called()
-
-
 async def test_edit_while_another_is_checked_is_refused(
     playlists: PlaylistController, music_mass_module: MusicAssistant
 ) -> None:
-    """The playlist is held while an edit's positions are checked, so a second edit waits."""
+    """The playlist is held while a move's positions are checked, so an edit by position waits."""
     added = await _add(playlists)
+    provider = _provider()
     listed = asyncio.Event()
     release = asyncio.Event()
 
@@ -586,16 +569,18 @@ async def test_edit_while_another_is_checked_is_refused(
 
     with (
         _as_user(OWNER),
+        patch.object(music_mass_module, "get_provider", return_value=provider),
         patch.object(playlists, "tracks", AsyncMock(side_effect=_slow_tracks)),
         patch.object(music_mass_module.tasks, "run_background_task") as run_task,
     ):
-        first = asyncio.create_task(
-            playlists.remove_playlist_tracks(added.item_id, (1,), uris=["a"])
-        )
+        first = asyncio.create_task(playlists.move_playlist_track(added.item_id, 2, 1, uri="b"))
         await listed.wait()
         with pytest.raises(ResourceBusyError):
-            await playlists.remove_playlist_tracks(added.item_id, (1,), uris=["a"])
+            await playlists.move_playlist_track(added.item_id, 2, 1, uri="b")
+        with pytest.raises(ResourceBusyError):
+            await playlists.remove_playlist_tracks(added.item_id, (1,))
         release.set()
         await first
 
-    run_task.assert_called_once()
+    provider.move_playlist_track.assert_awaited_once()
+    run_task.assert_not_called()

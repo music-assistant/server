@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 BRIDGE_PREFIX = "spb_"
+# the application role the built-in Music Assistant clients (web player, mobile app) announce
+BUILTIN_CLIENT_ROLE = "_ma_builtin_client@v1"
 VIRTUAL_PLAYER_ID_PREFIX = "sendspin_virtual_"
 MULTI_CHANNEL_ID_PREFIX = "sendspin_mc_"
 
@@ -42,6 +44,9 @@ DEFAULT_SENDSPIN_STATIC_DELAY = 0
 MIN_SENDSPIN_STATIC_DELAY = 0
 MAX_SENDSPIN_STATIC_DELAY = 5000
 
+# whether the music fades out on a pause instead of being cut off
+CONF_SMOOTH_TRANSITIONS = "smooth_transitions"
+
 CONF_ALLOW_LEGACY_CLIENTS = "allow_legacy_clients"
 
 DEFAULT_SERVER_PORT = 8927
@@ -73,6 +78,12 @@ CONF_ACTION_SOURCE_INPUT_DISABLE = "source_input_disable"
 # The player a line-in starts playing on when its client senses a signal.
 CONF_SOURCE_AUTOSTART_TARGET = "source_autostart_target"
 SOURCE_AUTOSTART_OFF = "off"
+
+# How long a line-in is held back to ride out the network of its device.
+CONF_SOURCE_DELAY = "source_delay"
+SOURCE_DELAY_LOW = "low"
+SOURCE_DELAY_NORMAL = "normal"
+SOURCE_DELAY_HIGH = "high"
 
 # The name the user gives the line-in of a device that also plays.
 CONF_SOURCE_NAME = "source_name"

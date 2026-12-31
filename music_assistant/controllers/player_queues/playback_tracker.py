@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import suppress
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import (
     EventType,
@@ -60,6 +60,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_as_part_of_album,
     played_from_album,
 )
+from music_assistant.controllers.player_queues.state import DetachedPosition, RunningPlay
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import PlayableMediaItemType
     from music_assistant_models.player_queue import PlayerQueue, PlayLogEntry
     from music_assistant_models.queue_item import QueueItem
+    from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 
@@ -84,6 +86,18 @@ if TYPE_CHECKING:
 # so it going idle means the source stopped and not that the queue ran out (marking it
 # ended would strand a later resume)
 UNENDABLE_MEDIA_TYPES = (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+
+# the last seconds of a play in which its player can go on to the next play of its item: a
+# standard crossfade into that play starts up to 15 seconds before the end, and a player reports
+# every few seconds
+NEXT_PLAY_WINDOW = 20
+# how far the time a player reports can move back, or past the end of its item, within one play
+ELAPSED_MARGIN = 2
+# how close to the position a seek went to the first report of the player from after it is
+SEEK_ARRIVAL_MARGIN = 5
+# how long after a seek the player can still report from before it; a seek into the last
+# seconds of a play can go on into its next play before the player reports
+SEEK_ARRIVAL_TIMEOUT = 10
 
 
 class PlaybackTrackerMixin(_PlayerQueuesBase):
@@ -108,6 +122,51 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # player with a delay and can still read idle on the first playing update
             return reported == queue_id
         return queue_data.queue.state == PlaybackState.PLAYING
+
+    def current_play_start(self, queue_id: str) -> float:
+        """
+        Return the position in the queue's current item that the play its player is in started at.
+
+        :param queue_id: The queue.
+        """
+        queue_data = self._queue_data[queue_id]
+        current_item = queue_data.queue.current_item
+        if current_item is None or current_item.streamdetails is None:
+            return 0
+        if (running_play := self._running_play(queue_data)) is not None:
+            return running_play.start
+        return current_item.streamdetails.seek_position
+
+    def keep_play_start(self, queue_item: QueueItem, next_start: float) -> None:
+        """
+        Keep where the play of the queue's current item started, before its next play moves it.
+
+        The plays of an item that repeats itself share its stream details: those start the
+        next play once it loads, while the play before it runs on.
+
+        :param queue_item: The item whose stream details move to its next play.
+        :param next_start: The position the next play starts at, in seconds.
+        """
+        queue_data = self._queue_data[queue_item.queue_id]
+        current_item = queue_data.queue.current_item
+        streamdetails = queue_item.streamdetails
+        if (
+            queue_data.session_id is None
+            or current_item is None
+            or current_item.queue_item_id != queue_item.queue_item_id
+            or streamdetails is None
+            or streamdetails.seek_position == next_start
+            # kept already, when the next play loaded before
+            or self._running_play(queue_data) is not None
+        ):
+            return
+        queue_data.running_play = RunningPlay(
+            queue_data.session_id,
+            queue_item.queue_item_id,
+            streamdetails.seek_position,
+            # the play can have got to its last seconds before its next play loaded
+            reached=max(0, queue_data.queue.elapsed_time - streamdetails.seek_position),
+        )
 
     def _update_current_index_from_player(self, queue: PlayerQueue, player: Player) -> bool:
         """
@@ -165,22 +224,90 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         speed = get_current_playback_speed(queue)
         if not queue.flow_mode:
             elapsed_time *= speed
-            if (
-                (current_item := queue.current_item)
-                and current_item.streamdetails
-                and current_item.streamdetails.seek_position
-            ):
-                elapsed_time += current_item.streamdetails.seek_position
+            self._follow_running_play(self._queue_data[queue.queue_id], elapsed_time)
+            elapsed_time += self.current_play_start(queue.queue_id)
         queue.elapsed_time = elapsed_time
         queue.elapsed_time_last_updated = time.time()
         queue.playback_speed = speed
+
+    def _running_play(self, queue_data: PlayerQueueData) -> RunningPlay | None:
+        """
+        Return the play that runs on while the next play of its item loaded, if it still plays.
+
+        :param queue_data: The data of the queue.
+        """
+        running_play = queue_data.running_play
+        current_item = queue_data.queue.current_item
+        if (
+            running_play is None
+            or running_play.session_id != queue_data.session_id
+            or current_item is None
+            or running_play.queue_item_id != current_item.queue_item_id
+        ):
+            return None
+        return running_play
+
+    def _seek_running_play(self, queue_data: PlayerQueueData, position_in_play: float) -> None:
+        """
+        Let a seek within the play that runs on set how far that play got.
+
+        Until the player reports the position the seek went to, or some seconds passed, its
+        reports can be from before the seek: those do not end the play.
+
+        :param queue_data: The data of the queue.
+        :param position_in_play: The position the seek goes to, from the start of the play.
+        """
+        if (running_play := self._running_play(queue_data)) is not None:
+            queue_data.running_play = running_play._replace(
+                reached=position_in_play,
+                seek_target=position_in_play,
+                seek_time=time.monotonic(),
+            )
+
+    def _follow_running_play(self, queue_data: PlayerQueueData, elapsed_time: float) -> None:
+        """
+        Follow the play that runs on while the next play of its item loaded, until that one plays.
+
+        The player counts the time of every play from 0: once it counts back from the last
+        seconds of the play, it plays the next one.
+
+        :param queue_data: The data of the queue.
+        :param elapsed_time: The time the player reports in its current play, in media time.
+        """
+        if queue_data.running_play is None:
+            return
+        current_item = queue_data.queue.current_item
+        if (running_play := self._running_play(queue_data)) is None or current_item is None:
+            queue_data.running_play = None
+            return
+        duration = current_item.duration or 0
+        if running_play.start + elapsed_time > duration + ELAPSED_MARGIN:
+            queue_data.running_play = None
+            return
+        if running_play.seek_target is not None:
+            if abs(elapsed_time - running_play.seek_target) <= SEEK_ARRIVAL_MARGIN:
+                # the player got to where the seek went; it can land a bit before it
+                queue_data.running_play = running_play._replace(
+                    reached=min(elapsed_time, running_play.reached), seek_target=None
+                )
+                return
+            if time.monotonic() - running_play.seek_time <= SEEK_ARRIVAL_TIMEOUT:
+                # a report from before the seek
+                return
+            running_play = running_play._replace(seek_target=None)
+            queue_data.running_play = running_play
+        reached_its_end = running_play.reached >= duration - running_play.start - NEXT_PLAY_WINDOW
+        if reached_its_end and elapsed_time < running_play.reached - ELAPSED_MARGIN:
+            queue_data.running_play = None
+        elif elapsed_time > running_play.reached:
+            queue_data.running_play = running_play._replace(reached=elapsed_time)
 
     def _update_queue_from_player(
         self,
         player: Player,
     ) -> None:
         """Update the Queue when the player state changed."""
-        queue_id = player.player_id
+        queue_id = self.queue_id_for(player.player_id)
         queue_data = self._queue_data[queue_id]
         queue = queue_data.queue
 
@@ -232,6 +359,10 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if queue.state != PlaybackState.IDLE:
             queue_data.played_session_id = queue_data.started_session_id
 
+        # a playing stream's metadata is its own clock: it must refresh even on a player whose
+        # position stands still, so this runs before the early return below
+        self._refresh_stream_metadata(queue)
+
         # return early if nothing changed
         if len(changed_keys) == 0:
             return
@@ -239,7 +370,6 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         self._signal_queue_changes(
             queue_id, queue, prev_state, new_state, changed_keys, output_player_ids
         )
-        self._refresh_stream_metadata(queue)
 
         # handle sending a playback progress report
         # we do this every 30 seconds or when the state changes
@@ -321,7 +451,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                     data=queue.elapsed_time,
                 )
                 # also signal update to the player itself so it can update its current_media
-                self.mass.players.trigger_player_update(queue_id)
+                self.mass.players.trigger_player_update(self.player_id_for(queue_id))
 
         processing_update_sent = False
         if "output_player_ids" in changed_keys:
@@ -334,33 +464,43 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
     def _refresh_stream_metadata(self, queue: PlayerQueue) -> None:
         """Apply a heard in-band title and ask the provider for fresh stream metadata when due."""
+        if queue.state != PlaybackState.PLAYING:
+            return
+        current_item = queue.current_item
+        if current_item is None or (streamdetails := current_item.streamdetails) is None:
+            return
+        if streamdetails.stream_metadata_update_callback is None:
+            return
         # handle updating stream_metadata if needed
-        if (
-            queue.current_item
-            and (streamdetails := queue.current_item.streamdetails)
-            and streamdetails.stream_metadata_update_callback
-            and apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time)
-        ):
+        if apply_heard_inband_title(streamdetails, queue.corrected_elapsed_time):
             # the listener reached a new song, the provider shows it now
             streamdetails.stream_metadata_last_updated = None
         if (
-            queue.current_item
-            and (streamdetails := queue.current_item.streamdetails)
-            and streamdetails.stream_metadata_update_callback
-            and (
-                streamdetails.stream_metadata_last_updated is None
-                or (
-                    time.time() - streamdetails.stream_metadata_last_updated
-                    >= streamdetails.stream_metadata_update_interval
-                )
-            )
+            streamdetails.stream_metadata_last_updated is not None
+            and time.time() - streamdetails.stream_metadata_last_updated
+            < streamdetails.stream_metadata_update_interval
         ):
-            streamdetails.stream_metadata_last_updated = time.time()
-            self.mass.create_task(
-                streamdetails.stream_metadata_update_callback(
-                    streamdetails, int(queue.corrected_elapsed_time)
-                )
-            )
+            return
+        streamdetails.stream_metadata_last_updated = time.time()
+        self.mass.create_task(self._ask_stream_provider_for_metadata(queue, streamdetails))
+
+    async def _ask_stream_provider_for_metadata(
+        self, queue: PlayerQueue, streamdetails: StreamDetails
+    ) -> None:
+        """
+        Ask the provider of a stream for fresh now-playing info and publish a changed answer.
+
+        :param queue: The queue that plays the stream.
+        :param streamdetails: The stream details whose provider answers.
+        """
+        assert streamdetails.stream_metadata_update_callback is not None  # for type checking
+        shown = _shown_stream_metadata(streamdetails.stream_metadata)
+        await streamdetails.stream_metadata_update_callback(
+            streamdetails, int(queue.corrected_elapsed_time)
+        )
+        if _shown_stream_metadata(streamdetails.stream_metadata) != shown:
+            # clients only learn about the new song through a queue update
+            self.signal_update(queue.queue_id)
 
     def _refill_after_item_change(self, queue_id: str, queue: PlayerQueue) -> None:
         """Release unneeded audio, refill a queue running low, keep its shuffle order ahead."""
@@ -395,7 +535,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         playback_speed when we hit the active entry.
         """
         queue_data = self._queue_data[queue.queue_id]
-        elapsed_time_queue_total = player.corrected_elapsed_time or 0
+        elapsed_time_queue_total = _flow_stream_elapsed_time(queue_data, player)
         if queue.current_index is None and not queue_data.flow_mode_stream_log:
             return queue.current_index, queue.elapsed_time
 
@@ -474,11 +614,38 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         queue_data.flow_log_entry_playing = playing_entry
         return queue_index, track_time
 
+    def _keep_detached_position(self, queue_data: PlayerQueueData, player: Player) -> None:
+        """
+        Keep where a player is in the flow stream, to count on from when it reports no position.
+
+        :param queue_data: The data of the queue of the player.
+        :param player: The player, on a detach before its state is updated for it.
+        """
+        session_id = queue_data.session_id
+        if session_id is None or not queue_data.queue.flow_mode:
+            return
+        position = queue_data.detached_position
+        if position is not None and position.session_id != session_id:
+            position = None
+        now = time.time()
+        elapsed_time = player.corrected_elapsed_time
+        if position is not None and (
+            elapsed_time is None or player.playback_state != PlaybackState.PLAYING
+        ):
+            # what a player that does not play reports can be from long before it paused
+            elapsed_time = position.elapsed_time
+            if not position.paused:
+                elapsed_time += now - position.elapsed_time_last_updated
+        if elapsed_time is not None:
+            paused = player.playback_state == PlaybackState.PAUSED
+            queue_data.detached_position = DetachedPosition(session_id, elapsed_time, now, paused)
+
     def _get_flow_position(self, queue: PlayerQueue, player: Player) -> tuple[int | None, float]:
         """Return the queue index and elapsed time the player's flow stream position maps to."""
         if self._queue_data[queue.queue_id].session_id is None:
             # without a session the queue has no flow stream a report could be a position in
             return queue.current_index, queue.elapsed_time
+        self._keep_detached_position(self._queue_data[queue.queue_id], player)
         current_index, elapsed_time = self._get_flow_queue_stream_index(queue, player)
         if self._flow_started_over(queue, player, current_index):
             return queue.current_index, queue.elapsed_time
@@ -495,7 +662,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         if queue_data.flow_started_over == session_id:
             return True
         if (
-            (player.corrected_elapsed_time or 0) >= FLOW_STARTED_OVER_POSITION
+            _flow_stream_elapsed_time(queue_data, player) >= FLOW_STARTED_OVER_POSITION
             or reported_index is None
             or queue.current_index is None
             or reported_index >= queue.current_index
@@ -616,7 +783,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             # the queue, so the queue must stay where it is and remain resumable
             return
         if (
-            player := self.mass.players.get_player(queue.queue_id)
+            player := self.mass.players.get_player(self.player_id_for(queue.queue_id))
         ) and player.offline_by_power_control:
             # it was switched off, so it did not reach the end of the queue either
             return
@@ -830,7 +997,9 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         # a command that holds the player (a play action that starts the queue, a stop) is
         # done first; a player that stays busy keeps its queue as it is
         try:
-            async with self.mass.players.get_group_and_player_lock(queue.queue_id):
+            async with self.mass.players.get_group_and_player_lock(
+                self.player_id_for(queue.queue_id)
+            ):
                 pass
         except ResourceBusyError:
             return False
@@ -848,7 +1017,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
     def _switched_off(self, queue: PlayerQueue) -> bool:
         """Return whether the player of the queue was switched off at its power control."""
         # a player switched off meanwhile is not powered on again to continue playback
-        player = self.mass.players.get_player(queue.queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue.queue_id))
         return player is not None and player.offline_by_power_control
 
     def _finish_queue(self, queue: PlayerQueue, prev_item: QueueItem | None) -> None:
@@ -922,7 +1091,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         await asyncio.sleep(delay)
         # a command that holds the player (a play action, a stop) is done first
         try:
-            async with self.mass.players.get_group_and_player_lock(queue_id):
+            async with self.mass.players.get_group_and_player_lock(self.player_id_for(queue_id)):
                 pass
         except ResourceBusyError:
             return
@@ -956,7 +1125,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
 
         :param queue: The queue.
         """
-        player = self.mass.players.get_player(queue.queue_id)
+        player = self.mass.players.get_player(self.player_id_for(queue.queue_id))
         if (
             player is None
             or not queue.active
@@ -1093,7 +1262,7 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
             fully_played=fully_played,
             is_playing=is_playing,
             userid=item_to_report.userid,
-            player_id=queue.queue_id,
+            player_id=self.player_id_for(queue.queue_id),
         )
         if record_play:
             # signal 'media item played' event for external clients (e.g. Home Assistant);
@@ -1358,6 +1527,21 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
         return True
 
 
+def _flow_stream_elapsed_time(queue_data: PlayerQueueData, player: Player) -> float:
+    """
+    Return how far the player is in the flow stream, in seconds.
+
+    :param queue_data: The data of the queue that plays the stream.
+    :param player: The player of that queue.
+    """
+    if (elapsed_time := player.corrected_elapsed_time) is not None:
+        return elapsed_time
+    position = queue_data.detached_position
+    if position is None or position.session_id != queue_data.session_id:
+        return 0
+    return position.elapsed_time
+
+
 def _last_playing_elapsed_time(
     queue: PlayerQueue,
     queue_data: PlayerQueueData,
@@ -1389,6 +1573,22 @@ def _last_playing_elapsed_time(
     else:
         last_playing_elapsed_time = prev_playing_elapsed
     return last_playing_elapsed_time
+
+
+def _shown_stream_metadata(metadata: StreamMetadata | None) -> tuple[Any, ...] | None:
+    """Return the values of a stream's metadata that clients show, for change detection."""
+    # the elapsed fields shift on every refresh and are no new song
+    if metadata is None:
+        return None
+    return (
+        metadata.title,
+        metadata.artist,
+        metadata.album,
+        metadata.image_url,
+        metadata.duration,
+        metadata.description,
+        metadata.uri,
+    )
 
 
 def _new_compare_state(

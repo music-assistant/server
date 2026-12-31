@@ -292,7 +292,9 @@ class _ClockedLiveSource:
         self.more.set()
         await asyncio.wait({live._task}, timeout=2)
 
-    async def _open(self, session: Any, _consumer_player_id: str) -> AudioSourceStream:
+    async def _open(
+        self, session: Any, _consumer_player_id: str, **_kwargs: Any
+    ) -> AudioSourceStream:
         self.events.append("select")
         return AudioSourceStream(
             self.rig.ctrl,
@@ -468,6 +470,20 @@ async def test_every_part_of_a_live_stream_allows_any_origin(live_rig: _LiveRig)
     assert all(part.headers["Access-Control-Allow-Origin"] == "*" for part in parts)
 
 
+async def test_a_live_stream_has_one_playlist(live_rig: _LiveRig) -> None:
+    """The playlist a multivariant one names is a 404, also while the stream runs."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+    playlist = answered_body(await _fetch_item(rig, "index.m3u8")).decode()
+
+    with pytest.raises(web.HTTPNotFound):
+        await _fetch_item(rig, "media.m3u8")
+
+    assert "STREAM-INF" not in playlist
+
+
 async def test_a_live_stream_starts_with_its_playlist(live_rig: _LiveRig) -> None:
     """A probe starts nothing, and a part of a stream that is not there is a 404."""
     rig = live_rig
@@ -561,7 +577,7 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     assert "#EXT-X-TARGETDURATION:3" in playlist
     assert audio == rig.rig.pcm[: 2 * 3 * PCM_16.pcm_sample_size]
     rig.ctrl._live_sources._open_audio_source_stream.assert_awaited_once_with(
-        session, SOURCE_PLAYER_ID
+        session, PLAYER_ID, selected_for=SOURCE_PLAYER_ID
     )
     assert rig.bursts == [3]
 
@@ -579,6 +595,61 @@ async def test_a_live_source_goes_out_as_a_live_stream_with_a_window(
     assert rig.ctrl._live_sources._open_audio_source_stream.await_count == 2
     await rig.release()
     source_stream.aclose.assert_awaited()
+
+
+async def test_a_live_stream_of_an_item_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes while it plays, as a plain stream of the item does."""
+    rig = live_rig
+    streamdetails = rig.rig.queue_item.streamdetails
+    assert streamdetails is not None
+    streamdetails.allow_seek = False
+
+    answered_body(await _fetch_item(rig, "index.m3u8"))
+    await _played(rig, _fetch_item, 1)
+
+    assert rig.ctrl.audio.select_pcm_format.call_args.kwargs["dsp_stage"] is True
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    # its head start is rounded up to whole segments, which the bound of a change counts
+    assert call.kwargs["head_start"] == 12
+
+
+async def test_a_live_stream_of_a_live_source_gets_the_live_dsp_stage(live_rig: _LiveRig) -> None:
+    """It follows DSP changes too, and plays outside the playback sessions of the queue."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    rig.ctrl._live_sources._audio_source_formats = AsyncMock(return_value=(PCM_16, FLAC_16))
+    rig.rig.player.live_stream_head_start.return_value = 0
+    source_stream = MagicMock()
+    source_stream.stream.side_effect = lambda pcm_format: rig.rig.buffer.get_stream(
+        output_format=pcm_format, seek_position_ms=0, exact_seek=True
+    )
+    source_stream.aclose = AsyncMock()
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(return_value=source_stream)
+
+    async def _fetch_source(rig: _LiveRig, part: str) -> web.StreamResponse:
+        request = _part_request(
+            "source", part, session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+        )
+        return await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    answered_body(await _fetch_source(rig, "index.m3u8"))
+    await _played(rig, _fetch_source, 1)
+
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] is None
+    assert call.kwargs["allow_stage"] is True
+    assert call.kwargs["heard_at"].args[1] is None
 
 
 async def test_a_live_source_counts_once_as_an_output_stream(live_rig: _LiveRig) -> None:
@@ -853,6 +924,32 @@ async def test_a_live_source_that_fails_to_open_is_logged(
 
     # a refusal is logged where the source refuses
     assert rig.ctrl.logger.error.called is not refused
+
+
+async def test_a_live_source_that_fails_to_open_with_a_multi_line_error_still_gets_a_404(
+    live_rig: _LiveRig,
+) -> None:
+    """An error text with a line break can not be a reason phrase, so the 404 carries its own."""
+    rig = live_rig
+    session = MagicMock(
+        playback_session_id=SOURCE_SESSION_ID, player_id=SOURCE_PLAYER_ID, source_id="line_in"
+    )
+    rig.ctrl.mass.players.audio_sources.get.return_value = session
+    rig.ctrl._live_sources._resolve_audio_source_request.return_value = (
+        session,
+        rig.rig.player,
+        MagicMock(),
+    )
+    error = RuntimeError("plugin broke\nTraceback follows")
+    rig.ctrl._live_sources._open_audio_source_stream = AsyncMock(side_effect=error)
+    request = _part_request(
+        "source", "index.m3u8", session_id=SOURCE_SESSION_ID, source_player_id=SOURCE_PLAYER_ID
+    )
+
+    with pytest.raises(web.HTTPNotFound) as raised:
+        await StreamsController.serve_audio_source_stream(rig.ctrl, request)
+
+    assert raised.value.reason == "Failed to open AudioSource"
 
 
 async def test_a_live_stream_of_an_item_whose_audio_fails_is_logged(live_rig: _LiveRig) -> None:

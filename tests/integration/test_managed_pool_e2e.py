@@ -9,17 +9,20 @@ Boots a hermetic MusicAssistant (fake `test` music provider + demo players) and 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import MediaType
+from music_assistant_models.config_entries import ProviderAccess, ProviderConfig
+from music_assistant_models.enums import MediaType, ProviderFeature, ProviderType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import Album, Playlist, ProviderMapping, Track
+from music_assistant_models.provider import ProviderManifest
 from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.constants import CONF_PROVIDERS, DB_TABLE_MEDIA_PROGRESS
@@ -31,6 +34,7 @@ from music_assistant.controllers.player_queues.constants import (
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
 from music_assistant.helpers.provider_access import exact_provider
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.metadata_provider import MetadataProvider
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.radio_playlist import radio_playlist_uri
 from tests.common import set_music_source_access
@@ -83,10 +87,201 @@ async def _insert_play(mass: MusicAssistant, item_id: str, timestamp: int, useri
     )
 
 
+async def _start_track_mix(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, similar_ids: list[str], heard: list[str]
+) -> tuple[str, User]:
+    """
+    Start an Endless Mix from track 0_0_0 on a queue, without starting its audio.
+
+    :param mass: The MusicAssistant instance.
+    :param monkeypatch: The fixture that stubs the similar tracks and the start of the audio.
+    :param similar_ids: The tracks the music service lists as similar to any track.
+    :param heard: The tracks the listener heard a day ago.
+    :return: The id of the queue and the listener.
+    """
+    test_prov = cast("MusicProvider", mass.get_provider("test"))
+    user = await mass.webserver.auth.create_user("listener")
+    set_current_user(user)
+    for item_id in heard:
+        await _insert_play(mass, item_id, int(time.time()) - DAY, user.user_id)
+    similar = [await test_prov.get_track(item_id) for item_id in similar_ids]
+    monkeypatch.setattr(test_prov, "get_similar_tracks", AsyncMock(return_value=similar))
+    monkeypatch.setattr(mass.player_queues, "_start_queue", AsyncMock())
+    queue = mass.player_queues.get_active_queue(demo_players(mass)[0].player_id)
+    assert queue is not None
+    seed = await test_prov.get_track("0_0_0")
+    await mass.player_queues.play_media(
+        queue.queue_id, radio_playlist_uri(seed), option=QueueOption.REPLACE
+    )
+    return queue.queue_id, user
+
+
+def _queued_ids(mass: MusicAssistant, queue_id: str) -> list[str]:
+    """Return the item ids of the tracks on a queue."""
+    return [
+        item.media_item.item_id for item in mass.player_queues.items(queue_id) if item.media_item
+    ]
+
+
+async def _play_through(mass: MusicAssistant, queue_id: str, user: User, songs: int) -> list[int]:
+    """Play songs of a queue to their end, returning how many were upcoming after each refill."""
+    queue = mass.player_queues.get(queue_id)
+    assert queue is not None
+    upcoming: list[int] = []
+    for index in range(songs):
+        item = mass.player_queues.items(queue_id)[index]
+        assert item.media_item is not None
+        queue.current_index, queue.current_item = index, item
+        await mass.player_queues._fill_dynamic_tracks(queue_id)
+        upcoming.append(len(mass.player_queues.items(queue_id)) - index - 1)
+        if not upcoming[-1]:
+            break
+        await mass.music.mark_item_played(
+            item.media_item, fully_played=True, userid=user.user_id, queue_id=queue_id
+        )
+    return upcoming
+
+
+@pytest.mark.parametrize("heard", [[], ["1_0_0"], ["0_0_0"], ["0_0_0", "1_0_0"]])
+@pytest.mark.asyncio
+async def test_track_mix_with_one_similar_track_goes_on(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, heard: list[str]
+) -> None:
+    """A track mix with one similar track alternates the two songs, heard before or not."""
+    songs = 30
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], heard)
+
+    upcoming = await _play_through(e2e_mass, queue_id, user, songs)
+
+    # there is always one song to go on with, and never more
+    assert upcoming == [1] * songs
+    ids = _queued_ids(e2e_mass, queue_id)
+    assert set(ids) == {"0_0_0", "1_0_0"}
+    assert all(current != following for current, following in pairwise(ids))
+
+
+@pytest.mark.asyncio
+async def test_track_mix_leaves_heard_tracks_out_while_it_has_others(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track mix with enough unheard similar tracks queues none of the heard ones."""
+    unheard = [f"1_0_{index}" for index in range(20)]
+    heard = [f"2_0_{index}" for index in range(20)]
+
+    queue_id, _user = await _start_track_mix(e2e_mass, monkeypatch, unheard + heard, heard)
+
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", *unheard}
+
+
+@pytest.mark.asyncio
+async def test_track_mix_without_similar_tracks_holds_the_seed(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A track mix without any similar track queues its seed once."""
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, [], [])
+
+    assert await _play_through(e2e_mass, queue_id, user, 1) == [0]
+    assert _queued_ids(e2e_mass, queue_id) == ["0_0_0"]
+
+
+async def _add_similar_tracks_source(
+    mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, item_ids: list[str]
+) -> AsyncMock:
+    """Add a metadata provider that lists tracks of the music service, returning its lookup."""
+    provider = MetadataProvider(
+        mass,
+        ProviderManifest(
+            type=ProviderType.METADATA,
+            domain="fake_similar",
+            name="Fake similar tracks",
+            description="Fake similar tracks",
+            codeowners=["@music-assistant"],
+        ),
+        ProviderConfig(
+            values={},
+            type=ProviderType.METADATA,
+            domain="fake_similar",
+            instance_id="fake_similar",
+            name="Fake similar tracks",
+        ),
+        {ProviderFeature.SIMILAR_TRACKS},
+    )
+    provider.available = True
+    test_prov = cast("MusicProvider", mass.get_provider("test"))
+    lookup = AsyncMock(return_value=[await test_prov.get_track(item_id) for item_id in item_ids])
+    monkeypatch.setattr(provider, "get_similar_tracks", lookup)
+    monkeypatch.setitem(mass._providers, "fake_similar", provider)
+    return lookup
+
+
+@pytest.mark.asyncio
+async def test_track_mix_with_few_similar_tracks_is_topped_up(
+    e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mix with one similar track starts without the extra ones, and its refills add them."""
+    extra_ids = [f"2_0_{index}" for index in range(10)]
+    lookup = await _add_similar_tracks_source(e2e_mass, monkeypatch, extra_ids)
+    extra_tracks, answer = lookup.return_value, asyncio.Event()
+
+    async def _answer_later(*_args: object, **_kwargs: object) -> list[Track]:
+        await answer.wait()
+        return cast("list[Track]", extra_tracks)
+
+    lookup.side_effect = _answer_later
+
+    # the lookup has no answer yet, so a start or a refill that waits for it never returns
+    async with asyncio.timeout(20):
+        queue_id, user = await _start_track_mix(
+            e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], extra_ids[:5]
+        )
+        assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+        await e2e_mass.player_queues._fill_dynamic_tracks(queue_id)
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+    # the refill joined the lookup that was running
+    assert lookup.await_count == 1
+    (task_id,) = [task_id for task_id in e2e_mass._tracked_tasks if "top_up" in task_id]
+    answer.set()
+    await e2e_mass._tracked_tasks[task_id]
+
+    upcoming = await _play_through(e2e_mass, queue_id, user, 30)
+
+    ids = _queued_ids(e2e_mass, queue_id)
+    assert min(upcoming) > 0
+    assert set(ids) == {"0_0_0", "1_0_0", *extra_ids}
+    # the extra tracks the listener heard before come after the ones that are new to them
+    assert set(ids[2:7]) == set(extra_ids[5:])
+    assert lookup.await_count == 1
+
+
+@pytest.mark.parametrize("failure", [None, ResourceTemporarilyUnavailable("down")])
+@pytest.mark.asyncio
+async def test_track_mix_goes_on_without_a_top_up(
+    e2e_mass: MusicAssistant,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: Exception | None,
+) -> None:
+    """A mix whose extra lookup finds nothing or fails alternates its two songs, without a log."""
+    lookup = await _add_similar_tracks_source(e2e_mass, monkeypatch, [])
+    lookup.side_effect = failure
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    queue_id, user = await _start_track_mix(e2e_mass, monkeypatch, ["0_0_0", "1_0_0"], [])
+
+    assert await _play_through(e2e_mass, queue_id, user, 10) == [1] * 10
+
+    assert set(_queued_ids(e2e_mass, queue_id)) == {"0_0_0", "1_0_0"}
+    assert lookup.await_count >= 1
+    if failure is None:
+        assert lookup.await_count == 1
+    assert "similar" not in caplog.text
+    assert "top_up" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_radio_enqueue_builds_bounded_pool(e2e_mass: MusicAssistant) -> None:
     """A radio-flagged enqueue turns the queue into a small bounded pool, not the whole library."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     seed = await test_prov.get_track("0_0_0")
@@ -109,7 +304,7 @@ async def test_radio_enqueue_builds_bounded_pool(e2e_mass: MusicAssistant) -> No
 @pytest.mark.asyncio
 async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAssistant) -> None:
     """A managed-pool refill excludes recently-played tracks and favours the higher-multiplicity source."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -146,7 +341,7 @@ async def test_refill_gates_recent_and_weights_by_multiplicity(e2e_mass: MusicAs
 @pytest.mark.asyncio
 async def test_refill_dedupes_only_active_tail_not_played_history(e2e_mass: MusicAssistant) -> None:
     """A track in the played history can return on refill; only the current+unplayed tail is deduped."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -180,7 +375,7 @@ async def test_finite_source_materializes_and_plays_through_once(
     """A finite source is materialized once and dequeued progressively until it is exhausted."""
     # shrink the per-refill target so a single 20-track album is dequeued over several refills
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -210,7 +405,7 @@ async def test_finite_source_materializes_and_plays_through_once(
 @pytest.mark.asyncio
 async def test_recency_denied_track_rotates_to_back_not_dropped(e2e_mass: MusicAssistant) -> None:
     """A recency-denied finite-source track is kept for a fair second chance, not dropped."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -258,7 +453,7 @@ async def test_source_heard_this_week_keeps_share_until_played_through(
 ) -> None:
     """A finite source heard this week keeps its share and retires only once all of it played."""
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_TARGET", 6)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -317,7 +512,7 @@ async def test_large_finite_source_is_paged_and_bounded(
     """A source larger than the per-source cap is paged in as it drains, bounding internal state."""
     # a cap far below the album size forces paging: the deque must never hold the whole album
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_SOURCE_CAP", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -349,7 +544,7 @@ async def test_large_finite_source_is_paged_and_bounded(
 @pytest.mark.asyncio
 async def test_dynamic_source_is_not_materialized(e2e_mass: MusicAssistant) -> None:
     """A dynamic-playlist source self-manages and is never materialized; only finite ones are."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     queue = e2e_mass.player_queues.get(queue_id)
@@ -380,7 +575,7 @@ async def test_failed_fetch_keeps_finite_source(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A finite source whose fetch fails stays in the mix and plays once a later fetch succeeds."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -422,7 +617,7 @@ async def test_finite_source_without_tracks_is_retired(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, outcome: list[Track] | Exception
 ) -> None:
     """A finite source that has no tracks, or no longer exists, leaves the mix."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -450,7 +645,7 @@ async def test_failed_page_in_keeps_the_rest_of_a_large_source(
 ) -> None:
     """A page-in that fails is retried on the next refill, so a large source still plays through."""
     monkeypatch.setattr(managed_pool, "MANAGED_POOL_SOURCE_CAP", 5)
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -476,7 +671,7 @@ async def test_not_found_while_its_service_is_not_loaded_keeps_source(
     e2e_mass: MusicAssistant, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A source reported not found while none of its services is loaded stays in the mix."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     e2e_mass.player_queues.queue_data(queue_id).userid = TEST_USER
@@ -536,7 +731,7 @@ async def test_not_found_for_a_limited_user_counts_only_their_services(
     kept: bool,
 ) -> None:
     """For a user limited to some music sources, only their own services can report a source gone."""
-    queue_id = demo_players(e2e_mass)[0].player_id
+    queue_id = e2e_mass.player_queues.queue_id_for(demo_players(e2e_mass)[0].player_id)
     test_prov = cast("MusicProvider", e2e_mass.get_provider("test"))
     assert test_prov is not None
     user = User(user_id="limited", username="limited", role=UserRole.USER)

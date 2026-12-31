@@ -136,6 +136,7 @@ def _mass(
         )
         set_music_source_access(mass, access)
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     mass.music.providers = list(providers.values())
     mass.music.tracks.match_provider = AsyncMock(return_value=[])
     mass.music.tracks.add_unclaimed_provider_mappings = AsyncMock()
@@ -293,7 +294,7 @@ def _refuse_held(_instance: str, _queue_id: str) -> None:
     provider.instance_id = BUSY_INSTANCE
     holder = MagicMock(queue_id="living_room")
     holder.display_name = "Living Room"
-    raise ProviderStreamHeldError(provider, holder)
+    raise ProviderStreamHeldError(provider, holder, "living_room")
 
 
 async def test_a_cross_provider_match_still_rescues_a_held_source(

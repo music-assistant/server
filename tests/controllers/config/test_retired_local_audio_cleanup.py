@@ -365,6 +365,28 @@ async def test_cleanup_runs_before_the_tombstone_loads(tmp_path: pathlib.Path) -
             assert mass.get_provider("local_audio", return_unavailable=True) is None
 
 
+async def test_a_saved_queue_under_the_queue_id_of_the_player_keeps_the_config(
+    tmp_path: pathlib.Path,
+) -> None:
+    """
+    A saved queue that moved to the queue id of its player still proves the player was used.
+
+    The start restores the stored players before the cleanup runs, so a saved queue an older
+    version stored under the id of the player has moved to the queue id of the player by then.
+    """
+    async with full_mass_context(tmp_path) as mass:
+        _store_install(mass)
+        await _store_queue_cache(
+            mass, ANALOG_ID, _empty_queue_state(ANALOG_ID), [{"queue_item_id": "qi_1"}]
+        )
+
+    async with full_mass_context(tmp_path) as mass:
+        queue_id = mass.player_queues.queue_id_for(ANALOG_ID)
+        assert queue_id != ANALOG_ID
+        assert await _read_queue_cache(mass, ANALOG_ID) == [None, None]
+        _assert_kept(mass)
+
+
 async def test_playback_on_the_legacy_universal_player_keeps_the_config(
     mass: MusicAssistant,
 ) -> None:

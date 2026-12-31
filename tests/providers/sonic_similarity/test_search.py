@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import numpy as np
 import pytest
@@ -215,6 +215,11 @@ class TestSearch:
         result = await plugin.search("disco", [MediaType.TRACK], limit=5)
 
         assert list(result.tracks) == [track_a, track_b]
+        # the results of a search schedule no metadata updates
+        assert mock_mass.music.tracks.get.await_args_list == [
+            call("track_a", "spotify", allow_update_metadata=False),
+            call("track_b", "tidal", allow_update_metadata=False),
+        ]
         plugin._clap_index.search.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -234,7 +239,7 @@ class TestSearch:
         )
         track_b = make_track("track_b", provider="tidal", name="B")
 
-        async def _fake_get(item_id: str, _provider: str) -> MagicMock:
+        async def _fake_get(item_id: str, _provider: str, **_kwargs: Any) -> MagicMock:
             if item_id == "track_a":
                 raise MusicAssistantError("nope")
             return track_b

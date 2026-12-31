@@ -201,7 +201,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
             # the next item it moves to
             mode = SleepTimerMode.END_OF_ITEM
         expires_at = self._sleep_timer_expires_at(queue)
-        self.mass.players.update_sleep_timer(queue.queue_id, mode, expires_at)
+        self.mass.players.update_sleep_timer(self.player_id_for(queue.queue_id), mode, expires_at)
         self._schedule_stop_before_next_item(queue, expires_at)
         return expires_at
 
@@ -262,7 +262,7 @@ class QueueSleepTimerMixin(_PlayerQueuesBase):
         if not self._forget_sleep_timer_target(queue_id):
             return
         # the player itself, not its sync leader: the queue's player is the one with the timer
-        if (player := self.mass.players.get_player(queue_id)) is not None:
+        if (player := self.mass.players.get_player(self.player_id_for(queue_id))) is not None:
             self.mass.players.reset_sleep_timer(player)
 
     def _stop_for_sleep_timer(self, queue_id: str) -> None:

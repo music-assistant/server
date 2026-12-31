@@ -439,6 +439,7 @@ class YandexYnisonProvider(PluginProvider):
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=self._stream_metadata,
+            needs_pacing=True,
         )
 
     async def on_source_control(
@@ -674,7 +675,8 @@ class YandexYnisonProvider(PluginProvider):
                         locked_owner_id,
                     )
                     await self.mass.player_queues.play_media(
-                        locked_owner_id, str(self._audio_source.uri)
+                        self.mass.player_queues.queue_id_for(locked_owner_id),
+                        str(self._audio_source.uri),
                     )
                 msg = f"Player switching is disabled; source must remain on {locked_owner_id}"
                 # NOTE: Using RuntimeError as a temporary workaround until
@@ -1250,7 +1252,8 @@ class YandexYnisonProvider(PluginProvider):
             if upcoming and (switching_player or upcoming != self._playback.track_id):
                 await self._prefetch_format_for_track(upcoming)
             play_coro = self.mass.player_queues.play_media(
-                target_player_id, str(self._audio_source.uri)
+                self.mass.player_queues.queue_id_for(target_player_id),
+                str(self._audio_source.uri),
             )
             self._spawn(self._select_source_on_player(target_player_id, play_coro))
 

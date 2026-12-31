@@ -17,6 +17,7 @@ from auntie_sounds.stations import StationService
 
 from music_assistant.providers.bbc_sounds import BrowseManager
 from music_assistant.providers.bbc_sounds.provider import BBCSoundsProvider
+from tests.common import use_queue_id_binding
 
 RADIO_FOUR_SERVICE_ID = "bbc_radio_fourfm"
 
@@ -39,6 +40,7 @@ def client() -> SoundsClient:
 def provider(client: SoundsClient) -> BBCSoundsProvider:
     """Create a real BBCSoundsProvider with mocked dependencies."""
     mass = Mock()
+    use_queue_id_binding(mass.player_queues)
     manifest = Mock()
     manifest.domain = "bbc_sounds"
     config = Mock()

@@ -8,6 +8,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant_models.player import PlayerMedia
 
 from music_assistant.controllers.streams import StreamsController
+from tests.common import bind_queue_id, use_queue_id_binding
 
 MEMBER_URL = "http://mass:8097/ugp/ugp_1.mp3?player_id=member-1"
 
@@ -23,6 +24,8 @@ def _controller(
     """
     controller = StreamsController.__new__(StreamsController)
     controller.mass = mass = MagicMock()
+    use_queue_id_binding(mass.player_queues)
+    bind_queue_id(mass.player_queues, "group-1")
     mass.players.get_output_protocol.return_value = member_protocol
     group_protocol = MagicMock()
     group_protocol.get_shared_stream_url.return_value = shared_stream_url
@@ -30,9 +33,17 @@ def _controller(
     return controller, mass, group_protocol
 
 
-def _media() -> PlayerMedia:
-    """Return the media a group hands a member."""
-    return PlayerMedia(uri=MEMBER_URL, media_type=MediaType.FLOW_STREAM, source_id="group-1")
+def _media(mass: MagicMock) -> PlayerMedia:
+    """
+    Return the media a group hands a member.
+
+    :param mass: The mocked server, which knows the queue of the group.
+    """
+    return PlayerMedia(
+        uri=MEMBER_URL,
+        media_type=MediaType.FLOW_STREAM,
+        source_id=mass.player_queues.queue_id_for("group-1"),
+    )
 
 
 async def test_a_member_gets_the_url_its_group_gives_the_protocol_that_plays_it() -> None:
@@ -40,7 +51,7 @@ async def test_a_member_gets_the_url_its_group_gives_the_protocol_that_plays_it(
     wav_url = MEMBER_URL.replace(".mp3", ".wav")
     member_protocol = MagicMock()
     controller, mass, group_protocol = _controller(wav_url, member_protocol)
-    media = _media()
+    media = _media(mass)
 
     url = await controller.resolve_stream_url("member-protocol-1", media)
 
@@ -51,14 +62,14 @@ async def test_a_member_gets_the_url_its_group_gives_the_protocol_that_plays_it(
 
 async def test_a_flow_stream_that_is_no_shared_stream_keeps_its_url() -> None:
     """Media no group claims as its stream plays from the url it carries."""
-    controller, _, _ = _controller(None, MagicMock())
+    controller, mass, _ = _controller(None, MagicMock())
 
-    assert await controller.resolve_stream_url("member-protocol-1", _media()) == MEMBER_URL
+    assert await controller.resolve_stream_url("member-protocol-1", _media(mass)) == MEMBER_URL
 
 
 async def test_a_flow_stream_without_a_known_protocol_keeps_its_url() -> None:
     """Without the protocol that plays it, the url the media carries is used."""
-    controller, _, group_protocol = _controller(MEMBER_URL.replace(".mp3", ".wav"), None)
+    controller, mass, group_protocol = _controller(MEMBER_URL.replace(".mp3", ".wav"), None)
 
-    assert await controller.resolve_stream_url("gone", _media()) == MEMBER_URL
+    assert await controller.resolve_stream_url("gone", _media(mass)) == MEMBER_URL
     group_protocol.get_shared_stream_url.assert_not_called()

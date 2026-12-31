@@ -5,7 +5,9 @@ Provides the backend game engine for multiplayer music quiz games. Guests
 join with a QR code on their own device and play the selected quiz type:
 guess-the-song uses multiple-choice answers, while Music Timeline uses a shared
 chronological timeline with optional artist and title bonuses. Trivia uses
-AI-worded multiple-choice questions grounded in selected library metadata.
+AI-worded multiple-choice questions grounded in selected library metadata. The
+song of an answer starts at the reveal and plays on under the next question, a
+random song from the selected music plays under the first one.
 Title Reveal uses free-text guesses against the song title, whose letters are
 uncovered one by one while the song plays, with a bonus for the first correct
 guess and an optional artist bonus once the title is solved.
@@ -17,6 +19,10 @@ each game:
   optionally listen in on their own device when the player supports grouping.
 - remote: a hidden virtual player leads the rounds and every guest listens
   on their own device (silent-disco style).
+
+A song that plays while people still have to guess it is hidden on every display:
+players and clients show the name of the game with the Music Assistant logo until
+the round is revealed.
 
 Game state changes are pushed to all connected clients as PROVIDER_EVENT
 events with ``object_id`` set to this provider's instance_id. Event payload
@@ -285,11 +291,14 @@ class MusicQuizPlugin(PluginProvider):
         self._upcoming_track_task: asyncio.Task[None] | None = None
         # queue item of the first round's track, staged on the playback target in the lobby
         self._staged_item_id: str | None = None
-        # the venue queue's own content from before the quiz first took it over
-        self._venue_snapshot: QueueSnapshot | None = None
+        # the venue player and its queue's own content from before the quiz first took it over
+        self._venue_snapshot: tuple[str, QueueSnapshot] | None = None
         # latest item the quiz staged or started on its playback queue; the venue queue is only
         # restored while it still holds this item, so content played there since is left alone
         self._quiz_item_id: str | None = None
+        # the queue on which the quiz is starting a song people still have to guess
+        self._hidden_start_queue_id: str | None = None
+        # starts the song of a Trivia reveal, or the one that plays under the first question
         self._reveal_playback_task: asyncio.Task[None] | None = None
         self._unregister_handles: list[Callable[[], None]] = []
         # public state is broadcast from sync code paths that cannot await the join URL,
@@ -386,6 +395,18 @@ class MusicQuizPlugin(PluginProvider):
             await guest_access.revoke_guest_access(self.mass, MUSIC_QUIZ_GUEST_USER)
         await super().unload(is_removed)
 
+    async def on_queue_start(self, queue_id: str, start_index: int) -> None:
+        """
+        Hide a song people still have to guess before the player gets it.
+
+        :param queue_id: The queue that is about to start playing.
+        :param start_index: The queue index playback starts at.
+        """
+        if queue_id != self._hidden_start_queue_id:
+            return
+        if queue_item := self.mass.player_queues.get_item(queue_id, start_index):
+            self._hide_item(queue_item)
+
     # ==================== Host API Commands ====================
 
     async def available_quiz_types(self) -> list[str]:
@@ -427,7 +448,8 @@ class MusicQuizPlugin(PluginProvider):
         :param name: Optional game name.
         :param difficulty: Guess-the-song difficulty ("easy", "normal" or "hard").
         :param language: Language tag for Trivia question content.
-        :param play_reveal_audio: Play Trivia's grounded track during each reveal.
+        :param play_reveal_audio: Play music during a Trivia game: each answer's song from its
+            reveal until the next one, and a random selected song under the first question.
         :param artist_bonus_mode: Music Timeline artist bonus mode.
         :param title_bonus_mode: Music Timeline title bonus mode.
         :param hint_speed: Title Reveal hint speed ("slow", "normal" or "fast").
@@ -1009,7 +1031,7 @@ class MusicQuizPlugin(PluginProvider):
     async def _start_next_round(self) -> None:
         """Prepare the next round, start its playback (if any) and open the answering phase."""
         with system_auth_context():
-            game, _, answer_type = self._require_game_strategies()
+            game, quiz_type, answer_type = self._require_game_strategies()
             round_index = len(game.rounds)
             next_round = await self._prepare_playable_round(round_index)
             started_at = time.time()
@@ -1033,6 +1055,11 @@ class MusicQuizPlugin(PluginProvider):
             self._schedule_hint(game, round_index, hint_times, 0, started_at)
             self._prefetch_round(round_index + 1)
             self._signal_game_updated()
+            if round_index == 0 and (
+                track_uris := quiz_type.pick_opening_tracks(next_round, MAX_PLAYBACK_ATTEMPTS)
+            ):
+                # hidden: a later question may be about this song
+                self._start_reveal_playback(game, self._game_generation, track_uris, hidden=True)
 
     async def _prepare_playable_round(self, round_index: int) -> MusicQuizRound:
         """Return a prepared round after its audio starts successfully."""
@@ -1086,6 +1113,10 @@ class MusicQuizPlugin(PluginProvider):
         current_round.auto_advance_at = None
         if quiz_type.plays_track_before_answering:
             current_round.audio_started_at = self._audio_started_at(current_round)
+            if self._playback_session is not None and self._quiz_item_id is not None:
+                self.mass.player_queues.set_shown_as(
+                    self._playback_session.queue_id, self._quiz_item_id, None
+                )
         now = time.time()
         advance_delay = quiz_type.completed_reveal_auto_advance_delay if completed else None
         if advance_delay is None:
@@ -1127,8 +1158,7 @@ class MusicQuizPlugin(PluginProvider):
                 self._start_reveal_playback(
                     game,
                     self._game_generation,
-                    current_round.round_index,
-                    current_round.track_uri,
+                    [current_round.track_uri],
                 )
 
     async def _advance_from_reveal(self) -> None:
@@ -1137,11 +1167,9 @@ class MusicQuizPlugin(PluginProvider):
         get_current_round(game).auto_advance_at = None
         self.mass.cancel_timer(self._advance_timer_id)
         self.mass.cancel_timer(self._track_end_timer_id)
-        if quiz_type.plays_track_on_reveal:
-            await self._cancel_reveal_playback_task()
-            await self._stop_playback()
         if len(game.rounds) >= game.config.round_count:
-            if quiz_type.uses_audio and not quiz_type.plays_track_on_reveal:
+            await self._cancel_reveal_playback_task()
+            if quiz_type.uses_audio:
                 await self._stop_playback()
             await self._restore_venue_queue()
             finish_game(game)
@@ -1474,22 +1502,23 @@ class MusicQuizPlugin(PluginProvider):
         self,
         game: MusicQuizGame,
         generation: int,
-        round_index: int,
-        track_uri: str,
+        track_uris: list[str],
+        *,
+        hidden: bool = False,
     ) -> None:
         """
-        Start best-effort reveal playback for the current Trivia round.
+        Start best-effort Trivia music in place of a song that is still starting.
 
-        :param game: Game owning the revealed round.
+        :param game: Game owning the playback.
         :param generation: Lifecycle generation owning the playback.
-        :param round_index: Revealed round index.
-        :param track_uri: Grounded track to play.
+        :param track_uris: Tracks to play the first playable one of.
+        :param hidden: Keep displays from showing what track it is.
         """
         if self._reveal_playback_task is not None:
             self._reveal_playback_task.cancel()
             self._reveal_playback_task.add_done_callback(_consume_task_exception)
             self._reveal_playback_task = None
-        playback = self._play_reveal_track(game, generation, round_index, track_uri)
+        playback = self._play_reveal_track(game, generation, track_uris, hidden=hidden)
         try:
             with system_auth_context():
                 self._reveal_playback_task = self.mass.create_task(
@@ -1500,7 +1529,7 @@ class MusicQuizPlugin(PluginProvider):
             playback.close()
             self.logger.warning(
                 "Could not start Music Quiz reveal playback for %s: %s",
-                track_uri,
+                track_uris,
                 err,
             )
 
@@ -1508,33 +1537,39 @@ class MusicQuizPlugin(PluginProvider):
         self,
         game: MusicQuizGame,
         generation: int,
-        round_index: int,
-        track_uri: str,
+        track_uris: list[str],
+        *,
+        hidden: bool,
     ) -> None:
         """
-        Play a track while its owning Trivia reveal remains current.
+        Play the first playable one of the given tracks while its Trivia game is running.
 
-        :param game: Game owning the revealed round.
+        :param game: Game owning the playback.
         :param generation: Lifecycle generation owning the playback.
-        :param round_index: Revealed round index.
-        :param track_uri: Grounded track to play.
+        :param track_uris: Tracks to try, in this order.
+        :param hidden: Keep displays from showing what track it is.
         """
         with system_auth_context():
-            if not self._is_reveal_playback_current(game, generation, round_index):
+            for track_uri in track_uris:
+                if not self._is_reveal_playback_current(game, generation):
+                    return
+                try:
+                    await self._play_track(track_uri, hidden=hidden)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as err:  # noqa: BLE001 - player code, reveal playback is optional
+                    self.logger.warning(
+                        "Could not play Music Quiz reveal track %s: %s",
+                        track_uri,
+                        err,
+                    )
+                    if isinstance(err, AudioError | MediaNotFoundError):
+                        continue
+                    # the playback target is the problem, which another track does not solve
+                    return
+                if not self._is_reveal_playback_current(game, generation):
+                    await self._stop_playback()
                 return
-            try:
-                await self._play_track(track_uri)
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 - player code, reveal playback is optional
-                self.logger.warning(
-                    "Could not play Music Quiz reveal track %s: %s",
-                    track_uri,
-                    err,
-                )
-                return
-            if not self._is_reveal_playback_current(game, generation, round_index):
-                await self._stop_playback()
 
     async def _cancel_reveal_playback_task(self) -> None:
         """Cancel and await the provider-owned reveal playback task, if any."""
@@ -1550,20 +1585,19 @@ class MusicQuizPlugin(PluginProvider):
         self,
         game: MusicQuizGame,
         generation: int,
-        round_index: int,
     ) -> bool:
         """
-        Return whether reveal playback still belongs to the active round.
+        Return whether reveal playback still belongs to the running game.
 
         :param game: Game owning the playback.
         :param generation: Lifecycle generation owning the playback.
-        :param round_index: Revealed round index.
         """
+        # not tied to a round: a song that is slow to start plays under the next question, and
+        # a newer reveal cancels the task that starts it
         return (
             self._game is game
             and self._game_generation == generation
-            and game.phase == MusicQuizPhase.REVEAL
-            and game.current_round_index == round_index
+            and game.phase in (MusicQuizPhase.ANSWERING, MusicQuizPhase.REVEAL)
         )
 
     async def _fetch_lyrics(self, track_uri: str) -> None:
@@ -1601,16 +1635,24 @@ class MusicQuizPlugin(PluginProvider):
             await session.restore_guest_listeners()
         return session
 
-    async def _play_track(self, track_uri: str) -> None:
-        """Play the given track on the game's playback session."""
+    async def _play_track(self, track_uri: str, *, hidden: bool = True) -> None:
+        """
+        Play the given track on the game's playback session.
+
+        :param track_uri: URI of the track to play.
+        :param hidden: Keep displays from showing what track it is.
+        """
         with system_auth_context():
             session = await self._prepare_session_for_playback()
             self._snapshot_venue_queue(session)
+            if hidden:
+                self._hidden_start_queue_id = session.queue_id
             try:
                 await self.mass.player_queues.play_media(
                     session.queue_id, track_uri, option=QueueOption.REPLACE
                 )
             finally:
+                self._hidden_start_queue_id = None
                 # a track that fails to start may already have replaced the queue's content
                 if played_item := next(iter(self.mass.player_queues.items(session.queue_id)), None):
                     self._quiz_item_id = played_item.queue_item_id
@@ -1630,6 +1672,9 @@ class MusicQuizPlugin(PluginProvider):
             await self.mass.player_queues.play_media(
                 session.queue_id, track_uri, option=QueueOption.ADD
             )
+            for item in self.mass.player_queues.items(session.queue_id):
+                if await self._is_round_track(item, track_uri):
+                    self._hide_item(item)
 
     async def _stage_first_track(self, track_uri: str) -> None:
         """
@@ -1670,6 +1715,7 @@ class MusicQuizPlugin(PluginProvider):
                 if not await self._is_round_track(staged_item, track_uri):
                     return
                 self._staged_item_id = staged_item.queue_item_id
+                self._hide_item(staged_item)
             except MusicAssistantError as err:
                 self.logger.debug("Could not prepare the first Music Quiz track: %s", err)
 
@@ -1790,6 +1836,12 @@ class MusicQuizPlugin(PluginProvider):
             for mapping in queue_item.media_item.provider_mappings
         )
 
+    def _hide_item(self, queue_item: QueueItem) -> None:
+        """Show a queue item under the name of the game until its round is revealed."""
+        self.mass.player_queues.set_shown_as(
+            queue_item.queue_id, queue_item.queue_item_id, self._display_name
+        )
+
     async def _stop_playback(self) -> None:
         """Stop playback on the game's playback session, if any."""
         with system_auth_context():
@@ -1807,17 +1859,23 @@ class MusicQuizPlugin(PluginProvider):
         if session.mode != SharedPlaybackMode.VENUE:
             return
         if self._venue_snapshot is None or self._venue_played_on(session.queue_id):
-            self._venue_snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            snapshot = self.mass.player_queues.snapshot(session.queue_id)
+            self._venue_snapshot = (session.player_id, snapshot)
 
     async def _restore_venue_queue(self) -> None:
         """Put the venue queue's own content back, unless something else was played there since."""
-        snapshot = self._venue_snapshot
-        played_on = snapshot is not None and self._venue_played_on(snapshot.queue_id)
+        if (venue_snapshot := self._venue_snapshot) is None:
+            self._quiz_item_id = None
+            return
+        venue_player_id, snapshot = venue_snapshot
+        # the queue the venue player holds now, not always the one the snapshot was taken from
+        queue_id = self.mass.player_queues.queue_id_for(venue_player_id)
+        played_on = self._venue_played_on(queue_id)
         self._venue_snapshot = self._quiz_item_id = None
-        if snapshot is None or played_on:
+        if played_on:
             return
         try:
-            await self.mass.player_queues.restore(snapshot.queue_id, snapshot)
+            await self.mass.player_queues.restore(queue_id, snapshot)
         except Exception as err:  # noqa: BLE001 - player code, cleanup must carry on
             self.logger.warning("Could not restore the queue of the Music Quiz venue: %s", err)
 
@@ -1956,11 +2014,10 @@ class MusicQuizPlugin(PluginProvider):
 
     async def _create_remote_playback_session(self) -> SharedPlaybackSession:
         """Create the remote playback session for the active game."""
-        game_name = self._game.config.name if self._game else None
         return await SharedPlaybackSession.create_remote(
             self.mass,
             owner_instance_id=self.instance_id,
-            display_name=game_name or "Music Quiz",
+            display_name=self._display_name,
             session_id=self.instance_id,
         )
 
@@ -2288,6 +2345,11 @@ class MusicQuizPlugin(PluginProvider):
         self.mass.cancel_timer(self._presence_timer_id)
         if cancel_task:
             self.mass.cancel_task(self._presence_timer_id)
+
+    @property
+    def _display_name(self) -> str:
+        """Return the name to show for the active game."""
+        return (self._game.config.name if self._game else None) or "Music Quiz"
 
     @property
     def _reveal_timer_id(self) -> str:

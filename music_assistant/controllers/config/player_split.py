@@ -33,6 +33,7 @@ from music_assistant.constants import (
     CONF_DEVICE_IDENTIFIERS,
     CONF_PLAYER_DSP,
     CONF_PLAYER_PROTOCOLS,
+    CONF_PLAYER_QUEUE_IDS,
     CONF_PLAYER_QUEUES,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
@@ -45,6 +46,7 @@ from music_assistant.controllers.config.constants import (
     GROUP_MEMBER_KEYS,
     PLAYER_VALUE_KEYS,
 )
+from music_assistant.controllers.player_queues.queue_ids import valid_queue_id_links
 
 LOGGER = logging.getLogger(__name__)
 
@@ -242,9 +244,20 @@ def _records(data: dict[str, Any], key: str) -> dict[str, Any]:
     return tree
 
 
+def _queue_id_of(data: dict[str, Any], player_id: str) -> str:
+    """Return the stored id of the queue of a player, the player id when it has no valid one."""
+    players = data.get(CONF_PLAYERS)
+    links = valid_queue_id_links(
+        data.get(CONF_PLAYER_QUEUE_IDS), players if isinstance(players, dict) else {}
+    )
+    return links.get(player_id, player_id)
+
+
 def _drop_player(data: dict[str, Any], player_id: str) -> None:
-    """Delete a player record with the DSP and queue settings stored next to it."""
-    for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES):
+    """Delete a player record with the DSP and queue settings and the queue id stored for it."""
+    if isinstance(queue_configs := data.get(CONF_PLAYER_QUEUES), dict):
+        queue_configs.pop(_queue_id_of(data, player_id), None)
+    for key in (CONF_PLAYERS, CONF_PLAYER_DSP, CONF_PLAYER_QUEUES, CONF_PLAYER_QUEUE_IDS):
         if isinstance(tree := data.get(key), dict):
             tree.pop(player_id, None)
 
@@ -372,7 +385,9 @@ def _is_customised(data: dict[str, Any], player_id: str, record: dict[str, Any])
     dsp_config = dsp_configs.get(player_id) if isinstance(dsp_configs, dict) else None
     if isinstance(dsp_config, dict) and dsp_config.get("enabled"):
         return True
-    return isinstance(queue_configs, dict) and player_id in queue_configs
+    return isinstance(queue_configs, dict) and (
+        player_id in queue_configs or _queue_id_of(data, player_id) in queue_configs
+    )
 
 
 def _is_older_version_record(

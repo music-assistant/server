@@ -145,7 +145,7 @@ def test_register_mdns_device_by_advertised_video_output(
     """The video output a device advertises over mDNS decides, whatever its device info says."""
     dashboards = _make_dashboards()
     service_name = f"{model_name}-1234.{CAST_MDNS_SERVICE_TYPE}"
-    zeroconf = dashboards.mass.discovery.aiozc.zeroconf
+    zeroconf = dashboards.mass.discovery.player_aiozc.zeroconf
     zeroconf.cache = DNSCache()
     zeroconf.cache.async_add_records(
         [
@@ -177,7 +177,7 @@ def test_register_mdns_device_by_advertised_video_output(
 def test_register_mdns_device_without_cached_record_uses_device_info() -> None:
     """An mDNS device whose record is no longer cached falls back to its device info."""
     dashboards = _make_dashboards()
-    dashboards.mass.discovery.aiozc.zeroconf.cache = DNSCache()
+    dashboards.mass.discovery.player_aiozc.zeroconf.cache = DNSCache()
     uuid = uuid4()
     cast_info = CastInfo(
         {MDNSServiceInfo(f"WiiM-Pro-1234.{CAST_MDNS_SERVICE_TYPE}")},
@@ -253,6 +253,10 @@ async def test_on_show_reuses_connected_player_cc() -> None:
         await dashboards._on_show(str(device_uuid), DashboardType.PARTY, None)
 
     mock_send_show_dashboard.assert_called_once_with(connected_chromecast, url, force_launch=False)
+    # the url carries the endpoint's dashboard id so the viewer can identify its session
+    dashboards.mass.dashboard.resolve_dashboard_url.assert_called_once_with(
+        DashboardType.PARTY, None, dashboard_id=f"chromecast_{device_uuid}"
+    )
 
 
 async def test_on_show_keeps_the_player_from_releasing_the_device() -> None:

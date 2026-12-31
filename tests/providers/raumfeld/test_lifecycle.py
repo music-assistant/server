@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from music_assistant_models.enums import ChannelLayout, IdentifierType, PlayerType, ProtocolRole
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
 from music_assistant.providers.raumfeld.constants import CONF_RESTART_ON_JOIN
 from music_assistant.providers.raumfeld.host import Devices, RaumfeldHost, Room, ZoneConfig
@@ -165,7 +166,7 @@ def _player_values(scenario: Scenario, player_id: str) -> dict[str, object]:
 
 
 async def test_a_new_room_is_the_native_protocol_of_a_new_player(scenario: Scenario) -> None:
-    """A room first seen gets a player of its own; its own defaults go on its own record."""
+    """A room first seen gets a player of its own, and its titles in the continuous stream."""
     provider = await _raumfeld(scenario)
 
     await _sync(scenario, provider, {"Bar": BAR_SPEAKER})
@@ -174,8 +175,7 @@ async def test_a_new_room_is_the_native_protocol_of_a_new_player(scenario: Scena
     assert player.player_id.startswith(PLAYER_ID_PREFIX)
     assert player.get_role(BAR) == ProtocolRole.NATIVE
     assert player.name == "Bar"
-    assert scenario.protocol_config(BAR)["enable_icy_metadata"] == "basic"  # type: ignore[index]
-    assert "enable_icy_metadata" not in _player_values(scenario, player.player_id)
+    assert _attached(provider, BAR).icy_metadata is IcyMetadata.BASIC
 
 
 async def test_a_setting_of_a_new_room_is_read_from_its_own_record(scenario: Scenario) -> None:

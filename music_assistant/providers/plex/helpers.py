@@ -26,6 +26,7 @@ from plexapi.myplex import MyPlexAccount
 from plexapi.server import PlexServer
 
 from music_assistant.constants import APPLICATION_NAME
+from music_assistant.helpers.rating import stars_from_scale
 from music_assistant.providers.plex.constants import (
     AUTH_TOKEN_UNAUTH,
     ERR_SERVER_UNREACHABLE,
@@ -43,6 +44,9 @@ LOGGER = logging.getLogger(__name__)
 
 # Matches the leading timestamp of an LRC lyric line, e.g. "[01:23.45]".
 _LRC_TIMESTAMP_RE = re.compile(r"^\s*\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]", re.MULTILINE)
+
+# Plex rates on a scale of 0 to 10, where 10 is five stars.
+HIGHEST_USER_RATING = 10
 
 # Library type constants
 CONF_LIBRARY_TYPE = "library_type"
@@ -167,6 +171,16 @@ def configure_plex_identity(client_id: str) -> None:
     plexapi.BASE_HEADERS["X-Plex-Client-Identifier"] = client_id
 
 
+def disable_plexapi_auto_reload() -> None:
+    """
+    Make plexapi return a missing attribute as is, instead of requesting the item again.
+
+    Applies to every Plex object created afterwards. An explicit reload() still works.
+    """
+    # plexapi sends that request from a plain attribute read, so it would block the event loop
+    plexapi.CONFIG.data.setdefault("plexapi", {})["autoreload"] = "false"
+
+
 def compute_client_id(plex_provider_id: str, ma_player_id: str) -> str:
     """
     Return the stable Plex client identifier of a Music Assistant player.
@@ -268,11 +282,13 @@ def resolve_server_auth_token(
         resources = account.resources()
     except PlexApiException as err:
         raise PlexServerAccessError("plex.tv did not list the servers of this account") from err
+    # another app using the server's own token can make plex.tv list it as provides="sync"
     resource = next(
         (
             r
             for r in resources
-            if r.clientIdentifier == machine_id and "server" in (r.provides or "")
+            if r.clientIdentifier == machine_id
+            and ("server" in (r.provides or "") or (r.owned and r.product == "Plex Media Server"))
         ),
         None,
     )
@@ -615,6 +631,16 @@ def get_favorite_from_rating(
     if float(rating) <= unlike_rating:
         return False
     return None
+
+
+def get_rating(plex_media: PlexObject) -> float | None:
+    """
+    Return the stars the user gave a Plex object, or None when it is not rated.
+
+    :param plex_media: The Plex object to read the user rating from.
+    """
+    rating = getattr(plex_media, "userRating", None)
+    return stars_from_scale(None if rating is None else float(rating), HIGHEST_USER_RATING)
 
 
 def get_explicit(plex_media: PlexObject) -> bool | None:

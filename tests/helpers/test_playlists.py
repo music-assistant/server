@@ -1,5 +1,6 @@
 """Tests for playlist parsing and generation helpers."""
 
+from collections.abc import AsyncGenerator
 from types import TracebackType
 from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -14,6 +15,7 @@ from music_assistant_models.enums import (
     ProviderType,
 )
 from music_assistant_models.errors import InvalidDataError
+from music_assistant_models.helpers import get_global_cache_value, set_global_cache_values
 from music_assistant_models.media_items import (
     Album,
     Audiobook,
@@ -2413,6 +2415,126 @@ def test_media_item_to_playlist_item_track_round_trip_preserves_own_image() -> N
 
     assert reconstructed is not None
     assert reconstructed.metadata.images == UniqueList([image])
+
+
+@pytest.fixture
+async def spotify_streams() -> AsyncGenerator[None]:
+    """Know Spotify as a streaming service, like a server that has it set up."""
+    previous = get_global_cache_value("streaming_providers")
+    await set_global_cache_values({"streaming_providers": {"spotify"}})
+    yield
+    await set_global_cache_values({"streaming_providers": previous})
+
+
+def _track_with_references(domain: str, account: str, named_by: str) -> Track:
+    """
+    Return a track that only refers to its artist and album.
+
+    :param domain: The domain of the source the track is on.
+    :param account: The instance of the source the track is on.
+    :param named_by: How the references name that source.
+    """
+    return Track(
+        item_id="1",
+        provider=account,
+        name="Song",
+        provider_mappings={
+            ProviderMapping(item_id="1", provider_domain=domain, provider_instance=account)
+        },
+        artists=UniqueList(
+            [
+                ItemMapping(
+                    media_type=MediaType.ARTIST, item_id="ar1", provider=named_by, name="Artist"
+                )
+            ]
+        ),
+        album=ItemMapping(
+            media_type=MediaType.ALBUM, item_id="al1", provider=named_by, name="Album"
+        ),
+    )
+
+
+def _read_back(entry: PlaylistItem, mass: MagicMock) -> Track:
+    """Return the track of a playlist entry as it is read from its file."""
+    track = construct_media_item_from_playlist_item(
+        parse_m3u(generate_m3u("Mix", [entry]))[0], mass
+    )
+    assert isinstance(track, Track)
+    return track
+
+
+def _mass_with(domain: str, *instances: str, streaming: bool) -> MagicMock:
+    """Return a server with these instances of one provider loaded."""
+    mass = MagicMock()
+    mass.get_provider.side_effect = lambda ref, **_kwargs: next(
+        (
+            MagicMock(
+                domain=domain,
+                instance_id=instance,
+                type=ProviderType.MUSIC,
+                is_streaming_provider=streaming,
+            )
+            for instance in instances
+            if ref in (instance, domain)
+        ),
+        None,
+    )
+    return mass
+
+
+@pytest.mark.usefixtures("spotify_streams")
+def test_a_reference_to_a_local_source_stays_on_that_source() -> None:
+    """An artist and album of a server that is down are not taken from another server."""
+    track = _track_with_references("plex", "plex--2", named_by="plex--2")
+    mass = _mass_with("plex", "plex--1", streaming=False)
+
+    read = _read_back(media_item_to_playlist_item(track), mass)
+
+    assert read.album is not None
+    assert (read.artists[0].provider, read.album.provider) == ("plex--2", "plex--2")
+
+
+@pytest.mark.usefixtures("spotify_streams")
+@pytest.mark.parametrize("named_by", ["spotify--1", "spotify"], ids=["instance", "domain"])
+@pytest.mark.parametrize(
+    ("loaded", "album_on"),
+    [("spotify--1", "spotify--1"), ("spotify--9", "spotify")],
+    ids=["same account", "another account"],
+)
+def test_a_reference_to_a_streaming_service_works_on_another_account(
+    named_by: str, loaded: str, album_on: str
+) -> None:
+    """An artist and album lead to the service, also without the account they came from."""
+    track = _track_with_references("spotify", "spotify--1", named_by=named_by)
+    mass = _mass_with("spotify", loaded, streaming=True)
+
+    read = _read_back(media_item_to_playlist_item(track), mass)
+
+    assert read.album is not None
+    assert (read.artists[0].provider, read.album.provider) == ("spotify", album_on)
+
+
+def test_an_artist_is_the_same_on_each_account_of_a_streaming_service() -> None:
+    """Songs of two accounts lead to one artist, however their entries name the service."""
+    mass = _mass_with("spotify", "spotify--1", "spotify--2", streaming=True)
+    entries = [
+        PlaylistItem(
+            path="spotify://track/1",
+            artists=[
+                ArtistInfo(
+                    name="Artist",
+                    provider_domain=domain,
+                    item_id="ar1",
+                    provider_instance=account,
+                )
+            ],
+        )
+        for domain, account in (("spotify", "spotify--1"), ("spotify--2", "spotify--2"))
+    ]
+
+    assert [_read_back(entry, mass).artists[0].uri for entry in entries] == [
+        "spotify://artist/ar1"
+    ] * 2
 
 
 def _apply_single_moves(items: list[int], steps: list[tuple[int, int]]) -> list[int]:

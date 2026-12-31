@@ -28,36 +28,32 @@ from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import AudioCodec, PlayerCommand
-from music_assistant_models.enums import IdentifierType, PlaybackState
+from music_assistant_models.enums import ContentType, IdentifierType, PlaybackState
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.players.constants import PlayerLockPurpose
 from music_assistant.helpers.util import is_valid_mac_address
 from music_assistant.providers.sendspin.bridge_manager import SendspinBridgeManagerBase
-from music_assistant.providers.sendspin.bridge_role import (
-    BRIDGE_BIT_DEPTH,
-    BRIDGE_BYTES_PER_SAMPLE,
-    BRIDGE_CHANNELS,
-    BRIDGE_ROLE_ID,
-    BRIDGE_SAMPLE_RATE,
-    BridgePlayerRole,
-)
 from music_assistant.providers.sendspin.helpers import (
     bridge_client_id_from_mac,
     holds_bridge_client,
 )
 
+from .bridge_role import AIRPLAY_BRIDGE_ROLE_ID, AirPlayBridgeRole
 from .constants import (
     AIRPLAY_CLOCK_READY_LEAD_MS,
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_LIVE_LEAD_BUFFERED_MS,
+    AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
     AIRPLAY_SPLICE_LEAD_MARGIN_MS,
     AIRPLAY_STANDBY_TIMEOUT_MARGIN,
     StreamingProtocol,
 )
-from .helpers import cli_clock_time, player_id_to_mac_address
+from .helpers import cli_clock_time, cli_frame_size, player_id_to_mac_address
 from .stream import AirPlayStream
 
 if TYPE_CHECKING:
@@ -115,10 +111,11 @@ BRIDGE_COLD_START_LEAD_MS: int = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS + BRIDGE_COLD
 
 # Buffer (ms) Sendspin keeps the bridge supplied with for the whole stream, and
 # the only floor a live source honours -- the start lead above is a hint Sendspin
-# may ignore to keep live latency down. It keeps the binary's ring fed rather
-# than tracking real time, without charging every other group member the full
-# start lead in added latency on a live source.
-BRIDGE_MIN_BUFFER_MS: int = 1000
+# may ignore to keep live latency down. Every other group member plays a live
+# source that much later too, so it is no more than a live source needs on a
+# native stream. Which route the binary takes is unknown before it connects, so
+# this is the one of a buffered stream, which needs the most.
+BRIDGE_MIN_BUFFER_MS: int = AIRPLAY_LIVE_LEAD_BUFFERED_MS
 
 # Defensive cap (µs of audio) on the backlog held while the start anchor is being
 # settled. Sendspin bounds what it hands a joiner at 30 s of producer backlog, so
@@ -134,9 +131,9 @@ MAX_HELD_CHUNKS: int = 4_000
 # Sendspin timeline. A timeline rebase can open a hole of tens of seconds, whose
 # silence as one buffer would be megabytes built on the event loop; repeating an
 # immutable block leaves only the sub-block remainder to allocate, whatever the
-# hole's length.
-PAD_BLOCK_FRAMES: int = BRIDGE_SAMPLE_RATE
-SILENCE_BLOCK: bytes = b"\x00" * (PAD_BLOCK_FRAMES * BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE)
+# hole's length. The block holds whole frames of every format the bridge plays
+# (4 bytes at 16-bit, 8 at 24-bit).
+SILENCE_BLOCK: bytes = bytes(176_400)
 
 # A transport that dies again this soon after a recovery is not coming back by
 # itself (a rebooting device, a receiver that accepts the connection and drops
@@ -266,6 +263,30 @@ def _admits(silent: _BridgeTransport, audible: list[_BridgeTransport]) -> bool:
     )
 
 
+def _supported_formats(airplay_player: AirPlayPlayer) -> list[SupportedAudioFormat]:
+    """
+    Return the PCM formats every device an AirPlay player is heard on takes now.
+
+    As Sendspin names them, in the order of the first of those devices, its default first; the
+    44.1 kHz / 16-bit base when they have none in common.
+
+    :param airplay_player: The AirPlay player the bridge is for.
+    """
+    first, *others = [endpoint.stream_pcm_formats for endpoint in airplay_player.endpoints] or [[]]
+    common_formats = [
+        pcm_format for pcm_format in first if all(pcm_format in formats for formats in others)
+    ]
+    return [
+        SupportedAudioFormat(
+            codec=AudioCodec.PCM,
+            channels=pcm_format.channels,
+            sample_rate=pcm_format.sample_rate,
+            bit_depth=pcm_format.bit_depth,
+        )
+        for pcm_format in common_formats or [AIRPLAY_PCM_FORMAT]
+    ]
+
+
 class SendspinAirPlayBridge:
     """
     Manages the Sendspin to AirPlay bridge for a single player.
@@ -298,7 +319,7 @@ class SendspinAirPlayBridge:
 
         self._sendspin_client: SendspinClient | None = None
         self._bridge_client_id: str | None = None
-        self._bridge_role: BridgePlayerRole | None = None
+        self._bridge_role: AirPlayBridgeRole | None = None
         self._is_streaming = False
         # The chunks of the current Sendspin stream its group has yet to play (Sendspin delivers
         # up to its whole buffer ahead), so a device that starts again mid-stream starts where
@@ -368,6 +389,22 @@ class SendspinAirPlayBridge:
             return self._own_shared_ptp()
         return None
 
+    @property
+    def pcm_format(self) -> AudioFormat:
+        """Return the PCM format the bridge feeds the cli processes of its devices."""
+        requirements = self._bridge_role.preferred_format if self._bridge_role else None
+        if requirements is None:
+            return AIRPLAY_PCM_FORMAT
+        return AudioFormat(
+            # Sendspin hands the role a 24-bit sample in 32 bits, as the binary takes it
+            content_type=(
+                ContentType.PCM_S32LE if requirements.bit_depth == 24 else ContentType.PCM_S16LE
+            ),
+            sample_rate=requirements.sample_rate,
+            bit_depth=requirements.bit_depth,
+            channels=requirements.channels,
+        )
+
     async def start(self) -> None:
         """Register the AirPlay player as an external Sendspin client."""
         self._bridge_client_id = self.provider.bridge_manager.bridge_client_id(self.airplay_player)
@@ -384,20 +421,13 @@ class SendspinAirPlayBridge:
             version=1,
             # While the player@v1 role will never be used for bridges, it is required by
             # aiosendspin to parse the player@v1_support/ClientHelloPlayerSupport object
-            supported_roles=[BRIDGE_ROLE_ID, "player@v1"],
+            supported_roles=[AIRPLAY_BRIDGE_ROLE_ID, "player@v1"],
             device_info=SendspinDeviceInfo(
                 product_name=self.airplay_player.device_info.model,
                 manufacturer=self.airplay_player.device_info.manufacturer,
             ),
             player_support=ClientHelloPlayerSupport(
-                supported_formats=[
-                    SupportedAudioFormat(
-                        codec=AudioCodec.PCM,
-                        channels=BRIDGE_CHANNELS,
-                        sample_rate=BRIDGE_SAMPLE_RATE,
-                        bit_depth=BRIDGE_BIT_DEPTH,
-                    )
-                ],
+                supported_formats=_supported_formats(self.airplay_player),
                 buffer_capacity=1_000,
                 supported_commands=[PlayerCommand.VOLUME, PlayerCommand.MUTE],
             ),
@@ -429,7 +459,7 @@ class SendspinAirPlayBridge:
         # Retrieve it and wire up the bridge callbacks.
         roles = self._sendspin_client.roles_by_family("player")
         if roles:
-            self._bridge_role = cast("BridgePlayerRole", roles[0])
+            self._bridge_role = cast("AirPlayBridgeRole", roles[0])
             self._bridge_role.set_callbacks(
                 on_audio_chunk=self._on_audio_chunk,
                 on_volume_change=self._on_volume_change,
@@ -445,7 +475,9 @@ class SendspinAirPlayBridge:
             self._bridge_role.take_timed_clears(
                 self._on_bridge_stream_clear_from, self._replace_lead_ms
             )
-            self._bridge_role.setup_audio_requirements()
+            self._bridge_role.follow_formats(lambda: _supported_formats(self.airplay_player))
+            # its default format, until Sendspin prefers another one for a session
+            self._bridge_role.set_preferred_format(None)
             self._refresh_bridge_timing()
 
         self.logger.info(
@@ -538,17 +570,16 @@ class SendspinAirPlayBridge:
         """
         if self._bridge_role is None:
             return
+        audible = [transport for transport in self._transports.values() if not transport.silent]
         if self._can_reuse_stream_warm():
-            lead_ms = max(
-                transport.warm_start_lead_ms
-                for transport in self._transports.values()
-                if not transport.silent
-            )
+            lead_ms = max(transport.warm_start_lead_ms for transport in audible)
         else:
             lead_ms = BRIDGE_COLD_START_LEAD_MS
         self._bridge_role.set_timing(
             required_lead_time_ms=lead_ms,
-            min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
+            min_buffer_ms=max(
+                (transport.min_buffer_ms for transport in audible), default=BRIDGE_MIN_BUFFER_MS
+            ),
         )
 
     def _can_reuse_stream_warm(self) -> bool:
@@ -908,11 +939,11 @@ class SendspinAirPlayBridge:
         """
         Take the bridge out of Sendspin playback and line up its return.
 
-        A shared group plays on without this speaker, and the bridge is given a
-        bounded attempt to re-join it so a device that was only briefly away
-        comes back on its own. A solo group has nothing to re-join: leaving is
-        what stops it. Either way the client stays registered, so the player
-        survives to be grouped again.
+        A shared group plays on without this speaker, led by another member when
+        this speaker led it, and the bridge is given a bounded attempt to re-join
+        it so a device that was only briefly away comes back on its own. A solo
+        group has nothing to re-join: leaving is what stops it. Either way the
+        client stays registered, so the player survives to be grouped again.
 
         :param rejoin: Whether to line up a return to the group the bridge left.
             False for a stop the user asked for, which is not a failure to
@@ -922,17 +953,18 @@ class SendspinAirPlayBridge:
             return
         # Captured before leaving, which is what moves the client to a solo group.
         group = client.group
-        try:
-            previous_group_id = await client.quiesce_to_solo_stopped()
-        except Exception as err:  # noqa: BLE001 - library code, the speaker stays registered
-            self.logger.warning(
-                "Could not take %s out of its Sendspin session: %s",
-                self.airplay_player.display_name,
-                err,
-            )
-            return
-        if previous_group_id is None:
-            return
+        if not (rejoin and await self._hand_over_led_session()):
+            try:
+                previous_group_id = await client.quiesce_to_solo_stopped()
+            except Exception as err:  # noqa: BLE001 - library code, the speaker stays registered
+                self.logger.warning(
+                    "Could not take %s out of its Sendspin session: %s",
+                    self.airplay_player.display_name,
+                    err,
+                )
+                return
+            if previous_group_id is None:
+                return
         # Whichever way this give-up goes, an older schedule must not outlive it.
         self._cancel_rejoin()
         if not rejoin:
@@ -949,6 +981,43 @@ class SendspinAirPlayBridge:
             )
             return
         self._rejoin_task = self.mass.create_task(self._rejoin_attempts(group))
+
+    async def _hand_over_led_session(self) -> bool:
+        """
+        Take the speaker out of the Sendspin session it leads, which plays on for its members.
+
+        :return: Whether the session was handed over, or a new stream took the speaker back.
+        """
+        players = self.mass.players
+        player = self.airplay_player.player
+        if (
+            player is None
+            or not self.bridge_client_id
+            or not (session := players.get_protocol(self.bridge_client_id))
+            or session.synced_to
+            # a client that plays alone lists itself as its only member
+            or len(session.group_members) <= 1
+        ):
+            return False
+        # Leaving the Sendspin group directly ends a leader's session for every member.
+        # The group player or the controller hands it to a remaining member instead.
+        try:
+            async with players.get_group_and_player_lock(player.player_id):
+                # unless a command that came first restarted the stream
+                if self._is_streaming:
+                    return True
+                # or the group broke up meanwhile
+                if session.synced_to or len(session.group_members) <= 1:
+                    return False
+                await players.handle_session_leader_loss(player, session)
+        except Exception as err:  # noqa: BLE001 - the speaker still leaves the session itself
+            self.logger.warning(
+                "Could not hand the Sendspin session of %s over to its group: %s",
+                self.airplay_player.display_name,
+                err,
+            )
+            return False
+        return True
 
     async def _rejoin_attempts(self, group: SendspinGroup) -> None:
         """
@@ -1456,6 +1525,19 @@ class _BridgeTransport:
         return self._warm_anchor_lead_ms(self._airplay_stream) + BRIDGE_REPLACE_MARGIN_MS
 
     @property
+    def min_buffer_ms(self) -> int:
+        """Return how far ahead of the timeline of the group (ms) the device is fed at least."""
+        # A deeper receiver queue that is set for the device has to be filled. It is reported
+        # before the stream starts: more buffer from then on moves the audio of the group.
+        depth_ms = (
+            self.endpoint.buffer_depth_ms
+            if self.endpoint.protocol == StreamingProtocol.AIRPLAY2
+            else 0
+        )
+        # a negative sync offset has the device play earlier than the group
+        return max(BRIDGE_MIN_BUFFER_MS, depth_ms) - min(0, self.endpoint.sync_offset_ms)
+
+    @property
     def starting(self) -> bool:
         """Return whether a start was set off for the current stream."""
         return self._airplay_stream_start_task is not None
@@ -1483,11 +1565,16 @@ class _BridgeTransport:
         """
         Return whether the next Sendspin stream can ride the current cli process.
 
-        On top of the process being reusable, the shared-PTP flag it was spawned
-        with has to still be the one its group runs on: a bridge regrouped onto
-        the other timing source needs a fresh process to change that flag.
+        On top of the process being reusable, it has to play the format the bridge
+        plays now, and the shared-PTP flag it was spawned with has to still be the
+        one its group runs on: a bridge regrouped onto the other timing source needs
+        a fresh process to change that flag.
         """
-        if not self._stream_is_warm_eligible():
+        stream = self._airplay_stream
+        if stream is None or not self._stream_is_warm_eligible():
+            return False
+        if stream.pcm_format != self._bridge.pcm_format or not stream.plays_chosen_codec:
+            # the binary plays the format and codec it was spawned with
             return False
         if self._use_shared_ptp is None:
             # A legacy RAOP process carries no timing decision, so it cannot be
@@ -1636,10 +1723,13 @@ class _BridgeTransport:
             )
             self._held_us = sum(chunk.duration_us for chunk in self._held_chunks)
             return
-        cut_frames = max(0, round((from_us - self._drop_until_us) * BRIDGE_SAMPLE_RATE / 1_000_000))
+        pcm_format = self._bridge.pcm_format
+        cut_frames = max(
+            0, round((from_us - self._drop_until_us) * pcm_format.sample_rate / 1_000_000)
+        )
         if cut_frames >= self._queued_frames:
             return
-        bytes_per_frame = BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
+        bytes_per_frame = cli_frame_size(pcm_format)
         written_frames = self._written_bytes() // bytes_per_frame
         keep_bytes = max(0, cut_frames - written_frames) * bytes_per_frame
         for _ in range(self._write_queue.qsize()):
@@ -1832,7 +1922,9 @@ class _BridgeTransport:
                 # On a rapid skip, _on_bridge_stream_start snapshots self._airplay_stream
                 # for cleanup. If we assigned it earlier, the new stream would be missed
                 # and leaked. Only publish once connect() succeeds and this task is current.
-                await self._start_cold_stream(AirPlayStream(self.endpoint))
+                await self._start_cold_stream(
+                    AirPlayStream(self.endpoint, pcm_format=self._bridge.pcm_format)
+                )
         except Exception as err:  # noqa: BLE001 - a failed start is logged and cleaned up
             self.logger.error(
                 "Failed to start AirPlay protocol for %s: %s",
@@ -2304,16 +2396,17 @@ class _BridgeTransport:
 
         :param chunk: The audio chunk to queue.
         """
-        bytes_per_frame = BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
+        pcm_format = self._bridge.pcm_format
+        bytes_per_frame = cli_frame_size(pcm_format)
         target_frames = round(
-            (chunk.timestamp_us - self._drop_until_us) * BRIDGE_SAMPLE_RATE / 1_000_000
+            (chunk.timestamp_us - self._drop_until_us) * pcm_format.sample_rate / 1_000_000
         )
         drift_frames = target_frames - self._queued_frames
         if drift_frames >= 0:
             # The cursor caught back up, so any shift folded into the anchor has
             # been worked off and a later realignment is timeline drift again.
             self._absorbing_shift = False
-        drift_us = round(drift_frames * 1_000_000 / BRIDGE_SAMPLE_RATE)
+        drift_us = round(drift_frames * 1_000_000 / pcm_format.sample_rate)
         # The first placement after an anchor sits at the gap between the anchor
         # and the chunk by construction, which is not drift; only a cursor that
         # already advanced can have drifted away from the timeline. Trimming off a
@@ -2334,7 +2427,7 @@ class _BridgeTransport:
                 return
             data = data[trim_bytes:]
         elif drift_frames > 0:
-            self._queue_silence(drift_frames)
+            self._queue_silence(drift_frames * bytes_per_frame)
             self._queued_frames += drift_frames
 
         if self.silent:
@@ -2343,18 +2436,17 @@ class _BridgeTransport:
         self._write_queue.put_nowait(data)
         self._queued_frames += len(data) // bytes_per_frame
 
-    def _queue_silence(self, frames: int) -> None:
+    def _queue_silence(self, size: int) -> None:
         """
         Hand the CLI a run of silence to fill a hole in the Sendspin timeline.
 
-        :param frames: Number of silent frames to queue.
+        :param size: Bytes of silence to queue, whole frames.
         """
-        bytes_per_frame = BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
-        whole_blocks, remainder = divmod(frames, PAD_BLOCK_FRAMES)
+        whole_blocks, remainder = divmod(size, len(SILENCE_BLOCK))
         for _ in range(whole_blocks):
             self._write_queue.put_nowait(SILENCE_BLOCK)
         if remainder:
-            self._write_queue.put_nowait(b"\x00" * (remainder * bytes_per_frame))
+            self._write_queue.put_nowait(b"\x00" * remainder)
 
     async def _cli_writer(self) -> None:
         """
@@ -2371,7 +2463,8 @@ class _BridgeTransport:
         its whole producer buffer at once) would be dumped into the CLI far
         ahead of the start anchor, desynchronising playback.
         """
-        bytes_per_second = BRIDGE_SAMPLE_RATE * BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
+        pcm_format = self._bridge.pcm_format
+        bytes_per_second = pcm_format.sample_rate * cli_frame_size(pcm_format)
         try:
             # Wait for any pending cleanup from a previous stream to complete
             # so we don't write to a stale/dead protocol.
@@ -2455,7 +2548,8 @@ class _BridgeTransport:
             # a newer start anchors the stream on the audio as it is now, and the resume
             # flushes a parked stream before it plays again
             return
-        bytes_per_second = BRIDGE_SAMPLE_RATE * BRIDGE_CHANNELS * BRIDGE_BYTES_PER_SAMPLE
+        pcm_format = self._bridge.pcm_format
+        bytes_per_second = pcm_format.sample_rate * cli_frame_size(pcm_format)
         if late_bytes is None:
             if not stream.running:
                 # a CLI that is gone is recovered from with the next chunk

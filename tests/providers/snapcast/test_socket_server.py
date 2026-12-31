@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import ImageType
+from music_assistant_models.enums import ImageType, RepeatMode
 from music_assistant_models.media_items import MediaItemImage
 from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 
@@ -18,6 +18,10 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import APICommandHandler
 from music_assistant.providers.snapcast.socket_server import SnapcastSocketServer
+from tests.common import bind_queue_id, use_queue_id_binding
+
+if TYPE_CHECKING:
+    from tests.scenarios.harness import Scenario
 
 
 def _fake_compute_image_id(provider: str, path: str) -> str:
@@ -75,12 +79,66 @@ async def test_command_reaches_a_queue_by_a_legacy_id_of_its_player(tmp_path: Pa
         "player_queues/play": APICommandHandler.parse("player_queues/play", play)
     }
     mass.players.resolve_player_id = lambda player_id: (
-        "queue-1" if player_id == "old-queue" else player_id
+        "player-1" if player_id == "old-player" else player_id
+    )
+    mass.player_queues.queue_id_for = lambda player_id: (
+        "queue-1" if player_id == "player-1" else player_id
     )
 
-    await server._execute_command("player_queues/play", {"queue_id": "old-queue"})
+    await server._execute_command("player_queues/play", {"queue_id": "old-player"})
 
     assert played == ["queue-1"]
+
+
+async def test_player_command_with_the_queue_id_runs_for_the_player_of_that_queue(
+    tmp_path: Path,
+) -> None:
+    """A player command, which the control script sends with its queue id, runs for its player."""
+    server = _make_server(tmp_path / "control.sock")
+    skipped: list[str] = []
+
+    async def next_track(player_id: str) -> None:
+        skipped.append(player_id)
+
+    mass = cast("MagicMock", server.mass)
+    mass.command_handlers = {
+        "players/cmd/next": APICommandHandler.parse("players/cmd/next", next_track)
+    }
+    mass.players.resolve_player_id = lambda player_id: player_id
+    use_queue_id_binding(mass.player_queues)
+    queue_id = bind_queue_id(mass.player_queues, "player-1")
+
+    await server._execute_command("players/cmd/next", {"player_id": queue_id})
+
+    assert skipped == ["player-1"]
+
+
+async def test_repeat_from_snapcast_keeps_the_queue_readable(
+    scenario: Scenario, tmp_path: Path
+) -> None:
+    """A repeat mode set from a Snapcast client is stored as a repeat mode the queue can report."""
+    snapcast = await scenario.add_provider("snapcast")
+    amp = snapcast.protocol("snapcast-amp", "Amp")
+    await scenario.register(amp)
+    await scenario.idle()
+    queue_id = scenario.mass.player_queues.queue_id_for(scenario.single_player(amp).player_id)
+    server = SnapcastSocketServer(
+        mass=scenario.mass,
+        queue_id=queue_id,
+        socket_path=str(tmp_path / "control.sock"),
+        streamserver_ip="127.0.0.1",
+        streamserver_port=8097,
+    )
+
+    # the control script sends the repeat mode as plain text
+    for repeat_mode in ("all", "one", "off"):
+        await server._execute_command(
+            "player_queues/repeat", {"queue_id": queue_id, "repeat_mode": repeat_mode}
+        )
+        queue = await server._execute_command("player_queues/get", {"queue_id": queue_id})
+
+        assert queue.repeat_mode is RepeatMode(repeat_mode)
+        assert server._serialize(queue)["repeat_mode"] == repeat_mode
 
 
 async def test_command_runs_as_the_server(tmp_path: Path) -> None:

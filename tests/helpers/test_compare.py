@@ -297,6 +297,41 @@ def test_compare_artist_name_normalization() -> None:
     assert compare.compare_artist(artist_a, artist_b) is True
 
 
+def test_compare_artist_ignores_leading_the() -> None:
+    """A leading 'The' does not block a strict artist match."""
+    artist_a = media_items.Artist(
+        item_id="1", provider="test1", name="The Traveling Wilburys", provider_mappings=set()
+    )
+    artist_b = media_items.Artist(
+        item_id="2", provider="test2", name="Traveling Wilburys", provider_mappings=set()
+    )
+    assert compare.compare_artist(artist_a, artist_b) is True
+    # 'The The' still differs from 'The Who'
+    artist_a.name = artist_b.name = "The The"
+    assert compare.compare_artist(artist_a, artist_b) is True
+    artist_b.name = "The Who"
+    assert compare.compare_artist(artist_a, artist_b) is False
+
+
+def test_artist_credits_ignore_leading_the() -> None:
+    """A leading 'The' does not block a station credit or a track's artist credits."""
+    wilburys = (
+        media_items.ItemMapping(
+            item_id="1", provider="spotify", name="Traveling Wilburys", media_type=MediaType.ARTIST
+        ),
+    )
+    assert compare.compare_artist_credit("The Traveling Wilburys", wilburys) is True
+    assert compare.compare_artist_credit("The Who", wilburys) is False
+
+    iheart = _provider_track(
+        "1", "iheartradio", name="Last Night", artist_names=("The Traveling Wilburys",)
+    )
+    spotify = _provider_track(
+        "2", "spotify", name="Last Night", artist_names=("Traveling Wilburys",)
+    )
+    assert compare.compare_track_evidence(iheart, spotify) == compare.TrackMatchConfidence.LIKELY
+
+
 def test_compare_album() -> None:
     """Test album comparison."""
     album_a = media_items.Album(
@@ -2104,6 +2139,19 @@ def test_compare_strings_punctuation_and_spacing_drift_matches() -> None:
     assert compare.compare_strings("Jane's Addiction", "Jane\u2019s Addiction") is True
     assert compare.compare_strings("A.C. Newman", "AC Newman") is True
     assert compare.compare_strings("All-4-One", "All4One") is True
+
+
+def test_compare_strings_ampersand_matches_and() -> None:
+    """An '&' and the word 'and' do not distinguish two names."""
+    assert (
+        compare.compare_strings("Tom Petty & The Heartbreakers", "Tom Petty and the Heartbreakers")
+        is True
+    )
+    assert compare.compare_strings("Love & Theft", "Love and Theft") is True
+    # a dropped '&' still matches a credit list
+    assert compare.compare_strings("Calvin Harris & Rihanna", "Calvin Harris, Rihanna") is True
+    # a leading 'The' still counts in a title
+    assert compare.compare_strings("The Wall", "Wall") is False
 
 
 def test_compare_strings_symbol_only_names_stay_distinct() -> None:

@@ -36,7 +36,7 @@ from music_assistant.helpers.util import format_ip_for_url
 from music_assistant.models.player import PlayerMedia
 from music_assistant.models.player_protocol import PlayerProtocol
 
-from .client import RECONNECT_DELAY, STRING_ENCODING
+from .client import RECONNECT_DELAY
 from .client.schema.enums import Key, PlayStatus, SourceStatus
 from .client.schema.models import Info, NowPlaying, Zone, ZoneMember
 from .const import (
@@ -351,7 +351,6 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             client=self.mass.http_session,
             ctrl_url=f"http://{format_ip_for_url(self.ip_address)}:{UPNP_PORT}/{UPNP_CONTROL_ENDPOINT}",
             user_agent=MASS_USER_AGENT,
-            encoding=STRING_ENCODING,
         )
 
     def update_ip_address(self, ip_address: str) -> None:
@@ -498,7 +497,7 @@ class BoseSoundTouchPlayer(PlayerProtocol):
         self.logger.info("Preset %s pressed on %s, playing %s", preset_id, self.name, media_id)
         if (player := self.player) is None:
             return
-        queue_id = player.synced_to or player.player_id
+        queue_id = self.mass.player_queues.queue_id_for(player.synced_to or player.player_id)
         try:
             await self.mass.player_queues.play_media(queue_id=queue_id, media=media_id)
         except MediaNotFoundError:
@@ -667,7 +666,11 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             self._attr_elapsed_time = float(now_playing.time_information.position)
             self._attr_elapsed_time_last_updated = time.time()
 
-        active_queue = self.mass.player_queues.get(self.player.player_id) if self.player else None
+        active_queue = (
+            self.mass.player_queues.get(self.mass.player_queues.queue_id_for(self.player.player_id))
+            if self.player
+            else None
+        )
         if (
             active_queue
             and active_queue.current_item

@@ -24,11 +24,13 @@ from music_assistant_models.constants import (
 )
 from music_assistant_models.enums import (
     ConfigEntryType,
+    ContentType,
     EventType,
     PlayerFeature,
     PlayerType,
     ProtocolRole,
 )
+from music_assistant_models.errors import InvalidDataError
 
 from music_assistant.constants import (
     CONF_CREATED_AT,
@@ -38,6 +40,8 @@ from music_assistant.constants import (
     CONF_ENTRY_ANNOUNCE_VOLUME_MIN,
     CONF_ENTRY_ANNOUNCE_VOLUME_STRATEGY,
     CONF_ENTRY_AUTO_PLAY,
+    CONF_ENTRY_BASS_MANAGEMENT,
+    CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
     CONF_ENTRY_CROSSFADE_DIFFERENT_SAMPLE_RATES,
     CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_IDLE_POWER_OFF,
@@ -50,12 +54,16 @@ from music_assistant.constants import (
     CONF_ENTRY_POWER_CONTROL_CUTS_POWER,
     CONF_ENTRY_POWER_ON_STARTUP_TIME,
     CONF_ENTRY_SAMPLE_RATES,
+    CONF_ENTRY_SMOOTH_VOLUME,
+    CONF_ENTRY_STEREO_SOURCES,
     CONF_ENTRY_TTS_PRE_ANNOUNCE,
     CONF_EXPOSE_PLAYER_TO_HA,
     CONF_HIDE_IN_UI,
     CONF_ICON,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_MUTE_CONTROL,
+    CONF_OUTPUT_CHANNELS,
+    CONF_PASSTHROUGH_FORMATS,
     CONF_PLAYBACK_METHOD,
     CONF_PLAYBACK_QUALITY,
     CONF_PLAYER_PROTOCOLS,
@@ -74,10 +82,12 @@ from music_assistant.constants import (
     CONF_UNDERLYING_PLAYER_ID,
     CONF_VOLUME_CONTROL,
     FOLLOW_THE_STATION,
+    MULTI_CHANNEL_LAYOUTS,
     NATIVE_PRIORITY,
     OUTPUT_PROTOCOL_NATIVE,
     PLAYER_CONTROL_PROTOCOL,
     SAME_AS_PLAYBACK_QUALITY,
+    IcyMetadata,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -92,7 +102,8 @@ from music_assistant.controllers.config.helpers import (
     _reject_encrypted_values,
     _with_translation_owner,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.controllers.streams.passthrough import playable_passthrough_formats
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS, PLAYBACK_TARGET_TYPES
 from music_assistant.helpers.util import validate_announcement_chime_url
@@ -105,6 +116,7 @@ if TYPE_CHECKING:
     from music_assistant_models.player import OutputProtocol
 
     from music_assistant import MusicAssistant
+    from music_assistant.controllers.streams.passthrough import PassthroughFormat
     from music_assistant.models.player import Player
     from music_assistant.models.player_protocol import PlayerProtocol
 
@@ -388,7 +400,7 @@ class PlayerConfigMixin:
         if isinstance(result, ConfigActionResult):
             # the strings belong to the provider that handled the action
             result.translation_owner = result.translation_owner or target.translation_owner
-            return without_insecure_open_url(target.provider, result)
+            return checked_action_result(target.provider, result, from_player_settings=True)
         # re-render the full player entries so injected protocol entries refresh
         return await self.get_player_config_entries(player_id)
 
@@ -828,6 +840,7 @@ class PlayerConfigMixin:
             saved = await self._save_player_config(player_id, values)
         except Exception:
             self.remove(f"{CONF_PLAYERS}/{player_id}")
+            self.mass.player_queues.drop_stored_queue_id_link(player_id)
             for protocol_id, record in previous.items():
                 if record is None:
                     self.remove_protocol_record(protocol_id)
@@ -1145,6 +1158,8 @@ class PlayerConfigMixin:
             default_name=get_device_name(player.own_protocol, player.audio_protocols),
             values={CONF_SESSION_ONLY: True, CONF_CREATED_AT: time.time_ns()},
         )
+        # the player keeps its queue id, now that it has a stored config
+        self.mass.player_queues.store_queue_id_link(player_id)
         previous: dict[str, dict[str, Any] | None] = {}
         for protocol in player.attached_protocols.values():
             previous[protocol.protocol_id] = deepcopy(
@@ -1202,6 +1217,20 @@ class PlayerConfigMixin:
             "ConfigValueType",
             self.get(f"{conf_key}/values/{key}", self.get(f"{conf_key}/{key}", default)),
         )
+
+    def _get_value_of_protocol(self, protocol: PlayerProtocol, key: str) -> ConfigValueType:
+        """
+        Return the value of a key of the config of a protocol object, None when it has none.
+
+        The stored value, or the one the protocol holds in memory when nothing is stored of it.
+
+        :param protocol: The protocol object.
+        :param key: The key of a value of the protocol.
+        """
+        conf_key = f"{CONF_PLAYER_PROTOCOLS}/{protocol.protocol_id}"
+        if self.get(conf_key) is not None:
+            return self._get_stored_value(conf_key, key, None)
+        return protocol.config.get_value(key)
 
     def _set_stored_value(self, conf_key: str, key: str, value: ConfigValueType) -> None:
         """
@@ -1306,7 +1335,30 @@ class PlayerConfigMixin:
             if not player.underlying_protocol_id:
                 # output channel is configurable per player(protocol), a protocol that rides
                 # on another one plays the output channels of that protocol
-                default_entries.append(CONF_ENTRY_OUTPUT_CHANNELS)
+                output_channels = _create_output_channels_config_entry(
+                    player, self._get_value_of_protocol(player, CONF_OUTPUT_CHANNELS)
+                )
+                default_entries.append(output_channels)
+                # how stereo sources play and where the bass plays matter only where 5.1 or
+                # 7.1 is a choice
+                if any(
+                    option.value in MULTI_CHANNEL_LAYOUTS.values()
+                    for option in output_channels.options
+                ):
+                    layout_entries = [
+                        CONF_ENTRY_BASS_MANAGEMENT,
+                        CONF_ENTRY_BASS_MANAGEMENT_FREQUENCY,
+                    ]
+                    if not _layouts_for_multi_channel_items_only(player):
+                        layout_entries.insert(0, CONF_ENTRY_STEREO_SOURCES)
+                    default_entries.extend(
+                        replace(entry, advanced=output_channels.advanced)
+                        for entry in layout_entries
+                    )
+                if passthrough_formats := playable_passthrough_formats(player):
+                    default_entries.append(
+                        _create_passthrough_formats_config_entry(passthrough_formats)
+                    )
             if player.playback_quality_codecs:
                 default_entries.append(create_playback_quality_config_entry(player))
             default_entries.append(_create_playback_method_config_entry(player))
@@ -1321,7 +1373,8 @@ class PlayerConfigMixin:
                     default_entries.append(_create_live_source_quality_config_entry(player))
                 if len(player.playback_quality_codecs) > 1:
                     default_entries.append(_create_radio_quality_config_entry(player))
-                default_entries.append(CONF_ENTRY_ENABLE_ICY_METADATA)
+                if (default_icy_metadata := player.default_icy_metadata) is not None:
+                    default_entries.append(_create_icy_metadata_config_entry(default_icy_metadata))
                 # only inject the sample-rates config when the player can't declare its rates itself
                 if not player.declares_supported_sample_rates:
                     default_entries.append(CONF_ENTRY_SAMPLE_RATES)
@@ -1519,6 +1572,21 @@ class PlayerConfigMixin:
             if any(control.id == player.power_control for control in power_controls)
             else []
         )
+        # only a protocol that can control the volume of the player glides it
+        glides = {PlayerFeature.VOLUME_SET, PlayerFeature.SMOOTH_VOLUME}
+        smooth_volume_entries: list[ConfigEntry] = []
+        if glides <= own_features:
+            smooth_volume_entries = [CONF_ENTRY_SMOOTH_VOLUME]
+        elif any(glides <= protocol.supported_features for protocol in player.audio_protocols):
+            # the protocol only gets the volume of the player with "follow protocol"
+            smooth_volume_entries = [
+                replace(
+                    CONF_ENTRY_SMOOTH_VOLUME,
+                    depends_on_value=PLAYER_CONTROL_PROTOCOL,
+                    depends_on_value_not=None,
+                    translation_key="smooth_volume_follow_protocol",
+                )
+            ]
         # return final config entries for all options
         return [
             power_entry,
@@ -1550,6 +1618,7 @@ class PlayerConfigMixin:
             # Volume limit entries
             CONF_ENTRY_MIN_VOLUME,
             CONF_ENTRY_MAX_VOLUME,
+            *smooth_volume_entries,
             # auto-play on power on — only meaningful for individual players.
             # For group players, power on/off is purely a "capture members"
             # toggle (Fake control) and auto-starting playback there causes
@@ -1982,14 +2051,26 @@ class PlayerConfigMixin:
             resolve = self.mass.players.resolve_player_id
             if enabled == any(resolve(x) == player_id for x in connected_players):
                 continue
-            if enabled:
-                connected_players = [*connected_players, player_id]
-            else:
-                connected_players = [x for x in connected_players if resolve(x) != player_id]
             # the provider's config is the canonical store; updating it also
             # reloads the provider so it picks up the new player set
+            if not enabled:
+                connected_players = [x for x in connected_players if resolve(x) != player_id]
+                await self.mass.config._update_provider_config(
+                    instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                )
+                continue
+            player = self.mass.players.get_player(player_id)
+            if player is None or key not in {
+                entry.key for entry in self._create_audio_source_config_entries(player)
+            }:
+                msg = f"{instance_id} offers no audio source to player {player_id}"
+                raise InvalidDataError(msg)
+            # the player picker of the provider leaves browser and offline players out
+            option = ConfigValueOption(player_id, title=player.name)
             await self.mass.config._update_provider_config(
-                instance_id, {CONF_CONNECTED_PLAYERS: connected_players}
+                instance_id,
+                {CONF_CONNECTED_PLAYERS: [*connected_players, player_id]},
+                also_offer={CONF_CONNECTED_PLAYERS: option},
             )
         return values
 
@@ -2005,10 +2086,9 @@ def create_playback_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_QUALITY,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(level.value, disabled=level not in codecs)
-            for level in PlaybackQuality
+            ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality
         ],
-        default_value=player.default_playback_quality.value,
+        default_value=player.default_playback_quality,
         category="protocol_generic",
         requires_reload=True,
     )
@@ -2030,12 +2110,9 @@ def _create_live_source_quality_config_entry(player: PlayerProtocol) -> ConfigEn
                 SAME_AS_PLAYBACK_QUALITY,
                 disabled=not player.live_sources_can_follow_playback_quality,
             ),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
-        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default.value,
+        default_value=SAME_AS_PLAYBACK_QUALITY if default is None else default,
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
@@ -2055,16 +2132,103 @@ def _create_radio_quality_config_entry(player: PlayerProtocol) -> ConfigEntry:
         options=[
             ConfigValueOption(FOLLOW_THE_STATION),
             ConfigValueOption(SAME_AS_PLAYBACK_QUALITY),
-            *(
-                ConfigValueOption(level.value, disabled=level not in codecs)
-                for level in PlaybackQuality
-            ),
+            *(ConfigValueOption(level, disabled=level not in codecs) for level in PlaybackQuality),
         ],
         default_value=FOLLOW_THE_STATION,
         category="protocol_generic",
         advanced=True,
         requires_reload=True,
     )
+
+
+def _create_icy_metadata_config_entry(default: IcyMetadata) -> ConfigEntry:
+    """Return the ICY metadata entry of a protocol with the given default."""
+    return ConfigEntry.from_dict(
+        {**CONF_ENTRY_ENABLE_ICY_METADATA.to_dict(), "default_value": default.value}
+    )
+
+
+def _create_output_channels_config_entry(
+    player: PlayerProtocol, stored_value: ConfigValueType
+) -> ConfigEntry:
+    """
+    Return the output channels config entry for a protocol.
+
+    :param player: The protocol the entry is for.
+    :param stored_value: The output channels stored for the protocol.
+    """
+    listed = {channels for playable in player.playable_formats for channels in playable.channels}
+    offered = [layout for channels, layout in MULTI_CHANNEL_LAYOUTS.items() if channels in listed]
+    # a stored layout stays a choice while the player lists stereo only (a client that is
+    # away), so saving the settings does not take it away
+    layouts = [
+        layout
+        for layout in MULTI_CHANNEL_LAYOUTS.values()
+        if layout in offered or layout == stored_value
+    ]
+    if not layouts:
+        return CONF_ENTRY_OUTPUT_CHANNELS
+    stereo, *single_channel = CONF_ENTRY_OUTPUT_CHANNELS.options
+    return replace(
+        CONF_ENTRY_OUTPUT_CHANNELS,
+        options=[stereo, *(ConfigValueOption(layout) for layout in layouts), *single_channel],
+        advanced=not offered,
+        # the texts of the setting with these choices in it
+        translation_key=(
+            "output_channels_multi_channel_items_only"
+            if _layouts_for_multi_channel_items_only(player)
+            else "output_channels_multi_channel"
+        ),
+    )
+
+
+def _create_passthrough_formats_config_entry(
+    passthrough_formats: list[PassthroughFormat],
+) -> ConfigEntry:
+    """
+    Return the entry that picks the formats of local files for audio passthrough to a protocol.
+
+    :param passthrough_formats: The formats that can be passed through to the protocol.
+    """
+    return ConfigEntry(
+        key=CONF_PASSTHROUGH_FORMATS,
+        type=ConfigEntryType.STRING,
+        options=[
+            ConfigValueOption(passthrough_format.format_id)
+            for passthrough_format in passthrough_formats
+        ],
+        default_value=[],
+        required=False,
+        multi_value=True,
+        category="protocol_generic",
+        # the only layout these formats play in
+        depends_on=CONF_OUTPUT_CHANNELS,
+        depends_on_value=MULTI_CHANNEL_LAYOUTS[6],
+    )
+
+
+def _layouts_for_multi_channel_items_only(player: PlayerProtocol) -> bool:
+    """
+    Return whether a protocol plays 5.1 or 7.1 only for an item with more than two channels.
+
+    That is when its playable formats list such a layout, but in no codec that a playback
+    quality level picks for its streams (see `ItemDelivery.multi_channel_codec`): a stereo
+    source then never plays in a 5.1 or 7.1 stream.
+
+    :param player: The protocol object.
+    """
+    layout_codecs = {
+        playable.codec
+        for playable in player.playable_formats
+        if not MULTI_CHANNEL_LAYOUTS.keys().isdisjoint(playable.channels)
+    }
+    level_codecs = {
+        *player.playback_quality_codecs.values(),
+        *player.live_source_codecs.values(),
+        # the codec of a player that picks its own
+        ContentType.UNKNOWN,
+    }
+    return bool(layout_codecs) and layout_codecs.isdisjoint(level_codecs)
 
 
 def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
@@ -2078,10 +2242,9 @@ def _create_playback_method_config_entry(player: PlayerProtocol) -> ConfigEntry:
         key=CONF_PLAYBACK_METHOD,
         type=ConfigEntryType.STRING,
         options=[
-            ConfigValueOption(method.value, disabled=method not in methods)
-            for method in PlaybackMethod
+            ConfigValueOption(method, disabled=method not in methods) for method in PlaybackMethod
         ],
-        default_value=player.default_playback_method.value,
+        default_value=player.default_playback_method,
         category="protocol_generic",
         requires_reload=True,
     )

@@ -72,6 +72,12 @@ async def test_stream_details_describe_the_generated_pcm() -> None:
     assert streamdetails.audio_format.channels == CHANNELS
 
 
+async def test_stream_details_ask_to_be_paced() -> None:
+    """The generator loops its period as fast as it is read, so the core must pace it."""
+    provider = await _setup_provider()
+    assert provider.get_stream_details().needs_pacing
+
+
 async def test_stream_details_claim_nothing() -> None:
     """Fetching stream details leaves ownership untouched, so queue preload is safe."""
     provider = await _setup_provider()
@@ -1172,7 +1178,7 @@ async def _run_real_session(provider: SendspinCalibration, player_ids: list[str]
         :func:`_stub_sendspin`.
     """
     mass = _mock_mass(provider)
-    for command in ("cmd_volume_mute", "cmd_volume_set", "cmd_set_members", "cmd_power"):
+    for command in ("cmd_volume_mute", "set_volume_instantly", "cmd_set_members", "cmd_power"):
         setattr(mass.players, command, AsyncMock())
     mass.players.cmd_play = AsyncMock()
     mass.players.cmd_resume = AsyncMock()

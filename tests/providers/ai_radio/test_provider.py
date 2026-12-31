@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from music_assistant.providers.ai_radio.constants import (
 )
 from music_assistant.providers.ai_radio.models import DJQueueState
 from music_assistant.providers.ai_radio.provider import AIRadioProvider
+from tests.common import bind_queue_id, use_queue_id_binding
 
 
 def _make_provider() -> AIRadioProvider:
@@ -540,6 +542,31 @@ async def test_loaded_in_mass_watches_the_loaded_providers() -> None:
     await provider.unload()
 
     assert subscribers == []
+
+
+async def test_loading_moves_a_dj_stored_under_a_player_id_to_its_queue(tmp_path: Path) -> None:
+    """A DJ stored under the id of a player whose queue has an id of its own moves at the load."""
+    provider, _, _ = _make_engine_provider(
+        [_make_engine_plugin("p1", ["ai"], ["tts"])],
+        setup_values={CONF_AI_ENGINE: "p1/ai", CONF_TTS_ENGINE: "p1/tts"},
+    )
+    use_queue_id_binding(provider.mass.player_queues)
+    queue_id = bind_queue_id(provider.mass.player_queues, "living")
+    provider._hosts = {"rick": {"id": "rick", "name": "Rick"}}
+    provider._dj_lock = asyncio.Lock()
+    provider._dj_file = tmp_path / "queue_dj.json"
+    provider._dj_file.write_text(
+        json.dumps({"version": 1, "queues": {"living": {"host_id": "rick"}}})
+    )
+    await provider._load_queue_dj()
+    replans = MagicMock()
+    provider._schedule_replan = replans  # type: ignore[method-assign]
+
+    await provider.loaded_in_mass()
+
+    assert list(provider._dj_queues) == [queue_id]
+    assert list(json.loads(provider._dj_file.read_text())["queues"]) == [queue_id]
+    replans.assert_called_once_with(queue_id)
 
 
 async def test_queue_dj_commands_are_registered_as_queue_control() -> None:

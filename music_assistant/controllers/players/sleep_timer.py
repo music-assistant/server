@@ -63,7 +63,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         if mode in (SleepTimerMode.END_OF_ITEM, SleepTimerMode.END_OF_CHAPTER):
             # the queue stops itself at that point, shows it on the player and raises when
             # nothing with an end plays
-            expires_at = self.mass.player_queues.set_sleep_timer_target(player.player_id, mode)
+            expires_at = self.mass.player_queues.set_sleep_timer_target(
+                self.mass.player_queues.queue_id_for(player.player_id), mode
+            )
             self.mass.cancel_timer(self._sleep_timer_task_id(player.player_id))
             return expires_at
         if mode != SleepTimerMode.DURATION:
@@ -78,7 +80,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         except OverflowError:
             msg = "Sleep timer duration is too large to schedule"
             raise InvalidDataError(msg) from None
-        self.mass.player_queues.drop_sleep_timer_target(player.player_id)
+        self.mass.player_queues.drop_sleep_timer_target(
+            self.mass.player_queues.queue_id_for(player.player_id)
+        )
         player.set_sleep_timer(SleepTimerMode.DURATION, expires_at)
         self._signal_sleep_timer_updated(player, expires_at)
         self.mass.call_later(
@@ -147,7 +151,9 @@ class SleepTimerMixin(_PlayerControllerBase):
         :param player: Player to clear the timer for.
         """
         self.mass.cancel_timer(self._sleep_timer_task_id(player.player_id))
-        self.mass.player_queues.drop_sleep_timer_target(player.player_id)
+        self.mass.player_queues.drop_sleep_timer_target(
+            self.mass.player_queues.queue_id_for(player.player_id)
+        )
         self.reset_sleep_timer(player)
 
     async def _handle_sleep_timer_expired(self, player_id: str) -> None:

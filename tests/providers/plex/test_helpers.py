@@ -14,6 +14,7 @@ from music_assistant.providers.plex.helpers import (
     configure_plex_identity,
     get_explicit,
     get_musicbrainz_id,
+    get_rating,
     is_library_scan_finished,
     parse_plex_lyrics_payload,
     resolve_server_auth_token,
@@ -122,6 +123,15 @@ def test_get_explicit(content_rating: str | None, expected: bool | None) -> None
     assert get_explicit(_plex_obj(attrib=attrib)) is expected
 
 
+@pytest.mark.parametrize(
+    ("user_rating", "expected"), [(10.0, 5.0), (7.0, 3.5), (1.0, 0.5), (0.0, None), (None, None)]
+)
+def test_get_rating(user_rating: float | None, expected: float | None) -> None:
+    """The user's own rating maps to stars, the ratings of others are ignored."""
+    obj = Mock(userRating=user_rating, rating=9.0, audienceRating=9.0, ratingCount=9)
+    assert get_rating(obj) == expected
+
+
 def _activity(event: str, activity_type: str = "library.update.section") -> dict[str, Any]:
     """Build a Plex activity notification."""
     return {
@@ -211,6 +221,21 @@ def test_resolve_server_auth_token_skips_non_server_resource() -> None:
     """A resource with the same identifier that is not a server is ignored."""
     with pytest.raises(PlexServerAccessError):
         _resolve(_plex_account(_plex_resource(owned=False, provides="player")))
+
+
+def test_resolve_server_auth_token_owned_server_listed_as_sync() -> None:
+    """An owned Plex Media Server that plex.tv lists with provides="sync" uses the account token."""
+    resource = _plex_resource(owned=True, provides="sync")
+    resource.product = "Plex Media Server"
+    assert _resolve(_plex_account(resource)) == ACCOUNT_TOKEN
+
+
+def test_resolve_server_auth_token_skips_owned_non_server_resource() -> None:
+    """An owned device with the same identifier that is not a Plex Media Server is ignored."""
+    resource = _plex_resource(owned=True, provides="client,player")
+    resource.product = "Plexamp"
+    with pytest.raises(PlexServerAccessError):
+        _resolve(_plex_account(resource))
 
 
 def test_resolve_server_auth_token_no_matching_resource() -> None:

@@ -183,6 +183,7 @@ def test_ensure_remote_image_url_rejects_local(image_url: str) -> None:
 async def test_resolve_image_returns_remote_reference(path: str) -> None:
     """resolve_image passes through an http(s) URL or data URI."""
     provider = _make_provider()
+    cast("Any", provider.mass).cache.get = AsyncMock(return_value=None)
     assert await provider.resolve_image(path) == path
 
 

@@ -13,12 +13,16 @@ from aiosendspin.server.audio import AudioFormat as SendspinAudioFormat
 from music_assistant_models.enums import ContentType
 
 from music_assistant.constants import CONF_PLAYBACK_QUALITY, PlaybackQuality
+from music_assistant.providers.airplay.bridge_role import AirPlayBridgeRole
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
 from music_assistant.providers.sendspin.player import SendspinBasePlayer
+from music_assistant.providers.squeezelite.bridge_role import SlimprotoBridgeRole
 from tests.providers.sendspin.test_session_sample_rate import (
     FLAC_44K,
     FLAC_48K,
     FLAC_96K,
     OPUS_48K,
+    PLAYER_ID,
     _player,
 )
 
@@ -97,6 +101,32 @@ async def test_entry_lists_the_levels_the_client_offers() -> None:
     assert quality.requires_reload is False
     # the session follows the rate of what it plays, without a sample rate setting
     assert "flow_mode_sample_rate" not in entries
+
+
+@pytest.mark.parametrize(
+    ("role_class", "underlying_id", "expected"),
+    [
+        # a client of its own, and one that rides on Cast with its own player role
+        (None, None, PLAYER_ID),
+        (None, "cast_1", PLAYER_ID),
+        # a bridge that sends its audio on in a format of its own
+        (BridgePlayerRole, "cast_1", PLAYER_ID),
+        (SlimprotoBridgeRole, "slim_1", "slim_1"),
+        (AirPlayBridgeRole, "ap_1", "ap_1"),
+        # not known yet what it rides on
+        (SlimprotoBridgeRole, None, PLAYER_ID),
+    ],
+)
+def test_the_protocol_that_decides_the_quality(
+    role_class: type[BridgePlayerRole] | None, underlying_id: str | None, expected: str
+) -> None:
+    """Only a bridge that follows the quality of the protocol it rides on names that one."""
+    player, _ = _player([PCM_48K])
+    if role_class is not None:
+        cast("MagicMock", player.api).roles_by_family.return_value = [role_class(client=player.api)]
+    player._attr_underlying_protocol_id = underlying_id
+
+    assert player.playback_quality_protocol_id == expected
 
 
 async def test_no_levels_while_the_formats_of_the_client_are_unknown() -> None:

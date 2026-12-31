@@ -10,7 +10,7 @@ import pytest
 
 from music_assistant.providers.airplay_receiver import AirPlayReceiverProvider
 from music_assistant.providers.airplay_receiver import provider as provider_module
-from tests.common import virtual_loop_clock
+from tests.common import use_queue_id_binding, virtual_loop_clock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -29,8 +29,10 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     monkeypatch.setattr(provider_module, "FLUSH_PAUSE_DELAY", 0.05)
     mock = MagicMock()
     mock.instance_id = "airplay_receiver"
+    mock.mass.loop = asyncio.get_running_loop()
     mock.mass.players.pause_audio_source = AsyncMock()
     mock.mass.player_queues.play_media = AsyncMock()
+    use_queue_id_binding(mock.mass.player_queues)
     daemon = MagicMock()
     daemon.player_id = SOURCE_ID
     daemon.in_use_by_player = PLAYER_ID
@@ -39,6 +41,7 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
     daemon.pending_start_task = None
     daemon.pending_pause_task = None
     daemon.paused_player_id = None
+    daemon.resumed_at = None
     daemon.audio_source.uri = "airplay_receiver://audio_source/receiver1"
     mock.daemon = daemon
 
@@ -55,7 +58,6 @@ async def provider(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[MagicMock]
         cleared.in_use_by_player = None
 
     mock._clear_active_player.side_effect = _clear_active_player
-    mock._write_silence_to_unblock_stream = AsyncMock()
     with virtual_loop_clock():
         yield mock
 
@@ -80,25 +82,6 @@ async def test_a_pause_of_the_client_pauses_the_player(provider: MagicMock) -> N
     await _paused(provider)
 
     assert provider.daemon.paused_player_id == PLAYER_ID
-    # the stream of the silenced player ends instead of waiting for audio
-    provider._write_silence_to_unblock_stream.assert_awaited_once_with(provider.daemon)
-
-
-async def test_the_stream_goes_on_while_the_player_is_paused(provider: MagicMock) -> None:
-    """The silence that lets the stream go on does not wait for the pause of the player."""
-    released = asyncio.Event()
-
-    async def _pause(*_args: Any) -> None:
-        await released.wait()
-
-    provider.mass.players.pause_audio_source.side_effect = _pause
-    _handle(provider, "flushed")
-    await asyncio.sleep(0.1)
-
-    # a speaker that waits for audio on its stream is slow to take the stop of the pause
-    provider._write_silence_to_unblock_stream.assert_awaited_once_with(provider.daemon)
-    released.set()
-    await asyncio.sleep(0)
 
 
 async def test_a_seek_of_the_client_does_not_pause_the_player(provider: MagicMock) -> None:
@@ -109,6 +92,26 @@ async def test_a_seek_of_the_client_does_not_pause_the_player(provider: MagicMoc
 
     provider.mass.players.pause_audio_source.assert_not_awaited()
     provider.mass.player_queues.play_media.assert_not_awaited()
+
+
+async def test_a_flush_reported_after_its_resume_does_not_pause_the_player(
+    provider: MagicMock,
+) -> None:
+    """A start whose flush and resume are reported in reverse order keeps playing."""
+    _handle(provider, "resumed")
+    await asyncio.sleep(0.06)
+    _handle(provider, "flushed")
+    await asyncio.sleep(1)
+
+    provider.mass.players.pause_audio_source.assert_not_awaited()
+
+
+async def test_a_pause_soon_after_a_resume_pauses_the_player(provider: MagicMock) -> None:
+    """A client that pauses a second after it resumed shows the player as paused."""
+    _handle(provider, "resumed")
+    await asyncio.sleep(1)
+
+    await _paused(provider)
 
 
 async def test_a_resume_of_the_client_plays_on_the_paused_player(provider: MagicMock) -> None:

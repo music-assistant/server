@@ -30,7 +30,6 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.constants import ATTR_MIXED_IN
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.helpers import (
     CompareState,
     origin_for,
@@ -39,6 +38,7 @@ from music_assistant.controllers.player_queues.helpers import (
 )
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 
@@ -95,7 +95,7 @@ def _controller() -> Any:
 
     The queue has three items, a resume position, autoplay seeds, credited albums and an owner.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     tasks: dict[str, asyncio.Task[Any]] = {}

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import random
@@ -386,7 +385,7 @@ class AIRadioRuntimeMixin:
     ) -> bool:
         """Evaluate OPTIONAL section guards."""
         min_gap_songs = coerce_int(guards.get("min_gap_songs"), 0)
-        max_per_60min = coerce_int(guards.get("max_per_60min"), 0)
+        min_gap_minutes = coerce_int(guards.get("min_gap_minutes"), 0)
         required_placeholders = guards.get("require_placeholders_present", [])
         events = history.get(section_id, [])
         song_local = slot.next_index if slot.next_index is not None else len(tracks)
@@ -396,9 +395,10 @@ class AIRadioRuntimeMixin:
         if min_gap_songs > 0 and events:
             if song_global - events[-1][0] < min_gap_songs:
                 return False
-        if max_per_60min > 0:
-            in_window = [event for event in events if (minute_global - event[1]) <= 60.0]
-            if len(in_window) >= max_per_60min:
+        # the queue DJ puts airings from outside the queue in front, so the last event is
+        # not always the latest
+        if min_gap_minutes > 0 and events:
+            if minute_global - max(event[1] for event in events) < min_gap_minutes:
                 return False
         if isinstance(required_placeholders, list):
             for token in required_placeholders:
@@ -931,26 +931,9 @@ class AIRadioRuntimeMixin:
             web_mode,
             len(query),
         )
-        query_timeout = asyncio.timeout(AI_QUERY_TIMEOUT_SECONDS)
-        try:
-            async with query_timeout:
-                response = await engine.provider.ai_query(query, engine_id=engine.id)
-        except Exception as err:
-            # expired() tells our own cap apart from a timeout raised inside the engine
-            if isinstance(err, TimeoutError) and query_timeout.expired():
-                raise MusicAssistantError(
-                    f"AI engine '{engine.uid}' did not respond within {AI_QUERY_TIMEOUT_SECONDS}s"
-                ) from err
-            error_name = err.__class__.__name__
-            error_text = str(err).strip()
-            if error_name == "NotConnected":
-                raise MusicAssistantError(
-                    "AI engine "
-                    f"'{engine.uid}' is not connected. Reconnect the provider "
-                    "(for example Home Assistant) and retry."
-                ) from err
-            details = error_text or error_name
-            raise MusicAssistantError(f"AI engine '{engine.uid}' query failed: {details}") from err
+        response = await self.mass.ai.query_text_engine(
+            query, timeout=AI_QUERY_TIMEOUT_SECONDS, engine=engine
+        )
         if not response or not str(response).strip():
             raise MusicAssistantError(
                 f"AI engine '{engine.uid}' returned an empty response for section text"

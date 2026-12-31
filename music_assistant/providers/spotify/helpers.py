@@ -7,6 +7,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import tempfile
 import time
 from contextlib import suppress
@@ -24,6 +25,7 @@ from music_assistant.helpers.json import json_loads
 from music_assistant.helpers.process import AsyncProcess, check_output
 from music_assistant.helpers.throttle_retry import parse_retry_after, rate_limit_translation
 from music_assistant.providers.spotify_connect.soloist import SoloistBinaryManager
+from music_assistant.providers.spotify_connect.soloist.runtime import INTEGRATOR_ARGS
 
 from .constants import (
     CHECK_AUTH_TIMEOUT,
@@ -179,6 +181,7 @@ async def pair_soloist_session(mass: MusicAssistant, api_key: str, data_dir: Pat
             str(data_dir),
             "--cache-dir",
             cache_dir,
+            *INTEGRATOR_ARGS,
         ]
         # the daemon writes all of its logging to stdout and only ever puts
         # argument-parsing complaints on stderr, so the two are merged into one
@@ -239,6 +242,19 @@ def soloist_session_present(data_dir: Path) -> bool:
     :param data_dir: The soloist data directory to inspect.
     """
     return bool(_soloist_session_accounts(data_dir))
+
+
+def forget_soloist_session(data_dir: Path) -> None:
+    """
+    Remove what is left of a stored session the engine itself erased (blocking).
+
+    Afterwards the data dir no longer reads as paired, so setup pairs it again.
+
+    :param data_dir: The soloist data directory to clear.
+    """
+    users_dir = data_dir / "settings" / "Users"
+    for account in _soloist_session_accounts(data_dir):
+        shutil.rmtree(users_dir / f"{account}{SOLOIST_USER_DIR_SUFFIX}", ignore_errors=True)
 
 
 async def await_loopback_authorization(port: int, path: str) -> dict[str, str]:

@@ -56,7 +56,8 @@ and the targets for playback, and coordinates with several sibling controllers:
   controller drives the player (stop/pause/play/enqueue-next, grouping/ungrouping, active-queue
   lookup) and serializes transport via the player's playback lock. Inbound, the player controller
   calls the queue controller's register/update/elapsed-time/detach/remove hooks, which is how the
-  queue reconciles itself against real player state. The `queue_id` is the `player_id`.
+  queue reconciles itself against real player state. Between the two, ids go through the
+  binding (see Invariants).
 - **Streams Controller (`mass.streams`)** — resolves a `QueueItem`'s stream details when loading
   and pre-loading items, and provides the audio-buffer primitive. It also drives next-track buffer
   warming: near the end of the item being streamed, or once a realtime source has delivered all
@@ -83,7 +84,7 @@ and the targets for playback, and coordinates with several sibling controllers:
 | `PlayerQueuesController` | The controller: owns all live `PlayerQueueData` records, exposes the API commands, and bridges player events to queue state. Subclass of `CoreController`. |
 | `PlayerQueue` (models) | The **wire snapshot** of a queue — a simplified, client-facing view that is shared with API clients over the websocket. Carries the client-relevant playback state and behaviour flags: playback state, shuffle/repeat/crossfade/autoplay, flow mode, the `sources` (as `ItemMapping`s), the current item and index, and elapsed time. Everything on it goes to clients, and it has no cache logic of its own: `PlayerQueueData` stores it, without its derived fields. |
 | `PlayerQueueData` (server) | The **complete, server-held state** of a queue (`state.py`). Wraps the wire `PlayerQueue` and adds the state that never leaves the server: the ordered `QueueItem` list, the full media items behind the dynamic `sources`, the enqueued parent items, the owning user, the transient stream-session fields, and runtime-only bookkeeping. Owns the cache (de)serialization for the pair. One per `queue_id`. |
-| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed). Serializable to and from the cache. |
+| `QueueItem` | A single playable entry: the media-item reference, where it was played from (`origin`), the user whose play and progress it counts for (`userid`), whether Autoplay added it (`added_by_autoplay`), its resolved stream details, an ordering index, and per-item `extra_attributes` (e.g. playback speed, or the title to show instead of what the item is). Serializable to and from the cache. |
 | `Player` / `PlayerMedia` | `Player` is the device whose real-time state the queue is reconciled against (state, active source, corrected elapsed time, type). `PlayerMedia` is the resolved playback payload (uri, images, ...) handed to the player for a queue item. |
 | `MediaItemType` family | The source media abstractions (track, album, artist, playlist, podcast, podcast episode, audiobook, genre, browse folder, item mapping) that the controller expands/resolves into concrete tracks and `QueueItem`s before enqueueing. |
 
@@ -93,14 +94,49 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
 
 ## Invariants
 
-- **`queue_id == player_id`.** A `PlayerQueue`'s id is always the id of the player that owns it
-  (a leaf player, a group player, or a sync leader). Every per-queue record on the controller
-  and the cache entries are keyed by this shared id, so provider and transport commands keyed on
-  `queue_id` target the correct player.
+- **Ids cross through the binding.** A `PlayerQueue` belongs to one player (a leaf player, a
+  group player, or a sync leader). Wherever code goes from a queue to its player or back, it maps
+  the id with `queue_id_for(player_id)` or `player_id_for(queue_id)`, so provider and transport
+  commands for a queue target the correct player. Both take an exact id and return an id they do
+  not know as it is; a legacy id of a player is not resolved. Every per-queue record on the
+  controller, the saved queue in the cache and the queue settings are keyed by the queue id.
+
+  A queue has an id of its own (`mq_` and 16 hex characters), which it gets when its player
+  registers, linked to its player as described under
+  [State and Persistence](#state-and-persistence). Code that skips the binding passes a queue id
+  where a player id belongs, or the other way round.
+
+  Two detectors in the test suite (`tests/distinct_queue_ids.py`) catch that in every test. A test
+  fails when a key shaped like a queue id reaches the player registry or a player lock of the
+  players controller, or when server code asks the queue controller for a queue by a player id.
+  The summary at the end of the run lists the places of both. A few places take a player id on
+  purpose (`queue_data_or_none`, `_resolve_queue_id` and the play action), so such a lookup for a
+  call traced to a test is only counted. A test that builds a queue by hand, without a player that
+  registers, gives it an id of its own with `bind_queue_id` (`tests/common.py`), on the controller
+  or on a stand-in that has the binding (`use_queue_id_binding`, as `bare_queue_controller` and
+  `mock_player_mass` give it). A stand-in that only copies the lookups (`UnlinkedQueueIds`) keeps
+  the ids equal, and a stub that answers them itself gives what its test chose, so the detectors
+  check a crossing only when a test reaches it with an id that came from the binding.
+
+  An API client knows a queue only by the id of its player: the webserver names each queue that
+  way when it serializes a result or an event for a client (see "What a Client Receives" in the
+  webserver README), and `config/player_queues` lists only the settings of a queue that is the
+  queue of its player. Settings under a queue id whose player is not known, such as those of a
+  browser player that has not connected since the server started, are left out until the player
+  is back.
 - **One queue per player.** A `PlayerQueue` object is created when the players controller
   publishes a player and goes when the player is dropped (disabled or removed; only a removal
   deletes its saved state). A protocol has no queue: the queue of a player plays through whichever
   of its protocols renders the audio, and a player whose protocols are all detached keeps its queue.
+  A move of the music to another player (`transfer_queue`) swaps the queues of the two players: the
+  target gets the queue that holds the music, with its items, position and play settings, and the
+  source gets the target's queue, emptied. A queue keeps its id; only the links change. A player
+  that took the source's playback session over gets the queue the same way while it plays
+  (`move_playing_queue`): the queue keeps its session, play state and position, and the source's
+  new queue is idle. Within `changing_hands` neither queue follows a report of any player, so the
+  stop of the player that steps out never reaches the moved queue; at the end each follows its
+  player again. A room correction session holds the queue of its player the same way while a test
+  signal plays, which the queue would take for its own item.
 - **Active means active-source.** A queue is considered active only when the player's active source
   is this queue's id (or none); when inactive with no prior state it is forced idle.
 - **Transitioning queues are skipped.** While a `queue_id` is marked as transitioning, incoming
@@ -150,8 +186,8 @@ analogous to how the Player Controller pairs runtime state with the wire `Player
   with it. Items that enter a shuffled queue get the place `load` would give them without
   shuffle: the items of a *next* or a *play* stay in front of what was still to play, those of an
   *add* in front of the Autoplay items still to play, and those of a refill or Autoplay behind
-  everything, in the order they were handed in. A transfer and a snapshot take the numbers along
-  with the items.
+  everything, in the order they were handed in. A move to another player and a snapshot keep the
+  numbers with the items.
 
 ## State and Persistence
 
@@ -181,8 +217,92 @@ still holds is restored in its place as an unavailable item, which playback skip
 player registration `PlayerQueueData.from_cache` restores both, recomputes the dynamic-source flag,
 resets the play-action-in-progress flag in case the server was killed mid-action and drops the
 hold of an announcement (the runtime-only fields reset to their defaults); a queue without a
-pinned override then follows the global Autoplay and crossfade defaults. On permanent player
-removal the whole record and both cache entries are dropped.
+pinned override then follows the global Autoplay and crossfade defaults.
+
+**The link between a player and the id of its queue.** The config tree `player_queue_ids`
+stores `{player_id: queue_id}`, except for a player without a stored config, whose queue id
+follows from its player id (see below); the controller loads it at setup into two maps, one per
+direction. An entry is a link when its player id is a plain id (no `/`) and its queue id is a
+string of the right shape. A link is kept only when no other link has its queue id and neither of
+its ids is the other id of a link, nor its queue id a stored player id. Any other entry is dropped
+with a warning, a tree that is no mapping is replaced, and the player gets an id again at its next
+registration.
+
+The players controller calls `ensure_queue_id` before the first state of a player is calculated,
+so the player has its queue id from its first update on:
+
+- a player without a stored config (a browser or app player that only exists while it is
+  connected) gets the id derived from its player id: `mq_` and the first 16 hex characters of the
+  SHA-256 of the player id. It is bound in memory and nothing is stored for it, and the same player
+  gets the same id when it comes back. When that id is taken (by a live or dropped link, a stored
+  link or a stored player id), the player gets a new id, and that link is stored. When the player
+  gets a stored config (its first accepted save, or the players controller keeps it), its link is
+  stored with it, and a rejected first save takes it out again;
+- any other player without a link gets a new id, which is no stored player id and no id in the
+  live or dropped links. The link is set in memory at once and goes to disk with the awaited config
+  save of the registration (below).
+
+Nothing is saved in the cache under a new queue id before its link is on disk, so a crash never
+leaves rows that no stored link points at; a derived id needs no link. While the link is not on
+disk, the queue keeps working in memory, the registration restores it from under the player id, and
+each save of the queue first tries to save the config again. A failed config save logs a warning
+and changes nothing on disk.
+
+An older version keeps a queue under its player's id. `on_player_register` moves that to the
+queue id before it restores the queue, and setup does the same for the settings of each player
+that already has a link. A registration holds a lock per player while it moves, so two
+registrations of one player (a disable and enable, a reconnect) do not move the same rows twice:
+
+- the queue settings `player_queues/<player id>` replace those under the queue id, with
+  `queue_id` set to it. Settings under either id that are no mapping, or whose `values` are no
+  mapping, are dropped with a warning, so the queue gets the default settings;
+- for a new link, one awaited save of `settings.json` stores the link and the moved settings
+  together, also when there is nothing to move. When it fails, the saved queue stays under the
+  player id and the queue is restored from there; the move happens at the first save of the queue
+  that gets the config on disk;
+- the saved queue moves only when there is a state row under the player id. When the player id
+  has no items (no items row, or an empty list) and the queue id has items, the rows under the
+  player id are deleted and the queue keeps the snapshot under its queue id: an older server that
+  started after a downgrade saves the queue it found empty under the player id. The price is that
+  a queue cleared on that older server comes back after the upgrade. Otherwise the cache
+  controller's `move_entries` replaces the rows under the queue id by those under the player id in
+  two committed statements, a `DELETE` and an `UPDATE` of the key, without decoding the rows; their
+  expiry and persistent flag stay. A snapshot under the player id with items wins as a whole. An
+  items row without a state row stays under the player id until the player goes. A player that was
+  removed, or whose link changed, while the config was saved, has nothing moved;
+- `PlayerQueueData.from_cache` then writes the queue id into the queue and each of its items as it
+  builds them.
+
+Each step is idempotent and a crash at any point converges at the next start: the link is on disk
+before a row moves, settings that did not reach the disk are moved again at the next setup, and a
+move cut off after its `DELETE` finds the rows still under the player id. A move that fails (the
+cache can not be written) logs a warning and leaves the rows under the player id: the queue starts
+this run with what its queue id holds, which is nothing at a first move, and the next registration
+moves them by the same rules, so rows with items replace what the queue saved since. A broken saved
+queue gives an empty queue, a broken settings node the default settings, one without the other, and
+neither keeps the player from registering, nor does a broken link cost another player its link. The
+cost is one `get_expiration` per registering player with nothing under its player id (two more
+lookups of the items rows when there is a state row), and one awaited save of `settings.json` per
+player that gets a stored link, once.
+
+**A move.** `transfer_queue` and `move_playing_queue` store the link of both players, also for a
+player without a stored config, whose queue is no longer the one its id derives from. They exchange
+their settings nodes `player_queues/<queue id>`, each written with its `queue_id` rewritten, so
+every player keeps its own queue settings; when only one of the two has a node, it moves to the
+other key. The saved rows stay under their queue id, so they go with the queue.
+
+**Removal.** A player removed for good loses its saved queue under its queue id and its player id
+(`purge_saved_queue_of_player`), and its queue settings under both ids and its link
+(`forget_queue_config`). A merge saves the config change before it deletes the absorbed queue's
+rows; a removal by the user drops the live queue and its rows before the config. Both take the
+exact player id, never a legacy id, so a removal that runs after the legacy id index was rebuilt
+never touches the queue of the player that now answers to the removed id. A dropped link stays
+known in memory until the server stops (a retired map per direction), so late events and the
+removal steps that run after the config change still find the other id. A browser or app player
+that is dropped when it disconnects loses its saved queue, and also a stored link when its queue
+has no stored settings; with settings, the link stays and the player gets them back when it
+returns. A derived queue id has no link to lose: the player gets it back when it returns. A
+disabled player keeps its link, its settings and its saved queue.
 
 `snapshot` returns a copy of a queue's content (its items and position, shuffle, sources,
 Autoplay seeds, credited albums, play-next picks and user; not its settings), detached from the
@@ -200,9 +320,10 @@ queue do not deadlock. A request waits for the running one to finish, up to 120 
 then fails with a busy error rather than run alongside it; the player controller's own commands wait
 for it the same way. The queue's own pause and clear take no lock: they act at once, also while a
 play action holds it. A stop takes the lock like a play action, and so does the stop that stands in
-for a pause on a player without one and the stop a clear starts for a queue that plays. The lookup
-of what a play request plays (a big artist, playlist or folder fetched through a throttled provider
-can take minutes) runs under that lock, so it has a deadline of its own
+for a pause on a player without one and the stop a clear starts for a queue that plays. A next or
+previous that still starts its item gives the lock up for a stop, a pause or a further step (see
+below). The lookup of what a play request plays (a big artist, playlist or folder fetched through a
+throttled provider can take minutes) runs under that lock, so it has a deadline of its own
 (`PLAY_REQUEST_RESOLVE_TIMEOUT`), which starts once the request holds the lock: the wait for a
 running command does not count. When it runs out the request fails and releases the lock, and that
 of the group holding the player, before it has changed the queue, so the queue keeps its items,
@@ -221,10 +342,26 @@ player-update callbacks are skipped while a queue is mid-transition. A load that
 its new items from the list it started with, so `update_items` keeps the queue on its current item:
 when the player moved on in the meantime, the index follows that item to where it now sits.
 
-A next or previous moves the queue's current item at once, so clients show the new item, and
-plays it after a one-second debounce, so a burst of presses plays only the last one. The queue
-ignores its player's updates until then, and a play action that starts meanwhile drops the
-pending step.
+A next or previous (a step) moves the queue's current item at once, so clients show the new item.
+A step on its own also plays that item at once. One that follows another step within
+`STEP_BURST_WINDOW` seconds belongs to a burst: its item plays once no further step came in for
+`STEP_DEBOUNCE` seconds, so the player does not get the items a user steps past. The queue ignores
+its player's updates until the item plays, and the time until then does not count as played.
+
+A step is not final until its item plays (`QueueStep`). A further step cancels the start of the one
+before it, rather than wait for a slow player to get through it. A stop and a pause drop the step,
+also while its item starts: the queue halts at the start of that item, and as its player still plays
+the item before it, or nothing, such a pause is always a stop that stands in for one. The queue
+ignores its player's updates until the player has stopped, for at most `PLAYBACK_STOP_TIMEOUT`
+seconds, or it would go back to the item before it. A player that was sent an item (`start_sent_at`)
+but reports to be idle is stopped once it reports to play that item, or after
+`PLAYBACK_START_TIMEOUT` seconds, as a stop would pass it by before that. Media that starts to play,
+a play, a seek and another source take the place of a step (`_in_place_of_step`): they drop it, and
+a play and a seek act on the item it moved to. The queue stays in the transition to that item until
+one of them starts something. When none does, as for a seek that is refused, or when the step itself
+gives up on a busy player, the queue follows its player again. Media that is only enqueued (*add*,
+*next*, *replace next*) leaves a step in place, and a clear stops the queue, also when it is idle
+and only about to play the item of a step.
 
 Background and delayed work — the step of a next or previous, the preload and handover of the next
 item, the preparation of its audio buffer, the dynamic and Autoplay refills, the end-of-queue
@@ -243,11 +380,29 @@ derives the current index and item, and recomputes elapsed time (bridging media-
 stream-time). It diffs the incoming state against the previous-state snapshot to detect transitions
 — a track played to completion on idle, the end of the queue — and emits queue and time events.
 
+A live stream whose provider updates its own now-playing info (`stream_metadata_update_callback`)
+is refreshed on that provider's interval while the queue plays it, whatever the player reports: the
+track of a station is its own clock, so a player that reports no position for the stream cannot
+freeze it. A refresh that changes what clients show emits a queue update, which also carries the
+change to the player's own media.
+
 **Flow mode** is the special case here: instead of one stream per track, the whole queue is a
 single continuous stream of concatenated items, so the player's cumulative stream index and
 position must be mapped back to a per-track index and per-track elapsed time. A track that repeats
 is in that stream once per pass, and each pass keeps a position of its own. A position past the
-end of a stream that was streamed to its end stays at the end of its last item.
+end of a stream that was streamed to its end stays at the end of its last item. A device can play
+on while its protocol is detached and come back without a position, such as a Home Assistant media
+player after a restart of Home Assistant: the queue then counts on from the position it had, while
+the player is not paused.
+
+Outside flow mode the player reports the time of its play of the current item, which is added to
+the position that play started at (`current_play_start`). A track that repeats itself shares its
+stream details between its plays, and the next play loads (or a fade into it starts) while the
+play before it runs on: the queue keeps the start of that play (`running_play`) until the player
+counts back from its last seconds, or reports a time past the end of the track. After a seek
+within that play, the queue waits for the player to report the position the seek went to, 10
+seconds at most, before it takes a report for that count back: until then a report can still be
+from before the seek.
 
 A queue whose player goes idle on its last item, with that item played (or, in flow mode,
 streamed) to its end, is taken for ended 5 seconds later, unless it plays again by then: it is
@@ -319,8 +474,16 @@ stream counts as lost is described in
 [A Request for a Queue Stream](../streams/README.md#a-request-for-a-queue-stream)). A session
 restarts once, and a queue at most `LOST_FLOW_RESTART_LIMIT` times within
 `LOST_FLOW_RESTART_WINDOW` seconds; a queue halted by a command, a step or start that has not
-played yet, a fully generated flow stream and a player switched off at its power control do not
-restart. The restart waits for the playback lock and gives up when a command went first.
+played yet, a fully generated flow stream, an item whose audio already went out in full and a
+player switched off at its power control do not restart. The restart waits for the playback lock and gives up when a command went first.
+
+When a player asks again for a radio item whose audio already went out to it in full in the
+session, such as a station whose source ended, the streams controller refuses the request and asks
+the queue to move past the item (`move_past_ended_item`). The queue starts the next item, or stops
+the player when there is none: the item stays the current one and the queue is not ended, as a
+station can be played again. Repeated requests share one move. The move waits for the playback
+lock and gives up when a command went first, a step or start has not played yet, or the queue
+moved to another item or session.
 
 A queue stops once `SOURCE_FAILURE_LIMIT` of its items in a row got no audio from their source
 (`report_source_failure`) without audio of an item reaching the player in between, so it does not
@@ -350,6 +513,11 @@ enqueue path — it is triggered by the Streams Controller near the end of the s
 once a realtime source delivered all of its audio, via a callback into the queue controller, and
 always targets the item after the streamed one.
 
+Loading the next item marks each item that fails as unavailable and tries the one after it;
+looking up the next item passes over unavailable items. Both stop `_NEXT_ITEM_LOOKAHEAD` items after
+the current one, so the handover finds the item the load settled on. A handover that finds no
+playable item after the current one hands nothing over and logs why.
+
 A player that can replace the next item it was handed (`replaces_enqueued_media` in the players
 controller) keeps it replaceable until `NEXT_ITEM_REPLACE_MARGIN` seconds before it plays, unless
 a fade already goes into it or the queue plays a flow stream: until then an edit of the queue can
@@ -374,12 +542,18 @@ audio. Everything else goes, including what sessions that ended earlier left beh
 rotate without a stop, so a claim that is no longer current marks audio nobody will come back for.
 A clear or a replace drops the items themselves, so all of their audio goes with them.
 
+When the protocol that plays the queue is detached, its audio is released at once, so a device that
+is gone does not hold a stream slot. It is kept when the provider of the protocol unloads (a restart
+of Home Assistant, a changed setting) while the device still has a request open for the stream of
+the session: only the control of the device is gone, and it plays on. What is left once that request
+ends goes with the next playback session, or after 5 minutes without a reader.
+
 A buffer that still fills holds one of its provider's stream slots. Who uses a buffer, and how a
 stream claims the item it decided to play from before it has any of the item's audio, is described
 in [Buffer Lifecycle](../streams/README.md#buffer-lifecycle) in the streams README. A claim holds
 its item only for the playback session its stream is part of: once the queue stopped or started
-over, or was transferred to another player (which gets the same items and plays them in a session
-of its own), a stream that is still open from before holds nothing of the playback that followed.
+over, or moved to another player that starts it again (in a session of its own), a stream that is
+still open from before holds nothing of the playback that followed.
 The buffer such a stream still reads keeps it as a user. A queue keeps the
 audio that is in its scope and gives the rest up. A buffer is in scope while a stream reads it or
 holds it to read it. Otherwise it is in scope while it is still the buffer of its item and that item
@@ -419,24 +593,33 @@ and is longer than its buffer keeps is therefore not covered. So a queue that mo
 track, skips, seeks or replaces its tracks does not lose its stream to a queue that asks in that
 moment.
 
+A source paced by playback (`AudioBuffer.paced_by_playback`) keeps its slot for about as long as
+its item plays: a realtime source, and a source whose buffer filled up, which from then on only goes
+on as fast as its audio is read (a track longer than the buffer, or the next track prepared ahead of
+time). A start on another queue that such playback stands in the way of is refused at once rather
+than waiting its budget out. A source that still fills its buffer either gives its slot back within
+seconds or fills up, so a start waits in line for one of the two.
+
 A reservation refuses nobody: to every other taker the slot is only busy that much longer. A preview
 waits within its budget. A track that needs the slot as its last resort (a start on another queue, a
 track prepared ahead of time) while it is open who keeps the slot (it is reserved for another queue,
-or another queue's realtime source has it and no audio yet) waits in the provider's line, in the
-order it asked, within its budget. It looks again each time a source takes a slot or a holder gets
-its first audio: once a realtime source of another queue holds the slot with audio the start is
-refused, naming the player to a user who may control it, and the source of a queue that gives its
-slot up (a paused one, or one that borrows the account, see below) hands it over once it got its
-audio, as at any other moment. A source that is being given up holds nothing here. When the slot
-comes free for the start it stays reserved for its queue, so its source takes it next, unless the
-queue no longer wants that track or its consumer is gone: then it goes on to whoever waits next.
+another queue's realtime source has it and no audio yet, or another queue's source still fills its
+buffer) waits in the provider's line, in the order it asked, within its budget. It looks again each
+time a source takes a slot or a holder gets its first audio or fills its buffer up: once a source of
+another queue that is paced by playback holds the slot with audio the start is refused, naming the
+player to a user who may control it, and the source of a queue that gives its slot up (a paused
+one, or one that borrows the account, see below) hands it over once it got its audio, as at any
+other moment. A source that is being given up holds nothing here. When the slot comes free for the
+start it stays reserved for its queue, so its source takes it next, unless the queue no longer wants
+that track or its consumer is gone: then it goes on to whoever waits next.
 
 Nothing is reserved after the last track of a queue, when the tracks the queue goes on with come
 from another provider, for a source that loads ahead of playback, for a queue that is paused or was
 told to pause or stop (`halted_by_command`), or without a session. A play action of the queue (a
 skip, a seek, a resume, a replace, a "play now") keeps its stream until it ends, though its player
 still reports the pause until the new track plays: it keeps its reservation, and its slot is not
-handed over. A pause during it does not end it, as the action still plays its track. A reservation
+handed over. A pause during it does not end it, as the action still plays its track; only a next or
+previous is called off by a pause. A reservation
 ends when its queue is paused outside its own play action (at the pause command, and at a pause its
 player reports by itself), when its session ends, when a start goes to tracks of another provider,
 and when a start has loaded its track without using it.
@@ -459,12 +642,28 @@ starts the queue again there rather than unpausing the player.
 
 The owner of a streaming account goes first. When playback for the user who owns the account finds
 no free slot of it, and a queue that plays it for someone else (another user, a guest, or anonymous
-playback) holds the slot with a source that delivers at playback pace, that queue gives way, whether
+playback) holds the slot with a source paced by playback, that queue gives way, whether
 or not the owner may control its player. It is stopped, and once the slot is kept for the owner's
 queue it resumes where it was on another source its own playback user may use that has a free
 slot; without one it stays stopped at its position. A play command of the owner is not refused over
 such a queue. Playback for the owner on another player never gives way, and preparing the next
 track ahead of time never makes a queue give way.
+
+An account that allows one stream at a time has a take-over setting (`take_over_playback`, off
+by default, shown only for such an account). With it off, a start is refused while another queue's
+source paced by playback holds the slot, and the apps ask the user whether to stop that player.
+With it on, a start that a command asked for (an app, the API, Home Assistant, a player's own
+buttons) stops that queue instead, when the user who starts may control its player (for a
+player's own buttons, the user the queue plays for); otherwise it is refused as before. Anonymous
+playback, such as a Music Quiz round, never stops another player.
+This is the last resort: another account of the item that has a free slot plays it first, and the
+holder must have audio before it is stopped. The stopped queue keeps its items and position, and is
+not resumed on another source. A play command is not refused early over such a queue. Playback the
+server continues by itself (`continues_playback`: the next track of a queue that played out, a
+restart that applies a changed setting or follows a stall, a next or previous step, the resume after
+an announcement, a voice request, a calibration, a room correction measurement or a regroup) and a
+player that fetches the stream of the next track never stop another queue: a command that regroups
+players asks for no start.
 
 Data flow: current index → next-item computation → stream-detail resolution → player enqueue-next.
 (Next-track audio-buffer warming is driven separately by the streams pipeline, relative to the
@@ -490,12 +689,15 @@ Two refill paths share the same "running low" trigger:
   best-effort spaced so adjacent tracks avoid sharing an artist (seam-aware against the current
   tail). A finite item added once offers its tracks heard within the song window after its fresh
   ones (never one played within the duplicate gap), so a small playlist keeps its share next to an
-  endless source. A finite item leaves the sources once all of its tracks are on the queue, or
-  once a loaded service the queue's user may play it from no longer finds it (or that user may
-  play it from none); when its fetch fails (its service throttled, unreachable or not loaded) it
-  stays and is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
+  endless source. Once all of its tracks are on the queue, a finite item added once leaves the
+  sources, while one added more than once starts over, its songs returning after the duplicate
+  gap. A finite item also leaves the sources when it has no tracks (an emptied playlist), or once
+  a loaded service the queue's user may play it from no longer finds it (or that user may play it
+  from none); when its fetch fails (its service throttled, unreachable or not loaded) it stays and
+  is fetched again on the next top-up. A used-up item stays listed in `sources`, behind
   the others, while the current or an upcoming item comes from it; the queue persists these items
-  (`retired_source_items`) and a snapshot or transfer takes them along with its sources.
+  (`retired_source_items`) and a snapshot or a move to another player keeps them with its sources.
+  Adding a used-up item again meanwhile counts as adding it more than once.
 - **Autoplay** is the single "keep going" switch; what it appends is dispatched on the media type of
   the queue's last item, since that is the item the appended ones follow. Music continues with the
   configured mode: similar tracks (seeded from the enqueued items), an infinite library mix
@@ -606,6 +808,15 @@ an author or narrator to their audiobooks. The controller builds the `PlayerMedi
 to the player from the queue item (`player_media_from_queue_item`), using the Metadata Controller
 for images.
 
+A queue item can be hidden (`set_shown_as`), as the Music Quiz does with a song people still have to
+guess. Everything that shows the item then shows the given title and the Music Assistant logo: the
+`PlayerMedia` handed to the player, the player's `current_media`, the titles in the stream and the
+metadata a provider builds from the queue item itself. The title sits in the item's
+`extra_attributes`, so code that shows a queue item on a device reads it with
+`helpers.player.get_shown_as`. The queue list and the play history keep the real item. Showing it
+again updates the player state; a player that only takes metadata when it loads an item keeps the
+hidden title until its next item. A restart shows every item again.
+
 Data flow: media item → Music controller lookups → `Track`/`QueueItem` list; queue item → Metadata
 controller → `PlayerMedia`.
 
@@ -616,7 +827,9 @@ music sources the queue's stream may use. A list of such tracks then costs a loo
 track that is reached, never one per track of the list for a single play request. Until it is
 looked up it is on no music source: it still counts as enqueueable
 (`helpers.can_be_enqueued`) and seeds no similar-tracks refill; saving the queue as a playlist
-looks it up then.
+looks it up then. A track found by its recording id is stored outside the library under that id
+(see the music controller README), so the queue plays that database row, and a later play of the
+same recording loads it without a lookup.
 
 A playlist entry its own service lists but can not play (every copy flagged unavailable, as a
 region-blocked track or every catalogue track on a free iHeartRadio account) goes onto the queue
@@ -673,8 +886,15 @@ Controller for the album's `playback_listing` (which entry each source lists for
 keeps the sources the playback user may play from, and lets `select_container_source` (in the
 streams controller's `stream_sources.py`) choose one: local sources first in the prefer-local
 mode, then the playback user's own accounts, then a source that lists every library track, then
+the source with the most copies whose channels fit what the player of the queue plays, then
 quality. Assembling the listing links a library track without a copy on one of the album's
 streaming services to that service's track with the same ISRC, or the same position and title.
+A source can list more than one copy of a track: a library album that is a stereo and a 5.1 folder
+on one file source, or an album folder with a FLAC and an MP3 file of each track. It then counts
+with, and plays, the copy of each track that ranks first in the stream source selection (see the
+streams README): the channels that fit the player of the queue, then the quality. Only the copies
+the source lists for this album take part. An album played without its sources' listings (when only
+its library tracks are to play) plays the copy with the lowest item id.
 Each track is pinned to the chosen source's entry; a track that source lacks plays as the
 album lists it. When every track is to be ranked on its own (the `best_quality_per_track` mode) no
 source is chosen and nothing is pinned, and a track outside the library plays the best entry any
@@ -748,7 +968,8 @@ player_queues/
 ├── smart_shuffle.py # SmartShuffle: recency-aware, well-spaced ordering of the upcoming items
 ├── smart_fade_ordering.py # stored-analysis-only local transition ordering shared by queue modes
 ├── managed_pool.py # ManagedPool: bounded dynamic-source pool, topped up + recency-gated, with
-│                   #   finite sources materialized to play through once
+│                   #   finite sources materialized to play through once (or over again when
+│                   #   added more than once)
 ├── media_resolver.py # MediaResolver: resolves source media items (artist/album/genre/playlist/
 │                   #   audiobook/podcast/browse folder) into the concrete tracks to enqueue, chooses
 │                   #   the source of an album, plus the successor (next episode/book) of an item that
@@ -775,6 +996,8 @@ player_queues/
 ├── state.py        # PlayerQueueData: the complete server-side per-queue record (the wire PlayerQueue
 │                   #   snapshot + items, source/enqueued media, user, stream-session + runtime fields)
 │                   #   and its cache (de)serialization; SleepTimerTarget and QueueSnapshot
+├── queue_ids.py    # the queue id that follows from a player id, for a player without a stored
+│                   #   config, and the check of the stored links between players and queue ids
 ├── helpers.py      # stateless utility layer: the previous-state snapshot type, the playback-lock /
 │                   #   in-progress-flag decorator, queue item building and origins, and pure helpers
 │                   #   (album order, dynamic-source detection, current playback speed, the committed

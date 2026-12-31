@@ -102,6 +102,9 @@ async def test_session_that_mixes_audio_plays_in_the_bits_of_its_item(
         "_resolve_player_dsp_config",
         lambda _player: MagicMock(enabled=False),
     )
+    monkeypatch.setattr(
+        player.mass.streams.audio, "resolve_player_dsp_config_id", lambda _player: PLAYER_ID
+    )
     cast("MagicMock", player.mass).streams.flow_stream_blends_items.return_value = blends_items
     monkeypatch.setattr(
         "music_assistant.providers.sendspin.playback.overlay_mixed_in",
@@ -581,25 +584,14 @@ async def test_session_follows_the_rate_the_audio_arrives_in() -> None:
     assert predicted == 48000
 
 
-def test_player_role_keeps_the_requested_format() -> None:
-    """The player role of the library still keeps the format a client asks for where it is read."""
-    _, role = _player([FLAC_96K, FLAC_48K])
+def test_requested_format_counts_before_the_first_choice() -> None:
+    """The format a client asks for counts before the first one it lists."""
+    player, role = _player([FLAC_96K, FLAC_48K])
+    assert player._default_format(role) == FLAC_96K
+
     role.on_initial_client_state(ClientStatePayload(player=PlayerStatePayload(format=FLAC_48K)))
 
-    assert role._client_format == FLAC_48K
-
-
-async def test_unreadable_requested_format_falls_back_to_first_choice(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Without the format a client asks for, its first choice counts, with one warning."""
-    monkeypatch.setattr(SendspinPlayer, "_requested_format_unreadable", False)
-    player, role = _player([FLAC_96K, FLAC_48K])
-    del role._client_format
-
-    assert player._default_format(role) == FLAC_96K
-    assert player._default_format(role) == FLAC_96K
-    cast("MagicMock", player.logger).warning.assert_called_once()
+    assert player._default_format(role) == FLAC_48K
 
 
 async def test_member_asking_48k_keeps_the_flow_at_96k_tracks() -> None:
@@ -635,6 +627,7 @@ def _player(
     audio.mass.config.get_player_dsp_config = MagicMock(  # type: ignore[method-assign]
         return_value=MagicMock(enabled=False)
     )
+    cast("MagicMock", audio.mass).room_correction.playing_profile.return_value = None
     config_values = {CONF_PLAYBACK_QUALITY: playback_quality}
     player = SendspinPlayer.__new__(SendspinPlayer)
     player._protocol_id = player_id
@@ -651,6 +644,7 @@ def _player(
         SendspinProvider.get_client_session_format, player._provider
     )
     player._provider.get_protocol = lambda pid: player.mass.players.get_player(pid)
+    player._provider.layout_owner = player._provider.get_protocol
     player.mass = MagicMock()
     player.mass.streams.audio = audio
     player.mass.players.get_player.return_value = player
