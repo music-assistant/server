@@ -990,6 +990,8 @@ class YandexMusicClient:
                 lambda c: c.tracks_download_info(track_id, get_direct_links=get_direct_links)
             )
             return result or []
+        except UnauthorizedError as err:
+            raise LoginFailed("Yandex Music denied access to track download info") from err
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching download info for track %s: %s", track_id, err)
             return []
