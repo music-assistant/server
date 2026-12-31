@@ -10,22 +10,32 @@ from music_assistant.constants import (
     DB_TABLE_STATISTICS_HIDDEN_TRACKS,
 )
 
-# CTE that expands the hidden-tracks table to all matching (user_id, provider, item_id) triples
-# once per query, covering direct, library-keyed and service-keyed hidden entries.
+# CTE that expands the hidden-tracks table to all matching
+# (user_id, media_type, provider, item_id) quads once per query, covering direct,
+# library-keyed and service-keyed hidden entries. Provider-domain plays (e.g. those
+# recorded under "apple_music" rather than a specific instance) are covered by the
+# additional UNION branches that select pm.provider_domain / pm2.provider_domain.
 # Always include this via PLAY_HISTORY_EXCLUDED_CTE in the query's WITH clause before
 # using PLAY_HISTORY_HIDDEN_FILTER.
 _PLAY_HISTORY_EXCLUDED_PAIRS_SQL = f"""
-    SELECT user_id, provider, item_id
+    SELECT user_id, media_type, provider, item_id
     FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS}
     UNION
-    SELECT h.user_id, pm.provider_instance AS provider, pm.provider_item_id AS item_id
+    SELECT h.user_id, h.media_type, pm.provider_instance AS provider, pm.provider_item_id AS item_id
     FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
     JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
         ON pm.media_type = h.media_type
         AND pm.item_id = CAST(h.item_id AS INTEGER)
     WHERE h.provider = 'library'
     UNION
-    SELECT h.user_id, 'library' AS provider, CAST(pm.item_id AS TEXT) AS item_id
+    SELECT h.user_id, h.media_type, pm.provider_domain AS provider, pm.provider_item_id AS item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
+        ON pm.media_type = h.media_type
+        AND pm.item_id = CAST(h.item_id AS INTEGER)
+    WHERE h.provider = 'library'
+    UNION
+    SELECT h.user_id, h.media_type, 'library' AS provider, CAST(pm.item_id AS TEXT) AS item_id
     FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
     JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
         ON pm.media_type = h.media_type
@@ -33,7 +43,18 @@ _PLAY_HISTORY_EXCLUDED_PAIRS_SQL = f"""
         AND pm.provider_item_id = h.item_id
     WHERE h.provider != 'library'
     UNION
-    SELECT h.user_id, pm2.provider_instance AS provider, pm2.provider_item_id AS item_id
+    SELECT h.user_id, h.media_type, pm2.provider_instance AS provider, pm2.provider_item_id AS item_id
+    FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
+        ON pm.media_type = h.media_type
+        AND (pm.provider_instance = h.provider OR pm.provider_domain = h.provider)
+        AND pm.provider_item_id = h.item_id
+    JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm2
+        ON pm2.media_type = h.media_type
+        AND pm2.item_id = pm.item_id
+    WHERE h.provider != 'library'
+    UNION
+    SELECT h.user_id, h.media_type, pm2.provider_domain AS provider, pm2.provider_item_id AS item_id
     FROM {DB_TABLE_STATISTICS_HIDDEN_TRACKS} h
     JOIN {DB_TABLE_PROVIDER_MAPPINGS} pm
         ON pm.media_type = h.media_type
@@ -53,6 +74,7 @@ PLAY_HISTORY_HIDDEN_FILTER = f"""
     NOT EXISTS (
         SELECT 1 FROM excluded_plays
         WHERE excluded_plays.user_id = {DB_TABLE_PLAY_HISTORY}.userid
+            AND excluded_plays.media_type = {DB_TABLE_PLAY_HISTORY}.media_type
             AND excluded_plays.provider = {DB_TABLE_PLAY_HISTORY}.provider
             AND excluded_plays.item_id = {DB_TABLE_PLAY_HISTORY}.item_id
     )

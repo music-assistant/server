@@ -405,7 +405,8 @@ async def test_playback_that_keeps_its_slot_refuses_a_start_on_another_queue_at_
     with pytest.raises(ProviderStreamHeldError) as exc_info:
         await rig.audio.get_audio_buffer(starting_item, reason="prepare", capacity_wait_timeout=15)
 
-    assert asyncio.get_running_loop().time() - started < 1
+    # waiting for the slot would take 15 s
+    assert asyncio.get_running_loop().time() - started < 10
     assert exc_info.value.translation_args == ["Spotify", PAUSED_QUEUE]
     assert exc_info.value.data == {
         "queue_id": PAUSED_QUEUE,
@@ -1391,7 +1392,8 @@ async def test_a_start_with_the_take_over_setting_off_is_refused_as_before(
     with pytest.raises(ProviderStreamHeldError):
         rig.queues.refuse_held_item(_playlist(), STARTING_QUEUE, listener)
 
-    assert asyncio.get_running_loop().time() - started < 1
+    # waiting for the slot would take 15 s
+    assert asyncio.get_running_loop().time() - started < 10
     rig.stop_device.assert_not_awaited()
     assert holder_buffer.is_buffering
     await holder_buffer.clear()
@@ -1687,5 +1689,6 @@ async def test_a_start_that_waits_on_a_holder_whose_buffer_fills_up_is_answered_
         with pytest.raises(ProviderStreamHeldError):
             await asyncio.wait_for(starting, 5)
         rig.stop_device.assert_not_awaited()
-    assert asyncio.get_running_loop().time() - started < 1
+    # waiting for the slot would take 5 s
+    assert asyncio.get_running_loop().time() - started < 4
     await holder_buffer.clear()

@@ -136,7 +136,8 @@ class PlaybackQuirk(Enum):
     Server-side traits of how a player wants its audio delivered.
 
     Read by the streams controller and by providers that serve a stream themselves. The
-    troubleshooter offers them by their value, to try others until the server restarts.
+    troubleshooter offers the ones that apply to a player by their value, to try others until
+    the server restarts, see `PlayerProtocol.applicable_playback_quirks`.
     """
 
     FETCHES_FILES = "fetches_files"
@@ -182,6 +183,15 @@ class PlaybackQuirk(Enum):
     file with a length. Such a request for the first bytes of the stream is answered with
     those bytes of a stream of its own, which declares a size and ends there. Every other
     request is answered as for any player.
+    """
+
+    KEEPS_OLD_NEXT_TRACK = "keeps_old_next_track"
+    """
+    The player keeps the next track it was handed when it gets new media to play.
+
+    Set this for a DLNA renderer that goes on into that old track when the new media ends. The
+    track is then taken back before the new media starts, by handing over an empty one. That is
+    no part of the UPnP standard, and there are renderers that play nothing after it.
     """
 
 
@@ -460,6 +470,15 @@ class PlayerProtocol(ABC):
         }
 
     @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """
+        Return the quirks that make a difference for the player, which a user can try.
+
+        Override this for a player whose provider reads a quirk that no other provider does.
+        """
+        return set(PlaybackQuirk) - {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
     def can_seek_in_file(self) -> bool:
         """
         Return if the player can seek in the file it plays now, by itself.
@@ -563,6 +582,16 @@ class PlayerProtocol(ABC):
             (level for level in PlaybackQuality if level in codecs),
             PlaybackQuality.LOSSLESS_COMPRESSED,
         )
+
+    @property
+    def playback_quality_protocol_id(self) -> str:
+        """
+        Return the id of the protocol whose playback quality settings decide what this one is sent.
+
+        That is its own id, unless it is a bridge that sends its audio on in the playback
+        quality of the protocol it rides on.
+        """
+        return self.protocol_id
 
     @property
     def playable_formats(self) -> list[PlayableFormat]:

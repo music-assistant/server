@@ -2404,7 +2404,7 @@ async def test_a_provider_that_needs_https_is_refused_without_an_https_external_
 
     assert err.value.translation_key == "https_external_url_required"
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
@@ -2506,7 +2506,7 @@ async def test_no_redirect_sign_in_over_ingress(
         "translation_key": "authentication_failed",
     }
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_no_redirect_sign_in_over_ingress_http(
@@ -2520,7 +2520,7 @@ async def test_no_redirect_sign_in_over_ingress_http(
     assert response.status == 400
     assert response.text == "Sign-in with a redirect is not available over Ingress"
     oauth_provider.build_authorization_url.assert_not_awaited()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("external_url", [None, "https://ma.example.com"])
@@ -2631,7 +2631,7 @@ async def test_get_auth_url_refuses_an_invalid_sign_in_request(
     assert result["authorization_url"] is None
     assert error in str(result["error"])
     oauth_provider.build_authorization_url.assert_not_called()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_signs_in_the_user_of_an_app_sign_in(
@@ -2713,7 +2713,7 @@ async def test_exchange_refuses_an_invalid_sign_in(
     assert result["translation_key"] == translation_key
     assert "access_token" not in result
     oauth_provider.complete_authorization.assert_not_awaited()
-    assert pending.state not in auth_manager.pending_logins._pending
+    assert pending.state not in auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_refuses_an_unknown_state(auth_manager: AuthenticationManager) -> None:

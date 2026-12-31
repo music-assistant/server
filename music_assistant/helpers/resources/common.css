@@ -362,6 +362,7 @@ input[type="text"]:disabled {
     width: 100%;
     max-width: 480px;
     text-align: center;
+    overflow-wrap: anywhere;
 }
 
 .consent-card:focus {
@@ -390,7 +391,20 @@ input[type="text"]:disabled {
     border-radius: 10px;
     color: var(--fg);
     font-weight: 600;
-    overflow-wrap: anywhere;
+}
+
+/* what surrounds the host in an address that is shown in full */
+.consent-card .consent-address span {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
+/* accents that are stacked on a letter stay within the name */
+.consent-card .consent-name {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    vertical-align: bottom;
 }
 
 .consent-card .btn {

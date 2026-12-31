@@ -72,13 +72,13 @@ from .helpers import (
     RemoteControls,
     SetKind,
     SetMembership,
-    convert_airplay_volume,
     get_model_info,
     get_protocol_id,
     is_airplay_record_of,
     is_apple_device,
     is_apple_tv,
     parse_set_membership,
+    stored_volume_to_level,
     supported_remote_commands,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
@@ -461,9 +461,10 @@ class AirPlayProvider(PlayerProvider):
             return
         # handle removed player
         if state_change == ServiceStateChange.Removed:
-            if _player := self.get_protocol(protocol_id):
+            if _player := self.get_player(protocol_id):
                 # the player has become unavailable
                 self.logger.debug("Player offline: %s", _player.display_name)
+                await self._hand_over_group(_player)
                 # Remove the Sendspin bridge first
                 await self._bridge_manager.remove_bridge(protocol_id)
                 await self.mass.players.unregister(protocol_id)
@@ -583,6 +584,37 @@ class AirPlayProvider(PlayerProvider):
         else:
             logging.getLogger("pyatv").setLevel(max(self.logger.level + 10, logging.INFO))
 
+    async def _hand_over_group(self, protocol: AirPlayPlayer) -> None:
+        """
+        Let another member lead what a group player plays, when this player led it.
+
+        :param protocol: The protocol of the player, whose device left the network.
+        """
+        players = self.mass.players
+        player = protocol.player
+        if player is None or player.synced_to or not (group_id := player.active_group):
+            return
+        output = player.resolve_output_protocol()
+        # it can play over another protocol of its device, or over a bridge on this one
+        if output is None or protocol.protocol_id not in (
+            output.protocol_id,
+            output.underlying_protocol_id,
+        ):
+            return
+        # never waits: a command that holds one can itself wait for a speaker to show up
+        async with (
+            players.get_player_lock_if_free(group_id) as group_free,
+            players.get_player_lock_if_free(player.player_id) as player_free,
+        ):
+            if not (group_free and player_free):
+                return
+            try:
+                await players.handle_session_leader_loss(player, output)
+            except Exception as err:  # noqa: BLE001 - the device is gone, whatever its group does
+                self.logger.warning(
+                    "Could not hand over the group led by %s: %s", protocol.display_name, err
+                )
+
     async def _setup_player(  # noqa: PLR0915
         self, protocol_id: str, display_name: str, discovery_info: AsyncServiceInfo
     ) -> None:
@@ -677,8 +709,11 @@ class AirPlayProvider(PlayerProvider):
             return
 
         # Get stored volume from playerconfig
-        volume = int(
-            self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME, FALLBACK_VOLUME)
+        stored_volume = self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME)
+        volume = (
+            FALLBACK_VOLUME
+            if stored_volume is None
+            else stored_volume_to_level(manufacturer, cast("float", stored_volume))
         )
 
         # Final check before registration to handle race conditions
@@ -1186,12 +1221,12 @@ class AirPlayProvider(PlayerProvider):
     ) -> AsyncServiceInfo | None:
         """Find a cached mDNS service of the given type that the predicate accepts."""
         service_type_lower = service_type.lower()
-        for mdns_name in set(self.mass.discovery.aiozc.zeroconf.cache.cache):
+        for mdns_name in set(self.mass.discovery.player_aiozc.zeroconf.cache.cache):
             if service_type_lower not in mdns_name or mdns_name == service_type_lower:
                 continue
             discovery_info = AsyncServiceInfo(service_type, mdns_name)
             if not await discovery_info.async_request(
-                self.mass.discovery.aiozc.zeroconf,
+                self.mass.discovery.player_aiozc.zeroconf,
                 3000,
             ):
                 continue
@@ -1433,7 +1468,7 @@ class AirPlayProvider(PlayerProvider):
                 # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
                 player.update_volume_from_device(
-                    convert_airplay_volume(airplay_volume), airplay_volume
+                    player.level_from_airplay_volume(airplay_volume), airplay_volume
                 )
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)

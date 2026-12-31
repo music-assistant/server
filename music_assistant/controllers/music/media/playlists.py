@@ -54,7 +54,11 @@ from music_assistant.constants import (
     PLAYLIST_MEDIA_TYPES,
     PlaylistPlayableItem,
 )
-from music_assistant.controllers.music.constants import CACHE_CATEGORY_SEARCH_RESULTS
+from music_assistant.controllers.music.constants import (
+    CACHE_CATEGORY_SEARCH_RESULTS,
+    LISTING_CACHE_EXPIRATION,
+    PLUGIN_PLAYLIST_CACHE_EXPIRATION,
+)
 from music_assistant.controllers.music.favorites import with_user_favorites
 from music_assistant.controllers.music.listing import apply_listing, resolve_listing_sort
 from music_assistant.controllers.music.listing_cache import (
@@ -299,8 +303,8 @@ class PlaylistController(MediaControllerBase[Playlist]):
         Return the items of a playlist, searched, sorted and paged.
 
         The whole playlist is fetched from its provider once and served from the cache for a
-        while. A dynamic playlist, and a playlist Music Assistant composes itself, is fetched
-        anew on every request.
+        while, one of a plugin only briefly. A dynamic playlist, and a playlist of the builtin
+        provider, is fetched anew on every request.
 
         :param item_id: The playlist id on the provider, or its library id.
         :param provider_instance_id_or_domain: The provider the id belongs to, or "library".
@@ -332,13 +336,9 @@ class PlaylistController(MediaControllerBase[Playlist]):
             return []
         # playback/refill requests for dynamic playlists need a fresh sample
         force_refresh = force_refresh or allow_dynamic_tracks
-        # Music Assistant composes the playlists of its builtin provider and of plugins (smart
-        # playlists) for the user asking, and a dynamic playlist hands out a fresh sample
-        if (
-            not isinstance(provider, MusicProvider)
-            or provider.domain == "builtin"
-            or (library_item is not None and library_item.is_dynamic)
-        ):
+        # Music Assistant composes the playlists of its builtin provider for the user asking,
+        # and a dynamic playlist hands out a fresh sample
+        if provider.domain == "builtin" or (library_item is not None and library_item.is_dynamic):
             listing = await self._list_provider_playlist(
                 item_id, provider.instance_id, force_refresh, strict_provider_instance
             )
@@ -360,6 +360,12 @@ class PlaylistController(MediaControllerBase[Playlist]):
                         library_item,
                     ),
                     item_type=PlaylistPlayableItem,
+                    user_id=self._composed_for(provider),
+                    expiration=(
+                        LISTING_CACHE_EXPIRATION
+                        if isinstance(provider, MusicProvider)
+                        else PLUGIN_PLAYLIST_CACHE_EXPIRATION
+                    ),
                 )
         if favorite is not None:
             items = [item for item in items if item.favorite is favorite]
@@ -1919,6 +1925,18 @@ class PlaylistController(MediaControllerBase[Playlist]):
         )
         return provider if isinstance(provider, MediaCatalogMixin) else None
 
+    @staticmethod
+    def _composed_for(provider: MediaCatalogMixin) -> str | None:
+        """
+        Return the id of the calling user when each user has their own listing of a playlist.
+
+        :param provider: The provider that lists the playlist.
+        """
+        # a plugin (smart playlists) composes its playlists for the user asking
+        if isinstance(provider, MusicProvider) or (user := get_current_user()) is None:
+            return None
+        return user.user_id
+
     async def _iter_provider_playlist(
         self,
         item_id: str,
@@ -2428,6 +2446,7 @@ class PlaylistController(MediaControllerBase[Playlist]):
             ListingType.PLAYLIST_TRACKS,
             create_uri(MediaType.PLAYLIST, provider.instance_id, item_id),
             item_type=PlaylistPlayableItem,
+            user_id=self._composed_for(provider),
         )
 
     @classmethod

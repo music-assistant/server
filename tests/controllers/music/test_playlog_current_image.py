@@ -199,3 +199,17 @@ async def test_in_progress_items_show_current_image(
     result = await mass.music.in_progress_items(limit=10)
 
     assert [item.image.path for item in result if item.image] == [CURRENT_PATH]
+
+
+async def test_playlog_name_and_image_are_the_played_ones(mass: MusicAssistant) -> None:
+    """The name and image of a play are returned as stored, only for exactly that item."""
+    await _add_playlog(mass, MediaType.PLAYLIST, "pl-1", STALE_PATH, provider=PROVIDER)
+    get_name_and_image = mass.music.get_playlog_name_and_image
+
+    assert await get_name_and_image("pl-1", PROVIDER, MediaType.PLAYLIST) == (
+        "Item pl-1",
+        _thumb(STALE_PATH),
+    )
+    assert await get_name_and_image("pl-2", PROVIDER, MediaType.PLAYLIST) is None
+    assert await get_name_and_image("pl-1", "opensubsonic--b", MediaType.PLAYLIST) is None
+    assert await get_name_and_image("pl-1", PROVIDER, MediaType.ALBUM) is None

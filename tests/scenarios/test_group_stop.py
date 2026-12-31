@@ -12,7 +12,15 @@ from music_assistant_models.enums import PlaybackState, PlayerType
 from music_assistant.controllers.streams.audio import StreamsAudio
 
 from .harness import TEST_TRACK_URI, FakeProtocol, Scenario
-from .test_grouping import _group, _load_music, _player_id, _speakers, _state, _stop
+from .test_grouping import (
+    _group,
+    _load_music,
+    _player_id,
+    _report_releases_late,
+    _speakers,
+    _state,
+    _stop,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -194,6 +202,38 @@ async def test_a_group_that_is_stopped_after_its_music_ended_frees_its_members(
     for member_id in member_ids:
         assert _state(scenario, member_id).active_group is None
         assert _state(scenario, member_id).synced_to is None
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
+async def test_a_stopped_sync_group_frees_its_members_when_its_leader_reports_late(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch, dynamic: bool
+) -> None:
+    """
+    The members are free once Kitchen reported, one by one, that it let go of them.
+
+    Kitchen reports that it stopped before that, while the group still waits for them.
+
+    :param dynamic: Whether the members of the group can change.
+    """
+    _, speakers = await _speakers(scenario, "Kitchen", "Office", "Den")
+    kitchen = speakers[0]
+    player_ids = [_player_id(scenario, speaker) for speaker in speakers]
+    group_id = await _group(scenario, "sync_group", *player_ids, dynamic=dynamic)
+    await scenario.play(group_id)
+    await scenario.idle()
+    _report_releases_late(scenario, monkeypatch, kitchen, interval=0.1)
+
+    async def _report_stop_late() -> None:
+        scenario.mass.loop.call_later(
+            0.05, lambda: scenario.mass.create_task(FakeProtocol.stop(kitchen))
+        )
+
+    monkeypatch.setattr(kitchen, "stop", _report_stop_late)
+
+    await _run(scenario, scenario.mass.players.cmd_stop(group_id))
+
+    assert [_state(scenario, x).active_group for x in player_ids] == [None] * 3
+    await scenario.idle()
 
 
 async def test_a_member_of_a_fixed_group_whose_music_ended_plays_its_own_music_at_once(

@@ -85,6 +85,15 @@ def test_jwt_is_hidden_anywhere() -> None:
     assert redact_secrets(data) == {"result": "<redacted>", "items": ["Bearer <redacted>"]}
 
 
+def test_embedded_image_is_hidden() -> None:
+    """An image embedded in a message is hidden, a picture URL stays readable."""
+    message = '{"avatar_url": "data:image/jpeg;base64,/9j/4AAQ", "icon": "https://a.b/c.png"}'
+    assert json_loads(redact_json_secrets(message)) == {
+        "avatar_url": "<redacted>",
+        "icon": "https://a.b/c.png",
+    }
+
+
 def test_json_message_is_redacted() -> None:
     """A JSON message comes back as JSON with its secrets hidden."""
     message = json_dumps(

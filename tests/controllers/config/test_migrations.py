@@ -22,6 +22,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_PLAYER_SPLIT_SESSION_ONLY,
     CONF_PLAYER_SPLIT_TREE,
     CONF_SMART_FADES_BELOW_RECOMMENDED_MIGRATED,
@@ -46,6 +47,8 @@ from music_assistant.controllers.config.migrations import (
     _migrate_drop_http_profile,
     _migrate_drop_smart_shuffle_optimize_smart_fades,
     _migrate_drop_ugp_output_format,
+    _migrate_drop_upnp_network_scan,
+    _migrate_drop_vban_bind_ip,
     _migrate_dsp_default_limiter,
     _migrate_dsp_gains,
     _migrate_dynamic_volume_normalization_to_automatic,
@@ -56,6 +59,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_local_files_file_names,
     _migrate_local_files_folder_names,
     _migrate_milkdrop_drop_color_tint,
+    _migrate_missing_metadata_scan_hourly,
     _migrate_nicovideo_drop_mail_login,
     _migrate_output_codec_to_playback_quality,
     _migrate_player_icons,
@@ -69,6 +73,7 @@ from music_assistant.controllers.config.migrations import (
     _migrate_sonos_zones,
     _migrate_stereo_pair_player_type,
     _migrate_unrenamed_player_names,
+    _migrate_zeroconf_interfaces_to_player_network,
     migrate,
     migrate_ai_default_engines,
     migrate_connected_player_plugins,
@@ -1357,7 +1362,6 @@ def test_migrate_receiver_and_connect_setup_values() -> None:
             "vban_receiver--1": {
                 "domain": "vban_receiver",
                 "values": {
-                    "bind_ip": "192.0.2.2",
                     "bind_port": 6981,
                     "sender_host": "192.0.2.10",
                     "vban_stream_name": "Studio",
@@ -1397,7 +1401,6 @@ def test_migrate_receiver_and_connect_setup_values() -> None:
     }
     assert providers["vban_receiver--1"]["values"] == {"vban_queue_size": 100}
     assert providers["vban_receiver--1"]["setup_data"] == {
-        "bind_ip": ENCRYPT_SUFFIX + "192.0.2.2",
         "bind_port": 6981,
         "sender_host": ENCRYPT_SUFFIX + "192.0.2.10",
         "vban_stream_name": ENCRYPT_SUFFIX + "Studio",
@@ -2045,6 +2048,134 @@ def test_migrate_apple_music_sync_schedule_survives_malformed_state() -> None:
     }
     assert _migrate_apple_music_sync_schedule(data) is True
     assert data["core"] == {"tasks": "broken"}
+
+
+def _missing_metadata_scan_data(state: Any) -> dict[str, Any]:
+    """Return settings holding the given stored state of the missing metadata scan."""
+    return {
+        "core": {
+            "tasks": {"scheduled_task_states": {"metadata_missing_artist_metadata_scan_v2": state}}
+        }
+    }
+
+
+def _daily_scan_state(*, enabled: bool = True, every: Any = 1) -> dict[str, Any]:
+    """Return the stored state of a missing metadata scan on a daily schedule."""
+    return {
+        "status": "success",
+        "last_run": "2026-12-29T03:12:00+00:00",
+        "failure_count": 1,
+        "report": "Processed 25 item(s)",
+        "schedule": {"type": "daily", "enabled": enabled, "every": every, "hour": 3, "minute": 12},
+        "schedule_enabled": enabled,
+    }
+
+
+def test_migrate_missing_metadata_scan_hourly_moves_daily_schedule() -> None:
+    """A daily missing metadata scan moves to hourly and keeps the rest of its state."""
+    data = _missing_metadata_scan_data(_daily_scan_state())
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {
+        "status": "success",
+        "last_run": "2026-12-29T03:12:00+00:00",
+        "failure_count": 1,
+        "report": "Processed 25 item(s)",
+        "schedule": {"type": "hourly", "enabled": True, "every": 1},
+        "schedule_enabled": True,
+    }
+    assert data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] is True
+
+
+def test_migrate_missing_metadata_scan_hourly_keeps_a_paused_scan_paused() -> None:
+    """A paused missing metadata scan moves to hourly and stays paused."""
+    data = _missing_metadata_scan_data(_daily_scan_state(enabled=False))
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state["schedule"] == {"type": "hourly", "enabled": False, "every": 1}
+    assert state["schedule_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {"type": "weekly", "enabled": True, "days_of_week": [0], "hour": 3, "minute": 0},
+        {"type": "hourly", "enabled": True, "every": 2},
+        {"type": "daily", "enabled": True, "every": 2, "hour": 3, "minute": 0},
+    ],
+)
+def test_migrate_missing_metadata_scan_hourly_leaves_other_schedules(
+    schedule: dict[str, Any],
+) -> None:
+    """A weekly, hourly or less than daily schedule is the user's choice and stays."""
+    data = _missing_metadata_scan_data({"schedule": deepcopy(schedule)})
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {"schedule": schedule}
+    assert data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] is True
+
+
+def test_migrate_missing_metadata_scan_hourly_fills_in_a_half_written_daily_schedule() -> None:
+    """A daily schedule without a valid interval counts as the former every-day default."""
+    data = _missing_metadata_scan_data({"schedule": {"type": "daily", "every": "1"}})
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    state = data["core"]["tasks"]["scheduled_task_states"][
+        "metadata_missing_artist_metadata_scan_v2"
+    ]
+    assert state == {"schedule": {"type": "hourly", "every": 1}}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"tasks": "broken"}},
+        {"core": {"tasks": {"scheduled_task_states": ["broken"]}}},
+        _missing_metadata_scan_data("broken"),
+        _missing_metadata_scan_data({"schedule": "broken"}),
+        _missing_metadata_scan_data({"schedule": {"type": 3}}),
+        {"core": {"tasks": {"scheduled_task_states": {"other_task": _daily_scan_state()}}}},
+    ],
+)
+def test_migrate_missing_metadata_scan_hourly_survives_missing_and_malformed_state(
+    data: dict[str, Any],
+) -> None:
+    """Missing or malformed task state is left as is without raising, and the step is done."""
+    original = deepcopy(data)
+
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+
+    assert data == {**original, CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: True}
+
+
+def test_migrate_missing_metadata_scan_hourly_runs_once() -> None:
+    """A daily schedule the user picks after the move is kept."""
+    data = _missing_metadata_scan_data(_daily_scan_state())
+    assert _migrate_missing_metadata_scan_hourly(data) is True
+    migrated = deepcopy(data)
+
+    assert _migrate_missing_metadata_scan_hourly(data) is False
+    assert data == migrated
+
+    states = data["core"]["tasks"]["scheduled_task_states"]
+    states["metadata_missing_artist_metadata_scan_v2"] = _daily_scan_state()
+    assert _migrate_missing_metadata_scan_hourly(data) is False
+    assert states["metadata_missing_artist_metadata_scan_v2"] == _daily_scan_state()
 
 
 async def test_migrate_emby_album_artists_heal_marks_each_emby_instance() -> None:
@@ -3833,6 +3964,160 @@ def test_migrate_self_registration_leaves_other_data_alone(data: dict[str, Any])
     before = deepcopy(data)
 
     assert _migrate_self_registration_to_hass_auth(data) is False
+
+    assert data == before
+
+
+async def test_migrate_drops_the_upnp_network_scan() -> None:
+    """The removed UPnP network scan is dropped from the discovery config, nothing else."""
+    values: dict[str, Any] = {"upnp_network_scan": True, "log_level": "DEBUG"}
+    data: dict[str, Any] = {"core": {"discovery": {"values": values}}}
+
+    assert await migrate(data) is True
+
+    assert values == {"log_level": "DEBUG"}
+    assert _migrate_drop_upnp_network_scan(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"discovery": "broken"}},
+        {"core": {"discovery": {"values": None}}},
+        {"core": {"discovery": {"values": ["upnp_network_scan"]}}},
+        {"core": {"discovery": {"values": {"log_level": "DEBUG"}}}},
+    ],
+)
+def test_migrate_drop_upnp_network_scan_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed discovery config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_drop_upnp_network_scan(data) is False
+
+    assert data == before
+
+
+@pytest.mark.parametrize("section", ["values", "setup_data"])
+async def test_migrate_drops_the_vban_bind_address(section: str) -> None:
+    """
+    The removed bind address is dropped from the VBAN receivers, not from another provider.
+
+    :param section: Where the receiver keeps what its setup collected.
+    """
+    stored: dict[str, Any] = {"bind_ip": "192.0.2.2", "bind_port": 6981}
+    other: dict[str, Any] = {"domain": "other", section: {"bind_ip": "192.0.2.2"}}
+    data: dict[str, Any] = {
+        "providers": {
+            "vban_receiver--1": {"domain": "vban_receiver", section: stored},
+            "other--1": deepcopy(other),
+        }
+    }
+
+    assert await migrate(data) is True
+
+    assert stored == {"bind_port": 6981}
+    assert data["providers"]["other--1"] == other
+    assert _migrate_drop_vban_bind_ip(data) is False
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"providers": "broken"},
+        {"providers": {"vban_receiver--1": "broken"}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver"}}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "setup_data": "broken"}}},
+        {"providers": {"vban_receiver--1": {"domain": "vban_receiver", "values": {"a": 1}}}},
+    ],
+)
+def test_migrate_drop_vban_bind_ip_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed provider config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_drop_vban_bind_ip(data) is False
+
+    assert data == before
+
+
+@pytest.mark.parametrize(
+    ("interfaces", "bind_ip", "expected"),
+    [
+        ("all", None, {"bind_ip": "all"}),
+        ("all", "0.0.0.0", {"bind_ip": "all"}),
+        # a picked network says where the players are
+        ("all", "192.168.1.10", {"bind_ip": "192.168.1.10"}),
+        ("default", None, {}),
+    ],
+)
+async def test_migrate_moves_the_mdns_interfaces_to_the_player_network(
+    interfaces: str, bind_ip: str | None, expected: dict[str, Any]
+) -> None:
+    """
+    The mDNS interface setting goes, and only its choice for all of them is kept.
+
+    :param interfaces: The stored value of the mDNS interface setting.
+    :param bind_ip: The stored address of the stream server, None when there is none.
+    :param expected: The settings of the stream server afterwards.
+    """
+    streams_values = {} if bind_ip is None else {"bind_ip": bind_ip}
+    data: dict[str, Any] = {
+        "core": {
+            "discovery": {"values": {"zeroconf_interfaces": interfaces, "log_level": "DEBUG"}},
+            "streams": {"domain": "streams", "values": streams_values},
+        }
+    }
+
+    assert await migrate(data) is True
+
+    assert data["core"]["discovery"]["values"] == {"log_level": "DEBUG"}
+    assert data["core"]["streams"]["values"] == expected
+    assert _migrate_zeroconf_interfaces_to_player_network(data) is False
+
+
+@pytest.mark.parametrize("core", [{}, {"streams": "broken"}, {"streams": {"domain": "streams"}}])
+def test_migrate_mdns_interfaces_without_stored_stream_settings(core: dict[str, Any]) -> None:
+    """
+    The choice for all interfaces is kept when the stream server has no readable settings.
+
+    :param core: The stored core settings, besides those of the discovery.
+    """
+    core["discovery"] = {"values": {"zeroconf_interfaces": "all"}}
+
+    assert _migrate_zeroconf_interfaces_to_player_network({"core": core}) is True
+
+    assert core["streams"] == {"domain": "streams", "values": {"bind_ip": "all"}}
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"core": "broken"},
+        {"core": {"discovery": "broken"}},
+        {"core": {"discovery": {"values": None}}},
+        {"core": {"discovery": {"values": {"log_level": "DEBUG"}}}},
+    ],
+)
+def test_migrate_mdns_interfaces_leaves_other_data_alone(data: dict[str, Any]) -> None:
+    """
+    A missing or malformed discovery config, or one without the setting, is left as it is.
+
+    :param data: The stored settings.
+    """
+    before = deepcopy(data)
+
+    assert _migrate_zeroconf_interfaces_to_player_network(data) is False
 
     assert data == before
 

@@ -72,7 +72,7 @@ PLAYLIST_MEDIA_TYPES: Final[tuple[MediaType, ...]] = (
 # a new enum value or error code, a change in what an existing field holds, or a command that
 # only the bundled frontend uses: the frontend ships in lockstep with the server and never
 # gates on this.
-API_SCHEMA_VERSION: Final[int] = 147
+API_SCHEMA_VERSION: Final[int] = 149
 
 # MIN_SCHEMA_VERSION is the minimum API schema version that the current server
 # version can work with. Only bump when there are breaking changes to existing
@@ -151,6 +151,7 @@ CONF_PLAYER_SPLIT_TREE: Final[str] = "player_split_tree"
 CONF_TIMELINE_RATE_PPB: Final[str] = "timeline_rate_ppb"
 CONF_DSP_GAINS_MIGRATED: Final[str] = "dsp_gains_migrated"
 CONF_DSP_LIMITER_MIGRATED: Final[str] = "dsp_limiter_migrated"
+CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED: Final[str] = "missing_metadata_scan_hourly_migrated"
 CONF_STORAGE_FOLDERS: Final[str] = "storage_folders"
 # the registered folders that were a mountpoint when they were registered
 CONF_STORAGE_FOLDER_MOUNTS: Final[str] = "storage_folder_mounts"
@@ -299,7 +300,6 @@ CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"
 CONF_VERIFY_SSL: Final[str] = "verify_ssl"
 CONF_SSL_FINGERPRINT: Final[str] = "ssl_fingerprint"
-CONF_ZEROCONF_INTERFACES: Final[str] = "zeroconf_interfaces"
 CONF_ENABLED: Final[str] = "enabled"
 CONF_PROTOCOL_KEY_SPLITTER: Final[str] = "||protocol||"
 CONF_PROTOCOL_CATEGORY_PREFIX: Final[str] = "protocol"
@@ -319,6 +319,8 @@ CONF_VALUE_DISABLED: Final[str] = "disabled"
 # set (e.g. streams publish_ip / webserver base_url resolve to the server's primary IP at
 # startup), keeping the config entry defaults static/deterministic.
 CONF_VALUE_AUTO: Final[str] = "auto"
+# bind_ip of the streams controller: every network, those of containers, VMs and VPNs included
+CONF_VALUE_ALL_NETWORKS: Final[str] = "all"
 
 
 def _default_background_scan_concurrency() -> int:
@@ -870,17 +872,6 @@ CONF_ENTRY_LIBRARY_SYNC_ARTISTS = ConfigEntry(
 )
 
 
-CONF_ENTRY_ZEROCONF_INTERFACES = ConfigEntry(
-    key=CONF_ZEROCONF_INTERFACES,
-    type=ConfigEntryType.STRING,
-    options=[
-        ConfigValueOption("default"),
-        ConfigValueOption("all"),
-    ],
-    default_value="default",
-    advanced=True,
-    requires_reload=False,
-)
 CONF_ENTRY_LIBRARY_SYNC_ALBUMS = ConfigEntry(
     key="library_sync_albums",
     type=ConfigEntryType.BOOLEAN,

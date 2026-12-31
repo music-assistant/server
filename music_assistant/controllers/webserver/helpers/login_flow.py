@@ -18,7 +18,7 @@ from music_assistant.helpers.redirect_validation import NATIVE_APP_SCHEME
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from music_assistant_models.auth import AuthProviderType
 
@@ -69,6 +69,7 @@ class PendingLogin:
     return_url: str | None = None
     client_code_challenge: str | None = None  # S256 only
     from_sign_in_page: bool = False  # started on the sign-in page of the server (/login)
+    passkey_challenge_id: str | None = None  # the challenge that the code of the app answers
 
     @property
     def uses_one_time_code(self) -> bool:
@@ -149,12 +150,79 @@ class LoginFlowError(MusicAssistantError):
         super().__init__(message or translation_key, translation_key=translation_key)
 
 
+class Expiring(Protocol):
+    """Something that is of use until a moment on the monotonic clock."""
+
+    expires_at: float
+
+
+class ExpiringStore[EntryT: Expiring]:
+    """In-memory store of a limited number of entries that expire."""
+
+    def __init__(self, max_entries: int, full_message: str) -> None:
+        """
+        Initialize an empty store.
+
+        :param max_entries: How many entries it holds at most.
+        :param full_message: The message of the error for an entry it has no room for.
+        """
+        self._entries: dict[str, EntryT] = {}
+        self._max_entries = max_entries
+        self._full_message = full_message
+
+    def add(self, key: str, entry: EntryT) -> None:
+        """
+        Store an entry.
+
+        :param key: The key of the entry.
+        :param entry: The entry.
+        :raises RateLimited: If the store is full.
+        """
+        now = time.monotonic()
+        # anyone can start a sign-in without logging in, so abandoned ones expire and new
+        # ones are refused while the limit is reached, keeping the pending ones valid
+        self.remove_where(lambda stored: stored.expires_at <= now)
+        if len(self._entries) >= self._max_entries:
+            raise RateLimited(self._full_message)
+        self._entries[key] = entry
+
+    def get(self, key: str) -> EntryT | None:
+        """
+        Return an entry and keep it, None when it is unknown or expired.
+
+        :param key: The key of the entry.
+        """
+        entry = self._entries.get(key)
+        return entry if entry and entry.expires_at > time.monotonic() else None
+
+    def pop(self, key: str) -> EntryT | None:
+        """
+        Remove an entry and return it, None when it is unknown or expired.
+
+        :param key: The key of the entry.
+        """
+        entry = self.get(key)
+        self._entries.pop(key, None)
+        return entry
+
+    def remove_where(self, matches: Callable[[EntryT], bool]) -> None:
+        """
+        Remove the entries that match.
+
+        :param matches: Returns whether an entry has to go.
+        """
+        for key in [key for key, entry in self._entries.items() if matches(entry)]:
+            del self._entries[key]
+
+
 class PendingLoginStore:
     """In-memory store of the pending sign-ins, each usable once."""
 
     def __init__(self) -> None:
         """Initialize an empty store."""
-        self._pending: dict[str, PendingLogin] = {}
+        self._pending: ExpiringStore[PendingLogin] = ExpiringStore(
+            MAX_PENDING_LOGINS, "Too many sign-ins are pending"
+        )
 
     def start(  # noqa: PLR0913
         self,
@@ -187,13 +255,6 @@ class PendingLoginStore:
         :param from_sign_in_page: Whether it is started on the sign-in page of the server.
         :raises RateLimited: If too many sign-ins are pending.
         """
-        now = time.monotonic()
-        # anyone can start a sign-in without logging in, so abandoned ones expire and new
-        # ones are refused while the limit is reached, keeping the pending ones valid
-        for expired in [key for key, entry in self._pending.items() if entry.expires_at <= now]:
-            del self._pending[expired]
-        if len(self._pending) >= MAX_PENDING_LOGINS:
-            raise RateLimited("Too many sign-ins are pending")
         prefix = "n" if return_url and return_url.startswith(NATIVE_APP_SCHEME) else "w"
         pending = PendingLogin(
             state=f"{prefix}.{secrets.token_urlsafe(32)}",
@@ -201,7 +262,7 @@ class PendingLoginStore:
             transport=transport,
             redirect_uri=redirect_uri,
             redirect_target=redirect_target,
-            expires_at=now + PENDING_LOGIN_TTL,
+            expires_at=time.monotonic() + PENDING_LOGIN_TTL,
             idp_code_verifier=idp_code_verifier,
             purpose=purpose,
             link_user_id=link_user_id,
@@ -210,7 +271,7 @@ class PendingLoginStore:
             client_code_challenge=client_code_challenge,
             from_sign_in_page=from_sign_in_page,
         )
-        self._pending[pending.state] = pending
+        self._pending.add(pending.state, pending)
         return pending
 
     def get(self, state: str) -> PendingLogin | None:
@@ -219,10 +280,7 @@ class PendingLoginStore:
 
         :param state: The state of the sign-in.
         """
-        pending = self._pending.get(state)
-        if pending is None or pending.expires_at <= time.monotonic():
-            return None
-        return pending
+        return self._pending.get(state)
 
     def pop(self, state: str) -> PendingLogin | None:
         """
@@ -230,10 +288,7 @@ class PendingLoginStore:
 
         :param state: The state of the sign-in.
         """
-        pending = self._pending.pop(state, None)
-        if pending is None or pending.expires_at <= time.monotonic():
-            return None
-        return pending
+        return self._pending.pop(state)
 
     def drop_provider(self, provider_id: str) -> None:
         """
@@ -241,9 +296,7 @@ class PendingLoginStore:
 
         :param provider_id: The id of the login provider.
         """
-        states = [key for key, entry in self._pending.items() if entry.provider_id == provider_id]
-        for state in states:
-            del self._pending[state]
+        self._pending.remove_where(lambda pending: pending.provider_id == provider_id)
 
 
 class AuthorizationCodeStore:
@@ -251,7 +304,9 @@ class AuthorizationCodeStore:
 
     def __init__(self) -> None:
         """Initialize an empty store."""
-        self._codes: dict[str, AuthorizationCode] = {}
+        self._codes: ExpiringStore[AuthorizationCode] = ExpiringStore(
+            MAX_AUTHORIZATION_CODES, "Too many sign-ins are waiting to be completed"
+        )
 
     def issue(self, pending: PendingLogin, signed_in: ExternalIdentity | str) -> str:
         """
@@ -262,15 +317,13 @@ class AuthorizationCodeStore:
             user when that is known already.
         :raises RateLimited: If too many codes are open.
         """
-        now = time.monotonic()
-        for expired in [key for key, entry in self._codes.items() if entry.expires_at <= now]:
-            del self._codes[expired]
-        if len(self._codes) >= MAX_AUTHORIZATION_CODES:
-            raise RateLimited("Too many sign-ins are waiting to be completed")
         code = secrets.token_urlsafe(32)
-        self._codes[_hash_code(code)] = AuthorizationCode(
-            pending=pending, signed_in=signed_in, expires_at=now + AUTHORIZATION_CODE_TTL
+        entry = AuthorizationCode(
+            pending=pending,
+            signed_in=signed_in,
+            expires_at=time.monotonic() + AUTHORIZATION_CODE_TTL,
         )
+        self._codes.add(hash_code(code), entry)
         return code
 
     def redeem(self, code: str, state: str, code_verifier: str) -> AuthorizationCode | None:
@@ -285,8 +338,8 @@ class AuthorizationCodeStore:
         :return: The sign-in of the code, or None when the code is unknown, expired or does
             not match the state or verifier.
         """
-        entry = self._codes.pop(_hash_code(code), None)
-        if entry is None or entry.expires_at <= time.monotonic():
+        entry = self._codes.pop(hash_code(code))
+        if entry is None:
             return None
         if not hmac.compare_digest(entry.pending.state.encode(), state.encode()):
             return None
@@ -301,11 +354,21 @@ class AuthorizationCodeStore:
 
         :param provider_id: The id of the login provider.
         """
-        codes = [
-            key for key, entry in self._codes.items() if entry.pending.provider_id == provider_id
-        ]
-        for code in codes:
-            del self._codes[code]
+        self._codes.remove_where(lambda entry: entry.pending.provider_id == provider_id)
+
+
+def is_valid_code_challenge(code_challenge: Any, code_challenge_method: Any) -> bool:
+    """
+    Return whether a client sent a PKCE code challenge that a sign-in can be started with.
+
+    :param code_challenge: The code challenge as the client sent it.
+    :param code_challenge_method: The method of the code challenge, only "S256" is supported.
+    """
+    return (
+        code_challenge_method == "S256"
+        and isinstance(code_challenge, str)
+        and PKCE_CHALLENGE_RE.fullmatch(code_challenge) is not None
+    )
 
 
 def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
@@ -320,7 +383,7 @@ def verify_pkce(code_verifier: str, code_challenge: str) -> bool:
     return hmac.compare_digest(pkce_challenge(code_verifier), code_challenge)
 
 
-def _hash_code(code: str) -> str:
+def hash_code(code: str) -> str:
     """
     Return the key a one-time code is stored under, so the store never holds a usable code.
 

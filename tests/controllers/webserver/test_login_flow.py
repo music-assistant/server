@@ -26,6 +26,7 @@ from music_assistant.controllers.webserver.helpers.login_flow import (
     ExternalIdentity,
     PendingLogin,
     PendingLoginStore,
+    is_valid_code_challenge,
     verify_pkce,
 )
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
@@ -58,6 +59,33 @@ def test_verify_pkce_refuses_a_verifier_outside_rfc_7636(verifier: str) -> None:
     :param verifier: The code verifier presented.
     """
     assert not verify_pkce(verifier, pkce_challenge(verifier))
+
+
+@pytest.mark.parametrize(
+    ("code_challenge", "method", "expected"),
+    [
+        (RFC_7636_CHALLENGE, "S256", True),
+        (RFC_7636_CHALLENGE, "plain", False),
+        (RFC_7636_CHALLENGE, None, False),
+        (RFC_7636_CHALLENGE[:-1], "S256", False),
+        (f"{RFC_7636_CHALLENGE}\n", "S256", False),
+        ("", "S256", False),
+        (None, "S256", False),
+        ([RFC_7636_CHALLENGE], "S256", False),
+    ],
+    ids=["valid", "plain", "no_method", "short", "newline", "empty", "missing", "list"],
+)
+def test_only_an_s256_code_challenge_is_valid(
+    code_challenge: Any, method: Any, expected: bool
+) -> None:
+    """
+    A code challenge is valid when it is the hash of a verifier and names its method.
+
+    :param code_challenge: The code challenge the client sent.
+    :param method: The method the client sent.
+    :param expected: Whether a sign-in can start with it.
+    """
+    assert is_valid_code_challenge(code_challenge, method) is expected
 
 
 @pytest.mark.parametrize(
@@ -104,7 +132,7 @@ def test_an_expired_sign_in_is_not_returned() -> None:
 
     with _monotonic_after(PENDING_LOGIN_TTL):
         assert store.pop(pending.state) is None
-    assert pending.state not in store._pending
+    assert pending.state not in store._pending._entries
 
 
 def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
@@ -120,7 +148,7 @@ def test_starts_beyond_the_limit_are_refused_until_some_expire() -> None:
             "homeassistant", AuthTransport.DIRECT, "http://ma.local/cb", "verifier"
         )
 
-    assert list(store._pending) == [pending.state]
+    assert list(store._pending._entries) == [pending.state]
 
 
 def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
@@ -130,7 +158,7 @@ def test_a_one_time_code_is_redeemed_once_with_its_verifier() -> None:
     code = store.issue(pending, identity)
 
     assert len(code) >= 43
-    assert list(store._codes) == [hashlib.sha256(code.encode()).hexdigest()]
+    assert list(store._codes._entries) == [hashlib.sha256(code.encode()).hexdigest()]
     entry = store.redeem(code, pending.state, RFC_7636_VERIFIER)
     assert entry is not None
     assert entry.pending is pending
@@ -191,7 +219,7 @@ def test_codes_beyond_the_limit_are_refused_until_some_expire() -> None:
         store.issue(pending, identity)
     with _monotonic_after(AUTHORIZATION_CODE_TTL):
         code = store.issue(pending, identity)
-        assert len(store._codes) == 1
+        assert len(store._codes._entries) == 1
         assert store.redeem(code, pending.state, RFC_7636_VERIFIER) is not None
 
 

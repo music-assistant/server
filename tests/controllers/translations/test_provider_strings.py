@@ -137,6 +137,18 @@ async def test_locale_file_merged_before_and_after_the_locale_loads(
     assert ctrl.get_translation(key, "fr") == "Token"
 
 
+async def test_empty_translation_falls_back_to_english(
+    ctrl: TranslationController, provider_path: Path
+) -> None:
+    """A text that a provider locale file leaves empty reads in English."""
+    _write_json(provider_path / "translations" / "nl.json", {"settings": {"token": {"label": ""}}})
+    await ctrl.ensure_locale_loaded("nl")
+
+    await ctrl.load_provider_strings("demo", str(provider_path))
+
+    assert ctrl.get_translation("provider.demo.settings.token.label", "nl") == "Token"
+
+
 async def test_unload_removes_everything(ctrl: TranslationController, provider_path: Path) -> None:
     """Unload removes exactly what load added, also from locales loaded in between."""
     await ctrl.ensure_locale_loaded("nl")

@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_TRACKS,
@@ -137,6 +138,7 @@ from music_assistant.controllers.streams.file_stream import (
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
+    MEDIA_PLAYLIST_NAME,
     PLAYLIST_NAME,
     ROUND_QUERY,
     SEGMENT_SUFFIX,
@@ -190,7 +192,9 @@ from music_assistant.helpers.throttle_retry import (
 )
 from music_assistant.helpers.util import (
     format_ip_for_url,
+    get_interface_names,
     get_ip_addresses,
+    get_ip_per_network,
     get_publish_ip_candidates,
     get_source_ip_for_target,
     sanitize_http_header_value,
@@ -227,9 +231,10 @@ _HLS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
 }
 
-# the parts of an HLS stream: its playlist, its init segment and its segments
+# the parts of an HLS stream: its playlists, its init segment and its segments
 _HLS_PART_PATTERN = (
-    f"{re.escape(PLAYLIST_NAME)}|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
+    f"{re.escape(PLAYLIST_NAME)}|{re.escape(MEDIA_PLAYLIST_NAME)}"
+    f"|{re.escape(INIT_SEGMENT_NAME)}|\\d+{re.escape(SEGMENT_SUFFIX)}"
 )
 
 # the most bytes of one field of an ICY metadata block: the title of a stream or the url of
@@ -302,6 +307,7 @@ class StreamsController(CoreController):
         self.announcement_renderer = AnnouncementRenderer()
         self.live_announcements = LiveAnnouncementManager(mass, self.logger)
         self._bind_ip: str = "0.0.0.0"  # noqa: S104 - listen on all interfaces by default
+        self._use_all_networks = False
         self._base_url: str = ""
         # the address and port players are handed, set in setup
         self.publish_ip: str
@@ -311,7 +317,9 @@ class StreamsController(CoreController):
         # the first of them and the network fingerprint watches the whole list for changes
         self._publish_addresses: list[str] = []
         # the network as it was at the previous setup, to spot a runtime change
-        self._network_fingerprint: tuple[str, str, int, tuple[str, ...]] | None = None
+        self._network_fingerprint: (
+            tuple[str, bool, str, int, tuple[str, ...]] | tuple[()] | None
+        ) = None
         self.audio = StreamsAudio(mass)
         self.audio_processing = AudioProcessingManager(mass)
         self._audio_analysis = AudioAnalysisController(self)
@@ -366,6 +374,15 @@ class StreamsController(CoreController):
         """Return the IP address this streamserver is bound to."""
         return self._bind_ip
 
+    @property
+    def use_all_networks(self) -> bool:
+        """
+        Return whether the user has players on the networks of containers, VMs or VPNs as well.
+
+        Only set while no specific bind IP is; without it those networks are left out.
+        """
+        return self._use_all_networks
+
     @api_command("streams/info", required_scope=Scope.CONFIG_CORE_READ)
     def get_streamserver_info(self) -> StreamServerInfo:
         """Return the address the streamserver is currently reachable on for players."""
@@ -394,6 +411,36 @@ class StreamsController(CoreController):
         if not target_ip:
             return None
         return await get_source_ip_for_target(target_ip) or None
+
+    async def get_source_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every player-facing network.
+
+        For callers that have no single device to aim at, such as a network search or a
+        multicast sender. There is one address per network, so a device on it is not reached
+        twice, and only one when the user configured a bind IP.
+
+        Returns an empty list when there is no IPv4 address to pin (an IPv6 bind IP, or a host
+        without a network), which the caller must read as "let the routing table decide".
+        """
+        if self._bind_ip and self._bind_ip not in WILDCARD_BIND_IPS:
+            return [self._bind_ip] if _same_ip_family(self._bind_ip, DEFAULT_HOST) else []
+        return await self.get_announce_ips()
+
+    async def get_announce_ips(self) -> list[str]:
+        """
+        Return the local source IPv4 addresses that together reach every local network.
+
+        For announcing this server to its clients, which are not necessarily on the network the
+        user picked for the players. There is one address per network, and none on a host
+        without a network, which the caller must read as "let the routing table decide".
+        """
+        # a host can be on one network twice, e.g. over both ethernet and wifi: the candidates
+        # are ranked, so the first address of a network is the best one
+        candidates = await (
+            get_ip_addresses() if self._use_all_networks else get_publish_ip_candidates()
+        )
+        return list((await get_ip_per_network(candidates)).values())
 
     def get_publish_ip(self, target_ip: str) -> str | None:
         """
@@ -541,7 +588,10 @@ class StreamsController(CoreController):
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return all Config Entries for this core module (if any)."""
-        ip_addresses = await get_ip_addresses(include_ipv6=True)
+        local_ips = await get_publish_ip_candidates(include_ipv6=True)
+        # the networks of the players are the likely choice, so those of containers and VPNs last
+        ip_addresses = dict.fromkeys((*local_ips, *await get_ip_addresses(include_ipv6=True)))
+        interface_names = await get_interface_names()
         return (
             ConfigEntry(
                 key=CONF_BUFFER_SIZE,
@@ -629,9 +679,19 @@ class StreamsController(CoreController):
                 key=CONF_BIND_IP,
                 type=ConfigEntryType.STRING,
                 default_value=DEFAULT_HOST,
-                options=[ConfigValueOption(x, title=x) for x in {DEFAULT_HOST, *ip_addresses}],
+                options=[
+                    ConfigValueOption(DEFAULT_HOST, translation_key="automatic"),
+                    *(
+                        ConfigValueOption(
+                            ip, title=f"{ip} ({name})" if (name := interface_names.get(ip)) else ip
+                        )
+                        for ip in ip_addresses
+                    ),
+                    ConfigValueOption(CONF_VALUE_ALL_NETWORKS),
+                ],
                 category="generic",
-                advanced=True,
+                # there is nothing to choose for most users, whose server is on one network
+                advanced=len(await get_ip_per_network(await get_publish_ip_candidates())) < 2,
                 required=False,
                 requires_reload=True,
             ),
@@ -680,6 +740,9 @@ class StreamsController(CoreController):
             )
         publish_candidates = await get_publish_ip_candidates(include_ipv6=True)
         bind_ip = str(config.get_value(CONF_BIND_IP))
+        self._use_all_networks = bind_ip == CONF_VALUE_ALL_NETWORKS
+        if self._use_all_networks:
+            bind_ip = DEFAULT_HOST
         self._resolve_publish_state(bind_ip, publish_candidates)
         await self._server.setup(
             bind_ip=bind_ip,
@@ -2879,7 +2942,10 @@ class StreamsController(CoreController):
             "Content-Type": get_mime_type("mp4"),
             "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
         }
-        if part == PLAYLIST_NAME:
+        if part == PLAYLIST_NAME and hls.passthrough is not None:
+            headers["Content-Type"] = get_mime_type("m3u8")
+            body = hls.multivariant_playlist(request.query.get(ROUND_QUERY)).encode()
+        elif part in (PLAYLIST_NAME, MEDIA_PLAYLIST_NAME):
             headers["Content-Type"] = get_mime_type("m3u8")
             body = hls.playlist().encode()
         elif part == INIT_SEGMENT_NAME:
@@ -2921,7 +2987,11 @@ class StreamsController(CoreController):
         assert passthrough is not None
         hls = HlsStream(
             plan.pcm_format,
-            replace(plan.output_format, bit_rate=passthrough.audio_format.bit_rate),
+            replace(
+                plan.output_format,
+                bit_rate=passthrough.audio_format.bit_rate,
+                spatial_format=passthrough.audio_format.spatial_format,
+            ),
             (passthrough.frames - passthrough.frame_at(start_position)) * passthrough.frame_samples,
             FILE_HEAD_START[pacing_profile(queue_item.media_type)],
             # a copy that ends without an error has read its file to the end
@@ -3320,6 +3390,8 @@ class StreamsController(CoreController):
         :raises web.HTTPNotFound: For a stream that is not there, or a part it does not have.
         """
         part = request.match_info["hls_part"]
+        if part == MEDIA_PLAYLIST_NAME:
+            raise web.HTTPNotFound(reason=f"A live HLS stream has no {part}")
         headers = {**_HLS_HEADERS, "Content-Type": get_mime_type("mp4")}
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
@@ -4105,6 +4177,7 @@ class StreamsController(CoreController):
         previous = self._network_fingerprint
         current = (
             self._bind_ip,
+            self._use_all_networks,
             self.publish_ip,
             self.publish_port,
             tuple(self._publish_addresses),
@@ -4112,6 +4185,10 @@ class StreamsController(CoreController):
         if previous is None or previous == current:
             self._network_fingerprint = current
             return
+        # a second config change can cut this run short with only a part moved over, so the next
+        # one runs again whatever the network is by then, the previous one included
+        self._network_fingerprint = ()
+        await self.mass.discovery.follow_player_network()
         # these providers bind or advertise the network while they load, so a plain
         # reload is what moves them over - they share no lighter rebind path
         instance_ids = [
@@ -4134,8 +4211,6 @@ class StreamsController(CoreController):
                     str(err) or err.__class__.__name__,
                     exc_info=err,
                 )
-        # only mark the new network as applied once the loop completed, so a run cut short
-        # by a second config change runs again on the next reload
         self._network_fingerprint = current
 
     def _setup_derived_loggers(self, config: CoreConfig) -> None:
@@ -4568,10 +4643,11 @@ def _asks_from_first_byte(request: web.Request) -> bool:
 
 def _named_hls_start(request: web.Request) -> int | None:
     """
-    Return the start of the HLS stream a request for a part of it names, None for the playlist.
+    Return the start of the HLS stream a request for a part of it names, None for its playlist.
 
-    Every other part names the start of the stream its playlist listed it in, none for the start
-    of the item. A start that can not be read names no stream.
+    Every other part, the media playlist of a passed through item among them, names the start of
+    the stream its playlist listed it in, none for the start of the item. A start that can not be
+    read names no stream.
 
     :param request: The request for a part of the stream.
     """

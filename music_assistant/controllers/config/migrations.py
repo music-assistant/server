@@ -24,6 +24,7 @@ from music_assistant.constants import (
     CONF_AIRPLAY_SYNC_ADJUST_SIGN_MIGRATED,
     CONF_ANNOUNCE_TTS_ENGINE,
     CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED,
+    CONF_BIND_IP,
     CONF_CACHED_ARP_MAC,
     CONF_CAST_SENDSPIN_STATIC_DELAYS_MIGRATED,
     CONF_CORE,
@@ -45,6 +46,7 @@ from music_assistant.constants import (
     CONF_LOCAL_FILES_ALBUM_ARTIST_MIGRATED,
     CONF_LOCAL_FILES_FILE_NAMES_MIGRATED,
     CONF_LOCAL_FILES_FOLDER_NAMES_MIGRATED,
+    CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED,
     CONF_MUTE_CONTROL,
     CONF_OUTPUT_CHANNELS,
     CONF_PLAYBACK_METHOD,
@@ -67,12 +69,14 @@ from music_assistant.constants import (
     CONF_SMART_FADES_MODE,
     CONF_SYNC_ADJUST,
     CONF_UNDERLYING_PLAYER_ID,
+    CONF_VALUE_ALL_NETWORKS,
     CONF_VOLUME_CONTROL,
     CONF_VOLUME_NORMALIZATION,
     CONF_VOLUME_NORMALIZATION_RADIO,
     CONF_VOLUME_NORMALIZATION_TRACKS,
     MIN_CROSSFADE_DURATION,
     SAME_AS_PLAYBACK_QUALITY,
+    WILDCARD_BIND_IPS,
     PlaybackMethod,
     PlaybackQuality,
 )
@@ -82,6 +86,7 @@ from music_assistant.controllers.config.player_split import (
     migrate_player_split,
     remove_player_records_of_older_versions,
 )
+from music_assistant.controllers.metadata.constants import MISSING_METADATA_SCAN_TASK_ID
 from music_assistant.controllers.player_queues.constants import CONF_DEFAULT_ENQUEUE_SELECT_ARTIST
 from music_assistant.controllers.tasks.constants import TASK_STATE_CONFIG_KEY
 from music_assistant.helpers.config_entries import CONF_CONNECTED_PLAYERS
@@ -169,6 +174,12 @@ LEGACY_CLICK_ACTION_KEYS = (
 # removed web server setting for creating a user at a Home Assistant sign-in, only referenced by
 # its migration
 LEGACY_AUTH_ALLOW_SELF_REGISTRATION_KEY = "auth_allow_self_registration"
+
+# removed discovery setting for a UPnP search by broadcast, only referenced by its migration
+LEGACY_UPNP_NETWORK_SCAN_KEY = "upnp_network_scan"
+
+# removed discovery setting for the interfaces mDNS runs on, only referenced by its migration
+LEGACY_ZEROCONF_INTERFACES_KEY = "zeroconf_interfaces"
 
 # removed setting of the Local files sources for a track without an album artist tag and the
 # values that built albums another way than the rule that took its place, only referenced by
@@ -609,7 +620,6 @@ PROVIDER_SETUP_FLOW_KEYS: dict[str, tuple[str, ...]] = {
     "tidal": ("auth_token", "refresh_token", "expiry_time", "user_id"),
     "tunein": ("username",),
     "vban_receiver": (
-        "bind_ip",
         "bind_port",
         "sender_host",
         "vban_stream_name",
@@ -952,6 +962,26 @@ async def migrate(data: dict[str, Any]) -> bool:  # noqa: C901, PLR0912, PLR0915
     # of that sign-in method.
     # TODO: remove after 2.13 release
     if _migrate_self_registration_to_hass_auth(data):
+        changed = True
+
+    # Drop the stored value of the removed network scan of the UPnP discovery.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_upnp_network_scan(data):
+        changed = True
+
+    # Move the mDNS interface setting of the discovery to the network setting that took its place.
+    # TODO: remove after 2.13 release
+    if _migrate_zeroconf_interfaces_to_player_network(data):
+        changed = True
+
+    # Move the missing metadata scan from its former daily default to hourly.
+    # TODO: remove after 2.13 release
+    if _migrate_missing_metadata_scan_hourly(data):
+        changed = True
+
+    # Drop the stored value of the removed bind address of the VBAN receiver.
+    # TODO: remove after 2.13 release
+    if _migrate_drop_vban_bind_ip(data):
         changed = True
 
     return changed
@@ -1942,6 +1972,41 @@ def _migrate_apple_music_sync_schedule(data: dict[str, Any]) -> bool:
         LOGGER.info("Moved %d Apple Music library sync task(s) to a daily schedule", migrated)
     # claim the marker even when nothing moved, so a 12 hour schedule picked later is kept
     data[CONF_APPLE_MUSIC_SYNC_SCHEDULE_MIGRATED] = True
+    return True
+
+
+def _migrate_missing_metadata_scan_hourly(data: dict[str, Any]) -> bool:
+    """
+    Move the missing metadata scan from its former daily default to hourly, once.
+
+    The tasks controller stores the full schedule of every scheduled task, so a changed default
+    never reaches existing installs. Guarded by CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED so a
+    daily schedule the user picks afterwards is kept. Returns True when the settings were
+    modified, including the first run's marker.
+    """
+    if data.get(CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED):
+        return False
+    core_cfg = data.get(CONF_CORE)
+    tasks_cfg = core_cfg.get("tasks") if isinstance(core_cfg, dict) else None
+    task_states = tasks_cfg.get(TASK_STATE_CONFIG_KEY) if isinstance(tasks_cfg, dict) else None
+    state = (
+        task_states.get(MISSING_METADATA_SCAN_TASK_ID) if isinstance(task_states, dict) else None
+    )
+    schedule = state.get("schedule") if isinstance(state, dict) else None
+    every = schedule.get("every") if isinstance(schedule, dict) else None
+    if (
+        isinstance(schedule, dict)
+        and schedule.get("type") == TaskScheduleType.DAILY.value
+        # the former default ran every day, a longer interval is the user's choice
+        and not (isinstance(every, int) and every > 1)
+    ):
+        schedule["type"] = TaskScheduleType.HOURLY.value
+        schedule["every"] = 1
+        schedule.pop("hour", None)
+        schedule.pop("minute", None)
+        LOGGER.info("Moved the missing metadata scan to an hourly schedule")
+    # claim the marker even when nothing moved, so a daily schedule picked later is kept
+    data[CONF_MISSING_METADATA_SCAN_HOURLY_MIGRATED] = True
     return True
 
 
@@ -2990,6 +3055,58 @@ def _migrate_self_registration_to_hass_auth(data: dict[str, Any]) -> bool:
     values["create_users"] = False
     LOGGER.info("Moved the self-registration setting to the Home Assistant sign-in method")
     return True
+
+
+def _migrate_drop_upnp_network_scan(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed UPnP network scan from the discovery config."""
+    core_cfg = data.get(CONF_CORE)
+    discovery_cfg = core_cfg.get("discovery") if isinstance(core_cfg, dict) else None
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_UPNP_NETWORK_SCAN_KEY not in values:
+        return False
+    del values[LEGACY_UPNP_NETWORK_SCAN_KEY]
+    LOGGER.info("Dropped the removed UPnP network scan setting from the discovery configuration")
+    return True
+
+
+def _migrate_zeroconf_interfaces_to_player_network(data: dict[str, Any]) -> bool:
+    """Move the choice to run mDNS on all interfaces to the network of the players."""
+    if not isinstance(core_cfg := data.get(CONF_CORE), dict):
+        return False
+    discovery_cfg = core_cfg.get("discovery")
+    values = discovery_cfg.get("values") if isinstance(discovery_cfg, dict) else None
+    if not isinstance(values, dict) or LEGACY_ZEROCONF_INTERFACES_KEY not in values:
+        return False
+    if values.pop(LEGACY_ZEROCONF_INTERFACES_KEY) != "all":
+        return True
+    if not isinstance(streams_cfg := core_cfg.get("streams"), dict):
+        streams_cfg = core_cfg["streams"] = {"domain": "streams"}
+    if not isinstance(streams_values := streams_cfg.get("values"), dict):
+        streams_values = streams_cfg["values"] = {}
+    # a network the user picked says where the players are, so it wins
+    if streams_values.get(CONF_BIND_IP) in (None, "", *WILDCARD_BIND_IPS):
+        streams_values[CONF_BIND_IP] = CONF_VALUE_ALL_NETWORKS
+        LOGGER.info("Moved the mDNS interface setting to the network of the players")
+    return True
+
+
+def _migrate_drop_vban_bind_ip(data: dict[str, Any]) -> bool:
+    """Drop the stored value of the removed bind address from the VBAN receiver configs."""
+    if not isinstance(provider_configs := data.get(CONF_PROVIDERS), dict):
+        return False
+    changed = False
+    for provider_cfg in provider_configs.values():
+        if not isinstance(provider_cfg, dict) or provider_cfg.get("domain") != "vban_receiver":
+            continue
+        # it lives in the values until the setup data is moved out of them
+        for section in ("values", "setup_data"):
+            stored = provider_cfg.get(section)
+            if isinstance(stored, dict) and CONF_BIND_IP in stored:
+                del stored[CONF_BIND_IP]
+                changed = True
+    if changed:
+        LOGGER.info("Dropped the removed bind address setting from the VBAN receiver configuration")
+    return changed
 
 
 def _is_gain(value: Any) -> TypeIs[int | float]:
