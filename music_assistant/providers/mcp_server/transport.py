@@ -21,6 +21,7 @@ from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.throttle_retry import RequestPriority, set_request_priority
 
 from .auth import authenticate_request, impersonate_home_assistant_user
+from .oauth import get_challenge
 from .provider_tools import get_provider_tools
 from .registry import TOOLS, ToolError
 from .tools import INSTRUCTIONS
@@ -32,7 +33,6 @@ if TYPE_CHECKING:
 
     from .registry import MCPTool
 
-MCP_PATH: Final = "/mcp"
 SUPPORTED_PROTOCOL_VERSIONS: Final = ("2025-03-26", "2025-06-18", "2025-11-25")
 LATEST_PROTOCOL_VERSION: Final = SUPPORTED_PROTOCOL_VERSIONS[-1]
 # the protocol version a client means when it sends no MCP-Protocol-Version header
@@ -105,7 +105,7 @@ class MCPTransport:
             return web.Response(
                 status=401,
                 text="Authentication required",
-                headers={"WWW-Authenticate": 'Bearer realm="Music Assistant"'},
+                headers={"WWW-Authenticate": get_challenge(self.mass, request)},
             )
         if request.content_type != "application/json":
             return web.Response(status=415, text="Content-Type must be application/json")

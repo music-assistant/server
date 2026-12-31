@@ -854,7 +854,7 @@ class PlayerQueuesController(
         """
         Configure the audio overlay for the given queue.
 
-        The audio overlay mixes a looping sound effect (e.g. rain or white noise)
+        The audio overlay mixes a sound effect (e.g. rain or white noise)
         into the queue's audio stream. Changes take effect immediately: if the
         queue is playing, playback is restarted from the current position.
 

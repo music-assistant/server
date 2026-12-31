@@ -34,8 +34,9 @@ from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
 from music_assistant.controllers.streams.passthrough import PassthroughFiles
+from music_assistant.controllers.streams.stream_sources import read_stream_source_policy
 from music_assistant.helpers.audio import two_channel_output_mode
-from music_assistant.models.player_protocol import PlayableFormat
+from music_assistant.models.player_protocol import Delivery, PlayableFormat
 from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
 from tests.controllers.streams.route_rig import real_streams_controller
 from tests.controllers.streams.test_audio_buffer import (
@@ -430,6 +431,93 @@ def test_an_item_of_a_queue_without_a_player_plays_in_stereo(rig: _Rig) -> None:
     item.queue_id = "mq_unknown"
 
     assert rig.audio.queue_item_channel_count(item) == 2
+
+
+# -- the most channels a track can play in, without a queue item --
+
+# music in stereo, 5.1 in Dolby Digital Plus only, handed over as HLS
+SOUNDBAR = [
+    *STEREO,
+    PlayableFormat(ContentType.EAC3, (48000,), (16,), (Delivery.HLS,), channels=(2, 6)),
+]
+# the same, with no way to hand over an item in that codec with its length
+SOUNDBAR_STREAM_ONLY = [
+    *STEREO,
+    PlayableFormat(ContentType.EAC3, (48000,), (16,), (Delivery.STREAM,), channels=(2, 6)),
+]
+
+
+@pytest.mark.parametrize(
+    ("formats", "output_channels", "method", "expected"),
+    [
+        (WIDE, "5.1", PlaybackMethod.TRACK_BY_TRACK, 6),
+        (WIDE, "7.1", PlaybackMethod.CONTINUOUS, 8),
+        (WIDE, "stereo", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (STEREO, "5.1", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (SOUNDBAR, "5.1", PlaybackMethod.TRACK_BY_TRACK, 6),
+        (SOUNDBAR, "stereo", PlaybackMethod.TRACK_BY_TRACK, 2),
+        (SOUNDBAR, "5.1", PlaybackMethod.CONTINUOUS, 2),
+        (SOUNDBAR_STREAM_ONLY, "5.1", PlaybackMethod.TRACK_BY_TRACK, 2),
+    ],
+    ids=[
+        "5.1",
+        "7.1 in one stream",
+        "set to stereo",
+        "no format with the layout",
+        "5.1 in another codec",
+        "5.1 in another codec, set to stereo",
+        "5.1 in another codec, which one stream for the queue never takes",
+        "5.1 in another codec that only goes out as a stream",
+    ],
+)
+def test_the_sources_of_a_queue_are_ranked_for_what_its_player_plays(
+    rig: _Rig,
+    formats: list[PlayableFormat],
+    output_channels: str,
+    method: PlaybackMethod,
+    expected: int,
+) -> None:
+    """A queue ranks for surround when a track can play on its player in more than two channels."""
+    player = rig.protocol("player", formats, output_channels)
+    player.method = method
+
+    _assert_queue_plays(rig, _queue_id(rig, player), expected)
+
+
+@pytest.mark.parametrize("formats", [WIDE, SOUNDBAR], ids=["wide", "soundbar"])
+def test_the_sources_of_a_queue_are_ranked_for_stereo_on_a_group(
+    rig: _Rig, formats: list[PlayableFormat]
+) -> None:
+    """A group player, and a player that leads others, rank for the stereo stream they get."""
+    group = rig.protocol("group", formats, "5.1", player_type=PlayerType.GROUP)
+    leader = rig.protocol("leader", formats, "5.1", domain="other")
+    assert leader.player is not None
+    _assert_queue_plays(rig, _queue_id(rig, leader), 6)
+
+    leader.player._state = replace(
+        leader.player._state, group_members=UniqueList(["leader", "member"])
+    )
+
+    _assert_queue_plays(rig, _queue_id(rig, leader), 2)
+    _assert_queue_plays(rig, _queue_id(rig, group), 2)
+
+
+def test_the_sources_of_a_queue_without_a_player_are_ranked_for_stereo(rig: _Rig) -> None:
+    """A queue whose player is gone ranks for stereo."""
+    _assert_queue_plays(rig, "mq_unknown", 2)
+
+
+def _queue_id(rig: _Rig, protocol: MockProtocol) -> str:
+    """Return the id of the queue of a protocol's player."""
+    assert protocol.player is not None
+    return str(rig.mass.player_queues.queue_id_for(protocol.player.player_id))
+
+
+def _assert_queue_plays(rig: _Rig, queue_id: str, channels: int) -> None:
+    """Assert the most channels a queue plays a track in, and the ranking that follows."""
+    rig.mass.streams.get_config_value = MagicMock(return_value="")
+    assert rig.audio.queue_channel_count(queue_id) == channels
+    assert read_stream_source_policy(rig.mass, queue_id).surround is (channels > 2)
 
 
 # -- the formats that follow --

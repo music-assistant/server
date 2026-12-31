@@ -372,6 +372,8 @@ def _content_type(codec: AudioCodec) -> ContentType:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from aiosendspin.models.core import ClientHelloPayload
     from aiosendspin.models.player import SupportedAudioFormat
     from aiosendspin.noise.trust_store import ServerPairingRecord
@@ -1570,7 +1572,7 @@ class SendspinPlayer(SendspinBasePlayer):
             self._attr_replaces_enqueued_media = True
             if not self.protocol_id.startswith(BRIDGE_PREFIX):
                 # a client applies each volume command on arrival, with a short ramp of its
-                # own; a bridge passes it on to the protocol it carries
+                # own; a bridge passes it on, see supported_features
                 self._attr_supported_features.add(PlayerFeature.SMOOTH_VOLUME)
         self._metadata_generation = 0
         self._content_takeover_pending = False
@@ -1593,6 +1595,16 @@ class SendspinPlayer(SendspinBasePlayer):
         ) is not None:
             return PlaybackQuality.from_codec(_content_type(own.codec))
         return super().default_playback_quality
+
+    @property
+    def playback_quality_protocol_id(self) -> str:
+        """Return the id of the protocol a bridge rides on when it follows its quality, else its own."""
+        if (underlying_id := self.underlying_protocol_id) is not None and any(
+            isinstance(role, BridgePlayerRole) and role.follows_underlying_quality
+            for role in self.api.roles_by_family("player")
+        ):
+            return underlying_id
+        return super().playback_quality_protocol_id
 
     @property
     def declares_supported_sample_rates(self) -> bool:
@@ -1622,12 +1634,23 @@ class SendspinPlayer(SendspinBasePlayer):
     def supported_features(self) -> set[PlayerFeature]:
         """Return the supported features of the player."""
         features = super().supported_features
+        # A bridge passes each level on to the protocol it rides on, whatever clients the
+        # server allows, so the volume glides where that protocol takes it.
+        underlying = self._underlying_protocol
+        if underlying is not None and underlying.supports_feature(PlayerFeature.SMOOTH_VOLUME):
+            features = {*features, PlayerFeature.SMOOTH_VOLUME}
         # An announcement is mixed into the audio the player's session is sending, so
         # that is only offered while there is such audio. Without it, the players
         # controller plays the announcement its own way.
         if announce.offers_announcement(self):
             return {*features, PlayerFeature.PLAY_ANNOUNCEMENT}
         return features
+
+    @property
+    def can_glide_volume(self) -> bool:
+        """Return if the volume can glide right now: for a bridge, when what it rides on can."""
+        underlying = self._underlying_protocol
+        return underlying is None or underlying.can_glide_volume
 
     @property
     def announcement_features(self) -> set[AnnouncementFeature]:
@@ -1962,7 +1985,9 @@ class SendspinPlayer(SendspinBasePlayer):
                 owners[None] = None
         return list(owners.values())
 
-    def pull_channel_count(self, source_channels: int | None) -> int:
+    def pull_channel_count(
+        self, source_channels: int | None, joining: Sequence[PlayerProtocol] = ()
+    ) -> int:
         """
         Return the channel count the session of this player's group pulls a source in.
 
@@ -1971,10 +1996,14 @@ class SendspinPlayer(SendspinBasePlayer):
 
         :param source_channels: Channel count of the source, None for the most channels any
             source is pulled in.
+        :param joining: Players that are to join the group of this one before it plays.
         """
-        layouts = {
-            owner.speaker_layout() if owner is not None else None for owner in self.layout_owners()
-        }
+        owners = [
+            *self.layout_owners(),
+            # a player that renders no audio does not count, and those it plays with now stay
+            *(x for x in joining if isinstance(x, SendspinPlayer) and x in x.layout_owners()),
+        ]
+        layouts = {owner.speaker_layout() if owner is not None else None for owner in owners}
         return pull_channel_count(layouts, self.flow_mode, source_channels)
 
     async def on_config_updated(self) -> None:
@@ -2856,6 +2885,13 @@ class SendspinPlayer(SendspinBasePlayer):
                     self.logger.exception(
                         "Error notifying bridge %s of an explicit stop", client.client_id
                     )
+
+    @property
+    def _underlying_protocol(self) -> PlayerProtocol | None:
+        """Return the protocol a bridge rides on, None for a client or while it is not there."""
+        if (underlying_id := self.underlying_protocol_id) is None:
+            return None
+        return self.mass.players.get_protocol(underlying_id)
 
     @property
     def _player_media(self) -> PlayerMedia | None:

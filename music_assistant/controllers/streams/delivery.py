@@ -108,11 +108,7 @@ class ItemDelivery:
             return Delivery.STREAM
         if output_codec is None:
             output_codec = self._item_codec(player, queue_item)
-        deliveries = [
-            delivery
-            for delivery in player.deliveries_for(output_codec)
-            if delivery != Delivery.STREAM and output_codec in _DELIVERY_CODECS[delivery]
-        ]
+        deliveries = _deliveries_in_parts(player, output_codec)
         if not deliveries or not (queue := self.mass.player_queues.get(queue_item.queue_id)):
             return Delivery.STREAM
         # an item that is passed through has no mixes
@@ -658,6 +654,36 @@ def item_stream_mix_refusal(player: PlayerProtocol) -> str | None:
     if not player.mixes_item_boundaries:
         return "does not mix tracks with its playback method"
     return None
+
+
+def multi_channel_codecs(player: PlayerProtocol, codec: ContentType) -> list[ContentType]:
+    """
+    Return the codecs an item with more than two channels can go out in instead of a codec.
+
+    Whether it does depends on the item as well (see `ItemDelivery.multi_channel_codec`).
+
+    :param player: The player.
+    :param codec: The codec the item is streamed in otherwise.
+    """
+    return [
+        layout_codec
+        for layout_codec in _wider_codecs(player, codec)
+        if _deliveries_in_parts(player, layout_codec)
+    ]
+
+
+def _deliveries_in_parts(player: PlayerProtocol, codec: ContentType) -> list[Delivery]:
+    """
+    Return the ways a player can be handed an item in a codec with its length declared.
+
+    :param player: The player.
+    :param codec: The codec.
+    """
+    return [
+        delivery
+        for delivery in player.deliveries_for(codec)
+        if delivery != Delivery.STREAM and codec in _DELIVERY_CODECS[delivery]
+    ]
 
 
 def _wider_codecs(player: PlayerProtocol, codec: ContentType) -> list[ContentType]:

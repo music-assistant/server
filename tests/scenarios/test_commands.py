@@ -514,10 +514,6 @@ _ONLY_KITCHEN_RENDERS: dict[str, tuple[PlaybackState, str | None]] = {
     "Kitchen": (PlaybackState.PLAYING, TEST_TRACK_URI),
     "Office": (PlaybackState.IDLE, None),
 }
-_UNIVERSAL_GROUP_END: tuple[dict[str, _Seen], dict[str, tuple[PlaybackState, str | None]]] = (
-    {"Den": IDLE, "Kitchen": PLAYS_MOVED, "Office": IDLE, "Downstairs": IDLE},
-    _ONLY_KITCHEN_RENDERS,
-)
 # what the players show and the devices render at the end, by group type and order
 CAPTURED_END = {
     ("sync_group", "transfer first"): (
@@ -538,8 +534,19 @@ CAPTURED_END = {
         },
         _SYNC_GROUP_RENDERS,
     ),
-    ("universal_group", "transfer first"): _UNIVERSAL_GROUP_END,
-    ("universal_group", "capture first"): _UNIVERSAL_GROUP_END,
+    ("universal_group", "transfer first"): (
+        {
+            "Den": IDLE,
+            "Kitchen": PLAYS_MOVED,
+            "Office": (PlaybackState.IDLE, [], None, None, "Downstairs"),
+            "Downstairs": IDLE,
+        },
+        _ONLY_KITCHEN_RENDERS,
+    ),
+    ("universal_group", "capture first"): (
+        {"Den": IDLE, "Kitchen": PLAYS_MOVED, "Office": IDLE, "Downstairs": IDLE},
+        _ONLY_KITCHEN_RENDERS,
+    ),
 }
 
 
@@ -558,7 +565,8 @@ async def test_a_transfer_whose_target_a_group_takes_meanwhile_still_completes(
     queue and plays it:
     - the sync group plays the other track on Office; Kitchen has left it when the queue moved
       first, and is still listed in it, at the other track, when the group came first;
-    - the universal group, which plays nothing, is idle with Office.
+    - the universal group, which plays nothing, is idle with Office. It stays on without
+      Kitchen when the queue moved first, and is switched off when the group came first.
     """
     _sonos, (den, kitchen, office) = await _speakers(scenario, "Den", "Kitchen", "Office")
     den_id, kitchen_id, office_id = (_player_id(scenario, p) for p in (den, kitchen, office))

@@ -70,6 +70,7 @@ from music_assistant.helpers.external_ids import (
 from music_assistant.helpers.json import SerializableType
 from music_assistant.helpers.playlists import validate_playlist_block_move
 from music_assistant.helpers.throttle_retry import (
+    Burst,
     RequestPriority,
     ThrottlerManager,
     current_priority,
@@ -244,6 +245,9 @@ class SpotifyProvider(MusicProvider):
             self._clear_auth_info_global,
             rate_limit=1,
             period=2,
+            # all installs without their own Client ID share the quota of one app, so what the
+            # user does may go faster, but only for a while: 100 requests read 5000 songs
+            burst=Burst(size=100, interval=0.5),
             shared_app=True,
         )
         self._dev_session = self._create_session(
@@ -1346,12 +1350,8 @@ class SpotifyProvider(MusicProvider):
             return None
         if not alternative_available and not self._leaves_playback_elsewhere:
             return None
-        try:
-            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
-                playback = await self._get_data("me/player")
-        except Exception as err:  # noqa: BLE001 - see the comment below
+        if (playback := await self._get_playback()) is None:
             # not knowing where the account plays must not keep the item from playing
-            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
             return None
         device = playback.get("device") or {}
         if not playback.get("is_playing") or device.get("name") == SOLOIST_DEVICE_NAME:
@@ -1359,6 +1359,11 @@ class SpotifyProvider(MusicProvider):
         device_name = str(device.get("name") or "another device")
         self.logger.debug("This Spotify account plays on %s", device_name)
         return device_name
+
+    async def account_is_idle(self) -> bool:
+        """Return whether Spotify confirms that no device plays this account or holds it paused."""
+        playback = await self._get_playback()
+        return playback is not None and not playback.get("device")
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
@@ -2578,6 +2583,15 @@ class SpotifyProvider(MusicProvider):
         _res = await self._get_data(endpoint, **kwargs)
         return {"etag": _res.get("etag"), "total": _res.get("total", 0)}
 
+    async def _get_playback(self) -> dict[str, Any] | None:
+        """Return what this account plays and where, empty for nowhere, None if unknown."""
+        try:
+            async with asyncio.timeout(PLAYING_ELSEWHERE_TIMEOUT):
+                return await self._get_data("me/player")
+        except Exception as err:  # noqa: BLE001 - every caller copes with not knowing
+            self.logger.debug("Could not ask Spotify where this account plays: %s", err)
+            return None
+
     async def _get_data(self, endpoint: str, **kwargs: Any) -> dict[str, Any]:
         """
         Get data from api.
@@ -2697,6 +2711,7 @@ class SpotifyProvider(MusicProvider):
         on_unauthorized: Callable[[], None],
         rate_limit: int,
         period: float,
+        burst: Burst | None = None,
         has_fallback: bool = False,
         shared_app: bool = False,
     ) -> SpotifySession:
@@ -2710,6 +2725,8 @@ class SpotifyProvider(MusicProvider):
         :param on_unauthorized: Drops the cached access token of the session.
         :param rate_limit: Number of requests the session may make per period.
         :param period: Length of the period in seconds.
+        :param burst: Requests of user actions and playback that may run ahead of the rate
+            limit, None for none.
         :param has_fallback: Whether another session serves user actions and playback while
             this one is rate limited.
         :param shared_app: Whether the session speaks for Music Assistant's own Spotify app,
@@ -2724,9 +2741,10 @@ class SpotifyProvider(MusicProvider):
                 period=period,
                 # a request the other session serves meanwhile does not wait out a cooldown
                 foreground_waits_out_cooldown=not has_fallback,
+                burst=burst,
             ),
         )
-        throttler.set_rate_limit(rate_limit=rate_limit, period=period)
+        throttler.set_rate_limit(rate_limit=rate_limit, period=period, burst=burst)
         return SpotifySession(
             self.mass,
             self.logger,

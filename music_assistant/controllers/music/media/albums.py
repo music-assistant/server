@@ -445,10 +445,26 @@ class AlbumsController(MediaControllerBase[Album]):
         query_parts = self._library_filter_parts(query_params, album_types)
         return await self._library_count(favorite_only, query_parts, query_params)
 
+    async def get_sources_of_items_removed_with(self, item: Album) -> list[set[str]]:
+        """
+        Return which music sources hold the library tracks that are removed along with an album.
+
+        :param item: The library album that would be removed, together with its tracks.
+        """
+        # must select exactly what remove_item_from_library removes
+        return await self._get_sources_by_library_item(
+            {
+                MediaType.TRACK: (
+                    f"SELECT track_id FROM {DB_TABLE_ALBUM_TRACKS} WHERE album_id = :album_id"
+                )
+            },
+            {"album_id": int(item.item_id)},
+        )
+
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete item from the library(database)."""
         db_id = int(item_id)  # ensure integer
-        # recursively also remove album tracks
+        # recursively also remove album tracks (get_sources_of_items_removed_with must match this)
         for db_track in await self.get_library_album_tracks(db_id):
             if not recursive:
                 raise MusicAssistantError("Album still has tracks linked")

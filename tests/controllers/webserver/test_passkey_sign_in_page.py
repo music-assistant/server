@@ -505,6 +505,83 @@ async def test_a_client_without_a_code_challenge_gets_its_token(
     assert row["name"] == "OAuth (passkey)"
 
 
+@pytest.mark.parametrize("return_url", [APP_RETURN_URL, LOCAL_RETURN_URL], ids=["app", "local"])
+async def test_the_sign_in_page_hands_a_client_with_a_code_challenge_a_one_time_code(
+    auth_manager: AuthenticationManager,
+    browser: Browser,
+    user: User,
+    passkey: SoftAuthenticator,
+    return_url: str,
+) -> None:
+    """
+    A sign-in started over HTTP returns the code like one started with the command.
+
+    :param return_url: Where the client gets its code, asked about first when it is not trusted.
+    """
+    response = await browser.get(
+        "/auth/authorize",
+        params={
+            "provider_id": "passkey",
+            "return_url": return_url,
+            "code_challenge": pkce_challenge(VERIFIER),
+            "code_challenge_method": "S256",
+        },
+    )
+    state = _query((await response.json())["authorization_url"])["state"]
+
+    answer = await _answer(browser, state, passkey)
+
+    if return_url == APP_RETURN_URL:
+        assert answer.status == 302
+        location = answer.headers["Location"]
+    else:
+        assert answer.status == 200
+        link = re.search(r'id="consentContinue" href="([^"]+)"', await answer.text())
+        assert link is not None
+        location = html.unescape(link[1])
+    assert location.startswith(return_url)
+    query = _query(location)
+    assert query["state"] == state
+    assert await auth_manager.redeem_sign_in_code(state, query["code"], VERIFIER) == user
+    assert await auth_manager.database.get_rows("auth_tokens") == []
+
+
+@pytest.mark.parametrize(
+    ("params", "error"),
+    [
+        ({"code_challenge_method": "plain"}, "Invalid code_challenge"),
+        ({"code_challenge_method": ""}, "Invalid code_challenge"),
+        ({"code_challenge": "short"}, "Invalid code_challenge"),
+        ({"code_challenge": ""}, "Invalid code_challenge"),
+        ({"return_url": ""}, "code_challenge requires a return_url"),
+    ],
+    ids=["plain", "no_method", "short", "no_challenge", "no_return_url"],
+)
+async def test_the_sign_in_page_starts_nothing_with_an_unusable_code_challenge(
+    auth_manager: AuthenticationManager, browser: Browser, params: dict[str, str], error: str
+) -> None:
+    """
+    A client that asks for a one-time code never gets a token instead.
+
+    :param params: The parameters that make the request unusable.
+    :param error: The reason the page is told.
+    """
+    response = await browser.get(
+        "/auth/authorize",
+        params={
+            "provider_id": "passkey",
+            "return_url": APP_RETURN_URL,
+            "code_challenge": pkce_challenge(VERIFIER),
+            "code_challenge_method": "S256",
+            **params,
+        },
+    )
+
+    assert response.status == 400
+    assert await response.text() == error
+    assert auth_manager.pending_logins._pending._entries == {}
+
+
 async def test_the_rules_for_starting_are_those_of_the_redirect_sign_in(
     auth_manager: AuthenticationManager, browser: Browser
 ) -> None:
@@ -551,7 +628,7 @@ async def test_a_passkey_is_not_linked_and_not_returned_to_the_app(
         code_challenge_method="S256",
     )
     assert answer["result"]["error"] == "Provider does not support the remote app"
-    assert auth_manager.pending_logins._pending == {}
+    assert auth_manager.pending_logins._pending._entries == {}
 
 
 @pytest.mark.parametrize(
@@ -578,7 +655,7 @@ async def test_without_an_address_for_the_page_it_is_not_started(
     assert await auth_manager.get_authorization_url("passkey", transport=transport) is None
     if transport is AuthTransport.DIRECT:
         assert await _start(auth_manager) == await auth_manager.get_auth_url("unknown")
-    assert auth_manager.pending_logins._pending == {}
+    assert auth_manager.pending_logins._pending._entries == {}
 
 
 async def test_a_disabled_user_ends_the_sign_in(
@@ -606,7 +683,7 @@ async def test_a_disabled_user_ends_the_sign_in(
     assert answer.status == 400
     assert "User account is disabled" in await answer.text()
     assert 'id="signIn"' not in await answer.text()
-    assert auth_manager.pending_logins._pending == {}
+    assert auth_manager.pending_logins._pending._entries == {}
 
     # one who was disabled after the passkey was verified
     result = await auth_manager.exchange_authorization_code(verified["state"], code, VERIFIER)

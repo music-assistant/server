@@ -24,6 +24,7 @@ from music_assistant.helpers.ffmpeg import (
     DOLBY_DIGITAL_CODECS,
     get_ffmpeg_stream,
     probe_audio_stream,
+    spatial_format_from_profile,
 )
 from music_assistant.models.music_provider import MusicProvider
 
@@ -48,6 +49,10 @@ class PassthroughFormat:
     channels: int
     # of the files that can hold the format, in lower case: no other file is probed for it
     extensions: frozenset[str]
+    # how the multivariant playlist of an HLS stream names the format, its codec and its channels
+    name: str
+    hls_codec: str
+    hls_channels: str
 
 
 PASSTHROUGH_FORMATS: Final = (
@@ -58,6 +63,9 @@ PASSTHROUGH_FORMATS: Final = (
         sample_rate=48000,
         channels=6,
         extensions=frozenset({"m4a", "mp4", "mka", "ec3", "ac3", "ts", "m2ts", "mpg", "mpeg"}),
+        name="Dolby Atmos",
+        hls_codec="ec-3",
+        hls_channels="16/JOC",
     ),
 )
 
@@ -246,6 +254,7 @@ class PassthroughFiles:
                     sample_rate=passthrough_format.sample_rate,
                     channels=passthrough_format.channels,
                     bit_rate=info.bit_rate or streamdetails.audio_format.bit_rate,
+                    spatial_format=spatial_format_from_profile(info.profile),
                 ),
                 # an encoder can start ahead of its audio, which the length of a file leaves out
                 frames=max(

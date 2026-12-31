@@ -63,6 +63,8 @@ MAX_LISTING_EXTENSIONS: Final[int] = 2
 # a browse folder can show what is live right now, so it is kept just long enough to page
 # through it
 BROWSE_CACHE_EXPIRATION: Final[int] = 2 * 60
+# a plugin does not tell when a playlist it composes changes, so that is kept just as briefly
+PLUGIN_PLAYLIST_CACHE_EXPIRATION: Final[int] = 2 * 60
 # how many similar artists or tracks the providers are asked for, the size of such a listing
 SIMILAR_ITEMS_LIMIT: Final[int] = 25
 # how many results a provider search for a match returns: a match is among the best hits,

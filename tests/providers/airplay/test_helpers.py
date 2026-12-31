@@ -24,8 +24,10 @@ from music_assistant.providers.airplay.helpers import (
     ReceiverInfo,
     SetKind,
     SetMembership,
+    airplay_volume_to_samsung_level,
     cli_clock_args,
     cli_clock_time,
+    convert_airplay_volume,
     convert_hap_credentials,
     default_buffer_depth,
     get_cli_binary,
@@ -35,9 +37,13 @@ from music_assistant.providers.airplay.helpers import (
     is_apple_tv,
     is_homepod,
     is_homeview,
+    is_samsung,
+    level_to_stored_volume,
     parse_set_membership,
     probe_receiver_info,
+    samsung_level_to_airplay_volume,
     serialize_txt_records,
+    stored_volume_to_level,
     supported_remote_commands,
     supports_airplay2,
     supports_companion_pairing,
@@ -87,6 +93,84 @@ def test_cli_clock_args_give_cliairplay_the_same_timeline(rate_ppb: int) -> None
         # host_clock_now_ns() of cliairplay: the raw clock plus the offset and the rate term
         assert raw_ns + offset_ns + rate_term_ns(raw_ns, rate_ppb) == timeline_unix_ns
         assert unix_now == timeline_unix_ns / 1e9
+
+
+@pytest.mark.parametrize(
+    ("airplay_percentage", "level"),
+    [
+        (0, 0),
+        (5, 1),
+        (10, 1),
+        (15, 2),
+        (20, 3),
+        (25, 4),
+        (30, 6),
+        (40, 10),
+        (50, 15),
+        (58, 21),
+        (60, 23),
+        (70, 33),
+        (100, 100),
+    ],
+)
+def test_airplay_volume_to_samsung_level_is_what_the_device_shows(
+    airplay_percentage: int, level: int
+) -> None:
+    """The level is the one measured on a Samsung receiver, per percentage of the dB scale."""
+    airplay_volume = (airplay_percentage - 100) * 0.3
+
+    assert convert_airplay_volume(airplay_volume) == airplay_percentage
+    assert airplay_volume_to_samsung_level(airplay_volume) == level
+
+
+@pytest.mark.parametrize(
+    ("level", "airplay_volume"), [(0, -30.0), (10, -17.82), (20, -12.94), (100, 0.0)]
+)
+def test_samsung_level_to_airplay_volume_is_what_the_device_reports(
+    level: int, airplay_volume: float
+) -> None:
+    """The AirPlay volume of a level is the one a Samsung receiver reports at that level."""
+    assert samsung_level_to_airplay_volume(level) == pytest.approx(airplay_volume, abs=0.01)
+
+
+def test_samsung_volume_conversions_are_each_others_inverse() -> None:
+    """Every level survives the way to the AirPlay scale of a Samsung receiver and back."""
+    for level in range(101):
+        assert airplay_volume_to_samsung_level(samsung_level_to_airplay_volume(level)) == level
+
+
+@pytest.mark.parametrize(("airplay_volume", "level"), [(-144.0, 0), (3.0, 100)])
+def test_airplay_volume_to_samsung_level_stays_on_the_scale(
+    airplay_volume: float, level: int
+) -> None:
+    """A volume outside of the AirPlay scale is the nearest end of the level range."""
+    assert airplay_volume_to_samsung_level(airplay_volume) == level
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "expected"),
+    [("Samsung", True), ("SAMSUNG", True), ("Samsung Electronics", True), ("Sonos", False)],
+)
+def test_is_samsung(manufacturer: str, expected: bool) -> None:
+    """A Samsung receiver is recognised by its manufacturer, in any case."""
+    assert is_samsung(manufacturer) is expected
+
+
+@pytest.mark.parametrize("manufacturer", ["Samsung", "Acme"])
+def test_every_level_comes_back_from_the_stored_volume(manufacturer: str) -> None:
+    """A stored level is read back as the same level, also from a scale of its own."""
+    for level in range(101):
+        stored_volume = level_to_stored_volume(manufacturer, level)
+        assert 0 <= stored_volume <= 100
+        assert stored_volume_to_level(manufacturer, stored_volume) == level
+
+
+def test_a_receiver_on_the_even_scale_stores_the_level_itself() -> None:
+    """The stored volume of a receiver without a scale of its own is its whole level."""
+    stored_volume = level_to_stored_volume("Acme", 57)
+
+    assert stored_volume == 57
+    assert isinstance(stored_volume, int)
 
 
 def test_get_decoded_property_matches_case_insensitively() -> None:

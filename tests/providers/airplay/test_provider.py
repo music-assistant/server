@@ -890,7 +890,7 @@ async def test_raop_first_setup_takes_the_airplay_record_of_the_device_itself(
     prov.mass.discovery.async_find_mdns_service = AsyncMock(
         return_value=records[by_name] if by_name else None
     )
-    prov.mass.discovery.aiozc.zeroconf.cache.cache = {
+    prov.mass.discovery.player_aiozc.zeroconf.cache.cache = {
         "_airplay._tcp.local.": {},
         **{records[key].name.lower(): {} for key in cached},
     }

@@ -8,13 +8,13 @@ import inspect
 import logging
 import os
 import re
+import socket
+import sys
 from collections import defaultdict
 from fnmatch import fnmatchcase
-from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, Any, Final
 
-from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, EventType
+from music_assistant_models.enums import EventType
 from zeroconf import (  # type: ignore[attr-defined]  # these DNS classes are missing in __all__
     AddressResolver,
     DNSIncoming,
@@ -41,15 +41,21 @@ from zeroconf.const import (
 )
 
 from music_assistant.constants import (
-    CONF_ENTRY_ZEROCONF_INTERFACES,
-    CONF_ZEROCONF_INTERFACES,
+    CONF_BIND_IP,
+    CONF_VALUE_ALL_NETWORKS,
     INGRESS_SERVER_PORT,
     VERBOSE_LOG_LEVEL,
+    WILDCARD_BIND_IPS,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.build_info import release_channel
 from music_assistant.helpers.hassio import SupervisorError, supervisor_request
-from music_assistant.helpers.util import get_ip_pton, get_zeroconf_args
+from music_assistant.helpers.util import (
+    get_ip_per_network,
+    get_ip_pton,
+    get_publish_ip_candidates,
+    get_zeroconf_args,
+)
 from music_assistant.models.core_controller import CoreController
 
 if TYPE_CHECKING:
@@ -64,9 +70,10 @@ if TYPE_CHECKING:
 # Cache keys are lowercased, so the hex is matched in lowercase.
 RAOP_MAC_PREFIX = re.compile(r"^[0-9a-f]{12}@")
 
-CONF_UPNP_NETWORK_SCAN = "upnp_network_scan"
+# from the headers of Linux, the socket module has no name for it
+_IP_MULTICAST_ALL: Final = 49
+
 UPNP_DISCOVERY_INTERVAL = 300
-UPNP_DISCOVERY_BROADCAST_TARGET = (str(IPv4Address("255.255.255.255")), 1900)
 UPNP_DISCOVERY_TASK_ID = "discovery_upnp_cycle"
 UPNP_DISCOVERY_TIMER_ID = "discovery_upnp_timer"
 
@@ -113,6 +120,10 @@ class DiscoveryController(CoreController):
         )
         self.manifest.icon = "radar"
         self._aiozc: AsyncZeroconf | None = None
+        self._aiozc_args: dict[str, Any] = {}
+        # searches for players while the user picked one network for them, else aiozc does
+        self._player_aiozc: AsyncZeroconf | None = None
+        self._player_search_ip: str | None = None
         self._mdns_browser: AsyncServiceBrowser | None = None
         self._mass_service_info: AsyncServiceInfo | None = None
         self._mass_service_lock = asyncio.Lock()
@@ -128,21 +139,40 @@ class DiscoveryController(CoreController):
 
     @property
     def aiozc(self) -> AsyncZeroconf:
-        """Return the shared AsyncZeroconf instance, which lives for the whole server run."""
+        """
+        Return the shared AsyncZeroconf instance, which lives for the whole server run.
+
+        It is on every local network, to announce services on and to resolve names with. Use
+        player_aiozc to find players and other devices.
+        """
         assert self._aiozc is not None, "DiscoveryController is not initialized"
         return self._aiozc
+
+    @property
+    def player_aiozc(self) -> AsyncZeroconf:
+        """
+        Return the AsyncZeroconf instance to find players and other devices with.
+
+        It is only on the network the user picked for them, if any. Another instance takes over
+        when that network changes, so a provider that holds on to it sets
+        reload_on_streams_network_change.
+        """
+        return self._player_aiozc or self.aiozc
 
     async def start_zeroconf(self) -> None:
         """Create the shared zeroconf instance (aiozc), once per server run and ahead of setup."""
         if self._aiozc is None:
-            config = await self.mass.config.get_core_config(self.domain)
-            self._aiozc = self._create_aiozc(config)
+            # the streams controller, which owns this setting, does not exist yet at this point
+            bind_ip = self.mass.config.get_raw_core_config_value("streams", CONF_BIND_IP)
+            self._aiozc_args = get_zeroconf_args(bind_ip == CONF_VALUE_ALL_NETWORKS)
+            self.logger.debug("Zeroconf configuration: %s", self._aiozc_args)
+            self._aiozc = AsyncZeroconf(**self._aiozc_args)
 
     async def setup(self, config: CoreConfig) -> None:
         """Initialize discovery controller."""
         self.config = config
         self._configure_library_loggers()
-        await self._setup_mdns_browser()
+        await self.follow_player_network()
         # claiming the hostname probes the network, which must not delay the startup
         self.mass.create_task(self._register_mass_service(), task_id=MASS_SERVICE_TASK_ID)
         # the mdns record embeds the server info, so refresh it when that info
@@ -153,18 +183,6 @@ class DiscoveryController(CoreController):
             await self._announce_to_homeassistant()
             self._schedule_periodic_ha_announce()
         self._schedule_periodic_upnp_discovery()
-
-    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return config entries for the discovery controller."""
-        return (
-            CONF_ENTRY_ZEROCONF_INTERFACES,
-            ConfigEntry(
-                key=CONF_UPNP_NETWORK_SCAN,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-                requires_reload=False,
-            ),
-        )
 
     async def close(self) -> None:
         """Handle logic on server stop."""
@@ -188,6 +206,10 @@ class DiscoveryController(CoreController):
             with contextlib.suppress(Exception):
                 await aiozc.async_close()
             self._aiozc = None
+        if self._player_aiozc is not None:
+            with contextlib.suppress(Exception):
+                await self._player_aiozc.async_close()
+            self._player_aiozc = None
 
     async def run_provider_discovery(self, provider: ProviderInstanceType) -> None:
         """Run discovery for a specific provider."""
@@ -202,6 +224,27 @@ class DiscoveryController(CoreController):
         self._mdns_locks.pop(instance_id, None)
         self._upnp_locks.pop(instance_id, None)
         self._schedule_periodic_upnp_discovery()
+
+    async def follow_player_network(self) -> None:
+        """Search for players on the network(s) the streams controller serves them on."""
+        zc_args = await asyncio.to_thread(get_zeroconf_args, self.mass.streams.use_all_networks)
+        if zc_args != self._aiozc_args:
+            await self.aiozc.async_update_interfaces(**zc_args)
+            self._aiozc_args = zc_args
+        previous = None
+        if (search_ip := await self._get_player_search_ip()) != self._player_search_ip:
+            previous = self._player_aiozc
+            self._player_aiozc = await _create_player_aiozc(search_ip) if search_ip else None
+            self._player_search_ip = search_ip
+            if search_ip:
+                self.logger.info("Searching for players on the network of %s only", search_ip)
+        try:
+            # a new browser asks for the services on every network it is on now
+            await self._setup_mdns_browser()
+        finally:
+            if previous is not None:
+                await previous.async_close()
+        self.mass.create_task(self._run_upnp_discovery_cycle(), task_id=UPNP_DISCOVERY_TASK_ID)
 
     async def refresh_mdns_browser(self) -> None:
         """Make the mDNS browser follow the service types of the registered manifests."""
@@ -252,7 +295,7 @@ class DiscoveryController(CoreController):
                 event.clear()
                 # Check cache for matching entries
                 candidates: list[str] = []
-                for mdns_name in set(self.aiozc.zeroconf.cache.cache):
+                for mdns_name in set(self.player_aiozc.zeroconf.cache.cache):
                     if service_type_lower not in mdns_name or mdns_name == service_type_lower:
                         continue
                     if name_filter_lower is not None:
@@ -281,7 +324,7 @@ class DiscoveryController(CoreController):
                     rescan_share = 1 if name_filter_lower is None else 0
                     attempt_timeout = remaining / (len(candidates) - index + rescan_share)
                     info = AsyncServiceInfo(service_type, mdns_name)
-                    if await info.async_request(self.aiozc.zeroconf, attempt_timeout * 1000):
+                    if await info.async_request(self.player_aiozc.zeroconf, attempt_timeout * 1000):
                         return info
                 remaining = deadline - asyncio.get_event_loop().time()
                 if remaining <= 0:
@@ -315,7 +358,7 @@ class DiscoveryController(CoreController):
         query.add_question(DNSQuestion(name, _TYPE_SRV, _CLASS_IN))
         try:
             transport, protocol = await self.mass.loop.create_datagram_endpoint(
-                lambda: _DirectMdnsAnswerProtocol(self.aiozc.zeroconf, name),
+                lambda: _DirectMdnsAnswerProtocol(self.player_aiozc.zeroconf, name),
                 remote_addr=(address, _MDNS_PORT),
             )
         except OSError as err:
@@ -346,7 +389,7 @@ class DiscoveryController(CoreController):
         # the browser keeps the pointers fresh, a service's own records can expire before them
         return {
             record.alias_key
-            for record in self.aiozc.zeroconf.cache.async_all_by_details(
+            for record in self.player_aiozc.zeroconf.cache.async_all_by_details(
                 service_type, _TYPE_PTR, _CLASS_IN
             )
             if isinstance(record, DNSPointer) and not record.is_expired(now)
@@ -375,16 +418,18 @@ class DiscoveryController(CoreController):
         for logger_name in ("async_upnp_client", "zeroconf"):
             logging.getLogger(logger_name).setLevel(library_log_level)
 
-    def _create_aiozc(self, config: CoreConfig) -> AsyncZeroconf:
-        """Create the shared AsyncZeroconf instance for the discovery controller."""
-        zeroconf_interfaces = str(config.get_value(CONF_ZEROCONF_INTERFACES, "default"))
-        use_all_interfaces = zeroconf_interfaces == "all"
-        zc_args = get_zeroconf_args(use_all_interfaces)
-        self.logger.debug("Zeroconf configuration: %s", zc_args)
-        return AsyncZeroconf(
-            ip_version=zc_args["ip_version"],
-            interfaces=zc_args["interfaces"],
-        )
+    async def _get_player_search_ip(self) -> str | None:
+        """Return the address to keep the search for players to, None to search with aiozc."""
+        bind_ip = self.mass.streams.bind_ip
+        if bind_ip in WILDCARD_BIND_IPS or ":" in bind_ip:
+            return None
+        # empty for a loopback address, which is not on a network with players
+        picked_network = await get_ip_per_network([bind_ip])
+        local_networks = await get_ip_per_network(await get_publish_ip_candidates())
+        # nothing to leave out when the picked network is the only one aiozc is on
+        if not picked_network or picked_network.keys() == local_networks.keys():
+            return None
+        return bind_ip
 
     async def _setup_mdns_browser(self) -> None:
         """Create the global mDNS browser for all subscribed provider types."""
@@ -398,7 +443,7 @@ class DiscoveryController(CoreController):
             return
 
         self._mdns_browser = AsyncServiceBrowser(
-            self.aiozc.zeroconf,
+            self.player_aiozc.zeroconf,
             list(all_types),
             handlers=[self._on_mdns_service_state_change],
         )
@@ -538,7 +583,7 @@ class DiscoveryController(CoreController):
 
     async def _replay_mdns_discovery(self, provider: ProviderInstanceType) -> None:
         """Replay the cached mDNS services of a provider that are still on the network."""
-        zeroconf = self.aiozc.zeroconf
+        zeroconf = self.player_aiozc.zeroconf
         services = self._get_mdns_services(provider.manifest)
         trusted_since = current_time_millis() - MDNS_REPLAY_TRUSTED_AGE * 1000
         unconfirmed = {
@@ -571,7 +616,7 @@ class DiscoveryController(CoreController):
 
         :param names: The (lowercase) mDNS service instance names to ask for.
         """
-        zeroconf = self.aiozc.zeroconf
+        zeroconf = self.player_aiozc.zeroconf
         listener = _MdnsAnswerListener(names)
         zeroconf.async_add_listener(listener, None)
         try:
@@ -588,8 +633,7 @@ class DiscoveryController(CoreController):
 
     def _schedule_periodic_upnp_discovery(self) -> None:
         """Ensure the periodic SSDP discovery cycle matches active subscriptions."""
-        subscriptions, _ = self._get_upnp_subscriptions()
-        if not subscriptions:
+        if not self._get_upnp_subscriptions():
             self.mass.cancel_timer(UPNP_DISCOVERY_TIMER_ID)
             self.mass.cancel_task(UPNP_DISCOVERY_TASK_ID)
             return
@@ -606,47 +650,40 @@ class DiscoveryController(CoreController):
             task_id=UPNP_DISCOVERY_TIMER_ID,
         )
 
-    def _get_upnp_subscriptions(
-        self,
-    ) -> tuple[dict[str, list[ProviderInstanceType]], set[str]]:
+    def _get_upnp_subscriptions(self) -> dict[str, list[ProviderInstanceType]]:
         """Return active SSDP subscriptions keyed by search target."""
         subscriptions: dict[str, list[ProviderInstanceType]] = defaultdict(list)
-        broadcast_targets: set[str] = set()
-        allow_network_scan = bool(self.config.get_value(CONF_UPNP_NETWORK_SCAN))
         for provider in list(self.mass.providers):
             if not provider.available or not provider.manifest.upnp_discovery:
                 continue
             for search_target in provider.manifest.upnp_discovery:
                 subscriptions[search_target].append(provider)
-                if allow_network_scan:
-                    broadcast_targets.add(search_target)
-        return subscriptions, broadcast_targets
+        return subscriptions
 
     async def _run_upnp_discovery_cycle(self, search_targets: set[str] | None = None) -> None:
         """Run one SSDP discovery cycle for all active subscriptions."""
         try:
             async with self._upnp_run_lock:
-                subscriptions, broadcast_targets = self._get_upnp_subscriptions()
+                subscriptions = self._get_upnp_subscriptions()
                 if search_targets is not None:
                     subscriptions = {
                         search_target: providers
                         for search_target, providers in subscriptions.items()
                         if search_target in search_targets
                     }
-                    broadcast_targets.intersection_update(search_targets)
                 if not subscriptions:
                     return
 
+                # None leaves the choice of the network to the OS
+                source_ips: list[str | None] = [*await self.mass.streams.get_source_ips()] or [None]
                 for search_target, providers in subscriptions.items():
                     seen_results: set[tuple[str | None, str | None, str | None]] = set()
-                    await self._run_upnp_search(search_target, providers, seen_results)
-                    if search_target in broadcast_targets:
-                        await self._run_upnp_search(
-                            search_target,
-                            providers,
-                            seen_results,
-                            target=UPNP_DISCOVERY_BROADCAST_TARGET,
+                    await asyncio.gather(
+                        *(
+                            self._run_upnp_search(search_target, providers, seen_results, source_ip)
+                            for source_ip in source_ips
                         )
+                    )
         finally:
             self._schedule_periodic_upnp_discovery()
 
@@ -655,9 +692,16 @@ class DiscoveryController(CoreController):
         search_target: str,
         providers: list[ProviderInstanceType],
         seen_results: set[tuple[str | None, str | None, str | None]],
-        target: tuple[str, int] | None = None,
+        source_ip: str | None,
     ) -> None:
-        """Run one SSDP search and dispatch matching responses to subscribed providers."""
+        """
+        Run one SSDP search and dispatch matching responses to subscribed providers.
+
+        :param search_target: The SSDP search target to look for.
+        :param providers: The providers to hand the responses to.
+        :param seen_results: The responses handed over already, which this search adds to.
+        :param source_ip: Address of this host on the network to search, None to let the OS pick.
+        """
 
         async def on_response(discovery_info: CaseInsensitiveDict) -> None:
             dedupe_key = (
@@ -674,16 +718,16 @@ class DiscoveryController(CoreController):
                 await self._dispatch_upnp_discovery(provider, search_target, discovery_info)
 
         try:
-            if target is None:
-                await async_upnp_search(on_response, search_target=search_target)
-            else:
-                await async_upnp_search(on_response, search_target=search_target, target=target)
+            await async_upnp_search(
+                on_response,
+                search_target=search_target,
+                source=(source_ip, 0) if source_ip else None,
+            )
         except OSError as err:
-            target_label = f" via {target[0]}" if target else ""
             self.logger.warning(
                 "UPnP discovery for %s failed%s: %s",
                 search_target,
-                target_label,
+                f" from {source_ip}" if source_ip else "",
                 err,
             )
 
@@ -822,6 +866,27 @@ class _DirectMdnsAnswerProtocol(asyncio.DatagramProtocol):
             # pointer record for at least 1125 s, and the browser follows the service by it
             self._zeroconf.record_manager.async_updates_from_response(msg)
             self.answered.set()
+
+
+async def _create_player_aiozc(source_ip: str) -> AsyncZeroconf:
+    """
+    Return an AsyncZeroconf instance that only hears the devices on one network.
+
+    :param source_ip: The IPv4 address of this host on that network.
+    """
+    aiozc = AsyncZeroconf(interfaces=[source_ip], ip_version=IPVersion.V4Only)
+    try:
+        await aiozc.zeroconf.async_wait_for_start()
+        if sys.platform == "linux":
+            # Linux gives a multicast socket what arrives for a group on any network another
+            # socket of this host joined it on, so without this it hears the networks of aiozc
+            # as well
+            for reader in aiozc.zeroconf.engine.readers:
+                reader.sock.setsockopt(socket.IPPROTO_IP, _IP_MULTICAST_ALL, 0)
+    except BaseException:
+        await aiozc.async_close()
+        raise
+    return aiozc
 
 
 def _get_mdns_subscriptions(manifest: ProviderManifest) -> list[tuple[str, str]]:

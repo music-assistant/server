@@ -29,6 +29,7 @@ from music_assistant_models.media_items import (
 from music_assistant.constants import PlaylistPlayableItem
 from music_assistant.controllers.cache.constants import BYPASS_CACHE
 from music_assistant.controllers.music.constants import CACHE_CATEGORY_LISTINGS
+from music_assistant.controllers.webserver.helpers.auth_middleware import user_auth_context
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.plugin import PluginProvider
 
@@ -103,6 +104,7 @@ class _StubPlaylistPlugin(PluginProvider):
         :param tracks: The tracks the plugin composes.
         """
         self.tracks = tracks
+        self.is_dynamic = False
         self.pages_fetched = 0
         self.config = MagicMock()
         self.config.instance_id = "smart_playlist"
@@ -110,6 +112,10 @@ class _StubPlaylistPlugin(PluginProvider):
         self.manifest.domain = "smart_playlist"
         self.logger = MagicMock()
         self.available = True
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Return the playlist, dynamic when the test says so."""
+        return _playlist(self.instance_id, prov_playlist_id, is_dynamic=self.is_dynamic)
 
     async def get_playlist_tracks(self, prov_playlist_id: str, page: int = 0) -> list[Track]:
         """Return the composed tracks on the first page."""
@@ -364,16 +370,69 @@ async def test_a_dynamic_playlist_is_never_cached(mass: MusicAssistant) -> None:
     )
 
 
-async def test_playlists_music_assistant_composes_are_never_cached(mass: MusicAssistant) -> None:
-    """The builtin provider's and the plugins' playlists are composed anew for every request."""
+async def test_playlists_of_the_builtin_provider_are_never_cached(mass: MusicAssistant) -> None:
+    """The builtin provider's playlists are composed anew for every request."""
     builtin = _StubPlaylistProvider(_playlist_tracks(2), instance_id="builtin")
+    with _with_provider(mass, builtin):
+        for _ in range(2):
+            tracks = await mass.music.playlists.tracks("composed", "builtin")
+            assert _ids(tracks) == ["t1", "t2"]
+    assert builtin.pages_fetched == 4
+
+
+async def test_a_playlist_of_a_plugin_is_composed_once_to_page_through(
+    mass: MusicAssistant,
+) -> None:
+    """The pages, sorts and searches of a plugin's playlist come from one listing."""
+    plugin = _StubPlaylistPlugin(_playlist_tracks(6))
+
+    async def _tracks(**kwargs: Any) -> list[str]:
+        return _ids(await mass.music.playlists.tracks("paged", plugin.instance_id, **kwargs))
+
+    with _with_provider(mass, plugin):
+        assert await _tracks(limit=0) == ["t1", "t2", "t3", "t4", "t5", "t6"]
+        assert await _tracks(limit=4) == ["t1", "t2", "t3", "t4"]
+        assert await _tracks(limit=4, offset=4) == ["t5", "t6"]
+        assert await _tracks(search="song 01") == ["t1"]
+        # the page with the tracks and the empty one that ends the playlist
+        assert plugin.pages_fetched == 2
+        plugin.tracks = plugin.tracks[:1]
+        assert await _tracks(force_refresh=True) == ["t1"]
+        assert await _tracks() == ["t1"]
+    assert plugin.pages_fetched == 4
+
+
+async def test_a_playlist_of_a_plugin_is_kept_per_user(mass: MusicAssistant) -> None:
+    """A user never gets the playlist a plugin composed for somebody else."""
+    tracks = _playlist_tracks(2)
+    plugin = _StubPlaylistPlugin(tracks)
+
+    async def _tracks(user: User | None, composed: list[Track]) -> list[str]:
+        plugin.tracks = composed
+        with user_auth_context(user):
+            return _ids(await mass.music.playlists.tracks("personal", plugin.instance_id))
+
+    with _with_provider(mass, plugin):
+        assert await _tracks(USER_A, tracks[:1]) == ["t1"]
+        assert await _tracks(USER_B, tracks[1:]) == ["t2"]
+        assert await _tracks(None, tracks) == ["t1", "t2"]
+        # each is served what was composed for them, whatever the plugin lists by now
+        assert await _tracks(USER_A, []) == ["t1"]
+        assert await _tracks(USER_B, []) == ["t2"]
+
+
+async def test_a_dynamic_playlist_of_a_plugin_is_never_cached(mass: MusicAssistant) -> None:
+    """A plugin's dynamic playlist hands out a fresh sample, by provider or library id."""
     plugin = _StubPlaylistPlugin(_playlist_tracks(2))
-    for provider in (builtin, plugin):
-        with _with_provider(mass, provider):
-            for _ in range(2):
-                tracks = await mass.music.playlists.tracks("composed", provider.instance_id)
-                assert _ids(tracks) == ["t1", "t2"]
-    assert builtin.pages_fetched == plugin.pages_fetched == 4
+    plugin.is_dynamic = True
+    db_playlist = await mass.music.playlists.add_item_to_library(
+        _playlist(plugin.instance_id, "dyn_lib", is_dynamic=True)
+    )
+    with _with_provider(mass, plugin):
+        for _ in range(2):
+            await mass.music.playlists.tracks("dyn", plugin.instance_id)
+            await mass.music.playlists.tracks(db_playlist.item_id, "library")
+    assert plugin.pages_fetched == 8
 
 
 async def test_the_favorite_state_of_a_playlist_is_the_calling_users(

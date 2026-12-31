@@ -764,7 +764,8 @@ async def test_add_playlist_tracks_creates_and_runs_background_task(
     handler_called = asyncio.Event()
 
     async def fake_get_library_item(_db_playlist_id: int) -> SimpleNamespace:
-        return SimpleNamespace(name="Test playlist", access=None)
+        mapping = SimpleNamespace(provider_domain="builtin", provider_instance="builtin")
+        return SimpleNamespace(name="Test playlist", access=None, provider_mappings=[mapping])
 
     async def fake_handle_add_playlist_tracks(
         db_playlist_id: str | int,
@@ -1150,3 +1151,48 @@ async def test_schedule_update_metadata_uses_managed_background_task(
         await asyncio.sleep(0.01)
     else:
         raise AssertionError("Metadata lookup task did not finish successfully")
+
+
+async def test_schedule_update_metadata_goes_ahead_of_pending_work(
+    mass_minimal: MusicAssistant,
+    tasks_controller: TasksController,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The metadata update of an opened item runs before background work queued earlier."""
+    metadata = MetaDataController(mass_minimal)
+    mass_minimal.metadata = metadata
+    execution_order: list[str] = []
+    blocker = asyncio.Event()
+
+    async def blocking_handler() -> None:
+        await blocker.wait()
+
+    async def sync_handler() -> None:
+        execution_order.append("sync")
+
+    async def fake_update_metadata(item: object) -> object:
+        execution_order.append("metadata")
+        return item
+
+    monkeypatch.setattr(metadata, "update_metadata", fake_update_metadata)
+    tasks_controller._max_concurrent_tasks = 1
+    tasks_controller.run_background_task(name="blocker", handler=blocking_handler)
+    tasks_controller.run_background_task(name="sync", handler=sync_handler)
+    metadata.schedule_update_metadata(
+        cast(
+            "Any",
+            SimpleNamespace(
+                name="Test Artist",
+                media_type=MediaType.ARTIST,
+                provider="library",
+                uri="artist://library/123",
+                metadata=SimpleNamespace(last_refresh=0),
+                provider_mappings=[SimpleNamespace(in_library=True)],
+            ),
+        )
+    )
+
+    blocker.set()
+    await asyncio.sleep(0.1)
+
+    assert execution_order == ["metadata", "sync"]
