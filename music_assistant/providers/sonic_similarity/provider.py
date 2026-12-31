@@ -42,6 +42,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     _parse_row,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sonic_similarity.clap_index import ClapIndex
 from music_assistant.providers.sonic_similarity.constants import (
@@ -662,7 +663,9 @@ class SonicSimilarityPlugin(PluginProvider):
 
         # Text-encoder line - encoder state is independent of the index.
         if bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH)):
-            if self._text_encoder is not None:
+            if not self._text_encoder_runs_here:
+                text = "Text encoder: not available, this server can not run it"
+            elif self._text_encoder is not None:
                 text = "Text encoder: loaded (warm)"
             else:
                 text = "Text encoder: cold (downloads on first query, ~500MB)"
@@ -1744,6 +1747,15 @@ class SonicSimilarityPlugin(PluginProvider):
     # Optional natural-language text search (lazy GPT2 text encoder)
     # ------------------------------------------------------------------
 
+    @property
+    def _text_encoder_runs_here(self) -> bool:
+        """Return whether this server can run the text encoder: not where it can not analyse."""
+        # the encoder is a model of Sonic Analysis and has the same hardware requirements
+        sonic_analysis = self.mass.get_provider(AA_PROVIDER_DOMAIN)
+        return not isinstance(sonic_analysis, AudioAnalysisProvider) or (
+            sonic_analysis.analyses_locally
+        )
+
     async def _get_text_encoder(self) -> Any:
         """
         Return a CLAP wrapper with the text encoder loaded; lazy-load on first call.
@@ -1751,6 +1763,8 @@ class SonicSimilarityPlugin(PluginProvider):
         Re-entrancy is guarded by self._text_encoder_lock so that two concurrent
         first-callers can't both pay the ~30s download + load cost.
         """
+        if not self._text_encoder_runs_here:
+            return None
         existing = self._text_encoder
         if existing is not None:
             return existing

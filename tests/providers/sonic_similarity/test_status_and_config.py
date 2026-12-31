@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.providers.sonic_similarity import SonicSimilarityPlugin
 from music_assistant.providers.sonic_similarity import clap_index as clap_index_module
 from music_assistant.providers.sonic_similarity import provider as provider_module
@@ -102,6 +103,23 @@ class TestCollectStatusText:
 
         lowered = text.lower()
         assert ("cold" in lowered) or ("downloads on first query" in lowered)
+
+    @pytest.mark.asyncio
+    async def test_text_encoder_message_where_this_server_can_not_run_it(
+        self, mock_mass: MagicMock, make_plugin: Callable[..., Any]
+    ) -> None:
+        """Where a worker analyses for Sonic Analysis, the status tells text search is off."""
+        plugin = make_plugin(
+            text_search_enabled=True,
+            signatures={("spotify", "a"): [0.1] * 18},
+        )
+        mock_mass.get_provider.return_value = MagicMock(
+            spec=AudioAnalysisProvider, analyses_locally=False
+        )
+
+        _eighteen, _clap, text = plugin._collect_status_text()
+
+        assert text == "Text encoder: not available, this server can not run it"
 
 
 class TestGetConfigEntries:

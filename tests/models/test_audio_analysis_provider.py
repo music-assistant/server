@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -13,13 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import ContentType, MediaType
+from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
+from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     AudioAnalysisProvider,
     InstrumentedSemaphore,
+    RemoteOnlyAnalysisProvider,
+    host_can_analyse,
 )
 from tests.common import collect_loop_errors
 
@@ -862,6 +866,110 @@ async def test_start_analysis_declines_while_unloading() -> None:
     version_lookup = provider.mass.streams.audio_analysis.get_audio_analysis_version
     version_lookup.assert_not_awaited()  # type: ignore[attr-defined]
     assert "s" not in provider._sessions
+
+
+@pytest.mark.asyncio
+async def test_start_analysis_declines_without_a_worker_on_a_host_that_can_not_analyse(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A provider that does not analyse here declines quietly: no models, failure or warning."""
+    provider = _make_provider()
+    provider.takes_analysis_audio = True
+    provider.analyses_locally = False
+    provider.has_unloadable_models = True
+    provider.ensure_models_loaded = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    provider._start_analysis = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    streamdetails = MagicMock()
+    streamdetails.duration = 120
+
+    audio_format = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=44100, channels=2)
+
+    with caplog.at_level(logging.DEBUG):
+        accepted = await provider.start_analysis("s", streamdetails, audio_format)
+
+    assert accepted is False
+    provider.mass.streams.audio_analysis.worker_pool.take.assert_called_once_with(  # type: ignore[attr-defined]
+        "s", "test_stub_provider", 1
+    )
+    provider.ensure_models_loaded.assert_not_awaited()
+    provider._start_analysis.assert_not_awaited()
+    record_failure = provider.mass.streams.audio_analysis.record_analysis_failure
+    record_failure.assert_not_awaited()  # type: ignore[attr-defined]
+    assert "s" not in provider._sessions
+    assert [record for record in caplog.records if record.levelno > logging.DEBUG] == []
+
+
+@pytest.mark.parametrize("workers", [[], [MagicMock()]], ids=["no-worker", "worker-paired"])
+@pytest.mark.asyncio
+async def test_host_that_passes_the_hardware_check_analyses_itself(workers: list[Any]) -> None:
+    """A host that passes the check analyses itself, whether a worker is paired or not."""
+    mass = MagicMock()
+    mass.streams.audio_analysis.worker_pool.workers = workers
+
+    with patch(
+        "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
+        new=AsyncMock(),
+    ) as check:
+        can_analyse = await host_can_analyse(
+            mass, feature_name="Stub", min_memory_gb=4.0, min_cpu_cores=2
+        )
+
+    assert can_analyse is True
+    check.assert_awaited_once_with(
+        feature_name="Stub", min_memory_gb=4.0, min_cpu_cores=2, require_ml_inference=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_host_that_fails_the_hardware_check_leaves_analysis_to_a_paired_worker() -> None:
+    """A failed check is no error while a worker is paired: the host just does not analyse."""
+    mass = MagicMock()
+    mass.streams.audio_analysis.worker_pool.workers = [MagicMock()]
+
+    with patch(
+        "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
+        new=AsyncMock(side_effect=UnsupportedSystemError("Stub needs more memory")),
+    ):
+        can_analyse = await host_can_analyse(
+            mass, feature_name="Stub", min_memory_gb=4.0, min_cpu_cores=2
+        )
+
+    assert can_analyse is False
+
+
+@pytest.mark.asyncio
+async def test_host_that_fails_the_hardware_check_fails_without_a_paired_worker() -> None:
+    """Without a paired worker a failed check stays the error of the check."""
+    mass = MagicMock()
+    mass.streams.audio_analysis.worker_pool.workers = []
+
+    with (
+        patch(
+            "music_assistant.models.audio_analysis_provider.verify_system_meets_requirements",
+            new=AsyncMock(side_effect=UnsupportedSystemError("Stub needs more memory")),
+        ),
+        pytest.raises(UnsupportedSystemError, match="Stub needs more memory"),
+    ):
+        await host_can_analyse(mass, feature_name="Stub", min_memory_gb=4.0, min_cpu_cores=2)
+
+
+@pytest.mark.asyncio
+async def test_provider_for_a_host_that_can_not_analyse_tells_so_in_its_settings() -> None:
+    """The settings of the remote-only provider hold one note, with the provider's name in it."""
+    mass, manifest, config = _provider_arguments()
+    manifest.name = "Stub Analysis"
+    provider = RemoteOnlyAnalysisProvider(mass, manifest, config, supported_features=set())
+
+    entries = await provider.get_config_entries()
+
+    assert [(entry.key, entry.type) for entry in entries] == [
+        ("analysis_on_worker_only", ConfigEntryType.ALERT)
+    ]
+    assert (entries[0].translation_owner, entries[0].translation_params) == (
+        "core.streams",
+        ["Stub Analysis"],
+    )
+    assert provider.analyses_locally is False
 
 
 @pytest.mark.asyncio
