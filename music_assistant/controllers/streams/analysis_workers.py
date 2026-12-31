@@ -245,13 +245,21 @@ class WorkerConnection:
     async def _send_end(self, offload: _Offload) -> None:
         """Send the analysis audio that is still held back, then the end of the audio."""
         assert self._audio is not None  # for type checking
-        await self._send_audio(await offload(self._audio.flush))
-        await self._link.send(MessageType.END)
+        loop = self._mass.loop
+        # when the worker must have taken the end and have answered; a chunk of the stream
+        # is a second of audio
+        due = loop.time() + max(LINK_ANSWER_SECONDS, self._chunks_sent)
+        try:
+            async with asyncio.timeout_at(due):
+                await self._send_audio(await offload(self._audio.flush))
+                await self._link.send(MessageType.END)
+        except TimeoutError:
+            self._close_unanswered()
+            return
         self._ended = True
-        # a chunk of the stream is a second of audio
-        self._answers_due = self._mass.loop.call_later(
-            max(LINK_ANSWER_SECONDS, self._chunks_sent), self._close_unanswered
-        )
+        # the last answer can come in while the end is sent, which ends the link
+        if not self._closed:
+            self._answers_due = loop.call_at(due, self._close_unanswered)
 
     async def _send_audio(self, chunks: list[bytes]) -> None:
         """Send chunks of analysis audio, after the start message when they are the first."""
@@ -271,10 +279,9 @@ class WorkerConnection:
             await self._link.send(MessageType.AUDIO, chunk)
 
     def _close_unanswered(self) -> None:
-        """Close the link of a worker whose answers did not come in time."""
+        """Close the link of a worker that did not answer the end of the audio in time."""
         LOGGER.warning(
-            "Closing a link of analysis worker %s: it did not answer in time after the end "
-            "of the audio",
+            "Closing a link of analysis worker %s: it did not answer the end of the audio in time",
             self.worker.name,
         )
         self.close()
@@ -328,10 +335,14 @@ class AnalysisWorkerPool:
         """
         Pair a worker, returning its record with the new key it opens its links with.
 
+        An id that is paired already gets a new key and loses its open links.
+
         :param worker_id: The id the worker chose for itself.
         :param name: The name of the worker to show to the user.
         """
         worker = PairedWorker(worker_id, name, secrets.token_bytes(LINK_KEY_SIZE), int(time.time()))
+        for connection in self.connections_of(worker_id):
+            connection.close()
         self._workers[worker_id] = worker
         self._store_workers()
         return worker
@@ -441,6 +452,8 @@ class AnalysisWorkerPool:
                 }
                 for worker in self._workers.values()
             ],
+            # a crash must not lose a pairing, nor bring back a worker that was unpaired
+            immediate=True,
         )
 
 

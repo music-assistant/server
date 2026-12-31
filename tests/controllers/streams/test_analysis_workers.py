@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from datetime import UTC, datetime
+from functools import partial
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +23,7 @@ from music_assistant.controllers.streams import analysis_link, analysis_workers
 from music_assistant.controllers.streams.analysis_link import (
     CLOSE_NOT_PAIRED,
     CLOSE_UNSUPPORTED_PROTOCOL,
+    LINK_ANSWER_SECONDS,
     LINK_PATH,
     MAX_FRAME_SIZE,
     AnalysisLink,
@@ -42,7 +46,7 @@ from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalys
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 
     from music_assistant_models.streamdetails import StreamDetails
 
@@ -64,6 +68,10 @@ STREAM_CHUNKS = [
     for second in range(3)
 ]
 TRACK_MESSAGES = [MessageType.START, *[MessageType.AUDIO] * 3, MessageType.END]
+# how the server closes the WebSocket of a worker it does not know
+NOT_PAIRED = (CLOSE_NOT_PAIRED, b"Not paired with this server")
+# a handshake message of either end: a key of 32 bytes and the 16 bytes that vouch for it
+HANDSHAKE_MESSAGE_SIZE = 48
 
 
 class _EchoProvider(AudioAnalysisProvider):
@@ -126,12 +134,15 @@ class _Config:
 
     def __init__(self) -> None:
         self.data: dict[str, Any] = {}
+        # per key whether its last value was to be saved at once
+        self.saved_at_once: dict[str, bool] = {}
 
     def get(self, key: str, default: Any = None) -> Any:
         return self.data.get(key, default)
 
-    def set(self, key: str, value: Any) -> None:
+    def set(self, key: str, value: Any, immediate: bool = False) -> None:
         self.data[key] = value
+        self.saved_at_once[key] = immediate
 
     def ensure_core_config_base(self, core_module: str) -> None:
         pass
@@ -141,6 +152,54 @@ class _Config:
 
     def decrypt_string(self, value: str) -> str:
         return value.removeprefix(ENCRYPT_SUFFIX)[::-1]
+
+
+class _Deadlines:
+    """The asyncio of a module, which keeps every deadline that module takes."""
+
+    def __init__(self) -> None:
+        self.taken: list[asyncio.Timeout] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio, name)
+
+    def timeout(self, delay: float | None) -> asyncio.Timeout:
+        self.taken.append(asyncio.timeout(delay))
+        return self.taken[-1]
+
+    def timeout_at(self, when: float | None) -> asyncio.Timeout:
+        self.taken.append(asyncio.timeout_at(when))
+        return self.taken[-1]
+
+
+class _Socket:
+    """A WebSocket without a network: it hands out its frames and keeps what it is sent."""
+
+    def __init__(self, *frames: bytes | Callable[[list[bytes]], bytes]) -> None:
+        # a frame that is a function is made from what was sent until then
+        self._frames = list(frames)
+        self.sent: list[bytes] = []
+        # raised by every send, for a connection that is gone
+        self.send_error: Exception | None = None
+        # the code and the reason of its first close, which is the one a peer sees
+        self.closed_with: tuple[int, bytes] | None = None
+
+    async def receive(self) -> aiohttp.WSMessage:
+        if not self._frames:
+            return aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
+        frame = self._frames.pop(0)
+        data = frame if isinstance(frame, bytes) else frame(self.sent)
+        return aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, data, None)
+
+    async def send_bytes(self, data: bytes) -> None:
+        if self.send_error is not None:
+            raise self.send_error
+        self.sent.append(bytes(data))
+
+    async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+        if self.closed_with is None:
+            self.closed_with = (code, message)
+        return True
 
 
 class _Worker:
@@ -246,6 +305,8 @@ class _Rig:
         self.controller = controller
         self.config = config
         self.pool = controller.worker_pool
+        # the time on the clock of the server, which stands still
+        self.now: float = controller.mass.loop.time()
         self.url = url
         self.http_session = http_session
         self.provider = _EchoProvider(controller.mass)
@@ -296,6 +357,15 @@ class _Rig:
         chunk_bytes: list[int] = extra_data["chunk_bytes"]
         return chunk_bytes
 
+    def timers_of(self, connection: WorkerConnection) -> list[tuple[Any, ...]]:
+        """Return the arguments of every timer that was set to call a connection."""
+        loop = cast("MagicMock", self.controller.mass.loop)
+        return [
+            call.args
+            for call in loop.method_calls
+            if any(getattr(argument, "__self__", None) is connection for argument in call.args)
+        ]
+
     def nothing_recorded(self) -> bool:
         """Return whether no analysis was stored and no failure was recorded."""
         stored = self.controller.set_audio_analysis.await_count  # type: ignore[attr-defined]
@@ -314,6 +384,8 @@ async def rig() -> AsyncIterator[_Rig]:
         return tasks[-1]
 
     mass.create_task = _create_task
+    # ahead of the real clock, so that no deadline of a session passes by itself
+    mass.loop.time.return_value = asyncio.get_running_loop().time() + 1000
     mass.config = config = _Config()
     streams = MagicMock()
     streams.mass = mass
@@ -794,33 +866,118 @@ async def test_worker_that_never_answers_loses_its_link_in_time(
     worker = await rig.connect_idle()
     worker.may_answer.clear()
     (connection,) = rig.pool.connections_of(WORKER_ID)
-    timers = cast("MagicMock", rig.controller.mass.loop.call_later)
-    with patch.object(analysis_workers, "LINK_ANSWER_SECONDS", least):
+    loop = cast("MagicMock", rig.controller.mass.loop)
+    deadlines = _Deadlines()
+    with (
+        patch.object(analysis_workers, "LINK_ANSWER_SECONDS", least),
+        patch.object(analysis_workers, "asyncio", deadlines),
+    ):
         await _start("track", rig.provider, rig.other)
         for chunk in STREAM_CHUNKS:
             await rig.provider.feed_pcm_chunk("track", chunk)
             await rig.other.feed_pcm_chunk("track", chunk)
+        # the clock goes on from here, each time it is read
+        loop.time.side_effect = itertools.count(rig.now, 50.0).__next__
         waiting = asyncio.gather(rig.provider.finalize("track"), rig.other.finalize("track"))
         await _until(lambda: connection._ended)
-    due = [
-        call.args
-        for call in timers.call_args_list
-        if getattr(call.args[1], "__self__", None) is connection
-    ]
-    # the three seconds of audio that were sent, or the least a worker gets when that is more
-    assert [seconds for seconds, _ in due] == [due_in]
+    due = rig.timers_of(connection)
+    # the three seconds of audio that were sent, or the least a worker gets when that is more,
+    # from the moment the server started to send the end
+    assert [when for when, _ in due] == [rig.now + due_in]
+    assert [deadline.when() for deadline in deadlines.taken] == [rig.now + due_in]
     assert not waiting.done()
 
     due[0][1]()
 
     assert connection.closed
     await waiting
-    assert "analysis worker Worker: it did not answer in time" in caplog.text
-    timers.return_value.cancel.assert_called_with()
+    assert caplog.text.count("Worker: it did not answer the end of the audio in time") == 1
+    loop.call_at.return_value.cancel.assert_called_with()
     await _until(lambda: not rig.pool.connections_of(WORKER_ID))
     assert "track" not in rig.provider._sessions
     assert "track" not in rig.other._sessions
     assert rig.nothing_recorded()
+
+
+@pytest.mark.parametrize("held", [MessageType.AUDIO, MessageType.END], ids=["audio", "end"])
+async def test_end_of_the_audio_that_is_not_taken_ends_the_link_in_time(
+    rig: _Rig, caplog: pytest.LogCaptureFixture, held: MessageType
+) -> None:
+    """A worker that takes no more data at the end of the audio is not waited on forever."""
+    worker = await rig.connect_idle()
+    (connection,) = rig.pool.connections_of(WORKER_ID)
+    send = AnalysisLink.send
+    stuck = asyncio.Event()
+
+    async def _never_taken(
+        link: AnalysisLink, kind: MessageType, payload: dict[str, Any] | bytes = b""
+    ) -> None:
+        if kind is held:
+            stuck.set()
+            await asyncio.Event().wait()
+        await send(link, kind, payload)
+
+    deadlines = _Deadlines()
+    await _start("track", rig.provider, rig.other)
+    for chunk in STREAM_CHUNKS:
+        await rig.provider.feed_pcm_chunk("track", chunk)
+        await rig.other.feed_pcm_chunk("track", chunk)
+    with (
+        patch.object(AnalysisLink, "send", _never_taken),
+        patch.object(analysis_workers, "asyncio", deadlines),
+    ):
+        waiting = asyncio.gather(rig.provider.finalize("track"), rig.other.finalize("track"))
+        await stuck.wait()
+        # the end is sent on the time a worker gets for its answers
+        assert [deadline.when() for deadline in deadlines.taken] == [rig.now + LINK_ANSWER_SECONDS]
+        deadlines.taken[0].reschedule(asyncio.get_running_loop().time())
+        await waiting
+
+    assert not connection._lock.locked()
+    assert connection.closed
+    assert caplog.text.count("Worker: it did not answer the end of the audio in time") == 1
+    assert rig.timers_of(connection) == []
+    await worker.task
+    assert worker.ended is not None
+    assert MessageType.END not in worker.kinds
+    await _until(lambda: not rig.pool.connections_of(WORKER_ID))
+    assert "track" not in rig.provider._sessions
+    assert "track" not in rig.other._sessions
+    assert rig.nothing_recorded()
+    await rig.connect_idle()
+    assert rig.pool.take("next", DOMAIN, VERSIONS[DOMAIN]) is not None
+
+
+async def test_last_answer_while_the_end_is_sent_leaves_no_deadline(
+    rig: _Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A worker that has answered before the server is back from sending the end is done."""
+    await rig.connect_idle()
+    (connection,) = rig.pool.connections_of(WORKER_ID)
+    send = AnalysisLink.send
+    back = asyncio.Event()
+
+    async def _slow_to_return(
+        link: AnalysisLink, kind: MessageType, payload: dict[str, Any] | bytes = b""
+    ) -> None:
+        await send(link, kind, payload)
+        if kind is MessageType.END:
+            await back.wait()
+
+    with patch.object(AnalysisLink, "send", _slow_to_return):
+        await _start("track", rig.provider, rig.other)
+        for chunk in STREAM_CHUNKS:
+            await rig.provider.feed_pcm_chunk("track", chunk)
+            await rig.other.feed_pcm_chunk("track", chunk)
+        waiting = asyncio.gather(rig.provider.finalize("track"), rig.other.finalize("track"))
+        # both answers are in, which ends the link
+        await _until(lambda: connection.closed)
+        back.set()
+        await waiting
+
+    assert sorted(rig.stored_for()) == [DOMAIN, OTHER]
+    assert rig.timers_of(connection) == []
+    assert "in time" not in caplog.text
 
 
 async def test_start_that_is_cancelled_releases_the_link(rig: _Rig) -> None:
@@ -865,15 +1022,23 @@ async def test_start_that_is_cancelled_releases_the_link(rig: _Rig) -> None:
 async def test_handshake_has_one_deadline_that_a_ping_does_not_move(rig: _Rig, stage: str) -> None:
     """A peer that only pings, before its handshake or before its hello, is closed in time."""
     noise = analysis_link._start_noise(WORKER_ID, rig.paired.key, initiator=True)
+    deadlines = _Deadlines()
     frame = None
-    with patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0.01):
+    with patch.object(analysis_link, "asyncio", deadlines):
         async with rig.http_session.ws_connect(
             f"{rig.url}{LINK_PATH}", autoping=False
         ) as websocket:
             if stage == "hello":
                 await websocket.send_bytes(WORKER_ID.encode())
                 await websocket.send_bytes(bytes(noise.write_message()))
-            # far more pings than the time of a handshake has room for
+                # the answer of the server, which took the handshake and waits for the hello
+                assert (await websocket.receive()).type is aiohttp.WSMsgType.BINARY
+            # a pong tells that the server reads the WebSocket, on the time of its handshake
+            await websocket.ping()
+            assert (await websocket.receive()).type is aiohttp.WSMsgType.PONG
+            (deadline,) = deadlines.taken
+            deadline.reschedule(asyncio.get_running_loop().time() + 0.01)
+            # far more pings than the time that is left has room for
             for _ in range(20000):
                 await websocket.ping()
                 frame = await websocket.receive()
@@ -882,6 +1047,7 @@ async def test_handshake_has_one_deadline_that_a_ping_does_not_move(rig: _Rig, s
 
     assert frame is not None
     assert frame.type is aiohttp.WSMsgType.CLOSE
+    assert frame.data != CLOSE_NOT_PAIRED
     assert rig.pool.connections_of(WORKER_ID) == []
 
 
@@ -917,6 +1083,8 @@ async def test_paired_workers_are_stored_with_their_key_encrypted(rig: _Rig) -> 
     }
     assert record["key"].startswith(ENCRYPT_SUFFIX)
     assert rig.paired.key.hex() not in record["key"]
+    # not after the delay of a config change: a crash in that time would lose the pairing
+    assert rig.config.saved_at_once == {"core/streams/analysis_workers": True}
     reloaded = AnalysisWorkerPool(rig.controller.mass)
     reloaded.setup()
     assert reloaded.workers == [rig.paired]
@@ -939,6 +1107,174 @@ async def test_removed_worker_loses_its_links(rig: _Rig) -> None:
     assert rig.config.data["core/streams/analysis_workers"] == []
     with pytest.raises(AnalysisLinkError):
         await rig.connect()
+
+
+async def test_worker_that_is_paired_again_loses_the_links_of_its_old_key(rig: _Rig) -> None:
+    """Pairing an id again closes its links, the one in use too, and its old key is no key."""
+    workers = [await rig.connect_idle(), await rig.connect_idle()]
+    await _start("track", rig.provider, rig.other)
+    await rig.provider.feed_pcm_chunk("track", STREAM_CHUNKS[0])
+    in_use, idle = rig.pool.connections_of(WORKER_ID)
+    assert (in_use.session_id, idle.session_id) == ("track", None)
+    old_key = rig.paired.key
+
+    renewed = rig.pool.add_worker(WORKER_ID, "Worker")
+
+    assert renewed.key != old_key
+    assert (in_use.closed, idle.closed) == (True, True)
+    for worker in workers:
+        await worker.task
+        assert worker.ended is not None
+    await _until(lambda: not rig.pool.connections_of(WORKER_ID))
+    await asyncio.gather(rig.provider.finalize("track"), rig.other.finalize("track"))
+    assert "track" not in rig.provider._sessions
+    assert "track" not in rig.other._sessions
+    assert rig.nothing_recorded()
+    with pytest.raises(AnalysisLinkError) as refused:
+        await rig.connect(key=old_key)
+    assert refused.value.close_code == CLOSE_NOT_PAIRED
+    rig.paired = renewed
+    await rig.connect_idle()
+    assert rig.pool.take("next", DOMAIN, VERSIONS[DOMAIN]) is not None
+
+
+def _spoil() -> Iterator[tuple[str, Callable[[bytes], bytes]]]:
+    """Return the ways to make a handshake message into one that is none, each with its name."""
+
+    def _replace(other: bytes, _: bytes) -> bytes:
+        return other
+
+    def _cut(size: int, message: bytes) -> bytes:
+        return message[:size]
+
+    def _extend(message: bytes) -> bytes:
+        return message + bytes(1)
+
+    def _change_bit(index: int, message: bytes) -> bytes:
+        changed = bytes((message[index] ^ (1 << index % 8),))
+        return message[:index] + changed + message[index + 1 :]
+
+    random = np.random.default_rng(1)
+    for size in (*range(130), 1000, 65000):
+        yield f"{size} random bytes", partial(_replace, random.bytes(size))
+        yield f"{size} zero bytes", partial(_replace, bytes(size))
+    for size in range(HANDSHAKE_MESSAGE_SIZE):
+        yield f"cut to {size} bytes", partial(_cut, size)
+    yield "a byte more", _extend
+    for index in range(HANDSHAKE_MESSAGE_SIZE):
+        yield f"a changed bit in byte {index}", partial(_change_bit, index)
+
+
+async def test_handshake_that_is_none_is_refused_like_a_wrong_key() -> None:
+    """Whatever a peer sends as its handshake, the server ends it the way it ends a wrong key."""
+    key = bytes(range(32))
+
+    def _first_message(worker_id: str = WORKER_ID, key: bytes = key) -> bytes:
+        noise = analysis_link._start_noise(worker_id, key, initiator=True)
+        return bytes(noise.write_message())
+
+    async def _ending(worker_id: bytes, message: bytes) -> tuple[str, Any, int]:
+        """Return the error a handshake ends in, how it is closed and what the peer was sent."""
+        socket = _Socket(worker_id, message)
+        try:
+            await AnalysisLink.accept(cast("web.WebSocketResponse", socket), {WORKER_ID: key}.get)
+        except Exception as err:  # noqa: BLE001 - the test is about which error it is
+            return type(err).__name__, socket.closed_with, len(socket.sent)
+        return "none", socket.closed_with, len(socket.sent)
+
+    valid = _first_message()
+    assert len(valid) == HANDSHAKE_MESSAGE_SIZE
+    # a peer that holds the key can send, as its own key of this link, bytes that are no key:
+    # that shows when the server makes its answer
+    forged = analysis_link._start_noise(WORKER_ID, key, initiator=True)
+    forged.noise_protocol.handshake_state.e = SimpleNamespace(public_bytes=bytes(32))
+    cases = {what: spoil(valid) for what, spoil in _spoil()}
+    cases["another key"] = _first_message(key=bytes(32))
+    cases["the handshake of another id"] = _first_message("worker-2")
+    cases["a key that is no key"] = bytes(forged.write_message())
+    ids = {
+        "an id that is not paired": (b"worker-2", _first_message("worker-2")),
+        "no id": (b"", valid),
+        "an id that is no text": (b"\xff\xfe\x00", valid),
+        "a long id": (bytes(60000), valid),
+    }
+
+    endings = {what: await _ending(WORKER_ID.encode(), message) for what, message in cases.items()}
+    endings |= {what: await _ending(*case) for what, case in ids.items()}
+
+    # the handshake itself gets its answer, and ends here for want of a hello
+    assert await _ending(WORKER_ID.encode(), valid) == ("AnalysisLinkError", (1000, b""), 1)
+    refused = ("AnalysisLinkError", NOT_PAIRED, 0)
+    assert {what: ending for what, ending in endings.items() if ending != refused} == {}
+    assert len(endings) == 368
+
+
+async def test_answer_that_is_no_handshake_ends_the_link_of_a_worker() -> None:
+    """Whatever a server answers to the handshake of a worker, the worker ends the link."""
+    key = bytes(range(32))
+
+    def _answer(sent: list[bytes]) -> bytes:
+        noise = analysis_link._start_noise(WORKER_ID, key, initiator=False)
+        noise.read_message(sent[1])
+        return bytes(noise.write_message())
+
+    http_session = MagicMock()
+    http_session.ws_connect = AsyncMock()
+
+    async def _ending(spoil: Callable[[bytes], bytes]) -> tuple[str, Any, int]:
+        """Return the error a handshake ends in, how it is closed and what the server was sent."""
+
+        def _spoiled_answer(sent: list[bytes]) -> bytes:
+            return spoil(_answer(sent))
+
+        socket = _Socket(_spoiled_answer)
+        http_session.ws_connect.return_value = socket
+        try:
+            await AnalysisLink.connect(http_session, "http://server", WORKER_ID, key, VERSIONS)
+        except Exception as err:  # noqa: BLE001 - the test is about which error it is
+            return f"{type(err).__name__}: {err}", socket.closed_with, len(socket.sent)
+        return "none", socket.closed_with, len(socket.sent)
+
+    endings = {what: await _ending(spoil) for what, spoil in _spoil()}
+
+    # the handshake itself is taken: the hello follows it
+    assert await _ending(bytes) == ("none", None, 3)
+    failed = ("AnalysisLinkError: Handshake with the server failed", (1000, b""), 2)
+    assert {what: ending for what, ending in endings.items() if ending != failed} == {}
+    assert len(endings) == 361
+
+
+@pytest.mark.parametrize("end", ["server", "worker"])
+async def test_connection_that_is_gone_in_the_handshake_is_a_closed_link(end: str) -> None:
+    """A handshake whose connection drops is a link that closed, not a worker that is refused."""
+    key = bytes(range(32))
+    noise = analysis_link._start_noise(WORKER_ID, key, initiator=True)
+    socket = _Socket(WORKER_ID.encode(), bytes(noise.write_message()))
+    socket.send_error = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    http_session = MagicMock()
+    http_session.ws_connect = AsyncMock(return_value=socket)
+    if end == "server":
+        handshake = AnalysisLink.accept(cast("web.WebSocketResponse", socket), {WORKER_ID: key}.get)
+    else:
+        handshake = AnalysisLink.connect(http_session, "http://server", WORKER_ID, key, VERSIONS)
+
+    with pytest.raises(AnalysisLinkError, match="The link is closed"):
+        await handshake
+
+    assert socket.closed_with == (1000, b"")
+
+
+async def test_error_in_the_code_of_the_handshake_is_not_a_refusal() -> None:
+    """An error that is no answer to what the peer sent is raised as it is."""
+    noise = analysis_link._start_noise(WORKER_ID, bytes(32), initiator=True)
+    socket = _Socket(WORKER_ID.encode(), bytes(noise.write_message()))
+
+    with pytest.raises(LookupError, match="broken"):
+        await AnalysisLink.accept(
+            cast("web.WebSocketResponse", socket), MagicMock(side_effect=LookupError("broken"))
+        )
+
+    assert socket.closed_with == (1000, b"")
 
 
 async def test_route_of_workers_opens_with_the_streams_controller() -> None:

@@ -14,8 +14,9 @@ from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Final, Self
 
 from aiohttp import ClientError, WSCloseCode, WSMsgType
+from cryptography.exceptions import InvalidTag
 from noise.connection import NoiseConnection
-from noise.exceptions import NoiseInvalidMessage
+from noise.exceptions import NoiseInvalidMessage, NoiseValueError
 
 from music_assistant.helpers.json import json_dumps, json_loads
 
@@ -29,7 +30,7 @@ LINK_PROTOCOL: Final = 1
 LINK_KEY_SIZE: Final = 32
 # Seconds without data after which an end pings the other; a pong is due within half of it.
 LINK_HEARTBEAT_SECONDS: Final = 30.0
-# Seconds a worker gets at least for its answers after the end of the audio; audio that
+# Seconds a worker gets at least to take the end of the audio and to answer; audio that
 # lasts longer gives it that much.
 LINK_ANSWER_SECONDS: Final = 300.0
 # Close codes that tell a worker why the server ended its link.
@@ -47,6 +48,8 @@ _MAX_MESSAGE_SIZE: Final = 8 * 1024 * 1024
 _HANDSHAKE_TIMEOUT: Final = 10.0
 _NOISE_PATTERN: Final = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 _NOISE_PROLOGUE: Final = b"music-assistant-analysis-link:"
+# What Noise raises for a handshake message that is malformed or made with another key or id.
+_HANDSHAKE_ERRORS: Final = (InvalidTag, NoiseValueError, ValueError)
 
 
 class MessageType(IntEnum):
@@ -124,15 +127,17 @@ class AnalysisLink:
         async with _handshake(websocket):
             worker_id = (await _receive_frame(websocket)).decode(errors="replace")
             first_message = await _receive_frame(websocket)
+            # an unknown worker gets a key nobody holds, so it fails like one with a wrong key
+            key = key_of(worker_id) or secrets.token_bytes(LINK_KEY_SIZE)
+            noise = _start_noise(worker_id, key, initiator=False)
             try:
-                # an unknown worker gets a key nobody holds, so it fails like one with a wrong key
-                key = key_of(worker_id) or secrets.token_bytes(LINK_KEY_SIZE)
-                noise = _start_noise(worker_id, key, initiator=False)
                 noise.read_message(first_message)
-                await websocket.send_bytes(bytes(noise.write_message()))
-            except Exception as err:
+                # the answer combines the keys of both ends, which fails on one that is no key
+                answer = bytes(noise.write_message())
+            except _HANDSHAKE_ERRORS as err:
                 await websocket.close(code=CLOSE_NOT_PAIRED, message=b"Not paired with this server")
                 raise AnalysisLinkError(f"Handshake of worker {worker_id!r} failed") from err
+            await _send_frame(websocket, answer)
             link = cls(websocket, noise, worker_id, {})
             kind, body = await link.receive()
             hello = message_fields(body) if kind is MessageType.HELLO else {}
@@ -179,12 +184,12 @@ class AnalysisLink:
             raise AnalysisLinkError(f"Could not reach the server: {err}") from err
         async with _handshake(websocket):
             noise = _start_noise(worker_id, key, initiator=True)
-            await websocket.send_bytes(worker_id.encode())
-            await websocket.send_bytes(bytes(noise.write_message()))
+            await _send_frame(websocket, worker_id.encode())
+            await _send_frame(websocket, bytes(noise.write_message()))
             answer = await _receive_frame(websocket)
             try:
                 noise.read_message(answer)
-            except Exception as err:
+            except _HANDSHAKE_ERRORS as err:
                 raise AnalysisLinkError("Handshake with the server failed") from err
             link = cls(websocket, noise, worker_id, providers)
             await link.send(MessageType.HELLO, {"protocol": LINK_PROTOCOL, "providers": providers})
@@ -204,11 +209,7 @@ class AnalysisLink:
             more = start + _FRAME_PART_SIZE < len(message)
             part = message[start : start + _FRAME_PART_SIZE]
             # encrypted on the event loop: a second of audio takes about 0.1 ms
-            frame = self._noise.encrypt(bytes((more,)) + part)
-            try:
-                await self._websocket.send_bytes(frame)
-            except ConnectionError as err:
-                raise AnalysisLinkError("The link is closed") from err
+            await _send_frame(self._websocket, self._noise.encrypt(bytes((more,)) + part))
 
     async def receive(self) -> tuple[MessageType, bytes]:
         """
@@ -288,6 +289,16 @@ async def _handshake(
     except BaseException:
         await websocket.close()
         raise
+
+
+async def _send_frame(
+    websocket: web.WebSocketResponse | ClientWebSocketResponse, frame: bytes
+) -> None:
+    """Send a binary frame over a WebSocket, raising AnalysisLinkError when it is closed."""
+    try:
+        await websocket.send_bytes(frame)
+    except ConnectionError as err:
+        raise AnalysisLinkError("The link is closed") from err
 
 
 async def _receive_frame(websocket: web.WebSocketResponse | ClientWebSocketResponse) -> bytes:
