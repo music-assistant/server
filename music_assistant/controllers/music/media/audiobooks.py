@@ -38,11 +38,7 @@ from music_assistant.controllers.music.constants import (
     MATCH_SEARCH_LIMIT,
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
-from music_assistant.controllers.music.helpers import (
-    ResumePoint,
-    merge_audiobook_collections,
-    select_resume_point,
-)
+from music_assistant.controllers.music.helpers import ResumePoint, select_resume_point
 from music_assistant.controllers.music.listing_cache import Listing
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
 from music_assistant.helpers.compare import (
@@ -586,6 +582,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         db_id = int(item_id)  # ensure integer
         cur_item = await self.get_library_item(db_id)
         stored_collections = cur_item.metadata.collections
+        # plain names and collections are shared by all providers of the book,
+        # so only a sole one replaces them
         sole_provider = {x.provider_instance for x in cur_item.provider_mappings} == {
             update.provider
         }
@@ -595,10 +593,11 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             # provider instead of accumulating merged entries
             metadata.images = update.metadata.images
         if not overwrite and update.metadata.collections is not None:
-            metadata.collections = merge_audiobook_collections(
-                stored_collections or (),
-                update.metadata.collections,
-                replace_existing=sole_provider,
+            # an empty list replaces them as well, to prevent stale collections
+            metadata.collections = (
+                update.metadata.collections
+                if sole_provider or not stored_collections
+                else stored_collections
             )
         cur_item.external_ids.update(update.external_ids)
         name = update.name if overwrite else cur_item.name
@@ -647,7 +646,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
         )
         await self.set_provider_mappings(db_id, provider_mappings, overwrite)
         self.logger.debug("updated %s in database: (id %s)", update.name, db_id)
-        # A metadata-only refresh must not clear provider progress without a replacement.
+        # setting the playlog drops the progress stored for the provider's own item, so only do
+        # that when the update brings a resume point to replace it
         if set_playlog and ResumePoint.from_item(update) is not None:
             await self._set_playlog(db_id, update)
         await self._set_artist_mappings(update, db_id, overwrite=overwrite)
@@ -803,7 +803,7 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             narrators=tuple(
                 x for x in json_loads(db_row["stored_narrators"] or "[]") if isinstance(x, str)
             ),
-            collections=frozenset(
+            collections=tuple(
                 MediaItemCollection.from_dict(collection)
                 for collection in json_loads(db_row["stored_collections"] or "[]")
             ),

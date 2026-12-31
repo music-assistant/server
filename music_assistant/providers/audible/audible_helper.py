@@ -835,9 +835,10 @@ class AudibleHelper:
 
         try:
             if cached_book is not None:
-                if series := audiobook_data.get("series"):
-                    return self._parse_audiobook({**cached_book, "series": series})
-                return self._parse_audiobook(cached_book)
+                # the listing holds the current series, the cached details may predate them
+                return self._parse_audiobook(
+                    {**cached_book, "series": audiobook_data.get("series")}
+                )
             return self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
             self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
@@ -1097,24 +1098,11 @@ class AudibleHelper:
             str(audiobook_data.get("extended_product_description", ""))
         )
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
-        collections: list[MediaItemCollection] = []
-        for series in audiobook_data.get("series") or []:
-            if not isinstance(series, dict):
-                continue
-            series_title = series.get("title")
-            if not isinstance(series_title, str) or not series_title.strip():
-                continue
-            sequence = series.get("sequence")
-            if isinstance(sequence, str):
-                sequence = sequence.strip() or None
-            collections.append(
-                MediaItemCollection(
-                    title=series_title.strip(),
-                    sequence=sequence if isinstance(sequence, str | int | float) else None,
-                )
-            )
-        if collections:
-            book.metadata.collections = UniqueList(collections)
+        # a book without a series has no series key, one without a volume number an empty sequence
+        book.metadata.collections = UniqueList(
+            MediaItemCollection(title=series["title"], sequence=series.get("sequence") or None)
+            for series in audiobook_data.get("series") or []
+        )
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
                 parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)
