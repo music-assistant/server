@@ -608,6 +608,37 @@ async def _collecting_prefetcher(
 
 
 @pytest.mark.usefixtures("virtual_clock")
+@pytest.mark.parametrize(
+    ("state", "handed_over"),
+    [
+        ({"has_error": True}, False),
+        ({"cancelled": True}, False),
+        # the player gets another channel count by now: the item keeps the layout it is read in
+        ({"is_valid.return_value": False}, True),
+    ],
+    ids=["failed", "cleared", "another_width"],
+)
+async def test_prefetch_is_handed_over_while_its_buffer_has_the_audio(
+    state: dict[str, Any], handed_over: bool
+) -> None:
+    """What was read ahead plays unless the audio that follows it is gone."""
+
+    async def _waiting_stream() -> AsyncGenerator[bytes]:
+        yield b"first"
+        await asyncio.Event().wait()
+
+    prefetcher, queue_item = await _collecting_prefetcher(_waiting_stream())
+    cast("MagicMock", prefetcher._audio_buffer).configure_mock(**state)
+
+    stream = await prefetcher.take(cast("Any", queue_item), 0)
+
+    assert (stream is not None) is handed_over
+    if stream is not None:
+        assert await anext(stream) == b"first"
+        await stream.aclose()
+
+
+@pytest.mark.usefixtures("virtual_clock")
 async def test_prefetch_handover_does_not_wait_for_a_stalled_source() -> None:
     """A source that stopped delivering must not hold the handover open."""
     source_resumed = asyncio.Event()

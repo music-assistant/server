@@ -998,9 +998,9 @@ class _IncomingFadePrefetcher:
         if (
             self._failed
             or (self._streamdetails is not None and self._streamdetails.stream_error)
-            # a read that waits for the track to play does not see that its source failed
+            # a read that waits for the track to play does not see that its audio is gone
             or self._audio_buffer.has_error
-            or not self._audio_buffer.is_valid(seek_position * 1000)
+            or self._audio_buffer.cancelled
         ):
             await self.close()
             return None
