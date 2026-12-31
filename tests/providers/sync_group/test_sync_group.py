@@ -344,6 +344,35 @@ def test_the_group_stops_on_pause_as_the_protocol_of_its_session(
     assert sgp.stops_on_pause is False
 
 
+@pytest.mark.parametrize(("session_pauses", "stops"), [(False, True), (True, False)])
+def test_the_group_stops_on_pause_when_its_leader_can_not_pause_the_session(
+    session_pauses: bool, stops: bool
+) -> None:
+    """
+    The group would stop for a pause when only another protocol of its leader can pause.
+
+    An AirPlay speaker that leads a Sendspin session has PAUSE on its AirPlay protocol,
+    which the group takes over, but not on the Sendspin protocol the session plays on.
+
+    :param session_pauses: Whether the protocol the session plays on can pause.
+    :param stops: Whether the group then stops on a pause.
+    """
+    mass = _make_mock_mass()
+    sgp = _make_sync_group(mass)
+    leader = _make_member(mass, "leader", "airplay", audio=["sendspin"], active_output="sendspin")
+    leader.state.supported_features = {*MEMBER_FEATURES, PlayerFeature.PAUSE}
+    _protocol(leader, "airplay")._attr_supported_features = {*MEMBER_FEATURES, PlayerFeature.PAUSE}
+    if session_pauses:
+        _protocol(leader, "sendspin")._attr_supported_features = {
+            *MEMBER_FEATURES,
+            PlayerFeature.PAUSE,
+        }
+    sgp.sync_leader = leader
+
+    assert PlayerFeature.PAUSE in sgp.supported_features
+    assert sgp.stops_on_pause is stops
+
+
 class TestProtocolAwareLeaderSelection:
     """Test that leader selection prefers protocol continuity."""
 
@@ -2221,6 +2250,72 @@ class TestPauseAfterAChangeOfLeader:
         assert group.sync_leader is member
         cast("AsyncMock", _protocol(member, "sonos").pause).assert_awaited_once()
         cast("AsyncMock", _protocol(member, "sonos").stop).assert_not_awaited()
+
+
+class TestPauseOfAGroupLedOnAnotherProtocol:
+    """A group whose leader can pause, but not on the protocol the session plays on."""
+
+    async def test_the_group_holds_instead_of_stopping_its_leader(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The pause holds the group's queue instead of stopping the leader.
+
+        An AirPlay speaker that leads a Sendspin session would otherwise be stopped by
+        the pause, and the group would show as idle and dissolve.
+        """
+        players = _real_controller(monkeypatch)
+        mass = cast("MagicMock", players.mass)
+        group = _make_sync_group(mass, members=["L", "B"])
+        leader = _make_member(
+            mass,
+            "L",
+            "airplay",
+            audio=["sendspin"],
+            active_output="sendspin",
+            playback_state=PlaybackState.PLAYING,
+        )
+        member = _make_member(
+            mass,
+            "B",
+            None,
+            audio=["sendspin"],
+            active_output="sendspin",
+            playback_state=PlaybackState.PLAYING,
+        )
+        group._attr_group_members = ["L", "B"]
+        leader.state.supported_features = {*MEMBER_FEATURES, PlayerFeature.PAUSE}
+        _protocol(leader, "airplay")._attr_supported_features = {
+            *MEMBER_FEATURES,
+            PlayerFeature.PAUSE,
+        }
+        for player in (leader, member):
+            for protocol in player.attached_protocols.values():
+                protocol._attr_playback_state = PlaybackState.PLAYING
+                for command in ("pause", "stop"):
+                    setattr(protocol, command, AsyncMock())
+        group.sync_leader = leader
+        group_id = _group_id(group)
+        queue = PlayerQueue(
+            queue_id=group_id, active=True, display_name="Test Group", available=True, items=3
+        )
+        mass.player_queues.get = MagicMock(
+            side_effect=lambda queue_id: queue if queue_id == group_id else None
+        )
+        mass.player_queues._handle_stop = AsyncMock()
+        monkeypatch.setattr(players, "get_player_audio_source", lambda _player_id: None)
+        group._update_attributes()
+        for refreshed in (group.player, leader, member):
+            assert refreshed is not None
+            refreshed.refresh_state(signal_event=False)
+
+        await players._handle_cmd_pause(group_id)
+
+        mass.player_queues._handle_stop.assert_awaited_once_with(group_id, pause=True)
+        for player in (leader, member):
+            for protocol in player.attached_protocols.values():
+                cast("AsyncMock", protocol.stop).assert_not_awaited()
+                cast("AsyncMock", protocol.pause).assert_not_awaited()
 
 
 class TestFormationAndACommandOnItsLeader:
