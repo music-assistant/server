@@ -57,6 +57,7 @@ from music_assistant.helpers.ffmpeg import (
     get_lead_in_gain_filters,
     probe_audio_stream,
 )
+from music_assistant.helpers.provider_callers import check_provider_caller, refuse_provider
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -277,13 +278,27 @@ class BufferUser:
             previous._drop_user(self)
 
 
+def _refuse_reading_provider(_buffer: AudioBuffer, provider_domain: str) -> None:
+    """
+    Refuse a provider that reads the audio of a buffer.
+
+    :param provider_domain: The domain of the provider.
+    :raises ProviderPermissionDenied: Always.
+    """
+    refuse_provider(
+        f"Provider {provider_domain} may not read the playback buffer: use mass.streams.visualizer "
+        "to move along with the music, or an audio analysis provider to analyze it"
+    )
+
+
 class AudioBuffer:
     """
     Raw PCM audio buffer with seek support and optional filter processing.
 
     Stores audio in the original sample rate and bit depth.
     Use get_raw_stream() for unprocessed PCM and get_stream() for
-    filtered/resampled output.
+    filtered/resampled output. The audio is for the server itself: a provider
+    that reads it is refused with ProviderPermissionDenied.
     """
 
     def __init__(
@@ -524,6 +539,7 @@ class AudioBuffer:
         chunks_ahead = seek_chunk - total_chunks
         return chunks_ahead <= (0 if self.is_realtime else SEEK_WAIT_THRESHOLD)
 
+    @check_provider_caller(_refuse_reading_provider)
     async def get_raw_stream(
         self,
         seek_position_ms: int = 0,
@@ -591,6 +607,7 @@ class AudioBuffer:
         finally:
             reader.release()
 
+    @check_provider_caller(_refuse_reading_provider)
     async def read_chunk_for_analysis(self, chunk_number: int) -> bytes:
         """
         Return one PCM chunk for a passive (analysis) reader, waiting until it is available.
@@ -622,6 +639,7 @@ class AudioBuffer:
                     raise AudioBufferEOF
                 await self._data_available.wait()
 
+    @check_provider_caller(_refuse_reading_provider)
     async def get_stream(
         self,
         output_format: AudioFormat,

@@ -12,20 +12,19 @@ carries its identity.
 
 from __future__ import annotations
 
-import logging
-import sys
-from functools import wraps
-from inspect import iscoroutinefunction, isfunction, markcoroutinefunction
+from inspect import isfunction
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.enums import ProviderFeature, ProviderTier
-from music_assistant_models.errors import AudioError, ProviderPermissionDenied
+from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import SearchResults, UniqueList
+
+from music_assistant.helpers.provider_callers import check_provider_caller, refuse_provider
 
 from .provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Sequence
+    from collections.abc import AsyncGenerator, Sequence
 
     from music_assistant_models.enums import MediaType, RepeatMode, SourceControl
     from music_assistant_models.media_items import (
@@ -44,13 +43,6 @@ if TYPE_CHECKING:
 
     from music_assistant.constants import PlaylistPlayableItem
     from music_assistant.helpers.live_timing import LiveTiming
-
-LOGGER = logging.getLogger(__name__)
-
-_PROVIDER_MODULES = "music_assistant.providers."
-# the community providers whose refused request for audio is in the log
-_logged_refusals: set[str] = set()
-
 
 # payload accepted by ``on_source_control``: seek position (seconds) or volume level
 # for SEEK/VOLUME, the enabled state for SHUFFLE, the RepeatMode for REPEAT,
@@ -253,13 +245,6 @@ class MusicDiscoveryMixin(Provider):
         return []
 
 
-def _provider_domain(module: str) -> str | None:
-    """Return the domain of the provider a module is part of, None for any other module."""
-    if not module.startswith(_PROVIDER_MODULES):
-        return None
-    return module.removeprefix(_PROVIDER_MODULES).partition(".")[0]
-
-
 def _refuse_community_caller(provider: AudioStreamMixin, caller_domain: str) -> None:
     """
     Raise when a community provider may not ask another provider for its audio.
@@ -278,33 +263,10 @@ def _refuse_community_caller(provider: AudioStreamMixin, caller_domain: str) -> 
         return
     if caller.tier != ProviderTier.COMMUNITY or provider.allow_file_download:
         return
-    msg = (
+    refuse_provider(
         f"Community provider {caller.name} may not ask {manifest.name} for its audio directly: "
         "use mass.streams.get_item_stream() instead"
     )
-    if caller_domain not in _logged_refusals:
-        _logged_refusals.add(caller_domain)
-        LOGGER.error(msg)
-    raise ProviderPermissionDenied(msg)
-
-
-def _closed_to_community_providers(method: Callable[..., Any]) -> Callable[..., Any]:
-    """
-    Return a method of a provider that refuses the code of another, community provider.
-
-    :param method: The method, which hands out the audio of the provider.
-    """
-
-    @wraps(method)
-    def closed_method(self: AudioStreamMixin, *args: Any, **kwargs: Any) -> Any:
-        # an async function or generator is called like any other, so the frame above is
-        # the code that asks for the audio, whoever awaits or reads it later
-        caller = sys._getframe(1).f_globals.get("__name__", "")
-        if caller_domain := _provider_domain(caller):
-            _refuse_community_caller(self, caller_domain)
-        return method(self, *args, **kwargs)
-
-    return markcoroutinefunction(closed_method) if iscoroutinefunction(method) else closed_method
 
 
 class AudioStreamMixin(Provider):
@@ -327,7 +289,7 @@ class AudioStreamMixin(Provider):
             if owner is not cls and issubclass(owner, AudioStreamMixin):
                 continue
             if isfunction(method := owner.__dict__[name]):
-                setattr(cls, name, _closed_to_community_providers(method))
+                setattr(cls, name, check_provider_caller(_refuse_community_caller)(method))
 
     @property
     def allow_file_download(self) -> bool:
