@@ -1002,13 +1002,14 @@ async def test_a_player_that_takes_flac_as_a_stream_too_gets_no_live_hls() -> No
     )
 
 
-async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream() -> None:
-    """BluOS plays a VOD playlist itself, but can not play a live one."""
+async def test_a_bluesound_player_gets_no_flac_as_hls() -> None:
+    """A track, the flow stream and a radio station go out to BluOS as a plain FLAC stream."""
     rig = await _live_rig(5, 5)
     player = rig.rig.player
-    player.playable_formats = protocol_with_config(
-        BluesoundPlayer, {}, EVERY_OPTION
-    ).playable_formats
+    # what the real player declares, which decides how its audio goes out
+    bluesound = protocol_with_config(BluesoundPlayer, {}, EVERY_OPTION)
+    player.playable_formats = bluesound.playable_formats
+    player.playback_quirks = bluesound.declared_playback_quirks
     item_url = f"{BASE_URL}/single/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"
     track = PlayerMedia(
         uri="library://track/1",
@@ -1026,8 +1027,8 @@ async def test_a_bluesound_player_gets_a_track_as_hls_and_the_rest_as_a_stream()
     )
 
     assert not rig.ctrl._item_delivery.streams_as_hls(player, ContentType.FLAC)
-    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.HLS
-    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == f"{item_url}/index.m3u8"
+    assert rig.ctrl.item_delivery(player, rig.rig.queue_item, ContentType.FLAC) == Delivery.STREAM
+    assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == item_url
     player.flow_mode = True
     assert await rig.ctrl.resolve_stream_url(PLAYER_ID, track) == (
         f"{BASE_URL}/flow/{SESSION_ID}/{QUEUE_ID}/{ITEM_ID}/{PLAYER_ID}.flac"

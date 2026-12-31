@@ -4,7 +4,7 @@ import itertools
 import json
 import pathlib
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 from aiohttp.client_exceptions import ClientError
@@ -34,6 +34,43 @@ def _load_raw(name: str) -> dict[str, Any]:
 
 def _load_doc(name: str) -> JsonApiDocument:
     return JsonApiDocument(_load_raw(name))
+
+
+def _listing_doc(resources: list[dict[str, Any]]) -> JsonApiDocument:
+    """Return a page of a listing that holds the given resources."""
+    return JsonApiDocument(
+        {
+            "data": [{"id": item["id"], "type": item["type"]} for item in resources],
+            "included": resources,
+        }
+    )
+
+
+def _listed_album(number: int, *, atmos: bool = False) -> dict[str, Any]:
+    """Return an album of a listing; the Atmos edition differs in its id and media tags only."""
+    return {
+        "id": f"{number}-atmos" if atmos else str(number),
+        "type": "albums",
+        "attributes": {
+            "title": f"Album {number}",
+            "albumType": "ALBUM",
+            "mediaTags": ["DOLBY_ATMOS"] if atmos else ["LOSSLESS"],
+        },
+    }
+
+
+def _listed_track(title: str, isrc: str | None, *, atmos: bool = False) -> dict[str, Any]:
+    """Return a track of a listing, its id made of the title."""
+    return {
+        "id": f"{title}-atmos" if atmos else title,
+        "type": "tracks",
+        "attributes": {
+            "title": title,
+            "isrc": isrc,
+            "duration": "PT3M0S",
+            "mediaTags": ["DOLBY_ATMOS"] if atmos else ["LOSSLESS"],
+        },
+    }
 
 
 def _break_resource(raw: dict[str, Any], resource_id: str) -> dict[str, Any]:
@@ -743,6 +780,165 @@ async def test_get_artist_albums(media_manager: TidalMediaManager, provider_mock
     # 20 resources, 8 real albums; the rest are quality-tier duplicates
     assert len(albums) == 8
     assert all(album.item_id for album in albums)
+
+
+async def test_get_artist_albums_lists_atmos_editions(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """With Dolby Atmos on, each Atmos edition is listed right after the same stereo album."""
+    doc = _load_doc("artist_albums.json")
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    async def _pages(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        yield doc
+
+    provider_mock.api.paginate_jsonapi = _pages
+    stereo = [album.item_id for album in await media_manager.get_artist_albums("4184211")]
+    provider_mock.dolby_atmos_enabled = True
+    albums = await media_manager.get_artist_albums("4184211")
+
+    atmos_of = {
+        "541781510": "541774424",
+        "524821384": "526469854",
+        "516642294": "516639641",
+        "429400346": "429408903",
+        "387207713": "387296967",
+        "355219323": "360196518",
+    }
+    expected: list[tuple[str, str]] = []
+    for item_id in stereo:
+        expected.append((item_id, ""))
+        if item_id in atmos_of:
+            expected.append((atmos_of[item_id], "Dolby Atmos"))
+    assert [(album.item_id, album.version) for album in albums] == expected
+    # the setting changes nothing about the request
+    assert calls[0] == calls[1]
+
+
+async def test_atmos_editions_do_not_count_toward_the_album_limit(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """With Dolby Atmos on, a large discography holds the same albums from the same pages."""
+    resources: list[dict[str, Any]] = []
+    for number in range(150):
+        resources.append(_listed_album(number))
+        if number < 40:
+            resources.append(_listed_album(number, atmos=True))
+    pages_served = 0
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        nonlocal pages_served
+        for page in itertools.batched(resources, 20, strict=False):
+            pages_served += 1
+            yield _listing_doc(list(page))
+
+    provider_mock.api.paginate_jsonapi = _pages
+    without_atmos = await media_manager.get_artist_albums("4184211")
+    pages_without_atmos, pages_served = pages_served, 0
+    provider_mock.dolby_atmos_enabled = True
+    with_atmos = await media_manager.get_artist_albums("4184211")
+
+    names = [album.name for album in without_atmos]
+    assert names == [f"Album {number}" for number in range(100)]
+    assert [album.name for album in with_atmos if not album.version] == names
+    assert [album.item_id for album in with_atmos] == [
+        item_id
+        for number in range(100)
+        for item_id in ([str(number), f"{number}-atmos"] if number < 40 else [str(number)])
+    ]
+    assert pages_served == pages_without_atmos == 7
+
+
+async def test_parsing_a_listing_lets_other_tasks_run(
+    media_manager: TidalMediaManager, provider_mock: Mock
+) -> None:
+    """A long listing hands the event loop back after each album it parses."""
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield _listing_doc([_listed_album(number) for number in range(30)])
+
+    provider_mock.api.paginate_jsonapi = _pages
+    with patch(
+        "music_assistant.providers.tidal.media.asyncio.sleep", new_callable=AsyncMock
+    ) as sleep:
+        albums = await media_manager.get_artist_albums("4184211")
+
+    assert len(albums) == 30
+    assert sleep.await_args_list == [call(0)] * 30
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected"),
+    [
+        (False, [("1", ""), ("2-atmos", ""), ("3", "")]),
+        (
+            True,
+            [("1", ""), ("1-atmos", "Dolby Atmos"), ("2-atmos", "Dolby Atmos"), ("3", "")],
+        ),
+    ],
+)
+async def test_get_artist_albums_atmos_edition_apart_from_its_stereo_one(
+    media_manager: TidalMediaManager,
+    provider_mock: Mock,
+    enabled: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    """An Atmos edition on a later page is found, and one without a stereo edition is kept."""
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield _listing_doc([_listed_album(1), _listed_album(2, atmos=True)])
+        yield _listing_doc([_listed_album(3), _listed_album(1, atmos=True)])
+
+    provider_mock.dolby_atmos_enabled = enabled
+    provider_mock.api.paginate_jsonapi = _pages
+
+    albums = await media_manager.get_artist_albums("4184211")
+
+    assert [(album.item_id, album.version) for album in albums] == expected
+
+
+@pytest.mark.parametrize(
+    ("enabled", "expected"),
+    [
+        (False, ["own", "shared", "none", "last", "own-atmos"]),
+        (
+            True,
+            ["own", "shared", "shared-atmos", "none", "none-atmos", "last", "own-atmos"],
+        ),
+    ],
+)
+async def test_get_artist_tracks_atmos_edition(
+    media_manager: TidalMediaManager, provider_mock: Mock, enabled: bool, expected: list[str]
+) -> None:
+    """With Dolby Atmos on, both track listings of an artist have every Atmos edition."""
+    doc = _listing_doc(
+        [
+            _listed_track("own", "USAAA2400001"),
+            _listed_track("shared", "USAAA2400002"),
+            _listed_track("none", None),
+            _listed_track("last", "USAAA2400003"),
+            _listed_track("own", "USAAA2400004", atmos=True),
+            _listed_track("shared", "USAAA2400002", atmos=True),
+            _listed_track("none", None, atmos=True),
+        ]
+    )
+
+    async def _pages(*_a: Any, **_k: Any) -> Any:
+        yield doc
+
+    provider_mock.dolby_atmos_enabled = enabled
+    provider_mock.api.paginate_jsonapi = _pages
+    provider_mock.api.get_jsonapi.return_value = doc
+
+    for tracks in (
+        await media_manager.get_artist_tracks("4184211"),
+        await media_manager.get_artist_toptracks("4184211"),
+    ):
+        assert [track.item_id for track in tracks] == expected
+        for track in tracks:
+            is_atmos = enabled and track.item_id.endswith("-atmos")
+            assert track.version == ("Dolby Atmos" if is_atmos else "")
 
 
 async def test_get_artist_toptracks(media_manager: TidalMediaManager, provider_mock: Mock) -> None:

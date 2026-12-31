@@ -222,7 +222,7 @@ _SHIPPING: list[Any] = [
         BluesoundPlayer,
         NO_QUEUE_FEATURES,
         {TRACK_BY_TRACK, CONTINUOUS},
-        TRACK_BY_TRACK,
+        CONTINUOUS,
         id="bluesound",
     ),
     pytest.param(
