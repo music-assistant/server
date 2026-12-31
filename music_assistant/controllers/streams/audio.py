@@ -151,6 +151,7 @@ from music_assistant.controllers.streams.constants import (
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_INPUT_CATCHUP,
     HLS_RADIO_SEGMENT_RETRIES,
+    ITEM_AUDIO_CODECS,
     LIVE_SOURCE_INPUT_BURST,
     LOUDNESS_ESTIMATE_WAIT_SECONDS,
     MIN_VOICE_OVER_DURATION,
@@ -220,6 +221,7 @@ from music_assistant.helpers.audio import (
     get_parts_from_position,
     is_grouping_preventing_dsp,
     iter_pcm_slices,
+    pcm_container_bit_depth,
     pcm_to_float,
     realtime_pcm_pacer,
     resample_pcm_audio,
@@ -465,20 +467,63 @@ def _item_sample_rate(
     )
 
 
-async def _continue_mix(head: bytes, mix: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
+async def _continue_stream(head: bytes, stream: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
     """
-    Yield a boundary mix from where the outgoing stream stopped consuming it.
+    Yield a stream from where its first reader stopped consuming it.
 
-    :param head: The remainder of the chunk the split landed inside.
-    :param mix: The still-open mix output.
+    :param head: What the first reader left of the last chunk it took.
+    :param stream: The still-open stream, closed when this one ends.
     """
     try:
         if head:
             yield head
-        async for chunk in mix:
+        async for chunk in stream:
             yield chunk
     finally:
-        await mix.aclose()
+        await stream.aclose()
+
+
+def _item_pcm_format(audio_format: AudioFormat) -> AudioFormat:
+    """
+    Return the PCM format to decode an item outside a queue in.
+
+    :param audio_format: The format the item is delivered in.
+    :raises InvalidDataError: If an item is not delivered in this format.
+    """
+    if audio_format.content_type.is_pcm():
+        return audio_format
+    if audio_format.content_type not in ITEM_AUDIO_CODECS:
+        msg = (
+            f"An item is not delivered as {audio_format.content_type.value}, "
+            f"only as raw PCM or {', '.join(ITEM_AUDIO_CODECS)}"
+        )
+        raise InvalidDataError(msg)
+    bit_depth = pcm_container_bit_depth(audio_format.bit_depth)
+    return AudioFormat(
+        content_type=ContentType.from_bit_depth(bit_depth),
+        sample_rate=audio_format.sample_rate,
+        bit_depth=bit_depth,
+        channels=audio_format.channels,
+    )
+
+
+async def _encode_item_audio(
+    item_audio: AsyncGenerator[bytes], pcm_format: AudioFormat, audio_format: AudioFormat
+) -> AsyncGenerator[bytes]:
+    """
+    Encode the audio of an item outside a queue.
+
+    :param item_audio: The audio as raw PCM, closed when this stream ends.
+    :param pcm_format: The format of that audio.
+    :param audio_format: The format to encode it in.
+    """
+    async with aclosing(item_audio):
+        # an item without audio raises its own error here, before there is an encoder to wrap it
+        head = await anext(item_audio, b"")
+        encoded = get_ffmpeg_stream(_continue_stream(head, item_audio), pcm_format, audio_format)
+        async with aclosing(encoded):
+            async for chunk in encoded:
+                yield chunk
 
 
 def overlay_active(queue: PlayerQueue) -> bool:
@@ -1597,40 +1642,26 @@ class StreamsAudio:
     async def get_item_stream(
         self,
         item: Track | Audiobook | PodcastEpisode | str,
-        pcm_format: AudioFormat,
+        audio_format: AudioFormat,
         seek_position: int,
         queue_id: str | None,
         request_user: User | None,
     ) -> AsyncGenerator[bytes]:
         """
-        Get the audio of one media item as raw PCM, at playback speed.
+        Get the audio of one media item, at playback speed.
 
         :param item: The item to stream, or its uri.
-        :param pcm_format: The PCM format to deliver the audio in.
+        :param audio_format: The format to deliver the audio in.
         :param seek_position: Position in seconds to start from.
         :param queue_id: The queue the audio is for, None when it is for no queue.
         :param request_user: The user the audio is for without a queue, None for anonymous
             playback.
         """
-        if not pcm_format.content_type.is_pcm():
-            # the size of any other format does not tell how long it plays, so it can not be paced
-            msg = f"An item is only streamed as PCM, not as {pcm_format.content_type.value}"
-            raise InvalidDataError(msg)
+        pcm_format = _item_pcm_format(audio_format)
         user = request_user
         if queue_id is not None:
             user = await resolve_playback_user(self.mass, queue_id)
-        if isinstance(item, str):
-            # a lookup without a user would use every source, also one of somebody else
-            with user_auth_context(playback_user_or_stand_in(user)):
-                media_item = await self.mass.music.get_item_by_uri(item)
-        else:
-            media_item = item
-        if not isinstance(media_item, Track | Audiobook | PodcastEpisode):
-            msg = (
-                "Only a track, audiobook or podcast episode can be streamed on its own, "
-                f"got {type(media_item).__name__}"
-            )
-            raise InvalidDataError(msg)
+        media_item = await self._get_item_with_end(item, user)
         buffer_size = BufferSize(
             self.mass.config.get_raw_core_config_value(
                 "streams", CONF_BUFFER_SIZE, CONF_BUFFER_SIZE_DEFAULT
@@ -1645,15 +1676,42 @@ class StreamsAudio:
         )
         # Do not remove this pacing to "fix" slow buffering. See the usage policy.
         pace, _, catchup = output_pace(PacingProfile.BUFFERED)
-        paced_audio = realtime_pcm_pacer(
+        # ahead of the encoder: only the size of PCM tells how long it plays
+        item_audio = realtime_pcm_pacer(
             item_audio,
             pcm_format,
             FILE_HEAD_START[PacingProfile.BUFFERED],
             pace,
             catchup=catchup,
         )
-        async with aclosing(paced_audio):
-            async for chunk in paced_audio:
+        if not audio_format.content_type.is_pcm():
+            item_audio = _encode_item_audio(item_audio, pcm_format, audio_format)
+        async with aclosing(item_audio):
+            async for chunk in item_audio:
+                yield chunk
+
+    async def get_item_download(
+        self,
+        item: Track | Audiobook | PodcastEpisode | str,
+        audio_format: AudioFormat,
+        request_user: User | None,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Get the audio of one media item from the user's own files, as fast as it can be read.
+
+        :param item: The item to download, or its uri.
+        :param audio_format: The format to deliver the audio in.
+        :param request_user: The user the audio is for, None for no one in particular.
+        """
+        pcm_format = _item_pcm_format(audio_format)
+        media_item = await self._get_item_with_end(item, request_user)
+        item_audio = self._get_item_audio(
+            media_item, pcm_format, 0, None, request_user, own_files_only=True
+        )
+        if not audio_format.content_type.is_pcm():
+            item_audio = _encode_item_audio(item_audio, pcm_format, audio_format)
+        async with aclosing(item_audio):
+            async for chunk in item_audio:
                 yield chunk
 
     def get_reconnecting_radio_stream(self, url: str) -> AsyncGenerator[bytes]:
@@ -3332,7 +3390,7 @@ class StreamsAudio:
                             # may await, or a cleanup landing in that window is
                             # overridden by the publish.
                             raise AudioError("the boundary was cleared during its mix")
-                        next_handover.stream = _continue_mix(split_leftover, mix_stream)
+                        next_handover.stream = _continue_stream(split_leftover, mix_stream)
                         next_handover.source = mix_stream
                         self._crossfade_handover[queue_item.queue_id] = next_handover
                         published = True
@@ -5630,6 +5688,30 @@ class StreamsAudio:
         if device_name is not None:
             raise ProviderPlayingElsewhereError(provider, device_name)
 
+    async def _get_item_with_end(
+        self, item: Track | Audiobook | PodcastEpisode | str, user: User | None
+    ) -> Track | Audiobook | PodcastEpisode:
+        """
+        Return the media item to stream outside a queue.
+
+        :param item: The item, or its uri.
+        :param user: The user the audio is for, None for anonymous playback.
+        :raises InvalidDataError: If its audio has no end, like a radio station.
+        """
+        if isinstance(item, str):
+            # a lookup without a user would use every source, also one of somebody else
+            with user_auth_context(playback_user_or_stand_in(user)):
+                media_item = await self.mass.music.get_item_by_uri(item)
+        else:
+            media_item = item
+        if not isinstance(media_item, Track | Audiobook | PodcastEpisode):
+            msg = (
+                "Only a track, audiobook or podcast episode can be streamed on its own, "
+                f"got {type(media_item).__name__}"
+            )
+            raise InvalidDataError(msg)
+        return media_item
+
     async def _get_item_audio(
         self,
         media_item: Track | Audiobook | PodcastEpisode,
@@ -5637,6 +5719,7 @@ class StreamsAudio:
         seek_position: int,
         queue_id: str | None,
         user: User | None,
+        own_files_only: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Stream a media item from the first of its sources that delivers audio.
@@ -5646,6 +5729,7 @@ class StreamsAudio:
         :param seek_position: Position in seconds to start from.
         :param queue_id: The queue the stream slot of the source is taken for, if any.
         :param user: The user whose music sources are used, None for anonymous playback.
+        :param own_files_only: Whether the audio may only come from the user's own files.
         :raises MediaNotFoundError: If none of the music sources has the item.
         """
         sources = playback_sources_for(self.mass, user)
@@ -5661,6 +5745,15 @@ class StreamsAudio:
             policy,
             stand_ins=sources.stand_ins,
         )
+        if own_files_only:
+            # Do not let any other source through. See the usage policy.
+            candidates = [
+                (mapping, provider)
+                for mapping, provider in candidates
+                if isinstance(provider, AudioStreamMixin) and provider.allow_file_download
+            ]
+            if not candidates:
+                raise MediaNotFoundError(f"{media_item.name} is not in the user's own files")
         started = False
         last_error: Exception | None = None
         for tried, candidate in enumerate(candidates, start=1):

@@ -29,6 +29,7 @@ from music_assistant.helpers.audio import (
     build_concat_filelist,
     create_streaming_wave_header,
     decoded_pcm_format,
+    get_bit_rate,
 )
 from music_assistant.helpers.dsp import (
     ComplexFilter,
@@ -642,6 +643,21 @@ def test_get_ffmpeg_args_encoded_output_declares_channels(
     args = get_ffmpeg_args(input_format, output_format, [])
 
     assert _output_args(args) == ["-ac", "2", "-channel_layout", "stereo", *encoder_args, "-"]
+
+
+@pytest.mark.parametrize("content_type", [ContentType.MP3, ContentType.AAC])
+def test_a_lossy_encode_gets_the_bit_rate_of_its_format(content_type: ContentType) -> None:
+    """A format names its bit rate, and the one estimated for it is the one it has by default."""
+
+    def bit_rate_arg(bit_rate: int | None) -> str:
+        output_format = AudioFormat(content_type=content_type, bit_rate=bit_rate)
+        args = get_ffmpeg_args(
+            AudioFormat(content_type=ContentType.PCM_S16LE), output_format, filter_params=[]
+        )
+        return args[args.index("-b:a") + 1]
+
+    assert bit_rate_arg(96) == "96k"
+    assert bit_rate_arg(get_bit_rate(AudioFormat(content_type=content_type))) == bit_rate_arg(None)
 
 
 def test_dolby_digital_plus_output_carries_its_bit_rate_and_dialogue_level() -> None:

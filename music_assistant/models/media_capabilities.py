@@ -334,8 +334,8 @@ class AudioStreamMixin(Provider):
         """
         Return True if the audio of this provider may be copied out of Music Assistant.
 
-        Only for the user's own files. A community provider may ask such a provider for its
-        audio directly, to copy a file to a device for example.
+        Only for the user's own files, which `mass.streams.get_item_download()` copies. A
+        community provider may also ask such a provider for its audio directly.
         """
         return False
 

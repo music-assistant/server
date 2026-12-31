@@ -42,6 +42,7 @@ LOGGER = logging.getLogger("ffmpeg")
 MINIMAL_FFMPEG_VERSION = 8
 CACHE_ATTR_FFMPEG_VERSION: Final[str] = "ffmpeg_version"
 DEFAULT_MP3_BIT_RATE: Final[int] = 320
+DEFAULT_AAC_BIT_RATE: Final[int] = 256
 # Maximum seconds to spend detecting the format of a source before it is decoded.
 AUDIO_PROBE_TIMEOUT: Final[int] = 5
 # Maximum seconds the music waits for the next audio of a live overlay.
@@ -1183,9 +1184,11 @@ def get_ffmpeg_args(  # noqa: PLR0915
             "make_zero",
         ]
     elif output_format.content_type == ContentType.AAC:
-        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", "256k"]
+        bit_rate = output_format.bit_rate or DEFAULT_AAC_BIT_RATE
+        output_args += ["-f", "adts", "-c:a", "aac", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.MP3:
-        output_args += ["-f", "mp3", "-b:a", f"{DEFAULT_MP3_BIT_RATE}k"]
+        bit_rate = output_format.bit_rate or DEFAULT_MP3_BIT_RATE
+        output_args += ["-f", "mp3", "-b:a", f"{bit_rate}k"]
     elif output_format.content_type == ContentType.WAV:
         pcm_format = ContentType.from_bit_depth(output_format.bit_depth)
         output_args += [
