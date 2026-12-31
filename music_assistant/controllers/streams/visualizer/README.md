@@ -47,11 +47,13 @@ Reading and computing are apart:
 
 Beats are the exception. They come from the smart fades analysis, which is ready some seconds into a track, and go out for the whole rest of the track at once.
 
-Someone who joins while something plays gets the frames that are still ahead right away.
+Someone who joins while something plays gets the frames that are still ahead right away. Spectrum, loudness and onsets are only computed while someone asks for them, so whoever is the first to do so on a player that is watched already gets those up to 5 seconds later.
 
 ## Wire Format
 
 The reference for apps that draw. The WebSocket is `/visualizer` on the webserver (the port of the app and the API). Over remote access it is the data channel `visualizer`, or `ws:visualizer:<unique id>` for more than one at a time. The MilkDrop provider serves the same under the address `/milkdrop_visualizer` (channel `milkdrop_visualizer`) while it is loaded.
+
+A server has it from `API_SCHEMA_VERSION` 150 on. A client that is not bundled with the server checks the `schema_version` of `server_info` first.
 
 ### Sign-in
 

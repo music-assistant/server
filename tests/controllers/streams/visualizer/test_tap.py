@@ -177,55 +177,50 @@ def test_hi_res_audio_is_brought_down_to_48_khz(sample_rate: int, expected: int)
     assert np.abs(audio - wanted).max() <= 1
 
 
-@pytest.mark.usefixtures("without_features")
 def test_renders_one_frame_per_1024_samples() -> None:
     """A second of audio yields a frame per full window, keeping the remainder back."""
     cursor = _cursor()
-    frames = _source()._render_second(cursor, 0, _audio())
+    frames = _source()._render_second(cursor, 0, _audio(), False)
     assert len(frames) == FRAMES_PER_SECOND
     assert all(len(frame.data) == WAVE_SAMPLES for frame in frames)
     assert len(cursor.carry) == 44100 % WAVE_SAMPLES * SAMPLE_BYTES
 
 
-@pytest.mark.usefixtures("without_features")
 def test_frame_is_stamped_at_the_end_of_its_window() -> None:
     """A frame plays out at the anchor plus the media time its last sample sits at."""
     cursor = _cursor(next_chunk=10, anchor_us=1_000_000)
-    (frame,) = _source()._render_second(cursor, 10, _audio(seconds=WAVE_SAMPLES / 44100))
+    (frame,) = _source()._render_second(cursor, 10, _audio(seconds=WAVE_SAMPLES / 44100), False)
     assert frame.type is VisualizerType.WAVEFORM
     # chunk 10 is media second 10, plus one 1024-sample window
     expected_media = 10 + WAVE_SAMPLES / 44100
     assert frame.timestamp_us == 1_000_000 + int(expected_media * 1_000_000)
 
 
-@pytest.mark.usefixtures("without_features")
 def test_carry_continues_into_the_next_chunk() -> None:
     """Samples left over from a chunk complete the first window of the next one."""
     source = _source()
     cursor = _cursor()
-    frames = source._render_second(cursor, 0, _audio())
-    frames += source._render_second(cursor, 1, _audio())
+    frames = source._render_second(cursor, 0, _audio(), False)
+    frames += source._render_second(cursor, 1, _audio(), False)
     # windows tile the two seconds end to end, rather than restarting per chunk
     assert len(frames) == (2 * 44100) // WAVE_SAMPLES
     assert frames[-1].timestamp_us == int(len(frames) * WAVE_SAMPLES / 44100 * 1_000_000)
 
 
-@pytest.mark.usefixtures("without_features")
 def test_carry_is_dropped_when_the_next_chunk_is_elsewhere() -> None:
     """After a hole the leftover belongs to audio we are no longer continuing from."""
     source = _source()
     cursor = _cursor()
-    source._render_second(cursor, 0, _audio())
+    source._render_second(cursor, 0, _audio(), False)
     assert cursor.carry
-    frames = source._render_second(cursor, 60, _audio())
+    frames = source._render_second(cursor, 60, _audio(), False)
     assert frames[0].timestamp_us == int((60 + WAVE_SAMPLES / 44100) * 1_000_000)
 
 
-@pytest.mark.usefixtures("without_features")
 @pytest.mark.parametrize(("value", "expected"), [(0, 0x80), (32767, 0xFF), (-32767, 0x01)])
 def test_waveform_samples_are_offset_binary(value: int, expected: int) -> None:
     """Silence sits at 0x80, so a viewer reads the waveform without knowing the scale."""
-    frames = _source()._render_second(_cursor(), 0, _audio(value))
+    frames = _source()._render_second(_cursor(), 0, _audio(value), False)
     assert set(frames[0].data) == {expected}
 
 
@@ -239,7 +234,7 @@ def test_features_follow_the_audio_at_any_speed(speed: float) -> None:
     frames: list[VisualizerFrame] = []
     for chunk in range(3):
         audio = tone[chunk * 44100 : (chunk + 1) * 44100].astype("<i2").tobytes()
-        second = source._render_second(cursor, chunk, audio)
+        second = source._render_second(cursor, chunk, audio, True)
         # in the order they are heard, whatever their type
         assert [f.timestamp_us for f in second] == sorted(f.timestamp_us for f in second)
         frames += second
@@ -264,10 +259,10 @@ def test_an_onset_gives_a_peak_at_its_moment() -> None:
     pytest.importorskip("aiosendspin")
     source = _source()
     cursor = _cursor()
-    frames = source._render_second(cursor, 0, _audio())
+    frames = source._render_second(cursor, 0, _audio(), True)
     assert not [frame for frame in frames if frame.type is VisualizerType.PEAK]
     onset = _audio(seconds=0.5) + _audio(20000, seconds=0.5)
-    frames = source._render_second(cursor, 1, onset)
+    frames = source._render_second(cursor, 1, onset, True)
     first, *others = [frame for frame in frames if frame.type is VisualizerType.PEAK]
     assert abs(first.timestamp_us - 1_500_000) < 50_000
     assert len(first.data) == 1
@@ -277,8 +272,33 @@ def test_an_onset_gives_a_peak_at_its_moment() -> None:
 @pytest.mark.usefixtures("without_features")
 def test_only_the_waveform_comes_out_of_the_audio_without_aiosendspin() -> None:
     """A server without aiosendspin still draws the waveform."""
-    frames = _source()._render_second(_cursor(), 0, _audio())
+    frames = _source()._render_second(_cursor(), 0, _audio(), True)
     assert {frame.type for frame in frames} == {VisualizerType.WAVEFORM}
+
+
+async def test_features_are_only_made_while_someone_asks_for_them() -> None:
+    """Who only wants the waveform costs no analysis, and one who joins gets it on time."""
+    pytest.importorskip("aiosendspin")
+    source = _source()
+    tap = Tap("player-1")
+    cursor = _cursor(anchor_us=server_now_us())
+    tap.held.extend((chunk, _audio()) for chunk in range(4))
+    waves = _watch(tap, VisualizerType.WAVEFORM)
+    await source._render_due(tap, cursor)
+    assert waves
+    assert cursor.features is None
+
+    for joined_in in (1, 3):
+        levels = _watch(tap, VisualizerType.LOUDNESS)
+        await source._render_due(tap, cursor)
+        media = [
+            (f.timestamp_us - cursor.anchor_us) / 1e6
+            for f in _frames(levels, VisualizerType.LOUDNESS)
+        ]
+        assert media[0] >= joined_in
+        assert media[-1] <= joined_in + 1
+        tap.subscribers.pop()
+        await source._render_due(tap, cursor)
 
 
 def test_align_keeps_a_cursor_that_still_matches() -> None:
@@ -481,12 +501,11 @@ async def test_hydrate_beats_caches_the_fetched_analysis() -> None:
     assert len(tap.beats) == 1
 
 
-@pytest.mark.usefixtures("without_features")
 async def test_a_second_is_rendered_once_all_of_it_is_within_the_lead() -> None:
     """Held audio becomes frames one second at a time, and never ahead of the lead."""
     source = _source()
     tap = Tap("player-1")
-    messages = _watch(tap)
+    messages = _watch(tap, VisualizerType.WAVEFORM)
     cursor = _cursor(anchor_us=server_now_us())
     lead = int(LEAD_SECONDS)
     tap.held.extend((chunk, _audio()) for chunk in (lead - 2, lead - 1, lead))
@@ -517,7 +536,6 @@ def test_release_keeps_what_a_subscriber_that_joins_can_still_use() -> None:
     assert len(tap.ring) > 900
 
 
-@pytest.mark.usefixtures("without_features")
 async def test_read_once_reads_whatever_is_buffered() -> None:
     """A cursor far ahead of the playhead still reads as long as the buffer already has it."""
     source = _source()
@@ -553,10 +571,14 @@ async def test_read_once_gets_a_second_at_the_moment_it_comes() -> None:
 
 async def test_read_once_does_not_wait_longer_than_a_poll_for_audio_to_come() -> None:
     """A cursor caught up to what the buffer has gets back to colors, seeks and due frames."""
+
+    async def still_to_come(_chunk: int) -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
     source = _source()
     tap = Tap("player-1")
-    never = asyncio.Event()
-    buffer = _buffer(read_chunk_for_analysis=AsyncMock(side_effect=never.wait))
+    buffer = _buffer(read_chunk_for_analysis=AsyncMock(side_effect=still_to_come))
     _play(source, buffer, 5.0)
     pinned = _cursor(next_chunk=5, anchor_us=server_now_us() - 5_000_000)
     async with asyncio.timeout(5):
@@ -564,6 +586,7 @@ async def test_read_once_does_not_wait_longer_than_a_poll_for_audio_to_come() ->
     assert cursor is pinned
     assert cursor.next_chunk == 5
     assert not tap.held
+    source.logger.debug.assert_not_called()  # type: ignore[attr-defined]
 
 
 async def test_read_once_does_not_read_when_enough_is_held() -> None:
@@ -604,9 +627,12 @@ async def test_read_once_resumes_on_a_replacement_buffer_after_cancellation() ->
     assert cursor.next_chunk == 6
 
 
-@pytest.mark.usefixtures("without_features")
-@pytest.mark.parametrize("error", [AudioBufferEOF(), TimeoutError("source gone")])
-async def test_what_is_held_plays_on_when_the_source_ends_or_fails(error: Exception) -> None:
+@pytest.mark.parametrize(
+    ("error", "logged"), [(AudioBufferEOF(), 0), (TimeoutError("source gone"), 2)]
+)
+async def test_what_is_held_plays_on_when_the_source_ends_or_fails(
+    error: Exception, logged: int
+) -> None:
     """The player still plays what it has, so the tap keeps its timeline and frames go on."""
     source = _source()
     tap = Tap("player-1")
@@ -620,9 +646,10 @@ async def test_what_is_held_plays_on_when_the_source_ends_or_fails(error: Except
     assert cursor is cursor_in
     assert not tap.held
     assert len(messages) == 2 * 44100 // WAVE_SAMPLES
+    # only a failure leaves a trace
+    assert source.logger.debug.call_count == logged  # type: ignore[attr-defined]
 
 
-@pytest.mark.usefixtures("without_features")
 async def test_radio_is_seen_although_the_player_takes_each_second_as_it_comes() -> None:
     """The tap gets every second of a station whose player empties the buffer all the time."""
     source = _source()
@@ -647,7 +674,6 @@ async def test_radio_is_seen_although_the_player_takes_each_second_as_it_comes()
     assert len({wave.data[-1] for wave in waves}) == 4
 
 
-@pytest.mark.usefixtures("without_features")
 async def test_radio_is_seen_at_the_right_moment_when_its_player_asks_again() -> None:
     """The player starts over at position zero, while the station goes on in its buffer."""
     source = _source()

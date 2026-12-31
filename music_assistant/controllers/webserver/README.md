@@ -884,7 +884,7 @@ session on any chunk frame, so a client should only chunk what the channel could
 table mistake an unknown label for the API channel, which breaks the entire remote session
 instead of just the new feature. A client must therefore feature-detect on `schema_version`
 from `server_info` before opening one: `http_proxy` requires `API_SCHEMA_VERSION >= 49`, `ws:`
-channels `>= 134`. Bump
+channels `>= 134` and `visualizer` `>= 150`. Bump
 `API_SCHEMA_VERSION` ([constants.py](../../constants.py)) when adding a label and gate the
 client on the new value.
 

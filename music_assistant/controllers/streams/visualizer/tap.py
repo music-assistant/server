@@ -25,9 +25,13 @@ from music_assistant_models.enums import PlaybackState
 from music_assistant_models.media_items import MediaItemPalette
 
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.audio_buffer import (
+    AudioBufferDiscarded,
+    AudioBufferEOF,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 
-from .features import FeatureExtractor, features_available
+from .features import FEATURE_TYPES, FeatureExtractor, features_available
 from .messages import (
     VisualizerColors,
     VisualizerFrame,
@@ -185,7 +189,7 @@ class TrackCursor:
     speed: float = 1.0
     # Of a live stream: its buffer, and the chunk the position of its player counts from.
     live_start: tuple[AudioBuffer, int] | None = None
-    # Made with the first frames of this timeline, when this server can.
+    # Made once someone asks for what it computes.
     features: FeatureExtractor | None = None
 
     def playhead(self) -> float:
@@ -408,12 +412,15 @@ class VisualizerSource:
         try:
             async with reading:
                 pcm = await buffer.read_chunk_for_analysis(cursor.next_chunk)
-        except Exception:  # noqa: BLE001
+        except Exception as err:  # noqa: BLE001
             # nothing to read for now: the audio is still to come, the source ended or
             # failed while its audio plays on, or the retained window moved past us
             # (_align catches up next pass)
-            if not reading.expired():
-                await asyncio.sleep(wait)
+            if reading.expired():
+                return cursor
+            if not isinstance(err, (AudioBufferEOF, AudioBufferDiscarded)):
+                self.logger.debug("Tap for %s could not read: %r", tap.player_id, err)
+            await asyncio.sleep(wait)
             return cursor
         audio = await asyncio.to_thread(pcm_to_visualizer_audio, pcm, buffer.pcm_format)
         tap.held.append((cursor.next_chunk, audio))
@@ -502,12 +509,14 @@ class VisualizerSource:
         if cursor.media_to_clock_us(chunk + 1) > server_now_us() + int(LEAD_SECONDS * 1_000_000):
             return False
         tap.held.popleft()
+        with_features = any(subscriber.types & FEATURE_TYPES for subscriber in tap.subscribers)
         # in a thread: on a slow machine this takes long enough to be heard in playback
-        tap.release(await asyncio.to_thread(self._render_second, cursor, chunk, audio))
+        frames = await asyncio.to_thread(self._render_second, cursor, chunk, audio, with_features)
+        tap.release(frames)
         return True
 
     def _render_second(
-        self, cursor: TrackCursor, chunk: int, audio: bytes
+        self, cursor: TrackCursor, chunk: int, audio: bytes, with_features: bool
     ) -> list[VisualizerFrame]:
         """
         Turn one second of audio into frames, in the order they are heard.
@@ -515,6 +524,7 @@ class VisualizerSource:
         :param cursor: The cursor on the timeline of the audio.
         :param chunk: The number of the buffer chunk the audio is from.
         :param audio: The audio, as pcm_to_visualizer_audio returns it.
+        :param with_features: Whether to make frames of the spectrum, loudness and onsets too.
         """
         import numpy as np  # noqa: PLC0415
 
@@ -536,15 +546,16 @@ class VisualizerSource:
             frames.append(VisualizerFrame(VisualizerType.WAVEFORM, timestamp_us, window))
         cursor.carry = samples[offset:].tobytes()
         cursor.carry_media += offset / sample_rate
-        if cursor.features is None and features_available():
+        if not with_features or not features_available():
+            return frames
+        if cursor.features is None:
             cursor.features = FeatureExtractor(sample_rate)
-        if cursor.features is not None:
-            # in media time, as it starts over when the timestamps and the samples do not
-            # advance together, which at another speed they do not on the clock
-            frames += [
-                VisualizerFrame(kind, cursor.media_to_clock_us(media_us / 1_000_000), data)
-                for kind, media_us, data in cursor.features.process(audio, chunk * 1_000_000)
-            ]
+        # in media time, as it starts over when the timestamps and the samples do not
+        # advance together, which at another speed they do not on the clock
+        frames += [
+            VisualizerFrame(kind, cursor.media_to_clock_us(media_us / 1_000_000), data)
+            for kind, media_us, data in cursor.features.process(audio, chunk * 1_000_000)
+        ]
         frames.sort(key=lambda frame: frame.timestamp_us)
         return frames
 
