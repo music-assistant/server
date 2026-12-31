@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -15,39 +16,9 @@ MEASURE_INTERVAL_SECONDS: Final[float] = 0.25
 # Seconds of unused budget that can be spent later. It evens out short rests and nothing more,
 # so a quiet stretch is not followed by a burst.
 MAX_UNUSED_SECONDS: Final[float] = 1.0
-
-
-class ProcessorTimeMeter:
-    """Reads the processor time used by the server and every child process it had."""
-
-    def __init__(self) -> None:
-        """Initialize the meter."""
-        self._server = psutil.Process()
-        # processor time of each running child at the last reading
-        self._children: dict[psutil.Process, float] = {}
-        # processor time of the children that have ended since the meter was made
-        self._ended_children = 0.0
-
-    def read(self) -> float:
-        """
-        Return the processor time used so far in seconds, which never goes down.
-
-        Only the difference between two readings has a meaning. Blocking: call it in a thread.
-        """
-        running: dict[psutil.Process, float] = {}
-        for child in self._server.children(recursive=True):
-            # a child that ended but is still listed keeps its last known time
-            running[child] = self._children.get(child, 0.0)
-            with suppress(psutil.Error):
-                times = child.cpu_times()
-                running[child] = times.user + times.system
-        self._ended_children += sum(
-            used for child, used in self._children.items() if child not in running
-        )
-        self._children = running
-        server = self._server.cpu_times()
-        server_used: float = server.user + server.system
-        return server_used + self._ended_children + sum(running.values())
+# Seconds of budget that can be overused before the rest is let go. It covers a few heavy steps
+# in a row, and lets the work go on soon after other work of the server used up the budget.
+MAX_OVERUSED_SECONDS: Final[float] = 3.0
 
 
 class ProcessorBudget:
@@ -55,7 +26,8 @@ class ProcessorBudget:
     Keeps the average processor use of the server at a number of cores.
 
     The work it holds back asks for a rest between its steps. Everything the server and its
-    child processes do counts, from the first time a rest was asked for.
+    child processes do counts, from the first time a rest was asked for. Only the last seconds
+    matter: neither a quiet nor a busy stretch is made up for in full.
     """
 
     def __init__(
@@ -69,7 +41,7 @@ class ProcessorBudget:
             in a thread. Defaults to that of the server and its child processes.
         """
         self.cores = cores
-        self._read_processor_time = read_processor_time or ProcessorTimeMeter().read
+        self._read_processor_time = read_processor_time or read_total_processor_time
         self._lock = asyncio.Lock()
         # monotonic time and processor time of the last reading
         self._last_reading: tuple[float, float] | None = None
@@ -77,7 +49,7 @@ class ProcessorBudget:
         self._overuse = 0.0
 
     async def get_rest_seconds(self) -> float:
-        """Return how long to rest for the average to be back at the budget, 0 when it is."""
+        """Return how long to rest to be back at the budget, 0 when there is room in it."""
         async with self._lock:
             if (
                 self._last_reading is None
@@ -93,5 +65,25 @@ class ProcessorBudget:
         if self._last_reading is not None:
             last_time, last_used = self._last_reading
             self._overuse += (used - last_used) - self.cores * (now - last_time)
-            self._overuse = max(self._overuse, -self.cores * MAX_UNUSED_SECONDS)
+            self._overuse = min(
+                max(self._overuse, -self.cores * MAX_UNUSED_SECONDS),
+                self.cores * MAX_OVERUSED_SECONDS,
+            )
         self._last_reading = (now, used)
+
+
+def read_total_processor_time() -> float:
+    """
+    Return the processor time in seconds used so far by the server and every process it started.
+
+    Only the difference between two readings has a meaning. A process that ends during a reading
+    can be missing from it, and is back in the next one. Blocking: call it in a thread.
+    """
+    # os.times() has the time of the children that ended, however short they lived. It is read
+    # first, so that no child is counted both as ended and as running.
+    used = sum(os.times()[:4])
+    for child in psutil.Process().children(recursive=True):
+        with suppress(psutil.Error):
+            # user and system time, and on Linux those of its own ended children
+            used += sum(child.cpu_times()[:4])
+    return used

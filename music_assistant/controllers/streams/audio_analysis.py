@@ -14,7 +14,7 @@ import logging
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
@@ -107,6 +107,9 @@ BACKGROUND_SCAN_CORE_SHARES: Final[dict[tuple[AnalysisSpeed, bool], float]] = {
     (AnalysisSpeed.BALANCED, False): 0.5,
     (AnalysisSpeed.FAST, True): 0.25,
 }
+# Wall-seconds between two looks of a worker of the background scan at whether it may go on, while
+# fewer tracks are analyzed at once than the scan has workers.
+BACKGROUND_SCAN_WORKER_RECHECK_SECONDS = 1.0
 # OS nice value for analysis worker threads (Linux) and the ffmpeg processes of the background
 # scan: keeps analysis below playback so the scheduler favors the event loop and the ffmpeg of
 # a stream under contention.
@@ -554,7 +557,7 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Cap concurrent analysis offloads to half the cores so analysis (live or background)
         # never occupies the whole box and starves playback/the host — slow and steady on any
         # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded. A
-        # background scan at the Fast analysis speed raises it.
+        # background scan at the Fast analysis speed raises it while it runs.
         concurrency_cap = self._get_analysis_step_cap(AnalysisSpeed.BALANCED)
         self.analysis_semaphore = InstrumentedSemaphore(concurrency_cap)
         self.analysis_solo_lock = asyncio.Lock()
@@ -1734,9 +1737,8 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
 
         self._scan_budget = None
         speed = self._get_analysis_speed()
-        self._apply_analysis_step_cap(speed)
         provider_by_domain = {p.domain: p for p in providers}
-        pending = iter(candidates)
+        pending = deque(candidates)
 
         processed = 0
 
@@ -1780,17 +1782,26 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
             )
             processed += 1
 
-        async def _worker() -> None:
-            while time.monotonic() < run_deadline:
-                candidate = next(pending, None)
-                if candidate is None:
-                    return
-                await _run_one(candidate)
+        async def _worker(index: int) -> None:
+            while pending and time.monotonic() < run_deadline:
+                # the workers beyond the number of tracks that fits now wait between two tracks
+                if index >= self._get_scan_track_count(
+                    self._get_analysis_speed(), playing=self.playback_active()
+                ):
+                    await asyncio.sleep(BACKGROUND_SCAN_WORKER_RECHECK_SECONDS)
+                    continue
+                await _run_one(pending.popleft())
 
-        await asyncio.gather(*(_worker() for _ in range(self._get_scan_track_count(speed))))
+        self._apply_analysis_step_cap(speed)
+        try:
+            await asyncio.gather(
+                *(_worker(i) for i in range(self._get_scan_track_count(speed, playing=False)))
+            )
+        finally:
+            self._apply_analysis_step_cap(AnalysisSpeed.BALANCED)
 
         # Whatever the workers never pulled is what the run budget cut short.
-        deferred = sum(1 for _ in pending)
+        deferred = len(pending)
 
         elapsed = time.monotonic() - scan_started
         if deferred:
@@ -2925,13 +2936,14 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         # Shared with the native BLAS cap applied at process start, so torch and BLAS agree.
         return inference_thread_budget()
 
-    def _get_scan_track_count(self, speed: AnalysisSpeed) -> int:
+    def _get_scan_track_count(self, speed: AnalysisSpeed, playing: bool) -> int:
         """
         Return how many tracks the background scan analyzes at once.
 
         :param speed: The analysis speed of the scan.
+        :param playing: Whether a player streams.
         """
-        if speed == AnalysisSpeed.FAST:
+        if speed == AnalysisSpeed.FAST and not playing:
             return max(DEFAULT_BACKGROUND_SCAN_CONCURRENCY, self._get_steps_to_fill_cores())
         return DEFAULT_BACKGROUND_SCAN_CONCURRENCY
 

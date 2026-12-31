@@ -2,38 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import sys
+import time
 from types import SimpleNamespace
 
 import psutil
 import pytest
 
 from music_assistant.helpers import processor_budget
-from music_assistant.helpers.processor_budget import ProcessorBudget, ProcessorTimeMeter
+from music_assistant.helpers.processor_budget import (
+    MAX_OVERUSED_SECONDS,
+    ProcessorBudget,
+    read_total_processor_time,
+)
 
-
-class _FakeProcess:
-    """A process whose processor time the test sets."""
-
-    def __init__(self, used: float = 0.0) -> None:
-        """
-        Initialize the process.
-
-        :param used: The processor time used so far in seconds.
-        """
-        self.used = used
-        self.zombie = False
-        self.running_children: list[_FakeProcess] = []
-
-    def children(self, recursive: bool = False) -> list[_FakeProcess]:
-        """Return the running children."""
-        assert recursive, "the children of a child process must count too"
-        return list(self.running_children)
-
-    def cpu_times(self) -> SimpleNamespace:
-        """Return the processor time, split over user and system time."""
-        if self.zombie:
-            raise psutil.ZombieProcess(1)
-        return SimpleNamespace(user=self.used * 0.75, system=self.used * 0.25)
+# keeps a core busy for BUSY_SECONDS of processor time
+BUSY_SECONDS = 0.3
+BUSY_SCRIPT = f"import time\nwhile time.process_time() < {BUSY_SECONDS}: pass\n"
 
 
 class _FakeHost:
@@ -70,14 +57,6 @@ class _FakeHost:
 def host(monkeypatch: pytest.MonkeyPatch) -> _FakeHost:
     """Return a host with a clock and a processor time the test controls."""
     return _FakeHost(monkeypatch)
-
-
-@pytest.fixture
-def server(monkeypatch: pytest.MonkeyPatch) -> _FakeProcess:
-    """Return a fake server process that a new meter reads."""
-    process = _FakeProcess(used=100.0)
-    monkeypatch.setattr(psutil, "Process", lambda: process)
-    return process
 
 
 async def test_budget_rests_until_the_average_is_met(host: _FakeHost) -> None:
@@ -132,6 +111,20 @@ async def test_budget_does_not_make_up_for_a_quiet_stretch(host: _FakeHost) -> N
     assert await budget.get_rest_seconds() == pytest.approx(1)
 
 
+async def test_budget_lets_go_of_a_long_overuse(host: _FakeHost) -> None:
+    """After a long stretch above the budget the rest is over within a few seconds."""
+    budget = ProcessorBudget(2, host.read)
+    await budget.get_rest_seconds()
+
+    for _ in range(3600):
+        host.work(1, cores=4)
+        await budget.get_rest_seconds()
+    assert await budget.get_rest_seconds() == pytest.approx(MAX_OVERUSED_SECONDS)
+
+    host.work(MAX_OVERUSED_SECONDS, cores=0)
+    assert await budget.get_rest_seconds() == 0
+
+
 async def test_budget_limits_its_readings(host: _FakeHost) -> None:
     """The processor time is read at most four times per second, however often a rest is asked."""
     budget = ProcessorBudget(2, host.read)
@@ -143,28 +136,61 @@ async def test_budget_limits_its_readings(host: _FakeHost) -> None:
     assert host.readings == 4
 
 
-def test_meter_counts_the_server_and_its_children(server: _FakeProcess) -> None:
-    """The processor time is that of the server and every running child together."""
-    server.running_children = [_FakeProcess(3), _FakeProcess(4)]
+async def test_processor_time_has_a_child_that_ended_between_two_readings() -> None:
+    """A child that was never seen running counts in the next reading."""
+    own_before, before = time.process_time(), read_total_processor_time()
 
-    assert ProcessorTimeMeter().read() == pytest.approx(107)
+    child = await asyncio.create_subprocess_exec(sys.executable, "-c", BUSY_SCRIPT)
+    assert await child.wait() == 0
+
+    used = read_total_processor_time() - before - (time.process_time() - own_before)
+    # the start of the interpreter comes on top
+    assert BUSY_SECONDS - 0.05 <= used < BUSY_SECONDS * 3
 
 
-def test_meter_keeps_counting_an_ended_child(server: _FakeProcess) -> None:
-    """The end of a child changes nothing, and what the others use goes on counting."""
-    ending, running = _FakeProcess(3), _FakeProcess(4)
-    server.running_children = [ending, running]
-    meter = ProcessorTimeMeter()
-    meter.read()
+async def test_processor_time_counts_a_child_of_a_child_once() -> None:
+    """A child of a child counts while it runs, and no second time once it has ended."""
+    grandchild = f"{BUSY_SCRIPT}print('busy', flush=True)\ninput()\n"
+    script = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {grandchild!r}])\n"
+    own_before, before = time.process_time(), read_total_processor_time()
 
-    ending.used = 5
-    assert meter.read() == pytest.approx(109)
-    # it is still listed for a moment, without a time to read
-    ending.zombie = True
-    assert meter.read() == pytest.approx(109)
-    server.running_children = [running]
-    assert meter.read() == pytest.approx(109)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert child.stdout is not None
+    assert await child.stdout.readline() == b"busy\n"
+    while_running = read_total_processor_time() - before - (time.process_time() - own_before)
+    await child.communicate(b"\n")
+    assert child.returncode == 0
+    after = read_total_processor_time() - before - (time.process_time() - own_before)
 
-    running.used = 6
-    server.running_children = [running, _FakeProcess(1)]
-    assert meter.read() == pytest.approx(112)
+    assert while_running >= BUSY_SECONDS - 0.05
+    assert while_running - 0.05 <= after < while_running + BUSY_SECONDS / 2
+
+
+def test_processor_time_survives_children_that_end_during_a_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that ends during a reading is not counted twice, and one that is gone is no error."""
+    ended = 0.0
+
+    def _end_after_reading() -> tuple[float, ...]:
+        nonlocal ended
+        ended += 5
+        return (4.0, 1.0, 0.0, 0.0)
+
+    def _gone() -> tuple[float, ...]:
+        raise psutil.NoSuchProcess(1)
+
+    children = [SimpleNamespace(cpu_times=_end_after_reading), SimpleNamespace(cpu_times=_gone)]
+    server = SimpleNamespace(children=lambda **_: list(children))
+    monkeypatch.setattr(psutil, "Process", lambda: server)
+    monkeypatch.setattr(os, "times", lambda: (90.0, 10.0, ended, 0.0, 0.0))
+
+    assert read_total_processor_time() == pytest.approx(105)
+    children.clear()
+    assert read_total_processor_time() == pytest.approx(105)

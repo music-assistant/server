@@ -336,45 +336,113 @@ async def test_scan_capacity_follows_the_analysis_speed(
     expected_steps: int,
 ) -> None:
     """Only at Fast a scan works on enough tracks and analysis steps at once to use all cores."""
-    controller = _make_controller()
-    monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
-    monkeypatch.setattr(controller, "_cpu_count", lambda: cpu_count)
-    monkeypatch.setattr(controller, "_aa_thread_budget", lambda: thread_budget)
-    controller.mass.config.get_raw_core_config_value = MagicMock(return_value=speed)  # type: ignore[method-assign]
-    controller.analysis_semaphore = InstrumentedSemaphore(3)
-    analyzer = _make_aa_provider("prov-1")
-    analyzer.domain = "p1"
-    monkeypatch.setattr(controller.__class__, "providers", property(lambda _self: [analyzer]))
-    monkeypatch.setattr(
-        controller,
-        "_find_candidates_missing_analysis",
-        AsyncMock(
-            return_value=[
-                {"item_id": f"{i}", "provider_instance": "fs", "missing_domains": ["p1"]}
-                for i in range(12)
-            ]
-        ),
-    )
-    streamdetails = _make_streamdetails(path="/music/track.flac")
-    streamdetails.stream_type = StreamType.LOCAL_FILE
-    music_prov = MagicMock(available=True)
-    music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
-    controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
-    in_flight = max_in_flight = 0
+    scan = _Scan(monkeypatch, speed, cpu_count, thread_budget)
+    normal_steps = cpu_count // 2
 
-    async def _track_streaming(*_args: object) -> None:
-        nonlocal in_flight, max_in_flight
-        in_flight += 1
-        max_in_flight = max(max_in_flight, in_flight)
-        await asyncio.sleep(0)
-        in_flight -= 1
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await _run_loop()
 
-    monkeypatch.setattr(controller, "_run_background_streaming_for_track", _track_streaming)
+    assert len(scan.underway) == expected_tracks
+    assert scan.step_cap == expected_steps
+    await scan.finish_all(task)
+    assert scan.step_cap == normal_steps
 
-    await controller._run_background_scan()
 
-    assert max_in_flight == expected_tracks
-    assert controller.analysis_semaphore.capacity == expected_steps
+@pytest.mark.parametrize("ending", ["cancelled", "failed"])
+async def test_step_cap_is_back_after_an_interrupted_scan(
+    monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """
+    The analysis steps a Fast scan may take at once are given back however the scan ends.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param ending: What ends the scan.
+    """
+    scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await _run_loop()
+    assert scan.step_cap == 4
+
+    if ending == "cancelled":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        scan.underway[0].set_exception(RuntimeError("scan broke"))
+        with pytest.raises(RuntimeError, match="scan broke"):
+            await task
+
+    assert scan.step_cap == 2
+
+
+async def test_fast_scan_works_on_the_default_track_count_during_playback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A player that streams holds the extra workers of a Fast scan back until it stops."""
+    scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await _run_loop()
+    assert len(scan.underway) == 4
+
+    scan.playing = True
+    await _run_loop()
+    # what is underway is not cut short
+    assert len(scan.underway) == 4
+    for _ in range(2):
+        scan.finish_underway()
+        await _run_loop()
+        assert len(scan.underway) == 2
+
+    scan.playing = False
+    await _run_loop()
+    assert len(scan.underway) == 4
+    await scan.finish_all(task)
+    assert scan.started == 12
+
+
+async def test_fast_scan_started_during_playback_speeds_up_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Fast scan that starts while a player streams gets its extra workers when it stops."""
+    scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
+    scan.playing = True
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await _run_loop()
+    assert len(scan.underway) == 2
+
+    scan.playing = False
+    await _run_loop()
+    assert len(scan.underway) == 4
+    await scan.finish_all(task)
+
+
+async def test_workers_held_back_by_playback_end_with_the_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scan during playback is over once its tracks are done, not when the player stops."""
+    scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
+    scan.playing = True
+
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await scan.finish_all(task)
+
+    assert scan.started == 12
+
+
+async def test_workers_held_back_by_playback_stop_at_the_run_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The extra workers of a Fast scan start nothing after the time of the scan is up."""
+    scan = _Scan(monkeypatch, AnalysisSpeed.FAST)
+    scan.playing = True
+    monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_RUN_BUDGET_SECONDS", 0.02)
+
+    task = asyncio.create_task(scan.controller._run_background_scan())
+    await asyncio.sleep(0.05)
+    scan.playing = False
+    await scan.finish_all(task)
+
+    assert scan.started == 2
 
 
 @pytest.mark.parametrize(
@@ -385,6 +453,95 @@ def test_default_background_scan_concurrency(cpu_count: int, expected: int) -> N
     """Background scan defaults to 1 below 4 cores, 2 at/above (never more than 2)."""
     with patch("music_assistant.constants.os.process_cpu_count", return_value=cpu_count):
         assert _default_background_scan_concurrency() == expected
+
+
+class _Scan:
+    """A background scan over 12 tracks that are underway until the test finishes them."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        speed: AnalysisSpeed,
+        cpu_count: int = 4,
+        thread_budget: int = 1,
+    ) -> None:
+        """
+        Initialize the scan.
+
+        :param monkeypatch: Pytest monkeypatch fixture.
+        :param speed: The analysis speed in the config.
+        :param cpu_count: The number of cores of the host.
+        :param thread_budget: The number of threads an analysis step runs on.
+        """
+        self.playing = False
+        self.started = 0
+        self.underway: list[asyncio.Future[None]] = []
+        self.controller = controller = _make_controller()
+        monkeypatch.setattr(audio_analysis_mod, "DEFAULT_BACKGROUND_SCAN_CONCURRENCY", 2)
+        monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_SCAN_WORKER_RECHECK_SECONDS", 0)
+        monkeypatch.setattr(controller, "playback_active", lambda: self.playing)
+        monkeypatch.setattr(controller, "_cpu_count", lambda: cpu_count)
+        monkeypatch.setattr(controller, "_aa_thread_budget", lambda: thread_budget)
+        controller.mass.config.get_raw_core_config_value = MagicMock(return_value=speed)  # type: ignore[method-assign]
+        controller.analysis_semaphore = InstrumentedSemaphore(cpu_count // 2)
+        analyzer = _make_aa_provider("prov-1")
+        analyzer.domain = "p1"
+        monkeypatch.setattr(controller.__class__, "providers", property(lambda _self: [analyzer]))
+        candidates = [
+            {"item_id": f"{i}", "provider_instance": "fs", "missing_domains": ["p1"]}
+            for i in range(12)
+        ]
+        monkeypatch.setattr(
+            controller, "_find_candidates_missing_analysis", AsyncMock(return_value=candidates)
+        )
+        streamdetails = _make_streamdetails(path="/music/track.flac")
+        streamdetails.stream_type = StreamType.LOCAL_FILE
+        music_prov = MagicMock(available=True)
+        music_prov.get_stream_details = AsyncMock(return_value=streamdetails)
+        controller.mass.get_provider = MagicMock(return_value=music_prov)  # type: ignore[method-assign]
+        monkeypatch.setattr(
+            controller, "_run_background_streaming_for_track", self._stream_until_finished
+        )
+
+    @property
+    def step_cap(self) -> int:
+        """Return how many analysis steps may run at once."""
+        assert self.controller.analysis_semaphore is not None
+        return self.controller.analysis_semaphore.capacity
+
+    def finish_underway(self) -> None:
+        """Finish the tracks that are underway."""
+        for track in self.underway:
+            track.set_result(None)
+
+    async def finish_all(self, task: asyncio.Task[None]) -> None:
+        """
+        Finish every track as it comes, until the scan is over.
+
+        :param task: The task of the scan.
+        """
+        for _ in range(20):
+            await _run_loop()
+            if task.done():
+                break
+            self.finish_underway()
+        assert task.done(), "the scan goes on without a track to analyze"
+        await task
+
+    async def _stream_until_finished(self, *_args: object) -> None:
+        track: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.started += 1
+        self.underway.append(track)
+        try:
+            await track
+        finally:
+            self.underway.remove(track)
+
+
+async def _run_loop() -> None:
+    """Let everything that can go on now go on."""
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 def _make_stream_mock(chunks: list[bytes]) -> object:
