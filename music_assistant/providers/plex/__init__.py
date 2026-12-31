@@ -2347,9 +2347,13 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
         plex_tracks = cast("list[PlexTrack]", await self._run_async(plex_album.tracks))
         plex_tracks.sort(key=lambda t: (t.parentIndex or 0, t.trackNumber or 0))
 
-        # Plex increments the album play count even when only one chapter has played.
+        # Plex increments the album play count even when only one chapter has played,
+        # so a book in several files is finished once its last chapter has played.
         check_chapters = media_type == MediaType.AUDIOBOOK and len(plex_tracks) > 1
-        fully_played = check_chapters or plex_album.viewCount > 0
+        if check_chapters:
+            fully_played = bool(plex_tracks[-1].viewCount)
+        else:
+            fully_played = plex_album.viewCount > 0
 
         # Per-track durations and viewOffset are in milliseconds (Plex native).
         resume_position_ms = 0
@@ -2364,11 +2368,8 @@ class PlexProvider(RecommendationPayloadMixin, MusicProvider):
                 # skipping better than first-match.
                 resume_position_ms = cumulative_ms + track_offset
             cumulative_ms += getattr(plex_track, "duration", 0) or 0
-            if check_chapters:
-                if plex_track.viewCount:
-                    last_played_end_ms = cumulative_ms
-                else:
-                    fully_played = False
+            if check_chapters and plex_track.viewCount:
+                last_played_end_ms = cumulative_ms
 
         if resume_position_ms == 0:
             if fully_played:

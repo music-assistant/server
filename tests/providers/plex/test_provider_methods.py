@@ -795,6 +795,20 @@ class TestAlbumProgress:
         )
 
     @pytest.mark.asyncio
+    async def test_skipped_chapter_does_not_keep_a_book_unfinished(
+        self, audiobook_provider: Any
+    ) -> None:
+        """A book is finished once its last chapter has played."""
+        tracks = _make_tracks({"duration": 10000}, {"duration": 20000}, {"duration": 15000})
+        tracks[0].viewCount = tracks[2].viewCount = 1
+        album = _make_album(tracks, view_count=2, album_duration=45000)
+
+        assert await audiobook_provider._get_album_progress(album, MediaType.AUDIOBOOK) == (
+            True,
+            45000,
+        )
+
+    @pytest.mark.asyncio
     async def test_last_offset_determines_position(self, audiobook_provider: Any) -> None:
         """The last track with a non-zero viewOffset sets the resume point."""
         tracks = _make_tracks(
