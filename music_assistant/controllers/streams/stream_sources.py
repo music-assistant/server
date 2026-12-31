@@ -6,7 +6,7 @@ streaming services, another account of the same service. This module decides the
 copies are tried in, and the one source the tracks of an album are all played from. The
 caller expands the mappings to the provider instances that may serve them and applies the
 access rules, this module only sorts. The source selection settings it sorts under are read
-from the streams settings.
+from the streams settings, and what the playback target plays from the player of the queue.
 """
 
 from __future__ import annotations
@@ -67,12 +67,14 @@ class UpgradeQuality(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class StreamSourcePolicy:
-    """The source selection settings a ranking runs under."""
+    """The source selection settings a ranking runs under, and what it ranks for."""
 
     mode: StreamSourceMode = StreamSourceMode.BEST_QUALITY
     # a chosen copy below this tier gives way to a better one, even a pinned or local copy;
     # None upgrades nothing
     upgrade_below: QualityTier | None = None
+    # whether the playback target plays more than two channels
+    surround: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,20 +112,21 @@ _UPGRADE_TIERS: dict[str, QualityTier] = {
     UpgradeQuality.HIRES: QualityTier.HIRES,
 }
 
-_SortKey = tuple[bool, bool, bool, int, int, bool, str, str]
+_SortKey = tuple[bool, bool, bool, bool, int, int, bool, str, str]
 
 # what each level of the sort key stands for; the quality levels name what decided
 _LEVEL_REASONS: tuple[str | None, ...] = (
     "pinned",
     "local source",
     "own account",
+    "channels fit",
     None,
     None,
     "mapped instance",
     "tie-break",
     "tie-break",
 )
-_SCORE_LEVEL = 4
+_SCORE_LEVEL = 5
 
 
 def quality_tier(audio_format: AudioFormat) -> QualityTier:
@@ -188,12 +191,13 @@ def rank_stream_sources(
 
     The pinned copy comes first (unless the policy ranks every track on its own), then local
     sources when the policy prefers them, then the playback user's own accounts, then the
-    best quality by tier and by the mapping's quality score, which favours local and
-    in-library copies. Ties fall to the candidate's own instance and item id, so equal copies
-    are tried in the same order at every selection. When the copy that comes first is known
-    to be below the policy's upgrade quality, every copy of a better tier goes ahead of it:
-    first those that reach the upgrade quality, then the others, the closer to it the sooner.
-    Copies alike keep the order above among themselves.
+    copies whose channels fit the playback target, then the best quality by tier and by the
+    mapping's quality score, which favours local and in-library copies. Ties fall to the
+    candidate's own instance and item id, so equal copies are tried in the same order at every
+    selection. When the copy that comes first is known to be below the policy's upgrade
+    quality, every copy of a better tier goes ahead of it: first those that reach the upgrade
+    quality, then the others, the closer to it the sooner. A copy whose channels do not fit
+    only does so when no copy fits. Copies alike keep the order above among themselves.
 
     :param candidates: The copies that may serve the item, already narrowed to what the
         playback user may use.
@@ -225,10 +229,16 @@ def rank_stream_sources(
     ):
         winner_tier = quality_tier(keyed[0][1].mapping.audio_format)
         upgrade_below = policy.upgrade_below
+        any_fits = any(_fits_channels(entry[1].mapping, policy) for entry in keyed)
         # the sort is stable, so copies that fall short alike keep the order of their keys
         keyed.sort(
             key=lambda entry: _upgrade_shortfall(
-                entry[1].mapping.audio_format, winner_tier, upgrade_below
+                quality_tier(entry[1].mapping.audio_format)
+                # one that does not fit is no upgrade while another one does
+                if _fits_channels(entry[1].mapping, policy) or not any_fits
+                else winner_tier,
+                winner_tier,
+                upgrade_below,
             )
         )
     ranked: list[SourceCandidate] = []
@@ -279,9 +289,10 @@ def select_container_source(
 
     Local sources come first when the policy prefers them, then the playback user's own
     accounts, then an instance that lists every track the container has in the library, then
-    the best quality: the lowest tier among its copies, then their median score. Ties fall to
-    a local source, then to the instance id. Nothing is chosen when the policy ranks every
-    track on its own.
+    the one with the largest share of copies whose channels fit the playback target, then the
+    best quality: the lowest tier among its copies, then their median score. Ties fall to a
+    local source, then to the instance id. Nothing is chosen when the policy ranks every track
+    on its own.
 
     :param listed: What each instance the playback user may play from lists of the container.
     :param preferred: The provider instances the playback user owns.
@@ -299,16 +310,17 @@ def select_container_source(
 
 def read_stream_source_policy(
     mass: MusicAssistant,
-    queue_id: str | None = None,  # noqa: ARG001 - the hook for a per-queue override
+    queue_id: str | None = None,
 ) -> StreamSourcePolicy:
     """
-    Return the source selection settings a playback runs under.
+    Return the source selection settings a playback runs under, for what its player plays now.
 
     A mode the settings do not know falls back to the default, an upgrade quality they do not
     know to no upgrade.
 
     :param mass: The MusicAssistant instance.
-    :param queue_id: The queue the playback is for; the settings apply to every queue for now.
+    :param queue_id: The queue the playback is for, None for a ranking for stereo. The settings
+        apply to every queue.
     """
     try:
         mode = StreamSourceMode(
@@ -319,7 +331,11 @@ def read_stream_source_policy(
     upgrade_below = _UPGRADE_TIERS.get(
         mass.streams.get_config_value(CONF_UPGRADE_BELOW_QUALITY, return_type=str)
     )
-    return StreamSourcePolicy(mode=mode, upgrade_below=upgrade_below)
+    return StreamSourcePolicy(
+        mode=mode,
+        upgrade_below=upgrade_below,
+        surround=queue_id is not None and mass.streams.audio.queue_channel_count(queue_id) > 2,
+    )
 
 
 def _sort_key(
@@ -336,6 +352,7 @@ def _sort_key(
         policy.mode != StreamSourceMode.BEST_QUALITY_PER_TRACK and not is_pinned,
         policy.mode == StreamSourceMode.PREFER_LOCAL and is_streaming,
         instance_id not in preferred,
+        not _fits_channels(mapping, policy),
         -quality_tier(mapping.audio_format),
         # the mapping's score carries the local and in-library bonus
         -mapping.quality,
@@ -348,12 +365,14 @@ def _sort_key(
 
 def _container_key(
     listing: ContainerListing, preferred: Collection[str], policy: StreamSourcePolicy
-) -> tuple[bool, bool, bool, int, float, bool, str]:
+) -> tuple[bool, bool, bool, float, int, float, bool, str]:
     """Return the ranking key of one instance's listing of a container; the lowest is chosen."""
     return (
         policy.mode == StreamSourceMode.PREFER_LOCAL and listing.is_streaming,
         listing.instance_id not in preferred,
         not listing.complete,
+        # the share of copies that do not fit, so one odd track does not decide for an album
+        sum(not _fits_channels(copy, policy) for copy in listing.copies) / len(listing.copies),
         # a container plays as well as its poorest copy, then as its typical one
         -min(quality_tier(copy.audio_format) for copy in listing.copies),
         -median(copy.quality for copy in listing.copies),
@@ -362,8 +381,13 @@ def _container_key(
     )
 
 
+def _fits_channels(mapping: ProviderMapping, policy: StreamSourcePolicy) -> bool:
+    """Return whether a copy is surround for a target that plays surround, else stereo or mono."""
+    return (mapping.audio_format.channels > 2) == policy.surround
+
+
 def _upgrade_shortfall(
-    audio_format: AudioFormat, winner_tier: QualityTier, upgrade_below: QualityTier
+    tier: QualityTier, winner_tier: QualityTier, upgrade_below: QualityTier
 ) -> int:
     """
     Return how far a copy falls short of the upgrade quality, none when it reaches it.
@@ -371,11 +395,11 @@ def _upgrade_shortfall(
     A copy no better than the copy that came first falls short as far as that one, so it stays
     behind every better copy.
 
-    :param audio_format: The audio format of the copy.
+    :param tier: The quality tier the copy counts as.
     :param winner_tier: The quality tier of the copy that came first.
     :param upgrade_below: The upgrade quality.
     """
-    return max(upgrade_below - max(quality_tier(audio_format), winner_tier), 0)
+    return max(upgrade_below - max(tier, winner_tier), 0)
 
 
 def _reason(

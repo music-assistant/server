@@ -60,6 +60,7 @@ def _paused_speaker(
         queue_id=QUEUE_ID, queue_item_id=current_item_id, name=current_item_id, duration=180
     )
     queue_item.streamdetails = MagicMock(seek_position=seek_position, media_type=media_type)
+    mass.player_queues.current_play_start.return_value = seek_position
     mass.player_queues.get.side_effect = lambda queue_id: (
         MagicMock(current_item=queue_item, playback_speed=playback_speed)
         if queue_id == QUEUE_ID
@@ -109,6 +110,18 @@ async def test_the_position_counts_from_the_start_of_the_item_at_the_speed_of_th
     await scheduled[0]
     # 30 + 10.9 * 1.5 = 46.35
     mass.player_queues.play_index.assert_awaited_once_with(QUEUE_ID, ITEM_ID, 46)
+
+
+async def test_the_position_counts_from_the_start_of_the_play_the_speaker_is_paused_in() -> None:
+    """The repeat that loaded from the start does not move the start of the play from 30 s."""
+    player, mass, scheduled = _paused_speaker(position=10.9, seek_position=0)
+    mass.player_queues.current_play_start.return_value = 30
+
+    _ask_twice(player)
+
+    await scheduled[0]
+    mass.player_queues.play_index.assert_awaited_once_with(QUEUE_ID, ITEM_ID, 40)
+    mass.player_queues.current_play_start.assert_called_with(QUEUE_ID)
 
 
 def test_the_first_request_for_an_item_loads_nothing() -> None:

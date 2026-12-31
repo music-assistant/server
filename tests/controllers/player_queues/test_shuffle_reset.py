@@ -19,7 +19,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import ArtistType, MediaType, QueueOption
+from music_assistant_models.enums import ArtistType, MediaType, PlayerType, QueueOption
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
@@ -38,13 +38,13 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.constants import (
     ORDERED_MEDIA_TYPES,
     ArtistOrder,
 )
 from music_assistant.controllers.player_queues.media_resolver import MediaResolver, ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 # the album the user starts, in its own track order
 ALBUM_TRACKS = ["t1", "t2", "t3", "t4"]
@@ -162,11 +162,11 @@ def _controller(**queue_kwargs: Any) -> Any:
 
     :param queue_kwargs: Overrides for the queue this controller is set up with.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)
@@ -179,7 +179,9 @@ def _controller(**queue_kwargs: Any) -> Any:
     ctrl.get_config_value = Mock(return_value=QueueOption.REPLACE.value)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
     ctrl._managed_pool.fill = AsyncMock(
-        side_effect=lambda *_args, **_kwargs: [_track(item_id) for item_id in ALBUM_TRACKS]
+        side_effect=lambda *_args, **_kwargs: [
+            ResolvedItem(_track(item_id)) for item_id in ALBUM_TRACKS
+        ]
     )
     ctrl._managed_pool.blend = AsyncMock(return_value=[])
     ctrl._smart_shuffle = Mock()

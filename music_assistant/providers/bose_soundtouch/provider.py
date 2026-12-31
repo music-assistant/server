@@ -21,6 +21,7 @@ from .config import (
     CONF_SEARCH_RESULT,
     CONF_SEARCH_TARGET,
     PRESET_KEY_PREFIX,
+    PresetResults,
     build_preset_config_entries,
     preset_media_key,
 )
@@ -33,7 +34,11 @@ if TYPE_CHECKING:
         ConfigEntry,
         ProviderConfig,
     )
+    from music_assistant_models.enums import ProviderFeature
+    from music_assistant_models.provider import ProviderManifest
     from zeroconf.asyncio import AsyncServiceInfo
+
+    from music_assistant.mass import MusicAssistant
 
 
 def _search_values_to_reset(changed_keys: set[str]) -> tuple[str, ...]:
@@ -50,9 +55,23 @@ def _search_values_to_reset(changed_keys: set[str]) -> tuple[str, ...]:
 class BoseSoundTouchProvider(PlayerProvider):
     """Player provider for Bose SoundTouch speakers."""
 
+    def __init__(
+        self,
+        mass: MusicAssistant,
+        manifest: ProviderManifest,
+        config: ProviderConfig,
+        supported_features: set[ProviderFeature] | None = None,
+    ) -> None:
+        """Initialize the provider."""
+        super().__init__(mass, manifest, config, supported_features)
+        self._preset_results: PresetResults = {}
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
-        return (CONF_ENTRY_MANUAL_DISCOVERY_IPS, *await build_preset_config_entries(self))
+        return (
+            CONF_ENTRY_MANUAL_DISCOVERY_IPS,
+            *await build_preset_config_entries(self, results=self._preset_results),
+        )
 
     async def handle_config_action(
         self, action: str
@@ -69,6 +88,7 @@ class BoseSoundTouchProvider(PlayerProvider):
             return await super().handle_config_action(action)
         if action == ACTION_SEARCH:
             self._reset_search_values(CONF_SEARCH_RESULT, CONF_SEARCH_TARGET)
+            self._preset_results = {}
         if action == ACTION_ASSIGN:
             selected = str(self.get_config_value(CONF_SEARCH_RESULT, "") or "")
             target = str(self.get_config_value(CONF_SEARCH_TARGET, "") or "")
@@ -80,14 +100,20 @@ class BoseSoundTouchProvider(PlayerProvider):
                     CONF_SEARCH_RESULT,
                     CONF_SEARCH_TARGET,
                 )
+                self._preset_results = {}
         return (
             CONF_ENTRY_MANUAL_DISCOVERY_IPS,
-            *await build_preset_config_entries(self, refresh_results=action == ACTION_SEARCH),
+            *await build_preset_config_entries(
+                self, refresh_results=action == ACTION_SEARCH, results=self._preset_results
+            ),
         )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
         """Handle logic when the config is updated."""
-        for key in _search_values_to_reset(changed_keys):
+        reset_keys = _search_values_to_reset(changed_keys)
+        if CONF_SEARCH_RESULT in reset_keys:
+            self._preset_results = {}
+        for key in reset_keys:
             self._update_config_value(key, "", immediate=True)
             if entry := config.values.get(key):
                 entry.value = ""

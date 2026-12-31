@@ -602,6 +602,26 @@ async def test_cleanup_old_playlist_images_removes_own_files(
     assert not playlist.metadata.images
 
 
+async def test_seed_images_schedule_no_metadata_updates(tmp_path: Any) -> None:
+    """The artists and albums a smart playlist starts from are read without updating them."""
+    provider = _make_provider(tmp_path)
+    artist_image, album_image = MagicMock(), MagicMock()
+    artists_get = AsyncMock(return_value=MagicMock(image=artist_image))
+    albums_get = AsyncMock(return_value=MagicMock(image=album_image))
+    provider.mass.music.artists.get = artists_get  # type: ignore[method-assign]
+    provider.mass.music.albums.get = albums_get  # type: ignore[method-assign]
+
+    await provider._collect_images_from_smart_playlist_rules(
+        {
+            "seed_artist_uris": ["library://artist/1"],
+            "seed_album_uris": ["library://album/2"],
+        }
+    )
+
+    artists_get.assert_awaited_once_with("1", "library", allow_update_metadata=False)
+    albums_get.assert_awaited_once_with("2", "library", allow_update_metadata=False)
+
+
 @pytest.mark.asyncio
 async def test_analyze_playlist_genres_returns_most_common_genres(
     tmp_path: Any,

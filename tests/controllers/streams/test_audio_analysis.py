@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator, Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -506,6 +507,41 @@ async def test_background_streaming_sizes_dsd_in_wavpack_as_32_bit(
     assert captured[0].pcm_sample_size == 352800 * 4 * 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source_channels", "expected_channels"), [(6, 2), (2, 2), (1, 1)])
+async def test_background_streaming_measures_a_multi_channel_file_in_stereo(
+    monkeypatch: pytest.MonkeyPatch, source_channels: int, expected_channels: int
+) -> None:
+    """A multi-channel file is decoded to stereo for the providers; mono stays mono."""
+    controller = _make_controller()
+    streamdetails = _make_streamdetails(path="/music/test.flac")
+    streamdetails.audio_format = AudioFormat(
+        content_type=ContentType.FLAC,
+        sample_rate=48000,
+        bit_depth=24,
+        channels=source_channels,
+    )
+    p = _make_aa_provider("p1")
+    p.start_analysis = AsyncMock(return_value=True)
+    p.finalize = AsyncMock(return_value=None)
+    controller.mass.get_provider = MagicMock(return_value=p)  # type: ignore[method-assign]
+    decoded: list[AudioFormat] = []
+
+    async def _stream(
+        _streamdetails: object, pcm_format: AudioFormat, **_kwargs: object
+    ) -> AsyncGenerator[bytes]:
+        decoded.append(pcm_format)
+        yield b"\x00" * 6
+
+    controller.mass.streams.audio.get_media_stream = _stream  # type: ignore[method-assign,assignment]
+    monkeypatch.setattr(audio_analysis_mod, "BACKGROUND_PACE_INTERVAL_SECONDS_FLOOR", 0.0)
+
+    await controller._run_background_streaming_for_track(streamdetails, [p])
+
+    assert p.start_analysis.await_args.kwargs["audio_format"].channels == expected_channels
+    assert decoded[0].channels == expected_channels
+
+
 def _make_streamdetails(
     *, path: str, item_id: str = "test-item", duration: int | None = None
 ) -> MagicMock:
@@ -563,6 +599,8 @@ def _make_aa_provider(
     provider.unloading = False
     provider.media_types = frozenset(MediaType)
     provider.process_pcm_chunk = process_pcm_chunk or AsyncMock(return_value=None)
+    provider.takes_analysis_audio = False
+    provider.feed_pcm_chunk = partial(AudioAnalysisProvider.feed_pcm_chunk, provider)
     provider.cancel = AsyncMock(return_value=None)
     provider.abort = AsyncMock(return_value=None)
     return provider
@@ -911,6 +949,7 @@ async def _run_buffer_reader_worker(
     controller._process_chunk = AsyncMock()  # type: ignore[method-assign]
     controller._end_provider = MagicMock()  # type: ignore[method-assign]
     audio_buffer = MagicMock()
+    audio_buffer.pcm_format = AudioFormat()
     audio_buffer.first_buffered_chunk = start_chunk
     audio_buffer.read_chunk_for_analysis = AsyncMock(
         side_effect=[b"pcm"] * chunk_count + [AudioBufferEOF()]

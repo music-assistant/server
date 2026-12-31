@@ -119,9 +119,12 @@ class AnnouncementOverlay:
 
         :param pcm: The chunk, as 32-bit float PCM.
         :param offset_us: Where the chunk starts in the session audio.
-        :param pcm_format: The format of the chunk.
+        :param pcm_format: The format of the chunk: that of the clip, or the same with more
+            channels, of which the first ones (the front pair) then play the clip.
         """
-        if self.start_offset_us is None or pcm_format != self.pcm_format:
+        if self.start_offset_us is None or (
+            pcm_format != self.pcm_format and not _has_more_channels(pcm_format, self.pcm_format)
+        ):
             return pcm
         frames = _to_frames(pcm, pcm_format)
         position = round((offset_us - self.start_offset_us) * pcm_format.sample_rate / 1_000_000)
@@ -135,9 +138,9 @@ class AnnouncementOverlay:
         clip_first = max(first, self._lead_frames)
         clip_last = min(last, self._lead_frames + len(self._clip))
         if clip_first < clip_last:
-            mixed[clip_first - position : clip_last - position] += self._clip[
-                clip_first - self._lead_frames : clip_last - self._lead_frames
-            ]
+            mixed[clip_first - position : clip_last - position, : self._clip.shape[1]] += (
+                self._clip[clip_first - self._lead_frames : clip_last - self._lead_frames]
+            )
         # only what was mixed: the audio around it keeps its headroom for the DSP
         np.clip(part, -1.0, 1.0, out=part)
         return mixed.tobytes()
@@ -278,6 +281,20 @@ class AnnouncementOverlay:
         down = np.clip(frames / ramp_frames, 0.0, 1.0)
         up = np.clip((frames - (self._total_frames - ramp_frames)) / ramp_frames, 0.0, 1.0)
         return (1.0 - (1.0 - self._music_gain) * (down - up)).astype(np.float32)
+
+
+def _has_more_channels(pcm_format: AudioFormat, clip_format: AudioFormat) -> bool:
+    """
+    Return whether a format is that of a clip with more channels.
+
+    :param pcm_format: The format of a chunk.
+    :param clip_format: The format of the clip.
+    """
+    return pcm_format.channels > clip_format.channels and (
+        pcm_format.content_type,
+        pcm_format.sample_rate,
+        pcm_format.bit_depth,
+    ) == (clip_format.content_type, clip_format.sample_rate, clip_format.bit_depth)
 
 
 def _to_frames(pcm: bytes, pcm_format: AudioFormat) -> np.ndarray:

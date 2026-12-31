@@ -35,7 +35,9 @@ from music_assistant.controllers.player_queues.helpers import CompareState
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.players.announcements import _RestorePoint
+from music_assistant.controllers.players.audio_source_sessions import AudioSourceSessions
 from music_assistant.controllers.players.helpers import AnnounceData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player_1"
 TRACK_A = "track-a"
@@ -118,7 +120,7 @@ def _controller(queue: PlayerQueue, player: Any) -> PlayerQueuesController:
         PlayLogEntry(TRACK_A, seconds_streamed=0.0, seek_position=0),
         PlayLogEntry(TRACK_B, seconds_streamed=None, seek_position=None),
     ]
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl._queue_data = {QUEUE_ID: data}
     ctrl.logger = MagicMock()
     ctrl.mass = _mass(player)
@@ -130,6 +132,7 @@ def _announcements(ctrl: PlayerQueuesController) -> PlayerController:
     """Return the players controller that announces on the given queue controller."""
     announcements = PlayerController.__new__(PlayerController)
     announcements.mass = ctrl.mass
+    announcements.audio_sources = AudioSourceSessions(ctrl.mass)
     announcements.logger = MagicMock()
     announcements.get_active_queue = Mock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(queue_id=QUEUE_ID)

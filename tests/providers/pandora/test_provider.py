@@ -72,7 +72,7 @@ def _provider(
     provider.manifest = Mock(domain="pandora")
     provider.config = Mock(instance_id="pandora--test")
     provider.logger = Mock()
-    provider.http_session = Mock(closed=False)
+    provider.http_session = Mock(closed=False, close=AsyncMock())
     provider._sessions = {}
     provider._listener_id = None
     provider._high_quality_available = False

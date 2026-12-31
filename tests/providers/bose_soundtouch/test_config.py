@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
-from music_assistant_models.config_entries import ProviderConfig
+from music_assistant_models.config_entries import ConfigValueOption, ProviderConfig
 from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.media_items import Playlist, SearchResults
 
@@ -115,7 +115,11 @@ async def test_plain_render_has_one_search_engine_and_six_presets() -> None:
 async def test_hidden_search_fields_accept_immediate_config_save() -> None:
     """The server accepts search selections when rebuilding plain config entries."""
     stub = _ProviderStub()
-    entries = await build_preset_config_entries(_as_provider(stub))
+    selected_uri = "radiobrowser://radio/france-inter"
+    entries = await build_preset_config_entries(
+        _as_provider(stub),
+        results={(MediaType.PLAYLIST, ""): [ConfigValueOption(value=selected_uri)]},
+    )
     config = cast(
         "ProviderConfig",
         ProviderConfig.parse(
@@ -128,7 +132,6 @@ async def test_hidden_search_fields_accept_immediate_config_save() -> None:
             },
         ),
     )
-    selected_uri = "radiobrowser://radio/france-inter"
 
     changed_keys = config.update({CONF_SEARCH_RESULT: selected_uri, CONF_SEARCH_TARGET: "4"})
 
@@ -155,7 +158,7 @@ async def test_search_refreshes_shared_results_once() -> None:
     assert stub.music.searches == [("morning", [MediaType.PLAYLIST])]
     selection = entries[CONF_SEARCH_RESULT]
     assert selection.options is not None
-    assert [option.value for option in selection.options] == ["demo://playlist/42"]
+    assert [option.value for option in selection.options] == ["", "demo://playlist/42"]
     assert not selection.hidden
     target = entries[CONF_SEARCH_TARGET]
     assert not target.hidden
@@ -195,7 +198,7 @@ async def test_plain_render_keeps_current_search_selection() -> None:
 
     selection = entries[CONF_SEARCH_RESULT]
     assert selection.options is not None
-    assert [option.value for option in selection.options] == ["demo://playlist/7"]
+    assert [option.value for option in selection.options] == ["", "demo://playlist/7"]
     assert not selection.hidden
     assert stub.music.searches == []
 
@@ -281,3 +284,122 @@ async def test_assign_action_copies_result_to_selected_preset() -> None:
     assert entries[CONF_SEARCH_TARGET].value == ""
     assert entries["preset_do_assign"].hidden
     assert stub.music.searches == []
+
+
+class _TwoResultsMusic(_MusicStub):
+    """Return two playlist results for any query."""
+
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int,
+        library_only: bool,
+    ) -> SearchResults:
+        """Return two playlists."""
+        self.searches.append((search_query, media_types))
+        return SearchResults(
+            playlists=[
+                Playlist(
+                    item_id=item_id,
+                    provider="demo",
+                    name=f"Mix {item_id}",
+                    uri=f"demo://playlist/{item_id}",
+                    provider_mappings=set(),
+                )
+                for item_id in ("42", "43")
+            ]
+        )
+
+
+def _searched_stub() -> _ProviderStub:
+    """Return a provider stub that ran a search with two results."""
+    stub = _ProviderStub(
+        {CONF_SEARCH_MEDIA_TYPE: MediaType.PLAYLIST.value, CONF_SEARCH_QUERY: "mix"}
+    )
+    stub.music = _TwoResultsMusic()
+    return stub
+
+
+async def _rendered(stub: _ProviderStub) -> dict[str, ConfigEntry]:
+    """Return the provider config entries as a plain render builds them, by key."""
+    entries = await BoseSoundTouchProvider.get_config_entries(_as_provider(stub))
+    return _entries_by_key(list(entries))
+
+
+async def _saved_config(stub: _ProviderStub) -> ProviderConfig:
+    """Return the config a save checks values against, as the server builds it."""
+    return cast(
+        "ProviderConfig",
+        ProviderConfig.parse(
+            list((await _rendered(stub)).values()),
+            {
+                "type": "player",
+                "domain": "bose_soundtouch",
+                "instance_id": "bose_soundtouch",
+                "values": dict(stub._values),
+            },
+        ),
+    )
+
+
+async def test_a_save_takes_another_result_of_the_last_search() -> None:
+    """A picked result can be replaced by another result of the same search without searching."""
+    stub = _searched_stub()
+    await BoseSoundTouchProvider.handle_config_action(_as_provider(stub), ACTION_SEARCH)
+    stub._values[CONF_SEARCH_RESULT] = "demo://playlist/42"
+
+    config = await _saved_config(stub)
+    changed_keys = config.update({CONF_SEARCH_RESULT: "demo://playlist/43"})
+
+    assert changed_keys == {f"values/{CONF_SEARCH_RESULT}"}
+    assert stub.music.searches == [("mix", [MediaType.PLAYLIST])]
+
+
+async def test_a_picked_result_resets_with_an_empty_value_and_with_none() -> None:
+    """Both an empty string and None clear the picked result."""
+    stub = _searched_stub()
+    await BoseSoundTouchProvider.handle_config_action(_as_provider(stub), ACTION_SEARCH)
+    stub._values[CONF_SEARCH_RESULT] = "demo://playlist/42"
+
+    for reset in ("", None):
+        config = await _saved_config(stub)
+        assert config.update({CONF_SEARCH_RESULT: reset}) == {f"values/{CONF_SEARCH_RESULT}"}
+
+
+async def test_results_of_the_last_search_do_not_carry_over_to_new_search_input() -> None:
+    """Results stay offered for the input they were found for, and go after an assignment."""
+    stub = _searched_stub()
+    await BoseSoundTouchProvider.handle_config_action(_as_provider(stub), ACTION_SEARCH)
+    stub._values[CONF_SEARCH_QUERY] = "other"
+
+    entries = await _rendered(stub)
+    assert [option.value for option in entries[CONF_SEARCH_RESULT].options] == [""]
+    assert entries[CONF_SEARCH_RESULT].hidden
+
+    stub._values.update(
+        {
+            CONF_SEARCH_QUERY: "mix",
+            CONF_SEARCH_RESULT: "demo://playlist/42",
+            CONF_SEARCH_TARGET: "2",
+        }
+    )
+    await BoseSoundTouchProvider.handle_config_action(_as_provider(stub), ACTION_ASSIGN)
+    stub._values[CONF_SEARCH_QUERY] = "mix"
+
+    entries = await _rendered(stub)
+    assert [option.value for option in entries[CONF_SEARCH_RESULT].options] == [""]
+
+
+async def test_a_stale_pick_stays_for_an_unrelated_save() -> None:
+    """A picked result the last search did not find survives another edit."""
+    stub = _searched_stub()
+    await BoseSoundTouchProvider.handle_config_action(_as_provider(stub), ACTION_SEARCH)
+    stub._values[CONF_SEARCH_RESULT] = "demo://playlist/7"
+
+    config = await _saved_config(stub)
+    changed_keys = config.update(
+        {CONF_SEARCH_RESULT: "demo://playlist/7", preset_media_key(3): "demo://radio/1"}
+    )
+
+    assert changed_keys == {f"values/{preset_media_key(3)}"}

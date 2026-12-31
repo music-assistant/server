@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import logging
 import os
@@ -96,6 +97,7 @@ from music_assistant.controllers.music import MusicController
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.players import PlayerController
 from music_assistant.controllers.provider_proxy import ProviderProxyController
+from music_assistant.controllers.room_correction import RoomCorrectionController
 from music_assistant.controllers.statistics import StatisticsController
 from music_assistant.controllers.storage import StorageController
 from music_assistant.controllers.streams import StreamsController
@@ -105,8 +107,9 @@ from music_assistant.controllers.webserver import WebserverController
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_scope,
+    system_auth_context,
 )
-from music_assistant.helpers.action_result import without_insecure_open_url
+from music_assistant.helpers.action_result import checked_action_result
 from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.api import APICommandHandler, api_command
 from music_assistant.helpers.build_info import get_official_build_info
@@ -135,6 +138,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models import ProviderInstanceType
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
+from music_assistant.models.auth_provider import AuthProvider
 from music_assistant.models.media_capabilities import AudioSourceMixin
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player_provider import PlayerProvider
@@ -199,6 +203,11 @@ def is_audio_analysis_provider(
 ) -> TypeGuard[AudioAnalysisProvider]:
     """Type guard that returns true if a provider is an audio analysis provider."""
     return provider.type == ProviderType.AUDIO_ANALYSIS
+
+
+def is_auth_provider(provider: ProviderInstanceType) -> TypeGuard[AuthProvider]:
+    """Type guard that returns true if a provider is an auth provider."""
+    return provider.type == ProviderType.AUTH
 
 
 class _UnexpectedSetupError(SetupFailedError):
@@ -296,6 +305,7 @@ class MusicAssistant:
     community_catalog: CommunityCatalogController
     ai: AIController
     provider_proxy: ProviderProxyController
+    room_correction: RoomCorrectionController
     # the clock every audio timeline runs on (Sendspin, slimproto and AirPlay)
     timeline_clock: TimelineClock
 
@@ -323,6 +333,8 @@ class MusicAssistant:
         self._catalog_new_domains: frozenset[str] = frozenset()
         self._provider_icons: dict[str, dict[ProviderIconVariant, tuple[str, bytes]]] = {}
         self._providers: dict[str, ProviderInstanceType] = {}
+        # the providers among the startup objects that are left out of garbage collection
+        self._frozen_provider_ids: set[str] = set()
         self._tracked_tasks: dict[str, asyncio.Task[Any]] = {}
         self._tracked_timers: dict[str, asyncio.TimerHandle] = {}
         self._provider_ready_events: dict[str, asyncio.Event] = {}
@@ -410,6 +422,7 @@ class MusicAssistant:
             tg.create_task(setup_controller(self.community_catalog))
             tg.create_task(setup_controller(self.ai))
             tg.create_task(setup_controller(self.provider_proxy))
+            tg.create_task(setup_controller(self.room_correction))
 
         for controller_name in (
             "cache",
@@ -431,7 +444,7 @@ class MusicAssistant:
         # one-off: drop the retired local_audio provider on installs that never played
         # through it. Needs the databases, so it cannot run with the settings migrations,
         # and must precede the provider load so its tombstone never flashes a banner.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.9 and earlier are unsupported
         await cleanup_retired_local_audio(self)
         # turn the SMB and NFS music sources into Local files sources on a storage location. Runs
         # at every start and only does something when such a source exists. Needs the library
@@ -443,7 +456,7 @@ class MusicAssistant:
         # the access records that now live on the sources. Needs the users from the auth
         # database, so it cannot run with the settings migrations, and must precede the
         # provider load so no provider is served a record that is still to be written.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await migrate_provider_access(self)
         # one-off: store the continuous stream as playback method of the players that played one
         # for crossfade or the audio overlay. Needs the cached queues, so it cannot run with the
@@ -463,18 +476,21 @@ class MusicAssistant:
         # those never resolve, so the frontend cannot render them and the user cannot remove
         # them. Reads the provider config, so it must not wait for the providers to load.
         # Only needed for installs broken before provider removal started cleaning up.
-        # TODO: remove after 2.11 release
+        # TODO: remove once direct upgrades from 2.10 and earlier are unsupported
         await self.music.cleanup_stale_provider_shortcuts()
         # the providers schedule audio on the timeline clock, so it gets its rate first
         TimelineRateKeeper(self).start()
         # load builtin providers (always needed, also in safe mode)
         await self._load_builtin_providers()
+        # load auth providers (also in safe mode), so the login page offers every sign-in method
+        await self._load_auth_providers()
         # load regular providers (skip when in safe mode)
         # providers are loaded in background tasks so they won't block
         # the startup if they fail or take a long time to load
         if not self.safe_mode:
             await self._load_providers()
             self.create_task(self.community_catalog.start(), task_name="community_catalog_start")
+        self._freeze_startup_objects()
         # at this point we are fully up and running,
         # set state to running to signal we're ready
         self._set_state(CoreState.RUNNING)
@@ -486,6 +502,12 @@ class MusicAssistant:
         # set state to stopping to signal we're shutting down
         self._set_state(CoreState.STOPPING)
         self._loop_watchdog.stop()
+        # room correction puts each player's volume back, which needs the player providers
+        if (room_correction := getattr(self, "room_correction", None)) is not None:
+            try:
+                await room_correction.close()
+            except Exception:
+                LOGGER.exception("Error while closing the room_correction controller")
         # the queues are closed first: unloading a player provider removes the queues of its
         # players (and their pending state to persist), while stopping their playback still
         # needs the providers' running tasks and the pending player updates
@@ -647,7 +669,8 @@ class MusicAssistant:
         """
         Run a menu action of a provider instance for a media item, as the calling user.
 
-        Answers nothing, or the outcome to show the user (a message and/or a url to open once).
+        Answers nothing, or the outcome to show the user (a message, and/or a url or a path of
+        the provider's page to open once).
 
         :param instance_id: The provider instance that declares the action.
         :param action_id: The id of the action in the manifest of the provider.
@@ -688,7 +711,7 @@ class MusicAssistant:
         result = await provider.handle_menu_action(action_id, uri, player_id)
         if result is not None:
             result.translation_owner = result.translation_owner or provider.translation_owner
-            result = without_insecure_open_url(provider, result)
+            result = checked_action_result(provider, result)
         return result
 
     @api_command("providers/open_page", required_scope=Scope.PROVIDERS_READ)
@@ -960,19 +983,22 @@ class MusicAssistant:
             LOGGER.getChild("event").log(VERBOSE_LOG_LEVEL, "%s %s", event.value, object_id or "")
 
         event_obj = MassEvent(event=event, object_id=object_id, data=data)
-        for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
-            if not (event_filter is None or event in event_filter):
-                continue
-            if not (id_filter is None or object_id in id_filter):
-                continue
-            if is_coro:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
-                self.create_task(cb_func(event_obj))
-            else:
-                if TYPE_CHECKING:
-                    cb_func = cast("Callable[[MassEvent], None]", cb_func)
-                self.loop.call_soon(cb_func, event_obj)
+        # subscribers act as the server, not as the user whose action signalled the event: a
+        # task or callback keeps the context it is created in, and so does what it starts
+        with system_auth_context():
+            for cb_func, event_filter, id_filter, is_coro in list(self._subscribers):
+                if not (event_filter is None or event in event_filter):
+                    continue
+                if not (id_filter is None or object_id in id_filter):
+                    continue
+                if is_coro:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], Coroutine[Any, Any, None]]", cb_func)
+                    self.create_task(cb_func(event_obj))
+                else:
+                    if TYPE_CHECKING:
+                        cb_func = cast("Callable[[MassEvent], None]", cb_func)
+                    self.loop.call_soon(cb_func, event_obj)
 
     def subscribe(
         self,
@@ -1266,7 +1292,10 @@ class MusicAssistant:
             existing.cancel()
 
         try:
-            await self._load_provider(prov_conf, auto_setup=auto_setup)
+            # a provider loads as the server, also when a user (re)loads it: what it starts
+            # here (listeners, servers, discovery) outlives that user's call
+            with system_auth_context():
+                await self._load_provider(prov_conf, auto_setup=auto_setup)
         except Exception as exc:
             # persist the failure so the provider surfaces a clear status (e.g. auth_required)
             # to the UI instead of appearing stuck loading, then propagate to the caller
@@ -1292,7 +1321,8 @@ class MusicAssistant:
                 exc_info=_provider_error_traceback(exc),
             )
             return
-        for dep_prov_conf in prov_configs:
+        # an auth provider goes first, so its sign-in is not kept waiting by a slow dependent
+        for dep_prov_conf in sorted(prov_configs, key=lambda conf: conf.type != ProviderType.AUTH):
             if not dep_prov_conf.enabled:
                 continue
             manifest = self.get_provider_manifest(dep_prov_conf.domain)
@@ -1311,7 +1341,8 @@ class MusicAssistant:
                 # config was removed while we were scanning
                 continue
             try:
-                await self._load_provider(dep_conf)
+                with system_auth_context():
+                    await self._load_provider(dep_conf)
             except Exception as exc:
                 # record the failure against the provider that hit it: attributing it to the
                 # provider we just loaded (which is fine) flags the wrong one in the UI
@@ -1474,8 +1505,15 @@ class MusicAssistant:
                 if provider.domain in self._provider_ready_events:
                     self._provider_ready_events[provider.domain].clear()
                 self._providers.pop(instance_id, None)
+                if is_auth_provider(provider):
+                    self.webserver.auth.on_auth_provider_changed(instance_id, loaded=False)
                 self.discovery.on_provider_unload(instance_id)
                 self.webserver.provider_pages.drop_instance(instance_id)
+                if instance_id in self._frozen_provider_ids:
+                    # give the frozen startup objects back, so the cycles of this provider
+                    # are collected
+                    self._frozen_provider_ids.clear()
+                    gc.unfreeze()
                 await self._update_available_providers_cache()
                 self.signal_event(EventType.PROVIDERS_UPDATED, data=self.providers)
 
@@ -1505,7 +1543,10 @@ class MusicAssistant:
             raise KeyError(f"Provider with instance ID {instance_id} not found")
         await self.discovery.run_provider_discovery(provider)
         if isinstance(provider, PlayerProvider):
-            await provider.discover_players()
+            # a provider looks for its devices as the server, also when a user's action asked
+            # for it: the players and listeners it sets up outlive that action
+            with system_auth_context():
+                await provider.discover_players()
 
     def verify_event_loop_thread(self, what: str) -> None:
         """Report and raise if we are not running in the event loop thread."""
@@ -1550,6 +1591,7 @@ class MusicAssistant:
             self.storage,
             self.community_catalog,
             self.ai,
+            self.room_correction,
         ):
             for attr_name in dir(cls):
                 if attr_name.startswith("__"):
@@ -1592,6 +1634,7 @@ class MusicAssistant:
         self.storage = StorageController(self)
         self.community_catalog = CommunityCatalogController(self)
         self.ai = AIController(self)
+        self.room_correction = RoomCorrectionController(self)
         # add manifests for core controllers
         for controller_name in CONFIGURABLE_CORE_CONTROLLERS:
             controller: CoreController = getattr(self, controller_name)
@@ -1634,6 +1677,25 @@ class MusicAssistant:
             for conf in builtin_configs:
                 tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
 
+    async def _load_auth_providers(self) -> None:
+        """
+        Load the regular (non-builtin) auth providers and wait for them to complete.
+
+        They load in safe mode too, so no sign-in method is missing from the login page.
+        A failing auth provider does not fail the setup.
+        """
+        prov_configs = await self.config.get_provider_configs(provider_type=ProviderType.AUTH)
+        auth_configs = [
+            prov_conf
+            for prov_conf in prov_configs
+            if prov_conf.enabled
+            and (manifest := self._provider_manifests.get(prov_conf.domain))
+            and not manifest.builtin
+        ]
+        async with asyncio.TaskGroup() as tg:
+            for conf in auth_configs:
+                tg.create_task(self.load_provider(conf.instance_id, allow_retry=True))
+
     async def _load_providers(self) -> None:
         """
         Load regular (non-builtin) providers from config.
@@ -1671,6 +1733,7 @@ class MusicAssistant:
             prov_conf
             for prov_conf in prov_configs
             if prov_conf.enabled
+            and prov_conf.type != ProviderType.AUTH
             and (
                 not (manifest := self._provider_manifests.get(prov_conf.domain))
                 or not manifest.builtin
@@ -1832,6 +1895,8 @@ class MusicAssistant:
                 )
             provider.initialized.set()
             self.get_provider_ready_event(provider.domain).set()
+            if is_auth_provider(provider):
+                self.webserver.auth.on_auth_provider_changed(provider.instance_id, loaded=True)
             # announce the provider to clients only now: loaded_in_mass() is where a
             # provider registers its API commands, so signalling any earlier lets a client
             # reacting to the event call a command that is not registered yet
@@ -2019,6 +2084,17 @@ class MusicAssistant:
         for timer in self._tracked_timers.values():
             timer.cancel()
         self._tracked_timers.clear()
+
+    def _freeze_startup_objects(self) -> None:
+        """Leave the objects that exist once the server has started out of garbage collection."""
+        # A full garbage collection holds the GIL, and so the event loop, while it walks every
+        # object it tracks: several hundred milliseconds on a slow host for the modules, classes
+        # and providers of the start. Frozen objects are skipped, but their cycles are not
+        # collected until the unload of a frozen provider gives them back.
+        gc.collect()
+        gc.freeze()
+        self._frozen_provider_ids = set(self._providers)
+        LOGGER.debug("Left %s startup objects out of garbage collection", gc.get_freeze_count())
 
     def _set_state(self, new_state: CoreState) -> None:
         """Set new state and signal state change."""

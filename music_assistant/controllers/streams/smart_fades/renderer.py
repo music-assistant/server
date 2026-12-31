@@ -30,11 +30,16 @@ from music_assistant.controllers.streams.smart_fades.filters import (
 from music_assistant.controllers.streams.smart_fades.models import (
     CrossfadeTimingInfo,
     ShelfSchedule,
+    SmartFadeNotApplicable,
     TransitionPlan,
+    TransitionStyle,
 )
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
+
+# Move into and out of the mix ceiling over 200 ms to avoid a gain step.
+_LIMITER_RAMP_SECONDS = 0.2
 
 
 class TransitionRenderer:
@@ -56,26 +61,32 @@ class TransitionRenderer:
         :param plan: The transition plan to render.
         :param pcm_format: PCM format of both input buffers and the output.
         :param fade_in_bytes_len: Length in bytes of the incoming track's head buffer.
+        :raises SmartFadeNotApplicable: When the buffers leave no samples to crossfade.
         """
         fade_out_seconds = plan.fade_out_window - plan.tempo_plan.savings_until(
             plan.fade_out_window
         )
         fade_in_seconds = fade_in_bytes_len / pcm_format.pcm_sample_size
         fadein_trimmed = plan.fadein_trim_start or 0.0
-        # clamp CF to fit shorter inputs (defensive — normally full buffers)
+        # A short head can end at or before the planned cue. FFmpeg needs at
+        # least one sample, so fall back while both input buffers are intact.
         crossfade_samples = int(
             min(
                 plan.crossfade_duration,
                 fade_out_seconds,
-                max(0.0, fade_in_seconds - fadein_trimmed),
+                fade_in_seconds - fadein_trimmed,
             )
             * pcm_format.sample_rate
         )
+        if crossfade_samples <= 0:
+            raise SmartFadeNotApplicable("No overlap left after trimming the buffers")
         crossfade_seconds = crossfade_samples / pcm_format.sample_rate
         pre_crossfade_samples = int(
             max(0.0, fade_out_seconds - crossfade_seconds) * pcm_format.sample_rate
         )
-        filters = self._build_filters(plan, crossfade_samples, pre_crossfade_samples)
+        filters = self._build_filters(
+            plan, crossfade_samples, pre_crossfade_samples, pcm_format.sample_rate
+        )
         timing = CrossfadeTimingInfo(
             pre_crossfade_duration=max(0.0, fade_out_seconds - crossfade_seconds),
             crossfade_duration=crossfade_seconds,
@@ -85,7 +96,11 @@ class TransitionRenderer:
         return filters, timing
 
     def _build_filters(
-        self, plan: TransitionPlan, crossfade_samples: int, pre_crossfade_samples: int
+        self,
+        plan: TransitionPlan,
+        crossfade_samples: int,
+        pre_crossfade_samples: int,
+        sample_rate: int,
     ) -> list[Filter]:
         """Assemble the ordered filter chain from the plan."""
         filters: list[Filter] = []
@@ -126,8 +141,20 @@ class TransitionRenderer:
         self._append_shelf(filters, plan.eq_plan.mid_in, "fadein")
         # the streaming blend is positioned at the planned pre-point, so it can
         # emit while the incoming window is still arriving; the hard cut at the
-        # planned end keeps any time-stretch drift out of the incoming audio. An echo
-        # out sums its taps with the incoming track at full level, so its mix is limited
+        # planned end keeps any time-stretch drift out of the incoming audio.
+        # Even two equal-power curves can sum above full scale on aligned
+        # kicks. Leave extra headroom during the overlap, but release the
+        # limiter before rejoining the rest of the incoming track.
+        limit_db = MIX_CEILING_DB if plan.echo is not None else None
+        ramp_samples = 0
+        if plan.style in (
+            TransitionStyle.BLEND,
+            TransitionStyle.SEGUE,
+            TransitionStyle.VOCAL_SEGUE,
+            TransitionStyle.BASS_BLEND,
+        ):
+            limit_db = MIX_CEILING_DB
+            ramp_samples = round(_LIMITER_RAMP_SECONDS * sample_rate)
         filters.append(
             StreamingCrossfadeFilter(
                 logger=self.logger,
@@ -135,7 +162,8 @@ class TransitionRenderer:
                 pre_crossfade_samples=pre_crossfade_samples,
                 fadeout_curve=plan.fadeout_curve,
                 fadein_curve=plan.fadein_curve,
-                limit_db=MIX_CEILING_DB if plan.echo is not None else None,
+                limit_db=limit_db,
+                limit_ramp_samples=ramp_samples,
             )
         )
         return filters

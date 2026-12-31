@@ -251,6 +251,15 @@ async def test_get_asks_for_the_account_country(country: str | None, market: str
     assert params["country"] == market
 
 
+async def test_get_leaves_out_a_parameter_passed_as_none() -> None:
+    """A GET can go without the country of the account."""
+    session = _make_session()
+    request = _stub_response(session, payload={"items": []})
+
+    await session.get("playlists/abc/items", limit=1, market=None, country=None)
+    assert request.call_args.kwargs["params"] == {"limit": 1}
+
+
 async def test_get_without_content_returns_an_empty_dict() -> None:
     """A GET that Spotify answers with 204, such as a playback state with no device, is empty."""
     session = _make_session()

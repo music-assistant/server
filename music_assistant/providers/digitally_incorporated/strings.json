@@ -1,12 +1,17 @@
 {
   "config_entries": {
     "listen_key": {
-      "label": "Listen Key",
-      "description": "Your premium listen key. Get this from your account settings."
+      "label": "Listen Key"
     },
     "enabled_networks": {
       "label": "Enabled Networks",
       "description": "Select which networks to enable"
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Enter your listen key",
+      "description": "DI.FM, RadioTunes, RockRadio, JazzRadio, ClassicalRadio and ZenRadio share one premium subscription and one listen key.\n\nSign in on the website of one of them, for example [di.fm](https://www.di.fm), and copy the listen key from your settings there."
     }
   },
   "manifest": {

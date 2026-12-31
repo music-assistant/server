@@ -247,10 +247,9 @@ class TranslationController(CoreController):
                 if candidate == SOURCE_LANGUAGE:
                     break
                 if bundle := self._locales.get(candidate):
-                    if target in bundle:
-                        return bundle[target]
-                    if key in bundle:
-                        return bundle[key]
+                    # a text that a translator left empty counts as missing
+                    if text := bundle.get(target) or bundle.get(key):
+                        return text
         return self._source.get(target)
 
     def _loaded_bundle(self, lang: str) -> dict[str, str] | None:

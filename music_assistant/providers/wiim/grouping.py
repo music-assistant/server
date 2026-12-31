@@ -190,6 +190,27 @@ class NativeGroupCoordinator:
         self._set_slaves = await self._mass.cache.get_all(
             provider=self._provider.instance_id, category=CACHE_CATEGORY_NATIVE_SETS
         )
+        for leader_id in list(self._set_slaves):
+            # the player of this leader was removed while the provider was not there to know
+            if self._mass.config.get_protocol_record(leader_id) is None:
+                await self.forget_native_set(leader_id)
+
+    async def forget_native_set(self, player_id: str) -> bool:
+        """
+        Forget the native set of a leader, so its other speakers can get a player of their own.
+
+        :param player_id: The leader of the set.
+        :return: Whether a set of this leader was known.
+        """
+        self._reported_set_slaves.pop(player_id, None)
+        if self._set_slaves.pop(player_id, None) is None:
+            return False
+        await self._mass.cache.delete(
+            player_id,
+            category=CACHE_CATEGORY_NATIVE_SETS,
+            provider=self._provider.instance_id,
+        )
+        return True
 
     def set_self_role(self, player_id: str, is_follower: bool) -> bool:
         """
@@ -315,7 +336,13 @@ class NativeGroupCoordinator:
         return match_slave_uuid_to_player_id(info.master_uuid, self._refreshed_at) is None
 
     def unregister(self, player_id: str) -> None:
-        """Drop a permanently removed player from the topology cache."""
+        """
+        Drop a detached player from the topology cache.
+
+        The native set it leads stays known, as its device can come back.
+
+        :param player_id: The player to drop.
+        """
         self._raw_slaves.pop(player_id, None)
         self._refreshed_at.pop(player_id, None)
         self._refresh_locks.pop(player_id, None)
@@ -974,21 +1001,18 @@ class NativeGroupCoordinator:
             for uuid in previous
         ):
             self._provider.schedule_discovery()
-        cache = self._mass.cache
-        instance_id = self._provider.instance_id
         if current:
             self._set_slaves[player_id] = current
-            await cache.set(
+            await self._mass.cache.set(
                 player_id,
                 current,
                 expiration=NATIVE_SET_CACHE_EXPIRATION,
-                provider=instance_id,
+                provider=self._provider.instance_id,
                 category=CACHE_CATEGORY_NATIVE_SETS,
                 persistent=True,
             )
         else:
-            self._set_slaves.pop(player_id, None)
-            await cache.delete(player_id, category=CACHE_CATEGORY_NATIVE_SETS, provider=instance_id)
+            await self.forget_native_set(player_id)
 
     async def _verify_membership(
         self, leader: NativePlayer, member: NativePlayer, *, joined: bool

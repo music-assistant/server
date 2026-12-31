@@ -27,12 +27,14 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 
 def _controller() -> PlayerQueuesController:
     """Create a bare controller instance with the noisy ``signal_update`` stubbed out."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player.return_value.fake_paused = False
@@ -473,7 +475,9 @@ def _dynamic_controller() -> PlayerQueuesController:
     ctrl.get_next_item = Mock(return_value=None)  # type: ignore[method-assign]
     ctrl.is_smart_shuffle_active = Mock(return_value=True)  # type: ignore[method-assign]
     ctrl._managed_pool = Mock()
-    ctrl._managed_pool.fill = AsyncMock(return_value=[_track("p0"), _track("p1")])
+    ctrl._managed_pool.fill = AsyncMock(
+        return_value=[ResolvedItem(_track("p0")), ResolvedItem(_track("p1"))]
+    )
     return ctrl
 
 

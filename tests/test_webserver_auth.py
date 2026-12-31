@@ -19,11 +19,12 @@ from aiohttp.test_utils import make_mocked_request
 from music_assistant_models.api import SuccessResultMessage
 from music_assistant_models.auth import AuthProviderType, Scope, User, UserRole
 from music_assistant_models.config_entries import ProviderAccess
-from music_assistant_models.enums import ProviderSharing
+from music_assistant_models.enums import EventType, ProviderSharing
 from music_assistant_models.errors import (
     AuthenticationFailed,
     InsufficientPermissions,
     InvalidDataError,
+    RateLimited,
     SetupFailedError,
     UserNotFoundError,
 )
@@ -38,6 +39,8 @@ from music_assistant.constants import (
 )
 from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.translations import TranslationController
+from music_assistant.controllers.webserver import controller as webserver_controller
+from music_assistant.controllers.webserver import websocket_client
 from music_assistant.controllers.webserver.auth import (
     DB_SCHEMA_VERSION,
     JOIN_CODE_GLOBAL_FAILURE_CEILING,
@@ -65,6 +68,8 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_impersonated_user,
 )
 from music_assistant.controllers.webserver.helpers.auth_providers import (
+    CREDENTIAL_MAX_LENGTH,
+    DEFAULT_DELAY_TIERS,
     PRUNE_THRESHOLD,
     AuthFailure,
     AuthResult,
@@ -73,6 +78,8 @@ from music_assistant.controllers.webserver.helpers.auth_providers import (
 )
 from music_assistant.controllers.webserver.helpers.login_flow import (
     AuthTransport,
+    ExternalIdentity,
+    LoginFlowError,
     PendingLogin,
 )
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
@@ -80,11 +87,15 @@ from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import json_dumps, json_loads
 from music_assistant.helpers.pkce import pkce_challenge
 from music_assistant.mass import MusicAssistant
+from music_assistant.models.auth_provider import AuthProvider, ProvisioningSettings
 from tests.common import set_music_source_access
 
 # the port of every stub websocket connection, so that one from the address the stub gateway
 # dials from is the gateway's own connection
 CLIENT_PORT = 54321
+# the base URL and External URL of the callback tests
+LAN_URL = "http://192.168.1.10:8095"
+PUBLIC_URL = "https://ma.example.com"
 # a client's PKCE pair, and the arguments of a valid sign-in for the remote app
 CLIENT_VERIFIER = "client-verifier-" + "v" * 40
 CLIENT_CHALLENGE = pkce_challenge(CLIENT_VERIFIER)
@@ -381,6 +392,102 @@ async def test_authenticate_with_unknown_username_still_hashes_the_password(
     hash_password.assert_awaited_once()
 
 
+async def test_password_sign_in_attempts_started_together_share_one_limit(
+    auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Test that every password sign-in counts from the moment it starts.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    hash_password = AsyncMock(wraps=builtin_provider._hash_password)
+    monkeypatch.setattr(builtin_provider, "_hash_password", hash_password)
+
+    results = await asyncio.gather(
+        *(
+            builtin_provider.authenticate({"username": "alice", "password": f"wrong_{index}"})
+            for index in range(20)
+        ),
+        builtin_provider.authenticate({"username": "alice", "password": "secure_password_123"}),
+    )
+
+    allowed_attempts = DEFAULT_DELAY_TIERS[0][0]
+    evaluated = hash_password.await_count
+    assert evaluated == allowed_attempts, (
+        f"{evaluated} attempts evaluated, {allowed_attempts} allowed"
+    )
+    assert [result.translation_key for result in results] == (
+        ["login_failed"] * allowed_attempts + ["rate_limited"] * (21 - allowed_attempts)
+    )
+
+
+async def test_password_sign_in_after_the_delay_clears_the_count(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that the right password signs in once the delay is over and clears the count.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    builtin_provider = _builtin(auth_manager)
+    await builtin_provider.create_user_with_password("alice", "secure_password_123")
+    right = {"username": "alice", "password": "secure_password_123"}
+    allowed_attempts, delay = DEFAULT_DELAY_TIERS[0]
+
+    for _ in range(allowed_attempts):
+        result = await builtin_provider.authenticate({"username": "alice", "password": "wrong"})
+        assert result.translation_key == "login_failed"
+    assert (await builtin_provider.authenticate(right)).translation_key == "rate_limited"
+    assert builtin_provider._rate_limiter.get_attempt_count("alice") == allowed_attempts
+
+    later = utc() + timedelta(seconds=delay)
+    with patch(
+        "music_assistant.controllers.webserver.helpers.auth_providers.utc", return_value=later
+    ):
+        assert (await builtin_provider.authenticate(right)).success is True
+        assert builtin_provider._rate_limiter.get_attempt_count("alice") == 0
+
+
+@pytest.mark.parametrize(
+    ("username", "password"),
+    [
+        ("u" * (CREDENTIAL_MAX_LENGTH + 1), "some_password"),
+        ("alice", "p" * (CREDENTIAL_MAX_LENGTH + 1)),
+    ],
+    ids=["username", "password"],
+)
+async def test_password_sign_in_refuses_a_too_long_value(
+    auth_manager: AuthenticationManager,
+    caplog: pytest.LogCaptureFixture,
+    username: str,
+    password: str,
+) -> None:
+    """
+    Test that a too long username or password is answered as a wrong one, and not kept or logged.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param caplog: Pytest log capture fixture.
+    :param username: The username to sign in with.
+    :param password: The password to sign in with.
+    """
+    builtin_provider = _builtin(auth_manager)
+    caplog.set_level(logging.DEBUG)
+    caplog.clear()
+
+    for _ in range(DEFAULT_DELAY_TIERS[0][0] + 1):
+        result = await builtin_provider.authenticate({"username": username, "password": password})
+        assert result == AuthResult(
+            success=False, error="Invalid username or password", translation_key="login_failed"
+        )
+
+    assert builtin_provider._rate_limiter._failed_attempts == {}
+    assert username not in caplog.text
+    assert password not in caplog.text
+
+
 async def test_password_hashing_runs_at_most_two_at_a_time(
     auth_manager: AuthenticationManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -551,6 +658,78 @@ async def test_update_user_profile(auth_manager: AuthenticationManager) -> None:
     assert updated_user.username == user.username
 
 
+async def test_update_user_profile_notifies_preference_listeners(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that subscribers receive the old and new values until they unsubscribe.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="prefsuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    unsubscribe = auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_preferences(user, {"visualizer_preset": "two"})
+    unsubscribe()
+    await auth_manager.update_user_preferences(user, {})
+
+    listener.assert_called_once_with(
+        user.user_id, {"visualizer_preset": "one"}, {"visualizer_preset": "two"}
+    )
+
+
+async def test_update_user_profile_diffs_against_stored_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a stale context user does not hide a revert to the login-time value.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(
+        username="revertuser",
+        role=UserRole.USER,
+        preferences={"visualizer_preset": "one"},
+    )
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "two"})
+    await auth_manager.update_user_profile(preferences={"visualizer_preset": "one"})
+
+    assert listener.call_args_list[-1].args == (
+        user.user_id,
+        {"visualizer_preset": "two"},
+        {"visualizer_preset": "one"},
+    )
+
+
+async def test_update_user_profile_skips_listeners_without_preferences(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """
+    Test that a profile update touching no preferences signals nothing.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="nameonlyuser", role=UserRole.USER)
+    set_current_user(user)
+    listener = MagicMock()
+    auth_manager.subscribe_user_preferences_changed(listener)
+
+    await auth_manager.update_user_profile(display_name="New Name")
+
+    listener.assert_not_called()
+
+
 async def test_change_password(auth_manager: AuthenticationManager) -> None:
     """
     Test changing user password.
@@ -589,6 +768,280 @@ async def test_change_password(auth_manager: AuthenticationManager) -> None:
         {"username": "pwdchange", "password": "new_password_456"},
     )
     assert result.success is True
+
+
+def _builtin(auth_manager: AuthenticationManager) -> BuiltinLoginProvider:
+    """
+    Return the username and password login provider.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    provider = auth_manager.login_providers["builtin"]
+    assert isinstance(provider, BuiltinLoginProvider)
+    return provider
+
+
+async def _can_log_in(auth_manager: AuthenticationManager, username: str, password: str) -> bool:
+    """
+    Return whether a username and password sign in.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param username: The username.
+    :param password: The password.
+    """
+    result = await auth_manager.authenticate_with_credentials(
+        "builtin", {"username": username, "password": password}
+    )
+    return result.success
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+async def test_a_user_changes_its_password_with_the_current_one(
+    auth_manager: AuthenticationManager, role: UserRole
+) -> None:
+    """
+    Users, administrators included, only change their own password with the current one.
+
+    :param role: The role of the user.
+    """
+    user = await auth_manager.create_user_with_api("person", "password123", role=role)
+    set_current_user(user)
+
+    for current_password, key in (
+        (None, "current_password_required"),
+        ("", "current_password_required"),
+        ("wrong-password", "current_password_incorrect"),
+    ):
+        for user_id in (None, user.user_id):
+            with pytest.raises(InvalidDataError) as excinfo:
+                await auth_manager.update_user_profile(
+                    user_id=user_id,
+                    display_name="Changed",
+                    password="password456",
+                    current_password=current_password,
+                )
+            assert excinfo.value.translation_key == key
+        # the failures count per user, start over for the next case
+        await _builtin(auth_manager)._password_change_rate_limiter.clear_attempts(user.user_id)
+    stored = await auth_manager.get_user(user.user_id)
+    assert stored is not None
+    assert stored.display_name is None
+    assert await _can_log_in(auth_manager, "person", "password123")
+
+    updated = await auth_manager.update_user_profile(
+        password="password456", current_password="password123"
+    )
+
+    assert updated.has_password
+    assert await _can_log_in(auth_manager, "person", "password456")
+    assert not await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_a_refused_player_filter_leaves_the_password_as_it_was(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A user that may not set a player filter changes nothing by sending one."""
+    set_current_user(await auth_manager.create_user_with_api("person", "password123"))
+
+    with pytest.raises(InsufficientPermissions, match="player filters"):
+        await auth_manager.update_user_profile(
+            password="password456", current_password="password123", player_filter=["kitchen"]
+        )
+
+    assert await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_a_wrong_current_password_leaves_the_role_as_it_was(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """An administrator keeps its role and password when its current password is wrong."""
+    await auth_manager.create_user_with_api("other_admin", "password123", role=UserRole.ADMIN)
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            role=UserRole.USER, password="password456", current_password="wrong-password"
+        )
+
+    assert excinfo.value.translation_key == "current_password_incorrect"
+    stored = await auth_manager.get_user(admin.user_id)
+    assert stored is not None
+    assert stored.role == UserRole.ADMIN
+    assert await _can_log_in(auth_manager, "admin", "password123")
+
+
+async def test_an_unknown_role_leaves_the_password_as_it_was(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A role that does not exist is refused before the password is set."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    user = await auth_manager.create_user_with_api("person", "password123")
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            user_id=user.user_id, role="unknown", password="password456"
+        )
+
+    assert excinfo.value.translation_key == "role_not_found"
+    assert await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_a_role_a_source_owner_can_not_get_leaves_the_password_as_it_was(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A role that can not own the music sources of the user is refused before the password is set."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    owner = await auth_manager.create_user_with_api("person", "password123")
+    set_music_source_access(
+        auth_manager.mass, {"spotify--owned": ProviderAccess(owner=owner.user_id)}
+    )
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            user_id=owner.user_id, role=UserRole.GUEST, password="password456"
+        )
+
+    assert excinfo.value.translation_key == "role_can_not_own_music_sources"
+    assert await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_an_update_with_the_role_a_source_owner_has_is_not_refused(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """A source owner whose role can not own a source any more can still be updated."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    owner = await auth_manager.create_user_with_api("person", "password123")
+    set_music_source_access(
+        auth_manager.mass, {"spotify--owned": ProviderAccess(owner=owner.user_id)}
+    )
+    await auth_manager.database.update(
+        "users", {"user_id": owner.user_id}, {"role": UserRole.GUEST.value}
+    )
+    set_current_user(admin)
+
+    updated = await auth_manager.update_user_profile(
+        user_id=owner.user_id, role=UserRole.GUEST, display_name="Person"
+    )
+
+    assert (updated.role, updated.display_name) == (UserRole.GUEST, "Person")
+
+
+async def test_the_last_administrator_keeps_its_password_when_its_new_role_is_refused(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The only administrator is refused another role before its password is set."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(
+            role=UserRole.USER, password="password456", current_password="password123"
+        )
+
+    assert excinfo.value.translation_key == "last_admin"
+    assert await _can_log_in(auth_manager, "admin", "password123")
+
+
+async def test_guessing_the_current_password_is_throttled(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """Wrong current passwords are throttled, also at once and after a change of username."""
+    user = await auth_manager.create_user_with_api("person", "password123")
+    set_current_user(user)
+
+    results = await asyncio.gather(
+        *(
+            auth_manager.update_user_profile(
+                password="password456", current_password=f"wrong-password-{number}"
+            )
+            for number in range(5)
+        ),
+        return_exceptions=True,
+    )
+    assert [type(result) for result in results] == [InvalidDataError] * 3 + [RateLimited] * 2
+
+    set_current_user(await auth_manager.update_user_profile(username="renamed"))
+    with pytest.raises(RateLimited):
+        await auth_manager.update_user_profile(
+            password="password456", current_password="password123"
+        )
+    assert await _can_log_in(auth_manager, "renamed", "password123")
+
+
+async def test_a_user_without_a_password_sets_one(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """The first password needs no current one, and reaches the live session of the user."""
+    user = await auth_manager.create_user(username="person")
+    session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(session.authenticated_user)
+    assert not (await auth_manager.get_current_user_info()).has_password
+
+    updated = await auth_manager.update_user_profile(password="password123")
+
+    assert updated.has_password
+    assert (await auth_manager.get_current_user_info()).has_password
+    assert await _can_log_in(auth_manager, "person", "password123")
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(password="password456")
+    assert excinfo.value.translation_key == "current_password_required"
+
+
+async def test_unlinking_the_password_reaches_the_live_session(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """A signed-in user has no password anymore once an administrator unlinked it."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    user = await auth_manager.create_user_with_api("person", "password123")
+    session = await _create_ws_client(mass_minimal, user.user_id)
+    set_current_user(session.authenticated_user)
+    assert (await auth_manager.get_current_user_info()).has_password
+
+    set_current_user(admin)
+    await auth_manager.unlink_provider(user.user_id, AuthProviderType.BUILTIN.value)
+
+    set_current_user(session.authenticated_user)
+    assert not (await auth_manager.get_current_user_info()).has_password
+    assert not await _can_log_in(auth_manager, "person", "password123")
+
+
+async def test_users_can_not_unlink_the_password_of_their_own_account(
+    auth_manager: AuthenticationManager,
+) -> None:
+    """The own password stays, so a new one still takes the current one."""
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    set_current_user(admin)
+
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.unlink_provider(admin.user_id, AuthProviderType.BUILTIN.value)
+
+    assert excinfo.value.translation_key == "own_sign_in_unlink_refused"
+    assert await _can_log_in(auth_manager, "admin", "password123")
+    with pytest.raises(InvalidDataError) as excinfo:
+        await auth_manager.update_user_profile(password="password456")
+    assert excinfo.value.translation_key == "current_password_required"
+
+
+@pytest.mark.parametrize("password", ["password123", None])
+async def test_an_admin_sets_the_password_of_another_user_without_the_current_one(
+    auth_manager: AuthenticationManager, password: str | None
+) -> None:
+    """
+    A reset needs no current password, whether or not the user has a password.
+
+    :param password: The password the user has before the reset, if any.
+    """
+    admin = await auth_manager.create_user_with_api("admin", "password123", role=UserRole.ADMIN)
+    user = await auth_manager.create_user_with_api("person", password, email="person@example.com")
+    set_current_user(admin)
+
+    updated = await auth_manager.update_user_profile(user_id=user.user_id, password="password456")
+
+    assert updated.has_password
+    assert await _can_log_in(auth_manager, "person", "password456")
 
 
 async def test_revoke_token(auth_manager: AuthenticationManager) -> None:
@@ -672,6 +1125,18 @@ async def test_disable_enable_user(auth_manager: AuthenticationManager) -> None:
     # Verify user is enabled
     enabled_user = await auth_manager.get_user(user.user_id)
     assert enabled_user is not None
+
+
+async def test_unknown_provider_type_is_never_linked(auth_manager: AuthenticationManager) -> None:
+    """
+    Test that the UNKNOWN provider type can not be linked and never resolves a user.
+
+    :param auth_manager: AuthenticationManager instance.
+    """
+    user = await auth_manager.create_user(username="unknownlink", role=UserRole.USER)
+    with pytest.raises(InvalidDataError):
+        await auth_manager.link_user_to_provider(user, AuthProviderType.UNKNOWN, "someone")
+    assert await auth_manager.get_user_by_provider_link(AuthProviderType.UNKNOWN, "someone") is None
 
 
 async def test_user_lookups_include_a_disabled_user_only_on_request(
@@ -770,6 +1235,25 @@ async def test_user_preferences(auth_manager: AuthenticationManager) -> None:
 
     assert updated_user is not None
     assert updated_user.preferences == preferences
+
+
+async def test_user_preferences_update_is_announced(
+    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
+) -> None:
+    """
+    Test that a preferences update tells the clients of that user that the user changed.
+
+    :param auth_manager: AuthenticationManager instance.
+    :param mass_minimal: Minimal MusicAssistant instance.
+    """
+    user = await auth_manager.create_user(username="prefuser", role=UserRole.USER)
+    announced: list[str | None] = []
+    mass_minimal.subscribe(lambda event: announced.append(event.object_id), EventType.USER_UPDATED)
+
+    await auth_manager.update_user_preferences(user, {"theme": "dark"})
+    await asyncio.sleep(0)
+
+    assert announced == [user.user_id]
 
 
 async def test_link_user_to_provider(auth_manager: AuthenticationManager) -> None:
@@ -962,7 +1446,7 @@ async def test_update_user_role(auth_manager: AuthenticationManager) -> None:
     :param auth_manager: AuthenticationManager instance.
     """
     admin = await auth_manager.create_user(username="roleadmin", role=UserRole.ADMIN)
-    user = await auth_manager.create_user(username="roleuser", role=UserRole.USER)
+    user = await auth_manager.create_user_with_api("roleuser", "password123")
 
     # Update role
     success = await auth_manager.update_user_role(user.user_id, UserRole.ADMIN, admin)
@@ -983,7 +1467,7 @@ async def test_a_source_owner_can_not_be_made_a_guest(auth_manager: Authenticati
     """
     admin = await auth_manager.create_user(username="guestadmin", role=UserRole.ADMIN)
     owner = await auth_manager.create_user(username="sourceowner", role=UserRole.USER)
-    member = await auth_manager.create_user(username="sharedmember", role=UserRole.USER)
+    member = await auth_manager.create_user_with_api("sharedmember", "password123")
     set_music_source_access(
         auth_manager.mass,
         {
@@ -1573,69 +2057,51 @@ async def test_get_login_providers(auth_manager: AuthenticationManager) -> None:
     assert any(p["provider_id"] == "builtin" for p in providers)
 
 
-class _FakeHassProvider:
-    """Minimal stand-in for the Home Assistant provider."""
-
-    domain = "hass"
-    available = True
-
-    def __init__(self, url: str | None) -> None:
-        self._url = url
-
-    @property
-    def url(self) -> str | None:
-        """Return the configured Home Assistant URL, or None if not configured."""
-        return self._url
-
-
-async def test_get_login_providers_with_ha_provider(
-    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
-) -> None:
-    """
-    Test that the HA OAuth login provider is registered when the HA provider has a URL.
-
-    :param auth_manager: AuthenticationManager instance.
-    :param mass_minimal: Minimal MusicAssistant instance.
-    """
-    mass_minimal._providers["hass"] = _FakeHassProvider("http://homeassistant.local:8123")  # type: ignore[assignment]
-
-    providers = await auth_manager.get_login_providers()
-
-    assert any(p["provider_id"] == "homeassistant" for p in providers)
-
-
-async def test_get_login_providers_ha_provider_without_url(
-    auth_manager: AuthenticationManager, mass_minimal: MusicAssistant
-) -> None:
-    """
-    Test that a HA provider without a URL does not break the login providers endpoint.
-
-    Regression test for the HA provider storing its URL in setup data instead of
-    config: builtin login must remain available and the endpoint must not raise.
-
-    :param auth_manager: AuthenticationManager instance.
-    :param mass_minimal: Minimal MusicAssistant instance.
-    """
-    mass_minimal._providers["hass"] = _FakeHassProvider(None)  # type: ignore[assignment]
-
-    providers = await auth_manager.get_login_providers()
-
-    assert any(p["provider_id"] == "builtin" for p in providers)
-    assert not any(p["provider_id"] == "homeassistant" for p in providers)
-
-
 @pytest.fixture
 def oauth_provider(auth_manager: AuthenticationManager) -> MagicMock:
     """
-    Register a stub OAuth login provider as "oauth" on the auth manager.
+    Load a stub auth provider with the sign-in method id and instance id "oauth".
 
     :param auth_manager: AuthenticationManager instance.
     """
-    provider = MagicMock(requires_redirect=True)
+    provider = MagicMock(
+        spec=AuthProvider,
+        instance_id="oauth",
+        sign_in_method_id="oauth",
+        available=True,
+        unloading=False,
+        requires_redirect=True,
+        requires_https_callback=False,
+    )
     provider.build_authorization_url = AsyncMock(return_value="https://idp.example.com/authorize")
     provider.supports_remote_app = AsyncMock(return_value=True)
-    auth_manager.login_providers["oauth"] = provider
+
+    async def resolve_user(identity: ExternalIdentity, pending: PendingLogin) -> User:
+        return await auth_manager.identities.resolve_federated_user(
+            identity, pending, ProvisioningSettings()
+        )
+
+    provider.resolve_user = resolve_user
+    auth_manager.mass._providers["oauth"] = provider
     return provider
+
+
+async def _linked_identity(auth_manager: AuthenticationManager, user: User) -> ExternalIdentity:
+    """
+    Link the user to an account at the stub provider and return the identity of that account.
+
+    :param auth_manager: The authentication manager of the user.
+    :param user: The user to link.
+    """
+    identity = ExternalIdentity(
+        provider_type=AuthProviderType.OIDC,
+        issuer="https://idp.example.com",
+        subject=f"sub_{user.username}",
+        username=user.username,
+        display_name=user.display_name,
+    )
+    await auth_manager.identities.add_identity(user.user_id, "oauth", identity)
+    return identity
 
 
 @pytest.mark.parametrize("return_url", ["javascript:alert(1)", "https:///no-host"])
@@ -1716,7 +2182,7 @@ async def test_get_authorization_url_picks_callback_base(
         await auth_manager.get_authorization_url("oauth", return_url)
 
     pending = _started_login(oauth_provider)
-    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback?provider_id=oauth"
+    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
     assert pending.return_url == return_url
 
 
@@ -1802,7 +2268,257 @@ async def test_get_authorization_url_picks_callback_base_for_app(
         await auth_manager.get_auth_url("oauth", return_url)
 
     pending = _started_login(oauth_provider)
-    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback?provider_id=oauth"
+    assert pending.redirect_uri == f"{expected_callback_base}/auth/callback"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "headers", "return_url", "expected_callback_base"),
+    [
+        (
+            LAN_URL,
+            {"Host": "homeassistant.local:8095"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "homeassistant.local:8095", "Origin": "http://homeassistant.local:8095"},
+            "http://homeassistant.local:8095/#/home",
+            LAN_URL,
+        ),
+        (
+            PUBLIC_URL,
+            {"Host": "127.0.0.1:8095"},
+            "musicassistant://auth/callback",
+            PUBLIC_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "localhost:8095", "Origin": "http://localhost:3000"},
+            "http://localhost:3000/#/home",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "127.0.0.1:8095", "X-Forwarded-Host": "ma.example.com:443"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "ma.example.com:81"},
+            "musicassistant://auth/callback",
+            LAN_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "192.168.1.10:8095", "Origin": LAN_URL},
+            f"{LAN_URL}/#/home",
+            LAN_URL,
+        ),
+        (
+            PUBLIC_URL,
+            {"Host": "192.168.1.10:8095", "Origin": LAN_URL},
+            f"{LAN_URL}/#/home",
+            PUBLIC_URL,
+        ),
+        (
+            LAN_URL,
+            {"Host": "localhost:8095", "Origin": "http://localhost:8095"},
+            "http://localhost:8095/#/home",
+            LAN_URL,
+        ),
+    ],
+    ids=[
+        "app_on_a_local_name",
+        "browser_on_a_local_name",
+        "app_behind_a_proxy_that_hides_the_host",
+        "frontend_dev_server",
+        "forwarded_host_with_port",
+        "external_url_host_on_another_port",
+        "browser_on_the_base_url",
+        "browser_on_the_lan_with_a_public_base_url",
+        "browser_on_localhost",
+    ],
+)
+async def test_sign_in_only_calls_back_on_a_configured_url(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    base_url: str,
+    headers: dict[str, str],
+    return_url: str,
+    expected_callback_base: str,
+) -> None:
+    """
+    Test that the callback is on the External URL or base URL, whatever address was used.
+
+    :param base_url: The base URL of the server.
+    :param headers: The websocket request headers.
+    :param return_url: The URL the sign-in returns to.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        _calling_client(auth_manager, "/ws", headers, "192.168.1.20"),
+        _webserver_urls(PUBLIC_URL, base_url),
+    ):
+        await auth_manager.get_auth_url("oauth", return_url)
+
+    callback_base, _, _ = _started_login(oauth_provider).redirect_uri.partition("/auth/callback")
+    assert callback_base == expected_callback_base
+
+
+@pytest.mark.parametrize(
+    "return_url",
+    [None, f"{LAN_URL}/#/home", f"{PUBLIC_URL}/#/home"],
+    ids=["no_return_url", "base_url", "external_url"],
+)
+async def test_a_provider_that_needs_https_calls_back_on_the_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, return_url: str | None
+) -> None:
+    """
+    A provider that needs https gets the https External URL, wherever the sign-in started.
+
+    :param return_url: The URL the sign-in returns to.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(PUBLIC_URL):
+        await auth_manager.get_authorization_url("oauth", return_url)
+
+    assert _started_login(oauth_provider).redirect_uri == f"{PUBLIC_URL}/auth/callback"
+
+
+@pytest.mark.parametrize("external_url", [None, "http://ma.example.com"])
+async def test_a_provider_that_needs_https_is_refused_without_an_https_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock, external_url: str | None
+) -> None:
+    """
+    Without an https External URL the sign-in tells what is missing.
+
+    :param external_url: The configured External URL.
+    """
+    oauth_provider.requires_https_callback = True
+    with _webserver_urls(external_url), pytest.raises(LoginFlowError) as err:
+        await auth_manager.get_authorization_url("oauth")
+
+    assert err.value.translation_key == "https_external_url_required"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending._entries
+
+
+async def test_login_page_behind_a_proxy_calls_back_on_the_external_url(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """A sign-in from the login page follows its return URL when the proxy hides the host."""
+    request = make_mocked_request(
+        "GET",
+        f"/auth/authorize?provider_id=oauth&return_url={PUBLIC_URL}/",
+        headers={"Host": "127.0.0.1:8095"},
+        app=web.Application(),
+    )
+    with _webserver_urls(PUBLIC_URL):
+        response = await auth_manager.webserver._handle_auth_authorize(request)
+
+    assert response.status == 200
+    callback_base, _, _ = _started_login(oauth_provider).redirect_uri.partition("/auth/callback")
+    assert callback_base == PUBLIC_URL
+
+
+@pytest.mark.parametrize(
+    ("path", "host", "expected_callback_base"),
+    [
+        ("/ws", "192.168.1.10:8095", LAN_URL),
+        ("/ws", "ma.example.com", PUBLIC_URL),
+        ("/ws?webrtc_session_id=live", "127.0.0.1:8095", PUBLIC_URL),
+    ],
+    ids=["local", "external_url", "remote_access"],
+)
+async def test_a_sign_in_test_returns_to_the_address_a_sign_in_returns_to(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    path: str,
+    host: str,
+    expected_callback_base: str,
+) -> None:
+    """
+    A test and a sign-in over the same connection give the identity provider one address.
+
+    :param path: The websocket request path of the connection.
+    :param host: The host the connection was opened on.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        _remote_access_gateway(auth_manager, "127.0.0.1", {"live"}),
+        _calling_client(auth_manager, path, {"Host": host}, "127.0.0.1"),
+        _webserver_urls(PUBLIC_URL),
+    ):
+        await auth_manager.get_auth_url("oauth")
+        sign_in = _started_login(oauth_provider)
+        oauth_provider.build_authorization_url.reset_mock()
+        test = await auth_manager.start_sign_in_test(oauth_provider)
+
+    assert _started_login(oauth_provider).redirect_uri == sign_in.redirect_uri
+    assert sign_in.redirect_uri == f"{expected_callback_base}/auth/callback"
+    auth_manager.end_sign_in_test(test)
+
+
+@pytest.mark.parametrize(
+    ("https_only", "expected_callback_base"), [(False, LAN_URL), (True, PUBLIC_URL)]
+)
+async def test_a_sign_in_test_over_ingress_returns_to_the_server_itself(
+    auth_manager: AuthenticationManager,
+    oauth_provider: MagicMock,
+    https_only: bool,
+    expected_callback_base: str,
+) -> None:
+    """
+    A test works over Ingress, which offers no sign-in, and returns outside of Ingress.
+
+    :param https_only: Whether the identity provider only returns to an https address.
+    :param expected_callback_base: The server URL the callback is expected on.
+    """
+    with (
+        patch.object(websocket_client, "is_request_from_ingress_proxy", return_value=True),
+        _calling_client(auth_manager, "/ws", {"Host": "ma.example.com"}, "172.30.32.2"),
+        _webserver_urls(PUBLIC_URL),
+    ):
+        test = await auth_manager.start_sign_in_test(oauth_provider, https_only=https_only)
+
+    redirect_uri = _started_login(oauth_provider).redirect_uri
+    assert redirect_uri == f"{expected_callback_base}/auth/callback"
+    auth_manager.end_sign_in_test(test)
+
+
+async def test_no_redirect_sign_in_over_ingress(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """A redirect sign-in is refused on an Ingress connection, before a sign-in is started."""
+    with (
+        patch.object(websocket_client, "is_request_from_ingress_proxy", return_value=True),
+        _calling_client(auth_manager, "/ws", {}, "172.30.32.2"),
+    ):
+        result = await auth_manager.get_auth_url("oauth")
+
+    assert result == {
+        "authorization_url": None,
+        "error": "Sign-in with a redirect is not available over Ingress",
+        "translation_key": "authentication_failed",
+    }
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending._entries
+
+
+async def test_no_redirect_sign_in_over_ingress_http(
+    auth_manager: AuthenticationManager, oauth_provider: MagicMock
+) -> None:
+    """GET /auth/authorize from the Ingress proxy is refused with the reason."""
+    request = make_mocked_request("GET", "/auth/authorize?provider_id=oauth")
+    with patch.object(webserver_controller, "is_request_from_ingress_proxy", return_value=True):
+        response = await auth_manager.webserver._handle_auth_authorize(request)
+
+    assert response.status == 400
+    assert response.text == "Sign-in with a redirect is not available over Ingress"
+    oauth_provider.build_authorization_url.assert_not_awaited()
+    assert not auth_manager.pending_logins._pending._entries
 
 
 @pytest.mark.parametrize("external_url", [None, "https://ma.example.com"])
@@ -1860,7 +2576,17 @@ async def test_get_auth_url_returns_to_the_app_over_remote_access(
             "live",
             {"code_challenge": CLIENT_CHALLENGE, "code_challenge_method": "S256"},
             True,
-            "only supported with redirect_target app",
+            "code_challenge requires a return_url",
+        ),
+        (
+            None,
+            {
+                "return_url": "javascript:alert(1)",
+                "code_challenge": CLIENT_CHALLENGE,
+                "code_challenge_method": "S256",
+            },
+            True,
+            "Invalid return_url",
         ),
     ],
     ids=[
@@ -1872,7 +2598,8 @@ async def test_get_auth_url_returns_to_the_app_over_remote_access(
         "plain_challenge",
         "challenge_without_method",
         "malformed_challenge",
-        "challenge_for_the_server",
+        "challenge_for_the_server_without_return_url",
+        "challenge_with_invalid_return_url",
     ],
 )
 async def test_get_auth_url_refuses_an_invalid_sign_in_request(
@@ -1902,7 +2629,7 @@ async def test_get_auth_url_refuses_an_invalid_sign_in_request(
     assert result["authorization_url"] is None
     assert error in str(result["error"])
     oauth_provider.build_authorization_url.assert_not_called()
-    assert not auth_manager.pending_logins._pending
+    assert not auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_signs_in_the_user_of_an_app_sign_in(
@@ -1910,7 +2637,9 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
 ) -> None:
     """An app sign-in is exchanged once, with the matching verifier, for a token of its user."""
     user = await auth_manager.create_user(username="remote", display_name="Remote User")
-    oauth_provider.complete_authorization = AsyncMock(return_value=user)
+    oauth_provider.complete_authorization = AsyncMock(
+        return_value=await _linked_identity(auth_manager, user)
+    )
     pending = _start_app_sign_in(auth_manager)
 
     result = _as_sent(
@@ -1925,6 +2654,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         "username": "remote",
         "display_name": "Remote User",
         "role": user.role,
+        "has_password": False,
     }
     assert await auth_manager.authenticate_with_token(result["access_token"]) is not None
     oauth_provider.complete_authorization.assert_awaited_once_with(pending, {"code": "idp_code"})
@@ -1941,7 +2671,7 @@ async def test_exchange_signs_in_the_user_of_an_app_sign_in(
         ("app", "idp_code", "wrong-verifier", False, "authentication_failed"),
         ("server", "idp_code", CLIENT_VERIFIER, False, "authentication_failed"),
         ("app", "idp_code", CLIENT_VERIFIER, True, "sign_in_expired"),
-        ("app", "idp_code&code_verifier=x", CLIENT_VERIFIER, False, "authentication_failed"),
+        ("app", "idp_code\n", CLIENT_VERIFIER, False, "authentication_failed"),
     ],
     ids=["wrong_verifier", "server_target", "expired", "malformed_code"],
 )
@@ -1981,7 +2711,7 @@ async def test_exchange_refuses_an_invalid_sign_in(
     assert result["translation_key"] == translation_key
     assert "access_token" not in result
     oauth_provider.complete_authorization.assert_not_awaited()
-    assert pending.state not in auth_manager.pending_logins._pending
+    assert pending.state not in auth_manager.pending_logins._pending._entries
 
 
 async def test_exchange_refuses_an_unknown_state(auth_manager: AuthenticationManager) -> None:
@@ -2024,7 +2754,9 @@ async def test_failed_exchanges_are_rate_limited_per_connection(
 ) -> None:
     """After repeated failures a connection is throttled, while other connections are not."""
     user = await auth_manager.create_user(username="remote")
-    oauth_provider.complete_authorization = AsyncMock(return_value=user)
+    oauth_provider.complete_authorization = AsyncMock(
+        return_value=await _linked_identity(auth_manager, user)
+    )
     set_current_client_id("connection-a")
     try:
         for _ in range(3):
@@ -2203,18 +2935,21 @@ def _started_login(provider: MagicMock) -> PendingLogin:
 
 
 @contextmanager
-def _webserver_urls(external_url: str | None) -> Iterator[None]:
+def _webserver_urls(
+    external_url: str | None, base_url: str = "http://192.168.1.10:8095"
+) -> Iterator[None]:
     """
-    Make the webserver report a LAN base URL and the given External URL.
+    Make the webserver report the given External URL and base URL.
 
     :param external_url: The External URL the webserver reports.
+    :param base_url: The base URL the webserver reports.
     """
     with (
         patch.object(
             WebserverController,
             "base_url",
             new_callable=PropertyMock,
-            return_value="http://192.168.1.10:8095",
+            return_value=base_url,
         ),
         patch.object(
             WebserverController,
@@ -3203,9 +3938,10 @@ async def test_exchange_join_code(auth_manager: AuthenticationManager) -> None:
     )
 
     # Exchange code for token
-    token = await auth_manager._exchange_join_code(code)
+    exchanged = await auth_manager._exchange_join_code(code)
 
-    assert token is not None
+    assert exchanged is not None
+    token, _ = exchanged
     assert len(token) > 0
 
     # Verify token works for authentication
@@ -3229,8 +3965,9 @@ async def test_exchange_join_code_case_insensitive(auth_manager: AuthenticationM
     )
 
     # Exchange with lowercase version
-    token = await auth_manager._exchange_join_code(code.lower())
-    assert token is not None
+    exchanged = await auth_manager._exchange_join_code(code.lower())
+    assert exchanged is not None
+    token, _ = exchanged
 
     # Verify token works
     authenticated_user = await auth_manager.authenticate_with_token(token)
@@ -3350,17 +4087,23 @@ async def test_revoke_join_codes_for_user(auth_manager: AuthenticationManager) -
     assert token2 is not None
 
 
-async def test_authenticate_with_join_code_api(auth_manager: AuthenticationManager) -> None:
+@pytest.mark.parametrize("has_password", [True, False])
+async def test_authenticate_with_join_code_api(
+    auth_manager: AuthenticationManager, has_password: bool
+) -> None:
     """
     Test the public API endpoint for join code authentication.
 
     :param auth_manager: AuthenticationManager instance.
+    :param has_password: Whether the user of the join code has a password.
     """
     user = await auth_manager.create_user(
         username="apijoincodeuser",
         role=UserRole.GUEST,
         display_name="API Guest",
     )
+    if has_password:
+        await auth_manager.link_user_to_provider(user, AuthProviderType.BUILTIN, "password-hash")
 
     code, _ = await auth_manager.generate_join_code(
         user=user,
@@ -3375,6 +4118,7 @@ async def test_authenticate_with_join_code_api(auth_manager: AuthenticationManag
     assert result["user"]["user_id"] == user.user_id
     assert result["user"]["username"] == user.username
     assert result["user"]["role"] == "guest"
+    assert result["user"]["has_password"] is has_password
 
 
 async def test_authenticate_with_join_code_api_invalid(
@@ -4273,6 +5017,7 @@ async def test_update_user_profile_by_admin_updates_the_users_live_session(
         display_name="Edited User",
         avatar_url="https://example.com/avatar.png",
         preferences={"theme": "dark"},
+        email="edited@example.com",
     )
 
     set_current_user(user_session.authenticated_user)
@@ -4280,6 +5025,7 @@ async def test_update_user_profile_by_admin_updates_the_users_live_session(
     assert me.username == "renamed"
     assert me.display_name == "Edited User"
     assert me.avatar_url == "https://example.com/avatar.png"
+    assert me.email == "edited@example.com"
     assert me.preferences == {"theme": "dark"}
     # the session of the admin keeps its own profile
     assert admin_session.authenticated_user is not None

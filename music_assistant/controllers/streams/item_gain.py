@@ -3,10 +3,10 @@ The volume normalization gain of an item played with Automatic normalization.
 
 An item without a loudness value of its own starts at one gain, chosen from the best estimate
 before its first sample. It may get one slow correction while it plays, on audio that no
-reader has had yet. The gain is a function of the position in the item, so every stream of
-the item (a seek, a resume, a second reader, the fade into it and its own audio after the
-fade) gets the same gain at the same position. The gain lives as long as the stream details
-of the item.
+reader has had yet; the tracks of an album play at one gain without corrections. The gain is a
+function of the position in the item, so every stream of the item (a seek, a resume, a second
+reader, the fade into it and its own audio after the fade) gets the same gain at the same
+position. The gain lives as long as the stream details of the item.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import importlib
 import sys
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
@@ -27,19 +27,12 @@ from music_assistant.controllers.streams.constants import (
     NORMALIZATION_CORRECTION_RATE_DB,
     NORMALIZATION_CORRECTION_SPOKEN_SECONDS,
 )
+from music_assistant.helpers.audio import PCM_FULL_SCALE, pcm_to_float
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from music_assistant_models.streamdetails import StreamDetails
-
-# the PCM formats the gain stage reads, with the value of full scale
-_FULL_SCALE: Final = {
-    ContentType.PCM_S16LE: 2.0**15,
-    ContentType.PCM_S24LE: 2.0**23,
-    ContentType.PCM_S32LE: 2.0**31,
-    ContentType.PCM_F32LE: 1.0,
-}
 
 
 @dataclass(frozen=True)
@@ -55,13 +48,15 @@ class GainCorrection:
 class ItemGain:
     """The volume normalization gain of an item, as a function of the position in it."""
 
-    def __init__(self, start_gain: float) -> None:
+    def __init__(self, start_gain: float, target_loudness: float | None = None) -> None:
         """
         Initialize the gain of an item.
 
         :param start_gain: Gain in dB from the first sample of the item.
+        :param target_loudness: The target loudness in LUFS the gain was chosen for.
         """
         self.start_gain = start_gain
+        self.target_loudness = target_loudness
         self.correction: GainCorrection | None = None
         # the one correction is installed
         self.corrected = False
@@ -139,6 +134,7 @@ class GainStage:
         item_gain: ItemGain,
         pcm_format: AudioFormat,
         before_chunk: Callable[[], None] | None = None,
+        level_offset: float = 0.0,
     ) -> None:
         """
         Initialize the stage.
@@ -147,8 +143,10 @@ class GainStage:
         :param pcm_format: The PCM format of the buffer, one of supports().
         :param before_chunk: Called before the gain of each chunk is taken, so the gain can be
             corrected on the audio that follows.
+        :param level_offset: Gain in dB this stream plays at on top of the gain of the item.
         """
         self._gain = item_gain
+        self._level_offset = level_offset
         self._pcm_format = pcm_format
         self._before_chunk = before_chunk
         self.output_format = AudioFormat(
@@ -166,7 +164,7 @@ class GainStage:
 
         :param pcm_format: The PCM format of a buffer.
         """
-        return pcm_format.content_type in _FULL_SCALE
+        return pcm_format.content_type in PCM_FULL_SCALE
 
     @staticmethod
     async def load() -> None:
@@ -189,11 +187,13 @@ class GainStage:
         # numpy is imported here to keep it off the server startup path
         import numpy as np  # noqa: PLC0415
 
-        samples = _to_float(np, chunk, self._pcm_format.content_type)
+        samples = pcm_to_float(chunk, self._pcm_format.content_type)
         channels = self._pcm_format.channels
         frames = samples.size // channels
-        start_gain = gain.gain_at(position)
-        end_gain = gain.gain_at(position + frames / self._pcm_format.sample_rate)
+        start_gain = gain.gain_at(position) + self._level_offset
+        end_gain = (
+            gain.gain_at(position + frames / self._pcm_format.sample_rate) + self._level_offset
+        )
         if start_gain == end_gain:
             samples *= np.float32(10 ** (start_gain / 20))
         else:
@@ -230,7 +230,7 @@ class ItemGains:
         """
         key = id(streamdetails)
         if (gain := self._gains.get(key)) is None:
-            gain = self._gains[key] = ItemGain(start_gain)
+            gain = self._gains[key] = ItemGain(start_gain, streamdetails.target_loudness)
             weakref.finalize(streamdetails, self._gains.pop, key, None)
         return gain
 
@@ -269,17 +269,3 @@ def corrected_gain(
     ):
         return target_loudness - loudness
     return None
-
-
-def _to_float(np: Any, chunk: bytes, content_type: ContentType) -> Any:
-    """Return the samples of a PCM chunk as a writable float32 array in the range -1..1."""
-    if content_type == ContentType.PCM_F32LE:
-        return np.frombuffer(chunk, dtype="<f4").copy()
-    if content_type == ContentType.PCM_S24LE:
-        packed = np.frombuffer(chunk, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
-        values = packed[:, 0] | (packed[:, 1] << 8) | (packed[:, 2] << 16)
-        values = np.where(values & 0x800000, values - 0x1000000, values)
-    else:
-        dtype = "<i2" if content_type == ContentType.PCM_S16LE else "<i4"
-        values = np.frombuffer(chunk, dtype=dtype)
-    return values.astype(np.float32) / np.float32(_FULL_SCALE[content_type])

@@ -25,11 +25,12 @@ from music_assistant.controllers.streams import live_announcements
 from music_assistant.controllers.streams.announcements import MAX_CLIP_SECONDS
 from music_assistant.controllers.streams.live_announcements import (
     LIVE_ANNOUNCEMENT_ROUTE,
-    MAX_CLOSE_REASON_BYTES,
     LiveAnnouncementManager,
     LiveAnnouncementSession,
 )
+from music_assistant.controllers.webserver.helpers import ws_handshake
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.controllers.webserver.helpers.ws_handshake import MAX_CLOSE_REASON_BYTES
 from music_assistant.helpers.audio import create_streaming_wave_header
 from tests.common import (
     MockProtocol,
@@ -467,9 +468,9 @@ async def test_an_ingress_client_announces_without_an_auth_message(harness: Harn
     """Home Assistant authenticates its own users, so ingress skips the auth message."""
     user = User(user_id="user_2", username="ha_user", role=UserRole.USER)
     with (
-        patch.object(live_announcements, "is_request_from_ingress", return_value=True),
-        patch.object(live_announcements, "is_request_from_ingress_proxy", return_value=True),
-        patch.object(live_announcements, "get_authenticated_user", AsyncMock(return_value=user)),
+        patch.object(ws_handshake, "is_request_from_ingress", return_value=True),
+        patch.object(ws_handshake, "is_request_from_ingress_proxy", return_value=True),
+        patch.object(ws_handshake, "get_authenticated_user", AsyncMock(return_value=user)),
     ):
         ws = await harness.client.ws_connect(LIVE_ANNOUNCEMENT_ROUTE)
         await ws.send_json({"type": "start", "player_id": PLAYER_ID, "sample_rate": SAMPLE_RATE})
@@ -487,9 +488,9 @@ async def test_the_home_assistant_system_user_announces_over_ingress(harness: Ha
     """Home Assistant announces as its own system user, which ingress is the home of."""
     user = User(user_id="user_6", username=HOMEASSISTANT_SYSTEM_USER, role=UserRole.SERVICE)
     with (
-        patch.object(live_announcements, "is_request_from_ingress", return_value=True),
-        patch.object(live_announcements, "is_request_from_ingress_proxy", return_value=True),
-        patch.object(live_announcements, "get_authenticated_user", AsyncMock(return_value=user)),
+        patch.object(ws_handshake, "is_request_from_ingress", return_value=True),
+        patch.object(ws_handshake, "is_request_from_ingress_proxy", return_value=True),
+        patch.object(ws_handshake, "get_authenticated_user", AsyncMock(return_value=user)),
     ):
         ws = await harness.client.ws_connect(LIVE_ANNOUNCEMENT_ROUTE)
         await ws.send_json({"type": "start", "player_id": PLAYER_ID, "sample_rate": SAMPLE_RATE})

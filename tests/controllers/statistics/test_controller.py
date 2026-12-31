@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from music_assistant_models.api import SuccessResultMessage
 from music_assistant_models.auth import Scope, User, UserRole
 from music_assistant_models.enums import ArtistType, ImageType, MediaType
 from music_assistant_models.errors import (
@@ -35,8 +36,9 @@ from music_assistant.constants import (
     DB_TABLE_TRACKS,
 )
 from music_assistant.controllers.statistics.base import MAX_STATISTICS_RESULT_LIMIT
+from music_assistant.controllers.webserver.helpers.api_output import api_output_context
 from music_assistant.controllers.webserver.helpers.auth_middleware import set_current_user
-from music_assistant.helpers.json import serialize_to_json
+from music_assistant.helpers.json import json_loads, serialize_to_json
 from music_assistant.mass import MusicAssistant
 
 
@@ -101,6 +103,7 @@ async def test_statistics_api_registration_is_unchanged(mass: MusicAssistant) ->
         "statistics/decade_distribution": ("period", "limit", "timezone", "users", "all_users"),
         "statistics/play_history": ("limit", "media_types", "played_after_timestamp", "offset"),
         "statistics/play_count": ("item_id", "provider", "media_type", "users", "all_users"),
+        "statistics/seasonal_wrap": ("timezone",),
     }
     commands = {
         command: handler
@@ -724,6 +727,36 @@ async def test_listening_time_keeps_same_named_artists_separate(mass: MusicAssis
     ]
 
 
+async def test_listening_time_covers_tracks_outside_the_library(mass: MusicAssistant) -> None:
+    """A play of a track outside the library counts for the length stored with it."""
+    user = await mass.webserver.auth.create_user("statistics-streamed")
+    for track_id, artist_id, duration in (
+        ("streamed-1", "artist-a", 180),
+        ("streamed-2", "artist-a", 120),
+        ("untimed", "artist-b", None),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PLAY_HISTORY,
+            {
+                "item_id": track_id,
+                "provider": "test-provider",
+                "media_type": MediaType.TRACK.value,
+                "userid": user.user_id,
+                "name": track_id,
+                "timestamp": 1_000,
+                "artists": serialize_to_json(
+                    [{"item_id": artist_id, "provider": "test-provider", "name": artist_id}]
+                ),
+                "duration": duration,
+            },
+        )
+
+    with _as_user(user):
+        results = await mass.statistics.get_listening_time(period="all_time")
+
+    assert [(result.name, result.minutes) for result in results] == [("artist-a", 5.0)]
+
+
 async def test_artist_statistics_use_library_artist_image(mass: MusicAssistant) -> None:
     """Artist statistics show the library artist's image, which a recorded play does not store."""
     user = await mass.webserver.auth.create_user("statistics-artist-image")
@@ -836,6 +869,74 @@ async def test_genre_distribution_counts_play_history(
     assert [(result.name, result.value) for result in results] == [("Rock", 2)]
     assert [(result.name, result.minutes) for result in listening_time] == [("Rock", 8.0)]
     assert [result.item for result in listening_time] == [None]
+
+
+async def test_clients_receive_localized_genre_names(mass: MusicAssistant) -> None:
+    """A client gets each genre under the name the library shows it with."""
+    user = await mass.webserver.auth.create_user("statistics-genre-names")
+    track_id = await mass.music.database.insert(
+        DB_TABLE_TRACKS,
+        {
+            "name": "Track",
+            "sort_name": "track",
+            "duration": 240,
+            "metadata": "{}",
+            "search_name": "track",
+            "search_sort_name": "track",
+        },
+    )
+    for name, translation_key, content_type in (
+        ("rock", "rock", None),
+        # a genre made from a tag has no stored key
+        ("classical", None, None),
+        ("my genre", None, None),
+        # a podcast genre linked to a track by hand
+        ("arts", "arts", MediaType.PODCAST.value),
+    ):
+        genre_id = await mass.music.database.insert(
+            DB_TABLE_GENRES,
+            {
+                "name": name,
+                "sort_name": name,
+                "translation_key": translation_key,
+                "content_type": content_type,
+                "metadata": "{}",
+                "search_name": name,
+                "search_sort_name": name,
+            },
+        )
+        await mass.music.database.insert(
+            DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+            {"genre_id": genre_id, "media_id": track_id, "media_type": MediaType.TRACK.value},
+        )
+    await mass.music.database.insert(
+        DB_TABLE_PLAY_HISTORY,
+        {
+            "item_id": str(track_id),
+            "provider": "library",
+            "media_type": MediaType.TRACK.value,
+            "userid": user.user_id,
+            "name": "Track",
+            "timestamp": 1_000,
+        },
+    )
+
+    with _as_user(user):
+        distribution = await mass.statistics.get_genre_distribution(period="all_time")
+        listening_time = await mass.statistics.get_listening_time(
+            period="all_time", group_by="genre"
+        )
+    with api_output_context(mass, "en"):
+        received = [
+            json_loads(SuccessResultMessage("1", result).to_json())["result"]
+            for result in (distribution, listening_time)
+        ]
+
+    names = ["Arts", "Classical", "my genre", "Rock"]
+    assert received == [
+        [{"name": name, "value": 1} for name in names],
+        [{"name": name, "minutes": 4.0, "item": None} for name in names],
+    ]
 
 
 @pytest.mark.parametrize("media_type", [MediaType.TRACK, MediaType.ARTIST])

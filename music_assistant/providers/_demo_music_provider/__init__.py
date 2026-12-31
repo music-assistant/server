@@ -29,8 +29,9 @@ constants.py and provider.py. Other often used files are helpers.py, parsers.py 
 streaming.py
 
 Optional, but strongly desired, are icon.svg and icon_monochrome.svg files that will be used
-as the icon for the provider in the UI, but if this is not possible then we also support
-a material design icon in the manifest.json file.
+as the icon for the provider in the UI (plus icon_dark.svg when icon.svg does not read on a
+dark background), but if this is not possible then we also support a material design icon
+in the manifest.json file.
 
 IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
@@ -888,6 +889,16 @@ class MyDemoMusicprovider(MusicProvider):
         # If you use the RecommendationPayloadMixin (see get_recommendations),
         # serve this method from _recommendation_items_from_payload(item_id) instead.
         return UniqueList()
+
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """Return a marker of the library listing of the given media type."""
+        # Optional: return a cheap marker of your library listing (a single request), for
+        # example its total combined with the id of the newest item. It must change whenever
+        # the listing changes. A scheduled sync skips a media type whose marker did not change
+        # since its last complete sync; a full sync still runs at least once a week.
+        # Return None (the default) when your provider cannot tell a change cheaply:
+        # every sync then runs in full.
+        return None
 
     async def sync_library(self, media_type: MediaType) -> None:
         """Run library sync for this provider."""

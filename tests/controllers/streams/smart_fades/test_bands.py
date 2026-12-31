@@ -7,6 +7,7 @@ import pytest
 
 from music_assistant.controllers.streams.smart_fades.bands import (
     build_band_profile,
+    has_drum_pulse,
     instrumental_claim_confirmed,
     kick_runs,
     loudness_referenced_level,
@@ -18,6 +19,16 @@ from music_assistant.controllers.streams.smart_fades.models import BandProfile
 from music_assistant.controllers.streams.smart_fades.vocal import VocalMask
 from music_assistant.models.audio_analysis import AudioAnalysisData
 from tests.controllers.streams.smart_fades.planner_rig import analysis_with_bands
+
+
+def test_drum_pulse_through_final_bin() -> None:
+    """Rounding the track end up to bin 1801 must not create an extra phase sample."""
+    duration = 240.09
+    times = (np.arange(1800) + 0.5) * duration / 1800
+    pulse = 0.6 + 0.35 * np.cos(2 * np.pi * (times - duration) / 0.5)
+    analysis = analysis_with_bands(pulse, 0.2 * pulse, 0.15 * pulse, 0.1, duration=duration)
+
+    assert has_drum_pulse(analysis, duration - 16, duration, 0.5)
 
 
 class TestBandProfile:

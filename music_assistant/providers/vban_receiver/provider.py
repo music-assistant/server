@@ -16,7 +16,6 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import (
     CONF_ALLOW_AUDIO_ANALYSIS,
-    CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_ENTRY_WARN_PREVIEW,
     VERBOSE_LOG_LEVEL,
@@ -67,7 +66,6 @@ class VBANReceiverProvider(PluginProvider):
         super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         # Setup values fall back to legacy option values for existing instances.
         self._bind_port: int = cast("int", self.get_setup_value(CONF_BIND_PORT) or DEFAULT_UDP_PORT)
-        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")  # noqa: S104 - user-configurable bind address
         self._sender_host: str = cast("str", self.get_setup_value(CONF_SENDER_HOST) or "127.0.0.1")
         self._vban_stream_name: str = cast(
             "str", self.get_setup_value(CONF_VBAN_STREAM_NAME) or "Network AUX"
@@ -195,8 +193,9 @@ class VBANReceiverProvider(PluginProvider):
                 self._vban_stream_name, back_pressure_strategy=self._vban_queue_strategy
             )
 
+            # the sender can be on any network, and only its packets are accepted
             self._udp_socket_fut = await self._vban_receiver.listen(
-                address=self._bind_ip, port=self._bind_port, controller=self
+                port=self._bind_port, controller=self
             )
         except (OSError, ValueError) as err:
             raise SetupFailedError(f"Failed to start VBAN receiver plugin: {err}") from err

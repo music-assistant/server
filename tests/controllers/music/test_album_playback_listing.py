@@ -134,6 +134,36 @@ def test_a_library_row_handed_back_is_listed_under_its_own_copy(
     assert listing.listed_ids == {FILESYSTEM: {row.uri: listed}}
 
 
+def test_every_copy_an_instance_lists_of_a_track_is_kept() -> None:
+    """The copies of two folders of an album are kept, of those the track is mapped under."""
+    row = _row(
+        "1",
+        1,
+        _mapping(FILESYSTEM, "Album (5.1)/01.flac"),
+        _mapping(FILESYSTEM, "Album/01.flac"),
+        _mapping(FILESYSTEM, "Compilation/09.flac"),
+        _mapping(TIDAL, "250"),
+        isrc=_isrc(1),
+    )
+    folders = [
+        (FILESYSTEM, [replace(row, provider_mappings={_mapping(FILESYSTEM, path)})])
+        for path in ("Album (5.1)/01.flac", "Album/01.flac")
+    ]
+    # the track is not mapped under the first of these
+    tidal = [(TIDAL, [_entry(TIDAL, item_id, 1, _isrc(1))]) for item_id in ("100", "250")]
+
+    listing = album_listing([row], [*folders, *tidal])
+
+    assert listing.copy_ids == {
+        FILESYSTEM: {row.uri: {"Album (5.1)/01.flac", "Album/01.flac"}},
+        TIDAL: {row.uri: {"250"}},
+    }
+    # the album page lists the track once
+    assert listing.tracks == [row]
+    # not told which copies are of this album, the lowest id stands for the track
+    assert mapped_album_listing([row]).copy_ids == {}
+
+
 def test_a_bonus_track_is_listed_under_the_entry_each_source_has() -> None:
     """A track only the sources have is listed once, under the entry each source has of it."""
     row = _row("1", 1, _mapping(TIDAL, "t1"), _mapping(QOBUZ, "q1"), isrc=_isrc(1))

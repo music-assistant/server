@@ -18,6 +18,7 @@ from music_assistant_models.queue_item import QueueItem
 
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 CURRENT_INDEX = 10
@@ -30,7 +31,7 @@ def _item(name: str) -> QueueItem:
 
 def _controller() -> tuple[PlayerQueuesController, PlayerQueue]:
     """Build a bare idle controller holding a 12 item queue parked part-way into its item 10."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(queue_id=QUEUE_ID, active=True, display_name="Q1", available=True, items=0)
     items = [_item(f"old{index}") for index in range(12)]
     queue.items = len(items)

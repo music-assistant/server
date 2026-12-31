@@ -23,6 +23,7 @@ from music_assistant_models.enums import QueueOption
 
 from music_assistant.controllers.music.recency import RecencySnapshot
 from music_assistant.controllers.player_queues.constants import MANAGED_POOL_TARGET
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.streams.item_claims import ItemClaim
 from tests.controllers.streams.stream_slot_rig import (
     QUEUE_ID,
@@ -260,7 +261,9 @@ def _playing_with_the_next_track_fetched(rig: SlotRig) -> list[QueueItem]:
 
 async def _rebuild(rig: SlotRig) -> None:
     """Rebuild the upcoming tail of the rig's queue from a fresh pool, as an add does."""
-    pool = [track_item(f"fresh {index}").media_item for index in range(3)]
+    pool = [
+        ResolvedItem(cast("Track", track_item(f"fresh {index}").media_item)) for index in range(3)
+    ]
     rig.queues._managed_pool = MagicMock(fill=AsyncMock(return_value=pool))
     allow_commands(rig)
     await rig.queues._enter_dynamic_mode(QUEUE_ID, QueueOption.ADD)

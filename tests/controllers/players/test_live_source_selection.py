@@ -12,10 +12,17 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState, ProtocolRole, ProviderFeature
+from music_assistant_models.enums import (
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    ProtocolRole,
+    ProviderFeature,
+)
 from music_assistant_models.errors import MediaNotFoundError, PlayerCommandFailed
 from music_assistant_models.media_items import AudioSource, Track
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
+from music_assistant_models.player import PlayerSource
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.players import PlayerController
@@ -101,6 +108,28 @@ def _device(controller: PlayerController, *, audio_protocol: bool = False) -> Pl
     mass.config.get_player_object_config = AsyncMock(return_value=player.config)
     player.update_state(signal_event=False)
     return player
+
+
+async def test_resume_live_source_on_player_with_native_pause() -> None:
+    """The speaker needs a fresh stream even when it can resume its own inputs."""
+    source = _source()
+    controller, _, player = _controller(source)
+    session = controller.audio_sources.start(PLAYER_ID, source, PROVIDER_INSTANCE)
+    original_id = session.playback_session_id
+    player.active_source = SOURCE_URI
+    player.source_list = [PlayerSource(id=SOURCE_URI, name=source.name, can_play_pause=True)]
+    player.supported_features = {PlayerFeature.PAUSE}
+    player.playback_state = PlaybackState.IDLE
+    controller.mass.player_queues.get.return_value = None
+    controller._power_on_for_playback = AsyncMock()
+    controller._get_transport_protocol = MagicMock(return_value=AsyncMock())
+
+    await controller._handle_cmd_resume(PLAYER_ID, SOURCE_URI)
+
+    controller._get_transport_protocol.return_value.play.assert_not_awaited()
+    assert session.playback_session_id != original_id
+    media = controller._handle_play_media.await_args.args[1]
+    assert media.queue_session_id == session.playback_session_id
 
 
 async def test_selecting_a_source_starts_it_and_names_it_on_the_player() -> None:

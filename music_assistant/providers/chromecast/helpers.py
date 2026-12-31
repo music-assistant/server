@@ -309,7 +309,7 @@ def without_ipv6_host_services(cast_info: CastInfo) -> CastInfo:
     return replace(cast_info, services=reachable)
 
 
-def is_google_device(cast_info: ChromecastInfo) -> bool:
+def is_google_device(cast_info: CastInfo | ChromecastInfo) -> bool:
     """
     Check if a device is a Google device with native Cast support.
 
@@ -322,6 +322,20 @@ def is_google_device(cast_info: ChromecastInfo) -> bool:
         model = cast_info.model_name.lower() if cast_info.model_name else ""
         return any(google in model for google in ("chromecast", "google", "nest", "home"))
     return cast_info.manufacturer.lower() in ("google", "google inc.")
+
+
+def is_samsung_device(cast_info: CastInfo | ChromecastInfo) -> bool:
+    """Check if a device is a Samsung device, which a Cast group never reports to be."""
+    return "samsung" in (cast_info.manufacturer or "").lower()
+
+
+def plays_flac_as_hls(cast_info: CastInfo | ChromecastInfo) -> bool:
+    """
+    Check if a device is of a brand whose receivers are known to play FLAC as an HLS stream.
+
+    A Cast group reports Google as its brand, whatever the brands of its members.
+    """
+    return is_google_device(cast_info) or is_samsung_device(cast_info)
 
 
 class CastStatusListener:

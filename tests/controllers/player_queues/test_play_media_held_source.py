@@ -14,16 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from music_assistant_models.auth import User, UserRole
-from music_assistant_models.enums import MediaType, QueueOption
+from music_assistant_models.enums import MediaType, PlayerType, QueueOption
 from music_assistant_models.media_items import Artist, ItemMapping, ProviderMapping, Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamHeldError
+from tests.common import bare_queue_controller
 
 GET_CURRENT_USER = "music_assistant.controllers.player_queues.queue_loader.get_current_user"
 LISTENER = User(user_id="listener", username="listener", role=UserRole.USER)
@@ -54,7 +54,7 @@ def _held_error() -> ProviderStreamHeldError:
     provider.instance_id = INSTANCE
     holder = MagicMock(queue_id="living_room")
     holder.display_name = "Living Room"
-    return ProviderStreamHeldError(provider, holder)
+    return ProviderStreamHeldError(provider, holder, "living_room")
 
 
 def _controller(default_option: QueueOption = QueueOption.REPLACE) -> Any:
@@ -66,11 +66,11 @@ def _controller(default_option: QueueOption = QueueOption.REPLACE) -> Any:
 
     :param default_option: The configured enqueue option for a play that names none.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(
-        return_value=Mock(extra_data={}, offline_by_power_control=False)
+        return_value=Mock(extra_data={}, offline_by_power_control=False, type=PlayerType.PLAYER)
     )
     lock_cm = MagicMock()
     lock_cm.__aenter__ = AsyncMock(return_value=None)

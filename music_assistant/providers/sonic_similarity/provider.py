@@ -498,7 +498,9 @@ class SonicSimilarityPlugin(PluginProvider):
 
         async def _resolve(provider: str, item_id: str) -> Track | None:
             try:
-                return await self.mass.music.tracks.get(item_id, provider)
+                return await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
             except MusicAssistantError:
                 return None
 
@@ -608,7 +610,9 @@ class SonicSimilarityPlugin(PluginProvider):
 
         async def _resolve(provider: str, item_id: str) -> Track | None:
             try:
-                return await self.mass.music.tracks.get(item_id, provider)
+                return await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
             except MusicAssistantError:
                 return None
 
@@ -1605,7 +1609,9 @@ class SonicSimilarityPlugin(PluginProvider):
                 "generation": gen,
             }
             try:
-                track = await self.mass.music.tracks.get(item_id, provider)
+                track = await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
                 artists = ", ".join(a.name for a in getattr(track, "artists", []) or [])
                 entry["name"] = track.name
                 entry["artist"] = artists
@@ -1823,7 +1829,9 @@ class SonicSimilarityPlugin(PluginProvider):
                 "artist": "",
             }
             try:
-                track = await self.mass.music.tracks.get(item_id, provider)
+                track = await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
                 entry["name"] = track.name
                 entry["artist"] = ", ".join(a.name for a in getattr(track, "artists", []) or [])
             except MusicAssistantError as err:

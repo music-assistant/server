@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.enums import IdentifierType, PlayerFeature
@@ -10,7 +11,7 @@ from music_assistant.controllers.players.state_updates import (
     GROUPING_UPDATE_DELAY,
     PLAYER_UPDATE_DEBOUNCE,
 )
-from tests.scenarios.harness import DEFAULT_FEATURES, FakeProtocol, Scenario
+from tests.scenarios.harness import CLOCK_START, DEFAULT_FEATURES, FakeProtocol, Scenario
 
 if TYPE_CHECKING:
     from music_assistant.models.player import Player
@@ -86,3 +87,57 @@ async def test_a_member_that_joins_updates_its_leader_before_the_grouping_refres
     assert after_join[0] < GROUPING_UPDATE_DELAY, after_join
     assert GROUPING_UPDATE_DELAY in after_join, after_join
     assert round(joined_at[0] - grouped_at, 3) == PLAYER_UPDATE_DEBOUNCE
+
+
+async def test_polling_continues_after_a_protocols_poll_is_cancelled(scenario: Scenario) -> None:
+    """A poll cancelled by its speaker does not stop the controller from polling the rest."""
+    sonos = await scenario.add_provider("sonos")
+    broken = sonos.protocol("sonos_broken", "Broken")
+    healthy = sonos.protocol("sonos_healthy", "Healthy")
+    for speaker in (broken, healthy):
+        speaker._attr_needs_poll = True
+        speaker._attr_poll_interval = 1
+    broken_polls = 0
+    healthy_polls: list[float] = []
+
+    async def _broken_poll() -> None:
+        nonlocal broken_polls
+        broken_polls += 1
+        raise asyncio.CancelledError
+
+    async def _healthy_poll() -> None:
+        healthy_polls.append(scenario.mass.loop.time())
+
+    broken.poll = _broken_poll  # type: ignore[method-assign]
+    healthy.poll = _healthy_poll  # type: ignore[method-assign]
+    await scenario.register(broken)
+    await scenario.register(healthy)
+    await scenario.advance(2)
+
+    assert broken_polls == 2
+    assert healthy_polls == [CLOCK_START + 1, CLOCK_START + 2]
+
+
+async def test_polling_loop_still_stops_with_its_own_cancellation(scenario: Scenario) -> None:
+    """The poll loop propagates the cancellation that stops the server."""
+    sonos = await scenario.add_provider("sonos")
+    speaker = sonos.protocol("sonos_speaker", "Speaker")
+    speaker._attr_needs_poll = True
+    started = asyncio.Event()
+
+    async def _blocked_poll() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    speaker.poll = _blocked_poll  # type: ignore[method-assign]
+    await scenario.register(speaker)
+    await scenario.advance(1)
+
+    task = scenario.mass.players._poll_task
+    assert task is not None
+    assert started.is_set()
+    task.cancel()
+    await scenario.settle()
+
+    assert task.done()
+    assert task.cancelled()

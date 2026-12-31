@@ -55,7 +55,7 @@ async def _encoded(seconds: float) -> bytes:
                     audio_input=_pcm(),
                     input_format=PCM_16,
                     output_format=encode_format_of(FLAC_16),
-                    extra_output_args=encoder_args(44100, LIVE_SEGMENT_SECONDS),
+                    extra_output_args=encoder_args(FLAC_16, LIVE_SEGMENT_SECONDS),
                 )
             ]
         )

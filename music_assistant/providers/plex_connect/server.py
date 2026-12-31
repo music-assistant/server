@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import platform
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from aiohttp import web
+from aiohttp import hdrs, web
 from music_assistant_models.enums import EventType
 
+from music_assistant.helpers.util import format_ip_for_url
 from music_assistant.providers.plex.helpers import compute_client_id
 
 from .gdm import PlexGDMAdvertiser
@@ -87,7 +89,7 @@ class PlayerRemoteInstance:
             self.gdm = PlexGDMAdvertiser(
                 instance_id=self.client_id,
                 port=self.port,
-                publish_ip=str(self.plex_provider.mass.streams.publish_ip),
+                source_ips=await self.plex_provider.mass.streams.get_announce_ips(),
                 name=self.player_name,
                 product="Music Assistant",
                 version=build_version(self.plex_provider.mass.version),
@@ -155,7 +157,14 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         # Flag to prevent circular updates when we modify the queue ourselves
         self._updating_from_plex = False
 
+        # Long polls wait for the event, which is replaced at every change. The revision counts
+        # the changes, so that one between two polls of a controller is answered at the next.
+        self._timeline_changed = asyncio.Event()
+        self._timeline_revision: int = 0
+        self._polled_revisions: dict[str | None, int] = {}
+
         self._setup_routes()
+        self.app.on_shutdown.append(self._release_held_polls)
 
     async def start(self) -> None:
         """Start HTTP server and subscribe to MA events."""
@@ -173,6 +182,8 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                     self._ma_player_id, self._play_queue_params
                 )
             )
+            # no id filter: the queue of the player can get its id after this server started,
+            # so each handler matches the event to the player itself
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
                     self._handle_state_event,
@@ -181,14 +192,11 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
                         EventType.QUEUE_UPDATED,
                         EventType.QUEUE_TIME_UPDATED,
                     ),
-                    id_filter=self._ma_player_id,
                 )
             )
             self._unsub_callbacks.append(
                 self.provider.mass.subscribe(
-                    self._handle_queue_items_updated,
-                    EventType.QUEUE_ITEMS_UPDATED,
-                    id_filter=self._ma_player_id,
+                    self._handle_queue_items_updated, EventType.QUEUE_ITEMS_UPDATED
                 )
             )
 
@@ -253,13 +261,16 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
         return web.Response(status=200)
 
     async def handle_poll(self, request: web.Request) -> web.Response:
-        """Handle timeline poll request."""
+        """Handle timeline poll request, held until the timeline changes with wait=1."""
         include_metadata = request.query.get("includeMetadata", "0") == "1"
         command_id = request.query.get("commandID", "0")
 
         client_id = request.headers.get("X-Plex-Client-Identifier")
         if client_id and client_id in self.subscriptions:
             self.subscriptions[client_id]["last_update"] = time.time()
+
+        if request.query.get("wait") in ("1", "true"):
+            await self._wait_for_timeline_change(client_id or request.remote)
 
         timeline_xml = await self._build_timeline_xml(
             include_metadata=include_metadata, command_id=command_id
@@ -299,7 +310,10 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             queue = self.provider.mass.players.get_active_queue(player)
             state = self._resolve_plex_state(player, queue)
 
-        local_ip = self.provider.mass.streams.publish_ip
+        # The address the app itself used, as it can be on another network than the players.
+        # Not the local address of the connection: that is the container's behind a port mapping.
+        address = request.url.host if hdrs.HOST in request.headers else None
+        address = address or self.provider.mass.streams.publish_ip
         version = build_version(self.provider.mass.version)
 
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -314,17 +328,21 @@ class PlexRemoteControlServer(QueueCommandsMixin, PlaybackMixin, QueueSyncMixin,
             platformVersion="{platform.release()}"
             deviceClass="{self.device_class}"
             state="{state}"
-            address="{local_ip}"
+            address="{address}"
             port="{self.port}"
             version="{version}"
             provides="client,player,pubsub-player">
-        <Connection protocol="http" address="{local_ip}" port="{self.port}"
-                    uri="http://{local_ip}:{self.port}" local="1"/>
+        <Connection protocol="http" address="{address}" port="{self.port}"
+                    uri="http://{format_ip_for_url(address)}:{self.port}" local="1"/>
     </Player>
 </MediaContainer>"""
         return web.Response(
             text=xml, content_type="text/xml", headers={"Access-Control-Allow-Origin": "*"}
         )
+
+    async def _release_held_polls(self, _app: web.Application) -> None:
+        """Answer the held polls, as the HTTP server waits for them when it shuts down."""
+        self._signal_timeline_change()
 
     def _setup_routes(self) -> None:
         """Set up all HTTP endpoints."""

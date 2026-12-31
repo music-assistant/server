@@ -5,11 +5,23 @@ from __future__ import annotations
 import random
 from collections import Counter, deque
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import ItemMapping, ProviderMapping, Track
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    Genre,
+    ItemMapping,
+    MediaItem,
+    Playlist,
+    ProviderMapping,
+    Radio,
+    Track,
+)
+from music_assistant_models.queue_item import QueueItemOrigin
 from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.controllers.music.recency import RecencySnapshot, RecencyWindows, song_keys
@@ -22,6 +34,10 @@ from music_assistant.controllers.player_queues.managed_pool import (
     allocate_refill,
     gate_tracks,
 )
+from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
+
+if TYPE_CHECKING:
+    from music_assistant_models.media_items import MediaItemType
 
 NOW = 1_000_000_000
 HOUR = 3600
@@ -133,12 +149,17 @@ def _snapshot(
     )
 
 
-def _artists(tracks: list[Track]) -> list[str]:
-    return [track.artists[0].name for track in tracks]
+def _tracks(items: list[Track] | list[ResolvedItem]) -> list[Track]:
+    """Return the given tracks, or the tracks of the given pool picks."""
+    return [cast("Track", item.item) if isinstance(item, ResolvedItem) else item for item in items]
 
 
-def _ids(tracks: list[Track]) -> list[str]:
-    return [track.item_id for track in tracks]
+def _artists(items: list[Track] | list[ResolvedItem]) -> list[str]:
+    return [track.artists[0].name for track in _tracks(items)]
+
+
+def _ids(items: list[Track] | list[ResolvedItem]) -> list[str]:
+    return [track.item_id for track in _tracks(items)]
 
 
 def test_empty_slots_returns_empty() -> None:
@@ -201,7 +222,7 @@ def test_weighted_sources_are_spread_across_batch() -> None:
     result = allocate_refill(
         sources, slots=25, pool_keys=set(), snapshot=_snapshot(), windows=RecencyWindows()
     )
-    b_positions = [index for index, track in enumerate(result) if track.item_id[0] == "b"]
+    b_positions = [index for index, item_id in enumerate(_ids(result)) if item_id[0] == "b"]
     # each source's tracks are spread evenly over the batch, so b's 10 tracks (of 25) start
     # within the first 4 and end within the last 4, whatever the random draw
     assert len(result) == 25
@@ -405,6 +426,109 @@ def test_all_gated_falls_back_ungated() -> None:
     assert _ids(result) == ["c", "b"]
 
 
+def _container[T: MediaItem](media_class: type[T], **kwargs: Any) -> T:
+    """Build a container of the given class on the 'test' provider, named after its class."""
+    item_id = media_class.__name__.lower()
+    return media_class(
+        item_id=item_id,
+        provider="test",
+        name=media_class.__name__,
+        provider_mappings={
+            ProviderMapping(item_id=item_id, provider_domain="test", provider_instance="test")
+        },
+        **kwargs,
+    )
+
+
+def _container_uri(pick: ResolvedItem) -> str | None:
+    """Return the uri of the container a pool pick has as its origin, if any."""
+    return pick.origin.container.uri if pick.origin and pick.origin.container else None
+
+
+def _from(container: MediaItemType, candidate_ids: list[str]) -> DynamicSource:
+    """Build a DynamicSource for the given container with the given candidate track ids."""
+    return DynamicSource(
+        media_item=container,
+        multiplicity=1,
+        fill_mode=DynamicFillMode.TRACKS,
+        candidates=[_track(cid) for cid in candidate_ids],
+    )
+
+
+@pytest.mark.parametrize(
+    ("container", "pinned"),
+    [
+        pytest.param(_container(Playlist), True, id="playlist"),
+        pytest.param(_container(Album), True, id="album"),
+        pytest.param(_container(Radio, is_dynamic=True), True, id="dynamic radio"),
+        pytest.param(_container(Artist), False, id="artist"),
+        pytest.param(_container(Genre), False, id="genre"),
+        pytest.param(_container(Radio, is_dynamic=False, is_endless=False), False, id="show"),
+    ],
+)
+def test_each_pick_comes_from_its_source(container: MediaItemType, pinned: bool) -> None:
+    """A pick has the source it was picked from as its origin, pinned as when played on its own."""
+    result = allocate_refill(
+        [_from(container, ["a", "b"])],
+        slots=2,
+        pool_keys=set(),
+        snapshot=_snapshot(),
+        windows=RecencyWindows(),
+    )
+
+    expected_ids = _ids(result) if pinned else [None, None]
+    assert [pick.origin for pick in result] == [
+        QueueItemOrigin(
+            container=ItemMapping.from_item(container),
+            provider_instance="test" if item_id else None,
+            item_id=item_id,
+        )
+        for item_id in expected_ids
+    ]
+
+
+def test_picks_of_a_mix_come_from_their_own_source() -> None:
+    """Each pick of a mix has the source it was picked from as its origin."""
+    playlist = _container(Playlist)
+    station = _container(Radio, is_dynamic=True)
+    sources = [_from(playlist, ["p0", "p1"]), _from(station, ["r0", "r1"])]
+
+    result = allocate_refill(
+        sources, slots=4, pool_keys=set(), snapshot=_snapshot(), windows=RecencyWindows()
+    )
+
+    origins = {pick.item.item_id: _container_uri(pick) for pick in result}
+    assert origins == {
+        "p0": playlist.uri,
+        "p1": playlist.uri,
+        "r0": station.uri,
+        "r1": station.uri,
+    }
+
+
+def test_a_track_source_gives_its_track_no_origin() -> None:
+    """A track added to the mix is no container, so it has no origin, as when played on its own."""
+    result = allocate_refill(
+        [_source(["a"])], slots=1, pool_keys=set(), snapshot=_snapshot(), windows=RecencyWindows()
+    )
+
+    assert [pick.origin for pick in result] == [None]
+
+
+def test_an_ungated_fallback_pick_comes_from_its_source() -> None:
+    """A pick of the ungated fallback has the source it was picked from as its origin."""
+    windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
+    playlist = _container(Playlist)
+    snapshot = _snapshot({"a": NOW - HOUR, "b": NOW - 2 * HOUR})
+
+    result = allocate_refill(
+        [_from(playlist, ["a", "b"])], slots=2, pool_keys=set(), snapshot=snapshot, windows=windows
+    )
+
+    assert _ids(result) == ["b", "a"]
+    assert [_container_uri(pick) for pick in result] == [playlist.uri] * 2
+
+
 def test_randomized_order_is_reproducible_under_seed() -> None:
     """A fixed seed reproduces the interleave while a different seed varies it."""
     sources = [
@@ -472,7 +596,7 @@ def test_seam_avoids_preceding_artist() -> None:
         preceding_artists={"a"},
     )
     assert len(result) == 3
-    assert result[0].artists[0].name != "A"
+    assert _artists(result)[0] != "A"
 
 
 def test_artist_recency_deprioritized() -> None:
@@ -527,7 +651,7 @@ async def test_fill_reconciles_after_smart_fade_reordering(
 
     result = await pool.fill("q1", is_initial=False)
 
-    assert result == reordered
+    assert _tracks(result) == reordered
 
     order_call = order_tracks.await_args
     assert order_call is not None
@@ -536,7 +660,7 @@ async def test_fill_reconciles_after_smart_fade_reordering(
     reconcile.assert_awaited_once()
     call = reconcile.await_args
     assert call is not None
-    assert call.args[2] == reordered
+    assert _tracks(call.args[2]) == reordered
 
 
 @pytest.mark.asyncio
@@ -555,7 +679,7 @@ async def test_reconcile_rotates_only_tracks_held_back() -> None:
     snapshot = _snapshot({"heard": NOW - 2 * DAY, "hot": NOW - HOUR})
     windows = RecencyWindows(song_seconds=WEEK, duplicate_gap_seconds=GAP)
 
-    await pool._reconcile_tracks("q1", [source], [_track("taken")], snapshot, windows)
+    await pool._reconcile_tracks("q1", [source], [ResolvedItem(_track("taken"))], snapshot, windows)
 
     assert _ids(list(mat.tracks)) == ["heard", "fresh", "hot"]
     assert mat.dispatched == {"taken"}

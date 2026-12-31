@@ -302,6 +302,41 @@ async def test_concurrent_misses_share_one_fetch(
     assert store.await_count == 1
 
 
+@pytest.mark.parametrize("priority", [RequestPriority.LOW, RequestPriority.NORMAL])
+async def test_concurrent_misses_of_one_priority_share_one_fetch(
+    provider: _FakeProvider, priority: RequestPriority
+) -> None:
+    """Test that concurrent background calls share one fetch, and so do user calls."""
+    provider.result = "value"
+    provider.gate.clear()
+    with request_priority(priority):
+        tasks = [asyncio.create_task(provider.fetch("a")) for _ in range(2)]
+    await _wait_for_flight(provider)
+    provider.gate.set()
+    assert await asyncio.gather(*tasks) == ["value", "value"]
+    assert provider.calls == 1
+    assert provider.priorities == [priority]
+
+
+async def test_user_call_does_not_join_a_background_fetch(provider: _FakeProvider) -> None:
+    """Test that a user's call runs its own fetch instead of waiting on a background one."""
+    provider.result = "value"
+    provider.gate.clear()
+    with request_priority(RequestPriority.LOW):
+        background = asyncio.create_task(provider.fetch("a"))
+    await _wait_for_flight(provider)
+    # the background fetch keeps waiting on the old gate, a new fetch passes the open one
+    held_gate = provider.gate
+    provider.gate = asyncio.Event()
+    provider.gate.set()
+    assert await asyncio.wait_for(provider.fetch("a"), 1) == "value"
+    assert provider.calls == 2
+    assert provider.priorities == [RequestPriority.LOW, RequestPriority.NORMAL]
+    assert not background.done()
+    held_gate.set()
+    assert await background == "value"
+
+
 async def test_each_caller_gets_its_own_result_object(provider: _FakeProvider) -> None:
     """Test that callers sharing one fetch do not share the result objects."""
     provider.gate.clear()

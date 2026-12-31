@@ -119,7 +119,8 @@ async def test_a_preset_press_plays_on_the_queue_of_the_player(scenario: Scenari
         await protocol._handle_preset(1)
 
     play_media.assert_awaited_once_with(
-        queue_id=protocol.player.player_id, media="library://track/1"
+        queue_id=scenario.mass.player_queues.queue_id_for(protocol.player.player_id),
+        media="library://track/1",
     )
 
 
