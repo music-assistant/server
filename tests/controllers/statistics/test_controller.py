@@ -2277,6 +2277,59 @@ async def test_service_track_hidden_before_library_add_excludes_library_plays(
     assert rows == []
 
 
+async def test_show_via_different_service_clears_pre_library_entry(
+    mass: MusicAssistant,
+) -> None:
+    """Restoring via service-B removes a service-A entry hidden before the library mapping existed."""
+    user = await mass.webserver.auth.create_user("hidden-cross-restore")
+
+    track_id = await mass.music.database.insert(
+        DB_TABLE_TRACKS,
+        {
+            "name": "Cross-restore Track",
+            "sort_name": "cross-restore track",
+            "duration": 180,
+            "metadata": "{}",
+            "search_name": "cross-restore track",
+            "search_sort_name": "cross-restore track",
+        },
+    )
+    # Play under service-B — the service used to restore, not to hide.
+    await _insert_provider_track_play(mass, user, "cross-item-b", "cross-svc-b")
+
+    with _as_user(user):
+        # Hide via service-A before any library mapping exists.
+        await mass.statistics.hide_track("cross-item-a", "cross-svc-a", "Cross-restore Track")
+
+    # Add both service mappings (simulates syncing the library later).
+    for inst, domain, item in (
+        ("cross-svc-a", "cross-svc-a", "cross-item-a"),
+        ("cross-svc-b", "cross-svc-b", "cross-item-b"),
+    ):
+        await mass.music.database.insert(
+            DB_TABLE_PROVIDER_MAPPINGS,
+            {
+                "media_type": MediaType.TRACK.value,
+                "item_id": track_id,
+                "provider_domain": domain,
+                "provider_instance": inst,
+                "provider_item_id": item,
+                "audio_format": serialize_to_json(AudioFormat().to_dict()),
+            },
+        )
+
+    with _as_user(user):
+        # service-B play is excluded while the service-A entry is hidden.
+        assert await mass.statistics.get_top_items(MediaType.TRACK, period="all_time") == []
+
+        # Restore via service-B — must resolve to the library item and purge the service-A entry.
+        await mass.statistics.show_track("cross-item-b", "cross-svc-b")
+
+        assert await mass.statistics.list_hidden_tracks() == []
+        top = await mass.statistics.get_top_items(MediaType.TRACK, period="all_time")
+        assert len(top) == 1
+
+
 async def test_hide_and_show_track_invalidate_seasonal_wrap_cache(
     mass: MusicAssistant,
 ) -> None:
