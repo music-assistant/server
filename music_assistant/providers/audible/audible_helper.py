@@ -797,6 +797,7 @@ class AudibleHelper:
 
             items_processed_this_page = 0
             for item in items:
+                await asyncio.sleep(0)
                 # Filter by content type if specified
                 if content_types and item.get("content_delivery_type") not in content_types:
                     continue
@@ -851,8 +852,9 @@ class AudibleHelper:
         This makes additional API calls and should only be used for full audiobook details,
         not during library sync.
         """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
+        chapters_data, position = await asyncio.gather(
+            self._fetch_chapters(asin=asin), self.get_last_position(asin=asin)
+        )
         if chapters_data:
             chapters: list[MediaItemChapter] = [
                 self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
@@ -868,8 +870,7 @@ class AudibleHelper:
                     "Error calculating duration from chapters for %s: %s", asin, exc
                 )
 
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
+        book.resume_position_ms = position
 
     async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
         """Fetch chapter data for an audiobook."""
@@ -1094,9 +1095,11 @@ class AudibleHelper:
 
         # Set metadata
         book.metadata.copyright = audiobook_data.get("copyright")
-        book.metadata.description = _html_to_txt(
-            str(audiobook_data.get("extended_product_description", ""))
-        )
+        for field in ("extended_product_description", "publisher_summary", "merchandising_summary"):
+            raw = audiobook_data.get(field)
+            if isinstance(raw, str) and (description := _html_to_txt(raw).strip()):
+                book.metadata.description = description
+                break
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
         # a book without a series has no series key, one without a volume number an empty sequence
         book.metadata.collections = UniqueList(

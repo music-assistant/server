@@ -766,6 +766,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
             , audiobooks.authors AS stored_authors
             , audiobooks.narrators AS stored_narrators
             , json_extract(audiobooks.metadata, '$.collections') AS stored_collections
+            , json_extract(audiobooks.metadata, '$.description') IS NOT NULL AS has_description
+            , audiobooks.duration > 0 AS has_duration
             , playlog.fully_played AS fully_played
             , playlog.seconds_played * 1000 AS resume_position_ms
             , playlog.timestamp AS resume_position_timestamp
@@ -809,6 +811,8 @@ class AudiobooksController(MediaControllerBase[Audiobook]):
                 MediaItemCollection.from_dict(collection)
                 for collection in json_loads(db_row["stored_collections"] or "[]")
             ),
+            has_description=bool(db_row["has_description"]),
+            has_duration=bool(db_row["has_duration"]),
             fully_played=parse_optional_bool(db_row["fully_played"]),
             resume_position_ms=int(resume_position_ms) if resume_position_ms is not None else None,
             resume_position_timestamp=from_utc_timestamp(resume_position_timestamp)

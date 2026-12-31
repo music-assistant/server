@@ -294,6 +294,8 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     resume_position_timestamp: datetime | None
     # compared without their order, which can differ per request to the provider
     collections: frozenset[MediaItemCollection] = frozenset()
+    has_description: bool = False
+    has_duration: bool = False
 
     def collections_changed(self, audiobook: Audiobook) -> bool:
         """
