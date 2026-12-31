@@ -12,6 +12,7 @@ from music_assistant.providers.sendspin_lights.base import SendspinLightBridge
 
 from .constants import (
     LOUDNESS_SMOOTHING,
+    PEAK_MIN_STRENGTH,
     SEND_RATE_HZ,
     SPECTRUM_BINS,
     SPECTRUM_F_MAX,
@@ -50,7 +51,6 @@ class WledBridge(SendspinLightBridge):
         gain_db: float,
         scaling_mode: ScalingMode,
         latency_ms: int,
-        peak_threshold: int,
     ) -> None:
         """
         Initialize the bridge.
@@ -61,7 +61,6 @@ class WledBridge(SendspinLightBridge):
         :param gain_db: Gain boost applied before converting to WLED's scale.
         :param scaling_mode: Perceptual curve to apply.
         :param latency_ms: Send-ahead offset compensating for the speaker's output latency.
-        :param peak_threshold: Minimum onset strength (0-255) reported as a WLED peak.
         """
         super().__init__(
             provider,
@@ -87,7 +86,6 @@ class WledBridge(SendspinLightBridge):
         self._latency_us = latency_ms * 1000
         self._gain_db = gain_db
         self._scaling_mode = scaling_mode
-        self._peak_threshold = peak_threshold
         self._pending_frames: deque[ExtractedFrame] = deque()
         self._latest_loudness: int | None = None
         self._latest_spectrum: list[int] | None = None
@@ -111,21 +109,17 @@ class WledBridge(SendspinLightBridge):
         await self.unregister_client()
         self._transport.close()
 
-    def update_settings(
-        self, latency_ms: int, gain_db: float, scaling_mode: ScalingMode, peak_threshold: int
-    ) -> None:
+    def update_settings(self, latency_ms: int, gain_db: float, scaling_mode: ScalingMode) -> None:
         """
         Apply changed playback settings without restarting the bridge.
 
         :param latency_ms: Send-ahead offset in milliseconds.
         :param gain_db: Gain boost in dB.
         :param scaling_mode: Perceptual curve to apply.
-        :param peak_threshold: Minimum onset strength (0-255) reported as a WLED peak.
         """
         self._latency_us = latency_ms * 1000
         self._gain_db = gain_db
         self._scaling_mode = scaling_mode
-        self._peak_threshold = peak_threshold
 
     def _on_stream_start(self) -> None:
         """Reset state and begin the send loop."""
@@ -218,7 +212,7 @@ class WledBridge(SendspinLightBridge):
             if frame.f_peak_freq is not None and frame.f_peak_amp is not None:
                 self._latest_f_peak_freq = frame.f_peak_freq
                 self._latest_f_peak_amp = frame.f_peak_amp
-            if frame.peak is not None and frame.peak >= self._peak_threshold:
+            if frame.peak is not None and frame.peak >= PEAK_MIN_STRENGTH:
                 self._peak_pending = True
 
 

@@ -7,11 +7,9 @@ from typing import TYPE_CHECKING, NamedTuple, cast
 from .constants import (
     CONF_GAIN_DB,
     CONF_LATENCY_MS,
-    CONF_PEAK_THRESHOLD,
     CONF_SCALING_MODE,
     DEFAULT_GAIN_DB,
     DEFAULT_LATENCY_MS,
-    DEFAULT_PEAK_THRESHOLD,
     DEFAULT_SCALING_MODE,
     ScalingMode,
 )
@@ -26,7 +24,6 @@ class WledSettings(NamedTuple):
     latency_ms: int
     gain_db: float
     scaling_mode: ScalingMode
-    peak_threshold: int
 
 
 def get_settings(config: ProviderConfig) -> WledSettings:
@@ -41,5 +38,4 @@ def get_settings(config: ProviderConfig) -> WledSettings:
         scaling_mode=ScalingMode(
             cast("str", config.get_value(CONF_SCALING_MODE, DEFAULT_SCALING_MODE))
         ),
-        peak_threshold=cast("int", config.get_value(CONF_PEAK_THRESHOLD, DEFAULT_PEAK_THRESHOLD)),
     )

@@ -17,7 +17,6 @@ class ScalingMode(StrEnum):
 CONF_LATENCY_MS: Final[str] = "latency_ms"
 CONF_GAIN_DB: Final[str] = "gain_db"
 CONF_SCALING_MODE: Final[str] = "scaling_mode"
-CONF_PEAK_THRESHOLD: Final[str] = "peak_threshold"
 
 DEFAULT_PORT: Final[int] = 11988
 DEFAULT_LATENCY_MS: Final[int] = 100
@@ -39,7 +38,7 @@ LOUDNESS_SMOOTHING: Final[float] = 0.7
 SPECTRUM_SMOOTHING: Final[float] = 0.4
 
 # Onset strength (0-255) below this is not reported as a WLED samplePeak hit.
-DEFAULT_PEAK_THRESHOLD: Final[int] = 100
+PEAK_MIN_STRENGTH: Final[int] = 64
 
 SEND_RATE_HZ: Final[int] = 40
 
