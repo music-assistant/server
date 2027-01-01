@@ -129,7 +129,7 @@ DEFAULTS: list[Any] = [
     pytest.param(MPDPlayer, {}, COMPRESSED, MP3, MP3, MP3, WAV, id="mpd"),
     pytest.param(MusicCastPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="musiccast"),
     pytest.param(RaumfeldPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="raumfeld"),
-    pytest.param(MediaAssistantPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="roku"),
+    pytest.param(MediaAssistantPlayer, {}, LOSSLESS, FLAC, FLAC, MP3, FLAC, id="roku"),
     pytest.param(WamPlayer, {}, UNCOMPRESSED, WAV, WAV, MP3, WAV, id="samsung_wam"),
     # a Sendspin client declares its own formats; without a connected client there are none
     pytest.param(SendspinPlayer, {"api": MagicMock()}, LOSSLESS, *[FLAC] * 4, id="sendspin"),
