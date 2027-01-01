@@ -1133,11 +1133,11 @@ class SendspinSqueezeliteBridge:
             {
                 "item_id": media.uri,
                 "title": media.title,
-                "album": media.album,
-                "artist": media.artist,
+                "album": media.album or "",
+                "artist": media.artist or "",
                 # the same conversion as for a stream of the protocol itself: an https cover is
                 # never fetched by a SqueezePlay, so it goes through this server's image proxy
-                "image_url": self.protocol.player_artwork_url(media.image_url),
+                "image_url": self.protocol.player_artwork_url(media.image_url) or "",
                 "duration": None if media.duration is None else round(media.duration),
             },
         )
