@@ -30,6 +30,7 @@ from music_assistant_models.player import DeviceInfo, PlayerMedia
 
 from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME, PlaybackMethod
 from music_assistant.helpers.util import lock
+from music_assistant.models.player import MEDIA_UPDATED_DEBOUNCE
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.models.player_provider import PlayerProvider
 
@@ -465,6 +466,14 @@ class AlexaPlayer(PlayerProtocol):
         self._attr_playback_state = PlaybackState.PLAYING
         self._attr_current_media = media
         self.update_state()
+        if "/flow/" in stream_url:
+            # a track that starts over or from a seek is no update of the media, so tell the
+            # skill what this stream plays once the queue is at it
+            self.mass.call_later(
+                MEDIA_UPDATED_DEBOUNCE,
+                self.on_player_media_updated,
+                task_id=f"alexa_media_updated_{self.protocol_id}",
+            )
 
     def on_player_media_updated(self) -> None:
         """
@@ -506,12 +515,12 @@ class AlexaPlayer(PlayerProtocol):
                 **self._track_timing(media),
             }
 
+            # store last pushed values
+            self._last_meta_checksum = meta_checksum
+
             await api_request(
                 self.provider, "/ma/push-url", method="POST", json_data=payload, timeout=10
             )
-
-            # store last pushed values
-            self._last_meta_checksum = meta_checksum
 
         self.mass.create_task(
             _upload_metadata(), task_name=f"alexa_upload_metadata_{self.protocol_id}"

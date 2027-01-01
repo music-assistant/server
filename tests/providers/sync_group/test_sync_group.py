@@ -3702,7 +3702,7 @@ class TestPowerlessLifecycle:
             patch.object(sgp, "update_state"),
             patch("music_assistant.providers.sync_group.player.PLAYBACK_START_TIMEOUT", 0.01),
         ):
-            await sgp.play_media(MagicMock(source_id="src", uri="x"))
+            await sgp.play_media(PlayerMedia(uri="x", source_id="src"))
 
         protocol.on_group_content_takeover.assert_awaited_once()
         protocol.on_group_content_takeover_finished.assert_awaited_once_with(3)

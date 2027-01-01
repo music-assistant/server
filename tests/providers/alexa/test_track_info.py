@@ -156,3 +156,28 @@ async def test_same_metadata_for_a_new_queue_item_is_uploaded_again(
     assert skill_api.await_count == 1
     await _upload(player, PlayerMedia(uri="y", title="Same", queue_item_id="item-3"))
     assert skill_api.await_count == 2
+
+
+@pytest.mark.parametrize("stream", ["flow", "single"])
+async def test_the_track_follows_the_start_of_a_continuous_stream(
+    alexa: tuple[AlexaPlayer, AsyncMock, MagicMock], stream: str
+) -> None:
+    """The skill gets the track of a continuous stream, also when it is the one before a seek."""
+    player, skill_api, _queue = alexa
+    track = PlayerMedia(uri="x", title="Track", queue_item_id="item-2", duration=225)
+    call_later = cast("MagicMock", player.mass.call_later)
+    for start in range(2):
+        url = f"http://ma/{stream}/{start}.mp3"
+        cast("MagicMock", player.mass.streams).resolve_stream_url.return_value = url
+        await player.play_media(PlayerMedia(uri="x", title="Told", queue_item_id="item-2"))
+        assert _last_payload(skill_api)["title"] == "Told"
+        timers = [
+            x for x in call_later.call_args_list if x.args[1] == player.on_player_media_updated
+        ]
+        if stream == "single":
+            assert timers == []
+            continue
+        assert len(timers) == start + 1
+        await _upload(player, track)
+        payload = _last_payload(skill_api)
+        assert (payload["title"], payload["streamUrl"]) == ("Track", url)

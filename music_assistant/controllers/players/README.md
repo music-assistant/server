@@ -1353,6 +1353,12 @@ example.
    busy during an announcement on the other player: let the error through, so the queue goes on.
    Make both calls inside `system_auth_context()` (see the webserver README), as the user of the
    protocol's own player may have no access to the other player.
+12. A protocol that plays a queue as one continuous stream gets an item that shows as "Music
+   Assistant", without artist, album, cover or length, in `play_media`: what a device is told at the
+   start of that stream stays on its display for every track. One that can change what its device
+   shows while it plays sends the track (`self.player.current_media`) once the stream plays and
+   from `on_player_media_updated`. That last one is not called for a track that starts over or from
+   a seek, as the media stays the same.
 
 **Important Notes:**
 - **Always validate MAC addresses** using `is_valid_mac_address()` before adding them
