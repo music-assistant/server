@@ -151,6 +151,15 @@ def test_earlier_start_has_to_be_worth_it() -> None:
     assert _fit(LOUD_TO_THE_END, head) == (13.5, 25)
 
 
+def test_tail_that_is_quiet_all_along_is_a_quiet_outro() -> None:
+    """The loudness of the track tells that its whole tail is quiet."""
+    start, _ = _fit(((25, QUIET, QUIET),), LOUD_START)
+    assert start < 25 - DURATION - 3
+    # an outro that is softer than what counts as the end of a track is not left out whole
+    _, end = _fit(((25, USUAL - 20, USUAL - 20),), LOUD_START)
+    assert end == pytest.approx(25 - MAX_SKIPPED_SECONDS)
+
+
 def test_most_of_a_long_quiet_outro_is_played() -> None:
     """A track that ends in a long soft passage loses no more of it than the limit."""
     tail: tuple[Part, ...] = ((5, MUSIC, MUSIC), (40, QUIET, QUIET))

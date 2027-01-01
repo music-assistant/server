@@ -854,13 +854,13 @@ A planned smart crossfade falls back to the fitted crossfade when a track has no
 
 The fitted crossfade (`FittedCrossFade`, placed by `fit_crossfade()`) needs no analysis row. It is a standard crossfade, with the `crossfade_duration` of the server at the end of the outgoing track, and only leaves that place where the music would fall away for too long:
 
-- The outgoing track has ended once it stays 17 dB under its usual level. That is where the standard crossfade finds silence in a track at the usual playback loudness, but it does not take a track that plays softer for silence
+- The outgoing track has ended once it stays 17 dB under its usual level. That is where the standard crossfade finds silence in a track at the usual playback loudness, but it does not take a track that plays softer for silence. Of what is heard of it, up to 25 dB under its usual level, at most the last 12 seconds are left out
 - It looks for a lull: the mix, at the level each track has at that moment of the crossfade, stays 12 dB or more under the usual level of the tracks. Up to 3 seconds of that in all is part of a normal crossfade, and nothing changes
 - With a longer lull it starts earlier in steps of half a second, until at most 1.5 seconds is left or another step no longer helps. It first gets up to 4 seconds longer, so that the outgoing track still plays to its end, and then ends earlier as well
-- A crossfade that ends before the outgoing track does leaves out at most the last 12 seconds of it, and never music at its usual level: at least half of the fade comes after the last moment the track is above 9 dB under that level. Nor does it end before the last sung word, where an analysis row of the outgoing track tells where that is
+- A crossfade that ends before the outgoing track does never fades out music at its usual level: at least half of the fade comes after the last moment the track is above 9 dB under that level. Nor does it end before the last sung word, where an analysis row of the outgoing track tells where that is
 - It takes no more than half of a short incoming track
 - The start of the incoming track is listened to as far as its audio is in the buffer already. What is not there yet counts as heard, so a source that only just keeps up with playback has its crossfades placed by the outgoing track alone
-- The usual level of a track is its loudness, measured before or so far. Without one it comes from the audio itself, and a quiet start can then not be told from a quiet track
+- The usual level of a track is its loudness, measured before or so far, so that a tail that is quiet all along is known to be an outro. Without one it comes from the audio itself, and a quiet start can then not be told from a quiet track
 
 Singing and beats of both tracks can overlap in it, as nothing but the analysis knows where those are.
 

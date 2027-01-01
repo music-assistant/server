@@ -8,6 +8,7 @@ from music_assistant.controllers.streams.smart_fades.fades import SmartFade
 from music_assistant.controllers.streams.smart_fades.levels import (
     DROP_DB,
     SILENCE_DB,
+    UNHEARD_DB,
     last_above,
     measure_levels,
     usual_level,
@@ -26,8 +27,6 @@ if TYPE_CHECKING:
 
     from music_assistant_models.media_items import AudioFormat
 
-# How far below its usual level a track is no longer heard under the next one
-UNHEARD_DB = 25.0
 # The most of a quiet outro that plays under the next track
 MAX_OVERLAP_SECONDS = 8.0
 # The shortest overlap that hands over without a click

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from music_assistant.controllers.streams.smart_fades.levels import (
     DROP_DB,
     SILENCE_DB,
+    UNHEARD_DB,
     last_above,
     measure_levels,
     usual_level,
@@ -29,7 +30,7 @@ KEPT_LULL_SECONDS = 1.5
 STEP_SECONDS = 0.5
 # How much longer a crossfade that starts earlier gets, before it ends earlier as well
 MAX_EXTRA_SECONDS = 4.0
-# The most of a quiet outro that is left out for that
+# The most of an outro that is left out, as far as it is heard
 MAX_SKIPPED_SECONDS = 12.0
 # How long after the crossfade a quiet start of the incoming track still adds to the lull
 ARRIVAL_SECONDS = 4.0
@@ -74,11 +75,18 @@ def fit_crossfade(
     import numpy as np  # noqa: PLC0415
 
     levels, hop_seconds = measure_levels(tail.pcm, tail.pcm_format)
-    usual = usual_level(levels, tail.loudness)
+    usual = usual_level(levels, None)
     if usual is None:
         return 0.0, 0.0
-    drop = last_above(levels, usual - DROP_DB) * hop_seconds
-    end = max(vocal_end, last_above(levels, max(SILENCE_DB, usual - ENDED_DB)) * hop_seconds)
+    if tail.loudness is not None:
+        # the whole tail can be a quiet outro
+        usual = max(usual, tail.loudness)
+    drop, ended, unheard = (
+        last_above(levels, max(SILENCE_DB, usual - below)) * hop_seconds
+        for below in (DROP_DB, ENDED_DB, UNHEARD_DB)
+    )
+    earliest_end = max(vocal_end, unheard - MAX_SKIPPED_SECONDS)
+    end = max(ended, earliest_end)
     outgoing = _weigh(levels, usual)
     incoming = np.empty(0)
     if head is not None:
@@ -88,7 +96,7 @@ def fit_crossfade(
         if usual is not None:
             incoming = _weigh(levels, usual)
     step_seconds = hop_seconds * _HOPS_PER_STEP
-    return _find_start(outgoing, incoming, step_seconds, drop, end, duration, longest, vocal_end)
+    return _find_start(outgoing, incoming, step_seconds, drop, earliest_end, end, duration, longest)
 
 
 def _weigh(levels: npt.NDArray[np.float64], usual: float) -> npt.NDArray[np.float64]:
@@ -106,10 +114,10 @@ def _find_start(
     incoming: npt.NDArray[np.float64],
     step_seconds: float,
     drop: float,
+    earliest_end: float,
     end: float,
     duration: float,
     longest: float,
-    vocal_end: float,
 ) -> tuple[float, float]:
     """
     Return the crossfade closest to the end of the outgoing track that leaves no lull.
@@ -118,14 +126,13 @@ def _find_start(
     :param incoming: Relative power of the incoming start, for every step.
     :param step_seconds: Seconds of a step.
     :param drop: Second of the tail after which the outgoing track stays below its usual level.
+    :param earliest_end: Second of the tail before which the crossfade does not end.
     :param end: Second of the tail at which the outgoing track ends.
     :param duration: Seconds a crossfade takes that does not start earlier.
     :param longest: The most seconds of the incoming track a crossfade can take.
-    :param vocal_end: Second of the tail before which the crossfade does not end.
     """
     start = max(0.0, end - min(duration, longest))
     longest = min(duration + MAX_EXTRA_SECONDS, longest)
-    earliest_end = max(vocal_end, end - MAX_SKIPPED_SECONDS)
     found = start, end
     lull = _measure_lull(outgoing, incoming, step_seconds, drop, *found)
     if lull <= MAX_LULL_SECONDS:

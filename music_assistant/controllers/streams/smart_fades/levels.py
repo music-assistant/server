@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 # How far below its usual level a track has dropped
 DROP_DB = 9.0
+# How far below its usual level a track is no longer heard under the next one
+UNHEARD_DB = 25.0
 # Anything below this level is silence, whatever the usual level of the track
 SILENCE_DB = -60.0
 
