@@ -284,19 +284,22 @@ async def test_library_sync_stamps_the_providers_time(
 
 
 @pytest.mark.parametrize(
-    ("seconds_played", "finished_at", "expected_plays"),
+    ("seconds_played", "already_finished", "finished_at", "expected_plays"),
     [
-        (30, NEW, [NEW.timestamp()]),
-        (30, None, []),
+        (30, False, NEW, [NEW.timestamp()]),
+        (30, False, None, []),
+        # its play was counted when it finished
+        (30, True, NEW, []),
         # as Emby lists a book nobody started
-        (0, NEW, []),
-        (None, NEW, []),
+        (0, False, NEW, []),
+        (None, False, NEW, []),
     ],
 )
 async def test_library_sync_counts_a_started_book_finished_elsewhere(
     music_mass: MusicAssistant,
     monkeypatch: pytest.MonkeyPatch,
     seconds_played: int | None,
+    already_finished: bool,
     finished_at: datetime | None,
     expected_plays: list[float],
 ) -> None:
@@ -307,7 +310,9 @@ async def test_library_sync_counts_a_started_book_finished_elsewhere(
     provider.books = [_book()]
     (db_id,) = await provider._sync_library_audiobooks()
     if seconds_played is not None:
-        await _add_progress(music_mass, str(db_id), "reader", seconds_played, OLD)
+        await _add_progress(
+            music_mass, str(db_id), "reader", seconds_played, OLD, fully_played=already_finished
+        )
     provider.books = [
         _book(fully_played=True, resume_position_ms=60_000, resume_position_timestamp=finished_at)
     ]
@@ -374,6 +379,7 @@ async def _add_progress(
     userid: str,
     seconds_played: int,
     timestamp: datetime = MID,
+    fully_played: bool = False,
 ) -> None:
     await music_mass.music.database.insert(
         DB_TABLE_MEDIA_PROGRESS,
@@ -384,7 +390,7 @@ async def _add_progress(
             "name": "Book",
             "userid": userid,
             "seconds_played": seconds_played,
-            "fully_played": False,
+            "fully_played": fully_played,
             "timestamp": int(timestamp.timestamp()),
         },
     )
