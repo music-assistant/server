@@ -17,11 +17,7 @@ from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.errors import SetupFailedError, UnsupportedSystemError
 
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.util import (
-    join_task,
-    system_meets_requirements,
-    verify_system_meets_requirements,
-)
+from music_assistant.helpers.util import join_task, system_meets_requirements
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS,
@@ -29,7 +25,7 @@ from music_assistant.models.audio_analysis_provider import (
     AudioAnalysisProvider,
 )
 
-from . import MIN_CPU_CORES, MIN_RAM_GB, RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
+from . import RECOMMENDED_CPU_CORES, RECOMMENDED_RAM_GB
 from .clap_prompts import (
     PRECOMPUTED_EMBEDDINGS_PATH,
     SCALAR_PROMPT_PAIRS,
@@ -297,12 +293,6 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         :raises SetupFailedError: When the model is not ready within the grace period,
             or loading it failed.
         """
-        await verify_system_meets_requirements(
-            feature_name="Sonic Analysis",
-            min_memory_gb=MIN_RAM_GB,
-            min_cpu_cores=MIN_CPU_CORES,
-            require_ml_inference=True,
-        )
         # Configure the inference runtime before loading the model (see the controller method).
         self.mass.streams.audio_analysis.ensure_inference_runtime_configured()
         # The ~690MB first load outlives an attempt that gives up: cancelling would not stop
