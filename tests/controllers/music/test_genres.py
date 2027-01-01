@@ -394,24 +394,26 @@ class TestGenreCRUD:
         assert default_genre_name in names
         assert scanned_name not in names
 
-    async def test_search_finds_mapped_non_default_genres_and_skips_unmapped(
+    async def test_library_search_finds_the_genres_with_media(
         self, mass: MusicAssistant, genre_ctrl: GenreController
     ) -> None:
-        """Both literal and tolerant library search find mapped non-default genres."""
-        mapped_name = "SearchableCustomTagXyz"
-        unmapped_name = "UnmappedCustomTagXyz"
-        mapped_ids = await genre_ctrl._find_genres_for_alias(mapped_name, None)
-        await genre_ctrl._find_genres_for_alias(unmapped_name, None)
-        track = await _add_test_track(mass, "SearchableCustom Track")
-        await genre_ctrl.add_media_mapping(mapped_ids[0], MediaType.TRACK, track.item_id)
+        """Library search, literal and with a typo, finds the default and tag genres with media."""
+        track = await _add_test_track(mass, "Searchwave Track")
+        default_genre = await genre_ctrl.add_item_to_library(_make_genre("Searchwave Default"))
+        await genre_ctrl.add_item_to_library(_make_genre("Searchwave Empty Default"))
+        [tag_id] = await genre_ctrl._find_genres_for_alias("Searchwave Tag", None)
+        await genre_ctrl._find_genres_for_alias("Searchwave Empty Tag", None)
+        [excluded_id] = await genre_ctrl._find_genres_for_alias("Searchwave Excluded", None)
+        for genre_id in (default_genre.item_id, tag_id, excluded_id):
+            await genre_ctrl.add_media_mapping(genre_id, MediaType.TRACK, track.item_id)
+        await mass.music.database.update(
+            DB_TABLE_GENRES, {"item_id": excluded_id}, {"is_excluded": 1}
+        )
 
-        literal_found = await genre_ctrl.search("SearchableCustomTag", "library")
-        assert [g.name for g in literal_found] == [mapped_name]
-        assert await genre_ctrl.search("UnmappedCustomTag", "library") == []
-
-        tolerant_found = await genre_ctrl.search_library_tolerant("SearchableCustomTegXyz")
-        assert [g.name for g in tolerant_found] == [mapped_name]
-        assert await genre_ctrl.search_library_tolerant("UnmappedCustomTegXyz") == []
+        literal = await genre_ctrl.search("Searchwave", "library")
+        assert {g.name for g in literal} == {"Searchwave Default", "Searchwave Tag"}
+        tolerant = await genre_ctrl.search_library_tolerant("Serchwave")
+        assert {g.name for g in tolerant} == {"Searchwave Default", "Searchwave Tag"}
 
     async def test_library_items_default_is_hide_empty_none(
         self, genre_ctrl: GenreController
