@@ -632,6 +632,8 @@ class PilotTones:
             for f, on, off in segments:
                 if f == freq:
                     out[max(on, 0) : min(off, self.n)] -= band[max(on, 0) : min(off, self.n)]
+            # as long as the recording, so it goes before the next band is taken
+            del band
         return out
 
     def _band(self, freq: float) -> tuple[int, npt.NDArray[np.int64], FloatArray]:
