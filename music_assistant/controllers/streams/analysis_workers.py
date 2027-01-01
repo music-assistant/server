@@ -25,6 +25,7 @@ from music_assistant.controllers.streams.analysis_link import (
     MessageType,
     message_fields,
 )
+from music_assistant.controllers.streams.analysis_pairing import PairRequests
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import AnalysisAudio
 
@@ -306,23 +307,27 @@ class AnalysisWorkerPool:
         :param mass: The MusicAssistant instance.
         """
         self.mass = mass
+        # the workers that ask to be paired: an approval calls add_worker()
+        self.pair_requests = PairRequests(mass, self)
         self._workers: dict[str, PairedWorker] = {}
         self._connections: list[WorkerConnection] = []
         self._unregister_route: Callable[[], None] | None = None
 
     def setup(self) -> None:
-        """Load the paired workers and open the route their links come in on."""
+        """Load the paired workers and open the routes their links and pair requests come in on."""
         self._workers = self._load_workers()
         # no sign-in on this route: a link proves in its handshake that it holds a worker's key
         self._unregister_route = self.mass.webserver.register_dynamic_route(
             LINK_PATH, self._handle_link, "GET"
         )
+        self.pair_requests.setup()
 
     def close(self) -> None:
-        """Close the route and every link."""
+        """Close the routes, every link and every pair request."""
         if self._unregister_route is not None:
             self._unregister_route()
             self._unregister_route = None
+        self.pair_requests.close()
         for connection in list(self._connections):
             connection.close()
 

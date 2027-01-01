@@ -98,8 +98,10 @@ controllers/streams/
   audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
   audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
   audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
-  analysis_link.py     - AnalysisLink: the encrypted link between the server and an analysis worker, with both of its ends
+  analysis_link.py     - AnalysisLink, PairRequest: the encrypted link between the server and an analysis worker and the request to be paired, each with both of its ends
   analysis_workers.py  - AnalysisWorkerPool, WorkerConnection: the paired analysis workers, their open links and the server end of the session of a track on one
+  analysis_pairing.py  - PairRequests: the pair requests of analysis workers that wait for an approval
+  analysis_worker_settings.py - the lines of the analysis workers in the settings of the streams controller: pair requests and paired workers
   announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
   live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants: buffer sizes, the pacing of streams to players (`PacingProfile`, head starts, `output_pacing_args`), timeouts and config keys
@@ -666,8 +668,10 @@ A provider can report what plays in a live source or on a radio station with `Au
 
 A provider that takes the analysis audio can run a session on an analysis worker: another machine that is paired with this server and opens links to it. The providers of a track share one link, so its audio is sent once. The server keeps the rest of the session: it decides what is analysed, makes the analysis audio, stores the result and records a failure. Loudness and AcoustID always run on the server.
 
-- `analysis_link.py` is the link, with both of its ends: `AnalysisLink.accept()` for the server and `AnalysisLink.connect()` for a worker.
+- `analysis_link.py` is the link, with both of its ends: `AnalysisLink.accept()` for the server and `AnalysisLink.connect()` for a worker. It also holds both ends of the request to be paired (`PairRequest`).
 - `analysis_workers.py` holds the paired workers and their open links (`AnalysisWorkerPool`, on the analysis controller as `worker_pool`) and the server end of the session of a track on a link (`WorkerConnection`).
+- `analysis_pairing.py` holds the pair requests that wait for an approval (`PairRequests`, on the pool as `pair_requests`).
+- `analysis_worker_settings.py` makes the lines of the workers in the settings of the streams controller.
 - `AudioAnalysisProvider` chooses between a worker and the server when a session starts, for every provider alike.
 
 **The link.** A worker opens a WebSocket to `LINK_PATH` on the web port of the server. The route asks for no sign-in: a worker has no user, and proves that it holds the key it was paired with. It sends its id in clear and starts a Noise handshake (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) with that key as the pre-shared key. An id that is not paired and a wrong key fail the handshake the same way, and the server closes the WebSocket (`CLOSE_NOT_PAIRED`). Nothing else is read before the handshake is done, and every message after it is encrypted. A Noise message holds at most 65,535 bytes and a second of analysis audio is up to 192,000, so a message is split over as many WebSocket frames as it needs and joined at the other end.
@@ -698,6 +702,27 @@ A send returns once the worker has room for the audio, so a slow worker slows do
 - Only a paired worker gets audio, and only after the handshake.
 
 **Paired workers.** A worker is stored as a record of its id, its name, its key and the time it was paired, in a list next to the config values of the streams controller (`core/streams/analysis_workers`). The key is encrypted like a `SECURE_STRING` value. `AnalysisWorkerPool.add_worker()` makes the record and its key, and `remove_worker()` also closes the links of the worker. Pairing an id again gives it a new key and closes the links it opened with the old one. Both save the list without the delay of a config change: a crash in that delay would lose a pairing, or bring back a worker that was removed.
+
+**Pairing.** A worker asks to be paired over a WebSocket to `PAIR_PATH`, a second route on the web port that asks for no sign-in either. It starts a Noise handshake without a key (`Noise_NN_25519_ChaChaPoly_SHA256`). Every message after it is encrypted, but the handshake does not tell an end who the other is: a machine between the two can run one handshake with the worker and one with the server. So both ends derive a code of six digits from their handshake and show it, the worker on its own page and the server in its settings, and the user approves a request only when the two are the same. A machine in the middle holds two handshakes, and so two codes.
+
+| Message | From | Holds |
+|---|---|---|
+| hello | worker | The protocol number (`LINK_PROTOCOL`), a new random id, the name of the worker and a commitment to its random value |
+| challenge | server | The random value of the server |
+| reveal | worker | The random value of the worker |
+| pairing | server | After an approval: the key of the worker and the id of the server |
+
+Six digits are few enough to aim for, so neither end may be able to choose them. The code is a hash of the handshake and of 32 random bytes of each end. The worker first sends a commitment, a hash of its bytes, and reveals them only once it has those of the server. The server checks the reveal against the commitment. So the server answers without knowing the value of the worker, and the worker is bound to its value before it sees that of the server. The commitment holds the handshake as well, which keeps a peer from passing it on in a handshake of its own. What is left to a peer in the middle is one chance in a million per request.
+
+**Pending requests.** A request lives in memory only, from the moment both ends hold the code until it is approved, rejected or gone. `MAX_PENDING_REQUESTS` wait at most, each for `PAIR_REQUEST_SECONDS`, after which it is closed (`CLOSE_PAIRING_EXPIRED`). A request beyond that is refused before its handshake, with a reason the worker can show (`CLOSE_TOO_MANY_PAIR_REQUESTS`); a request that waits is never pushed out by a new one. A request whose connection closes is gone at once, and a worker has nothing to say while it waits: a message of it ends the request.
+
+Whoever reaches the web port can ask, so a request is kept cheap and small. The exchange up to the code has the one deadline of a handshake. The id is 32 hex digits, made anew by the worker for every request, and an id that is paired or already waits is refused: a request never takes the place of a worker or of another request. The name is shown to the user, so its control characters are taken out and it is cut to 64 characters. The server takes `MAX_RECENT_REQUESTS` requests per `PAIR_REQUEST_SECONDS`, whether they complete or not. Each is a key exchange for an unknown peer, and a peer in the middle that can retry a million times finds a matching code.
+
+**Approval.** `PairRequests.approve()` pairs the worker with `add_worker()` and sends its key and the id of the server (`mass.server_id`) over the request, which is still open, and closes it. When the key cannot be sent, because the request is closed or the worker does not take it in time, the worker is unpaired again. A worker that drops off the network at that very moment can stay behind as a paired worker that never connects, which the user removes. `reject()` closes the request with a reason (`CLOSE_PAIRING_REJECTED`). At the worker, `PairRequest.open()` returns with the code to show and `outcome()` with the key and the server id, or raises with the reason of the server.
+
+A worker is paired only by an approval. A pair request gives a peer nothing but the code, the outcome and, after an approval, its key and the id of the server.
+
+**In the settings.** The settings of the streams controller show, with the other settings of the audio analysis, a line for every pending request (its name and code, with a button to approve and one to reject it) and for every paired worker (its name and state, with a button to remove it). The state is what its links tell: connected, analyzing, not connected, or that the worker needs an update because it runs a provider at another `analysis_version` than the server. The lines are labels and actions that are made per worker (`worker_config_entries()`) and never stored: the key of each ends in the id of its worker. An action answers with the settings as they are after it. The settings are read when the page opens, so a request that comes in later shows once the page is opened again. A label is read as Markdown, so the name of a worker is escaped in it.
 
 ### Loudness Measurement
 - Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM

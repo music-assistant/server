@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 DOMAIN = "echo_analysis"
 OTHER = "other_analysis"
 WORKER_ID = "worker-1"
+SERVER_ID = "server-1"
 # the analysis_version of the providers of the rig, as a worker that runs both says hello
 VERSIONS = {DOMAIN: 2, OTHER: 5}
 # the settings of each provider that change its result
@@ -387,6 +388,7 @@ async def rig() -> AsyncIterator[_Rig]:
     # ahead of the real clock, so that no deadline of a session passes by itself
     mass.loop.time.return_value = asyncio.get_running_loop().time() + 1000
     mass.config = config = _Config()
+    mass.server_id = SERVER_ID
     streams = MagicMock()
     streams.mass = mass
     controller = AudioAnalysisController(streams)
@@ -396,9 +398,10 @@ async def rig() -> AsyncIterator[_Rig]:
     controller.record_analysis_failure = AsyncMock()  # type: ignore[method-assign]
     mass.streams.audio_analysis = controller
     controller.worker_pool.setup()
-    path, handler, method = mass.webserver.register_dynamic_route.call_args.args
     app = web.Application()
-    app.router.add_route(method, path, handler)
+    for route in mass.webserver.register_dynamic_route.call_args_list:
+        path, handler, method = route.args
+        app.router.add_route(method, path, handler)
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
         rig = _Rig(controller, config, str(server.make_url("")), http_session)
         providers = {DOMAIN: rig.provider, OTHER: rig.other}
@@ -1053,23 +1056,31 @@ async def test_handshake_has_one_deadline_that_a_ping_does_not_move(rig: _Rig, s
 
 async def test_worker_gives_up_on_a_server_that_says_nothing() -> None:
     """A worker does not wait on a server that opens the WebSocket and never answers."""
+    started = asyncio.Event()
 
     async def _silent(request: web.Request) -> web.WebSocketResponse:
         websocket = web.WebSocketResponse()
         await websocket.prepare(request)
         async for _ in websocket:
-            pass
+            # the worker sent its id
+            started.set()
         return websocket
 
     app = web.Application()
     app.router.add_get(LINK_PATH, _silent)
+    deadlines = _Deadlines()
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
         url = str(server.make_url(""))
-        with (
-            patch.object(analysis_link, "_HANDSHAKE_TIMEOUT", 0),
-            pytest.raises(AnalysisLinkError, match="not completed in time"),
-        ):
-            await AnalysisLink.connect(http_session, url, WORKER_ID, bytes(32), VERSIONS)
+        with patch.object(analysis_link, "asyncio", deadlines):
+            opening = asyncio.ensure_future(
+                AnalysisLink.connect(http_session, url, WORKER_ID, bytes(32), VERSIONS)
+            )
+            await started.wait()
+            # the WebSocket is open, so what runs is the deadline of the handshake
+            assert len(deadlines.taken) == 2
+            deadlines.taken[1].reschedule(asyncio.get_running_loop().time())
+            with pytest.raises(AnalysisLinkError, match="not completed in time"):
+                await opening
 
 
 async def test_paired_workers_are_stored_with_their_key_encrypted(rig: _Rig) -> None:
@@ -1164,8 +1175,10 @@ async def test_link_that_opens_while_its_pairing_ends_is_not_used(rig: _Rig, cha
         assert rig.pool.take("track", DOMAIN, VERSIONS[DOMAIN]) is not None
 
 
-def _spoil() -> Iterator[tuple[str, Callable[[bytes], bytes]]]:
-    """Return the ways to make a handshake message into one that is none, each with its name."""
+def _spoil(
+    message_size: int = HANDSHAKE_MESSAGE_SIZE,
+) -> Iterator[tuple[str, Callable[[bytes], bytes]]]:
+    """Return the ways to make a message of that size into one that is none, each with its name."""
 
     def _replace(other: bytes, _: bytes) -> bytes:
         return other
@@ -1184,10 +1197,10 @@ def _spoil() -> Iterator[tuple[str, Callable[[bytes], bytes]]]:
     for size in (*range(130), 1000, 65000):
         yield f"{size} random bytes", partial(_replace, random.bytes(size))
         yield f"{size} zero bytes", partial(_replace, bytes(size))
-    for size in range(HANDSHAKE_MESSAGE_SIZE):
+    for size in range(message_size):
         yield f"cut to {size} bytes", partial(_cut, size)
     yield "a byte more", _extend
-    for index in range(HANDSHAKE_MESSAGE_SIZE):
+    for index in range(message_size):
         yield f"a changed bit in byte {index}", partial(_change_bit, index)
 
 

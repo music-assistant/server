@@ -25,7 +25,12 @@ from aiohttp import web
 from mashumaro import DataClassDictMixin
 from music_assistant_models.audio_processing import AudioQueueProcessing
 from music_assistant_models.auth import Scope
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption, ConfigValueType
+from music_assistant_models.config_entries import (
+    ConfigActionResult,
+    ConfigEntry,
+    ConfigValueOption,
+    ConfigValueType,
+)
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -76,6 +81,10 @@ from music_assistant.constants import (
     IcyMetadata,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
+from music_assistant.controllers.streams.analysis_worker_settings import (
+    handle_worker_config_action,
+    worker_config_entries,
+)
 from music_assistant.controllers.streams.announcements import (
     DEFAULT_RENDER_TIMEOUT,
     AnnouncementRenderer,
@@ -715,7 +724,16 @@ class StreamsController(CoreController):
                 options=[ConfigValueOption(speed) for speed in AnalysisSpeed],
                 category="audio_analysis",
             ),
+            *worker_config_entries(self._audio_analysis.worker_pool),
         )
+
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | ConfigActionResult | None:
+        """Run the action of a button, and show the analysis workers as they are after it."""
+        if await handle_worker_config_action(self._audio_analysis.worker_pool, action):
+            return await self.get_config_entries()
+        return await super().handle_config_action(action)
 
     async def setup(self, config: CoreConfig) -> None:
         """Async initialize of module."""
