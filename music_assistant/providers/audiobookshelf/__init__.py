@@ -1117,11 +1117,14 @@ for more details.
                 )
             return False
 
+        # passes the guard, as the user may undo marking it as played right away
+        marked_unplayed = position == 0 and not fully_played and not is_playing
+
         if media_type == MediaType.PODCAST_EPISODE:
             abs_podcast_id, abs_episode_id = prov_item_id.split(" ")
 
             # guard, see progress guard class docstrings for explanation
-            if not self.progress_guard.guard_ok_mass(
+            if not marked_unplayed and not self.progress_guard.guard_ok_mass(
                 item_id=abs_podcast_id, episode_id=abs_episode_id
             ):
                 return
@@ -1167,7 +1170,7 @@ for more details.
 
         if media_type == MediaType.AUDIOBOOK:
             # guard, see progress guard class docstrings for explanation
-            if not self.progress_guard.guard_ok_mass(item_id=prov_item_id):
+            if not marked_unplayed and not self.progress_guard.guard_ok_mass(item_id=prov_item_id):
                 return
             self.progress_guard.add_progress(item_id=prov_item_id)
 
