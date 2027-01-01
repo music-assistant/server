@@ -280,11 +280,19 @@ async def test_silent_start_is_not_waited_for() -> None:
     assert fade.timing_info.fadein_trimmed_duration == 1
 
 
-@pytest.mark.parametrize("mode", [CrossfadeMode.STANDARD_CROSSFADE, CrossfadeMode.SMART_CROSSFADE])
-async def test_skipped_silence_costs_the_player_no_audio(mode: CrossfadeMode) -> None:
+@pytest.mark.parametrize(
+    ("mode", "outro"),
+    [
+        # not soft enough to be taken for silence
+        (CrossfadeMode.STANDARD_CROSSFADE, USUAL - 15),
+        # soft enough for the next track to start half a second into the tail
+        (CrossfadeMode.SMART_CROSSFADE, USUAL - 20),
+    ],
+)
+async def test_skipped_silence_costs_the_player_no_audio(mode: CrossfadeMode, outro: float) -> None:
     """With one silent second of the next track in hand, the mix hands out a second as well."""
     silent = tone((1, SILENT, SILENT))
-    tail = tone((0.5, MUSIC, MUSIC), (2.5, USUAL - 15, USUAL - 15), (1.5, SILENT, SILENT))
+    tail = tone((0.5, MUSIC, MUSIC), (2.5, outro, outro), (1.5, SILENT, SILENT))
     incoming = track_details()
     incoming.buffer = filled_buffer(silent)
     fade = await build_fade(fades_mixer(), tail, incoming=incoming, mode=mode)
