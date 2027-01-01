@@ -64,6 +64,9 @@ class HomeAssistantPlayerProvider(PlayerProvider):
         self._entity_players: dict[str, HomeAssistantPlayer] = {}
         # the entities whose player is being set up, by discovery or by a state event
         self._entities_in_setup: set[str] = set()
+        # the state updates (with the removed attributes) that arrive for an entity in setup
+        # before its player is built, in order of arrival
+        self._updates_in_setup: dict[str, list[tuple[CompressedState, Collection[str]]]] = {}
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
@@ -131,6 +134,7 @@ class HomeAssistantPlayerProvider(PlayerProvider):
         :param entity_id: The entity id of the media player.
         """
         self._entity_players.pop(entity_id, None)
+        self._updates_in_setup.pop(entity_id, None)
         player_ids = cast("list[str]", self.config.get_value(CONF_PLAYERS))
         if entity_id in player_ids:
             player_ids.remove(entity_id)
@@ -206,6 +210,8 @@ class HomeAssistantPlayerProvider(PlayerProvider):
             extra_player_data=extra_player_data,
             entity_registry=entity_registry,
         )
+        for update, removed_attributes in self._updates_in_setup.pop(state["entity_id"], ()):
+            player.update_from_compressed_state(update, removed_attributes)
         self._entity_players[state["entity_id"]] = player
         await self.mass.players.register(player)
 
@@ -217,6 +223,9 @@ class HomeAssistantPlayerProvider(PlayerProvider):
             entity_id: str, state: CompressedState, removed_attributes: Collection[str] = ()
         ) -> None:
             """Handle updating MA player with updated info in a HA CompressedState."""
+            if (updates := self._updates_in_setup.get(entity_id)) is not None:
+                updates.append((state, removed_attributes))
+                return
             player = self._entity_players.get(entity_id)
             if player is None:
                 # discovery has not set it up (yet), or one of our subscribed entities was
@@ -254,6 +263,7 @@ class HomeAssistantPlayerProvider(PlayerProvider):
         if not todo:
             return
         self._entities_in_setup |= todo
+        self._updates_in_setup.update({entity_id: [] for entity_id in todo})
         try:
             # prefetch the device- and entity registry
             device_registry = await self.hass_prov.get_device_registry()
@@ -263,6 +273,12 @@ class HomeAssistantPlayerProvider(PlayerProvider):
                     await self._setup_player(state, entity_registry, device_registry)
         finally:
             self._entities_in_setup -= todo
+            # the entities without a usable state when the states were read, reported since
+            reported_since = [
+                entity_id for entity_id in todo if self._updates_in_setup.pop(entity_id, None)
+            ]
+        if reported_since:
+            self.mass.create_task(self._setup_players(reported_since))
 
     def _selected_players(self) -> set[str]:
         """Return the entity ids currently selected as players (stored config)."""
