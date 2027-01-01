@@ -34,6 +34,7 @@ from music_assistant.constants import (
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
     DB_TABLE_GENRES,
     DB_TABLE_LEGACY_PLAYLOG,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PLAYLISTS,
@@ -206,6 +207,9 @@ class MusicDatabaseSetupMixin:
             await self.database.delete_where_query(
                 table, f"{column} not in (SELECT item_id from {parent_table})"
             )
+        # a sync can grow the library far beyond what the query planner statistics describe
+        update_current_task_progress_text("Updating database statistics")
+        await self.database.optimize()
         update_current_task_progress_text("Database cleanup finished")
         self.logger.debug("Database cleanup done")
 
@@ -270,7 +274,7 @@ class MusicDatabaseSetupMixin:
         # create indexes and triggers if needed
         await self.__create_database_indexes()
         await self.__create_database_triggers()
-        if prev_version == 0:
+        if prev_version == 0 and not self.mass.music.use_genre_tags_as_is:
             # fresh install - populate default genres
             await self.genres.restore_default_genres()
         # compact db - skip the full rebuild unless a meaningful share is reclaimable
@@ -289,6 +293,11 @@ class MusicDatabaseSetupMixin:
                 self.logger.debug("Compacting database done")
         except sqlite3.Error as err:
             self.logger.warning("Database vacuum failed: %s", str(err))
+        # a crash or a killed shutdown leaves the query planner statistics missing or stale
+        try:
+            await self._database.optimize()
+        except sqlite3.Error as err:
+            self.logger.warning("Updating the database statistics failed: %s", str(err))
 
     async def _reset_database(self) -> None:
         """Reset the database."""
@@ -342,7 +351,23 @@ class MusicDatabaseSetupMixin:
                 [user_initiated] BOOLEAN NOT NULL DEFAULT 1,
                 [name] TEXT NOT NULL,
                 [image] json,
-                [artists] json
+                [artists] json,
+                [duration] INTEGER
+            );"""
+        )
+        await self.database.execute(
+            f"""CREATE TABLE IF NOT EXISTS {DB_TABLE_LISTENING_SESSIONS}(
+                [id] INTEGER PRIMARY KEY AUTOINCREMENT,
+                [item_id] TEXT NOT NULL,
+                [provider] TEXT NOT NULL,
+                [media_type] TEXT NOT NULL,
+                [userid] TEXT NOT NULL,
+                [queue_id] TEXT NOT NULL,
+                [timestamp] REAL NOT NULL,
+                [seconds] INTEGER NOT NULL,
+                [name] TEXT NOT NULL,
+                [image] json,
+                UNIQUE(userid, queue_id, timestamp)
             );"""
         )
         await self.database.execute(
@@ -774,7 +799,11 @@ class MusicDatabaseSetupMixin:
         )
         await self.database.execute(
             f"CREATE INDEX IF NOT EXISTS {DB_TABLE_PLAY_HISTORY}_user_timestamp_cov_idx "
-            f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id);"
+            f"on {DB_TABLE_PLAY_HISTORY}(userid,timestamp,media_type,provider,item_id,duration);"
+        )
+        await self.database.execute(
+            f"CREATE INDEX IF NOT EXISTS {DB_TABLE_LISTENING_SESSIONS}_user_timestamp_idx "
+            f"on {DB_TABLE_LISTENING_SESSIONS}(userid,timestamp,media_type);"
         )
         await self.database.commit()
 

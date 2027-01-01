@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from music_assistant_models.enums import PlaybackState
 
 from music_assistant.providers.sendspin.sources import SendspinSources
+from tests.common import UnlinkedQueueIds
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -243,7 +244,7 @@ class _FakePlayers:
             await self.release_stop.wait()
 
 
-class _FakePlayerQueues:
+class _FakePlayerQueues(UnlinkedQueueIds):
     """Queue controller stand-in recording play_media calls."""
 
     def __init__(self) -> None:

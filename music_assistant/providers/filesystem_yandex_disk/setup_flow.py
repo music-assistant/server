@@ -59,7 +59,7 @@ async def run_setup(session: SetupSession) -> None:
             replace(entry, value=setup_data.get(entry.key, entry.value))
             for entry in _setup_entries(bool(stored_secret))
         ]
-        setup_data.update(await session.form(entries, step_id="user", errors=errors))
+        setup_data.update(await session.form(entries, step_id="oauth_client", errors=errors))
         client_id = str(setup_data.get(CONF_CLIENT_ID) or "")
         client_secret = str(setup_data.get(CONF_CLIENT_SECRET) or "") or stored_secret
         setup_data[CONF_CLIENT_SECRET] = client_secret
@@ -79,6 +79,7 @@ def _setup_entries(has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
     return (
         replace(
             CONF_ENTRY_CONTENT_TYPE,
+            translation_key="setup_content_type",
             options=[ConfigValueOption(value) for value in SUPPORTED_CONTENT_TYPES],
             validate=lambda value: value in SUPPORTED_CONTENT_TYPES,
         ),
@@ -87,6 +88,7 @@ def _setup_entries(has_stored_secret: bool) -> tuple[ConfigEntry, ...]:
             key=CONF_CLIENT_SECRET,
             type=ConfigEntryType.SECURE_STRING,
             required=not has_stored_secret,
+            translation_key="client_secret_saved" if has_stored_secret else None,
         ),
         ConfigEntry(
             key=CONF_FOLDER_ID, type=ConfigEntryType.STRING, required=False, default_value="root"

@@ -26,6 +26,7 @@ from music_assistant.constants import (
     CONF_SSL_FINGERPRINT,
     CONF_USE_SSL,
     CONF_VERIFY_SSL,
+    IcyMetadata,
     PlaybackQuality,
 )
 from music_assistant.models.player import DeviceInfo, PlayerMedia
@@ -114,6 +115,11 @@ class FullyKioskPlayer(PlayerProtocol):
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
         return PlaybackQuality.COMPRESSED
+
+    @property
+    def default_icy_metadata(self) -> IcyMetadata | None:
+        """Return None: it plays a stream in the background and shows nothing about it."""
+        return None
 
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the given player (if any)."""

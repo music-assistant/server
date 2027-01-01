@@ -15,6 +15,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.constants import ATTR_ANNOUNCEMENT_IN_PROGRESS
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "player_1"
 ITEM_ID = "item-1"
@@ -26,7 +27,7 @@ def _playing_controller(media_type: MediaType) -> PlayerQueuesController:
 
     :param media_type: Media type of the item that plays.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     queue = PlayerQueue(
         queue_id=QUEUE_ID, active=True, display_name="Player 1", available=True, items=1
     )

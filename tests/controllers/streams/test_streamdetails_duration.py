@@ -74,6 +74,7 @@ def _audio(stream_duration: float | None) -> StreamsAudio:
     mass.webserver.auth.get_user = AsyncMock(return_value=None)
     set_music_source_access(mass, {INSTANCE: None})
     mass.streams.get_config_value.return_value = -17
+    mass.streams.audio.queue_channel_count.return_value = 2
     return StreamsAudio(mass)
 
 

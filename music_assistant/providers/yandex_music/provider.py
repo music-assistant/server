@@ -10,7 +10,7 @@ import random
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from io import BytesIO
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import unquote
 
 import aiohttp
@@ -1090,6 +1090,7 @@ class YandexMusicProvider(MusicProvider):
                 name="My Wave",
                 translation_key=MY_WAVE_PLAYLIST_ID,
                 icon="mdi-waveform",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="feed",
@@ -1097,6 +1098,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Made for You",
                 translation_key="feed",
                 icon="mdi-account-music",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="chart",
@@ -1104,6 +1106,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Chart",
                 translation_key="chart",
                 icon="mdi-chart-line",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="new_releases",
@@ -1111,6 +1114,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Releases",
                 translation_key="new_releases",
                 icon="mdi-new-box",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="new_playlists",
@@ -1118,6 +1122,7 @@ class YandexMusicProvider(MusicProvider):
                 name="New Playlists",
                 translation_key="new_playlists",
                 icon="mdi-playlist-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="top_picks",
@@ -1125,6 +1130,7 @@ class YandexMusicProvider(MusicProvider):
                 name="Top Picks",
                 translation_key="top_picks",
                 icon="mdi-star",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="mood_mix",
@@ -1133,6 +1139,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="mood_mix",
                 subtitle=await self._rotating_row_tag_subtitle("mood"),
                 icon="mdi-emoticon-outline",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="activity_mix",
@@ -1141,6 +1148,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="activity_mix",
                 subtitle=await self._rotating_row_tag_subtitle("activity"),
                 icon="mdi-run",
+                enabled_by_default=False,
             ),
             RecommendationFolder(
                 item_id="seasonal_mix",
@@ -1149,6 +1157,7 @@ class YandexMusicProvider(MusicProvider):
                 translation_key="seasonal_mix",
                 translation_params=[seasonal_name],
                 icon="mdi-weather-sunny",
+                enabled_by_default=False,
             ),
         ]
 
@@ -2761,28 +2770,21 @@ class YandexMusicProvider(MusicProvider):
         """
         Browse personalized wave stations from rotor/stations/dashboard.
 
-        Names are resolved from the non-personalized station list so that
-        stations show their actual genre/mood name (e.g. "Рок") rather than
-        the generic "Моя волна" label that the dashboard API returns.
+        The dashboard title is the station's own name and is kept as-is; the
+        account's rotating suggestions must stay distinguishable even when
+        several of them share a rotor tag.
 
         :param path: Full browse path (used to build sub-paths).
         :return: List of playable BrowseFolder items, one per station.
         """
         stations = await self._get_dashboard_stations_cached()
 
-        # Build a name map from the non-personalized list for proper localized names.
-        locale = (self.mass.metadata.locale or "en_US").lower()
-        language = "ru" if locale.startswith("ru") else "en"
-        all_stations = await self.client.get_wave_stations(language)
-        station_name_map: dict[str, str] = {sid: name for sid, _, name, _ in all_stations}
-
         base = path.rstrip("/") + "/"
         folders: list[BrowseFolder] = []
-        for station_id, fallback_name, image_url in stations:
+        for station_id, station_name, image_url in stations:
             # Use full station_id (e.g. "genre:rock") in path to avoid collisions
             # when two stations share the same tag but differ by category.
             # The routing fallback (if ":" in tag) handles this correctly.
-            name = station_name_map.get(station_id, fallback_name)
             station_image: MediaItemImage | None = None
             if image_url:
                 station_image = MediaItemImage(
@@ -2796,7 +2798,7 @@ class YandexMusicProvider(MusicProvider):
                     item_id=station_id,
                     provider=self.instance_id,
                     path=f"{base}{station_id}",
-                    name=name,
+                    name=station_name,
                     is_playable=True,
                     image=station_image,
                 )
@@ -3065,6 +3067,24 @@ class YandexMusicProvider(MusicProvider):
         return await self._browse_wave_categories(
             path, path_parts, mixes_data or [], MY_WAVES_SET_FOLDER_ID
         )
+
+    async def _browse_chart(self) -> list[Track]:
+        """
+        Return the Chart tracks for the Music Catalog.
+
+        :return: Up to 20 chart tracks.
+        """
+        folder = await self._get_chart_recommendations()
+        return cast("list[Track]", list(folder.items)) if folder else []
+
+    async def _browse_new_releases(self) -> list[Album]:
+        """
+        Return the New Releases albums for the Music Catalog.
+
+        :return: Up to 20 album releases.
+        """
+        folder = await self._get_new_releases_recommendations()
+        return cast("list[Album]", list(folder.items)) if folder else []
 
     @use_cache(600, allow_expired_cache=True)
     async def _get_tag_playlists_as_browse(

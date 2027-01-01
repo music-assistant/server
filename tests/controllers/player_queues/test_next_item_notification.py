@@ -11,8 +11,8 @@ from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from tests.common import bare_queue_controller
 
 TRACKS = ["t0", "t1", "t2", "t3", "t4"]
 
@@ -48,7 +48,7 @@ def _controller(
     :param state: The queue's playback state.
     :param enqueued_offset: Offset from current_index of the track the player already holds.
     """
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.signal_update = Mock()  # type: ignore[method-assign]

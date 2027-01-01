@@ -13,9 +13,10 @@ from urllib.parse import quote, unquote
 import audible
 from music_assistant_models.enums import MediaType, ProviderFeature
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError
-from music_assistant_models.media_items import BrowseFolder, ItemMapping
+from music_assistant_models.media_items import Audiobook, BrowseFolder, ItemMapping
 
 from music_assistant.constants import CONF_ENTRY_UNOFFICIAL_PROVIDER
+from music_assistant.controllers.music.media.base import AudiobookSyncDetails
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
         ProviderConfig,
     )
     from music_assistant_models.media_items import (
-        Audiobook,
         MediaItemType,
         Podcast,
         PodcastEpisode,
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
 
+    from music_assistant.controllers.music.media.base import LibraryItemSyncDetails
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
@@ -204,7 +205,19 @@ class Audibleprovider(MusicProvider):
 
         media_item is the full media item details of the played/playing track.
         """
-        await self.helper.set_last_position(prov_item_id, position, media_type)
+        lookup_acr = True
+        if media_type == MediaType.AUDIOBOOK:
+            library_instances = {
+                mapping.provider_instance
+                for mapping in media_item.provider_mappings
+                if mapping.provider_domain == self.domain
+                and mapping.item_id == prov_item_id
+                and mapping.in_library
+            }
+            lookup_acr = not library_instances or self.instance_id in library_instances
+        await self.helper.set_last_position(
+            prov_item_id, position, media_type, lookup_acr=lookup_acr
+        )
 
     async def get_resume_position(
         self, item_id: str, media_type: MediaType
@@ -293,6 +306,21 @@ class Audibleprovider(MusicProvider):
         except Exception as e:
             self.logger.error("Failed to authenticate with Audible: %s", e)
             raise LoginFailed(f"Failed to authenticate with Audible: {e}") from e
+
+    def _library_item_needs_update(
+        self, library_item: MediaItemType | LibraryItemSyncDetails, prov_item: MediaItemType
+    ) -> bool:
+        """Return True if the item changed or can fill in details the library item lacks."""
+        if (
+            isinstance(library_item, AudiobookSyncDetails)
+            and isinstance(prov_item, Audiobook)
+            and (
+                (prov_item.duration and not library_item.has_duration)
+                or (prov_item.metadata.description and not library_item.has_description)
+            )
+        ):
+            return True
+        return super()._library_item_needs_update(library_item, prov_item)
 
     def _browse_root(self, base_path: str) -> list[BrowseFolder]:
         """Return root browse folders."""

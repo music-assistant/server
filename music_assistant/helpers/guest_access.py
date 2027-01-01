@@ -96,14 +96,27 @@ def build_join_url(mass: MusicAssistant, code: str) -> str:
     :param code: The join code to embed in the URL.
     :return: The guest join URL.
     """
+    return build_web_app_url(mass, f"join={code}")
+
+
+def build_web_app_url(mass: MusicAssistant, query: str) -> str:
+    """
+    Build a URL that opens the web app of this server on another device, such as a phone.
+
+    Prefers the configured external URL, then remote access (via WebRTC), which both work
+    from anywhere. Otherwise, returns a local URL that only works on the same network.
+
+    :param mass: MusicAssistant instance.
+    :param query: The (URL-encoded) query to add to the URL.
+    """
     if external_url := mass.webserver.external_url:
-        return f"{external_url}/?join={code}"
+        return f"{external_url}/?{query}"
     remote_access = mass.webserver.remote_access
     if remote_access.is_enabled and remote_access.remote_id:
-        return f"https://app.music-assistant.io/?remote_id={remote_access.remote_id}&join={code}"
+        return f"https://app.music-assistant.io/?remote_id={remote_access.remote_id}&{query}"
     base_url = mass.webserver.base_url
     assert base_url  # for type-checker only
-    return f"{base_url}/?join={code}"
+    return f"{base_url}/?{query}"
 
 
 def credential_owner(user: User) -> str:

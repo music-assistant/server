@@ -20,6 +20,7 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
@@ -77,7 +78,7 @@ def _mass(*, similar_tracks: bool, smart_fades: bool) -> Mock:
     mass.get_providers_supporting_feature.side_effect = lambda feature: (
         [provider] if feature in provider.supported_features else []
     )
-    mass.streams.smart_fades_available = smart_fades
+    mass.streams.smart_fades_use_analysis = smart_fades
     return mass
 
 
@@ -254,8 +255,8 @@ def test_queue_config_entries_offer_global_option() -> None:
     assert CONF_PAUSE_TIMEOUT not in by_key
 
 
-def test_queue_config_smart_crossfade_unavailable() -> None:
-    """Without smart fades the smart option is disabled and standard is the global default."""
+def test_queue_config_smart_crossfade_without_analysis() -> None:
+    """Without analysis standard is the global default and smart crossfade can be chosen."""
     mass = _mass(similar_tracks=True, smart_fades=False)
     core = _by_key(core_config_entries(mass))
     assert core[CONF_CROSSFADE_MODE].default_value == CrossfadeMode.STANDARD_CROSSFADE.value
@@ -263,11 +264,11 @@ def test_queue_config_smart_crossfade_unavailable() -> None:
     smart = next(
         opt for opt in queue_crossfade.options if opt.value == CrossfadeMode.SMART_CROSSFADE.value
     )
-    assert smart.disabled is True
+    assert smart.disabled is False
 
 
-def test_queue_config_smart_crossfade_available() -> None:
-    """With smart fades available, smart crossfade is the global default and stays enabled."""
+def test_queue_config_smart_crossfade_with_analysis() -> None:
+    """With analysis smart crossfade is the global default."""
     mass = _mass(similar_tracks=True, smart_fades=True)
     core = _by_key(core_config_entries(mass))
     assert core[CONF_CROSSFADE_MODE].default_value == CrossfadeMode.SMART_CROSSFADE.value
@@ -276,6 +277,39 @@ def test_queue_config_smart_crossfade_available() -> None:
         opt for opt in queue_crossfade.options if opt.value == CrossfadeMode.SMART_CROSSFADE.value
     )
     assert smart.disabled is False
+
+
+@pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
+def test_smart_crossfade_style_is_offered_where_the_analysis_is_used(per_queue: bool) -> None:
+    """Without analysis smart crossfade has one style only, so there is nothing to choose."""
+    build = queue_config_entries if per_queue else core_config_entries
+    assert CONF_SMART_CROSSFADE_STYLE not in _by_key(
+        build(_mass(similar_tracks=True, smart_fades=False))
+    )
+    entries = build(_mass(similar_tracks=True, smart_fades=True))
+    keys = [entry.key for entry in entries]
+    assert keys.index(CONF_SMART_CROSSFADE_STYLE) == keys.index(CONF_CROSSFADE_MODE) + 1
+
+    style = _by_key(entries)[CONF_SMART_CROSSFADE_STYLE]
+    options = [option.value for option in style.options]
+    if per_queue:
+        assert options == ["automatic", "radio", CONF_VALUE_GLOBAL]
+        assert style.default_value == CONF_VALUE_GLOBAL
+    else:
+        assert options == ["automatic", "radio"]
+        assert style.default_value == "automatic"
+    assert style.category == CATEGORY_CROSSFADE
+    # a new style is picked up at the next track, so the music plays on
+    assert style.requires_reload is False
+
+    mode = _by_key(entries)[CONF_CROSSFADE_MODE]
+    for value, can_be_set in (
+        (CrossfadeMode.SMART_CROSSFADE.value, True),
+        (CrossfadeMode.STANDARD_CROSSFADE.value, False),
+        *([(CONF_VALUE_GLOBAL, True)] if per_queue else []),
+    ):
+        mode.value = value
+        assert style.dependency_met(entries) is can_be_set
 
 
 @pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
@@ -325,7 +359,7 @@ async def test_similar_autoplay_provider_availability(
     """Both schemas detect available, eligible providers separately for each similarity feature."""
     mass = mass_minimal
     mass.music = MusicController(mass)
-    mass.streams = Mock(smart_fades_available=False)
+    mass.streams = Mock(smart_fades_use_analysis=False)
     mass._providers = {
         "search": Mock(
             type=ProviderType.MUSIC,
@@ -372,7 +406,7 @@ async def test_similar_autoplay_uses_server_provider_capabilities(
     """Similarity availability reflects server capabilities regardless of music source visibility."""
     mass = mass_minimal
     mass.music = MusicController(mass)
-    mass.streams = Mock(smart_fades_available=False)
+    mass.streams = Mock(smart_fades_use_analysis=False)
     mass._providers = {
         "similar": Mock(
             type=ProviderType.MUSIC,

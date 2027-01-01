@@ -37,6 +37,7 @@ from music_assistant.controllers.config.player_split import (
 from music_assistant.controllers.webserver.websocket_client import WebsocketClientHandler
 from tests.scenarios.harness import (
     DEFAULT_FEATURES,
+    TEST_TRACK_URI,
     Event,
     FakeProtocol,
     Scenario,
@@ -85,6 +86,10 @@ async def test_unlinked_protocol_gets_a_player_of_its_own(scenario: Scenario) ->
         match.player_id, **{CONF_PREFERRED_OUTPUT_PROTOCOL: "ap_studio"}
     )
     scenario.clear_events()
+    queues_added_on_the_bus: list[str | None] = []
+    scenario.mass.subscribe(
+        lambda event: queues_added_on_the_bus.append(event.object_id), EventType.QUEUE_ADDED
+    )
 
     new_id = await scenario.mass.players.unlink_protocol("ap_studio")
     await scenario.settle()
@@ -120,11 +125,30 @@ async def test_unlinked_protocol_gets_a_player_of_its_own(scenario: Scenario) ->
         Event(EventType.PLAYER_ADDED, new_id),
         Event(EventType.QUEUE_ADDED, new_id),
     ]
+    # inside the server the queue goes by its own id
+    assert queues_added_on_the_bus == [scenario.mass.player_queues.queue_id_for(new_id)]
     # the choice that named the protocol falls back to its default
     assert (
         scenario.mass.config.get_player_value(match.player_id, CONF_PREFERRED_OUTPUT_PROTOCOL)
         is None
     )
+
+
+async def test_unlinked_protocol_leaves_the_queue_with_its_player(scenario: Scenario) -> None:
+    """The player keeps its queue with what is in it; the new player gets an empty queue."""
+    match = await _wrong_match(scenario)
+    await scenario.play(match.player_id)
+    queues = scenario.mass.player_queues
+    queue_id = queues.queue_id_for(match.player_id)
+
+    new_id = await _unlink(scenario, "ap_studio")
+
+    assert queues.queue_id_for(match.player_id) == queue_id
+    assert [item.uri for item in queues.items(queue_id)] == [TEST_TRACK_URI]
+    new_queue_id = queues.queue_id_for(new_id)
+    assert new_queue_id != queue_id
+    assert scenario.queue(new_queue_id) is not None
+    assert queues.items(new_queue_id) == []
 
 
 async def test_unlinked_protocol_stays_on_its_player(scenario: Scenario) -> None:

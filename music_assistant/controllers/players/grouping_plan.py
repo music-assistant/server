@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING, Protocol
@@ -114,6 +115,7 @@ class PlayerView:
     A player, as far as grouping depends on it.
 
     :param player_id: Id of the player.
+    :param own_queue_id: Id of its own queue.
     :param name: Its name.
     :param type: Its type.
     :param iterated: Whether ``iter_players(return_unavailable=False)`` yields it.
@@ -137,6 +139,7 @@ class PlayerView:
     """
 
     player_id: str
+    own_queue_id: str
     name: str
     type: PlayerType
     iterated: bool = True
@@ -281,6 +284,7 @@ class GroupChange:
     :param add: Players to add, in the order asked; None when not given.
     :param remove: Players to remove; None when not given.
     :param new_content: The caller publishes new content once the members joined.
+    :param on_request: The change was asked for in the member list of the group.
     """
 
     kind: ChangeKind
@@ -288,6 +292,7 @@ class GroupChange:
     add: tuple[str, ...] | None = None
     remove: tuple[str, ...] | None = None
     new_content: bool = False
+    on_request: bool = False
 
 
 class MemberStage(IntEnum):
@@ -332,7 +337,7 @@ class Join:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Regroup:
     """
-    The regroup of a leader at a fresh start, off a protocol none of its members needs anymore.
+    The regroup of a leader at a fresh start, off a protocol its group would not form on now.
 
     :param leader_id: The leader.
     :param protocol_id: The protocol its group leaves.
@@ -375,12 +380,15 @@ class ProtocolLeg:
     :param remove: Protocol ids that leave it.
     :param stranded: Members of the leader's own protocol that move along, to release from it
         once the leader renders on the protocol.
+    :param left: The audio protocol an idle leader leaves, to release its members from once the
+        leader's output moved.
     """
 
     protocol_id: str
     add: tuple[str, ...]
     remove: tuple[str, ...]
     stranded: tuple[str, ...] = ()
+    left: OldProtocol | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -405,7 +413,7 @@ class Handover:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OldProtocol:
     """
-    The protocol a leader rendered on before its output was handed over.
+    The protocol a leader's output was on before it moved to another one.
 
     :param protocol_id: The protocol.
     :param members: Its members other than the leader, as (protocol id, player id).
@@ -760,7 +768,10 @@ class GroupRules:
 
         Members of another domain are left out. A join that switches protocols moves every
         member along, silencing those without it: it is refused while the leader renders.
-        Members that ride the leader's own stream are stranded by the switch, so they join the
+        On an idle leader the members of the old protocol join the protocol in the same call
+        and are released from the old one afterwards.
+        A switch off the leader's own protocol moves its native members that can play on the
+        protocol along (all of them, when they ride the leader's own stream): they join the
         protocol group in the same call and are released from the own protocol afterwards.
 
         :param leader: The leader.
@@ -779,12 +790,14 @@ class GroupRules:
             return None
         if add and (refusal := self._stranding_refusal(leader, protocol, add)):
             return refusal
-        stranded = self._migrate_stranded(leader, protocol, add) if add else []
+        stranded = self._migrate_stranded(leader, protocol, add, lists.native_remove) if add else []
+        left = self._migrate_old_protocol(leader, protocol, add, lists) if add else None
         return ProtocolLeg(
             protocol_id=protocol.protocol_id,
             add=tuple(add),
             remove=tuple(remove),
             stranded=tuple(stranded),
+            left=left,
         )
 
     def member_output(self, protocol_id: str) -> str | None:
@@ -984,14 +997,20 @@ class GroupRules:
         supports_native = (
             parent_own is not None and PlayerFeature.SET_MEMBERS in parent_own.features
         )
-        ordered = list(player_ids)
-        if self._live_native_session(parent):
-            ordered.sort(
-                key=lambda player_id: bool(
-                    (child := self.snapshot.player(player_id))
-                    and self._groups_natively(child, parent, supports_native)
-                )
-            )
+        # a leader keeps the output it played on by itself until it is stopped: it still forms
+        if (protocol is None or self.holds_idle_output(parent)) and (
+            forming := self._translate_forming(parent, player_ids, supports_native)
+        ):
+            return forming
+        # members that can not group natively go first: the protocol they need decides how
+        # the others join, whatever the order they were asked in
+        ordered = sorted(
+            player_ids,
+            key=lambda player_id: bool(
+                (child := self.snapshot.player(player_id))
+                and self._groups_natively(child, parent, supports_native)
+            ),
+        )
         for child_id in ordered:
             if (child := self.snapshot.player(child_id)) is None:
                 continue
@@ -1006,11 +1025,95 @@ class GroupRules:
             and protocol
             and parent_own is not None
             and protocol.protocol_id != parent_own.protocol_id
-            and parent_own.needs_own_stream
         ):
-            protocol_members.extend(self._move_to_domain(parent, domain, native_members))
-            native_members.clear()
+            moving = self._leaving_native(parent_own, protocol, native_members)
+            protocol_members.extend(self._move_to_domain(parent, domain, moving))
+            native_members = [member for member in native_members if member not in moving]
         return protocol_members, native_members, protocol, domain
+
+    def _translate_forming(
+        self, parent: PlayerView, player_ids: Sequence[str], supports_native: bool
+    ) -> tuple[list[str], list[str], ProtocolView, str] | None:
+        """
+        Translate the members of a group that forms onto the one protocol that carries them all.
+
+        The protocol is chosen for all members together, so their order does not matter: of the
+        leader's outputs that every member needing an audio protocol can play on, the one that
+        leaves the fewest other members out, then the one the leader prefers, else the one most
+        of those members prefer, else the first one.
+
+        :param parent: The leader.
+        :param player_ids: The members that join.
+        :param supports_native: Whether the leader groups natively.
+        :return: As ``_translate_adds``; None when the group does not form, no member needs an
+            audio protocol, or the members that do share none.
+        """
+        children = [child for player_id in player_ids if (child := self.snapshot.player(player_id))]
+        if parent.playback_state in RENDERING or self._leads_others(parent, children):
+            return None
+        native_ids = {
+            child.player_id
+            for child in children
+            if self._groups_natively(child, parent, supports_native)
+        }
+        needing = [child for child in children if child.player_id not in native_ids]
+        if not needing:
+            return None
+        shared = [
+            protocol
+            for output in parent.outputs
+            if output.available
+            and (protocol := self.snapshot.output_protocol(parent, output.output_id))
+            and all(
+                self._group_protocol_output(child, protocol, protocol.domain) for child in needing
+            )
+        ]
+        if not shared:
+            return None
+        votes = Counter(
+            output.domain
+            for child in needing
+            for output in child.outputs
+            if output.output_id == child.preferred_output
+            and output.available
+            and not output.is_native
+        )
+        own = self.snapshot.own(parent)
+
+        def left_out(protocol: ProtocolView) -> int:
+            # native grouping that only works on the leader's own stream drops the native
+            # members another protocol can not carry
+            if own is None or not own.needs_own_stream or own.protocol_id == protocol.protocol_id:
+                return 0
+            return sum(
+                1
+                for child in children
+                if child.player_id in native_ids
+                and not self._group_protocol_output(child, protocol, protocol.domain)
+            )
+
+        # of equals the first one wins: the leader's outputs are in protocol priority order
+        protocol = max(
+            shared,
+            key=lambda protocol: (
+                -left_out(protocol),
+                protocol.protocol_id == parent.preferred_output,
+                votes[protocol.domain],
+            ),
+        )
+        protocol_members: list[str] = []
+        native_members: list[str] = []
+        for child in sorted(children, key=lambda child: child.player_id in native_ids):
+            if output := self._group_protocol_output(child, protocol, protocol.domain):
+                protocol_members.append(self._member_protocol_id(child, output))
+            else:
+                native_members.append(self._native_member_id(parent, child))
+        if left_out(protocol):
+            for member_id in native_members:
+                if member := self.snapshot.player_of(member_id):
+                    self._note_lacks_protocol(member, parent, protocol.domain)
+            native_members = []
+        return protocol_members, native_members, protocol, protocol.domain
 
     def _select_grouping(
         self,
@@ -1215,26 +1318,67 @@ class GroupRules:
         )
 
     def _migrate_stranded(
-        self, parent: PlayerView, protocol: ProtocolView, add: list[str]
+        self,
+        parent: PlayerView,
+        protocol: ProtocolView,
+        add: list[str],
+        native_remove: Sequence[str],
     ) -> list[str]:
         """
-        Move the native members a switch to the protocol strands onto it.
+        Move the leader's native members that leave its own protocol onto the protocol.
 
         :param parent: The leader.
         :param protocol: The protocol the leader will render through.
         :param add: The protocol members that join, extended with the moved ones.
+        :param native_remove: The native members the same join removes; they do not move.
         :return: The native members to release from the own protocol.
         """
         own = self.snapshot.own(parent)
-        if own is None or protocol.protocol_id == own.protocol_id or not own.needs_own_stream:
+        if own is None or protocol.protocol_id == own.protocol_id:
             return []
         if self.active_output(parent) not in (None, OUTPUT_PROTOCOL_NATIVE):
             return []
-        stranded = [member_id for member_id in own.group_members if member_id != own.protocol_id]
+        stranded = self._leaving_native(
+            own,
+            protocol,
+            [
+                member_id
+                for member_id in own.group_members
+                if member_id != own.protocol_id and member_id not in native_remove
+            ],
+        )
         for protocol_id in self._move_to_domain(parent, protocol.domain, stranded):
             if protocol_id not in add:
                 add.append(protocol_id)
         return stranded
+
+    def _migrate_old_protocol(
+        self, parent: PlayerView, protocol: ProtocolView, add: list[str], lists: JoinLists
+    ) -> OldProtocol | None:
+        """
+        Move the members of the audio protocol an idle leader leaves onto the protocol.
+
+        :param parent: The leader.
+        :param protocol: The protocol the leader will render through.
+        :param add: The protocol members that join, extended with the moved ones.
+        :param lists: The members per protocol; those the same join removes do not move.
+        :return: The protocol the leader leaves, with the members to release from it.
+        """
+        if parent.playback_state in RENDERING:
+            return None
+        old = self._previous_protocol(parent, self.active_output(parent), protocol.protocol_id)
+        if old is None or not (members := self._protocol_group_members(parent, old)):
+            return None
+        leaving = {
+            player.player_id
+            for member_id in (*lists.protocol_remove, *lists.native_remove)
+            if (player := self.snapshot.player_of(member_id))
+        }
+        moving = [member_id for member_id, player_id in members if player_id not in leaving]
+        for protocol_id in self._move_to_domain(parent, protocol.domain, moving):
+            if protocol_id not in add:
+                add.append(protocol_id)
+        return OldProtocol(protocol_id=old.protocol_id, members=tuple(members))
 
     def _removal(self, protocol: ProtocolView, protocol_ids: Sequence[str]) -> list[str]:
         """
@@ -1292,11 +1436,11 @@ class GroupRules:
         self, parent: PlayerView, domain: str, member_ids: Sequence[str]
     ) -> list[str]:
         """
-        Translate natively grouped members onto a protocol domain, leaving out who lacks it.
+        Translate the members of a group onto a protocol domain, leaving out who lacks it.
 
         :param parent: The leader.
         :param domain: The domain of the group's protocol.
-        :param member_ids: The native member ids.
+        :param member_ids: The member ids, native or of another protocol.
         """
         translated: list[str] = []
         for member_id in member_ids:
@@ -1304,18 +1448,32 @@ class GroupRules:
                 continue
             output = member.output_by_domain(domain)
             if not output or not output.available:
-                self._note(
-                    logging.WARNING,
-                    "Cannot group %s with %s: the group plays through the %s protocol, "
-                    "which %s does not support",
-                    member.name,
-                    parent.name,
-                    domain,
-                    member.name,
-                )
+                self._note_lacks_protocol(member, parent, domain)
                 continue
             translated.append(self._member_protocol_id(member, output))
         return translated
+
+    def _leaving_native(
+        self, own: ProtocolView, protocol: ProtocolView, member_ids: Sequence[str]
+    ) -> list[str]:
+        """
+        Return the native members of a leader that leave its own protocol for a group protocol.
+
+        Those that can join the group protocol leave. The others stay natively grouped, unless
+        the leader's native grouping needs its own stream: then all of them leave.
+
+        :param own: The leader's own protocol.
+        :param protocol: The protocol that carries the group.
+        :param member_ids: The native member ids.
+        """
+        if own.needs_own_stream:
+            return list(member_ids)
+        return [
+            member_id
+            for member_id in member_ids
+            if (member := self.snapshot.player_of(member_id))
+            and self._group_protocol_output(member, protocol, protocol.domain)
+        ]
 
     def _native_additions(
         self, member_ids: Sequence[str], parent: PlayerView, own: ProtocolView
@@ -1361,6 +1519,26 @@ class GroupRules:
             or child_own.protocol_id in parent_own.can_group_with
             or child_own.provider_id in parent_own.can_group_with
         )
+
+    def _leads_others(self, parent: PlayerView, joining: Sequence[PlayerView]) -> bool:
+        """
+        Return whether a leader has a member that is not among the players that join.
+
+        :param parent: The leader.
+        :param joining: The players that join.
+        """
+        batch = {parent.player_id, *(player.player_id for player in joining)}
+        protocols = [
+            protocol
+            for protocol_id in (parent.own_protocol, *parent.audio_protocols)
+            if (protocol := self.snapshot.attached(parent, protocol_id))
+        ]
+        held = [
+            member.player_id if (member := self.snapshot.player_of(member_id)) else member_id
+            for protocol in protocols
+            for member_id in protocol.group_members
+        ]
+        return any(player_id not in batch for player_id in (*parent.group_members, *held))
 
     def _live_native_session(self, parent: PlayerView) -> bool:
         """
@@ -1451,6 +1629,24 @@ class GroupRules:
         :param args: The args.
         """
         self._note_to(Note(level=level, message=message, args=args))
+
+    def _note_lacks_protocol(self, member: PlayerView, parent: PlayerView, domain: str) -> None:
+        """
+        Note that a member is left out, as it can not play on the protocol of the group.
+
+        :param member: The member.
+        :param parent: The leader.
+        :param domain: The domain of the group's protocol.
+        """
+        self._note(
+            logging.WARNING,
+            "Cannot group %s with %s: the group plays through the %s protocol, "
+            "which %s does not support",
+            member.name,
+            parent.name,
+            domain,
+            member.name,
+        )
 
     def _note_unsupported(self, protocol: ProtocolView) -> None:
         """
@@ -1554,6 +1750,10 @@ class _Planner(GroupRules):
         # to a remaining member (keeping playback alive) or dissolve the group entirely
         if remove and target.player_id in remove:
             if self._hands_over_leadership(target, remove):
+                # whoever is taken out along with the leader still leaves it
+                others = [member for member in remove if member != target.player_id]
+                if leaving := self._accept_removals(target, others):
+                    self.join = Join(target_id=target.player_id, remove=tuple(leaving))
                 return
             self._note(
                 logging.INFO,
@@ -1728,7 +1928,7 @@ class _Planner(GroupRules):
             self.steps.append(Detach(member_id=player.player_id))
 
     def _regroup_for_start(self) -> None:
-        """Regroup the group a player leads off a protocol none of its members needs anymore."""
+        """Regroup the group a player leads off a protocol it would not form on now."""
         player = self._held_target()
         protocol = self._grouped_output_protocol(player)
         if not protocol or protocol.synced_to or len(protocol.group_members) < 2:
@@ -1759,9 +1959,10 @@ class _Planner(GroupRules):
             return
         self._note(
             logging.INFO,
-            "Regrouping %s off the %s protocol, which none of its members need anymore",
+            "Regrouping %s off the %s protocol: its group forms on %s protocol now",
             player.name,
             protocol.domain,
+            f"the {protocol_domain}" if protocol_domain else "its own",
         )
         # Removed on the protocol itself: the player's active output protocol may
         # already be cleared after its last session, so a regular removal would not find them.
@@ -1783,9 +1984,11 @@ class _Planner(GroupRules):
         """
         Hand the group of a leader that removes itself to a member, when it plays its own queue.
 
+        With an idle queue it does so only when the leader is taken out on request.
+
         :param target: The leader.
         :param remove: The players to remove, the leader among them.
-        :return: Whether the leadership is handed over (nothing else happens then).
+        :return: Whether the leadership is handed over (nothing is added or dissolved then).
         """
         remaining = [
             member_id
@@ -1808,8 +2011,8 @@ class _Planner(GroupRules):
         if (
             has_playback_heir
             and queue
-            and queue.queue_id == target.player_id
-            and queue.state != PlaybackState.IDLE
+            and queue.queue_id == target.own_queue_id
+            and (queue.state != PlaybackState.IDLE or self.change.on_request)
         ):
             self.steps.append(
                 TransferLeadership(leader_id=target.player_id, remaining=tuple(remaining))

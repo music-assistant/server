@@ -27,6 +27,7 @@ from music_assistant.controllers.player_queues.constants import SMART_FADE_ORDER
 from music_assistant.controllers.player_queues.smart_shuffle import SmartShuffle
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.models.audio_analysis import AudioAnalysisData
+from tests.common import bare_queue_controller
 
 QUEUE_ID = "q1"
 NOW = 1_000_000_000
@@ -68,7 +69,7 @@ def _controller(
     count: int = 80, current_index: int = 0, snapshot: RecencySnapshot | None = None
 ) -> tuple[PlayerQueuesController, PlayerQueueData]:
     """Build a bare controller playing a shuffled queue with Smart Fades ordering enabled."""
-    ctrl = PlayerQueuesController.__new__(PlayerQueuesController)
+    ctrl = bare_queue_controller()
     ctrl.logger = MagicMock()
     ctrl.mass = MagicMock()
     ctrl.mass.config.get_effective_player_queue_config_value = Mock(return_value=CONF_VALUE_ENABLED)
@@ -250,6 +251,26 @@ async def test_the_next_batch_is_dropped_when_the_queue_changed_meanwhile(
     assert queue_data.fade_ordered_until == "t24"
 
 
+async def test_the_next_batch_stops_at_the_items_autoplay_added(
+    ordered_batches: list[tuple[list[str], str | None]],
+) -> None:
+    """The user's items and Autoplay's are ordered apart, so Autoplay's stay behind them."""
+    ctrl, queue_data = _controller(current_index=20)
+    items = list(queue_data.items)
+    for item in items[30:]:
+        item.added_by_autoplay = True
+    queue_data.fade_ordered_until = "t24"
+
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+    await ctrl._smart_shuffle.order_next_batch(QUEUE_ID)
+
+    end = 30 + SMART_FADE_ORDERING_BATCH
+    assert ordered_batches == [(_ids(items[25:30]), "t24"), (_ids(items[30:end]), "t25")]
+    assert _ids(queue_data.items) == _ids(
+        [*items[:25], *reversed(items[25:30]), *reversed(items[30:end]), *items[end:]]
+    )
+
+
 async def test_the_next_batch_keeps_items_that_are_not_tracks_in_place() -> None:
     """A DJ clip stays right in front of the track it announces when its batch is ordered."""
     ctrl, queue_data = _controller(current_index=20)
@@ -340,6 +361,17 @@ def test_the_next_batch_is_only_scheduled_for_a_smart_fades_shuffled_queue(
     ctrl, queue_data = _controller(current_index=20)
     queue_data.fade_ordered_until = "t22"
     setattr(queue_data.queue, attribute, value)
+
+    ctrl._smart_shuffle.schedule_next_batch(queue_data.queue)
+
+    cast("Mock", ctrl.mass.call_later).assert_not_called()
+
+
+def test_the_next_batch_is_not_scheduled_without_planned_fades() -> None:
+    """Smart crossfade that plans no transitions has nothing to order a batch for."""
+    ctrl, queue_data = _controller(current_index=20)
+    queue_data.fade_ordered_until = "t22"
+    cast("MagicMock", ctrl.mass.streams).plans_smart_fades = lambda queue_id: queue_id != QUEUE_ID
 
     ctrl._smart_shuffle.schedule_next_batch(queue_data.queue)
 

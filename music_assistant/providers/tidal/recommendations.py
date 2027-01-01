@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 UNKNOWN_MODULE_TITLE = "Unknown"
 VIDEO_LIST_MODULE_TYPE = "VIDEO_LIST"
+MIX_LIST_MODULE_TYPE = "MIX_LIST"
+# Tidal's own mixes are the only rows shown by default, at most this many of them
+MAX_DEFAULT_ENABLED_MIX_ROWS = 2
 
 
 class TidalRecommendationManager:
@@ -53,6 +56,7 @@ class TidalRecommendationManager:
         combined_modules: dict[str, list[Playlist | Album | Track | Artist]] = {}
         module_content_types: dict[str, MediaType] = {}
         module_page_names: dict[str, str] = {}
+        module_types: dict[str, str | None] = {}
 
         all_tidal_configs = await self.mass.config.get_provider_configs(ProviderType.MUSIC)
         tidal_configs = [
@@ -79,9 +83,11 @@ class TidalRecommendationManager:
                     combined_modules[key] = []
                     module_content_types[key] = content_type
                     module_page_names[key] = page_name
+                    module_types[key] = module_info.get("type")
 
                 combined_modules[key].extend(items)
 
+        enabled_mix_rows = 0
         for key, items in combined_modules.items():
             user_id_prefix = f"{self.auth.user_id}_"
             title = key.removeprefix(user_id_prefix)
@@ -101,6 +107,12 @@ class TidalRecommendationManager:
                 user_name = raw_user_name.split("@", 1)[0]
                 folder_name = f"{title} ({user_name})"
 
+            enabled_by_default = (
+                module_types[key] == MIX_LIST_MODULE_TYPE
+                and enabled_mix_rows < MAX_DEFAULT_ENABLED_MIX_ROWS
+            )
+            enabled_mix_rows += enabled_by_default
+
             results.append(
                 RecommendationFolder(
                     item_id=item_id,
@@ -112,6 +124,7 @@ class TidalRecommendationManager:
                     icon="mdi-playlist-music"
                     if content_type == MediaType.PLAYLIST
                     else "mdi-album",
+                    enabled_by_default=enabled_by_default,
                 )
             )
 

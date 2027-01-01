@@ -28,6 +28,7 @@ from music_assistant.controllers.streams.file_stream import (
 )
 from music_assistant.controllers.streams.kept_streams import KeptStreamKey, KeptStreams
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
+from music_assistant.models.player_protocol import PlaybackQuirk
 from tests.controllers.streams.route_rig import (
     DITHER,
     HEADER_SIZE,
@@ -299,8 +300,7 @@ async def test_a_file_is_the_stream_of_a_plain_playthrough(rig: CrossfadeQueueRi
     """A track that is fetched in one go as a file is the stream a player gets without files."""
     stream_rig = CrossfadeQueueRig(make_mixed_pair(PCM_16), output_format=WAV_16, pcm_format=PCM_16)
     await stream_rig.decode()
-    stream_rig.player.fetches_files = False
-    stream_rig.player.requires_content_length = False
+    stream_rig.player.playback_quirks = set()
 
     for item_id in ("a", "b"):
         _, stream = await stream_rig.fetch(item_id)
@@ -371,15 +371,18 @@ async def test_a_mixed_track_is_never_filled_up_to_its_declared_size(
     """A file with a mix ends where the mix takes over, whoever renders it."""
     declared = rig.offset(TRACK_SECONDS)
     real = rig.offset(TRACK_SECONDS - TRIMMED)
-    head, _ = await rig.fetch("a", method="HEAD")
+    # the player asked for the file and left at once
+    request, download = rig.request("a")
+    download.hang_up()
+    first = await StreamsController.serve_queue_item_stream(rig.ctrl, request)
     # a protocol that needs complete files renders the file from here on, as the new leader
     # of a group does
-    rig.player.requires_complete_files = True
+    rig.player.playback_quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
     rig.player.supported_features = set()
 
     resp, body = await rig.fetch("a")
 
-    assert head.content_length == resp.content_length == declared
+    assert first.content_length == resp.content_length == declared
     assert len(body) == real
     assert rig.file("a").audio_end is None
     with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as refusal:
@@ -450,6 +453,46 @@ async def test_a_fade_into_a_track_is_kept_for_the_requests_after_the_first(
     assert streamdetails is not None
     assert streamdetails.seek_position == pytest.approx(WINDOW - TRIMMED)
     assert rig.file("b").mix is not None
+
+
+async def test_a_fade_into_another_track_keeps_no_start_of_a_play(rig: CrossfadeQueueRig) -> None:
+    """A fade out of one track into the next moves the start of no play that runs."""
+    await rig.fetch("a")
+    assert rig.audio._crossfade_handover[QUEUE_ID].from_queue_item_id == "a"
+
+    await rig.fetch("b")
+
+    rig.mass.player_queues.keep_play_start.assert_not_called()
+
+
+async def test_a_fade_into_the_repeat_of_a_track_keeps_the_start_of_its_play_that_runs(
+    rig: CrossfadeQueueRig,
+) -> None:
+    """The queue keeps the start the track played from before the fade into its repeat moves it."""
+    rig.ctrl.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
+    starts_when_kept: list[float] = []
+    rig.mass.player_queues.keep_play_start.side_effect = lambda item, _next_start: (
+        starts_when_kept.append(item.streamdetails.seek_position)
+    )
+
+    async def _fade() -> AsyncGenerator[bytes]:
+        yield make_seeded_tone(1.5, 9, PCM_16)
+
+    rig.audio._crossfade_handover[QUEUE_ID] = CrossfadeHandover(
+        stream=_fade(),
+        fade_in_media_duration=3.5,
+        pcm_format=PCM_16,
+        queue_item_id="a",
+        crossfade_mode=CrossfadeMode.VOICE_OVER,
+        elapsed_time_offset=2.0,
+        session_id=SESSION_ID,
+        from_queue_item_id="a",
+    )
+
+    await rig.fetch("a")
+
+    rig.mass.player_queues.keep_play_start.assert_called_once_with(rig.items["a"], 2.0)
+    assert starts_when_kept == [0]
 
 
 async def test_a_request_before_the_end_is_made_runs_a_pass_of_its_own(
@@ -803,6 +846,9 @@ async def test_a_speaker_takes_a_mixed_track_over_while_its_end_is_made(
     first_request, first = rig.request("b", stall_at=rig.offset(stands_at))
     first_task = _serve(rig, first_request)
     await _until(lambda: first.stalled.is_set() or len(first.body) == rig.offset(END))
+    if phase == "the mix into the next track":
+        # a second speaker that catches up before the track is read out gets a pass of its own
+        await _until(lambda: rig.mass.player_queues.load_next_queue_item.called)
     begin = rig.offset(1)
     second_request, second = rig.request("b", f"bytes={begin}-", address=OTHER_ADDRESS)
     second_task = _serve(rig, second_request)

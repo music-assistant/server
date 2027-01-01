@@ -267,7 +267,7 @@ def test_get_queue_config_entries_categories_and_dependencies() -> None:
     fake = MagicMock()
     fake.mass.music.providers = []
     fake.mass.get_providers_supporting_feature.return_value = []
-    fake.mass.streams.smart_fades_available = False
+    fake.mass.streams.smart_fades_use_analysis = False
 
     entries = PlayerQueuesController.get_queue_config_entries(cast("PlayerQueuesController", fake))
     by_key = {entry.key: entry for entry in entries}

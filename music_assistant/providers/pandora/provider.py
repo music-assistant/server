@@ -124,7 +124,6 @@ class PandoraProvider(MusicProvider):
     _csrf_token: str | None = None
     _listener_id: str | None = None
     _sessions: dict[str, PandoraStationSession]
-    _socks_proxy: bool = False
     # None until a login has told, and when Pandora reports no flags for the account
     _high_quality_available: bool | None = None
     _on_demand_available: bool = False
@@ -194,13 +193,9 @@ class PandoraProvider(MusicProvider):
             raise LoginFailed("Username and password are required")
         socks_url = get_socks5_url(str(self.config.get_value(CONF_SOCKS_URL)))
 
-        if socks_url:
-            self.http_session = create_clientsession(
-                self.mass, verify_ssl=True, socks_url=socks_url
-            )
-            self._socks_proxy = True
-        else:
-            self.http_session = self.mass.http_session
+        # each instance gets its own session: the shared one has a single cookie jar, so the
+        # login cookies of two accounts would overwrite each other
+        self.http_session = create_clientsession(self.mass, verify_ssl=True, socks_url=socks_url)
         try:
             await self._authenticate(username, password)
         except MusicAssistantError, TimeoutError:
@@ -221,8 +216,8 @@ class PandoraProvider(MusicProvider):
         await super().unload(is_removed)
 
     async def close(self) -> None:
-        """Handle closing of http session if using socks."""
-        if self._socks_proxy and self.http_session:
+        """Close the instance's own http session."""
+        if self.http_session:
             await self.http_session.close()
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:

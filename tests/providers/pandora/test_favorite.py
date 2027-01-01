@@ -639,7 +639,6 @@ async def test_a_failed_request_leaves_the_socks_proxy_session_open(
     provider = _real_provider([], _CountingThrottler())
     session = _ProxySession([failure, _Response(200, {"ok": True})])
     provider.http_session = session  # type: ignore[assignment]
-    provider._socks_proxy = True
     with pytest.raises(error):
         await provider._api_request(
             "POST", DELETE_FEEDBACK_ENDPOINT, data={"feedbackId": "1", "isPositive": True}
@@ -662,7 +661,6 @@ async def test_a_rejected_fragment_fetch_leaves_the_socks_proxy_session_open(
     provider = _real_provider([], _CountingThrottler())
     session = _ProxySession([failure, _Response(200, {"ok": True})])
     provider.http_session = session  # type: ignore[assignment]
-    provider._socks_proxy = True
     with pytest.raises(error):
         await provider._fetch_fragment(provider._get_or_create_session(STATION_ID))
     assert not session.closed
@@ -674,7 +672,6 @@ async def test_a_request_before_login_leaves_the_socks_proxy_session_open() -> N
     provider = _real_provider([], _CountingThrottler())
     session = _ProxySession([])
     provider.http_session = session  # type: ignore[assignment]
-    provider._socks_proxy = True
     provider._auth_token = None
     with pytest.raises(LoginFailed):
         await provider._api_request("POST", DELETE_FEEDBACK_ENDPOINT, data={})
@@ -696,7 +693,6 @@ async def test_a_failed_login_leaves_the_socks_proxy_session_open(
     provider = _real_provider([], _CountingThrottler())
     session = _ProxySession([failure, _Response(200, {"authToken": "token"})])
     provider.http_session = session  # type: ignore[assignment]
-    provider._socks_proxy = True
     monkeypatch.setattr(provider_module, "get_csrf_token", AsyncMock(return_value="csrf"))
     with pytest.raises(error):
         await provider._authenticate("user", "secret")
@@ -745,12 +741,33 @@ async def test_a_bug_during_the_first_login_is_not_caught(
     assert not session.closed
 
 
+async def test_each_instance_logs_in_with_its_own_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a proxy each instance gets its own session, so two accounts keep their cookies."""
+    sessions = [_ProxySession([]), _ProxySession([])]
+    create = Mock(side_effect=sessions)
+    monkeypatch.setattr(provider_module, "get_socks5_url", Mock(return_value=""))
+    monkeypatch.setattr(provider_module, "create_clientsession", create)
+    providers = []
+    for _ in sessions:
+        provider = _real_provider([], _CountingThrottler())
+        provider.mass = Mock()
+        monkeypatch.setattr(provider, "get_setup_value", Mock(return_value="credential"))
+        monkeypatch.setattr(provider, "_authenticate", AsyncMock())
+        await provider.handle_async_init()
+        providers.append(provider)
+    assert [id(provider.http_session) for provider in providers] == [id(s) for s in sessions]
+    await providers[0].unload()
+    assert sessions[0].closed
+    assert not sessions[1].closed
+
+
 async def test_unloading_closes_the_socks_proxy_session() -> None:
     """The provider's own proxy session is closed when the provider unloads."""
     provider = _real_provider([], _CountingThrottler())
     session = _ProxySession([])
     provider.http_session = session  # type: ignore[assignment]
-    provider._socks_proxy = True
     await provider.unload()
     assert session.closed
 

@@ -55,7 +55,7 @@ from music_assistant.providers.bbc_sounds.constants import Constants
 from music_assistant.providers.bbc_sounds.live_rewind import (
     LiveProgrammeId,
 )
-from music_assistant.providers.bbc_sounds.naming import TitleParts, release_date, season_number
+from music_assistant.providers.bbc_sounds.naming import TitleParts, release_order, season_number
 from music_assistant.providers.bbc_sounds.now_playing import NowPlayingManager
 from music_assistant.providers.bbc_sounds.streaming import StreamManager
 
@@ -69,6 +69,8 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
     ProviderFeature.LIBRARY_PODCASTS,
 }
+# the leading rows of the recommended menu are the ones shown by default
+DEFAULT_ENABLED_RECOMMENDATION_ROWS = 2
 
 
 class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
@@ -199,8 +201,16 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
             number = season_number(season.titles.secondary)
             listed.extend((number, episode) for episode in season.sub_items or [])
 
-        # Sorted by oldest first, any same day clashes stick with the API order
-        positions = rank_episodes_by_date([release_date(episode) for _, episode in listed])
+        # The publisher's numbering trumps release dates, as repeats can break the order
+        groups = bool(podcast.sub_items) + len(podcast.seasons or [])
+        numbered = groups == 1 and all(
+            episode.episode_number is not None or episode.is_promo for _, episode in listed
+        )
+        if numbered:
+            positions = rank_episodes_by_date([episode.episode_number for _, episode in listed])
+        else:
+            # Oldest first, same day episodes by when they became available
+            positions = rank_episodes_by_date([release_order(episode) for _, episode in listed])
         for (season_num, episode), position in zip(listed, positions, strict=True):
             try:
                 ma_episode = await self.adaptor.new_object(
@@ -290,9 +300,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
 
         if media_types is None or MediaType.PODCAST in media_types:
             podcasts = [await self.adaptor.new_object(show) for show in search_result.shows]
-            results.podcasts = [
-                podcast for podcast in podcasts if isinstance(podcast, (Podcast, RadioShow))
-            ]
+            results.podcasts = [podcast for podcast in podcasts if isinstance(podcast, Podcast)]
 
         return results
 
@@ -433,7 +441,10 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
                 f"Error when trying to play from start on {item.name}"
             ) from err
         await self.mass.player_queues.play_media(
-            player_id, playable_version, option=QueueOption.PLAY, start_position=0
+            self.mass.player_queues.queue_id_for(player_id),
+            playable_version,
+            option=QueueOption.PLAY,
+            start_position=0,
         )
         return None
 
@@ -451,6 +462,7 @@ class BBCSoundsProvider(RecommendationPayloadMixin, MusicProvider):
         for item in await self.client.get_recommendation_folders():
             folder = await self.adaptor.new_object(item, force_type=RecommendationFolder)
             if isinstance(folder, RecommendationFolder):
+                folder.enabled_by_default = len(folders) < DEFAULT_ENABLED_RECOMMENDATION_ROWS
                 folders.append(folder)
         return folders
 

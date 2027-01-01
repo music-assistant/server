@@ -159,7 +159,7 @@ async def test_releases_are_split_into_albums_and_audiobooks(
 
     assert albums == ["1"]
     assert audiobooks == ["2", "3"]
-    gql.get_artist.assert_awaited_with(artist_id="75255")
+    gql.get_artist.assert_awaited_with(artist_id="75255", albums_first=100, top_tracks_first=0)
 
 
 async def test_top_tracks_leave_out_chapters(

@@ -355,6 +355,7 @@ class BandcampProvider(MusicProvider):
                 translation_key="feed",
                 icon="mdi-rss",
                 is_playable=True,
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="wishlist",
@@ -362,6 +363,7 @@ class BandcampProvider(MusicProvider):
                 name="Wishlist",
                 translation_key="wishlist",
                 icon="mdi-heart",
+                enabled_by_default=False,
             ),
         ]
 

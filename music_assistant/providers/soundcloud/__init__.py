@@ -84,6 +84,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_TOPTRACKS,
+    ProviderFeature.ARTIST_PLAYLISTS,
     ProviderFeature.SIMILAR_TRACKS,
     ProviderFeature.RECOMMENDATIONS,
 }
@@ -340,12 +341,13 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         drm_protected = 0
         async for track in self._soundcloud.get_track_details_liked(self._user_id):
             try:
-                yield await self._parse_track(track)
-            except DrmProtectedTrackError:
-                # a permanent restriction on the track rather than a failure to read it, so
-                # it is counted and logged once below instead of reported as a sync failure
-                drm_protected += 1
-                continue
+                if _is_drm_protected(track):
+                    # a permanent restriction on the track rather than a failure to read it, so
+                    # it is counted and logged once below instead of reported as a sync failure
+                    drm_protected += 1
+                # DRM tracks are yielded unavailable: the sync skips new ones and marks the
+                # ones already in the library as unavailable
+                yield await self._parse_track(track, allow_drm=True)
             except (KeyError, TypeError, InvalidDataError, IndexError) as error:
                 # somehow certain track id's don't exist (anymore)
                 self._report_skipped_item(MediaType.TRACK, track, error)
@@ -373,6 +375,7 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_sc_subscribed_feed",
                 provider=self.instance_id,
                 icon="mdi-rss",
+                enabled_by_default=True,
             )
         )
         return rows
@@ -388,6 +391,33 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if item_id == f"{self.instance_id}_sc_subscribed_feed":
             return UniqueList(await self._get_subscribed_feed_tracks())
         return await self._recommendation_items_from_payload(item_id)
+
+    @use_cache(900)
+    async def get_artist_playlists(self, prov_artist_id: str) -> list[Playlist]:
+        """Return up to 100 public playlists created by this SoundCloud user."""
+        if not prov_artist_id.isascii() or not prov_artist_id.isdecimal():
+            raise InvalidDataError("Invalid SoundCloud user ID")
+        response = await self._soundcloud.get_playlists_from_user(prov_artist_id, USER_SETS_LIMIT)
+        items = _browse_collection(response, f"playlists of user {prov_artist_id}")
+        playlists = []
+        seen: set[str] = set()
+        for item in items[:USER_SETS_LIMIT]:
+            if (
+                not isinstance(item, dict)
+                or item.get("kind") != "playlist"
+                or item.get("sharing") != "public"
+                or item.get("is_album")
+                or not item.get("id")
+                or not item.get("title")
+                or not isinstance(item.get("user"), dict)
+                or str(item["user"].get("id")) != prov_artist_id
+            ):
+                continue
+            if str(item["id"]) in seen:
+                continue
+            seen.add(str(item["id"]))
+            playlists.append(await self._parse_playlist(item))
+        return playlists
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
         """
@@ -657,6 +687,8 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_{collection['id']}",
                 provider=self.instance_id,
                 icon="mdi-playlist-music",
+                # only the leading collection is shown by default
+                enabled_by_default=not folders,
             )
             for playlist in (collection.get("items") or {}).get("collection", []):
                 # Each items can be a track, playlist, album or artist but seems playlists only
@@ -814,11 +846,13 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
             item_id=playlist_id,
             provider=self.domain,
             name=playlist_obj["title"],
+            owner=(playlist_obj.get("user") or {}).get("username", ""),
             provider_mappings={
                 ProviderMapping(
                     item_id=playlist_id,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
+                    url=playlist_obj.get("permalink_url"),
                 )
             },
         )
@@ -826,6 +860,12 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
         if playlist_obj.get("description"):
             playlist.metadata.description = playlist_obj["description"]
         artwork_url = playlist_obj.get("artwork_url") or playlist_obj.get("calculated_artwork_url")
+        if not artwork_url:
+            # fall back to the artwork of the first track that has one
+            for track_obj in playlist_obj.get("tracks", []):
+                if track_obj.get("artwork_url"):
+                    artwork_url = track_obj["artwork_url"]
+                    break
         if artwork_url:
             playlist.metadata.images = UniqueList(
                 [
@@ -837,21 +877,25 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                     )
                 ]
             )
-        if not artwork_url:
-            # fall back to the artwork of the first track that has one
-            for track_obj in playlist_obj.get("tracks", []):
-                if track_obj.get("artwork_url"):
-                    artwork_url = track_obj["artwork_url"]
-                    break
         if playlist_obj.get("genre"):
             playlist.metadata.genres = {playlist_obj["genre"]}
         if playlist_obj.get("tag_list"):
             playlist.metadata.style = playlist_obj["tag_list"]
         return playlist
 
-    async def _parse_track(self, track_obj: dict[str, Any], playlist_position: int = 0) -> Track:
-        """Parse a Soundcloud Track response to a Track model object."""
-        if _is_drm_protected(track_obj):
+    async def _parse_track(
+        self, track_obj: dict[str, Any], playlist_position: int = 0, allow_drm: bool = False
+    ) -> Track:
+        """
+        Parse a Soundcloud Track response to a Track model object.
+
+        :param track_obj: The Soundcloud track.
+        :param playlist_position: Position of the track in its playlist.
+        :param allow_drm: Return a DRM protected track with its mapping unavailable,
+            instead of raising DrmProtectedTrackError.
+        """
+        drm_protected = _is_drm_protected(track_obj)
+        if drm_protected and not allow_drm:
             raise DrmProtectedTrackError(track_obj.get("id"))
         name, version = parse_title_and_version(track_obj["title"])
         track_id = str(track_obj["id"])
@@ -870,6 +914,7 @@ class SoundcloudMusicProvider(RecommendationPayloadMixin, MusicProvider):
                         content_type=ContentType.MP3,
                     ),
                     url=track_obj["permalink_url"],
+                    available=not drm_protected,
                 )
             },
             position=playlist_position,

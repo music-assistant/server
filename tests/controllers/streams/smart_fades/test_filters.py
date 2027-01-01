@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from music_assistant.controllers.streams.smart_fades.filters import (
     ECHO_DECLICK_S,
     HIGHPASS_SWEEP_FRAME_SAMPLES,
     EchoOutFilter,
     FadeOutTrimFilter,
+    GradualTimeStretchFilter,
     HighPassSweepFilter,
     PeakFilter,
     ShelfFilter,
@@ -18,6 +21,22 @@ from music_assistant.controllers.streams.smart_fades.filters import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+
+@pytest.mark.parametrize(
+    "steps", [[(0.0, 0.99)], [(0.0, 1.01), (1.0, 1.02)], [(0.0, 1.0), (0.2, 1.01)]]
+)
+def test_stretch_without_a_steady_lead_processes_every_sample(
+    steps: list[tuple[float, float]],
+) -> None:
+    """A fixed offset or an immediate ramp leaves no room for an unprocessed start."""
+    stretch = GradualTimeStretchFilter(LOGGER, steps)
+
+    outgoing, _ = stretch.apply("[fadein]", "[fadeout]")
+
+    assert outgoing.startswith("[fadeout] asendcmd=")
+    assert f"rubberband@rb=tempo={steps[0][1]:.6f}" in outgoing
+    assert outgoing.endswith(f"[{stretch.output_fadeout_label}]")
 
 
 def test_fadeout_trim_trims_fadeout_and_passes_fadein_through() -> None:
@@ -70,6 +89,21 @@ def test_streaming_crossfade_limits_its_mix_on_request() -> None:
         "[xfade_out][xfade_in]amix=inputs=2:normalize=0,"
         "alimiter=limit=-0.5dB:level=false:latency=true"
     )
+
+
+def test_limiter_ramps_use_the_mixed_sample_clock() -> None:
+    """Keep the gain ramps on one timeline when the first input ends mid-frame."""
+    blend = StreamingCrossfadeFilter(
+        logger=LOGGER,
+        crossfade_samples=441000,
+        pre_crossfade_samples=88200,
+        limit_db=-0.5,
+        limit_ramp_samples=8820,
+    )
+    mix = blend.apply("[fadein]", "[fadeout]")[-1]
+    assert "amix=inputs=2:normalize=0,asetpts=N,afade=" in mix
+    assert mix.count("start_sample=83790:nb_samples=8820") == 2
+    assert mix.count("start_sample=520380:nb_samples=8820") == 2
 
 
 def test_streaming_crossfade_emits_the_given_curves() -> None:

@@ -7,10 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import ItemMapping, UniqueList
+from music_assistant_models.enums import ImageType, MediaType
+from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import ItemMapping, MediaItemImage, UniqueList
 
 from music_assistant.providers.plex import PlexProvider
+from music_assistant.providers.plex.constants import MIX_ITEM_PREFIX
 from music_assistant.providers.plex.helpers import SUPPORTED_FEATURES
 
 INSTANCE_ID = "plex_instance_1"
@@ -192,6 +194,46 @@ async def test_hub_without_parseable_items_is_skipped() -> None:
         f"{INSTANCE_ID}_{HUB_RECENT}",
         f"{INSTANCE_ID}_{HUB_NEW}",
     ]
+
+
+@pytest.mark.asyncio
+async def test_only_the_mixes_hub_is_enabled_by_default() -> None:
+    """The Mixes For You hub is on by default, every other hub is off."""
+    hubs = [_FakeHub("hub.music.mixes", "Mixes For You", [object()]), *_make_hubs()]
+    provider, background_tasks = _make_provider(hubs)
+    provider._mix_playlist_fields = Mock(return_value=("/mix/1", "Mix 1", None))
+
+    rows = await provider.get_recommendations()
+    await asyncio.gather(*background_tasks)
+
+    assert [(row.name, row.enabled_by_default) for row in rows] == [
+        ("Mixes For You", True),
+        ("Recently Played", False),
+        ("New Releases", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_played_mix_resolves_after_plex_rotates_it_out() -> None:
+    """A mix Plex dropped and nothing cached still resolves from its playlog entry."""
+    mix_id = f"{MIX_ITEM_PREFIX}/library/sections/10/all?artist.id=1&or=1&album.id=2,3"
+    thumb = "/library/metadata/1/thumb/1"
+    image = MediaItemImage(type=ImageType.THUMB, path=thumb, provider=INSTANCE_ID)
+    playlog = {(mix_id, INSTANCE_ID, MediaType.PLAYLIST): ("Some Mix", image)}
+    provider, background_tasks = _make_provider([])
+    provider.mass.cache.get = AsyncMock(return_value=None)
+    provider.mass.music.get_playlog_name_and_image = AsyncMock(
+        side_effect=lambda *args: playlog.get(args)
+    )
+
+    playlist = await provider.get_playlist(mix_id)
+    with pytest.raises(MediaNotFoundError):
+        await provider.get_playlist(f"{MIX_ITEM_PREFIX}/never/played")
+    await asyncio.gather(*background_tasks)
+
+    assert playlist.item_id == mix_id
+    assert playlist.name == "Some Mix"
+    assert playlist.metadata.images[0].path == thumb
 
 
 @pytest.mark.asyncio

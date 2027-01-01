@@ -7,6 +7,7 @@ import contextlib
 import logging
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,7 +26,7 @@ class PlexGDMAdvertiser:
         self,
         instance_id: str,
         port: int,
-        publish_ip: str,
+        source_ips: list[str],
         name: str = "Music Assistant",
         product: str = "Music Assistant",
         version: str = "1.0.0",
@@ -36,7 +37,8 @@ class PlexGDMAdvertiser:
 
         :param instance_id: Unique identifier for this instance.
         :param port: Port number for the server.
-        :param publish_ip: IP address to advertise for this server.
+        :param source_ips: Addresses of this host to advertise from, one per network, or an
+            empty list to let the OS pick the network.
         :param name: Display name for the device.
         :param product: Product name.
         :param version: Version string.
@@ -57,16 +59,16 @@ class PlexGDMAdvertiser:
         self._response_message = self._build_message("HTTP/1.0 200 OK")
         self._bye_message = self._build_message("BYE * HTTP/1.0")
 
-        # Sockets for reuse
-        self._broadcast_socket: socket.socket | None = None
+        # Sockets for reuse, one broadcast socket per network
+        self._broadcast_sockets: list[socket.socket] = []
         self._listen_socket: socket.socket | None = None
 
         # Single worker serializes all HELLO/BYE sends, so the shutdown BYE is always
         # the last message even when an announcement task is cancelled mid-send
         self._send_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gdm-send")
 
-        # Cached publish IP
-        self._local_ip = publish_ip
+        # a Plex app takes the address of the player from the sender of the announcement
+        self._source_ips = source_ips or ["0.0.0.0"]  # noqa: S104 - lets the OS pick the network
 
     def start(self) -> None:
         """Start GDM advertising and listening."""
@@ -74,9 +76,12 @@ class PlexGDMAdvertiser:
             return
         self._running = True
 
-        # Create reusable broadcast socket
-        self._broadcast_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._broadcast_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # Create reusable broadcast sockets
+        for source_ip in self._source_ips:
+            try:
+                self._broadcast_sockets.append(self._create_broadcast_socket(source_ip))
+            except OSError as e:
+                LOGGER.error("Failed to create GDM broadcast socket on %s: %s", source_ip, e)
 
         # Start broadcast task
         self._broadcast_task = asyncio.create_task(self._advertise_loop())
@@ -89,7 +94,11 @@ class PlexGDMAdvertiser:
         else:
             self._listener_task = asyncio.create_task(self._listen_loop())
 
-        LOGGER.info("Started GDM advertising and listening at %s:%s", self._local_ip, self.port)
+        LOGGER.info(
+            "Started GDM advertising and listening on %s for port %s",
+            ", ".join(self._source_ips),
+            self.port,
+        )
 
     async def stop(self) -> None:
         """Stop GDM advertising and listening."""
@@ -120,9 +129,9 @@ class PlexGDMAdvertiser:
         self._send_executor.shutdown(wait=False)
 
         # Close reusable sockets
-        if self._broadcast_socket:
-            self._broadcast_socket.close()
-            self._broadcast_socket = None
+        for sock in self._broadcast_sockets:
+            sock.close()
+        self._broadcast_sockets.clear()
 
         LOGGER.info("Stopped GDM advertising")
 
@@ -148,6 +157,22 @@ class PlexGDMAdvertiser:
         ]
         return "\r\n".join(message_lines).encode("utf-8")
 
+    def _create_broadcast_socket(self, source_ip: str) -> socket.socket:
+        """
+        Create a socket that sends announcements on the network of the given address.
+
+        :param source_ip: Address of this host on the network.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(source_ip))
+            sock.bind((source_ip, 0))
+        except OSError:
+            sock.close()
+            raise
+        return sock
+
     def _create_listen_socket(self) -> socket.socket:
         """Create the shared GDM listen/reply socket bound to the GDM client port."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -162,11 +187,12 @@ class PlexGDMAdvertiser:
 
         # Join the GDM multicast group to also receive multicast M-SEARCH queries
         # (may be denied in restricted network namespaces - broadcast still works)
-        mreq = socket.inet_aton(GDM_MULTICAST_ADDR) + socket.inet_aton("0.0.0.0")  # noqa: S104 - multicast on the default interface
-        try:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        except OSError as e:
-            LOGGER.debug("Could not join GDM multicast group: %s", e)
+        for source_ip in self._source_ips:
+            mreq = socket.inet_aton(GDM_MULTICAST_ADDR) + socket.inet_aton(source_ip)
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except OSError as e:
+                LOGGER.debug("Could not join GDM multicast group on %s: %s", source_ip, e)
 
         sock.settimeout(1.0)  # 1 second timeout for checking _running
         return sock
@@ -244,17 +270,14 @@ class PlexGDMAdvertiser:
 
         :param message: The pre-built GDM message to send.
         """
-        if not self._broadcast_socket:
-            LOGGER.warning("Broadcast socket not available")
-            return
-
         # Send to the multicast client register group (spec behavior) and keep the
         # legacy broadcast for lenient clients/setups where multicast is filtered.
-        for target in (
+        targets = (
             (GDM_MULTICAST_ADDR, GDM_CLIENT_REGISTER_PORT),
             (GDM_BROADCAST_ADDR, GDM_BROADCAST_PORT),
-        ):
+        )
+        for sock, target in product(self._broadcast_sockets, targets):
             try:
-                self._broadcast_socket.sendto(message, target)
+                sock.sendto(message, target)
             except OSError as e:
                 LOGGER.debug("Failed to send GDM announcement to %s: %s", target, e)

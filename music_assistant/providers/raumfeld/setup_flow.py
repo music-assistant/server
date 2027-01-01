@@ -15,6 +15,7 @@ from music_assistant.providers.raumfeld import DEFAULT_PORT
 from music_assistant.providers.raumfeld.helpers import discover_hosts, host_is_valid
 
 if TYPE_CHECKING:
+    from music_assistant.mass import MusicAssistant
     from music_assistant.models.setup_flow import SetupSession
 
 LOGGER = logging.getLogger(__name__)
@@ -40,7 +41,7 @@ async def run_setup(session: SetupSession) -> None:
     errors: dict[str, str | SetupFlowError] | None = None
     setup_data = dict(session.context.setup_data)
     # offer the host found on the network, unless an address is already known (reconfigure)
-    if not setup_data.get(CONF_IP_ADDRESS) and (host := await _discover_host()):
+    if not setup_data.get(CONF_IP_ADDRESS) and (host := await _discover_host(session.mass)):
         setup_data[CONF_IP_ADDRESS] = host
     while True:
         entries = [
@@ -68,13 +69,9 @@ async def _host_reachable(session: SetupSession, host: str, port: int) -> bool:
     return await host_is_valid(session.mass.http_session, host, port)
 
 
-async def _discover_host() -> str | None:
+async def _discover_host(mass: MusicAssistant) -> str | None:
     """Return the address of a Raumfeld host found on the network, or ``None``."""
-    try:
-        found = await discover_hosts()
-    except OSError as err:
-        LOGGER.debug("Searching the network for a Raumfeld host failed: %r", err)
-        return None
+    found = await discover_hosts(mass)
     if len(found) > 1:
         LOGGER.debug("Found more than one Raumfeld host (%s), offering the first", found)
     return found[0] if found else None

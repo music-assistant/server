@@ -18,7 +18,12 @@ from music_assistant.controllers.music.constants import (
     RADIO_TRACK_MAX_DURATION_SECS,
 )
 from music_assistant.helpers.track_filter import track_filter
-from music_assistant.providers.radio_playlist import RadioPlaylistProvider
+from music_assistant.providers.radio_playlist import (
+    SHORT_TOP_UP_CACHE_EXPIRATION,
+    SIMILAR_TRACKS_TOP_UP_SIZE,
+    TOP_UP_CACHE_EXPIRATION,
+    RadioPlaylistProvider,
+)
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -437,3 +442,165 @@ async def test_single_track_walk_drops_least_popular_quarter() -> None:
         *(f"rated{popularity}" for popularity in range(6, 21)),
         "unrated",
     }
+
+
+@pytest.mark.parametrize("seed_heard", [False, True])
+@pytest.mark.asyncio
+async def test_track_mix_lists_heard_tracks_behind_the_others(seed_heard: bool) -> None:
+    """The playlist of a single track seed fills up with the tracks the filter rejects."""
+    heard = {"heard", "s1"} if seed_heard else {"heard"}
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("heard"), _track("fresh")])
+    cast("Any", prov.mass.music).get_item_by_uri = AsyncMock(
+        return_value=_seed(MediaType.TRACK, "s1")
+    )
+
+    with track_filter(lambda track: track.item_id not in heard):
+        result = await prov.get_playlist_tracks("test://track/s1")
+
+    ids = [track.item_id for track in result]
+    assert ids == (["fresh", "s1", "heard"] if seed_heard else ["s1", "fresh", "heard"])
+
+
+@pytest.mark.asyncio
+async def test_rejected_tracks_only_fill_the_room_that_is_left() -> None:
+    """Tracks the filter rejects never push out others or make the batch larger."""
+    seed = _seed(MediaType.TRACK, "s1")
+    similar = [_track(f"{state}{index}") for index in range(8) for state in ("fresh", "heard")]
+    prov = _make_provider({"s1": [_track("s1")]}, similar)
+
+    with track_filter(lambda track: track.item_id.startswith("fresh")):
+        full = await prov.get_dynamic_tracks([seed], target_size=8, fill_with_rejected=True)
+        short = await prov.get_dynamic_tracks([seed], target_size=10, fill_with_rejected=True)
+
+    fresh_ids = {f"fresh{index}" for index in range(8)}
+    assert {track.item_id for track in full} == fresh_ids
+    assert len(full) == 8
+    assert {track.item_id for track in short[:8]} == fresh_ids
+    assert len(short) == 10
+
+
+@pytest.mark.parametrize(
+    ("media_type", "fill_with_rejected"),
+    [(MediaType.TRACK, False), (MediaType.ALBUM, True)],
+)
+@pytest.mark.asyncio
+async def test_rejected_tracks_stay_out_of_other_batches(
+    media_type: MediaType, fill_with_rejected: bool
+) -> None:
+    """Without the option, or for a seed that is not a track, rejected tracks are left out."""
+    seed = _seed(media_type, "s1")
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("heard"), _track("fresh")])
+
+    with track_filter(lambda track: track.item_id == "fresh"):
+        result = await prov.get_dynamic_tracks(
+            [seed], include_base_tracks=True, fill_with_rejected=fill_with_rejected
+        )
+
+    assert [track.item_id for track in result] == ["fresh"]
+
+
+def _add_metadata_source(prov: RadioPlaylistProvider) -> MagicMock:
+    """Give the provider a metadata source and an empty cache, returning its task helper."""
+    mass = cast("Any", prov.mass)
+    mass.get_providers_supporting_feature = MagicMock(return_value=[MagicMock()])
+    mass.cache.get = AsyncMock(return_value=None)
+    mass.create_task = MagicMock(side_effect=lambda coro, **_kwargs: coro.close())
+    prov.config = MagicMock(instance_id="radio_playlist")
+    return cast("MagicMock", mass.create_task)
+
+
+@pytest.mark.parametrize(("similar_count", "lookups"), [(9, 1), (10, 0)])
+@pytest.mark.asyncio
+async def test_only_a_seed_with_few_similar_tracks_is_topped_up(
+    similar_count: int, lookups: int
+) -> None:
+    """Heard tracks count as similar tracks, the seed itself does not."""
+    seed_track = _track("s1")
+    similar = [seed_track, *(_track(f"sim{index}") for index in range(similar_count))]
+    prov = _make_provider({"s1": [seed_track]}, similar)
+    create_task = _add_metadata_source(prov)
+    cast("Any", prov.mass.music).get_item_by_uri = AsyncMock(
+        return_value=_seed(MediaType.TRACK, "s1")
+    )
+
+    with track_filter(lambda track: track.item_id == "sim0"):
+        await prov.get_playlist_tracks("test://track/s1")
+
+    assert create_task.call_count == lookups
+
+
+@pytest.mark.asyncio
+async def test_heard_top_up_tracks_come_behind_the_others() -> None:
+    """The track filter orders the extra tracks like the similar tracks, long ones are left out."""
+    seed = _seed(MediaType.TRACK, "s1")
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("heard1"), _track("fresh1")])
+    create_task = _add_metadata_source(prov)
+    cast("Any", prov.mass.cache).get.return_value = [
+        _track("heard2"),
+        _track("fresh2"),
+        _track("fresh3", duration=RADIO_TRACK_MAX_DURATION_SECS + 1),
+    ]
+
+    with track_filter(lambda track: track.item_id.startswith("fresh")):
+        result = await prov.get_dynamic_tracks([seed], fill_with_rejected=True, top_up_similar=True)
+
+    ids = [track.item_id for track in result]
+    assert set(ids[:2]) == {"fresh1", "fresh2"}
+    assert set(ids[2:]) == {"heard1", "heard2"}
+    create_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("found", "expiration"),
+    [
+        (SIMILAR_TRACKS_TOP_UP_SIZE, TOP_UP_CACHE_EXPIRATION),
+        (SIMILAR_TRACKS_TOP_UP_SIZE - 1, SHORT_TOP_UP_CACHE_EXPIRATION),
+        (0, SHORT_TOP_UP_CACHE_EXPIRATION),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_short_top_up_answer_is_looked_up_again_after_a_day(
+    found: int, expiration: int
+) -> None:
+    """Only an answer with the wanted number of extra tracks is kept for the full time."""
+    seed = _seed(MediaType.TRACK, "s1")
+    prov = _make_provider({"s1": [_track("s1")]}, [_track("sim")])
+    create_task = _add_metadata_source(prov)
+    lookups: list[Any] = []
+    create_task.side_effect = lambda coro, **_kwargs: lookups.append(coro)
+    mass = cast("Any", prov.mass)
+    source = mass.get_providers_supporting_feature.return_value[0]
+    source.get_similar_tracks = AsyncMock(
+        return_value=[_track(f"extra{index}") for index in range(found)]
+    )
+    mass.cache.set = AsyncMock()
+
+    await prov.get_dynamic_tracks([seed], top_up_similar=True)
+    await lookups[0]
+
+    assert mass.cache.set.await_args.kwargs["expiration"] == expiration
+
+
+@pytest.mark.parametrize(
+    ("media_types", "top_up_similar"),
+    [
+        ([MediaType.TRACK], False),
+        ([MediaType.ALBUM], True),
+        ([MediaType.TRACK, MediaType.TRACK], True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_other_batches_are_not_topped_up(
+    media_types: list[MediaType], top_up_similar: bool
+) -> None:
+    """Without the option, or for anything but one track, no extra tracks are looked up."""
+    seeds = [_seed(media_type, f"s{index}") for index, media_type in enumerate(media_types)]
+    prov = _make_provider({seed.item_id: [_track(seed.item_id)] for seed in seeds}, [_track("x")])
+    create_task = _add_metadata_source(prov)
+
+    await prov.get_dynamic_tracks(
+        cast("Any", seeds), include_base_tracks=True, top_up_similar=top_up_similar
+    )
+
+    create_task.assert_not_called()
+    cast("Any", prov.mass.cache.get).assert_not_awaited()

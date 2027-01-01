@@ -1,18 +1,28 @@
 """Test Audible Provider."""
 
 import json
+import logging
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import audible
 import httpx
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import ProviderUnavailableError, RateLimited, RetriesExhausted
-from music_assistant_models.media_items import PodcastEpisode
+from music_assistant_models.media_items import (
+    Audiobook,
+    MediaItemCollection,
+    PodcastEpisode,
+    ProviderMapping,
+)
 
+from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.audible import Audibleprovider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -58,6 +68,7 @@ def provider(mass_mock: AsyncMock) -> Audibleprovider:
     manifest = MagicMock()
     manifest.domain = "audible"
     config = MagicMock()
+    config.instance_id = "audible_test"
 
     def get_value(key: str) -> str | None:
         if key == "locale":
@@ -122,6 +133,141 @@ async def test_pagination_get_library(helper: AudibleHelper) -> None:
         calls = mock_call.call_args_list
         assert calls[0].kwargs["page"] == 1
         assert calls[1].kwargs["page"] == 2
+        assert "series" in calls[0].kwargs["response_groups"].split(",")
+
+
+async def test_series_are_parsed_from_the_library_listing(helper: AudibleHelper) -> None:
+    """The series come from the listing, also when the details of the book are cached."""
+    record = {"asin": "B000000001", "title": "Book"}
+    series = [
+        {"asin": "B00SERIES1", "title": "Saga", "sequence": "2.5", "url": "/pd/Saga"},
+        {"asin": "B00SERIES2", "title": "Universe", "sequence": "", "url": "/pd/Universe"},
+    ]
+    with patch.object(helper.mass.cache, "get", AsyncMock(return_value=record)):
+        book = await helper._process_audiobook_item({**record, "series": series})
+        standalone = await helper._process_audiobook_item(record)
+
+    assert book is not None
+    assert book.metadata.collections == [
+        MediaItemCollection(title="Saga", sequence="2.5"),
+        MediaItemCollection(title="Universe", sequence=None),
+    ]
+    assert standalone is not None
+    assert standalone.metadata.collections == []
+
+
+async def test_sync_adds_series_to_an_existing_book(
+    provider: Audibleprovider, helper: AudibleHelper, music_mass: MusicAssistant
+) -> None:
+    """A library book gets its series on the next sync, and keeps the stored progress."""
+    provider.mass = music_mass
+    listener = User(user_id="listener", username="listener", role=UserRole.USER)
+    auth = music_mass.webserver.auth
+    record: dict[str, Any] = {"asin": "B000000001", "title": "Book"}
+
+    async def library() -> AsyncGenerator[Audiobook]:
+        yield helper._parse_audiobook(record)
+
+    with (
+        patch.object(provider, "get_library_audiobooks", library),
+        patch.object(auth, "list_users", AsyncMock(return_value=[listener])),
+        patch.object(auth, "get_user", AsyncMock(return_value=listener)),
+    ):
+        (item_id,) = await provider._sync_library_audiobooks()
+        await music_mass.music.mark_item_played(
+            helper._parse_audiobook(record),
+            fully_played=False,
+            seconds_played=300,
+            userid=listener.user_id,
+        )
+        record["series"] = [{"asin": "B00SERIES1", "title": "Saga", "sequence": "2"}]
+        assert await provider._sync_library_audiobooks() == {item_id}
+
+    collection = await music_mass.music.audiobooks.get_collection("audiobook___Saga")
+    assert [book.item_id for book in collection.items] == [str(item_id)]
+    progress = await music_mass.music.database.get_row(
+        DB_TABLE_MEDIA_PROGRESS, {"provider": provider.instance_id, "item_id": record["asin"]}
+    )
+    assert progress is not None
+    assert progress["seconds_played"] == 300
+
+
+@pytest.mark.parametrize(
+    ("summaries", "expected"),
+    [
+        (
+            {"extended_product_description": "<p>Long.</p>", "publisher_summary": "Short."},
+            "Long.",
+        ),
+        (
+            {
+                "extended_product_description": None,
+                "publisher_summary": "<p>Short.</p>",
+                "merchandising_summary": "Teaser.",
+            },
+            "Short.",
+        ),
+        ({"publisher_summary": "<p> </p>", "merchandising_summary": "Teaser."}, "Teaser."),
+        ({"extended_product_description": None}, None),
+        ({}, None),
+    ],
+)
+def test_description_falls_back_to_the_summaries(
+    helper: AudibleHelper, summaries: dict[str, Any], expected: str | None
+) -> None:
+    """A book gets the first text Audible has for it, and no description without any."""
+    book = helper._parse_audiobook({"asin": "B000000001", "title": "Book", **summaries})
+    assert book.metadata.description == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "listed", "expected", "updates"),
+    [
+        ((None, 0), ("The coast.", 65), ("The coast.", 3900), 1),
+        ((None, 65), ("The coast.", 65), ("The coast.", 3900), 1),
+        (("My own text.", 0), ("The coast.", 65), ("My own text.", 3900), 1),
+        (("My own text.", 65), ("The coast.", 65), ("My own text.", 3900), 0),
+        ((None, 0), (None, 0), (None, 0), 0),
+    ],
+)
+async def test_sync_fills_in_missing_details_once(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    music_mass: MusicAssistant,
+    stored: tuple[str | None, int],
+    listed: tuple[str | None, int],
+    expected: tuple[str | None, int],
+    updates: int,
+) -> None:
+    """A sync adds the description and duration a library book lacks, and keeps stored ones."""
+    provider.mass = music_mass
+    controller = music_mass.music.audiobooks
+    details = stored
+
+    async def library() -> AsyncGenerator[Audiobook]:
+        yield helper._parse_audiobook(
+            {
+                "asin": "B000000001",
+                "title": "Book",
+                "publisher_summary": details[0],
+                "runtime_length_min": details[1],
+            }
+        )
+
+    with (
+        patch.object(provider, "get_library_audiobooks", library),
+        patch.object(
+            controller, "update_item_in_library", wraps=controller.update_item_in_library
+        ) as update,
+    ):
+        (item_id,) = await provider._sync_library_audiobooks()
+        details = listed
+        for _ in range(2):
+            await provider._sync_library_audiobooks()
+
+    assert update.await_count == updates
+    book = await controller.get_library_item(item_id)
+    assert (book.metadata.description, book.duration) == expected
 
 
 async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:
@@ -212,12 +358,100 @@ async def test_set_last_position_without_cache(
         assert call_args["body"]["acr"] == "fetched_acr"
 
 
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected_log"),
+    [
+        (204, None, "Successfully reported position"),
+        (404, {"message": "Not found"}, "Unexpected error reporting position"),
+    ],
+)
+async def test_set_last_position_response(
+    helper: AudibleHelper,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+    payload: dict[str, str] | None,
+    expected_log: str,
+) -> None:
+    """Accept empty successful responses and retain Audible's HTTP error handling."""
+    asin = "B001"
+    helper._acr_cache[(asin, MediaType.AUDIOBOOK)] = "acr"
+    transport = httpx.MockTransport(lambda _: httpx.Response(status_code, json=payload))
+    async with audible.AsyncClient(
+        audible.Authenticator(), country_code="de", transport=transport
+    ) as client:
+        client.session.auth = httpx.Auth()
+        helper.client = client
+        with caplog.at_level(logging.DEBUG):
+            await helper.set_last_position(asin, 10)
+
+    assert expected_log in caplog.text
+    assert "JSON parsing failed" not in caplog.text
+
+
 def _status_error(
     error: type[audible.exceptions.StatusError], status: int, headers: dict[str, str] | None = None
 ) -> audible.exceptions.StatusError:
     """Return the error the Audible client raises for the given HTTP status."""
     request = httpx.Request("GET", "https://api.audible.com/1.0/library")
     return error(httpx.Response(status, headers=headers, request=request), {"message": "refused"})
+
+
+@pytest.mark.parametrize(
+    ("library_instance", "cached_acr", "should_request_license", "should_report"),
+    [
+        ("audible_other", False, False, False),
+        ("audible_other", True, False, True),
+        ("audible_test", False, True, True),
+        (None, False, True, True),
+    ],
+    ids=["other-library", "already-licensed", "own-library", "unknown-library"],
+)
+async def test_report_audiobook_progress_across_accounts(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    audible_client_mock: AsyncMock,
+    library_instance: str | None,
+    cached_acr: bool,
+    should_request_license: bool,
+    should_report: bool,
+) -> None:
+    """Avoid an unlicensed account's 404 while preserving valid position updates."""
+    asin = "B001"
+    book = Audiobook(
+        item_id="1",
+        provider="library",
+        name="Book",
+        provider_mappings={
+            ProviderMapping(
+                item_id=asin,
+                provider_domain="audible",
+                provider_instance=instance_id,
+                in_library=True if instance_id == library_instance else None,
+            )
+            for instance_id in ("audible_test", "audible_other")
+        },
+    )
+    provider.helper = helper
+    audible_client_mock.get.return_value = {}
+    audible_client_mock.post.return_value = {
+        "content_license": {"acr": "acr", "license_response": "https://example.com/stream"}
+    }
+    if cached_acr:
+        helper._acr_cache[(asin, MediaType.AUDIOBOOK)] = "acr"
+    elif library_instance == "audible_other":
+        audible_client_mock.post.side_effect = _status_error(audible.exceptions.NotFoundError, 404)
+
+    await provider.on_played(MediaType.AUDIOBOOK, asin, False, 30, book, is_playing=True)
+    await provider.on_played(MediaType.AUDIOBOOK, asin, False, 60, book, is_playing=True)
+
+    assert audible_client_mock.post.await_count == int(should_request_license)
+    assert audible_client_mock.put.await_count == 2 * should_report
+    if should_report:
+        audible_client_mock.put.assert_awaited_with(
+            f"lastpositions/{asin}",
+            body={"acr": "acr", "asin": asin, "position_ms": 60000},
+            response_callback=ANY,
+        )
 
 
 async def test_every_api_request_takes_a_throttler_slot(

@@ -150,6 +150,7 @@ from .constants import (
     ABS_BROWSE_ITEMS_PODCAST_TO_PATH,
     ABS_SHELF_ID_ICONS,
     ABS_SHELF_ID_TRANSLATION_KEY,
+    ABS_SHELF_IDS_ENABLED_BY_DEFAULT,
     AIOHTTP_TIMEOUT,
     CACHE_CATEGORY_LIBRARIES,
     CACHE_KEY_LIBRARIES,
@@ -651,9 +652,7 @@ for more details.
                 self.logger.debug(
                     "Removing a playlist with no tracks from MA library, %s", ma_playlist.name
                 )
-                await self.mass.music.remove_item_from_library(
-                    media_type=MediaType.PLAYLIST, library_item_id=ma_playlist.item_id
-                )
+                await self.mass.music.playlists.remove_item_from_library(ma_playlist.item_id)
             return []
         # the user has the progress of all items, one call instead of one per item
         progresses = {(x.library_item_id, x.episode_id): x for x in await self._media_progress()}
@@ -1850,8 +1849,8 @@ for more details.
                 provider_instance_id_or_domain=self.instance_id,
             )
             if mass_item is not None:
-                await self.mass.music.remove_item_from_library(
-                    media_type=media_type, library_item_id=mass_item.item_id
+                await self.mass.music.get_controller(media_type).remove_item_from_library(
+                    mass_item.item_id
                 )
                 self.logger.debug('Removed %s "%s" via socket.', media_type.value, mass_item.name)
 
@@ -2290,6 +2289,7 @@ for more details.
                     translation_key=ABS_SHELF_ID_TRANSLATION_KEY.get(shelf_id),
                     items=UniqueList(recommendation_items),
                     provider=self.instance_id,
+                    enabled_by_default=shelf_id in ABS_SHELF_IDS_ENABLED_BY_DEFAULT,
                 )
             )
 
@@ -2304,6 +2304,7 @@ for more details.
             icon="mdi-bookshelf",
             translation_key="library" if single_library else "libraries",
             provider=self.instance_id,
+            enabled_by_default=False,
         )
 
     def _browse_recommendation_items(

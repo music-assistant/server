@@ -1,10 +1,10 @@
 """
 MilkDrop Visualizer Plugin for Music Assistant.
 
-Reads the PCM Music Assistant already decodes for a playing player and relays
-time-domain waveform frames over a WebSocket endpoint on the MA webserver. The
-MA web frontend feeds these frames to the Butterchurn (MilkDrop) renderer in
-the now-playing views.
+Turns the MilkDrop visualizer of the MA web frontend on: a Butterchurn (MilkDrop)
+renderer in the now-playing views, which draws the waveform that the streams
+controller relays of what a player plays. This plugin holds its preferences for
+dashboards and logs what a display can render.
 """
 
 from __future__ import annotations

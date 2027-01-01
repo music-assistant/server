@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter, defaultdict
+from itertools import takewhile
 from typing import TYPE_CHECKING
 
 from music_assistant_models.media_items import Track
@@ -89,7 +90,7 @@ class SmartShuffle:
         """
         Return the items reordered with recency-aware smart shuffle.
 
-        While Smart Fades is active only the first batch is ordered for its transitions; playback
+        While Smart Fades plans the transitions only the first batch is ordered for them; playback
         orders the next batches.
 
         :param queue: The queue being (re)shuffled; its owner scopes the play history.
@@ -99,7 +100,7 @@ class SmartShuffle:
         queue_data = self.queues.queue_data(queue.queue_id)
         windows = self.windows()
         snapshot = await self.mass.music.recency.snapshot(windows, userid=queue_data.userid)
-        if queue.smart_fades_active:
+        if queue.smart_fades_active and self.mass.streams.plans_smart_fades(queue.queue_id):
             arranged = await _arrange_for_smart_fades(
                 self.mass, items, snapshot, windows, preceding_item=preceding_item
             )
@@ -165,6 +166,9 @@ class SmartShuffle:
         start = until_index + 1
         if not (batch := items[start : start + SMART_FADE_ORDERING_BATCH]):
             return
+        # a batch holds either the user's own items or Autoplay's, so Autoplay's stay behind
+        autoplay_batch = batch[0].added_by_autoplay
+        batch = list(takewhile(lambda item: item.added_by_autoplay == autoplay_batch, batch))
         ordered = await order_queue_items(
             self.mass,
             batch,
@@ -213,6 +217,7 @@ class SmartShuffle:
             and not queue.is_dynamic
             and self.is_enabled(queue.queue_id)
             and queue.smart_fades_active
+            and self.mass.streams.plans_smart_fades(queue.queue_id)
         )
 
 

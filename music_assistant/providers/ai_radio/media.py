@@ -18,6 +18,7 @@ from music_assistant_models.media_items import (
 )
 
 from .constants import FALLBACK_TRACK_SECONDS
+from .helpers import station_custom_image
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -185,7 +186,9 @@ class AIRadioMediaMixin:
         return kept
 
     async def _show_thumb(self, station: dict[str, Any]) -> MediaItemImage:
-        """Return the source playlist's thumb, or the AI Radio cover when it has none."""
+        """Return the uploaded picture, else the source playlist's thumb, else the AI Radio cover."""
+        if custom_image := station_custom_image(station):
+            return custom_image
         # library only: no provider round trip at startup and no per-user visibility filter
         playlist = await self.mass.music.playlists.get_library_item_by_prov_id(
             str(station.get("source_playlist_id", "")),

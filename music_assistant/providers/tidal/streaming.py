@@ -15,12 +15,13 @@ import aiohttp
 import defusedxml.ElementTree as DefusedET
 from aiohttp import web
 from music_assistant_models.enums import ContentType, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, RetriesExhausted
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.helpers.aiohttp_client import encoded_request_url
 
+from .atmos import DOLBY_ATMOS, atmos_audio_format
 from .constants import CONF_QUALITY
 
 if TYPE_CHECKING:
@@ -105,35 +106,45 @@ class TidalStreamingManager:
             url, bts_codec = self._get_direct_url(stream_data)
 
         # 5. Determine format
-        audio_quality = stream_data.get("audioQuality")
-        if audio_quality in ("HIRES_LOSSLESS", "HI_RES_LOSSLESS", "LOSSLESS"):
-            content_type = ContentType.FLAC
-        elif codec := (bts_codec or stream_data.get("codec")):
-            content_type = ContentType.try_parse(codec)
+        audio_mode = stream_data.get("audioMode", "STEREO")
+        if audio_mode == DOLBY_ATMOS:
+            resolved_audio_format = atmos_audio_format()
         else:
-            content_type = ContentType.MP4
-
-        resolved_audio_format = AudioFormat(
-            content_type=content_type,
-            sample_rate=stream_data.get("sampleRate", 44100),
-            bit_depth=stream_data.get("bitDepth", 16),
-            channels=2,
-        )
+            audio_quality = stream_data.get("audioQuality")
+            if audio_quality in ("HIRES_LOSSLESS", "HI_RES_LOSSLESS", "LOSSLESS"):
+                content_type = ContentType.FLAC
+            elif codec := (bts_codec or stream_data.get("codec")):
+                content_type = ContentType.try_parse(codec)
+            else:
+                content_type = ContentType.MP4
+            resolved_audio_format = AudioFormat(
+                content_type=content_type,
+                sample_rate=stream_data.get("sampleRate", 44100),
+                bit_depth=stream_data.get("bitDepth", 16),
+                channels=2,
+            )
 
         self.provider.play_reporting.register_stream(
             item_id=track.item_id,
             quality=stream_data.get("audioQuality", "LOSSLESS"),
             asset_presentation=stream_data.get("assetPresentation", "FULL"),
-            audio_mode=stream_data.get("audioMode", "STEREO"),
+            audio_mode=audio_mode,
         )
 
-        loudness = _loudness_from_gain(stream_data.get("trackReplayGain"))
-        loudness_album = _loudness_from_gain(stream_data.get("albumReplayGain"))
+        loudness: float | None = None
+        loudness_album: float | None = None
+        # the gain in the answer for an Atmos stream does not describe its audio
+        if audio_mode != DOLBY_ATMOS:
+            loudness = _loudness_from_gain(stream_data.get("trackReplayGain"))
+            loudness_album = _loudness_from_gain(stream_data.get("albumReplayGain"))
 
+        # a request for an Atmos edition that gets no Atmos stream is answered with its stereo
+        # version, another track: what is kept of the audio goes under the id of that track
+        stream_item_id = str(stream_data.get("trackId", track.item_id))
         if loudness is not None:
             self.mass.create_task(
                 self.mass.streams.audio_analysis.set_track_loudness(
-                    item_id=track.item_id,
+                    item_id=stream_item_id,
                     provider_instance_id_or_domain=self.provider.instance_id,
                     loudness=loudness,
                     loudness_album=loudness_album,
@@ -141,7 +152,7 @@ class TidalStreamingManager:
             )
 
         return StreamDetails(
-            item_id=track.item_id,
+            item_id=stream_item_id,
             provider=self.provider.instance_id,
             audio_format=resolved_audio_format,
             stream_type=StreamType.HTTP,
@@ -155,16 +166,25 @@ class TidalStreamingManager:
 
     async def _fetch_playback_info(self, track_id: str, quality: Any) -> dict[str, Any]:
         """Fetch the (unofficial) playback info for a track."""
-        stream_data = await self.api.get(
-            f"tracks/{track_id}/playbackinfopostpaywall",
-            params={
-                "playbackmode": "STREAM",
-                "assetpresentation": "FULL",
-                "audioquality": quality,
-                # MA has no surround pipeline, so never ask for the Atmos asset.
-                "immersiveaudio": "false",
-            },
-        )
+        endpoint = f"tracks/{track_id}/playbackinfopostpaywall"
+        params = {
+            "playbackmode": "STREAM",
+            "assetpresentation": "FULL",
+            "audioquality": quality,
+            "immersiveaudio": "false",
+        }
+        stream_data: dict[str, Any] | None = None
+        if self.provider.dolby_atmos_enabled:
+            # immersive audio only changes the answer for an Atmos edition, which otherwise
+            # gives the stereo version of its track. Tidal refuses the Atmos stream of some
+            # editions with a server error: those play their stereo version, without first
+            # retrying what it refused
+            with suppress(RetriesExhausted):
+                stream_data = await self.api.get(
+                    endpoint, params=params | {"immersiveaudio": "true"}, retry_api_error=False
+                )
+        if stream_data is None:
+            stream_data = await self.api.get(endpoint, params=params)
         self.provider.logger.debug(
             "Playback info for track %s: audioQuality=%s, audioMode=%s, manifestMimeType=%s",
             track_id,

@@ -24,7 +24,12 @@ from yandex_music import Artist as YandexArtist
 from yandex_music import ClientAsync, MixLink, Search, SessionEvent, TrackShort
 from yandex_music import Playlist as YandexPlaylist
 from yandex_music import Track as YandexTrack
-from yandex_music.exceptions import BadRequestError, NetworkError, UnauthorizedError
+from yandex_music.exceptions import (
+    BadRequestError,
+    NetworkError,
+    NotFoundError,
+    UnauthorizedError,
+)
 
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.throttle_retry import (
@@ -696,6 +701,8 @@ class YandexMusicClient:
         try:
             tracks = await self._call_with_retry(lambda c: c.tracks([track_id]))
             return tracks[0] if tracks else None
+        except UnauthorizedError as err:
+            raise LoginFailed("Yandex Music denied access to track details") from err
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching track %s: %s", track_id, err)
             return None
@@ -958,6 +965,9 @@ class YandexMusicClient:
             if isinstance(result, list):
                 return result[0] if result else None
             return result
+        except NotFoundError as err:
+            LOGGER.debug("Playlist %s/%s not found: %s", user_id, playlist_id, err)
+            return None
         except BadRequestError as err:
             LOGGER.error("Error fetching playlist %s/%s: %s", user_id, playlist_id, err)
             return None
@@ -982,6 +992,8 @@ class YandexMusicClient:
                 lambda c: c.tracks_download_info(track_id, get_direct_links=get_direct_links)
             )
             return result or []
+        except UnauthorizedError as err:
+            raise LoginFailed("Yandex Music denied access to track download info") from err
         except (BadRequestError, NetworkError, ProviderUnavailableError) as err:
             LOGGER.error("Error fetching download info for track %s: %s", track_id, err)
             return []
@@ -1547,6 +1559,8 @@ class YandexMusicClient:
         so it is explicitly excluded.
         """
         if isinstance(err, BadRequestError):
+            return False
+        if isinstance(err, NotFoundError):
             return False
         if isinstance(err, NetworkError) and not self._is_rate_limit_error(err):
             return True

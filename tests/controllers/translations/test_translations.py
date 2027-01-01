@@ -343,6 +343,22 @@ async def test_catalog_loading_and_lazy_locale(
     assert ctrl.get_translation("common.settings.username.label", "nl") == "Gebruikersnaam"
 
 
+async def test_empty_translation_falls_back_to_english(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text that a locale file leaves empty reads in English."""
+    (tmp_path / "en.json").write_text('{"common.media.genre.blues.name": "Blues"}')
+    (tmp_path / "pt_PT.json").write_text('{"common.media.genre.blues.name": ""}')
+    monkeypatch.setattr(translations_module, "TRANSLATIONS_PATH", str(tmp_path))
+    monkeypatch.setattr(translations_module, "SOURCE_FILE", str(tmp_path / "en.json"))
+
+    ctrl = _make_controller()
+    await ctrl.setup(None)  # type: ignore[arg-type]
+    await ctrl.ensure_locale_loaded("pt_PT")
+
+    assert ctrl.get_translation("common.media.genre.blues.name", "pt_PT") == "Blues"
+
+
 def _nl_controller() -> TranslationController:
     """Build a controller pre-populated with English source + an nl translation bundle."""
     ctrl = _make_controller()
@@ -554,7 +570,7 @@ def test_core_owned_strings_moved_out_of_common() -> None:
     )
     # stream-server config entries moved to core.streams
     assert "core.streams.config_entries.publish_ip.label" in source
-    assert "core.streams.config_entries.background_scan_concurrency.label" in source
+    assert "core.streams.config_entries.analysis_speed.label" in source
     assert "core.streams.config_entries.volume_normalization_radio.label" in source
     # none of the relocated keys remain in common
     assert not any(key.startswith("common.background_task.") for key in source)
@@ -586,6 +602,23 @@ def test_setup_flow_finish_library_sync_is_shared() -> None:
         serialized["description"]
         == ctrl._source["common.setup_flow.finish_library_sync.description"]
     )
+
+
+@pytest.mark.parametrize("reason", ["timed_out", "replaced", "internal_error"])
+def test_setup_flow_abort_reasons_are_shared(reason: str) -> None:
+    """A setup that the engine ends says why, for a provider without texts for it."""
+    ctrl = _make_controller()
+    ctrl._source = build_translations_source()
+    step = SetupFlowStep(
+        flow_id="test",
+        step_id="abort",
+        type=FlowStepType.ABORT,
+        reason=reason,
+        translation_owner="provider.qobuz",
+    )
+    with _active_resolver(ctrl, None):
+        serialized = step.to_dict()
+    assert serialized["reason"] == ctrl._source[f"common.setup_flow.abort.{reason}"]
 
 
 def test_setup_flow_field_errors_are_shared() -> None:
@@ -777,6 +810,7 @@ def _error_keys_of(package: str) -> list[tuple[str, str, str, int | None]]:
     owners = {
         "self.translation_owner": own,
         "translation_owner": own,
+        "self.queues.translation_owner": own,
         "self.mass.players.translation_owner": "core.players",
         "self.players.translation_owner": "core.players",
     }

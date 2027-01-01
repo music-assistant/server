@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import platform
 import plistlib
@@ -21,7 +22,14 @@ from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
 from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
-from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE, AirPlayRemoteCommand
+from .constants import (
+    AIRPLAY_AAC_BIT_RATE,
+    AIRPLAY_AAC_FORMAT,
+    AIRPLAY_BUFFER_DEPTH_DEFAULTS,
+    AIRPLAY_DISCOVERY_TYPE,
+    AIRPLAY_VOLUME_DB_PER_POINT,
+    AirPlayRemoteCommand,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
@@ -43,6 +51,15 @@ _CLI_BINARY_CHECK_TIMEOUT = 15.0
 # Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
+# Samsung receivers read an AirPlay volume as linear amplitude: their level 0 is the
+# amplitude of -30 dB, the bottom of the AirPlay scale, and their level 100 that of 0 dB.
+_SAMSUNG_MIN_AMPLITUDE = 10 ** (-30 / 20)
+_PCM_SAMPLE_SIZES: dict[ContentType, int] = {
+    ContentType.PCM_S16LE: 2,
+    ContentType.PCM_S24LE: 3,
+    ContentType.PCM_S32LE: 4,
+    ContentType.PCM_F32LE: 4,
+}
 
 
 def cli_clock_time(clock: TimelineClock) -> float:
@@ -92,6 +109,26 @@ def convert_airplay_volume(value: float) -> int:
     value = max(airplay_min, min(airplay_max, value))
     portion = (value - airplay_min) * 100.0 / (airplay_max - airplay_min)
     return max(0, min(100, round(portion)))
+
+
+def samsung_level_to_airplay_volume(level: int) -> float:
+    """
+    Return the AirPlay volume (dB) that a Samsung receiver plays at the given level.
+
+    :param level: The level of the device, 0 to 100.
+    """
+    portion = max(0, min(100, level)) / 100
+    return 20 * math.log10(_SAMSUNG_MIN_AMPLITUDE + portion * (1 - _SAMSUNG_MIN_AMPLITUDE))
+
+
+def airplay_volume_to_samsung_level(value: float) -> int:
+    """
+    Return the level (0 to 100) a Samsung receiver is at for the given AirPlay volume.
+
+    :param value: The AirPlay volume in dB.
+    """
+    portion = (10 ** (value / 20) - _SAMSUNG_MIN_AMPLITUDE) / (1 - _SAMSUNG_MIN_AMPLITUDE)
+    return max(0, min(100, round(portion * 100)))
 
 
 def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911, C901
@@ -228,6 +265,36 @@ def is_homepod(manufacturer: str, model: str) -> bool:
 def is_homeview(manufacturer: str, model: str) -> bool:
     """Check if a device identifies as a HomeView."""
     return manufacturer.lower().startswith("apple") and "homeview" in model.lower()
+
+
+def is_samsung(manufacturer: str) -> bool:
+    """Check if a device identifies as a Samsung receiver."""
+    return manufacturer.lower().startswith("samsung")
+
+
+def level_to_stored_volume(manufacturer: str, level: int) -> float:
+    """
+    Return the value to store for a level of a receiver, on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param level: The level of the receiver, 0 to 100.
+    """
+    if is_samsung(manufacturer):
+        # two decimals, as whole points are too coarse to give every level back
+        return round(100 + samsung_level_to_airplay_volume(level) / AIRPLAY_VOLUME_DB_PER_POINT, 2)
+    return level
+
+
+def stored_volume_to_level(manufacturer: str, stored_volume: float) -> int:
+    """
+    Return the level (0 to 100) of a receiver for a value stored on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param stored_volume: The stored value.
+    """
+    if is_samsung(manufacturer):
+        return airplay_volume_to_samsung_level((stored_volume - 100) * AIRPLAY_VOLUME_DB_PER_POINT)
+    return int(stored_volume)
 
 
 def default_hires_enabled(manufacturer: str, model: str) -> bool:
@@ -423,6 +490,8 @@ class ReceiverInfo:
     device_id: str | None = None
     # the audio formats it advertises, as a bitmask; zero when it publishes no format tables
     audio_formats: int = 0
+    # whether it lists AAC for its buffered stream, the only one that carries it
+    lists_aac: bool = False
 
 
 async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> ReceiverInfo:
@@ -451,11 +520,13 @@ async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> Rec
         return ReceiverInfo()
     # the same id the device advertises as deviceid in its _airplay._tcp record
     device_id = info.get("deviceID")
+    buffered_formats = _parse_format_table(info, "bufferStream")
     return ReceiverInfo(
         device_id=device_id
         if isinstance(device_id, str) and is_valid_mac_address(device_id)
         else None,
-        audio_formats=_parse_format_tables(info),
+        audio_formats=_parse_format_table(info, "audioStream") | buffered_formats,
+        lists_aac=bool(buffered_formats & AIRPLAY_AAC_FORMAT),
     )
 
 
@@ -563,17 +634,30 @@ def serialize_txt_records(discovery_info: AsyncServiceInfo) -> str:
     return " ".join(pairs)
 
 
-def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
+def cli_frame_size(pcm_format: AudioFormat) -> int:
     """
-    Determine the output format ffmpeg must encode to for the cliairplay binary.
+    Return the size in bytes of one frame of the PCM the cliairplay binary is fed.
 
-    The cliairplay binary always uses ALAC encoding internally.
+    :param pcm_format: The PCM format fed to the binary's stdin.
+    """
+    # at 24-bit the binary is fed s32le, so the size follows the content type, not the bit depth
+    sample_size = _PCM_SAMPLE_SIZES.get(pcm_format.content_type, pcm_format.bit_depth // 8)
+    return sample_size * pcm_format.channels
+
+
+def get_final_output_format(audio_format: AudioFormat, codec: ContentType) -> AudioFormat:
+    """
+    Return the format the cliairplay binary sends to the receiver.
+
+    :param audio_format: The PCM format fed to the binary's stdin.
+    :param codec: The codec the binary encodes it in, ALAC or AAC.
     """
     return AudioFormat(
-        content_type=ContentType.ALAC,
+        content_type=codec,
         sample_rate=audio_format.sample_rate,
         bit_depth=audio_format.bit_depth,
         channels=audio_format.channels,
+        bit_rate=AIRPLAY_AAC_BIT_RATE if codec == ContentType.AAC else None,
     )
 
 
@@ -643,21 +727,25 @@ def supported_remote_commands(
     return [command for command, is_supported in supported.items() if is_supported]
 
 
-def _parse_format_tables(info: dict[str, Any]) -> int:
-    """Return the union of the format tables in a receiver's /info response."""
+def _parse_format_table(info: dict[str, Any], stream: str) -> int:
+    """
+    Return the audio formats a receiver's /info response lists for a stream, as a bitmask.
+
+    :param info: The parsed /info response.
+    :param stream: The stream: audioStream (realtime) or bufferStream (buffered).
+    """
     # Each stream advertises its formats either as a list of bit indices in
     # supportedAudioFormatsExtended, or as a plain mask in the older
     # supportedFormats. A device can use a different shape per stream.
     extended = info.get("supportedAudioFormatsExtended")
     legacy = info.get("supportedFormats")
     formats = 0
-    for stream in ("audioStream", "bufferStream"):
-        if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
-            for bit in bits:
-                if isinstance(bit, int) and 0 <= bit < 64:
-                    formats |= 1 << bit
-        elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
-            formats |= mask
+    if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
+        for bit in bits:
+            if isinstance(bit, int) and 0 <= bit < 64:
+                formats |= 1 << bit
+    elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
+        formats = mask
     return formats
 
 

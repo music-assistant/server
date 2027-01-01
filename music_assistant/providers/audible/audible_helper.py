@@ -20,6 +20,7 @@ import audible
 import audible.exceptions
 import audible.register
 from audible import AsyncClient
+from audible.client import raise_for_status
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -38,6 +39,7 @@ from music_assistant_models.media_items import (
     AudioFormat,
     ItemMapping,
     MediaItemChapter,
+    MediaItemCollection,
     MediaItemImage,
     Podcast,
     PodcastEpisode,
@@ -231,6 +233,7 @@ class AudibleHelper:
             "product_desc",
             "product_details",
             "product_extended_attrs",
+            "series",
         ]
 
         async for item in self._fetch_library_items(
@@ -262,7 +265,7 @@ class AudibleHelper:
             f"library/{asin}",
             response_groups="""
                 contributors, media, price, product_attrs, product_desc, product_details,
-                product_extended_attrs,is_finished
+                product_extended_attrs,is_finished,series
                 """,
         )
 
@@ -392,7 +395,12 @@ class AudibleHelper:
         return result[0] if result else 0
 
     async def set_last_position(
-        self, asin: str, pos: int, media_type: MediaType = MediaType.AUDIOBOOK
+        self,
+        asin: str,
+        pos: int,
+        media_type: MediaType = MediaType.AUDIOBOOK,
+        *,
+        lookup_acr: bool = True,
     ) -> None:
         """
         Report last position to Audible.
@@ -400,6 +408,7 @@ class AudibleHelper:
         :param asin: The content ID (audiobook or podcast episode).
         :param pos: Position in seconds.
         :param media_type: The type of media (audiobook or podcast episode).
+        :param lookup_acr: Whether to request a license to obtain an uncached content reference.
         """
         if not asin or asin == "error" or pos <= 0:
             return
@@ -407,9 +416,10 @@ class AudibleHelper:
         try:
             position_ms = pos * 1000
 
-            # Try to get ACR from cache first
             acr = self._acr_cache.get((asin, media_type))
             if not acr:
+                if not lookup_acr:
+                    return
                 stream_details = await self.get_stream(asin=asin, media_type=media_type)
                 acr = stream_details.data.get("acr")
 
@@ -421,6 +431,7 @@ class AudibleHelper:
                 "put",
                 f"lastpositions/{asin}",
                 body={"acr": acr, "asin": asin, "position_ms": position_ms},
+                response_callback=raise_for_status,
             )
 
             self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)
@@ -786,6 +797,7 @@ class AudibleHelper:
 
             items_processed_this_page = 0
             for item in items:
+                await asyncio.sleep(0)
                 # Filter by content type if specified
                 if content_types and item.get("content_delivery_type") not in content_types:
                     continue
@@ -824,7 +836,10 @@ class AudibleHelper:
 
         try:
             if cached_book is not None:
-                return self._parse_audiobook(cached_book)
+                # the listing holds the current series, the cached details may predate them
+                return self._parse_audiobook(
+                    {**cached_book, "series": audiobook_data.get("series")}
+                )
             return self._parse_audiobook(audiobook_data)
         except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
             self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
@@ -837,8 +852,9 @@ class AudibleHelper:
         This makes additional API calls and should only be used for full audiobook details,
         not during library sync.
         """
-        # Fetch chapters
-        chapters_data = await self._fetch_chapters(asin=asin)
+        chapters_data, position = await asyncio.gather(
+            self._fetch_chapters(asin=asin), self.get_last_position(asin=asin)
+        )
         if chapters_data:
             chapters: list[MediaItemChapter] = [
                 self._parse_chapter_data(chapter, idx) for idx, chapter in enumerate(chapters_data)
@@ -854,8 +870,7 @@ class AudibleHelper:
                     "Error calculating duration from chapters for %s: %s", asin, exc
                 )
 
-        # Fetch resume position
-        book.resume_position_ms = await self.get_last_position(asin=asin)
+        book.resume_position_ms = position
 
     async def _fetch_chapters(self, asin: str) -> list[dict[str, Any]]:
         """Fetch chapter data for an audiobook."""
@@ -1080,10 +1095,17 @@ class AudibleHelper:
 
         # Set metadata
         book.metadata.copyright = audiobook_data.get("copyright")
-        book.metadata.description = _html_to_txt(
-            str(audiobook_data.get("extended_product_description", ""))
-        )
+        for field in ("extended_product_description", "publisher_summary", "merchandising_summary"):
+            raw = audiobook_data.get(field)
+            if isinstance(raw, str) and (description := _html_to_txt(raw).strip()):
+                book.metadata.description = description
+                break
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
+        # a book without a series has no series key, one without a volume number an empty sequence
+        book.metadata.collections = UniqueList(
+            MediaItemCollection(title=series["title"], sequence=series.get("sequence") or None)
+            for series in audiobook_data.get("series") or []
+        )
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
                 parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)

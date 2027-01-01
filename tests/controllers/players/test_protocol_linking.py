@@ -660,6 +660,31 @@ async def test_protocol_stored_for_a_player_attaches_to_it_without_waiting(
     assert scenario.events(*PLAYER_EVENTS) == []
 
 
+async def test_zone_keeps_its_player_while_a_protocol_without_a_zone_is_away(
+    scenario: Scenario,
+) -> None:
+    """A second zone merged with a protocol that reports no zone gets its player back first."""
+    bluesound = await scenario.add_provider("bluesound")
+    hass = await scenario.add_provider("hass_players")
+    zone = bluesound.protocol(
+        "zone_2", "Den", identifiers={**KITCHEN, IdentifierType.ZONE: "zone_2"}
+    )
+    entity = hass.protocol("media_player.den", "Den")
+    await scenario.register(zone)
+    await scenario.register(entity)
+    zone_player = scenario.player_of(zone)
+    entity_player = scenario.player_of(entity)
+    assert zone_player is not None
+    assert entity_player is not None
+    await scenario.mass.players.merge_players(zone_player, entity_player)
+    await scenario.settle()
+
+    scenario.set_present(entity.protocol_id, False)
+    await scenario.restart()
+
+    assert scenario.player_of(scenario.protocol(zone.protocol_id)) == zone_player
+
+
 async def test_protocol_stored_for_a_player_is_not_claimed_by_another_matching_player(
     scenario: Scenario,
 ) -> None:

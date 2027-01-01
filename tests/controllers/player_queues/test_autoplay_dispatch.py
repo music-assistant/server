@@ -280,6 +280,9 @@ def _loader(*items: Any, seeds: list[Any] | None = None, userid: str | None = No
     loader._fill_autoplay_music_tracks = AsyncMock()
     loader._fill_autoplay_next_in_series = AsyncMock()
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     return loader
 
 

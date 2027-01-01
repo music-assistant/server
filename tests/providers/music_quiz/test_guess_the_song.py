@@ -25,6 +25,7 @@ from music_assistant.providers.music_quiz.quiz_types.guess_the_song import (
     _track_to_candidate,
 )
 from music_assistant.providers.music_quiz.suggestions import SuggestionCandidate
+from tests.common import use_ai_controller
 
 CORRECT_LABEL = "Daft Punk - Around the World"
 
@@ -101,6 +102,7 @@ def _quiz_type(
     mass.music.recency.snapshot = AsyncMock(return_value=RecencySnapshot(now=0))
     mass.metadata.get_image_url_for_item = AsyncMock(return_value=None)
     mass.get_providers_supporting_feature = MagicMock(return_value=[])
+    use_ai_controller(mass)
     config = MusicQuizConfig(
         suggestion_count=suggestion_count,
         source_uris=["prov://playlist/1"],
@@ -662,7 +664,7 @@ async def test_hard_ai_timeout_falls_back_to_real_catalog() -> None:
     mass.music.tracks.similar_tracks.return_value = real_tracks
     provider = _ai_provider()
 
-    async def _stall(_prompt: str) -> str:
+    async def _stall(_prompt: str, **_kwargs: object) -> str:
         await asyncio.sleep(1)
         return ""
 

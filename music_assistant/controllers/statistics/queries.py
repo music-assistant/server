@@ -5,8 +5,10 @@ from music_assistant_models.enums import MediaType
 from music_assistant.constants import (
     DB_TABLE_ALBUM_TRACKS,
     DB_TABLE_ALBUMS,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
+    DB_TABLE_TRACKS,
 )
 
 PLAY_HISTORY_EVENT_TYPES = (
@@ -44,13 +46,135 @@ PROVIDER_MAPPING_JOIN = f"""
         )
     )
 """
+# A played pair counts as its library item when it is one or maps to one, else as the
+# played item; use with PLAYED_ITEM_MAPPING_JOIN.
+PLAYED_ITEM_KEY_COLUMNS = """
+    CASE
+        WHEN played_pairs.provider = 'library' THEN played_pairs.item_id
+        WHEN provider_mappings.item_id IS NOT NULL
+            THEN CAST(provider_mappings.item_id AS TEXT)
+        ELSE played_pairs.item_id
+    END AS item_id,
+    CASE
+        WHEN played_pairs.provider = 'library'
+            OR provider_mappings.item_id IS NOT NULL THEN 'library'
+        ELSE played_pairs.provider
+    END AS provider
+"""
+PLAYED_ITEM_MAPPING_JOIN = f"""
+    LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS provider_mappings
+        ON {
+    PROVIDER_MAPPING_JOIN.format(
+        mapping="provider_mappings",
+        media_type="played_pairs.media_type",
+        item_id="played_pairs.item_id",
+        provider="played_pairs.provider",
+    )
+}
+"""
+# Seconds of one play, in a query that joins tracks: the length of the library track, else
+# the longest length stored with any play of the item, as not every play has one. None when
+# neither is known.
+PLAY_SECONDS = "CASE WHEN tracks.duration > 0 THEN tracks.duration ELSE {plays}.duration END"
+# Listening seconds per item, keyed like PLAYED_ITEM_KEY_COLUMNS.
+LISTENED_ITEMS_CTE = f"""
+    played_pairs AS (
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            SUM(seconds) AS total_seconds,
+            MAX(name) AS name,
+            MAX(image) AS image
+        FROM {DB_TABLE_LISTENING_SESSIONS}
+        WHERE userid IN :user_ids
+            AND media_type = :media_type
+            AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
+        GROUP BY provider, item_id, media_type
+    ), listened_items AS (
+        SELECT
+            {PLAYED_ITEM_KEY_COLUMNS},
+            played_pairs.media_type,
+            played_pairs.total_seconds,
+            played_pairs.name,
+            played_pairs.image
+        FROM played_pairs
+        {PLAYED_ITEM_MAPPING_JOIN}
+    )
+"""
+# Timed events for the time series: each row's `value` adds to the bucket of its `timestamp`.
+PLAY_EVENTS_QUERY = f"""
+    SELECT timestamp, 1 AS value
+    FROM {DB_TABLE_PLAY_HISTORY}
+    WHERE userid IN :user_ids
+        AND timestamp >= :cutoff_timestamp
+        AND timestamp < :end_timestamp
+        AND media_type IN :media_types
+"""
+LISTENING_EVENTS_QUERY = f"""
+    SELECT timestamp, seconds AS value
+    FROM {DB_TABLE_LISTENING_SESSIONS}
+    WHERE userid IN :user_ids
+        AND timestamp >= :cutoff_timestamp
+        AND timestamp < :end_timestamp
+        AND media_type IN :media_types
+"""
+# Seconds of listening: the length of each completed track, plus the recorded listening time of
+# what has no track length. A track counts where it ended.
+LISTENING_ACTIVITY_QUERY = f"""
+    WITH played_pairs AS (
+        SELECT provider, item_id, media_type, MAX(duration) AS duration
+        FROM {DB_TABLE_PLAY_HISTORY}
+        WHERE userid IN :user_ids
+            AND media_type = '{MediaType.TRACK.value}'
+            AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
+        GROUP BY provider, item_id, media_type
+    ), played_items AS (
+        SELECT
+            {PLAYED_ITEM_KEY_COLUMNS},
+            played_pairs.provider AS played_provider,
+            played_pairs.item_id AS played_item_id,
+            played_pairs.duration
+        FROM played_pairs
+        {PLAYED_ITEM_MAPPING_JOIN}
+    ), track_seconds AS (
+        SELECT
+            played_items.played_provider,
+            played_items.played_item_id,
+            {PLAY_SECONDS.format(plays="played_items")} AS seconds
+        FROM played_items
+        LEFT JOIN {DB_TABLE_TRACKS} AS tracks
+            ON played_items.provider = 'library'
+            AND tracks.item_id = CAST(played_items.item_id AS INTEGER)
+    )
+    SELECT plays.timestamp, track_seconds.seconds AS value
+    FROM {DB_TABLE_PLAY_HISTORY} AS plays
+    INNER JOIN track_seconds
+        ON track_seconds.played_provider = plays.provider
+        AND track_seconds.played_item_id = plays.item_id
+    WHERE plays.userid IN :user_ids
+        AND plays.media_type = '{MediaType.TRACK.value}'
+        AND plays.timestamp >= :cutoff_timestamp
+        AND plays.timestamp < :end_timestamp
+        AND track_seconds.seconds > 0
+    UNION ALL
+    {LISTENING_EVENTS_QUERY}
+"""
 TRACK_HISTORY_CTE = f"""
     played_pairs AS (
-        SELECT provider, item_id, media_type, COUNT(*) AS play_count
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            COUNT(*) AS play_count,
+            MAX(duration) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE userid IN :user_ids
             AND media_type = :media_type
             AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
         GROUP BY provider, item_id, media_type
     ), history_tracks AS (
         SELECT provider_mappings.item_id AS track_id,
@@ -92,12 +216,20 @@ TRACK_ALBUMS_CTE = f"""
 # Aliases with different display metadata still represent one artist credit per play.
 TRACK_ARTISTS_CTE = f"""
     played_groups AS (
-        SELECT provider, item_id, media_type, artists, COUNT(*) AS play_count
+        SELECT
+            provider,
+            item_id,
+            media_type,
+            artists,
+            COUNT(*) AS play_count,
+            MIN(timestamp) AS first_played,
+            MAX(MAX(duration)) OVER (PARTITION BY provider, item_id) AS duration
         FROM {DB_TABLE_PLAY_HISTORY}
         WHERE artists IS NOT NULL
             AND media_type = '{MediaType.TRACK.value}'
             AND userid IN :user_ids
             AND timestamp >= :cutoff_timestamp
+            AND timestamp < :end_timestamp
         GROUP BY provider, item_id, media_type, artists
     ), normalized_artist_credits AS (
         SELECT
@@ -105,6 +237,8 @@ TRACK_ARTISTS_CTE = f"""
             played_groups.item_id AS played_item_id,
             played_groups.artists AS played_artists,
             played_groups.play_count,
+            played_groups.first_played,
+            played_groups.duration,
             CASE
                 WHEN played_groups.provider = 'library'
                     THEN CAST(played_groups.item_id AS INTEGER)
@@ -123,7 +257,8 @@ TRACK_ARTISTS_CTE = f"""
                 ELSE json_extract(artist_data.value, '$.provider')
             END AS provider,
             json_extract(artist_data.value, '$.name') AS name,
-            json_extract(artist_data.value, '$.image') AS image
+            json_extract(artist_data.value, '$.image') AS image,
+            artist_data.key AS credit_index
         FROM played_groups
         CROSS JOIN json_each(played_groups.artists) AS artist_data
         LEFT JOIN {DB_TABLE_PROVIDER_MAPPINGS} AS track_mappings
@@ -150,6 +285,8 @@ TRACK_ARTISTS_CTE = f"""
             item_id,
             provider,
             MAX(play_count) AS play_count,
+            MIN(first_played) AS first_played,
+            MAX(duration) AS duration,
             MAX(name) AS name,
             MAX(image) AS image
         FROM normalized_artist_credits

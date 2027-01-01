@@ -14,7 +14,7 @@ import html
 import logging
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urljoin, urlparse
 
@@ -57,6 +57,7 @@ from music_assistant.helpers.playlists import (
     parse_playlist_data,
     read_playlist_body,
 )
+from music_assistant.helpers.uri import BUILTIN_URL_SCHEMES
 from music_assistant.helpers.util import (
     clean_stream_title,
     detect_charset,
@@ -114,7 +115,8 @@ class RadioStreams:
             return (cache[0], StreamType(cache[1]))
 
         stream_type = StreamType.HTTP
-        timeout = ClientTimeout(total=None, connect=10, sock_read=5)
+        # give a slow station as long to answer here as its stream gets when it plays
+        timeout = ClientTimeout(total=None, connect=10, sock_read=RADIO_STREAM_READ_TIMEOUT)
         playlist_data: bytes | None = None
         playlist_charset: str | None = None
 
@@ -167,7 +169,7 @@ class RadioStreams:
                     substreams = await parse_playlist_data(url, playlist_data, playlist_charset)
                     if not any(x for x in substreams if x.length):
                         for line in substreams:
-                            if not line.is_url:
+                            if not (line.is_url and _is_stream_url(line.path)):
                                 continue
                             return await self.resolve_radio_stream(line.path)
                         raise InvalidDataError("No content found in playlist")
@@ -401,6 +403,15 @@ class RadioStreams:
 
     async def get_hls_substream(self, url: str) -> PlaylistItem:
         """Select the (highest quality) HLS substream for given HLS playlist/URL."""
+        return (await self.get_hls_variants(url))[0]
+
+    async def get_hls_variants(self, url: str) -> list[PlaylistItem]:
+        """
+        Return the (highest quality) HLS substream for given HLS playlist/URL and its backups.
+
+        :param url: The url of the HLS playlist.
+        :return: The substream, followed by the ones the playlist lists with equal attributes.
+        """
         timeout = ClientTimeout(total=None, connect=30, sock_read=5 * 60)
         # fetch master playlist and select (best) child playlist
         # https://datatracker.ietf.org/doc/html/draft-pantos-http-live-streaming-19#section-10
@@ -425,7 +436,7 @@ class RadioStreams:
             if (x.length or x.path.endswith((".mp4", ".aac")))
             and not x.path.endswith((".m3u", ".m3u8"))
         ):
-            return PlaylistItem(path=url, key=substreams[0].key)
+            return [PlaylistItem(path=url, key=substreams[0].key)]
         # sort substreams on best quality (highest bandwidth) when available
         if any(x for x in substreams if x.stream_info):
             substreams.sort(
@@ -437,7 +448,17 @@ class RadioStreams:
         substream = substreams[0]
         if not urlparse(substream.path).scheme:
             substream.path = urljoin(url, substream.path)
-        return substream
+        if not _is_stream_url(substream.path):
+            raise InvalidDataError(f"Unsupported HLS substream URL: {substream.path}")
+        variants = [substream]
+        for other in substreams[1:]:
+            if not substream.stream_info or other.stream_info != substream.stream_info:
+                continue
+            with suppress(ValueError):  # a malformed url is no backup
+                other.path = urljoin(url, other.path)
+                if _is_stream_url(other.path) and other.path != substream.path:
+                    variants.append(other)
+        return variants
 
     async def get_shoutcast_stream(  # noqa: PLR0915
         self, url: str, streamdetails: StreamDetails
@@ -583,6 +604,25 @@ class RadioStreams:
                 album=album or None,
             )
 
+    async def get_hls_radio_source(self, url: str) -> tuple[str, int, float | None]:
+        """
+        Return the media playlist an HLS radio station plays from and where the stream starts.
+
+        A backup of the best variant is only returned when that variant answers 404.
+
+        :param url: The url of the HLS playlist of the station.
+        :return: The url of the media playlist, and its start as get_hls_radio_start() gives it.
+        """
+        variants = await self.get_hls_variants(url)
+        for variant in variants:
+            try:
+                segments, seconds = await self.get_hls_radio_start(variant.path)
+            except MediaNotFoundError:
+                continue
+            return variant.path, segments, seconds
+        # the playlist is only read for the start, so ffmpeg still gets to try the best variant
+        return variants[0].path, HLS_RADIO_MIN_START_SEGMENTS, None
+
     async def get_hls_radio_start(self, media_playlist_url: str) -> tuple[int, float | None]:
         """
         Return the segments behind the live edge an HLS radio stream starts and their seconds.
@@ -590,6 +630,7 @@ class RadioStreams:
         The seconds are None when the playlist gave no usable segment durations.
 
         :param media_playlist_url: The url of the media playlist of the stream.
+        :raises MediaNotFoundError: The media playlist answers 404.
         """
         try:
             async with self.mass.http_session_no_ssl.get(
@@ -601,6 +642,8 @@ class RadioStreams:
                 playlist = (await resp.read()).decode("utf-8", errors="replace")
         except (aiohttp.ClientError, TimeoutError) as err:
             self.logger.debug("Could not read the HLS radio playlist: %s", err)
+            if isinstance(err, ClientResponseError) and err.status == 404:
+                raise MediaNotFoundError("HLS radio playlist not found") from err
             return HLS_RADIO_MIN_START_SEGMENTS, None
         durations = [float(value) for value in _EXTINF_DURATION.findall(playlist)]
         if not any(durations):
@@ -679,6 +722,8 @@ class RadioStreams:
         # but the original url may just point at a redirector rather than the ICY endpoint.
         request_info = getattr(err, "request_info", None)
         validate_url = str(request_info.url) if request_info is not None else url
+        if not _is_stream_url(validate_url):
+            raise InvalidDataError(f"Unsupported radio stream URL: {validate_url}") from err
 
         # Check if this is a Shoutcast/ICY response that aiohttp can't parse
         if isinstance(err, aiohttp.ClientResponseError) and "ICY" in str(err).upper():
@@ -1024,6 +1069,11 @@ class RadioStreams:
             msg = "Radio stream requires at least one URL"
             raise InvalidDataError(msg)
         return [part.path for part in url]
+
+
+def _is_stream_url(url: str) -> bool:
+    """Return True if the url has a scheme a radio stream may be played from."""
+    return url.lower().startswith(BUILTIN_URL_SCHEMES)
 
 
 def _segments_for_seconds(durations: list[float], seconds: float) -> int:

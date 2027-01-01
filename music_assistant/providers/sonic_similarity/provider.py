@@ -42,6 +42,7 @@ from music_assistant.controllers.streams.audio_analysis import (
     _parse_row,
 )
 from music_assistant.controllers.webserver.helpers.auth_middleware import get_current_user
+from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 from music_assistant.models.plugin import PluginProvider
 from music_assistant.providers.sonic_similarity.clap_index import ClapIndex
 from music_assistant.providers.sonic_similarity.constants import (
@@ -107,6 +108,17 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
 
 
+def text_encoder_runs_here(mass: MusicAssistant) -> bool:
+    """
+    Return whether this server can run the text encoder of free-text search.
+
+    :param mass: The MusicAssistant instance.
+    """
+    # the encoder is a model of Sonic Analysis and has the same hardware requirements
+    sonic_analysis = mass.get_provider(AA_PROVIDER_DOMAIN)
+    return not isinstance(sonic_analysis, AudioAnalysisProvider) or sonic_analysis.analyses_locally
+
+
 class SonicSimilarityPlugin(PluginProvider):
     """Plugin that provides similarity search over sonic analysis signatures."""
 
@@ -140,12 +152,14 @@ class SonicSimilarityPlugin(PluginProvider):
         # Per-label last error from fire-and-forget rebuild tasks.
         self._last_rebuild_error: dict[str, str] = {}
         self._last_seen_row_count: int = 0
+        self._last_seen_analysis_id: int = 0
         # The thread building and saving the Traits index, kept so unload() can wait for it.
         self._index_build: asyncio.Future[Any] | None = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
         status_18, status_clap, status_text = self._collect_status_text()
+        text_search_hidden = not text_encoder_runs_here(self.mass)
 
         return (
             # === Generic: the two opt-in engine toggles ===
@@ -158,6 +172,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 key=CONF_ENABLE_TEXT_SEARCH,
                 type=ConfigEntryType.BOOLEAN,
                 default_value=False,
+                hidden=text_search_hidden,
             ),
             # === Similarity search: engine choice + 18-dim tuning ===
             ConfigEntry(
@@ -279,6 +294,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 category="status",
                 depends_on=CONF_ENABLE_TEXT_SEARCH,
                 depends_on_value=True,
+                hidden=text_search_hidden,
             ),
         )
 
@@ -288,7 +304,9 @@ class SonicSimilarityPlugin(PluginProvider):
         """Handle a rebuild button press (fire-and-forget)."""
         if action == ACTION_REBUILD_18DIM:
             # per-engine locks in _safe_rebuild serialise double-clicks
-            self.mass.create_task(self._safe_rebuild("Traits", self._rebuild_search_index))
+            # a Traits rebuild also marks the analyses as seen for the periodic refresh,
+            # so the Character index is brought up to date with it
+            self.mass.create_task(self._rebuild_indexes())
             return None
         if action == ACTION_REBUILD_CLAP:
             if self._clap_index is None:
@@ -324,7 +342,7 @@ class SonicSimilarityPlugin(PluginProvider):
             )
         )
 
-        text_search_enabled = bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH))
+        text_search_enabled = self._text_search_enabled
         # Text search requires the 1024-dim CLAP index — silently auto-enable it
         # when text search is on, since they share the same joint embedding space.
         clap_enabled = bool(self.config.get_value(CONF_ENABLE_CLAP_INDEX)) or text_search_enabled
@@ -447,6 +465,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 name="Inspired by recently played",
                 translation_key="inspired_by_recently_played",
                 icon="mdi-shimmer",
+                enabled_by_default=True,
             ),
         ]
 
@@ -497,7 +516,9 @@ class SonicSimilarityPlugin(PluginProvider):
 
         async def _resolve(provider: str, item_id: str) -> Track | None:
             try:
-                return await self.mass.music.tracks.get(item_id, provider)
+                return await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
             except MusicAssistantError:
                 return None
 
@@ -607,7 +628,9 @@ class SonicSimilarityPlugin(PluginProvider):
 
         async def _resolve(provider: str, item_id: str) -> Track | None:
             try:
-                return await self.mass.music.tracks.get(item_id, provider)
+                return await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
             except MusicAssistantError:
                 return None
 
@@ -653,7 +676,7 @@ class SonicSimilarityPlugin(PluginProvider):
                 clap += f" — last rebuild failed: {err_clap}"
 
         # Text-encoder line - encoder state is independent of the index.
-        if bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH)):
+        if self._text_search_enabled:
             if self._text_encoder is not None:
                 text = "Text encoder: loaded (warm)"
             else:
@@ -678,9 +701,12 @@ class SonicSimilarityPlugin(PluginProvider):
         # listeners to re-fetch the config now that the (background) rebuild is done
         self.mass.signal_event(EventType.PROVIDERS_UPDATED, data=self.mass.providers)
 
-    async def _count_analysis_rows(self) -> int:
-        """Return the current count of sonic_analysis track rows in the database."""
-        return await self.mass.streams.audio_analysis.get_audio_analysis_count(AA_PROVIDER_DOMAIN)
+    async def _get_analysis_state(self) -> tuple[int, int]:
+        """Return the count and the latest id of the sonic_analysis track rows in the database."""
+        # a track that is analysed again keeps the count the same but gets a new id
+        return await self.mass.streams.audio_analysis.get_audio_analysis_count_and_latest_id(
+            AA_PROVIDER_DOMAIN
+        )
 
     async def _periodic_refresh(self) -> None:
         """Scheduled-task handler: rebuild the indexes when rows changed or a build failed."""
@@ -688,13 +714,13 @@ class SonicSimilarityPlugin(PluginProvider):
             self.logger.debug("Periodic refresh: a rebuild is already running; skipping")
             return
         try:
-            current = await self._count_analysis_rows()
+            current, latest_id = await self._get_analysis_state()
         except Exception:
             self.logger.exception("Periodic refresh: row count query failed; skipping")
             return
-        if current != self._last_seen_row_count:
+        if current != self._last_seen_row_count or latest_id != self._last_seen_analysis_id:
             self.logger.info(
-                "Periodic refresh: analysis row count changed %d → %d, rebuilding indexes",
+                "Periodic refresh: analysis rows changed (count %d → %d), rebuilding indexes",
                 self._last_seen_row_count,
                 current,
             )
@@ -1198,14 +1224,13 @@ class SonicSimilarityPlugin(PluginProvider):
     async def _handle_status(self) -> dict[str, Any]:
         """Return current analysis status."""
         index_size = len(self._search_index) if self._search_index is not None else 0
-        text_search_enabled = bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH))
         status: dict[str, Any] = {
             "index_size": index_size,
             "has_corpus_stats": self.corpus_means is not None,
             "cached_signatures": len(self._signature_cache),
             "aa_provider_domain": AA_PROVIDER_DOMAIN,
             "clap_index_enabled": self._clap_index is not None,
-            "text_search_enabled": text_search_enabled,
+            "text_search_enabled": self._text_search_enabled,
             "text_encoder_loaded": self._text_encoder is not None,
             "rebuild_in_progress": self._rebuild_lock.locked() or self._clap_rebuild_lock.locked(),
             "last_rebuild_error": dict(self._last_rebuild_error),
@@ -1268,16 +1293,16 @@ class SonicSimilarityPlugin(PluginProvider):
         # The lock is held from the count onwards, so the periodic refresh's lock guard
         # sees the whole rebuild, count included.
         async with self._rebuild_lock:
-            # Snapshot the count BEFORE the rebuild: SELECT is snapshot-isolated, so rows
-            # added mid-rebuild are missed — counting after would skip the next refresh.
+            # Snapshot the count and latest id BEFORE the rebuild: SELECT is snapshot-isolated,
+            # so rows added mid-rebuild are missed — counting after would skip the next refresh.
             try:
-                pre_count = await self._count_analysis_rows()
+                pre_state = await self._get_analysis_state()
             except Exception:
                 self.logger.debug("Pre-rebuild row count failed; counter unchanged", exc_info=True)
-                pre_count = None
+                pre_state = None
             await self._rebuild_search_index_locked()
-        if pre_count is not None:
-            self._last_seen_row_count = pre_count
+        if pre_state is not None:
+            self._last_seen_row_count, self._last_seen_analysis_id = pre_state
 
     async def _rebuild_search_index_locked(self) -> None:  # noqa: PLR0915
         """Rebuild body — assumes self._rebuild_lock is held."""
@@ -1604,7 +1629,9 @@ class SonicSimilarityPlugin(PluginProvider):
                 "generation": gen,
             }
             try:
-                track = await self.mass.music.tracks.get(item_id, provider)
+                track = await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
                 artists = ", ".join(a.name for a in getattr(track, "artists", []) or [])
                 entry["name"] = track.name
                 entry["artist"] = artists
@@ -1628,36 +1655,44 @@ class SonicSimilarityPlugin(PluginProvider):
 
     async def _rebuild_clap_index_from_database(self) -> None:
         """
-        Add any audio_analysis rows with clap_embedding that aren't yet indexed.
+        Bring the Character index in line with the stored analyses.
 
-        Idempotent and incremental: existing entries are skipped via the
-        index's contains() check, so a rebuild after no new analyses is
-        cheap. Guarded by _clap_rebuild_lock so a manual rebuild_index
+        Adds new tracks, replaces the embedding of tracks that were analysed again and
+        drops tracks without a stored embedding. Idempotent and incremental: only the
+        analyses that are not in the index yet are read, so a rebuild after no new
+        analyses is cheap. Guarded by _clap_rebuild_lock so a manual rebuild_index
         cannot interleave with a scheduled refresh.
         """
         if self._clap_index is None:
             return
         async with self._clap_rebuild_lock:
-            added = 0
-            seen: set[tuple[str, str]] = set()
+            tracks: set[tuple[str, str]] = set()
+            changed: list[int] = []
+            async for (
+                item_id,
+                provider,
+                analysis_id,
+            ) in self.mass.streams.audio_analysis.iter_audio_analysis_ids(AA_PROVIDER_DOMAIN):
+                # the database hands out rows in blocks, without suspending in between
+                await asyncio.sleep(0)
+                if (provider, item_id) in tracks:
+                    continue
+                tracks.add((provider, item_id))
+                if self._clap_index.get_analysis_id(provider, item_id) != analysis_id:
+                    changed.append(analysis_id)
+            updated = 0
             async for row in self.mass.streams.audio_analysis.iter_audio_analysis_rows(
-                AA_PROVIDER_DOMAIN
+                AA_PROVIDER_DOMAIN, analysis_ids=changed
             ):
-                key = (row["provider"], row["item_id"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                if self._clap_index.contains(row["provider"], row["item_id"]):
-                    continue
                 analysis = _parse_row(row, arrays=("clap_embedding",))
-                if analysis is None:
-                    continue
-                emb = _parse_clap_embedding(analysis.clap_embedding)
+                emb = None if analysis is None else _parse_clap_embedding(analysis.clap_embedding)
                 if emb is None:
+                    tracks.discard((row["provider"], row["item_id"]))
+                    await asyncio.sleep(0)
                     continue
                 try:
-                    await self._clap_index.add(row["provider"], row["item_id"], emb)
-                    added += 1
+                    await self._clap_index.add(row["provider"], row["item_id"], emb, row["id"])
+                    updated += 1
                 except Exception as err:  # noqa: BLE001 - one failing item must not stop the rest
                     self.logger.debug(
                         "Add to Character index failed for %s/%s: %s",
@@ -1665,9 +1700,12 @@ class SonicSimilarityPlugin(PluginProvider):
                         row["item_id"],
                         err,
                     )
-            if added > 0:
+            dropped = await self._clap_index.retain(tracks)
+            if updated or dropped:
                 await self._clap_index.save()
-                self.logger.info("Added %d new embeddings to Character index", added)
+                self.logger.info(
+                    "Updated %d and dropped %d embeddings in the Character index", updated, dropped
+                )
 
     async def _handle_similar_clap(
         self, item_id: str, limit: int = 25, seed_provider: str | None = None
@@ -1719,6 +1757,13 @@ class SonicSimilarityPlugin(PluginProvider):
     # ------------------------------------------------------------------
     # Optional natural-language text search (lazy GPT2 text encoder)
     # ------------------------------------------------------------------
+
+    @property
+    def _text_search_enabled(self) -> bool:
+        """Return whether free-text search is on: switched on, and its encoder can run here."""
+        return bool(self.config.get_value(CONF_ENABLE_TEXT_SEARCH)) and text_encoder_runs_here(
+            self.mass
+        )
 
     async def _get_text_encoder(self) -> Any:
         """
@@ -1822,7 +1867,9 @@ class SonicSimilarityPlugin(PluginProvider):
                 "artist": "",
             }
             try:
-                track = await self.mass.music.tracks.get(item_id, provider)
+                track = await self.mass.music.tracks.get(
+                    item_id, provider, allow_update_metadata=False
+                )
                 entry["name"] = track.name
                 entry["artist"] = ", ".join(a.name for a in getattr(track, "artists", []) or [])
             except MusicAssistantError as err:

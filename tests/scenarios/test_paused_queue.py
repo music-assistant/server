@@ -100,8 +100,8 @@ async def _fetch_the_flow_stream(scenario: Scenario, speaker: FakeProtocol, play
             seek_position=seek_position,
         )
     ]
-    queues.mark_item_served(player_id, item.queue_item_id)
-    queues.queue_buffer_completed(player_id, queue_exhausted=True)
+    queues.mark_item_served(queue.queue_id, item.queue_item_id)
+    queues.queue_buffer_completed(queue.queue_id, queue_exhausted=True)
     await scenario.report(speaker, elapsed_time=0, elapsed_time_last_updated=scenario.wall_time())
 
 
@@ -302,12 +302,13 @@ async def _pause_at_the_speaker(scenario: Scenario, speaker: FakeProtocol, secon
     await scenario.advance(1)
 
 
-def _pause_watchers(player_id: str) -> list[asyncio.Task[Any]]:
+def _pause_watchers(scenario: Scenario, player_id: str) -> list[asyncio.Task[Any]]:
     """Return the running pause watchers of the queue of a player."""
+    queue_id = scenario.mass.player_queues.queue_id_for(player_id)
     return [
         task
         for task in asyncio.all_tasks()
-        if task.get_name() == f"watch_pause_{player_id}" and not task.done()
+        if task.get_name() == f"watch_pause_{queue_id}" and not task.done()
     ]
 
 
@@ -387,7 +388,7 @@ async def test_a_queue_played_on_at_the_speaker_within_the_pause_timeout_is_not_
 
     assert ("stop",) not in speaker.commands
     assert _position(scenario, player_id).state == PlaybackState.PLAYING
-    assert not _pause_watchers(player_id)
+    assert not _pause_watchers(scenario, player_id)
 
 
 async def test_another_source_paused_at_the_speaker_is_not_stopped(scenario: Scenario) -> None:
@@ -404,7 +405,7 @@ async def test_another_source_paused_at_the_speaker_is_not_stopped(scenario: Sce
     player = scenario.player(player_id)
     assert player is not None
     assert (player.active_source, player.playback_state) == ("spotify", PlaybackState.PAUSED)
-    assert not _pause_watchers(player_id)
+    assert not _pause_watchers(scenario, player_id)
 
 
 async def test_a_source_that_takes_over_a_paused_speaker_is_not_stopped(
@@ -415,7 +416,7 @@ async def test_a_source_that_takes_over_a_paused_speaker_is_not_stopped(
     await _play_in_flow_mode(scenario, speaker, player_id)
     await scenario.advance(PLAYED_SECONDS)
     await _pause_at_the_speaker(scenario, speaker, PLAYED_SECONDS)
-    assert _pause_watchers(player_id)
+    assert _pause_watchers(scenario, player_id)
 
     # a paused session of another app moves onto the speaker within the pause timeout
     await scenario.advance(10)
@@ -426,7 +427,7 @@ async def test_a_source_that_takes_over_a_paused_speaker_is_not_stopped(
     player = scenario.player(player_id)
     assert player is not None
     assert (player.active_source, player.playback_state) == ("spotify", PlaybackState.PAUSED)
-    assert not _pause_watchers(player_id)
+    assert not _pause_watchers(scenario, player_id)
 
 
 async def test_a_pause_command_is_watched_once(scenario: Scenario) -> None:
@@ -441,7 +442,7 @@ async def test_a_pause_command_is_watched_once(scenario: Scenario) -> None:
 
     assert speaker.commands[-1] == ("pause",)
     assert _position(scenario, player_id).state == PlaybackState.PAUSED
-    assert len(_pause_watchers(player_id)) == 1
+    assert len(_pause_watchers(scenario, player_id)) == 1
     await scenario.advance(30)
     assert speaker.commands[-1] == ("stop",)
     assert speaker.commands.count(("stop",)) == 1

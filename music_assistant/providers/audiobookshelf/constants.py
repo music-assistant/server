@@ -105,6 +105,11 @@ ABS_SHELF_ID_ICONS: dict[str, str] = {
     AbsShelfId.DISCOVER: "mdi-magnify",
 }
 
+# shelves shown on the home screen by default, the others are off until the user turns them on
+ABS_SHELF_IDS_ENABLED_BY_DEFAULT: frozenset[str] = frozenset(
+    {AbsShelfId.CONTINUE_SERIES, AbsShelfId.RECENTLY_ADDED}
+)
+
 # for some keys there already is a good MA variant
 # note: recommendation keys are in a subdict
 ABS_SHELF_ID_TRANSLATION_KEY: dict[str, str] = {

@@ -53,9 +53,6 @@ def model_config_entries(
     :param models: The text models currently picked.
     :param image_models: The image models currently picked.
     """
-    # the listing is the natural source for the options, but it is optional in the
-    # OpenAI API: with no options at all the frontend accepts freely typed names,
-    # and keeping the current selection in the list survives a model disappearing
     return (
         ConfigEntry(
             key=CONF_MODELS,
@@ -63,9 +60,7 @@ def model_config_entries(
             multi_value=True,
             required=False,
             default_value=[],
-            options=[
-                ConfigValueOption(model, title=model) for model in sorted({*discovered, *models})
-            ],
+            options=_model_options(discovered, models),
             category="features",
         ),
         ConfigEntry(
@@ -74,10 +69,7 @@ def model_config_entries(
             multi_value=True,
             required=False,
             default_value=[],
-            options=[
-                ConfigValueOption(model, title=model)
-                for model in sorted({*discovered, *image_models})
-            ],
+            options=_model_options(discovered, image_models),
             category="features",
         ),
     )
@@ -200,3 +192,10 @@ class OpenAICompatibleProvider(PluginProvider):
         except MusicAssistantError as err:
             self.logger.warning("Could not retrieve the list of available models: %s", err)
             return []
+
+
+def _model_options(discovered: list[str], picked: list[str]) -> list[ConfigValueOption]:
+    """Keep existing picks selectable and allow typed names when the endpoint lists no models."""
+    if not discovered:
+        return []
+    return [ConfigValueOption(model, title=model) for model in sorted({*discovered, *picked})]

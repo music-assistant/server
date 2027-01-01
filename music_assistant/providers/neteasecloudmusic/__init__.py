@@ -496,6 +496,7 @@ class NeteaseCloudMusicProvider(MusicProvider):
                 name="Personal Recommendations",
                 translation_key="personal_recommend",
                 icon="mdi:compass",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="recommended_new_songs",
@@ -503,6 +504,7 @@ class NeteaseCloudMusicProvider(MusicProvider):
                 name="Recommended new tracks",
                 translation_key="recommended_new_tracks",
                 icon="mdi:music-note",
+                enabled_by_default=True,
             ),
             RecommendationFolder(
                 item_id="recommended_playlists",
@@ -510,6 +512,7 @@ class NeteaseCloudMusicProvider(MusicProvider):
                 name="Recommended playlists",
                 translation_key="recommended_playlists",
                 icon="mdi:playlist-music",
+                enabled_by_default=False,
             ),
         ]
 

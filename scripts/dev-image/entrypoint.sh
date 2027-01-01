@@ -282,7 +282,5 @@ echo "Starting Music Assistant"
 echo "-----------------------------------------------------------"
 echo ""
 
-# Start Music Assistant via the server image's entrypoint, which preloads jemalloc
-# (that preload also pulls in libstdc++, which aiolibdatachannel's extension needs),
-# with the arguments the container was started with
+# Use the server image's entrypoint to preload jemalloc.
 exec /usr/local/bin/entrypoint.sh --data-dir /data --cache-dir /data/.cache "$@"

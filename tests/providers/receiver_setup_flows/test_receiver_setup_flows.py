@@ -156,15 +156,13 @@ async def test_vban_flow_collects_receiver_endpoint_and_stream_format() -> None:
         CONF_PCM_AUDIO_FORMAT: "S16LE",
         CONF_PCM_SAMPLE_RATE: 48000,
         CONF_AUDIO_CHANNELS: 2,
-        CONF_BIND_IP: "0.0.0.0",
     }
-    with mock.patch.object(
-        vban_flow, "get_ip_addresses", mock.AsyncMock(return_value=["192.0.2.2"])
-    ):
-        task, step = await _start_form(session, vban_flow)
-        assert {entry.key for entry in step.entries} >= set(submitted)
-        session.handle_submit(submitted)
-        await _wait_finished(session)
-        await task
+    task, step = await _start_form(session, vban_flow)
+    asked = {entry.key for entry in step.entries}
+    assert asked >= set(submitted)
+    assert CONF_BIND_IP not in asked, "it listens on every network, so there is nothing to pick"
+    session.handle_submit(submitted)
+    await _wait_finished(session)
+    await task
 
     assert collected == submitted

@@ -1,6 +1,7 @@
 """Fixtures for testing Music Assistant."""
 
 import asyncio
+import gc
 import logging
 import os
 import pathlib
@@ -27,13 +28,14 @@ from music_assistant.helpers.compare import set_keep_remasters_apart
 from music_assistant.mass import MusicAssistant
 from music_assistant.testing import full_mass_context
 from tests.common import utf8_safe
+from tests.distinct_queue_ids import DistinctQueueIdsPlugin
 
 NUMBA_CACHE_DIR = pytest.StashKey[tempfile.TemporaryDirectory[str]]()
 
 
 def pytest_configure(config: pytest.Config) -> None:
     """
-    Give this test process its own numba kernel cache.
+    Give this test process its own numba kernel cache, and start the queue id detectors.
 
     librosa compiles its numba kernels with ``cache=True`` into a directory shared by
     every process on the machine. numba updates that cache's index non-atomically, so
@@ -45,6 +47,8 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[NUMBA_CACHE_DIR] = cache_dir
     # numba reads this once, when it is imported; nothing here imports it that early.
     os.environ["NUMBA_CACHE_DIR"] = cache_dir.name
+    # before collection, so a controller made at import is watched too
+    config.pluginmanager.register(DistinctQueueIdsPlugin(), "distinct-queue-ids")
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -66,6 +70,18 @@ def pytest_report_to_serializable() -> Generator[None, object, object]:
     return utf8_safe(data)
 
 
+@pytest.fixture(autouse=True, scope="module")
+def freeze_objects_alive_at_file_start() -> None:
+    """Leave the objects that are alive when a test file starts out of garbage collection."""
+    # A full collection holds the whole process still while it walks every object it tracks:
+    # seconds on a CI runner once a process holds the millions of objects of thousands of
+    # tests, inside whatever test runs then. Frozen objects are skipped, but their cycles are
+    # not collected either, so this runs per file and not per test: the objects of a test
+    # are often still referenced as the next test starts.
+    gc.collect()
+    gc.freeze()
+
+
 @pytest.fixture(autouse=True)
 def isolate_models_global_cache() -> Generator[None]:
     """
@@ -80,6 +96,15 @@ def isolate_models_global_cache() -> Generator[None]:
     """
     yield
     models_helpers._global_cache.clear()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def keep_hosted_provider_proxy_off() -> Generator[None]:
+    """Keep the hosted provider proxy off, so that no test reaches it."""
+    # for the whole session: a server shared by a class or module is made before its first test
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("music_assistant.controllers.provider_proxy.controller.PROXY_BASE_URL", "")
+        yield
 
 
 @pytest.fixture(autouse=True)

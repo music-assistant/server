@@ -210,6 +210,7 @@ def _waiting_controller(*, needs_poll: bool = False) -> Any:
     controller._queue_stream_requests = QueueStreamRequests(controller)
     protocol = MagicMock(display_name="Player", needs_poll=needs_poll)
     protocol.poll = AsyncMock()
+    protocol.can_restart_lost_stream = AsyncMock(return_value=True)
     controller.mass.players.get_output_protocol.return_value = protocol
     return controller
 
@@ -243,6 +244,17 @@ async def test_a_player_that_did_not_ask_again_restarts_its_queue() -> None:
         QUEUE_ID, SESSION_ID, only_while_playing=True, queue_item_id=None
     )
     controller.mass.players.get_output_protocol.return_value.poll.assert_not_awaited()
+
+
+async def test_a_player_that_switched_to_an_external_source_is_not_restarted() -> None:
+    """Keep playing the external source even if the cached queue state allows recovery."""
+    controller = _waiting_controller()
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.can_restart_lost_stream.return_value = False
+
+    await _end_wait(controller)
+
+    controller.mass.player_queues.restart_lost_flow_stream.assert_not_called()
 
 
 async def test_a_player_that_asked_again_restarts_nothing() -> None:
