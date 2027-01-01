@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from music_assistant_models.errors import AudioError
 
+from music_assistant.constants import IcyMetadata
 from music_assistant.controllers.streams import controller as controller_mod
 from music_assistant.controllers.streams.queue_stream_requests import QueueStreamRequests
 from tests.controllers.streams.route_rig import (
@@ -154,7 +155,8 @@ async def test_a_flow_stream_records_every_byte_it_sends_its_player(
     controller, request, _ = flow_handler_stopping_at_encode(monkeypatch, is_realtime=False)
     controller._audio_analysis = MagicMock()
     controller._audio_analysis.shown_stream_metadata.return_value = None
-    controller.mass.config.get_protocol_value.return_value = "full"
+    protocol = controller.mass.players.get_output_protocol.return_value
+    protocol.icy_metadata = IcyMetadata.FULL
     request.headers = {"Icy-MetaData": "1"}
     request.path = "/flow/session-1/queue-1/item-1/player-1.flac"
     written: list[bytes] = []

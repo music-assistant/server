@@ -146,13 +146,24 @@ class PowerMixin(_PlayerControllerBase):
         For playback that the server continues or restarts by itself, such as the next items
         of a queue that played out or a restart that applies a changed setting. That is no
         command that starts the group, so its members that are switched off at their power
-        control stay off and nothing waits for them.
+        control stay off and nothing waits for them. Nor does it stop another player to take
+        over the stream of an account that plays on one player at a time.
         """
         token = _CONTINUES_PLAYBACK.set(True)
         try:
             yield
         finally:
             _CONTINUES_PLAYBACK.reset(token)
+
+    def continues_playback(self) -> bool:
+        """
+        Return whether the running code starts playback the server continues by itself.
+
+        That is code inside without_member_power_on, such as the start of the next item of a
+        queue that played out, a restart that applies a changed setting, or the restore after
+        an announcement.
+        """
+        return _CONTINUES_PLAYBACK.get()
 
     def get_power_on_wait(self, player_id: str) -> int:
         """
@@ -477,11 +488,12 @@ class PowerMixin(_PlayerControllerBase):
             # transfers to one of them or their group re-forms without it
             await self.cmd_ungroup(player_id)
 
-        # always stop player at power off
+        # always stop player at power off, by how it plays after the ungroup, which may have
+        # stopped a leader already
         if (
             not powered
             and not player_was_sync_child
-            and player_state.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+            and player.playback_state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
         ):
             # wait for the stop command to process and prevent race conditions
             async with self.wait_for_player_update(player_id, timeout=5):
@@ -710,6 +722,9 @@ class PowerMixin(_PlayerControllerBase):
                     await asyncio.sleep(0.1)
         self._end_startup(player, called_off=False)
         player.refresh_state()
+        # a group can count on this member again, which need not show in the state of the member
+        for group_player in self._get_player_groups(player):
+            self.trigger_player_update(group_player.player_id)
 
     async def _tell_protocols(self, player: Player, *, power_is_back: bool) -> None:
         """

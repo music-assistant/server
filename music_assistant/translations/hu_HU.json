@@ -2693,7 +2693,6 @@
   "provider.sendspin.setup_flow.source_autostart.title": "Line-in automatikus lejátszása",
   "provider.snapcast.config_entries.snapcast_external_server_buffer_size.description": "A külső Snapserveréhez beállított adatfolyam-puffer mérete (ms-ban). A Music Assistant nem tudja kiolvasni a szerverből, de szüksége van rá a lejátszás és a közlemények időzítéséhez. Csak akkor módosítsa, ha a snapserver.conf fájlban megváltoztatta a puffert. Az alapértelmezett érték 1000.",
   "provider.snapcast.config_entries.snapcast_external_server_buffer_size.label": "Külső Snapserver puffermérete",
-  "provider.bookorbit.config_entries.label.label": "Kérjük, adja meg a BookOrbit szerver címét, valamint a felhasználónevét és jelszavát.",
   "provider.bookorbit.config_entries.url.description": "A csatlakozáshoz használt BookOrbit szerver URL-je. Például: https:\/\/bookorbit.domain.tld\/ vagy http:\/\/192.168.1.4:3000\/",
   "provider.bookorbit.config_entries.url.label": "Szerver",
   "provider.bookorbit.manifest.description": "Hangoskönyvek streamelése a saját BookOrbit szerverről.",

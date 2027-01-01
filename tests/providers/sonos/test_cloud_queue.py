@@ -27,6 +27,7 @@ from music_assistant.constants import CONF_PLAYBACK_QUALITY
 from music_assistant.controllers.player_queues.state import PlayerQueueData
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.delivery import ItemDelivery
+from music_assistant.helpers.player import StreamPositionCounter
 from music_assistant.models.player import DeviceInfo, Player
 from music_assistant.providers.sonos.cloud_queue import SonosCloudQueue, _requested_max
 from music_assistant.providers.sonos.const import PLAYBACK_STATE_MAP
@@ -111,6 +112,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     queues = _FakeQueues(items, current_index)
     mass = MagicMock()
     mass.player_queues = queues
+    mass.players.get_playback_quirks_override.return_value = None
     mass.streams.resolve_stream_url = AsyncMock(
         side_effect=lambda _player_id, media, **_kwargs: media.uri
     )
@@ -118,6 +120,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     mass.streams.mass = mass
     mass.streams.get_crossfade_mode.return_value = CrossfadeMode.DISABLED
     mass.streams.audio.fade_into_pending.return_value = False
+    mass.streams.audio.passthrough_files.get.return_value = None
     mass.streams._item_delivery = ItemDelivery(mass.streams)
     mass.streams.audio.item_output_format.return_value = AudioFormat(
         content_type=ContentType.WAV, sample_rate=44100, bit_depth=16
@@ -137,10 +140,13 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player.mass = mass
     player.logger = logging.getLogger("test.sonos.cloud_queue")
     player._protocol_id = "sonos_player"
+    # the only speaker of its household
+    player._provider = MagicMock(protocols=[player])
     player._player = None
     player.connected = True
     player.cloud_queue_id = QUEUE_ID
-    player.group_queue_id = None
+    player.cloud_queue_path_tag = None
+    player._renders_group_queue = False
     player._stepping_out = False
     player._taken_over_item_id = None
     player._loaded_session_id = "session"
@@ -154,7 +160,7 @@ def _make_player(items: list[QueueItem], current_index: int = 0) -> tuple[SonosP
     player._woken_from_sleep = False
     player._flow_queue_id = None
     player._flow_media = None
-    player._stream_url_offset = None
+    player._stream_position = StreamPositionCounter()
     player._stream_media = None
     player._stream_restart_times = []
     player._stream_restarted_generation = None

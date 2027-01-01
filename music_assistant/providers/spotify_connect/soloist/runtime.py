@@ -55,6 +55,10 @@ CDN_URL_TEMPLATE: Final[str] = "https://soloist-builds.spotifycdn.com/soloist_re
 WS_ADDR_FILE: Final[str] = "ws.addr"
 WS_PORT_FILE: Final[str] = "ws.port"
 
+# Names Music Assistant to Spotify as the integration that runs the engine. Spotify asks for
+# the same name on every launch; an engine from before 2.1 ignores the flag.
+INTEGRATOR_ARGS: Final[tuple[str, str]] = ("--integrator-name", "music-assistant")
+
 # soloist exits with this code once its build passed the 90-day expiry.
 EXIT_CODE_BUILD_EXPIRED: Final[int] = 10
 

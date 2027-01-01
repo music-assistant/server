@@ -37,6 +37,11 @@ if TYPE_CHECKING:
 # Signaling server URL
 SIGNALING_SERVER_URL = "wss://signaling.music-assistant.io/ws"
 
+CHANNEL_API = "ma-api"
+CHANNEL_SENDSPIN = "sendspin"
+CHANNEL_HTTP_PROXY = "http_proxy"
+RESERVED_CHANNEL_LABELS = frozenset({CHANNEL_API, CHANNEL_SENDSPIN, CHANNEL_HTTP_PROXY})
+
 CONF_KEY_MAIN = "remote_access"
 CONF_ENABLED = "enabled"
 

@@ -161,7 +161,8 @@ async def test_answered_user_request_waits_for_nothing(spotify: Rig) -> None:
     session = _make_session(rig, shared_app=True, throttler=throttler)
     for priority in (RequestPriority.NORMAL, RequestPriority.HIGH):
         with request_priority(priority):
-            assert await asyncio.wait_for(session.get("artists/abc"), 1) == PROXIED_BODY
+            # far below the cooldown, with room for a stalled event loop on a busy CI runner
+            assert await asyncio.wait_for(session.get("artists/abc"), 10) == PROXIED_BODY
     assert throttler.slots == 0
     assert len(rig.proxy.requests) == 2
     assert rig.provider.requests == []

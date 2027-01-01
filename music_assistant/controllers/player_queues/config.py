@@ -31,10 +31,12 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
     CONF_VOLUME_NORMALIZATION,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.player_queues.autoplay import (
     AUTOPLAY_MODE_DEFAULT_VALUE,
@@ -133,14 +135,14 @@ def queue_config_entries(
     """
     Return the per-queue config entries.
 
-    Each headline setting (smart shuffle, autoplay mode, crossfade mode, volume normalization)
-    offers a "global" option — the default — that follows the matching queue-controller value.
+    Each headline setting (smart shuffle, autoplay mode, crossfade mode, smart crossfade style,
+    volume normalization) offers a "global" option — the default — that follows the matching
+    queue-controller value.
     The smart-shuffle recency windows and the crossfade duration are global-only and therefore not
     part of this per-queue schema.
 
     The autoplay_mode select disables the 'similar' option when no provider can supply similar
-    tracks. The crossfade_mode select's smart option is disabled (shown but not selectable) when
-    smart fades can't be used on this server.
+    tracks.
 
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
@@ -190,8 +192,8 @@ def _onoff_entry(
 def _enqueue_default_entries() -> list[ConfigEntry]:
     """Per-media-type enqueue defaults: how to enqueue them, and which tracks to select."""
     enqueue_options = [
-        ConfigValueOption(QueueOption.PLAY.value),
-        ConfigValueOption(QueueOption.REPLACE.value),
+        ConfigValueOption(QueueOption.PLAY),
+        ConfigValueOption(QueueOption.REPLACE),
     ]
 
     def _option_entry(
@@ -254,9 +256,9 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             type=ConfigEntryType.STRING,
             default_value=ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
             options=[
-                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS.value),
-                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS.value),
-                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE.value),
+                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS),
+                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS),
+                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE),
             ],
             category=CATEGORY_ITEMS_TO_SELECT,
         ),
@@ -359,13 +361,11 @@ def _autoplay_entries(
         mass.get_providers_supporting_feature(ProviderFeature.SIMILAR_ARTISTS)
     )
     mode_options = [
-        ConfigValueOption(AutoplayMode.AUTO.value),
-        ConfigValueOption(AutoplayMode.SIMILAR.value, disabled=not similar_available),
-        ConfigValueOption(AutoplayMode.LIBRARY.value),
-        ConfigValueOption(AutoplayMode.PLAYLIST.value),
-        ConfigValueOption(
-            AutoplayMode.SIMILAR_ARTISTS.value, disabled=not similar_artists_available
-        ),
+        ConfigValueOption(AutoplayMode.AUTO),
+        ConfigValueOption(AutoplayMode.SIMILAR, disabled=not similar_available),
+        ConfigValueOption(AutoplayMode.LIBRARY),
+        ConfigValueOption(AutoplayMode.PLAYLIST),
+        ConfigValueOption(AutoplayMode.SIMILAR_ARTISTS, disabled=not similar_artists_available),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
@@ -396,7 +396,7 @@ def _autoplay_entries(
             default_value=None,
             required=False,
             depends_on=CONF_AUTOPLAY_MODE,
-            depends_on_value=AutoplayMode.PLAYLIST.value,
+            depends_on_value=AutoplayMode.PLAYLIST,
             category=CATEGORY_AUTOPLAY,
         ),
     ]
@@ -404,17 +404,16 @@ def _autoplay_entries(
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
-    """Crossfade entries: the global on/off default, mode select and global-only duration."""
-    smart_fades_available = mass.streams.smart_fades_available
+    """Crossfade entries: the global on/off default, mode and style, and global-only duration."""
     mode_options = [
-        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE.value),
-        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE.value, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
+        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
     global_default = (
         CrossfadeMode.SMART_CROSSFADE.value
-        if smart_fades_available
+        if mass.streams.smart_fades_use_analysis
         else CrossfadeMode.STANDARD_CROSSFADE.value
     )
     entries: list[ConfigEntry] = []
@@ -439,6 +438,26 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
             requires_reload=per_queue,
         ),
     ]
+    if mass.streams.smart_fades_use_analysis:
+        # without the analysis a smart crossfade has one style only
+        style_options = [
+            ConfigValueOption(SmartCrossfadeStyle.AUTOMATIC),
+            ConfigValueOption(SmartCrossfadeStyle.RADIO),
+        ]
+        if per_queue:
+            style_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
+        entries.append(
+            ConfigEntry(
+                key=CONF_SMART_CROSSFADE_STYLE,
+                type=ConfigEntryType.STRING,
+                options=style_options,
+                default_value=CONF_VALUE_GLOBAL if per_queue else SmartCrossfadeStyle.AUTOMATIC,
+                category=CATEGORY_CROSSFADE,
+                depends_on=CONF_CROSSFADE_MODE,
+                # a queue that follows the global mode can have a style of its own
+                depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
+            )
+        )
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)

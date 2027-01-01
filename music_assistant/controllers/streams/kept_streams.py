@@ -88,6 +88,27 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         """
         return self._streams.get(player_id, {}).get(key)
 
+    def start_after_fade(self, session_id: str, owner_id: str, item_id: str) -> float | None:
+        """
+        Return the position in an item its kept stream counts from, if a fade leads into it.
+
+        :param session_id: The playback session the item belongs to.
+        :param owner_id: The queue the item is on.
+        :param item_id: The queue item.
+        :return: The position in seconds, None when no stream is kept that starts with a fade.
+        """
+        return next(
+            (
+                stream.mix.start_after_fade
+                for streams in self._streams.values()
+                for known, stream in streams.items()
+                if known[:3] == (session_id, owner_id, item_id)
+                and stream.mix is not None
+                and stream.mix.start_after_fade is not None
+            ),
+            None,
+        )
+
     def add(self, player_id: str, key: KeptStreamKey, stream: StreamT) -> None:
         """
         Add the stream a player fetches an item as, in place of the oldest it has too many.
@@ -106,6 +127,18 @@ class KeptStreams[StreamT: KeptStream = FileStream]:
         for known in list(streams)[:-MAX_KEPT_MIXES_PER_PLAYER]:
             if streams[known].mix is not None and known in unread:
                 streams.pop(known).close()
+
+    def discard(self, player_id: str, stream: StreamT) -> None:
+        """
+        Stop keeping a stream a player fetches, and give up what it keeps.
+
+        :param player_id: The id the player fetches the stream under.
+        :param stream: The stream to let go of.
+        """
+        streams = self._streams.get(player_id, {})
+        for key in [key for key, kept in streams.items() if kept is stream]:
+            del streams[key]
+        stream.close()
 
     def release(self, owner_id: str, current_session_id: str | None) -> None:
         """

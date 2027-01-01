@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING
 
 from music_assistant.models.plugin import PluginProvider
 
-from .transport import MCP_PATH, MCPTransport
+from .auth import MCP_PATH
+from .oauth import OAuthServer
+from .transport import MCPTransport
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,10 +38,13 @@ class MCPServerProvider(PluginProvider):
     _unregister_routes: tuple[Callable[[], None], ...] = ()
 
     async def handle_async_init(self) -> None:
-        """Register the MCP endpoint."""
+        """Register the MCP endpoint and the sign-in of its OAuth clients."""
         transport = MCPTransport(self.mass)
         register_route = self.mass.webserver.register_dynamic_route
-        self._unregister_routes = (register_route(MCP_PATH, transport.handle_request),)
+        self._unregister_routes = (
+            register_route(MCP_PATH, transport.handle_request),
+            *(register_route(*route) for route in OAuthServer(self.mass).routes),
+        )
 
     async def loaded_in_mass(self) -> None:
         """Offer the MCP server to Home Assistant, when running as add-on."""
@@ -47,7 +52,7 @@ class MCPServerProvider(PluginProvider):
             self.mass.create_task(self.mass.discovery.announce_mcp_server(MCP_PATH))
 
     async def unload(self, is_removed: bool = False) -> None:
-        """Remove the MCP endpoint and withdraw the offer to Home Assistant."""
+        """Remove the endpoints and withdraw the offer to Home Assistant."""
         for unregister_route in self._unregister_routes:
             unregister_route()
         self._unregister_routes = ()

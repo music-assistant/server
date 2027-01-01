@@ -32,7 +32,11 @@ from music_assistant_models.event import MassEvent
 from music_assistant_models.favorite_update import FavoriteUpdate
 from music_assistant_models.media_items import MediaItem, Playlist
 
-from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, VERBOSE_LOG_LEVEL
+from music_assistant.constants import (
+    HOMEASSISTANT_SYSTEM_USER,
+    ROOM_CORRECTION_BLIND_EVENT_ID,
+    VERBOSE_LOG_LEVEL,
+)
 from music_assistant.helpers.api import (
     APICommandHandler,
     api_error_message,
@@ -191,6 +195,25 @@ class WebsocketClientHandler:
             player_id,
             user.username if user else "unknown",
         )
+
+    def is_own_private_player(self, object_id: str | None) -> bool:
+        """
+        Return whether the object is the private client player bound to this connection.
+
+        Binding can happen before the sendspin player attaches, so its player is looked up
+        whenever an event arrives, and the last one found is kept so the owner still
+        receives its player's removal event. A bound player that is not private, such as a
+        shared speaker, never counts, so it stays filtered.
+
+        :param object_id: The id of the player an event is about (a queue event is about the
+            player of the queue), or the event's object id; None for an event without one.
+        """
+        if object_id is None or self._sendspin_player_id is None:
+            return False
+        protocol = self.mass.players.get_protocol(self._sendspin_player_id)
+        if protocol is not None and protocol.private and protocol.player is not None:
+            self._own_player_id = protocol.player.player_id
+        return object_id == self._own_player_id
 
     async def disconnect(self) -> None:
         """Disconnect client and wait for its writer to finish."""
@@ -585,25 +608,6 @@ class WebsocketClientHandler:
             # The token authentication happens in _handle_auth_command
             self._logger.debug("Ingress connection without a signed-in user, expecting token auth")
 
-    def _is_own_private_player(self, object_id: str | None) -> bool:
-        """
-        Return whether the object is the private client player bound to this connection.
-
-        Binding can happen before the sendspin player attaches, so its player is looked up
-        whenever an event arrives, and the last one found is kept so the owner still
-        receives its player's removal event. A bound player that is not private, such as a
-        shared speaker, never counts, so it stays filtered.
-
-        :param object_id: The id of the player an event is about (a queue event is about the
-            player of the queue), or the event's object id; None for an event without one.
-        """
-        if object_id is None or self._sendspin_player_id is None:
-            return False
-        protocol = self.mass.players.get_protocol(self._sendspin_player_id)
-        if protocol is not None and protocol.private and protocol.player is not None:
-            self._own_player_id = protocol.player.player_id
-        return object_id == self._own_player_id
-
     def _subscribe_to_events(self) -> None:
         """Subscribe to Mass events and forward them to the client."""
         if self._events_unsub_callback is not None:
@@ -617,24 +621,42 @@ class WebsocketClientHandler:
                 if player_id != event.object_id:
                     event = replace(event, object_id=player_id)
             object_id = event.object_id
+            # the blind block of a room correction session is filtered by its player too
+            blind_block = (
+                event.event == EventType.PROVIDER_EVENT
+                and event.object_id == ROOM_CORRECTION_BLIND_EVENT_ID
+            )
+            if event.event == EventType.ROOM_CORRECTION_SESSION_UPDATED:
+                # a room correction session is an object of its own, filtered by its player
+                object_id = event.data.player_id
+            elif blind_block:
+                object_id = event.data["player_id"]
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
-            own_private_player = self._is_own_private_player(object_id)
+            own_private_player = self.is_own_private_player(object_id)
             # filter events for objects the user has no access to
             player_filter = player_access_filter(self._authenticated_user)
             if (
                 player_filter is not None
-                and event.event
-                in (
-                    EventType.PLAYER_ADDED,
-                    EventType.PLAYER_REMOVED,
-                    EventType.PLAYER_UPDATED,
-                    EventType.PLAYER_SLEEP_TIMER_UPDATED,
-                    EventType.QUEUE_ADDED,
-                    EventType.QUEUE_ITEMS_UPDATED,
-                    EventType.QUEUE_TIME_UPDATED,
-                    EventType.QUEUE_UPDATED,
+                and (
+                    blind_block
+                    or event.event
+                    in (
+                        EventType.PLAYER_ADDED,
+                        EventType.PLAYER_REMOVED,
+                        EventType.PLAYER_UPDATED,
+                        EventType.PLAYER_DSP_CONFIG_UPDATED,
+                        EventType.PLAYER_DSP_APPLIED,
+                        EventType.PLAYER_SLEEP_TIMER_UPDATED,
+                        EventType.QUEUE_ADDED,
+                        EventType.QUEUE_ITEMS_UPDATED,
+                        EventType.QUEUE_TIME_UPDATED,
+                        EventType.QUEUE_UPDATED,
+                        EventType.ROOM_CORRECTION_SETTING_UPDATED,
+                        EventType.ROOM_CORRECTION_PROFILES_UPDATED,
+                        EventType.ROOM_CORRECTION_SESSION_UPDATED,
+                    )
                 )
                 and object_id
                 and object_id not in player_filter

@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Final, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
+from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
@@ -106,6 +107,9 @@ RADIO_BUFFER_SIZE: Final[int] = 15
 # Seconds of audio a live source may be read ahead of playback speed, so jitter on the way to
 # the player does not underrun it at once.
 LIVE_SOURCE_INPUT_BURST: Final[float] = 0.5
+# The same for a player that keeps a reserve of its own: next to nothing, as ffmpeg takes 0 for
+# its default of half a second.
+LIVE_SOURCE_NO_INPUT_BURST: Final[float] = 0.001
 
 # Seconds an HLS radio input may read ahead of playback, so a slow playlist reload and
 # segment fetch at each boundary does not starve the player. A CDN can stall a segment for
@@ -197,6 +201,13 @@ FILE_HEAD_START: Final[dict[PacingProfile, int]] = {
 # segment (see hls_stream.py). See the usage policy.
 ALLOWANCE_RATE: Final[float] = 1.1
 
+# The codecs an item outside a queue is encoded in, for a caller that does not want raw PCM.
+ITEM_AUDIO_CODECS: Final = (ContentType.WAV, ContentType.FLAC, ContentType.MP3, ContentType.AAC)
+# The format of an item outside a queue for a caller that names none.
+DEFAULT_ITEM_AUDIO_FORMAT: Final = AudioFormat(
+    content_type=ContentType.PCM_S16LE, sample_rate=44100, bit_depth=16, channels=2
+)
+
 # Seconds an encode starts before the part it is asked for. Filters in the chain (DSP, a
 # resampler) need that audio to settle, so the part comes out as it would in one pass. An
 # MP3 encoder needs its first three frames for the same.
@@ -227,6 +238,21 @@ _CATCHUP: Final[str] = "2"
 # REALTIME_COLD_START_MAX_REMAINING seconds left.
 REALTIME_COLD_START_BANK: Final[int] = 5
 REALTIME_COLD_START_MAX_REMAINING: Final[int] = 60
+
+# Streams of a player that start within this long after its last DSP save follow later DSP changes
+DSP_LIVE_AFTER_SAVE_SECONDS: Final[float] = 300.0
+
+# How much later than the head start of its stream a DSP change that a playing stream takes
+# without a restart may be heard: a margin for a player that starts a while after its first
+# audio, or reports its position coarsely. A stream the player holds more of (it paused without
+# closing the stream, or reports a position that sticks) restarts for the change instead, which
+# is heard sooner. The head start counts as at least that of a buffered track
+DSP_LIVE_HEARD_MARGIN_SECONDS: Final[float] = 5.0
+
+
+def output_pace(profile: PacingProfile) -> tuple[float, float, float]:
+    """Return the pace, the head start in seconds and the catch-up pace of a stream of a profile."""
+    return float(_PACE), float(STREAM_HEAD_START[profile]), float(_CATCHUP)
 
 
 def pacing_profile(media_type: MediaType, is_realtime: bool = False) -> PacingProfile:
@@ -322,7 +348,7 @@ def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
     )
 
 
-def _get_default_buffer_size() -> str:
+def _get_default_buffer_size() -> BufferSize:
     # Unknown memory (0.0) picks the conservative Minimal default, unlike the
     # available-presets list which fails open — meets_memory_target() also fails open,
     # so the 0.0 case is handled explicitly here before consulting it.
@@ -335,7 +361,7 @@ def _get_default_buffer_size() -> str:
     return BufferSize.MINIMAL
 
 
-CONF_BUFFER_SIZE_DEFAULT: Final[str] = _get_default_buffer_size()
+CONF_BUFFER_SIZE_DEFAULT: Final[BufferSize] = _get_default_buffer_size()
 CONF_ALLOW_CROSSFADE_SAME_ALBUM: Final[str] = "allow_crossfade_same_album"
 CONF_SMART_FADES_LOG_LEVEL: Final[str] = "smart_fades_log_level"
 CONF_STREAM_SOURCE_MODE: Final[str] = "stream_source_mode"

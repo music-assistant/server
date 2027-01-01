@@ -231,7 +231,9 @@ class MusicTimelineQuizType(QuizType):
 
         async def _resolve_track(track: Track) -> Track | None:
             try:
-                enriched = await self.mass.music.tracks.get(track.item_id, track.provider)
+                enriched = await self.mass.music.tracks.get(
+                    track.item_id, track.provider, allow_update_metadata=False
+                )
             except Exception as err:  # noqa: BLE001 - see the comment below
                 LOGGER.debug("Could not enrich Music Quiz track %s: %s", track.uri, err)
                 # a failed lookup is no reason to drop a track that already carries a year

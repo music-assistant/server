@@ -9,10 +9,9 @@ the playback method of those players once, so they keep playing as they did: for
 player itself, and for the queue of every sync group that lists the player as a member. A player
 that is offline at the upgrade is covered as well: only stored data is read.
 
-A Bluesound player played one continuous stream only, and now plays track by track by default,
-which has no crossfade or audio overlay. A second step stores the continuous stream for a
-Bluesound player whose queue (or the queue of a sync group it is a member of) has crossfade or the
-audio overlay on, unless a playback method is stored for it already.
+A second step stores the continuous stream, which is its default as well, for a Bluesound player
+whose queue (or the queue of a sync group it is a member of) has crossfade or the audio overlay on,
+unless a playback method is stored for it already.
 
 Unlike the `settings.json` migrations in `migrations.py`, it needs the cached queues, so it runs
 from `MusicAssistant.start()` once the cache is set up - and before the providers load, so every

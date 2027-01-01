@@ -2,22 +2,38 @@
 
 from __future__ import annotations
 
+import math
+import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
+from aiohttp import web
 from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
+from music_assistant.controllers.streams.constants import (
+    HLS_RADIO_LIVE_START_SECONDS,
+    STREAMDETAILS_HLS_START_SECONDS_KEY,
+)
+
 from .constants import (
     BITRATE_256,
+    LIVE_EDGE_LATENCY,
     STREAM_EXPIRATION,
     STREAM_METADATA_UPDATE_INTERVAL,
 )
-from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id
+from .parsers import THUMB_SIZE, parse_stream_metadata, split_track_item_id, track_item_id
 
 if TYPE_CHECKING:
+    from aiosxm import NowPlaying
+    from music_assistant_models.streamdetails import StreamMetadata
+
     from .provider import SiriusXMProvider
+
+# The cuts SiriusXM announced, as (start timestamp, metadata), until the listener reaches them.
+PENDING_METADATA_KEY = "pending_metadata"
 
 
 class SiriusXMStreamingManager:
@@ -91,6 +107,8 @@ class SiriusXMStreamingManager:
             # unhandled task error. A failed refresh also says nothing about
             # what is playing, so the last known metadata stays put.
             self.logger.debug("Could not update now-playing metadata: %s", err)
+            # a shortened interval waits for a cut, a failing feed is asked at the normal pace
+            streamdetails.stream_metadata_update_interval = STREAM_METADATA_UPDATE_INTERVAL
             return
 
         fallback_image: str | None = None
@@ -100,9 +118,62 @@ class SiriusXMStreamingManager:
         # Cleared during ad breaks and between cuts: with no metadata MA falls
         # back to the channel itself, so the player shows the station rather
         # than whatever happened to be playing before the break.
-        streamdetails.stream_metadata = (
-            parse_stream_metadata(now_playing, fallback_image) if now_playing else None
+        metadata = parse_stream_metadata(now_playing, fallback_image) if now_playing else None
+        if streamdetails.data is None:
+            streamdetails.data = {}
+        pending: list[tuple[float, StreamMetadata | None]] = streamdetails.data.setdefault(
+            PENDING_METADATA_KEY, []
         )
+        started_at = _start_timestamp(now_playing)
+        if started_at is None:
+            # nothing says when this started, so it shows at once
+            pending[:] = [(0.0, metadata)]
+        elif pending and pending[-1][0] == started_at:
+            pending[-1] = (started_at, metadata)
+        elif not pending or started_at > pending[-1][0]:
+            pending.append((started_at, metadata))
+
+        # SiriusXM times a cut by the live edge, the listener hears it later
+        heard_at = time.time() - _listener_delay(streamdetails)
+        while len(pending) > 1 and pending[1][0] <= heard_at:
+            pending.pop(0)
+        # until the listener reaches the first cut, the player shows the station
+        streamdetails.stream_metadata = pending[0][1] if pending[0][0] <= heard_at else None
+        upcoming = next((start for start, _ in pending if start > heard_at), None)
+        if upcoming is None:
+            streamdetails.stream_metadata_update_interval = STREAM_METADATA_UPDATE_INTERVAL
+        else:
+            # ask again when the listener reaches the next cut, so it shows on time
+            streamdetails.stream_metadata_update_interval = max(
+                1, min(STREAM_METADATA_UPDATE_INTERVAL, math.ceil(upcoming - heard_at))
+            )
+
+    async def serve_queue_track(self, request: web.Request) -> web.Response:
+        """Serve HLS resources from the track selected before the queue advanced."""
+        params = request.match_info
+        entity_type, entity_id = params["entity_type"], params["entity_id"]
+        item_id = track_item_id(entity_type, entity_id, params["track_id"])
+        # aiosxm's track routes search forward from the current batch on every
+        # request. A refill can move that cursor past a still-playing track.
+        track = self.provider.get_cached_queue_track(item_id)
+        if not track or not track.url or not _is_hls(track.url):
+            raise web.HTTPNotFound
+
+        stream = await self.provider.client.get_stream(entity_type, entity_id)
+        resource = params["resource"]
+        bitrate = self.provider.preferred_bitrate
+        if resource == "playlist.m3u8":
+            playlist = await stream.get_track_playlist(track, "key", bitrate)
+            return web.Response(text=playlist, content_type="application/vnd.apple.mpegurl")
+        if resource == "key":
+            return web.Response(body=await stream.get_track_key(track))
+        if resource.endswith(".aac"):
+            try:
+                segment = await stream.get_track_segment(track, resource, bitrate)
+            except ValueError as err:
+                raise web.HTTPBadRequest from err
+            return web.Response(body=segment, content_type="audio/aac")
+        raise web.HTTPNotFound
 
     async def _track_stream(self, item_id: str) -> StreamDetails:
         """
@@ -124,11 +195,10 @@ class SiriusXMStreamingManager:
         # An Xtra track is encrypted HLS whose key request needs the session's
         # auth header, so it goes through the local proxy. Artist-station tracks
         # are plain media files the player can fetch itself.
-        bitrate = self.provider.preferred_bitrate
         if _is_hls(track.url):
             path = (
-                f"{self.provider.proxy_base_url}/stream/{entity_type}/{entity_id}"
-                f"/track/{track_id}/playlist.m3u8?bitrate={bitrate}"
+                f"{self.provider.proxy_base_url}/queue/{entity_type}/{entity_id}"
+                f"/{track_id}/playlist.m3u8"
             )
             content_type = ContentType.AAC
         else:
@@ -147,6 +217,22 @@ class SiriusXMStreamingManager:
             allow_seek=True,
             expiration=STREAM_EXPIRATION,
         )
+
+
+def _start_timestamp(now_playing: NowPlaying | None) -> float | None:
+    """Return when a cut started at the live edge, None when the feed does not say."""
+    if now_playing is None or not now_playing.started_at:
+        return None
+    return datetime.fromisoformat(now_playing.started_at).timestamp()
+
+
+def _listener_delay(streamdetails: StreamDetails) -> float:
+    """Return the seconds the listener hears the channel behind its live edge."""
+    # MA records how far behind the live edge the HLS stream started, unset before playback
+    hls_start = (streamdetails.data or {}).get(STREAMDETAILS_HLS_START_SECONDS_KEY)
+    if hls_start is None:
+        hls_start = HLS_RADIO_LIVE_START_SECONDS
+    return float(hls_start) + LIVE_EDGE_LATENCY
 
 
 def _is_hls(url: str) -> bool:

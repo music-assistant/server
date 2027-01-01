@@ -5,7 +5,10 @@ Player "a" is synced to player "b", or a dynamic or static member of group playe
 play_media_overrides_group setting is on: a play request on a's own queue loads the first item
 on that queue and only then takes a out of its group. While the owner of the group plays a source
 that allows one stream, a request for that source on a fails to load while a still plays the
-group's stream. The failed start must not stop a's device, which would silence the group.
+group's stream. The failed start must not stop a's device, which would silence the group. With
+the source's take-over setting on, the same request of a user stops the owner's playback and plays,
+while an anonymous request, the restore after an announcement and the resume after a leader left
+its group stop nobody.
 
 The real queue and players controllers, the real audio buffer and the real source-slot code run;
 only the source audio, the stream details lookup and the devices are fakes.
@@ -21,6 +24,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import (
     ContentType,
     MediaType,
@@ -40,12 +44,16 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
 import music_assistant.controllers.player_queues.stream_slots as slots_mod
+import music_assistant.controllers.players.group_commands as group_commands_mod
 import music_assistant.controllers.streams.audio as audio_mod
-from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP
+from music_assistant.constants import CONF_PLAY_MEDIA_OVERRIDES_GROUP, CONF_TAKE_OVER_PLAYBACK
 from music_assistant.controllers.player_queues.media_resolver import ResolvedItem
 from music_assistant.controllers.player_queues.state import PlayerQueueData
+from music_assistant.controllers.players.announcements import _RestorePoint
+from music_assistant.controllers.streams import audio_buffer as audio_buffer_mod
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.audio_buffer import AudioBuffer
+from music_assistant.controllers.streams.constants import RADIO_BUFFER_SIZE
 from music_assistant.helpers.provider_access import PlaybackSources
 from music_assistant.models.music_provider import (
     MusicProvider,
@@ -56,10 +64,15 @@ from music_assistant.models.player import Player, PlayerMedia
 from tests.common import (
     MockProtocol,
     MockProvider,
+    as_user,
     attach_mock,
     bare_queue_controller,
     grouping_player_controller,
 )
+
+# on the virtual clock the wait budget of a start (see _setup) runs out only while the loop
+# waits, however slow the runner
+pytestmark = pytest.mark.usefixtures("virtual_clock")
 
 INSTANCE = "svc--one"
 PCM = AudioFormat(content_type=ContentType.PCM_S16LE, sample_rate=8000, bit_depth=16)
@@ -67,6 +80,8 @@ KINDS = ["synced", "dynamic", "static"]
 OWNER = {"synced": "b", "dynamic": "g", "static": "g"}
 # the source of an item with this id prefix is gone
 GONE = "gone"
+# the user a queue plays for
+LISTENER = "listener"
 
 
 class _OneStream(MusicProvider):
@@ -145,6 +160,9 @@ class _Setup:
         mass.music.mark_item_played = AsyncMock()
         mass.music.check_item_playable_for_user = Mock()
         mass.music.get_playback_speed = AsyncMock(return_value=1.0)
+        mass.webserver.auth.get_user = AsyncMock(
+            side_effect=lambda userid: User(user_id=userid, username=userid, role=UserRole.USER)
+        )
         mass.streams.audio_analysis.start_analysis = AsyncMock()
         _, group = attach_mock(
             MockProvider("group", instance_id="group", mass=mass),
@@ -200,8 +218,13 @@ class _Setup:
                     protocol._cache.clear()
                 player.update_state(force_update=True, signal_event=False)
 
-    async def start_owner(self) -> None:
-        """Let the owner's queue play an item whose buffer takes the provider's one stream."""
+    async def start_owner(self, fill_up: bool = False) -> None:
+        """
+        Let the owner's queue play an item whose buffer takes the provider's one stream.
+
+        :param fill_up: Whether the item's buffer fills up, so its source goes on at the pace of
+            playback.
+        """
         item = QueueItem(
             queue_id=self.owner,
             queue_item_id="held",
@@ -226,13 +249,19 @@ class _Setup:
         data.queue.state = PlaybackState.PLAYING
         data.queue.current_index = 0
         data.queue.current_item = item
-        self.holder_buffer = await AudioBuffer.get_buffer(
-            self.mass,
-            item.streamdetails,
-            wait_ready=True,
-            source_wait_timeout=0,
-            on_created=functools.partial(self.queues.register_audio_buffer, item),
-        )
+        # a window shorter than the audio the source delivers fills up
+        window = 2 if fill_up else RADIO_BUFFER_SIZE
+        with patch.object(audio_buffer_mod, "RADIO_BUFFER_SIZE", window):
+            self.holder_buffer = await AudioBuffer.get_buffer(
+                self.mass,
+                item.streamdetails,
+                wait_ready=True,
+                source_wait_timeout=0,
+                on_created=functools.partial(self.queues.register_audio_buffer, item),
+            )
+        async with asyncio.timeout(1):
+            while self.holder_buffer.paced_by_playback != (fill_up or self.holder_realtime):
+                await asyncio.sleep(0)
         assert not self.provider.has_available_stream_slot
 
     async def cleanup(self) -> None:
@@ -268,7 +297,7 @@ class _Setup:
             self.refresh()
 
         async def _set_members(
-            parent: Player, _to_add: Any = None, player_ids_to_remove: Any = None
+            parent: Player, _to_add: Any = None, player_ids_to_remove: Any = None, **_kwargs: Any
         ) -> None:
             protocol = self.protocol(parent.player_id)
             # a group names its members by player id, the protocol of a sync leader by protocol id
@@ -394,14 +423,16 @@ def _no_playback_sources() -> Any:
 
 
 @contextlib.asynccontextmanager
-async def _setup(kind: str | None, holder_realtime: bool) -> AsyncIterator[_Setup]:
+async def _setup(
+    kind: str | None, holder_realtime: bool, holder_fills_up: bool = False
+) -> AsyncIterator[_Setup]:
     """Yield a setup whose owner is playing, cleaned up afterwards."""
     setup = _Setup(kind, holder_realtime)
     # a start waits this long for the held stream before it gives up
     setup.audio.get_audio_buffer = functools.partial(  # type: ignore[method-assign]
         setup.audio.get_audio_buffer, capacity_wait_timeout=0.2
     )
-    await setup.start_owner()
+    await setup.start_owner(holder_fills_up)
     try:
         yield setup
     finally:
@@ -514,3 +545,222 @@ async def test_the_request_plays_once_the_holder_is_stopped(kind: str) -> None:
         assert setup.device_plays == ["a"]
         assert setup.owner_of("a") == "a"
         assert setup.queues._queue_data["a"].session_id is not None
+
+
+def _take_over_on(setup: _Setup) -> None:
+    """Turn the take-over setting of the provider's account on."""
+    cast("MagicMock", setup.provider.config).get_value.side_effect = lambda key, *_args: (
+        True if key == CONF_TAKE_OVER_PLAYBACK else "GLOBAL"
+    )
+
+
+def _paused_on_a(setup: _Setup) -> None:
+    """Leave a's queue on an item it plays for the listener, while a's device is idle."""
+    item = QueueItem(
+        queue_id="a",
+        queue_item_id="paused",
+        name="Paused",
+        duration=180,
+        media_item=_track("paused"),
+    )
+    paused = setup.queues._queue_data["a"]
+    paused.items = [item]
+    paused.queue.items = 1
+    paused.queue.current_index = 0
+    paused.queue.current_item = item
+    paused.userid = LISTENER
+    setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+    setup.refresh()
+
+
+@pytest.mark.parametrize("kind", [*KINDS, None])
+@pytest.mark.parametrize(
+    ("holder_realtime", "holder_fills_up"),
+    [(True, False), (False, True)],
+    ids=["realtime-holder", "full-buffer-holder"],
+)
+async def test_with_the_take_over_setting_on_the_request_stops_the_holder_and_plays(
+    kind: str | None, holder_realtime: bool, holder_fills_up: bool
+) -> None:
+    """The request of a user stops the playback that holds the stream itself, and plays at once."""
+    async with _setup(kind, holder_realtime, holder_fills_up) as setup:
+        _take_over_on(setup)
+
+        with as_user([]):
+            await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
+
+        assert setup.owner in setup.device_stops
+        assert setup.holder_buffer.cancelled
+        assert setup.queues._queue_data[setup.owner].session_id is None
+        assert setup.device_plays == ["a"]
+        assert setup.owner_of("a") == "a"
+        assert setup.queues._queue_data["a"].session_id is not None
+
+
+@pytest.mark.parametrize("kind", [*KINDS, None])
+@pytest.mark.parametrize(
+    ("holder_realtime", "holder_fills_up"),
+    [(True, False), (False, True)],
+    ids=["realtime-holder", "full-buffer-holder"],
+)
+async def test_with_the_take_over_setting_on_an_anonymous_request_leaves_the_holder_playing(
+    kind: str | None, holder_realtime: bool, holder_fills_up: bool
+) -> None:
+    """A request the server makes as itself, such as a Music Quiz round, is refused as before."""
+    async with _setup(kind, holder_realtime, holder_fills_up) as setup:
+        _take_over_on(setup)
+
+        with pytest.raises(ProviderStreamHeldError):
+            await setup.queues.play_media("a", _shuffled_batch(), QueueOption.REPLACE, shuffle=True)
+
+        assert setup.owner not in setup.device_stops
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data[setup.owner].session_id == f"session-{setup.owner}"
+
+
+async def test_a_resume_of_a_queue_a_user_started_takes_over_without_a_current_user() -> None:
+    """
+    A player's own play button resumes a's queue by stopping b.
+
+    No user is current, but a's queue plays for the user who started it.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        _paused_on_a(setup)
+
+        await setup.queues.resume("a")
+
+        assert setup.device_stops == ["b"]
+        assert setup.holder_buffer.cancelled
+        assert setup.queues._queue_data["b"].session_id is None
+        assert setup.device_plays == ["a"]
+
+
+@pytest.mark.parametrize(
+    "playback_user",
+    [User(user_id=LISTENER, username=LISTENER, role=UserRole.USER, player_filter=["a"]), None],
+    ids=["a-user-who-may-not-control-b", "a-user-that-is-gone"],
+)
+async def test_a_resume_without_a_current_user_stops_no_player_its_user_may_not_control(
+    playback_user: User | None,
+) -> None:
+    """
+    A player's own play button does not resume a's queue by stopping b.
+
+    No user is current, and the user a's queue plays for may not control b, or is gone.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        _paused_on_a(setup)
+        setup.mass.webserver.auth.get_user = AsyncMock(return_value=playback_user)
+
+        with pytest.raises(ProviderStreamHeldError):
+            await setup.queues.resume("a")
+
+        assert "b" not in setup.device_stops
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"
+
+
+async def test_the_restore_after_an_announcement_takes_no_stream_over() -> None:
+    """
+    Music an announcement interrupted on a does not resume by stopping b.
+
+    b started the account while a played the announcement: with the take-over setting on, a's
+    restore is refused, though a's queue plays for a user, as playback the server resumes by itself.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        item = QueueItem(
+            queue_id="a",
+            queue_item_id="interrupted",
+            name="Interrupted",
+            duration=180,
+            media_item=_track("interrupted"),
+        )
+        interrupted = setup.queues._queue_data["a"]
+        interrupted.items = [item]
+        interrupted.queue.current_index = 0
+        interrupted.queue.current_item = item
+        interrupted.userid = LISTENER
+        setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+        setup.refresh()
+        restore_point = _RestorePoint(
+            state=PlaybackState.PLAYING,
+            power=True,
+            synced_to=None,
+            group=None,
+            lending_group=None,
+            members=[],
+            source="a",
+            media=None,
+            media_name=None,
+            restore_playback=True,
+        )
+
+        async with setup.players.get_group_and_player_lock("a"):
+            await setup.players._restore_after_announcement(
+                setup.players._players["a"], restore_point
+            )
+        await asyncio.sleep(0)
+
+        assert setup.device_stops == []
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"
+
+
+async def test_the_resume_after_a_leader_leaves_its_group_takes_no_stream_over() -> None:
+    """
+    The music of a group whose leader left does not resume on its new leader by stopping b.
+
+    c led a group with a and b started the account meanwhile: with the take-over setting on, the
+    queue that moves to a is refused, though it plays for a user, as playback the server resumes by
+    itself.
+    """
+    async with _setup(None, holder_realtime=True) as setup:
+        _take_over_on(setup)
+        leaving = setup.queues._queue_data["c"]
+        item = QueueItem(
+            queue_id="c",
+            queue_item_id="moved",
+            name="Moved",
+            duration=180,
+            media_item=_track("moved"),
+        )
+        leaving.items = [item]
+        leaving.queue.items = 1
+        leaving.queue.state = PlaybackState.PLAYING
+        leaving.queue.current_index = 0
+        leaving.queue.current_item = item
+        leaving.userid = LISTENER
+        setup.protocol("a")._attr_playback_state = PlaybackState.IDLE
+        setup.refresh()
+
+        async def _transfer(_source_id: str, target_id: str, **_kwargs: Any) -> None:
+            target = setup.queues._queue_data[target_id]
+            item.queue_id = target_id
+            target.items, leaving.items = [item], []
+            target.queue.items, leaving.queue.items = 1, 0
+            target.queue.current_index = 0
+            target.queue.current_item = item
+            target.userid = leaving.userid
+            leaving.queue.state = PlaybackState.IDLE
+
+        setup.queues.transfer_queue = AsyncMock(side_effect=_transfer)
+        setup.players._own_queue_handed_over = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        setup.players._session_to_hand_over = Mock(return_value=None)  # type: ignore[method-assign]
+
+        with (
+            patch.object(group_commands_mod, "elect_ad_hoc_leader", return_value="a"),
+            pytest.raises(ProviderStreamHeldError),
+        ):
+            await setup.players._transfer_ad_hoc_leadership(setup.players._players["c"], ["a"])
+        await asyncio.sleep(0)
+
+        assert setup.device_stops == []
+        assert setup.device_plays == []
+        assert setup.holder_buffer.is_buffering
+        assert setup.queues._queue_data["b"].session_id == "session-b"

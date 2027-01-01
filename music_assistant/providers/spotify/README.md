@@ -24,18 +24,104 @@ parsing, StreamDetails and the audiobook chapter logic, and hands canonical
 `spotify:<type>:<id>` URIs to the backend behind the `SpotifyPlaybackBackend` contract
 (`backends/base.py`).
 
+## Library listings
+
+The library sync reads the saved tracks, albums, shows and audiobooks 50 per request, and keeps
+the pages in the page cache under the ETag of a one-item request for the start of the listing,
+which changes with the newest item and the item count. An unchanged listing is served from the
+cache after that one request. The Liked Songs playlist reads the same `me/tracks` pages.
+
+Spotify lists the saved tracks, albums and shows newest first. Next to their pages, the provider
+keeps a small state row per listing: the ETag the pages belong to, the item count, the first
+entry and the time all pages were last requested from Spotify. After a change it requests the
+first page and stores the new state. The other pages are rebuilt from the held ones under the new
+ETag, so the change costs two requests, only when:
+
+- all pages were requested less than a week ago, as entries beyond the first page are not read
+  again otherwise;
+- the held pages have their full length and the count of the held state, and the held first page
+  starts with its first entry;
+- the first page has its full length and the item count of the change check, and shows only new
+  entries above the start of the held listing, an entry being an item together with the date it
+  was saved, and the item count grew by exactly that many.
+
+Any other change requests every page that is not rebuilt. A rebuild keeps the time of the last
+full read, so all pages are requested again at the first change a week after it, and the rebuilt
+pages expire a week after it, so the next sync that runs requests them again, changed or not,
+which counts as a full read. Saved audiobooks carry no save date, so their listing is read whole
+after every change.
+
+A scheduled library sync is skipped when the listing's sync marker equals the one of the last
+complete sync (`get_library_sync_marker`). A sync a user starts and one scheduled sync a week
+always run in full, which catches what the marker cannot see. For saved tracks, albums and
+audiobooks the marker is the item count and the ETag of the one-item change check, which a sync
+right after it takes from the short cache, so the marker costs no request of its own. A skipped
+sync reads nothing: expired pages are requested by the next sync that runs. For audiobooks, which
+carry no save date, that ETag covers only the first one, as it does for the page cache. A listing
+without an ETag or a count gives no marker. Saved shows and playlists have none, as a new episode
+or a playlist edit leaves their listing unchanged, and neither do the followed artists, as the
+start of that listing shows only part of them, in an order Spotify does not document.
+
+A sync in which items failed stores its marker only when the same items failed in the sync
+before it: an item that failed once is tried again by the next sync, while one that keeps
+failing does not make every sync run in full.
+
+The saved tracks are the account's likes (`library_tracks_are_likes`). On an account of one
+person (with an owner, or in a home with a single person, not counting service users such as the
+Home Assistant system user) the library sync reports every saved track as that person's like,
+and a track that was not in the previous listing was liked in Spotify since the last sync, so
+that like replaces a like removed in Music Assistant or a dislike. With sync back on, a like on a
+track in Music Assistant saves it, and a removed like or a dislike removes it from the saved
+tracks. An account several people share holds none of their likes, so its saved tracks and their
+likes stay apart. The marker of the saved tracks carries a suffix for the likes and the account's
+owner, as they are part of what a track sync imports.
+
+## Podcast episode lists
+
+Spotify lists a show's episodes newest first, 50 per request, so loading the whole list of a
+long-running show takes dozens of requests. The provider keeps each podcast's episode list,
+with the episode count Spotify reported, and brings it up to date from the first page of the
+listing:
+
+- New episodes are the ones on the first page above the first episode already held. When the
+  count Spotify reports equals the held count plus the new episodes, the updated list is taken
+  as complete, and the update took one request.
+- When it is lower, the provider takes the difference off the oldest end and checks that the
+  last page of the listing ends the same way. That covers a feed that keeps a fixed number of
+  episodes and drops its oldest for each new one, in two requests.
+- Anything else (no held list, more than a page of new episodes, an episode removed from the
+  middle, or a first page that does not continue with the start of the held list) loads the
+  whole listing again.
+
+The list is served without a check for 12 hours, so the background jobs check it at most about
+twice a day. A refresh, and a sync that sees the episode count change, check it right away.
+Played state and resume points in the list only come from the pages read.
+Playing a podcast skips the episodes the list marks as played and, with podcast progress sync
+on, requests the live resume point of each one it does not, until it finds the one to play. So
+when a person (not a background job) asks for the list and its oldest unplayed episode lies past
+the first page, the provider also reads the page that ends with that episode, at most once an
+hour and not after a whole load, which keeps that walk short for episodes finished in the
+Spotify app. Entries Spotify cannot resolve are left out of the list but count in the listing,
+so that page starts as many places further down. The played state of episodes on neither page
+stays as it was until the list is loaded whole again, and so does a removal hidden by an
+episode added further down the listing, which leaves the count unchanged.
+
 ## Soloist specifics
 
 The heavy lifting (managed binary install with 90-day build expiry, WebSocket client,
 audio prefs, wire models) is shared infrastructure owned by the Spotify Connect provider
 (`providers/spotify_connect/soloist/`) — do not duplicate it here.
 
-- **Setup**: explicit backend choice → download consent → personal API key (created
-  with a Premium account) → `soloist --pair` against a flow-private data dir, which the
-  provider adopts into `<storage>/spotify/<instance_id>/soloist-data` on the next load.
+- **Setup**: Soloist step (download consent, with the backend choice on the same step) →
+  personal API key (created with a Premium account) → `soloist --pair` against a
+  flow-private data dir, which the provider adopts into
+  `<storage>/spotify/<instance_id>/soloist-data` on the next load.
   A fresh setup preselects Soloist; existing configs without a backend value keep using
-  librespot, and a reconfigure preselects that for them. Consent and key are skipped when
-  another Soloist setup on the server has a key to take over (`find_reusable_api_key`).
+  librespot, and a reconfigure preselects that for them. For a new setup and a setup on
+  Soloist the choice is an advanced setting, so librespot is only offered openly to a setup
+  that is on it or to a system Soloist cannot run on. When another Soloist setup on the
+  server has a key to take over (`find_reusable_api_key`), the consent is prefilled and
+  the key step is skipped.
 - **The pairing has to be the same account as the sign-in**, or the library and the audio
   come from different places. The engine records the paired account as its per-user state
   directory (`settings/Users/<username>-user`, the canonical username, i.e. the signed-in
@@ -122,13 +208,24 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   all. A request that finds the engine gone (a resume after a pause, a seek the engine
   would not take, a normalization switch that changed) gets a fresh run, which seeks the
   same way before any audio is released.
+- **An episode plays from where it was asked to**: Spotify keeps a resume point for podcast
+  episodes and audiobook chapters, and the engine starts them there by itself. A run asked
+  for the start of one waits for the engine's first `playing` report, with the audio held in
+  the cushion. At the start of the item that audio is kept, so nothing is lost and no seek
+  is needed; further in, or with no report within 5 s (`_START_POSITION_TIMEOUT_S`), it is
+  dropped and the engine is sought to 0. A `buffering` report does not count: the engine can
+  report 0 while it loads and then play from further in. That also makes it look as if it took
+  a seek it dropped, so a run that had no report yet checks once more after the seek. Tracks
+  have no resume point and skip all this.
 - **One stream slot**: a Spotify account supports a single active stream, and the run
   is it. A request for another item while a stream holds the run is reported as
   `ProviderStreamLimitError` capacity: a speculative prepare gives up softly (or waits
   its slot budget out), and the real request gets the slot once the stream holding it
   is released. A start on *another player* while a run plays is refused at once with
   `ProviderStreamHeldError`, naming the player that holds Spotify: the run delivers at
-  playback pace, so nothing would free the slot within the wait budget anyway. The slot
+  playback pace, so nothing would free the slot within the wait budget anyway. With the
+  account's take-over setting on, a start for a user stops that player instead (see the
+  stream slots in `controllers/player_queues/README.md`). The slot
   frees the moment an item's audio has *fully arrived* — the buffer's fill closes the
   provider stream at EOF, which tears the run down, and the fill-complete hook starts
   fetching the next queue item right away, so the engine's ~1.1x delivery surplus
@@ -146,6 +243,17 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   pause from the app or Web API stalls the stream, so the run stops the queue once the
   pause has lasted 2 s. Play in Music Assistant resumes at the same position; play in
   the Spotify app does not.
+- **The account is released after the last run.** However a single-track run ends (stopped,
+  sent `deactivate` first, or done with its item), a Spotify app opened after it lists every
+  device as unavailable, until the account is used in the ordinary way again. The Web API
+  and the engine's own reports show nothing of it: only a real app that was closed and
+  opened again does. So once 5 s pass with no new run (`_ACCOUNT_RELEASE_DELAY_S`), an
+  engine without `--single-track` signs in with the same data directory, takes the account
+  over (`activate`), and lets it go (`pause`, `deactivate`), playing nothing. It does that
+  only when Spotify confirms that no device plays the account or holds it paused
+  (`GET me/player`), so it never takes the music from a phone. A new run calls it off, or
+  ends its engine first, as both need the data directory. No release follows a run that lost
+  the account to another device, as playing there clears it too.
 - **A queue asks before it takes the account from another device.** Before a run starts,
   `playing_elsewhere` asks Spotify where the account plays (`GET me/player`, within 2 s)
   and names the device when it plays right now and is not "Music Assistant Playback". The
@@ -174,6 +282,12 @@ audio prefs, wire models) is shared infrastructure owned by the Spotify Connect 
   clock restarts after any gap instead of making it up, since catching up would mean
   exactly that unpaced burst. What is read and dropped (see below) is paced too, without
   the burst, which is left to the audio after it.
+- **The FIFO's capacity adds to that burst**: PulseAudio fills an empty FIFO as fast as it
+  can, so what it holds is asked of the engine on top of the burst at every start and
+  seek. Linux sizes a pipe in memory pages, which on a host with 16 KB pages (e.g. a
+  Raspberry Pi 5) is four times as much and more than the engine delivers in time: the
+  shortfall ends up as silence in the audio. `PipeSink` therefore sets one capacity for
+  every host, 64 KB or about 0.2s.
 - **Backpressure is the cushion's**: the FIFO holds well under a second, so the reader
   drains it continuously into a small bounded cushion the item stream consumes. A full
   cushion — the item's buffer is at its memory-tiered capacity — suspends the capture

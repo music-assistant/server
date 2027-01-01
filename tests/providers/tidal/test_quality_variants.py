@@ -10,6 +10,7 @@ from music_assistant.providers.tidal.jsonapi import JsonApiDocument
 from music_assistant.providers.tidal.quality_variants import (
     album_variant_key,
     group_quality_variants,
+    split_atmos_edition,
     track_variant_key,
 )
 
@@ -175,3 +176,33 @@ def test_group_candidates_are_ordered_by_quality_rank_regardless_of_input_order(
 
     assert len(result) == 1
     assert [resource["id"] for _, resource in result[0]] == ["930002", "930003", "930001"]
+
+
+def test_split_atmos_edition() -> None:
+    """Test the variants of "Cheat Code" split into the stereo edition and the Atmos one."""
+    doc = _load_doc("artist_albums.json")
+    cheat_code = next(
+        group
+        for group in group_quality_variants([doc], album_variant_key)
+        if group[0][1]["attributes"]["title"] == "Cheat Code"
+    )
+
+    editions = split_atmos_edition(cheat_code)
+
+    assert [[resource["id"] for _, resource in edition] for edition in editions] == [
+        ["355219323", "359762508", "359757539"],
+        ["360196518"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [{"mediaTags": ["LOSSLESS"]}, {"mediaTags": ["DOLBY_ATMOS"]}, {"mediaTags": 5}, None],
+    ids=["stereo_only", "atmos_only", "non_iterable_media_tags", "null_attributes"],
+)
+def test_split_atmos_edition_leaves_out_the_edition_an_item_lacks(attributes: object) -> None:
+    """Test an item with one edition stays one, also when its attributes are malformed."""
+    resource = {"type": "albums", "id": "940001", "attributes": attributes}
+    group = [(_album_doc([resource]), resource)]
+
+    assert split_atmos_edition(group) == [group]

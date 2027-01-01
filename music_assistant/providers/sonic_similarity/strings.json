@@ -65,7 +65,7 @@
     },
     "rebuild_clap_index": {
       "label": "Rebuild Character index",
-      "description": "Add analyzed tracks that are missing from the Character index. This runs in the background; refresh the page to see the new counts.",
+      "description": "Bring the Character index up to date with all analyzed tracks. This runs in the background; refresh the page to see the new counts.",
       "action_label": "Rebuild Character index"
     }
   },

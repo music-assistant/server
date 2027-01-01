@@ -121,6 +121,48 @@ async def test_a_new_hello_that_changes_what_the_client_is_moves_it(
         assert existing.underlying_protocol_id == "cast-protocol"
 
 
+@pytest.mark.parametrize(
+    ("session_only", "listed_on", "evaluated"),
+    [
+        (True, "device-player", True),
+        (True, CLIENT_ID, False),
+        (True, None, False),
+        (False, "device-player", False),
+    ],
+    ids=["web_player_of_a_device_client", "web_player", "new_web_player", "device_client"],
+)
+async def test_client_attached_as_a_player_of_its_own_lets_the_player_that_lists_it_bridge(
+    monkeypatch: pytest.MonkeyPatch, session_only: bool, listed_on: str | None, evaluated: bool
+) -> None:
+    """The player that lists a client as its output evaluates its bridges once that is a browser."""
+    evaluate = MagicMock(return_value="evaluation")
+    monkeypatch.setattr(player_module, "evaluate_bridges_of_player", evaluate)
+    protocol = SendspinPlayer.__new__(SendspinPlayer)
+    protocol._protocol_id = CLIENT_ID
+    protocol._attr_session_only = session_only
+    protocol._stop_taking_volume_reports = None
+    tasks: list[Any] = []
+    protocol.mass = MagicMock(create_task=lambda coro, **_kwargs: tasks.append(coro))
+    protocol.mass.config.get_protocol_record.return_value = (
+        {"player_id": listed_on} if listed_on else None
+    )
+
+    with (
+        patch.object(SendspinPlayer, "_unsubscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "_subscribe_client_callbacks"),
+        patch.object(SendspinPlayer, "refresh_group_name"),
+        patch.object(SendspinPlayer, "_player_role", None),
+    ):
+        await protocol.on_attach(MagicMock(player_id=CLIENT_ID))
+
+    if evaluated:
+        evaluate.assert_called_once_with(protocol.mass, "device-player")
+        assert tasks == ["evaluation"]
+    else:
+        evaluate.assert_not_called()
+        assert tasks == []
+
+
 def _bridge_client(*, wanted: bool) -> tuple[SendspinPlayer, list[Any]]:
     """
     Return the Sendspin protocol of a bridge client, and the tasks it starts.

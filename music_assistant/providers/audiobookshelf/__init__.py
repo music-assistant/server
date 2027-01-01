@@ -652,9 +652,7 @@ for more details.
                 self.logger.debug(
                     "Removing a playlist with no tracks from MA library, %s", ma_playlist.name
                 )
-                await self.mass.music.remove_item_from_library(
-                    media_type=MediaType.PLAYLIST, library_item_id=ma_playlist.item_id
-                )
+                await self.mass.music.playlists.remove_item_from_library(ma_playlist.item_id)
             return []
         # the user has the progress of all items, one call instead of one per item
         progresses = {(x.library_item_id, x.episode_id): x for x in await self._media_progress()}
@@ -1851,8 +1849,8 @@ for more details.
                 provider_instance_id_or_domain=self.instance_id,
             )
             if mass_item is not None:
-                await self.mass.music.remove_item_from_library(
-                    media_type=media_type, library_item_id=mass_item.item_id
+                await self.mass.music.get_controller(media_type).remove_item_from_library(
+                    mass_item.item_id
                 )
                 self.logger.debug('Removed %s "%s" via socket.', media_type.value, mass_item.name)
 

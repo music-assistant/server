@@ -14,6 +14,7 @@ from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.player import PlayerMedia
 
+from music_assistant.constants import ATTR_SHOWN_AS
 from music_assistant.controllers.streams import hls_stream
 from music_assistant.controllers.streams.controller import StreamsController
 from music_assistant.controllers.streams.hls_stream import SEGMENT_SUFFIX, HlsStream, encode_silence
@@ -356,6 +357,20 @@ async def test_a_player_fetches_the_playlist_the_init_segment_and_the_segments()
     assert rig.ctrl._active_output_streams == 0
 
 
+async def test_an_hls_stream_with_its_length_gets_no_live_dsp_stage() -> None:
+    """It keeps the segments it encoded, so a DSP change restarts its session instead."""
+    rig = await _hls_rig()
+
+    await _fetch(rig.ctrl, "index.m3u8")
+    await _fetch(rig.ctrl, "0.m4s")
+
+    assert rig.ctrl.audio.select_pcm_format.call_args.kwargs["dsp_stage"] is False
+    call = rig.ctrl.audio.get_live_dsp_stream.call_args
+    assert call.args[3] == (QUEUE_ID, SESSION_ID, ITEM_ID)
+    assert call.kwargs["allow_stage"] is False
+    await _release(rig.ctrl)
+
+
 async def test_every_part_allows_any_origin() -> None:
     """A Cast receiver fetches the parts from the web page of its app."""
     rig = await _hls_rig()
@@ -367,13 +382,18 @@ async def test_every_part_allows_any_origin() -> None:
 
 
 async def test_every_part_names_the_item() -> None:
-    """A Bluesound player shows the title it reads from the playlist response."""
+    """The playlist, the init segment and the segments name the item they play."""
     rig = await _hls_rig()
     rig.queue_item.name = "Artist - Title"
 
     parts = [await _fetch(rig.ctrl, part) for part in ("index.m3u8", "init.mp4", "0.m4s")]
 
     assert all(part.headers["icy-name"] == "Artist - Title" for part in parts)
+
+    rig.queue_item.extra_attributes[ATTR_SHOWN_AS] = "Music Quiz"
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+
+    assert playlist.headers["icy-name"] == "Music Quiz"
     await _release(rig.ctrl)
 
 
@@ -632,6 +652,24 @@ async def test_a_mixed_track_is_cut_into_segments_from_its_mixes(
     assert await decode_fmp4(init + b"".join(segments)) == file[HEADER_SIZE:]
     assert hls_rig.passes == [None]
     await _release(hls_rig.ctrl)
+
+
+@pytest.mark.parametrize(("needs_short", "seconds"), [(True, 2), (False, 10)])
+async def test_a_player_that_needs_short_segments_gets_them_of_every_source(
+    needs_short: bool, seconds: int
+) -> None:
+    """A track that is read ahead goes out in short segments to a player that needs those."""
+    rig = await _hls_rig(25)
+    rig.player.needs_short_hls_segments = needs_short
+
+    playlist = await _fetch(rig.ctrl, "index.m3u8")
+    init = answered_body(await _fetch(rig.ctrl, "init.mp4"))
+    segment = answered_body(await _fetch(rig.ctrl, "1.m4s"))
+
+    assert _target_duration(playlist) == seconds
+    second = rig.pcm_format.pcm_sample_size
+    assert await decode_fmp4(init + segment) == rig.pcm[seconds * second : 2 * seconds * second]
+    await _release(rig.ctrl)
 
 
 async def test_the_first_segment_of_a_source_at_playback_pace_needs_a_few_seconds() -> None:

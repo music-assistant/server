@@ -2,13 +2,21 @@
 
 import json
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
-from music_assistant_models.enums import AlbumType, ExternalID, ImageType, LinkType
-from music_assistant_models.media_items import ItemMapping
+from music_assistant_models.enums import (
+    AlbumType,
+    ContentType,
+    ExternalID,
+    ImageType,
+    LinkType,
+    SpatialFormat,
+)
+from music_assistant_models.media_items import AudioFormat, ItemMapping
 
+from music_assistant.providers.tidal.atmos import atmos_audio_format
 from music_assistant.providers.tidal.jsonapi import JsonApiDocument
 from music_assistant.providers.tidal.parsers_v2 import (
     _map_album_type,
@@ -23,7 +31,10 @@ from music_assistant.providers.tidal.parsers_v2 import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from music_assistant_models.enums import MediaType
+    from music_assistant_models.media_items import Album, Track
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures" / "v2"
 
@@ -34,6 +45,7 @@ def provider_mock() -> Mock:
     provider = Mock()
     provider.domain = "tidal"
     provider.instance_id = "tidal_instance"
+    provider.dolby_atmos_enabled = False
 
     def get_item_mapping(media_type: MediaType, key: str, name: str) -> ItemMapping:
         return ItemMapping(
@@ -42,6 +54,10 @@ def provider_mock() -> Mock:
 
     provider.get_item_mapping.side_effect = get_item_mapping
     return provider
+
+
+def _flac(bit_depth: int) -> AudioFormat:
+    return AudioFormat(content_type=ContentType.FLAC, bit_depth=bit_depth)
 
 
 def _load(name: str) -> JsonApiDocument:
@@ -112,6 +128,42 @@ def test_parse_album_hires_bit_depth(provider_mock: Mock) -> None:
     )
     album = parse_album(provider_mock, doc, doc.data)
     assert next(iter(album.provider_mappings)).audio_format.bit_depth == 24
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "parse"), [("albums", parse_album), ("tracks", parse_track)]
+)
+@pytest.mark.parametrize(
+    ("enabled", "media_tags", "version", "audio_format"),
+    [
+        (True, ["DOLBY_ATMOS"], "Live Dolby Atmos", atmos_audio_format()),
+        (True, ["LOSSLESS", "DOLBY_ATMOS"], "Live", _flac(16)),
+        (True, ["HIRES_LOSSLESS", "DOLBY_ATMOS"], "Live", _flac(24)),
+        (False, ["DOLBY_ATMOS"], "Live", _flac(16)),
+    ],
+)
+def test_parse_atmos_edition(
+    provider_mock: Mock,
+    resource_type: str,
+    parse: Callable[[Mock, JsonApiDocument, dict[str, Any]], Album | Track],
+    enabled: bool,
+    media_tags: list[str],
+    version: str,
+    audio_format: AudioFormat,
+) -> None:
+    """Only an Atmos edition with Dolby Atmos on says so in its version and its format."""
+    provider_mock.dolby_atmos_enabled = enabled
+    attributes = {"title": "Test (Live)", "version": "Live", "mediaTags": media_tags}
+    doc = JsonApiDocument({"data": {"id": "1", "type": resource_type, "attributes": attributes}})
+
+    item = parse(provider_mock, doc, doc.data)
+
+    (mapping,) = item.provider_mappings
+    assert (item.name, item.version) == ("Test", version)
+    assert mapping.item_id == "1"
+    assert mapping.audio_format == audio_format
+    is_atmos = audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS
+    assert (mapping.audio_format.spatial_format == SpatialFormat.DOLBY_ATMOS) is is_atmos
 
 
 def test_parse_artist(provider_mock: Mock) -> None:

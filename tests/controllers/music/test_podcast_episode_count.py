@@ -160,6 +160,7 @@ def _sync_details(total_episodes: int, *instances: str) -> PodcastSyncDetails:
         item_id=1,
         date_added=ADDED,
         images=[],
+        rating=None,
         provider_mappings={_mapping(instance) for instance in instances},
         genres=set(),
         total_episodes=total_episodes,

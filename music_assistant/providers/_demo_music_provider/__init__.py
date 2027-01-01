@@ -890,6 +890,16 @@ class MyDemoMusicprovider(MusicProvider):
         # serve this method from _recommendation_items_from_payload(item_id) instead.
         return UniqueList()
 
+    async def get_library_sync_marker(self, media_type: MediaType) -> str | None:
+        """Return a marker of the library listing of the given media type."""
+        # Optional: return a cheap marker of your library listing (a single request), for
+        # example its total combined with the id of the newest item. It must change whenever
+        # the listing changes. A scheduled sync skips a media type whose marker did not change
+        # since its last complete sync; a full sync still runs at least once a week.
+        # Return None (the default) when your provider cannot tell a change cheaply:
+        # every sync then runs in full.
+        return None
+
     async def sync_library(self, media_type: MediaType) -> None:
         """Run library sync for this provider."""
         # Run a full sync of the library for the given media type.

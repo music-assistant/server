@@ -180,10 +180,10 @@ class PartyPlugin(PluginProvider):
                 key=CONF_PARTY_MODE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                default_value=SharedPlaybackMode.VENUE.value,
+                default_value=SharedPlaybackMode.VENUE,
                 options=[
-                    ConfigValueOption(SharedPlaybackMode.VENUE.value),
-                    ConfigValueOption(SharedPlaybackMode.REMOTE.value),
+                    ConfigValueOption(SharedPlaybackMode.VENUE),
+                    ConfigValueOption(SharedPlaybackMode.REMOTE),
                 ],
             ),
             ConfigEntry(
@@ -192,7 +192,7 @@ class PartyPlugin(PluginProvider):
                 required=False,
                 default_value=CONF_PARTY_PLAYER_AUTO,
                 depends_on=CONF_PARTY_MODE,
-                depends_on_value=SharedPlaybackMode.VENUE.value,
+                depends_on_value=SharedPlaybackMode.VENUE,
                 options=[
                     ConfigValueOption(CONF_PARTY_PLAYER_AUTO),
                     *[
@@ -681,9 +681,10 @@ class PartyPlugin(PluginProvider):
             # Queue is not playing — resolve the item, insert, and start playback.
             # Hold the lock so concurrent guests don't both start playback.
             async with self._queue_lock:
+                queue_items = self.mass.player_queues.queue_data(queue_id).items
                 if self.config.get_value(
                     CONF_PREVENT_DUPLICATE_TRACKS
-                ) and self._queue_contains_uri(self.mass.player_queues.items(queue_id), uri):
+                ) and self._queue_contains_uri(queue_items, uri):
                     raise InvalidDataError("This track is already in the queue")
                 media_item = await self.mass.music.get_item_by_uri(uri)
                 if not media_item or media_item.media_type not in (
@@ -754,18 +755,11 @@ class PartyPlugin(PluginProvider):
         started_playback = False
 
         async with self._queue_lock:
-            queue_items = self.mass.player_queues.items(queue_id)
-
-            # Find the item by queue_item_id
-            item_index = None
-            for i, item in enumerate(queue_items):
-                if item.queue_item_id == queue_item_id:
-                    item_index = i
-                    break
-
+            item_index = self.mass.player_queues.index_by_id(queue_id, queue_item_id)
             if item_index is None:
                 raise InvalidDataError(f"Queue item {queue_item_id} not found")
 
+            queue_items = self.mass.player_queues.queue_data(queue_id).items
             if queue_items[item_index].extra_attributes.get(ATTR_PARTY_BOOSTED):
                 raise InvalidDataError("This item is already boosted")
 
@@ -1017,8 +1011,9 @@ class PartyPlugin(PluginProvider):
         # Hold the lock while reading queue state, calculating the insert index,
         # and loading the item so concurrent guest requests don't interleave.
         async with self._queue_lock:
-            queue = self.mass.player_queues.get(queue_id)
-            queue_items = self.mass.player_queues.items(queue_id)
+            queue_data = self.mass.player_queues.queue_data(queue_id)
+            queue = queue_data.queue
+            queue_items = queue_data.items
             if self.config.get_value(CONF_PREVENT_DUPLICATE_TRACKS) and self._queue_contains_uri(
                 queue_items, uri
             ):
@@ -1026,11 +1021,11 @@ class PartyPlugin(PluginProvider):
 
             # Use index_in_buffer when playing to avoid inserting before an already-buffered
             # track, which would cause the newly added song to be skipped
-            if queue and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            if queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
                 boundary_index = self.mass.player_queues.committed_index(queue_id)
                 current_index = boundary_index if boundary_index is not None else 0
             else:
-                current_index = queue.current_index or 0 if queue else 0
+                current_index = queue.current_index or 0
 
             insert_index = self._find_section_end(queue_items, current_index, section_attribute)
 

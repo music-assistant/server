@@ -3,13 +3,14 @@
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from music_assistant_models.enums import MediaType, PlaybackState
+from music_assistant_models.enums import ContentType, MediaType, PlaybackState
 from music_assistant_models.errors import AudioError, PlayerCommandFailed
 
 from music_assistant.helpers.timeline_clock import TimelineClock
@@ -39,6 +40,7 @@ from music_assistant.providers.airplay.constants import (
     ClockReadiness,
     StreamingProtocol,
 )
+from music_assistant.providers.airplay.stream import AirPlayStream
 from music_assistant.providers.airplay.stream_session import AirPlayStreamSession
 
 PCM_SAMPLE_SIZE = 176400  # 44.1kHz / 16-bit / 2ch
@@ -787,6 +789,41 @@ def test_warm_replace_supports_every_streaming_protocol(
     session.sync_clients = players
 
     assert session.can_replace(players, session.pcm_format)
+
+
+def test_a_changed_codec_takes_the_cold_path() -> None:
+    """A session is not replaced warm once a member plays in another codec than it was started in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    player.device_info.mac_address = "AA:BB:CC:DD:EE:FF"
+    player.stream_codec = ContentType.ALAC
+    stream = AirPlayStream(player)
+    stream._cli_proc = MagicMock(closed=False, stdin_closed=False)
+    stream._connected.set()
+    player.stream = stream
+    assert session.can_replace([player], session.pcm_format)
+
+    player.stream_codec = ContentType.AAC
+
+    assert not session.can_replace([player], session.pcm_format)
+
+
+@pytest.mark.parametrize(("codec", "bit_rate"), [(ContentType.ALAC, None), (ContentType.AAC, 256)])
+def test_the_output_plan_names_the_codec_that_is_sent(
+    codec: ContentType, bit_rate: int | None
+) -> None:
+    """The playback details of a member show the codec its stream goes out in."""
+    session = _make_session(0, 0)
+    player: Any = session.sync_clients[0]
+    stream = MagicMock(output_codec=codec, pcm_format=AIRPLAY_PCM_FORMAT)
+
+    session.publish_output_plan(player, stream, session.media)
+
+    get_plan = cast("MagicMock", session.mass.streams.audio.get_player_output_plan)
+    output_format = get_plan.call_args.kwargs["output_format"]
+    assert (output_format.content_type, output_format.bit_rate) == (codec, bit_rate)
+    assert (output_format.sample_rate, output_format.bit_depth) == (44100, 16)
+    assert get_plan.call_args.kwargs["handoff_format"] == AIRPLAY_PCM_FORMAT
 
 
 @pytest.mark.asyncio
@@ -3040,6 +3077,38 @@ async def test_stop_cancels_a_pending_stall_check() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_stop_that_is_cancelled_ends_its_caller_and_stops_every_member() -> None:
+    """A pause can cancel a cold start while the session it replaces still winds down."""
+    session = _make_group_session(0.0, 0.0)
+    clients: list[Any] = list(session.sync_clients)
+    for client in clients:
+        client.stream.session = session
+        client.stream.stop = AsyncMock()
+    winding_down = asyncio.Event()
+
+    async def _old_audio() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            winding_down.set()
+            await asyncio.sleep(0.01)
+
+    session._audio_source_task = asyncio.create_task(_old_audio())
+    # let it reach its wait, so the cancellation lands inside its try
+    await asyncio.sleep(0)
+
+    stop = asyncio.create_task(session.stop())
+    await winding_down.wait()
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+
+    assert not session.sync_clients
+    for client in clients:
+        client.stream.stop.assert_awaited()
+
+
+@pytest.mark.asyncio
 async def test_late_joiner_counts_its_shift_from_the_group_timeline() -> None:
     """A joiner mapped onto a shifted group stays in sync when everyone shifts alike again."""
     now = 1_000_000.0
@@ -3809,9 +3878,11 @@ async def test_a_speaker_of_a_set_that_fails_its_late_join_takes_the_set_along(
     """
     A speaker whose late join fails takes its set along, as a start of the set fails as a whole.
 
-    It is not lined up to join again: a start that failed is not tried again either.
+    Without a group player it is not lined up to join again: a start that failed is not tried
+    again either.
     """
     session, _, apple_tv = _make_set_session()
+    apple_tv.synced_to = None
     second = MagicMock(protocol_id="apsecond", renders_audio=True, owner=apple_tv, sync_offset_ms=0)
     second.protocol = StreamingProtocol.RAOP
     stream = _late_join_stream(session)
@@ -3826,7 +3897,52 @@ async def test_a_speaker_of_a_set_that_fails_its_late_join_takes_the_set_along(
 
     assert second not in session.sync_clients
     stop_client.assert_awaited_once()
-    stream.handle_stream_loss.assert_called_once_with(rejoin=False)
+    stream.handle_stream_loss.assert_called_once_with(rejoin=False, group_id=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_set", [True, False])
+@pytest.mark.parametrize(
+    ("group_id", "rejoins"),
+    [
+        pytest.param("syncgroup1", False, id="member"),
+        pytest.param("syncgroup1", True, id="attempt_of_a_member"),
+        pytest.param(None, False, id="synced_by_hand"),
+    ],
+)
+async def test_a_member_of_a_group_player_that_fails_its_late_join_is_lined_up_to_try_again(
+    group_id: str | None, rejoins: bool, in_set: bool
+) -> None:
+    """
+    A late joiner of a group player gets its attempts to join again once.
+
+    :param group_id: The group player that holds it, None when it was synced by hand to a member.
+    :param rejoins: Whether the join was one of those attempts.
+    :param in_set: Whether it is a speaker of a set, which has to leave the group as a whole.
+    """
+    session, _, apple_tv = _make_set_session()
+    joiner = MagicMock(protocol_id="apjoiner", renders_audio=True, sync_offset_ms=0)
+    joiner.protocol = StreamingProtocol.RAOP
+    joiner.owner = apple_tv if in_set else joiner
+    joiner.speakers = []
+    joiner.owner.synced_to = "apspeaker"
+    joiner.owner.group_shared_with = MagicMock(return_value=group_id)
+    joiner.owner.rejoins_group = MagicMock(return_value=rejoins)
+    leader = MagicMock()
+    session.prov.get_player = MagicMock(return_value=leader)  # type: ignore[method-assign]
+    stream = _late_join_stream(session)
+    stream.session = session
+    stream.wait_for_connection = AsyncMock(side_effect=OSError("connection refused"))
+
+    with patch.object(session, "stop_client", new_callable=AsyncMock):
+        await session.add_client(joiner)
+
+    joiner.owner.group_shared_with.assert_called_once_with(leader)
+    lined_up = group_id is not None and not rejoins
+    if lined_up or in_set:
+        stream.handle_stream_loss.assert_called_once_with(rejoin=lined_up, group_id=group_id)
+    else:
+        stream.handle_stream_loss.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -4340,7 +4456,8 @@ class _LoopClock:
 def _frozen_loop_clock() -> Iterator[_LoopClock]:
     """Run the event loop on a clock that only moves when the test moves it."""
     loop = asyncio.get_running_loop()
-    clock = _LoopClock(loop.time())
+    # from a whole second the grace steps add up without a rounding error
+    clock = _LoopClock(math.ceil(loop.time()))
     with patch.object(loop, "time", clock.time):
         yield clock
 

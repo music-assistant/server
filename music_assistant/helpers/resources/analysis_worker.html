@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Music Assistant - Analysis worker</title>
+    <link rel="stylesheet" href="resources/common.css">
+    <style>
+        body {
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+            padding: 20px;
+        }
+
+        main {
+            background: var(--panel);
+            border-radius: 16px;
+            box-shadow: 0 4px 24px rgba(0, 0, 0, 0.12), 0 0 0 1px var(--border);
+            padding: 40px;
+            width: 100%;
+            max-width: 560px;
+        }
+
+        .logo h1 {
+            font-size: 24px;
+            font-weight: 600;
+            margin-top: 12px;
+        }
+
+        .logo p,
+        .hint {
+            color: var(--text-secondary);
+            font-size: 14px;
+        }
+
+        section {
+            border-top: 1px solid var(--border);
+            padding-top: 24px;
+            margin-top: 24px;
+        }
+
+        h2 {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 12px;
+        }
+
+        h3 {
+            font-size: 15px;
+            font-weight: 600;
+            margin-bottom: 8px;
+        }
+
+        section p,
+        ol,
+        .notice {
+            margin-bottom: 16px;
+        }
+
+        ol {
+            padding-left: 22px;
+        }
+
+        .notice {
+            border: 1px solid var(--info-border);
+            background: var(--info-bg);
+            border-radius: 10px;
+            padding: 12px 16px;
+            font-size: 14px;
+            overflow-wrap: anywhere;
+        }
+
+        .notice.problem {
+            border-color: var(--error-border);
+            background: var(--error-bg);
+            color: var(--error-text);
+        }
+
+        .notice.success {
+            border-color: var(--success-border);
+            background: var(--success-bg);
+        }
+
+        .code {
+            font-size: 40px;
+            font-weight: 600;
+            letter-spacing: 8px;
+            text-align: center;
+            margin-bottom: 16px;
+        }
+
+        .servers button,
+        .btn {
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: var(--input-bg);
+            color: var(--fg);
+            font-size: 15px;
+            cursor: pointer;
+        }
+
+        .servers button {
+            display: block;
+            width: 100%;
+            text-align: left;
+            padding: 10px 16px;
+            margin-bottom: 8px;
+            overflow-wrap: anywhere;
+        }
+
+        .servers button span,
+        li span,
+        #paired-address {
+            display: block;
+            color: var(--text-secondary);
+            font-size: 13px;
+        }
+
+        .servers button.chosen {
+            border-color: var(--primary);
+            background: var(--input-focus-bg);
+        }
+
+        .btn {
+            padding: 14px 28px;
+            font-weight: 600;
+        }
+
+        .btn-primary {
+            background: var(--primary);
+            border-color: var(--primary);
+            color: white;
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: default;
+        }
+
+        ul {
+            list-style: none;
+        }
+
+        li {
+            margin-bottom: 10px;
+            overflow-wrap: anywhere;
+        }
+
+        .counts {
+            display: flex;
+            gap: 24px;
+            margin-bottom: 16px;
+        }
+
+        .counts dd {
+            font-size: 28px;
+            font-weight: 600;
+        }
+
+        .counts dt {
+            color: var(--text-secondary);
+            font-size: 13px;
+        }
+
+        [hidden] {
+            display: none !important;
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <div class="logo">
+            <img src="logo.png" alt="Music Assistant">
+            <h1>Analysis worker</h1>
+            <p>This machine analyzes music for a Music Assistant server. It plays nothing and stores no music.</p>
+        </div>
+
+        <p id="offline" class="notice problem" hidden>This page can not reach the worker. Check that it is still running.</p>
+        <p id="refused" class="notice problem" hidden></p>
+
+        <section id="view-request" hidden>
+            <h2>Approve this worker on your server</h2>
+            <p>The pair request waits at <strong id="request-server"></strong>. This page and the server show this code:</p>
+            <div class="code" id="request-code"></div>
+            <ol>
+                <li>Open the settings of that Music Assistant server.</li>
+                <li>Go to <strong>Audio analysis</strong> and open <strong>Settings</strong>.</li>
+                <li>Approve the request there, but only when it shows the same code as this page.</li>
+            </ol>
+            <p class="hint">The request expires after 10 minutes. You can then send a new one.</p>
+            <button type="button" class="btn" id="cancel">Cancel the request</button>
+        </section>
+
+        <section id="view-paired" hidden>
+            <h2>Paired with your server</h2>
+            <p><strong id="paired-server"></strong><span id="paired-address" hidden></span></p>
+            <p id="paired-connected" class="notice success">Connected. This worker analyzes the tracks the server sends it.</p>
+            <p id="paired-connecting" class="notice">Connecting to the server…</p>
+            <dl class="counts">
+                <div>
+                    <dd id="tracks-in-progress"></dd>
+                    <dt>tracks being analyzed now</dt>
+                </div>
+                <div>
+                    <dd id="tracks-analysed"></dd>
+                    <dt>tracks analyzed since this worker started</dt>
+                </div>
+            </dl>
+            <p class="hint">To stop using this worker, remove it in the settings of the server, under <strong>Audio analysis</strong>, <strong>Settings</strong>.</p>
+        </section>
+
+        <section id="view-pair" hidden>
+            <h2 id="pair-title">Pair this worker with your server</h2>
+            <p id="pair-problem" class="notice problem" hidden>This worker is paired with the server at <strong id="problem-server"></strong> but has no connection to it: <span id="problem-reason"></span>. It keeps trying, so a server that restarts or is switched off for a while needs nothing from you.</p>
+            <div id="pair-again" hidden>
+                <h3>Pair this worker again</h3>
+                <p class="hint">Only when that server is gone for good, or was set up anew.</p>
+            </div>
+            <p id="outcome-refused" class="notice problem" hidden>The server rejected the pair request.</p>
+            <p id="outcome-expired" class="notice problem" hidden>The pair request expired before it was approved. Send a new one.</p>
+            <p id="outcome-failed" class="notice problem" hidden>The pair request failed: <span id="failed-reason"></span>. <span id="failed-versions" hidden>A worker and its server need about the same version of Music Assistant: the server runs <span id="failed-server-version"></span>, this worker <span id="failed-worker-version"></span>.</span></p>
+            <form id="pair-form">
+                <div class="form-group">
+                    <label>Servers found on your network</label>
+                    <div class="servers" id="servers"></div>
+                    <p id="no-servers" class="hint">None found yet. Type the address of your server below.</p>
+                </div>
+                <div class="form-group">
+                    <label for="server">Address of the server</label>
+                    <input type="text" id="server" placeholder="192.168.1.10" autocomplete="off" required>
+                </div>
+                <div class="form-group">
+                    <label for="name">Name of this worker, as the server shows it</label>
+                    <input type="text" id="name" maxlength="64" autocomplete="off" required>
+                </div>
+                <button type="submit" class="btn btn-primary" id="send">Send pair request</button>
+            </form>
+        </section>
+
+        <section>
+            <h2>What this worker analyzes</h2>
+            <p id="no-providers" class="notice problem" hidden>None of the analysis modules runs on this machine, so this worker has nothing to do.</p>
+            <ul id="providers"></ul>
+        </section>
+
+        <section>
+            <p class="hint">Music Assistant <span id="version"></span></p>
+        </section>
+    </main>
+    <script>
+        const element = (id) => document.getElementById(id);
+        const show = (id, visible) => { element(id).hidden = !visible; };
+        const setText = (id, text) => { element(id).textContent = text; };
+        let sending = false;
+        let nameSuggested = false;
+
+        // every text of the worker is put in as text, never as HTML
+        function listOf(id, items, tag, fill, state = "") {
+            const list = element(id);
+            // a list that did not change stays, so that a click on it is never lost
+            const shown = JSON.stringify([items, state]);
+            if (list.dataset.shown === shown) return;
+            list.dataset.shown = shown;
+            list.replaceChildren(...items.map((item) => {
+                const child = document.createElement(tag);
+                const [title, detail] = fill(item, child);
+                child.append(title);
+                if (detail) {
+                    const line = document.createElement("span");
+                    line.textContent = detail;
+                    child.append(line);
+                }
+                return child;
+            }));
+        }
+
+        function render(status) {
+            show("offline", false);
+            for (const view of ["request", "paired", "pair"]) {
+                show(`view-${view}`, status.view === view);
+            }
+            setText("version", status.version);
+            if (!nameSuggested) {
+                element("name").value = status.name;
+                nameSuggested = true;
+            }
+
+            const request = status.pair_request;
+            if (request) {
+                setText("request-server", request.server_name);
+                setText("request-code", request.code || "");
+                setText("failed-reason", request.reason || "");
+                setText("failed-server-version", request.server_version || "");
+                setText("failed-worker-version", status.version);
+                show("failed-versions", request.server_version && request.server_version !== status.version);
+            }
+            for (const state of ["refused", "expired", "failed"]) {
+                show(`outcome-${state}`, request && request.state === state);
+            }
+
+            const pairing = status.pairing;
+            const problem = pairing && pairing.problem;
+            const nothingRuns = status.providers.length > 0 && status.providers.every((provider) => provider.problem);
+            setText("pair-title", problem ? "No connection to your server" : "Pair this worker with your server");
+            show("pair-problem", problem);
+            show("pair-again", problem);
+            if (pairing) {
+                setText("paired-server", pairing.server_name || pairing.server_url);
+                setText("paired-address", pairing.server_url);
+                show("paired-address", pairing.server_name);
+                setText("problem-server", pairing.server_url);
+                setText("problem-reason", problem || "");
+                show("paired-connected", pairing.connected);
+                // a worker on which nothing runs opens no link
+                show("paired-connecting", !pairing.connected && !nothingRuns);
+            }
+            setText("tracks-in-progress", status.tracks_in_progress);
+            setText("tracks-analysed", status.tracks_analysed);
+
+            show("no-servers", status.servers.length === 0);
+            listOf("servers", status.servers, "button", (server, button) => {
+                button.type = "button";
+                button.classList.toggle("chosen", element("server").value === server.url);
+                button.addEventListener("click", () => {
+                    element("server").value = server.url;
+                    render(status);
+                });
+                return [server.name, `${server.url} · Music Assistant ${server.version}`];
+            }, element("server").value);
+            element("send").disabled = sending || !status.can_pair;
+            element("cancel").disabled = sending;
+
+            show("no-providers", nothingRuns);
+            listOf("providers", status.providers, "li", (provider) => {
+                if (provider.version !== null) return [provider.name, `Runs here, version ${provider.version}`];
+                return [provider.name, provider.problem || "Loading…"];
+            });
+        }
+
+        async function refresh() {
+            if (sending) return;
+            try {
+                const response = await fetch("status");
+                render(await response.json());
+            } catch {
+                show("offline", true);
+            }
+        }
+
+        async function post(path, body) {
+            sending = true;
+            show("refused", false);
+            element("send").disabled = element("cancel").disabled = true;
+            try {
+                const response = await fetch(path, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify(body),
+                });
+                if (!response.ok) {
+                    // the worker answers in plain text, what stands in front of it may not
+                    const plain = (response.headers.get("Content-Type") || "").startsWith("text/plain");
+                    setText("refused", plain ? await response.text() : `The worker did not take this (error ${response.status}).`);
+                    show("refused", true);
+                }
+            } catch {
+                show("offline", true);
+            }
+            sending = false;
+            await refresh();
+        }
+
+        element("pair-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            post("pair", {server: element("server").value, name: element("name").value});
+        });
+        element("cancel").addEventListener("click", () => post("cancel", {}));
+        refresh();
+        setInterval(refresh, 2000);
+    </script>
+</body>
+</html>

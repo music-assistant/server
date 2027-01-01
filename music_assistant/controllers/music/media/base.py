@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 from abc import ABCMeta, abstractmethod
+from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -48,6 +49,7 @@ from music_assistant_models.media_items import (
     MediaCollection,
     MediaCollectionMetadata,
     MediaItem,
+    MediaItemCollection,
     MediaItemImage,
     MediaItemMetadata,
     MediaItemMetadataSummary,
@@ -66,6 +68,7 @@ from music_assistant.constants import (
     DB_TABLE_FAVORITES,
     DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION,
     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
+    DB_TABLE_LISTENING_SESSIONS,
     DB_TABLE_MEDIA_PROGRESS,
     DB_TABLE_PLAY_HISTORY,
     DB_TABLE_PROVIDER_MAPPINGS,
@@ -85,7 +88,9 @@ from music_assistant.controllers.music.constants import (
     RESUME_POSITION_TOLERANCE_SECONDS,
 )
 from music_assistant.controllers.music.helpers import (
+    MIN_FTS_TERM_LENGTH,
     ResumePoint,
+    is_only_source,
     mappings_within_sources,
     preferred_thumb,
     provider_mappings_from_urls,
@@ -93,6 +98,14 @@ from music_assistant.controllers.music.helpers import (
     select_resume_point,
     sibling_instance_mappings,
     usable_thumb,
+)
+from music_assistant.controllers.music.library_search import (
+    FUZZY_ARTIST_ITEM_LIMIT,
+    FUZZY_ARTIST_LIMIT,
+    FUZZY_CANDIDATE_LIMIT,
+    fuzzy_search_terms,
+    rank_fuzzy_matches,
+    trigram_match_expression,
 )
 from music_assistant.controllers.music.listing import (
     apply_listing,
@@ -255,6 +268,7 @@ class LibraryItemSyncDetails:
     date_added: datetime
     provider_mappings: set[ProviderMapping]
     images: list[MediaItemImage]
+    rating: float | None
 
 
 @dataclass(slots=True)
@@ -263,6 +277,7 @@ class TrackSyncDetails(LibraryItemSyncDetails):
 
     has_album: bool
     has_artists: bool
+    recording_ids: frozenset[str] = frozenset()
 
 
 @dataclass(slots=True)
@@ -277,6 +292,24 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
     fully_played: bool | None
     resume_position_ms: int | None
     resume_position_timestamp: datetime | None
+    # compared without their order, which can differ per request to the provider
+    collections: frozenset[MediaItemCollection] = frozenset()
+    has_description: bool = False
+    has_duration: bool = False
+
+    def collections_changed(self, audiobook: Audiobook) -> bool:
+        """
+        Return True when an update from the provider would change the stored collections.
+
+        :param audiobook: The audiobook as the provider currently reports it.
+        """
+        incoming = audiobook.metadata.collections
+        if incoming is None:
+            return False
+        # collections are shared by all providers of the book, so only a sole one replaces them
+        if self.collections and not is_only_source(audiobook.provider, self.provider_mappings):
+            return False
+        return frozenset(incoming) != self.collections
 
     def resume_point_changed(self, incoming_audiobook: Audiobook) -> bool:
         """
@@ -328,7 +361,7 @@ class AudiobookSyncDetails(LibraryItemSyncDetails):
         ):
             return True
         # plain names are shared by all providers of the book, so only a sole one owns them
-        if {x.provider_instance for x in self.provider_mappings} != {instance_id}:
+        if not is_only_source(instance_id, self.provider_mappings):
             return False
         for _, stored_names, prov_values in roles:
             prov_names = tuple(value for value in prov_values if isinstance(value, str))
@@ -357,6 +390,9 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     db_table: str
     # translation key of the message for an item none of the user's music providers has
     not_available_translation_key: str | None = None
+    # the table linking the items to their artists and its column with the item's id, for the
+    # types whose library search also matches on the artist
+    artist_link: tuple[str, str] | None = None
     # the external id types under which an item found on a music provider is stored, on a
     # database row outside the library; what any other type finds is cached for a while
     stored_external_id_types: frozenset[ExternalID] = frozenset()
@@ -402,11 +438,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             alias=True,
         )
         self._register_update_command()
-        self.mass.register_api_command(
-            f"music/{api_base}/remove",
-            self.remove_item_from_library,
-            required_scope=Scope.LIBRARY_MANAGE,
-        )
+        self._register_remove_command()
         self._db_add_lock = asyncio.Lock()
         # the column list of a collection query, per summary flag; it follows the database
         # schema, so it is kept for the life of the process rather than in the cache
@@ -539,6 +571,31 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
         :param item: The library item about to be removed.
         """
+
+    async def get_sources_of_items_removed_with(self, item: ItemCls) -> list[set[str]]:
+        """
+        Return which music sources hold the library items that are removed along with an item.
+
+        One set of provider instance ids per removed item, with every provider that has it in
+        its library. The given item itself and items in no library at all are left out.
+
+        :param item: The library item that would be removed, together with all that depends on it.
+        """
+        return []
+
+    @final
+    async def remove_library_item(self, item_id: str | int, recursive: bool = True) -> None:
+        """
+        Remove an item from the library on behalf of the current user.
+
+        :param item_id: The library item id of the item.
+        :param recursive: Also remove the items that depend on it, such as the tracks of an album.
+        :raises InsufficientPermissions: The item, or an item removed along with it, is only
+            in the library of music sources of other users.
+        """
+        library_item = await self.get_library_item(item_id)
+        await self.mass.music.check_library_removal_allowed(library_item, recursive)
+        await self.remove_item_from_library(item_id, recursive)
 
     async def remove_item_from_library(self, item_id: str | int, recursive: bool = True) -> None:
         """Delete library record from the database."""
@@ -934,6 +991,27 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             case _:
                 return []
 
+    @final
+    async def search_library_tolerant(self, search_query: str, limit: int = 25) -> list[ItemCls]:
+        """
+        Search the library for items whose name comes close to the search query.
+
+        Meant for a query the literal library search finds nothing for: a name matches with
+        a spelling error, and with its numbers in digits or in words.
+
+        :param search_query: The search query, "artist - title" for the types with artists.
+        :param limit: Maximum number of items to return.
+        """
+        item_ids = await self._fuzzy_search_item_ids(search_query, limit)
+        if not item_ids:
+            return []
+        items = await self.get_library_items_by_query(
+            limit=len(item_ids),
+            extra_query_parts=[f"{self.db_table}.item_id IN :item_ids"],
+            extra_query_params={"item_ids": item_ids},
+        )
+        return sorted(items, key=lambda item: item_ids.index(int(item.item_id)))
+
     async def get_collection(
         self,
         item_id: str,
@@ -1120,7 +1198,8 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                         'is_unique', pm.is_unique
                     )) FROM provider_mappings pm WHERE pm.item_id = {self.db_table}.item_id
                         AND pm.media_type = '{self.media_type.value}') AS provider_mappings,
-                json_extract({self.db_table}.metadata, '$.images') AS images
+                json_extract({self.db_table}.metadata, '$.images') AS images,
+                json_extract({self.db_table}.metadata, '$.rating') AS rating
                 {extra_columns}
             FROM {self.db_table}
             {extra_joins}
@@ -1806,9 +1885,21 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
 
     @final
     async def remove_provider_mapping(
-        self, item_id: str | int, provider_instance_id: str, provider_item_id: str
+        self,
+        item_id: str | int,
+        provider_instance_id: str,
+        provider_item_id: str,
+        remaining_item: ItemCls | None = None,
     ) -> None:
-        """Remove provider mapping(s) from item."""
+        """
+        Remove a provider mapping from a library item, and the item along with its last mapping.
+
+        :param item_id: Library id of the item.
+        :param provider_instance_id: The provider instance of the mapping.
+        :param provider_item_id: The item id of the mapping on that provider.
+        :param remaining_item: A remaining copy of the item, as its provider has it. When given,
+            no provider is asked for details of what is left.
+        """
         db_id = int(item_id)  # ensure integer
         try:
             library_item = await self.get_library_item(db_id)
@@ -1863,9 +1954,10 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         # data merged in from the removed mapping (e.g. its artists) can only be told apart
         # from the rest when a single source is left, so the item is rebuilt from that one
         refreshed = len(remaining_mappings) == 1 and await self._refresh_from_provider_mapping(
-            db_id, next(iter(remaining_mappings))
+            db_id, next(iter(remaining_mappings)), remaining_item
         )
-        await self._after_provider_mapping_removed(db_id, provider_instance_id)
+        if remaining_item is None:
+            await self._after_provider_mapping_removed(db_id, provider_instance_id)
         self.logger.debug(
             "removed provider_mapping %s/%s from item id %s",
             provider_instance_id,
@@ -2186,6 +2278,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             ],
         )
 
+    @final
+    async def remove_external_ids(
+        self, item_id: str | int, external_ids: Iterable[tuple[ExternalID, str]]
+    ) -> None:
+        """
+        Remove external ids from a library item, which may leave it without any.
+
+        :param item_id: Library id of the item.
+        :param external_ids: The external ids to remove; one the item does not have is ignored.
+        """
+        async with self.mass.music.database.deferred_commit():
+            for external_id_type, external_id in normalize_external_ids(external_ids):
+                await self.mass.music.database.delete(
+                    DB_TABLE_EXTERNAL_ID_LOOKUP,
+                    {
+                        "media_type": self.media_type.value,
+                        "item_id": int(item_id),
+                        "external_id_type": external_id_type.value,
+                        "external_id": external_id,
+                    },
+                )
+
     @abstractmethod
     async def match_providers(self, db_item: ItemCls) -> None:
         """
@@ -2494,6 +2608,19 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         self.mass.register_api_command(
             f"music/{self.api_base}/update",
             self.update_item_in_library,
+            required_scope=Scope.LIBRARY_MANAGE,
+        )
+
+    def _register_remove_command(self) -> None:
+        """
+        Register the API command that removes a library item.
+
+        A controller of items that no music source holds may override this to register its own
+        handler.
+        """
+        self.mass.register_api_command(
+            f"music/{self.api_base}/remove",
+            self.remove_library_item,
             required_scope=Scope.LIBRARY_MANAGE,
         )
 
@@ -3143,6 +3270,123 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                     seen.add(item.item_id)
                     merged.append(item)
         return merged[offset : offset + limit]
+
+    @final
+    async def _fuzzy_search_item_ids(self, search_query: str, limit: int) -> list[int]:
+        """
+        Return the ids of the library items that approximately match a query, best match first.
+
+        :param search_query: The search query, "artist - title" for the types with artists.
+        :param limit: Maximum number of ids to return.
+        """
+        query_params: dict[str, Any] = {}
+        conditions = self._searchable_item_conditions(query_params)
+        artist_query, separator, title_query = search_query.partition(" - ")
+        if not self.artist_link or not separator:
+            return await self._fuzzy_match_item_ids(search_query, limit, conditions, query_params)
+        # the artists of a library item need not be in the library themselves
+        artist_ids = await self.mass.music.artists._fuzzy_match_item_ids(
+            artist_query, FUZZY_ARTIST_LIMIT
+        )
+        # every item of those artists is a candidate: there are few, and a short title
+        # is not in the trigram index
+        candidates = await self._artist_items(
+            artist_ids, FUZZY_ARTIST_ITEM_LIMIT, conditions, query_params
+        )
+        return (await asyncio.to_thread(rank_fuzzy_matches, title_query, candidates))[:limit]
+
+    @final
+    async def _fuzzy_match_item_ids(
+        self,
+        search_query: str,
+        limit: int,
+        conditions: Sequence[str] = (),
+        query_params: Mapping[str, Any] | None = None,
+    ) -> list[int]:
+        """
+        Return the ids of the items whose name approximately matches a query, best match first.
+
+        :param search_query: The (part of the) search query to match with the names.
+        :param limit: Maximum number of ids to return.
+        :param conditions: SQL conditions the items must meet.
+        :param query_params: Bound parameters of the conditions.
+        """
+        search_terms = fuzzy_search_terms(search_query)
+        if not search_terms:
+            return []
+        params = dict(query_params or {})
+        if len(search_terms[0]) < MIN_FTS_TERM_LENGTH:
+            # too short for the trigram index ("U2"): only a name that is the query itself
+            params["search_terms"] = search_terms
+            candidate_query = (
+                f"SELECT item_id AS candidate_id FROM {self.db_table} "
+                "WHERE search_name IN :search_terms"
+            )
+        else:
+            fts_table = f"{self.db_table}_fts"
+            params["trigrams"] = trigram_match_expression(search_terms)
+            candidate_query = (
+                f"SELECT rowid AS candidate_id FROM {fts_table} "
+                f"WHERE {fts_table} MATCH :trigrams ORDER BY rank LIMIT {FUZZY_CANDIDATE_LIMIT}"
+            )
+        # the conditions only run on the best candidates, a common trigram is in most names
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT {self.db_table}.item_id, {self.db_table}.search_name, {self.db_table}.name "
+            f"FROM ({candidate_query}) "
+            f"JOIN {self.db_table} ON {self.db_table}.item_id = candidate_id "
+            f"{'WHERE ' + ' AND '.join(conditions) if conditions else ''}",
+            params,
+            limit=0,
+        )
+        candidates = [(row["item_id"], row["search_name"], row["name"]) for row in rows]
+        return (await asyncio.to_thread(rank_fuzzy_matches, search_query, candidates))[:limit]
+
+    @final
+    async def _artist_items(
+        self,
+        artist_ids: Sequence[int],
+        limit: int,
+        conditions: Sequence[str],
+        query_params: Mapping[str, Any],
+    ) -> list[tuple[int, str, str]]:
+        """
+        Return the id, normalized name and name of the items of the given artists.
+
+        The items come in the order of the artists, and by name within an artist.
+
+        :param artist_ids: Library ids of the artists.
+        :param limit: Maximum number of items to return.
+        :param conditions: SQL conditions the items must meet.
+        :param query_params: Bound parameters of the conditions.
+        """
+        if not artist_ids:
+            return []
+        assert self.artist_link is not None  # for type checking
+        link_table, id_column = self.artist_link
+        rows = await self.mass.music.database.get_rows_from_query(
+            f"SELECT {self.db_table}.item_id, {self.db_table}.search_name, {self.db_table}.name "
+            "FROM json_each(:artist_ids) AS artist "
+            f"CROSS JOIN {link_table} ON {link_table}.artist_id = artist.value "
+            f"JOIN {self.db_table} ON {self.db_table}.item_id = {link_table}.{id_column} "
+            f"WHERE {' AND '.join(conditions)} "
+            f"GROUP BY {self.db_table}.item_id "
+            f"ORDER BY MIN(artist.key), {self.db_table}.search_sort_name",
+            {**query_params, "artist_ids": serialize_to_json(artist_ids)},
+            limit=limit,
+        )
+        return [(row["item_id"], row["search_name"], row["name"]) for row in rows]
+
+    def _searchable_item_conditions(self, query_params: dict[str, Any]) -> list[str]:
+        """
+        Return the SQL conditions an item must meet to be found by a library search.
+
+        :param query_params: Query params dict; the conditions' bound params are added to it.
+        """
+        provider_filter = self._ensure_provider_filter(None)
+        return [
+            *self.listing_filter(query_params),
+            self._provider_filter_clause(query_params, provider_filter, in_library_only=True),
+        ]
 
     @abstractmethod
     async def _add_library_item(
@@ -3922,6 +4166,28 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
         msg = f"{library_item.name} is not available on any music source of this user"
         raise MediaNotFoundError(msg, translation_key="media_not_available_for_user")
 
+    @final
+    async def _get_sources_by_library_item(
+        self, item_ids_queries: dict[MediaType, str], query_params: dict[str, Any]
+    ) -> list[set[str]]:
+        """
+        Return per library item the provider instances that have it in their library.
+
+        :param item_ids_queries: Per media type a query that selects the library ids of the items.
+        :param query_params: Bound parameters of those queries.
+        """
+        query = " UNION ALL ".join(
+            f"SELECT media_type, item_id, provider_instance FROM {DB_TABLE_PROVIDER_MAPPINGS} "
+            f"WHERE media_type = '{media_type.value}' AND item_id IN ({item_ids_query}) "
+            "AND in_library = 1"
+            for media_type, item_ids_query in item_ids_queries.items()
+        )
+        sources: defaultdict[tuple[str, int], set[str]] = defaultdict(set)
+        for row in await self.mass.music.database.get_rows_from_query(query, query_params, limit=0):
+            await asyncio.sleep(0)  # yield to eventloop
+            sources[(row["media_type"], row["item_id"])].add(row["provider_instance"])
+        return list(sources.values())
+
     async def _delete_removed_mapping_analysis(
         self,
         library_item_id: int,
@@ -4070,6 +4336,7 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
             date_added=datetime.fromtimestamp(db_row["timestamp_added"], tz=UTC),
             provider_mappings=self._parse_sync_details_mappings(db_row),
             images=self._parse_sync_details_images(db_row),
+            rating=db_row["rating"],
         )
 
     @final
@@ -4599,10 +4866,18 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
     ) -> None:
         """Handle a single provider mapping removed from a library item that is kept."""
 
-    async def _refresh_from_provider_mapping(self, db_id: int, mapping: ProviderMapping) -> bool:
-        """Rebuild a library item from one of its provider mappings, return True on success."""
+    async def _refresh_from_provider_mapping(
+        self, db_id: int, mapping: ProviderMapping, provider_item: ItemCls | None = None
+    ) -> bool:
+        """
+        Rebuild a library item from one of its provider mappings, return True on success.
+
+        :param db_id: Library id of the item.
+        :param mapping: The mapping to rebuild the item from.
+        :param provider_item: The item of that mapping, fetched when not given.
+        """
         try:
-            update = await self.get_provider_item(
+            update = provider_item or await self.get_provider_item(
                 mapping.item_id,
                 mapping.provider_instance,
                 allow_fallback=False,
@@ -4849,11 +5124,12 @@ class MediaControllerBase[ItemCls: "MediaItemType"](metaclass=ABCMeta):
                 "media_type": self.media_type.value,
             },
         )
-        await self.mass.music.database.execute_write(
-            f"UPDATE {DB_TABLE_PLAY_HISTORY} SET item_id = :target_id "
-            "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
-            values,
-        )
+        for table in (DB_TABLE_PLAY_HISTORY, DB_TABLE_LISTENING_SESSIONS):
+            await self.mass.music.database.execute_write(
+                f"UPDATE {table} SET item_id = :target_id "
+                "WHERE item_id = :source_id AND provider = 'library' AND media_type = :media_type",
+                values,
+            )
         if self.media_type != MediaType.ARTIST:
             return
 

@@ -17,19 +17,17 @@
       }
     },
     "post_login_url": {
-      "label": "Redirect URL"
-    },
-    "auth_link": {
-      "label": "Open the [Audible sign-in page]({0}) and log in. Afterwards you land on a 'page not found' page — that is expected. Copy its full address from your browser and paste it below."
+      "label": "Address of the page you landed on"
     }
   },
   "setup_flow": {
     "user": {
-      "title": "Choose your Audible marketplace"
+      "title": "Choose your Audible marketplace",
+      "description": "Pick the marketplace where you have your Audible account. In the next step you sign in there."
     },
-    "authenticate": {
+    "sign_in": {
       "title": "Sign in to Audible",
-      "description": "Open the sign-in page, log in, then paste the resulting redirect URL."
+      "description": "1. Open the [Audible sign-in page]({0}) and sign in.\n\n2. You then land on a page that says the page is not found. That is expected.\n\n3. Copy the full address of that page from the address bar of your browser and paste it below."
     }
   },
   "media": {

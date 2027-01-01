@@ -9,7 +9,7 @@ Beat This! is a transformer-based beat tracker that operates on log-mel spectrog
 ### Pipeline overview
 
 ```
-PCM chunks (1s, any sample rate)
+PCM chunks (1s, mono, up to 48 kHz)
         │
         ├──────────────────────────────────┐
         ▼                                  ▼
@@ -17,7 +17,7 @@ PCM chunks (1s, any sample rate)
         │                                  │
         ▼                                  ▼
    Streaming soxr resampling           [accumulate VQT features]
-   → 22050 Hz mono                         │
+   → 22050 Hz                              │
         │                                  ▼
         ├──────────────┐             ChromaNet key inference
         ▼              ▼                   │
@@ -46,7 +46,7 @@ PCM chunks (1s, any sample rate)
 
 #### 1. Streaming resampling (10-second blocks)
 
-PCM arrives at the source sample rate (e.g. 44100 Hz) but Beat This! expects 22050 Hz. Resampling per 1-second chunk with a stateless resampler introduces edge artifacts because it pads each chunk independently. Instead, we accumulate 10 seconds of PCM and resample using a stateful `soxr.ResampleStream` that maintains filter state across blocks, eliminating block-boundary artifacts while matching the resampling quality of the offline reference pipeline.
+The analysis audio of the stream controller arrives in mono at up to 48000 Hz, but Beat This! expects 22050 Hz. Resampling per 1-second chunk with a stateless resampler introduces edge artifacts because it pads each chunk independently. Instead, we accumulate 10 seconds of PCM and resample using a stateful `soxr.ResampleStream` that maintains filter state across blocks, eliminating block-boundary artifacts while matching the resampling quality of the offline reference pipeline.
 
 #### 2. Delayed frame output in the feature extractor
 
@@ -64,6 +64,8 @@ Unlike the feature extraction (which runs incrementally per block), model infere
 
 The DBN postprocessor, a reimplementation of madmom's `DBNDownBeatTrackingProcessor` using Viterbi decoding over a bar-pointer HMM, then converts the stitched frame-level logits to beat/downbeat timestamps in a single offload. Its Viterbi decoding needs the whole sequence and cannot be windowed.
 
+If no beat or downbeat activation reaches the threshold, the decoder returns no beats. The provider reports `no rhythmic beat detected` whenever it finds fewer than two beats.
+
 Inside a beat the HMM state advances one position per frame with no choice to make, so the decoder (a numba kernel) works one beat at a time instead of one state at a time. Prefix sums of the observation log densities give a whole beat's score in constant time, and only the tempo change at each beat boundary takes a max. The result matches frame-by-frame Viterbi over the same model up to floating-point rounding on exact ties. The kernel is compiled without a disk cache when the models load, so the first analyzed track does not wait for the compiler.
 
 #### 5. Musical key detection (S-KEY)
@@ -76,6 +78,6 @@ Per-block RMS energy (100ms windows) and spectral centroid (per-hop-frame via to
 
 #### 7. FireRed vocal activity
 
-A dedicated stateful soxr stream resamples source PCM to 16kHz for FireRed AED. Online Kaldi fbank extraction uses the reference 80-bin, 25ms frame, 10ms shift configuration with fixed CMVN. The bundled model has 588,931 parameters and is about 2.3MB. FireRed inference runs concurrently with the sequential beat-then-key branch through the shared analysis worker limits. Long inputs are processed in bounded chunks with model context.
+A dedicated stateful soxr stream resamples the same audio to 16kHz for FireRed AED. Online Kaldi fbank extraction uses the reference 80-bin, 25ms frame, 10ms shift configuration with fixed CMVN. The bundled model has 588,931 parameters and is about 2.3MB. FireRed inference runs concurrently with the sequential beat-then-key branch through the shared analysis worker limits. Long inputs are processed in bounded chunks with model context.
 
 FireRed's `max(speech, singing)` probabilities are averaged at 100ms resolution, then resampled to 1800 fixed bins spanning the track duration for `AudioAnalysisData.vocal_activity`. FireRedVAD source and AED model weights are Apache-2.0 licensed; attribution is recorded in the project `NOTICE`.

@@ -14,10 +14,12 @@ import yaml
 
 from scripts import refresh_base_images
 from scripts.refresh_base_images import (
+    BackportBranch,
     BaseImageLine,
     BaseImageState,
     RefreshError,
     group_lines,
+    next_stable_patch,
     next_versions,
     parse_upgradable,
     pinned_version,
@@ -26,8 +28,12 @@ from scripts.refresh_base_images import (
 
 ROOT = Path(__file__).parents[2]
 AUTO_MERGE_WORKFLOW = ROOT / ".github" / "workflows" / "auto-merge-dependency-updates.yml"
+REFRESH_WORKFLOW = ROOT / ".github" / "workflows" / "refresh-base-images.yml"
 STABLE_SHA = "a" * 40
 DEV_SHA = "b" * 40
+NEW_BACKPORT = BackportBranch("2.11.2", exists=False)
+OPEN_BACKPORT = BackportBranch("2.11.2", exists=True)
+STALE = BaseImageState("3.14.10", "3.14.11", ())
 UP_TO_DATE = BaseImageState("3.14.10", "3.14.10", ())
 APT_OUTPUT = """Listing...
 perl-base/stable-security 5.40.1-6+deb13u1 amd64 [upgradable from: 5.40.1-6]
@@ -67,6 +73,25 @@ def test_pinned_version(dockerfile: str, expected: str | None) -> None:
 def test_repository_dockerfile_pins_a_version() -> None:
     """The repository's Dockerfile pins a version the refresh can plan from."""
     assert pinned_version((ROOT / "Dockerfile").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        (["2.12.0b3", "2.12.0.dev2026122205", "2.11.1", "2.11.0", "2.10.0"], "2.11.2"),
+        (["v2.11.1", "2.12.0rc1", "2.11.0"], "2.11.2"),
+        (["2.11.0rc2", "2.11.0", "2.10.12"], "2.11.1"),
+    ],
+)
+def test_next_stable_patch_follows_the_newest_release_tag(tags: list[str], expected: str) -> None:
+    """The next patch release follows the newest X.Y.Z tag, with or without a leading v."""
+    assert next_stable_patch(tags) == expected
+
+
+def test_next_stable_patch_needs_a_release_tag() -> None:
+    """Without a release tag on stable there is no backport branch to move."""
+    with pytest.raises(RefreshError, match="stable has no release tag"):
+        next_stable_patch(["2.12.0b3", "latest"])
 
 
 def test_shared_version_is_one_line_built_from_stable() -> None:
@@ -134,20 +159,23 @@ def test_plan_without_updates_builds_nothing() -> None:
     """An up-to-date base image is neither rebuilt nor bumped."""
     line = BaseImageLine("1.7.4", STABLE_SHA, "3.14", ("stable", "dev"))
 
-    assert plan([line], {"1.7.4": UP_TO_DATE}, ["1.7.4"]) == ([], [])
+    assert plan([line], {"1.7.4": UP_TO_DATE}, ["1.7.4"], NEW_BACKPORT) == ([], [], [])
 
 
-def test_plan_moves_every_branch_of_a_rebuilt_line() -> None:
-    """A rebuilt line is built once and every branch that pins it gets a pull request."""
+def test_plan_moves_dev_through_a_pull_request() -> None:
+    """A rebuilt line that only dev pins is built from dev and moves dev in a pull request."""
     stale = BaseImageState("3.14.10", "3.14.11", parse_upgradable(APT_OUTPUT))
     lines = [
         BaseImageLine("1.6.3", STABLE_SHA, "3.14", ("stable",)),
         BaseImageLine("1.7.4", DEV_SHA, "3.14", ("dev",)),
     ]
 
-    builds, bumps = plan(lines, {"1.6.3": UP_TO_DATE, "1.7.4": stale}, ["1.6.3", "1.7.4"])
+    builds, bumps, backports = plan(
+        lines, {"1.6.3": UP_TO_DATE, "1.7.4": stale}, ["1.6.3", "1.7.4"], NEW_BACKPORT
+    )
 
     assert builds == [{"version": "1.7.5", "ref": DEV_SHA}]
+    assert backports == []
     assert [(bump["branch"], bump["old"], bump["new"]) for bump in bumps] == [
         ("dev", "1.7.4", "1.7.5")
     ]
@@ -157,20 +185,91 @@ def test_plan_moves_every_branch_of_a_rebuilt_line() -> None:
     assert "  - `perl-base 5.40.1-6 → 5.40.1-6+deb13u1`" in body
 
 
-def test_plan_command_reads_the_pins_of_both_branches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_plan_moves_the_next_stable_patch_release_on_its_backport_branch() -> None:
+    """The stable side gets a commit on the backport branch it was read from, no pull request."""
+    stale = BaseImageState("3.14.10", "3.14.10", parse_upgradable(APT_OUTPUT))
+    lines = [
+        BaseImageLine("1.7.4", STABLE_SHA, "3.14", ("backport/2.11.2",)),
+        BaseImageLine("1.8.0", DEV_SHA, "3.14", ("dev",)),
+    ]
+
+    builds, bumps, backports = plan(
+        lines, {"1.7.4": stale, "1.8.0": UP_TO_DATE}, ["1.7.4", "1.8.0"], OPEN_BACKPORT
+    )
+
+    assert builds == [{"version": "1.7.5", "ref": STABLE_SHA}]
+    assert bumps == []
+    message = backports[0].pop("message")
+    assert backports == [
+        {
+            "branch": "backport/2.11.2",
+            "release": "2.11.2",
+            "old": "1.7.4",
+            "new": "1.7.5",
+        }
+    ]
+    assert isinstance(message, str)
+    title, body = message.split("\n\n", 1)
+    assert title == "⬆️ Update base image to 1.7.5"
+    assert f"a rebuild from `backport/2.11.2` at {STABLE_SHA}" in body
+    assert "- Python: 3.14.10 (unchanged)" in body
+    assert "  - `libssl3t64 3.5.4-1~deb13u1 → 3.5.4-1~deb13u2`" in body
+
+
+def test_plan_moves_a_shared_version_on_both_sides() -> None:
+    """A version both sides pin is built once and moves dev and the backport branch."""
+    lines = [BaseImageLine("1.7.4", STABLE_SHA, "3.14", ("stable", "dev"))]
+
+    builds, bumps, backports = plan(lines, {"1.7.4": STALE}, ["1.7.4"], NEW_BACKPORT)
+
+    assert builds == [{"version": "1.7.5", "ref": STABLE_SHA}]
+    assert [(bump["branch"], bump["new"]) for bump in bumps] == [("dev", "1.7.5")]
+    assert f"a rebuild from `stable` at {STABLE_SHA}" in bumps[0]["body"]
+    assert [(entry["branch"], entry["new"]) for entry in backports] == [
+        ("backport/2.11.2", "1.7.5")
+    ]
+    assert f"a rebuild from `stable` at {STABLE_SHA}" in str(backports[0]["message"])
+
+
+@pytest.mark.parametrize(
+    ("backport_pin", "expected_lines"),
+    [
+        (None, [("1.7.4", "stable", ("stable", "dev"))]),
+        ("1.7.4", [("1.7.4", "backport", ("backport/2.11.2", "dev"))]),
+        (
+            "1.7.5",
+            [
+                ("1.7.5", "backport", ("backport/2.11.2",)),
+                ("1.7.4", "dev", ("dev",)),
+            ],
+        ),
+    ],
+    ids=["no backport branch", "backport branch", "backport branch with its own pin"],
+)
+def test_plan_command_reads_the_next_stable_patch_release_and_dev(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    backport_pin: str | None,
+    expected_lines: list[tuple[str, str, tuple[str, ...]]],
 ) -> None:
-    """The plan command reads each branch's pin and writes the builds and bumps as JSON."""
-    stable_sha = _commit_branch(tmp_path, "stable", "1.7.4")
-    _commit_branch(tmp_path, "dev", "1.7.4")
+    """The plan command reads the backport branch of the next stable patch release, else stable."""
+    shas = {
+        "stable": _commit_branch(
+            tmp_path, "stable", "1.7.4", tags=("2.11.0rc2", "2.11.0", "2.11.1")
+        ),
+        "dev": _commit_branch(tmp_path, "dev", "1.7.4", tags=("2.12.0b3", "2.11.5")),
+    }
+    if backport_pin is not None:
+        shas["backport"] = _commit_branch(tmp_path, "backport/2.11.2", backport_pin)
     inspected: list[BaseImageLine] = []
 
     def inspect(line: BaseImageLine) -> BaseImageState:
         inspected.append(line)
-        return BaseImageState("3.14.10", "3.14.11", ())
+        return STALE
 
     monkeypatch.setattr(refresh_base_images, "_inspect", inspect)
-    monkeypatch.setattr(refresh_base_images, "_registry_tags", lambda: ["latest", "1.7.4"])
+    monkeypatch.setattr(refresh_base_images, "_registry_tags", lambda: ["1.7.4", "1.7.5"])
     output = tmp_path / "github_output"
     monkeypatch.setattr(
         "sys.argv",
@@ -186,18 +285,44 @@ def test_plan_command_reads_the_pins_of_both_branches(
 
     assert refresh_base_images.main() == 0
 
-    assert inspected == [BaseImageLine("1.7.4", stable_sha, "3.14", ("stable", "dev"))]
+    assert inspected == [
+        BaseImageLine(version, shas[sha], "3.14", branches)
+        for version, sha, branches in expected_lines
+    ]
     outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    assert json.loads(outputs["builds"]) == [{"version": "1.7.5", "ref": stable_sha}]
-    assert [bump["branch"] for bump in json.loads(outputs["bumps"])] == ["stable", "dev"]
-    assert "1.7.4 (stable, dev): Python 3.14.10, upstream 3.14.11" in capsys.readouterr().out
+    assert [build["ref"] for build in json.loads(outputs["builds"])] == [
+        shas[sha] for _version, sha, _branches in expected_lines
+    ]
+    assert [bump["branch"] for bump in json.loads(outputs["bumps"])] == ["dev"]
+    backports = json.loads(outputs["backports"])
+    assert [(entry["branch"], entry["release"]) for entry in backports] == [
+        ("backport/2.11.2", "2.11.2")
+    ]
+    first_version, _sha, first_branches = expected_lines[0]
+    assert f"{first_version} ({', '.join(first_branches)}): Python 3.14.10" in (
+        capsys.readouterr().out
+    )
+
+
+def test_plan_command_fails_without_a_stable_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without a release tag on stable the refresh stops before anything is built."""
+    _commit_branch(tmp_path, "stable", "1.7.4", tags=("2.11.0rc1",))
+    _commit_branch(tmp_path, "dev", "1.7.4")
+    monkeypatch.setattr(
+        "sys.argv", ["refresh_base_images.py", "plan", "--repository", str(tmp_path)]
+    )
+
+    assert refresh_base_images.main() == 1
+    assert "::error::stable has no release tag" in capsys.readouterr().err
 
 
 def test_plan_command_fails_on_an_unpinned_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A branch without a pinned base image stops the refresh before anything is built."""
-    _commit_branch(tmp_path, "stable", "latest")
+    _commit_branch(tmp_path, "stable", "latest", tags=("2.11.1",))
     _commit_branch(tmp_path, "dev", "1.7.4")
     monkeypatch.setattr(
         "sys.argv", ["refresh_base_images.py", "plan", "--repository", str(tmp_path)]
@@ -272,21 +397,19 @@ def test_auto_merge_refuses_a_second_line_in_the_base_image_diff(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("branch", "base_branch", "allowed"),
+    ("branch", "allowed"),
     [
-        ("auto-update-base-image-dev-1.7.5", "dev", True),
-        ("auto-update-base-image-stable-1.7.5", "stable", True),
-        ("auto-update-base-image-stable-1.7.5", "dev", False),
-        ("auto-update-base-image-dev-1.7.5", "stable", False),
-        ("auto-update-frontend-2.17.399", "dev", True),
-        ("auto-update-frontend-2.17.399", "stable", False),
-        ("auto-update-models-1.1.237", "stable", False),
+        ("auto-update-base-image-dev-1.7.5", True),
+        ("auto-update-base-image-stable-1.7.5", False),
+        ("auto-update-frontend-2.17.399", True),
+        ("auto-update-models-1.1.237", True),
+        ("backport/2.11.2", False),
     ],
 )
-def test_auto_merge_takes_each_bump_only_into_its_branch(
-    tmp_path: Path, branch: str, base_branch: str, allowed: bool
+def test_auto_merge_takes_only_bump_branches_for_dev(
+    tmp_path: Path, branch: str, allowed: bool
 ) -> None:
-    """Package bumps only go into dev, and a base image bump only into the branch it names."""
+    """The auto-merge takes package bumps and a base image bump that names dev."""
     returncode, log = _run_auto_merge_step(
         tmp_path,
         "Verify PR labels and source",
@@ -294,7 +417,7 @@ def test_auto_merge_takes_each_bump_only_into_its_branch(
             "REPOSITORY": "music-assistant/server",
             "PR_NUMBER": "1",
             "BRANCH": branch,
-            "BASE_BRANCH": base_branch,
+            "BASE_BRANCH": "dev",
         },
     )
 
@@ -302,7 +425,7 @@ def test_auto_merge_takes_each_bump_only_into_its_branch(
 
 
 def test_auto_merge_skips_the_package_checks_for_a_base_image_bump() -> None:
-    """A base image bump runs its own check instead of the package checks, and merges per branch."""
+    """A base image bump runs its own check instead of the package checks."""
     workflow = yaml.safe_load(AUTO_MERGE_WORKFLOW.read_text(encoding="utf-8"))
     steps = {step["name"]: step for step in workflow["jobs"]["auto-merge"]["steps"]}
     base_image_bump = "startsWith(github.event.pull_request.head.ref, 'auto-update-base-image-')"
@@ -314,31 +437,49 @@ def test_auto_merge_skips_the_package_checks_for_a_base_image_bump() -> None:
     ):
         assert steps[name]["if"] == f"${{{{ !{base_image_bump} }}}}"
     assert steps["Verify base image bump"]["if"] == base_image_bump
-    assert steps["Add to merge queue"]["if"] == "github.event.pull_request.base.ref == 'dev'"
-    stable_merge = steps["Merge into stable"]
-    assert stable_merge["if"] == "github.event.pull_request.base.ref == 'stable'"
-    assert '--match-head-commit "$HEAD_SHA"' in stable_merge["run"]
 
 
-def test_auto_merge_waits_for_the_stable_tests_before_the_merge_token_exists() -> None:
-    """The wait for the stable tests can outlast an App token, so it polls with the job's token."""
-    job = yaml.safe_load(AUTO_MERGE_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["auto-merge"]
-    names = [step["name"] for step in job["steps"]]
-    wait = job["steps"][names.index("Wait for the tests on stable")]
+def test_auto_merge_only_merges_into_dev() -> None:
+    """Nothing reaches stable through the auto-merge: it only runs for pull requests into dev."""
+    workflow = yaml.safe_load(AUTO_MERGE_WORKFLOW.read_text(encoding="utf-8"))
+    # YAML reads the bare key `on` as True
+    assert workflow[True]["pull_request"]["branches"] == ["dev"]
 
-    assert (
-        names.index("Wait for the tests on stable")
-        < names.index("Create merge token")
-        < names.index("Merge into stable")
+
+def test_refresh_moves_the_backport_branch_without_force_and_one_at_a_time() -> None:
+    """The backport commit never overwrites the branch, nor races backport-to-stable.yml."""
+    job = yaml.safe_load(REFRESH_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["backport"]
+    push = next(step for step in job["steps"] if step.get("id") == "commit")["run"]
+
+    assert job["concurrency"]["group"] == "backport-to-stable"
+    assert job["concurrency"]["cancel-in-progress"] is False
+    assert 'git push origin "HEAD:refs/heads/$BRANCH"' in push
+    assert "--force" not in push
+    assert "+HEAD" not in push
+
+
+def test_refresh_finds_the_backport_branch_when_it_moves_the_pin() -> None:
+    """The branch is looked up after the build, so one a backport created meanwhile is used."""
+    job = yaml.safe_load(REFRESH_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["backport"]
+    names = [step.get("name") for step in job["steps"]]
+    checkout = next(step for step in job["steps"] if step.get("name") == "Check out stable")
+    switch = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Switch to the backport branch when it exists"
     )
-    assert wait["if"] == "github.event.pull_request.base.ref == 'stable'"
-    assert wait["timeout-minutes"] == 120
-    assert wait["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
-    assert "merge_token" not in str(wait)
-    assert job["permissions"]["checks"] == "read"
+
+    assert checkout["with"]["ref"] == "stable"
+    assert (
+        names.index("Check out stable")
+        < names.index(switch["name"])
+        < names.index("Move the base image pin")
+    )
+    assert 'git ls-remote --exit-code --heads origin "refs/heads/$BRANCH"' in switch["run"]
+    assert 'git checkout --quiet -B "$BRANCH" "origin/$BRANCH"' in switch["run"]
 
 
-def _commit_branch(repository: Path, branch: str, version: str) -> str:
+def _commit_branch(repository: Path, branch: str, version: str, tags: tuple[str, ...] = ()) -> str:
     def git(*args: str) -> str:
         return subprocess.run(  # noqa: S603
             ["git", "-C", str(repository), *args],  # noqa: S607
@@ -361,6 +502,8 @@ def _commit_branch(repository: Path, branch: str, version: str) -> str:
     git("commit", "-q", "-m", branch)
     sha = git("rev-parse", "HEAD")
     git("update-ref", f"refs/remotes/origin/{branch}", sha)
+    for tag in tags:
+        git("tag", tag, sha)
     return sha
 
 

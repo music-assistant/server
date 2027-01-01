@@ -45,6 +45,7 @@ from .constants import (
     AIRPLAY_CLOCK_READY_TIMEOUT_MS,
     AIRPLAY_GROUP_START_LEAD_MS,
     AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS,
+    AIRPLAY_LIVE_LEAD_BUFFERED_MS,
     AIRPLAY_PCM_FORMAT,
     AIRPLAY_SILENT_MEMBER_REJOIN_DELAY,
     AIRPLAY_SILENT_MEMBER_RESET_WINDOW,
@@ -110,10 +111,11 @@ BRIDGE_COLD_START_LEAD_MS: int = AIRPLAY_LATE_JOIN_MIN_HEADROOM_MS + BRIDGE_COLD
 
 # Buffer (ms) Sendspin keeps the bridge supplied with for the whole stream, and
 # the only floor a live source honours -- the start lead above is a hint Sendspin
-# may ignore to keep live latency down. It keeps the binary's ring fed rather
-# than tracking real time, without charging every other group member the full
-# start lead in added latency on a live source.
-BRIDGE_MIN_BUFFER_MS: int = 1000
+# may ignore to keep live latency down. Every other group member plays a live
+# source that much later too, so it is no more than a live source needs on a
+# native stream. Which route the binary takes is unknown before it connects, so
+# this is the one of a buffered stream, which needs the most.
+BRIDGE_MIN_BUFFER_MS: int = AIRPLAY_LIVE_LEAD_BUFFERED_MS
 
 # Defensive cap (µs of audio) on the backlog held while the start anchor is being
 # settled. Sendspin bounds what it hands a joiner at 30 s of producer backlog, so
@@ -568,17 +570,16 @@ class SendspinAirPlayBridge:
         """
         if self._bridge_role is None:
             return
+        audible = [transport for transport in self._transports.values() if not transport.silent]
         if self._can_reuse_stream_warm():
-            lead_ms = max(
-                transport.warm_start_lead_ms
-                for transport in self._transports.values()
-                if not transport.silent
-            )
+            lead_ms = max(transport.warm_start_lead_ms for transport in audible)
         else:
             lead_ms = BRIDGE_COLD_START_LEAD_MS
         self._bridge_role.set_timing(
             required_lead_time_ms=lead_ms,
-            min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
+            min_buffer_ms=max(
+                (transport.min_buffer_ms for transport in audible), default=BRIDGE_MIN_BUFFER_MS
+            ),
         )
 
     def _can_reuse_stream_warm(self) -> bool:
@@ -938,11 +939,11 @@ class SendspinAirPlayBridge:
         """
         Take the bridge out of Sendspin playback and line up its return.
 
-        A shared group plays on without this speaker, and the bridge is given a
-        bounded attempt to re-join it so a device that was only briefly away
-        comes back on its own. A solo group has nothing to re-join: leaving is
-        what stops it. Either way the client stays registered, so the player
-        survives to be grouped again.
+        A shared group plays on without this speaker, led by another member when
+        this speaker led it, and the bridge is given a bounded attempt to re-join
+        it so a device that was only briefly away comes back on its own. A solo
+        group has nothing to re-join: leaving is what stops it. Either way the
+        client stays registered, so the player survives to be grouped again.
 
         :param rejoin: Whether to line up a return to the group the bridge left.
             False for a stop the user asked for, which is not a failure to
@@ -952,17 +953,18 @@ class SendspinAirPlayBridge:
             return
         # Captured before leaving, which is what moves the client to a solo group.
         group = client.group
-        try:
-            previous_group_id = await client.quiesce_to_solo_stopped()
-        except Exception as err:  # noqa: BLE001 - library code, the speaker stays registered
-            self.logger.warning(
-                "Could not take %s out of its Sendspin session: %s",
-                self.airplay_player.display_name,
-                err,
-            )
-            return
-        if previous_group_id is None:
-            return
+        if not (rejoin and await self._hand_over_led_session()):
+            try:
+                previous_group_id = await client.quiesce_to_solo_stopped()
+            except Exception as err:  # noqa: BLE001 - library code, the speaker stays registered
+                self.logger.warning(
+                    "Could not take %s out of its Sendspin session: %s",
+                    self.airplay_player.display_name,
+                    err,
+                )
+                return
+            if previous_group_id is None:
+                return
         # Whichever way this give-up goes, an older schedule must not outlive it.
         self._cancel_rejoin()
         if not rejoin:
@@ -979,6 +981,43 @@ class SendspinAirPlayBridge:
             )
             return
         self._rejoin_task = self.mass.create_task(self._rejoin_attempts(group))
+
+    async def _hand_over_led_session(self) -> bool:
+        """
+        Take the speaker out of the Sendspin session it leads, which plays on for its members.
+
+        :return: Whether the session was handed over, or a new stream took the speaker back.
+        """
+        players = self.mass.players
+        player = self.airplay_player.player
+        if (
+            player is None
+            or not self.bridge_client_id
+            or not (session := players.get_protocol(self.bridge_client_id))
+            or session.synced_to
+            # a client that plays alone lists itself as its only member
+            or len(session.group_members) <= 1
+        ):
+            return False
+        # Leaving the Sendspin group directly ends a leader's session for every member.
+        # The group player or the controller hands it to a remaining member instead.
+        try:
+            async with players.get_group_and_player_lock(player.player_id):
+                # unless a command that came first restarted the stream
+                if self._is_streaming:
+                    return True
+                # or the group broke up meanwhile
+                if session.synced_to or len(session.group_members) <= 1:
+                    return False
+                await players.handle_session_leader_loss(player, session)
+        except Exception as err:  # noqa: BLE001 - the speaker still leaves the session itself
+            self.logger.warning(
+                "Could not hand the Sendspin session of %s over to its group: %s",
+                self.airplay_player.display_name,
+                err,
+            )
+            return False
+        return True
 
     async def _rejoin_attempts(self, group: SendspinGroup) -> None:
         """
@@ -1486,6 +1525,19 @@ class _BridgeTransport:
         return self._warm_anchor_lead_ms(self._airplay_stream) + BRIDGE_REPLACE_MARGIN_MS
 
     @property
+    def min_buffer_ms(self) -> int:
+        """Return how far ahead of the timeline of the group (ms) the device is fed at least."""
+        # A deeper receiver queue that is set for the device has to be filled. It is reported
+        # before the stream starts: more buffer from then on moves the audio of the group.
+        depth_ms = (
+            self.endpoint.buffer_depth_ms
+            if self.endpoint.protocol == StreamingProtocol.AIRPLAY2
+            else 0
+        )
+        # a negative sync offset has the device play earlier than the group
+        return max(BRIDGE_MIN_BUFFER_MS, depth_ms) - min(0, self.endpoint.sync_offset_ms)
+
+    @property
     def starting(self) -> bool:
         """Return whether a start was set off for the current stream."""
         return self._airplay_stream_start_task is not None
@@ -1521,8 +1573,8 @@ class _BridgeTransport:
         stream = self._airplay_stream
         if stream is None or not self._stream_is_warm_eligible():
             return False
-        if stream.pcm_format != self._bridge.pcm_format:
-            # the binary plays the format it was spawned with
+        if stream.pcm_format != self._bridge.pcm_format or not stream.plays_chosen_codec:
+            # the binary plays the format and codec it was spawned with
             return False
         if self._use_shared_ptp is None:
             # A legacy RAOP process carries no timing decision, so it cannot be

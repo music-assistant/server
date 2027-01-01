@@ -13,9 +13,14 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.errors import AudioError
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.controllers.streams.constants import PacingProfile, output_pacing_args
+from music_assistant.controllers.streams.constants import (
+    STREAM_HEAD_START,
+    PacingProfile,
+    output_pacing_args,
+)
 from music_assistant.models.media_capabilities import AudioSourceRefusedError
 from music_assistant.providers.universal_group.constants import (
+    IDLE_GRACE_SECONDS,
     MEMBER_WAIT_SECONDS,
     STREAM_CHUNK_SECONDS,
 )
@@ -27,9 +32,18 @@ PCM_FORMAT = AudioFormat(
 )
 # the audio of a stream, one recognisable chunk after the other
 CHUNKS = [bytes([number]) * 8 for number in range(40)]
+# how many chunks the stream of a queue hands out at once when it starts
+HEAD_START = round(STREAM_HEAD_START[PacingProfile.BUFFERED] / STREAM_CHUNK_SECONDS)
+# when a late member comes in: ten chunks after the first one, and between two chunks
+LATE = 1.02
 
 
-def _stream_of(audio_source: AsyncGenerator[bytes]) -> UGPStream:
+def _audio(seconds: float) -> list[bytes]:
+    """Return audio of the given length, one recognisable chunk after the other."""
+    return [number.to_bytes(8) for number in range(round(seconds / STREAM_CHUNK_SECONDS))]
+
+
+def _stream_of(audio_source: AsyncGenerator[bytes], *, announcement: bool = False) -> UGPStream:
     """Return a group stream of an audio source."""
     return UGPStream(
         audio_source=audio_source,
@@ -37,6 +51,7 @@ def _stream_of(audio_source: AsyncGenerator[bytes]) -> UGPStream:
         base_pcm_format=PCM_FORMAT,
         queue_id="q",
         session_id="s",
+        announcement=announcement,
     )
 
 
@@ -51,6 +66,19 @@ async def _paced(chunks: list[bytes], hold: asyncio.Event | None = None) -> Asyn
         await hold.wait()
     for chunk in chunks:
         await asyncio.sleep(STREAM_CHUNK_SECONDS)
+        yield chunk
+
+
+async def _running_ahead(chunks: list[bytes], ahead: int = HEAD_START) -> AsyncGenerator[bytes]:
+    """
+    Yield chunks at the pace of playback, after a head start.
+
+    :param chunks: The chunks to yield.
+    :param ahead: How many of them to yield at once.
+    """
+    for chunk in chunks[:ahead]:
+        yield chunk
+    async for chunk in _paced(chunks[ahead:]):
         yield chunk
 
 
@@ -93,13 +121,14 @@ async def test_ugp_stream_is_paced_by_the_kind_of_its_source(pacing: PacingProfi
     async def audio_source() -> AsyncGenerator[bytes]:
         yield b"\x00" * 16
 
+    pacing_kwargs: dict[str, Any] = {} if pacing is None else {"pacing": pacing}
     stream = UGPStream(
         audio_source=audio_source(),
         audio_format=pcm_format,
         base_pcm_format=pcm_format,
         queue_id="q",
         session_id="s",
-        **({} if pacing is None else {"pacing": pacing}),
+        **pacing_kwargs,
     )
     with patch(
         "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream",
@@ -209,6 +238,36 @@ async def test_a_head_start_is_silence_in_the_pcm_ahead_of_the_encoder(head_star
     assert chunks == [b"encoded"]
     silence = bytes(int(head_start * pcm_format.sample_rate) * 8)
     assert b"".join(encoded) == silence + audio
+
+
+@pytest.mark.parametrize("zero_wav_data_size", [False, True])
+async def test_the_encoder_of_a_member_gets_its_wav_data_size(zero_wav_data_size: bool) -> None:
+    """The encoder of a member declares the unknown WAV data size its player asks for."""
+    asked: list[bool] = []
+
+    async def fake_ffmpeg_stream(**kwargs: Any) -> AsyncGenerator[bytes]:
+        if "extra_input_args" not in kwargs:
+            # the encoder of the member
+            asked.append(kwargs["zero_wav_data_size"])
+        async for chunk in kwargs["audio_input"]:
+            yield chunk
+
+    async def audio_source() -> AsyncGenerator[bytes]:
+        yield b"\x01" * 64
+
+    stream = _stream_of(audio_source())
+    output_format = AudioFormat(content_type=ContentType.WAV, sample_rate=44100, bit_depth=16)
+    with (
+        patch(
+            "music_assistant.providers.universal_group.ugp_stream.get_ffmpeg_stream",
+            fake_ffmpeg_stream,
+        ),
+        virtual_loop_clock(),
+    ):
+        async for _ in stream.get_stream(output_format, zero_wav_data_size=zero_wav_data_size):
+            pass
+
+    assert asked == [zero_wav_data_size]
 
 
 @pytest.mark.parametrize(
@@ -342,11 +401,13 @@ async def test_a_stop_during_the_start_ends_the_stream_of_a_member() -> None:
             assert await first is None
 
 
-async def test_a_member_that_comes_after_the_end_gets_no_audio() -> None:
-    """A member that subscribes to a stream that has ended gets the end at once."""
+async def test_a_member_without_an_id_gets_no_audio_after_the_end() -> None:
+    """The stream can not tell whether such a member had it before, so it gets the end at once."""
     stream = _stream_of(_paced(CHUNKS[:3]))
     with _runner_hands_the_source_over(), virtual_loop_clock():
         assert [chunk async for chunk in stream.subscribe_raw("Member")] == CHUNKS[:3]
+        assert stream.has_audio_for("late")
+        assert not stream.has_audio_for(None)
         async with asyncio.timeout(60):
             assert [chunk async for chunk in stream.subscribe_raw("Late")] == []
 
@@ -387,6 +448,180 @@ async def test_a_slow_member_gets_all_of_the_audio_before_the_end() -> None:
     assert received == CHUNKS
 
 
+@pytest.mark.parametrize(
+    ("ahead", "held_back", "seconds_back"),
+    [(HEAD_START, False, 10.0), (300, True, 1.3), (1, False, 0.1)],
+    ids=["head start", "held back by a member", "live source"],
+)
+async def test_a_late_member_starts_where_the_others_are(
+    ahead: int, held_back: bool, seconds_back: float
+) -> None:
+    """However far the stream runs ahead, a late member starts with what plays when it comes."""
+    audio = _audio(30)
+    stream = _stream_of(_running_ahead(audio, ahead))
+    with (
+        _runner_hands_the_source_over(),
+        virtual_loop_clock(),
+        patch("music_assistant.providers.universal_group.ugp_stream.LOGGER") as logger,
+    ):
+        async with asyncio.timeout(60):
+            reader = stream.subscribe_raw("Reader")
+            assert await anext(reader) == audio[0]
+            # a member that reads at playback speed keeps the stream from running ahead
+            rest = asyncio.ensure_future(
+                _all_at_playback_speed(reader) if held_back else _all_of(reader)
+            )
+            await asyncio.sleep(LATE)
+            late = await _all_of(stream.subscribe_raw("Late"))
+            assert await rest == audio[1:]
+
+    assert late == audio[10:]
+    logger.debug.assert_called_once_with(
+        "%s comes late to the stream of its group and starts %.1f seconds back",
+        "Late",
+        pytest.approx(seconds_back),
+    )
+
+
+async def test_a_late_member_that_reads_at_playback_speed_misses_nothing() -> None:
+    """A member that never catches up with the stream is not taken for one that stopped."""
+    audio = _audio(30)
+    stream = _stream_of(_running_ahead(audio))
+    with (
+        _runner_hands_the_source_over(),
+        virtual_loop_clock(),
+        patch("music_assistant.providers.universal_group.ugp_stream.LOGGER") as logger,
+    ):
+        async with asyncio.timeout(60):
+            reader = stream.subscribe_raw("Reader")
+            assert await anext(reader) == audio[0]
+            rest = asyncio.ensure_future(_all_of(reader))
+            await asyncio.sleep(LATE)
+            late = await _all_at_playback_speed(stream.subscribe_raw("Late"))
+            assert await rest == audio[1:]
+
+    assert late == audio[10:]
+    logger.info.assert_not_called()
+
+
+async def test_a_member_that_comes_while_the_stream_waits_for_another_misses_nothing() -> None:
+    """The chunk the stream holds for a member that takes none is not lost on a late member."""
+    stream = _stream_of(_running_ahead(CHUNKS))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        stalled = stream.subscribe_raw("Stalled")
+        assert await anext(stalled) == CHUNKS[0]
+        await asyncio.sleep(LATE)
+        async with asyncio.timeout(60):
+            late = await _all_of(stream.subscribe_raw("Late"))
+
+    assert late == CHUNKS[10:]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "comes_after", "ended"),
+    [
+        (30, LATE, False),
+        (30, IDLE_GRACE_SECONDS - 0.02, False),
+        (4, LATE, True),
+        (4, 6, True),
+    ],
+    ids=[
+        "while it is handed out",
+        "at the end of the grace",
+        "after its end",
+        "after the others played it",
+    ],
+)
+async def test_a_late_member_gets_an_announcement_from_its_start(
+    seconds: float, comes_after: float, ended: bool
+) -> None:
+    """A member that comes within the grace the group gives it plays the whole announcement."""
+    clip = _audio(seconds)
+    stream = _stream_of(_running_ahead(clip), announcement=True)
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        async with asyncio.timeout(60):
+            reader = stream.subscribe_raw("Reader", "reader")
+            assert await anext(reader) == clip[0]
+            rest = asyncio.ensure_future(_all_of(reader))
+            await asyncio.sleep(comes_after)
+            assert stream.done is ended
+            assert stream.has_audio_for("late")
+            late = await _all_of(stream.subscribe_raw("Late", "late"))
+            assert await rest == clip[1:]
+
+    assert late == clip
+
+
+async def test_a_member_that_comes_after_the_end_gets_what_the_others_still_play() -> None:
+    """The last audio is handed out before it is played, and a late member gets what is left."""
+    audio = _audio(4)
+    stream = _stream_of(_running_ahead(audio))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        async with asyncio.timeout(60):
+            assert await _all_of(stream.subscribe_raw("Reader", "reader")) == audio
+            await asyncio.sleep(LATE)
+            assert stream.done
+            assert stream.has_audio_for("late")
+            assert await _all_of(stream.subscribe_raw("Late", "late")) == audio[10:]
+            # the others have played it to its end by then
+            await asyncio.sleep(3)
+            assert not stream.has_audio_for("later")
+            assert await _all_of(stream.subscribe_raw("Later", "later")) == []
+
+
+@pytest.mark.parametrize("announcement", [False, True], ids=["music", "announcement"])
+async def test_a_member_gets_the_end_of_the_stream_once(announcement: bool) -> None:
+    """A player that asks again once its connection ended does not play the end twice."""
+    audio = _audio(4)
+    stream = _stream_of(_running_ahead(audio), announcement=announcement)
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        async with asyncio.timeout(60):
+            assert await _all_of(stream.subscribe_raw("Speaker", "speaker_a")) == audio
+            assert not stream.has_audio_for("speaker_a")
+            assert await _all_of(stream.subscribe_raw("Speaker", "speaker_a")) == []
+            # another member with the same name did not have it yet
+            assert stream.has_audio_for("speaker_b")
+            assert await _all_of(stream.subscribe_raw("Speaker", "speaker_b")) == audio
+
+
+async def test_a_member_that_lost_its_connection_gets_audio_again_after_the_end() -> None:
+    """A member whose stream was cut off did not have it to its end."""
+    audio = _audio(4)
+    stream = _stream_of(_running_ahead(audio))
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        async with asyncio.timeout(60):
+            cut_off = stream.subscribe_raw("Member", "member")
+            assert await anext(cut_off) == audio[0]
+            await cut_off.aclose()
+            await asyncio.sleep(LATE)
+            assert stream.done
+            assert await _all_of(stream.subscribe_raw("Member", "member")) == audio[10:]
+
+
+@pytest.mark.parametrize("seconds", [30, 4], ids=["while it plays", "after its end"])
+async def test_a_late_member_gets_no_audio_after_a_stop(seconds: float) -> None:
+    """A stop drops what the stream kept for a member that comes late."""
+    stream = _stream_of(_running_ahead(_audio(seconds)), announcement=True)
+    with _runner_hands_the_source_over(), virtual_loop_clock():
+        async with asyncio.timeout(60):
+            reader = asyncio.ensure_future(_all_of(stream.subscribe_raw("Reader", "reader")))
+            await asyncio.sleep(LATE)
+            assert stream.has_audio_for("late")
+            await stream.stop()
+            assert not stream.has_audio_for("late")
+            assert await _all_of(stream.subscribe_raw("Late", "late")) == []
+            await reader
+
+
 async def _all_of(audio: AsyncGenerator[bytes]) -> list[bytes]:
     """Return all the chunks of a stream."""
     return [chunk async for chunk in audio]
+
+
+async def _all_at_playback_speed(audio: AsyncGenerator[bytes]) -> list[bytes]:
+    """Return all the chunks of a stream, taken at the pace of playback."""
+    chunks = []
+    async for chunk in audio:
+        chunks.append(chunk)
+        await asyncio.sleep(STREAM_CHUNK_SECONDS)
+    return chunks

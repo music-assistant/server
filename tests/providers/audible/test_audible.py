@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,10 +11,18 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import audible
 import httpx
 import pytest
+from music_assistant_models.auth import User, UserRole
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import ProviderUnavailableError, RateLimited, RetriesExhausted
-from music_assistant_models.media_items import Audiobook, PodcastEpisode, ProviderMapping
+from music_assistant_models.media_items import (
+    Audiobook,
+    MediaItemCollection,
+    PodcastEpisode,
+    ProviderMapping,
+)
 
+from music_assistant.constants import DB_TABLE_MEDIA_PROGRESS
+from music_assistant.mass import MusicAssistant
 from music_assistant.providers.audible import Audibleprovider
 from music_assistant.providers.audible.audible_helper import (
     AudibleHelper,
@@ -124,6 +133,141 @@ async def test_pagination_get_library(helper: AudibleHelper) -> None:
         calls = mock_call.call_args_list
         assert calls[0].kwargs["page"] == 1
         assert calls[1].kwargs["page"] == 2
+        assert "series" in calls[0].kwargs["response_groups"].split(",")
+
+
+async def test_series_are_parsed_from_the_library_listing(helper: AudibleHelper) -> None:
+    """The series come from the listing, also when the details of the book are cached."""
+    record = {"asin": "B000000001", "title": "Book"}
+    series = [
+        {"asin": "B00SERIES1", "title": "Saga", "sequence": "2.5", "url": "/pd/Saga"},
+        {"asin": "B00SERIES2", "title": "Universe", "sequence": "", "url": "/pd/Universe"},
+    ]
+    with patch.object(helper.mass.cache, "get", AsyncMock(return_value=record)):
+        book = await helper._process_audiobook_item({**record, "series": series})
+        standalone = await helper._process_audiobook_item(record)
+
+    assert book is not None
+    assert book.metadata.collections == [
+        MediaItemCollection(title="Saga", sequence="2.5"),
+        MediaItemCollection(title="Universe", sequence=None),
+    ]
+    assert standalone is not None
+    assert standalone.metadata.collections == []
+
+
+async def test_sync_adds_series_to_an_existing_book(
+    provider: Audibleprovider, helper: AudibleHelper, music_mass: MusicAssistant
+) -> None:
+    """A library book gets its series on the next sync, and keeps the stored progress."""
+    provider.mass = music_mass
+    listener = User(user_id="listener", username="listener", role=UserRole.USER)
+    auth = music_mass.webserver.auth
+    record: dict[str, Any] = {"asin": "B000000001", "title": "Book"}
+
+    async def library() -> AsyncGenerator[Audiobook]:
+        yield helper._parse_audiobook(record)
+
+    with (
+        patch.object(provider, "get_library_audiobooks", library),
+        patch.object(auth, "list_users", AsyncMock(return_value=[listener])),
+        patch.object(auth, "get_user", AsyncMock(return_value=listener)),
+    ):
+        (item_id,) = await provider._sync_library_audiobooks()
+        await music_mass.music.mark_item_played(
+            helper._parse_audiobook(record),
+            fully_played=False,
+            seconds_played=300,
+            userid=listener.user_id,
+        )
+        record["series"] = [{"asin": "B00SERIES1", "title": "Saga", "sequence": "2"}]
+        assert await provider._sync_library_audiobooks() == {item_id}
+
+    collection = await music_mass.music.audiobooks.get_collection("audiobook___Saga")
+    assert [book.item_id for book in collection.items] == [str(item_id)]
+    progress = await music_mass.music.database.get_row(
+        DB_TABLE_MEDIA_PROGRESS, {"provider": provider.instance_id, "item_id": record["asin"]}
+    )
+    assert progress is not None
+    assert progress["seconds_played"] == 300
+
+
+@pytest.mark.parametrize(
+    ("summaries", "expected"),
+    [
+        (
+            {"extended_product_description": "<p>Long.</p>", "publisher_summary": "Short."},
+            "Long.",
+        ),
+        (
+            {
+                "extended_product_description": None,
+                "publisher_summary": "<p>Short.</p>",
+                "merchandising_summary": "Teaser.",
+            },
+            "Short.",
+        ),
+        ({"publisher_summary": "<p> </p>", "merchandising_summary": "Teaser."}, "Teaser."),
+        ({"extended_product_description": None}, None),
+        ({}, None),
+    ],
+)
+def test_description_falls_back_to_the_summaries(
+    helper: AudibleHelper, summaries: dict[str, Any], expected: str | None
+) -> None:
+    """A book gets the first text Audible has for it, and no description without any."""
+    book = helper._parse_audiobook({"asin": "B000000001", "title": "Book", **summaries})
+    assert book.metadata.description == expected
+
+
+@pytest.mark.parametrize(
+    ("stored", "listed", "expected", "updates"),
+    [
+        ((None, 0), ("The coast.", 65), ("The coast.", 3900), 1),
+        ((None, 65), ("The coast.", 65), ("The coast.", 3900), 1),
+        (("My own text.", 0), ("The coast.", 65), ("My own text.", 3900), 1),
+        (("My own text.", 65), ("The coast.", 65), ("My own text.", 3900), 0),
+        ((None, 0), (None, 0), (None, 0), 0),
+    ],
+)
+async def test_sync_fills_in_missing_details_once(
+    provider: Audibleprovider,
+    helper: AudibleHelper,
+    music_mass: MusicAssistant,
+    stored: tuple[str | None, int],
+    listed: tuple[str | None, int],
+    expected: tuple[str | None, int],
+    updates: int,
+) -> None:
+    """A sync adds the description and duration a library book lacks, and keeps stored ones."""
+    provider.mass = music_mass
+    controller = music_mass.music.audiobooks
+    details = stored
+
+    async def library() -> AsyncGenerator[Audiobook]:
+        yield helper._parse_audiobook(
+            {
+                "asin": "B000000001",
+                "title": "Book",
+                "publisher_summary": details[0],
+                "runtime_length_min": details[1],
+            }
+        )
+
+    with (
+        patch.object(provider, "get_library_audiobooks", library),
+        patch.object(
+            controller, "update_item_in_library", wraps=controller.update_item_in_library
+        ) as update,
+    ):
+        (item_id,) = await provider._sync_library_audiobooks()
+        details = listed
+        for _ in range(2):
+            await provider._sync_library_audiobooks()
+
+    assert update.await_count == updates
+    book = await controller.get_library_item(item_id)
+    assert (book.metadata.description, book.duration) == expected
 
 
 async def test_pagination_browse_helpers(helper: AudibleHelper) -> None:

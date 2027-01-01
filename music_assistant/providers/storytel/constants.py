@@ -32,6 +32,12 @@ API_HEADER_CONTENT_TYPE_SEARCH = "application/vnd.storytel.search-v10+json"
 API_HEADER_STORYTEL_MEDIA_ACCEPT = "storytel-media-accept"
 API_HEADER_STORYTEL_MEDIA_FORMATS = "audio/mpeg,audio/mp4;codecs=mp4a.40.2,audio/mp4;codecs=ec-3"
 
+# API RATE LIMIT: requests allowed per period (seconds), shared by all Storytel API calls
+API_RATE_LIMIT = 10
+API_RATE_PERIOD = 1
+# seconds to hold requests back when Storytel reports too many of them and names no wait
+API_RATE_LIMIT_BACKOFF = 60
+
 # API RESOURCE VERSION
 # Default resource version for library management requests
 API_DEFAULT_RESOURCE_VERSION = (
@@ -76,7 +82,10 @@ CACHE_CATEGORY_PODCAST_EPISODES = 3
 CACHE_CATEGORY_PODCAST_EPISODE = 4
 
 # CACHE EXPIRATION (seconds)
-CACHE_EXPIRATION_AUDIOBOOK = 12 * 3600
+CACHE_EXPIRATION_AUDIOBOOK = 7 * 24 * 3600
+# a failed chapter request also leaves an audiobook without chapters, so it is read again sooner
+CACHE_EXPIRATION_AUDIOBOOK_WITHOUT_CHAPTERS = 12 * 3600
+# a podcast's episode count tells the library sync about new episodes, keep it fresh
 CACHE_EXPIRATION_PODCAST = 3600
-CACHE_EXPIRATION_PODCAST_EPISODE = 12 * 3600
-CACHE_EXPIRATION_PODCAST_EPISODES = 3600
+CACHE_EXPIRATION_PODCAST_EPISODE = 7 * 24 * 3600
+CACHE_EXPIRATION_PODCAST_EPISODES = 24 * 3600

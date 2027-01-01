@@ -36,6 +36,7 @@ CONF_ALICE_TEXT_COMMANDS = "alice_text_commands"
 CONF_INTERCEPT_ENABLED = "intercept_enabled"
 CONF_INTERCEPT_TARGET = "intercept_target_player_id"
 CONF_INTERCEPT_MIRROR_VOLUME = "intercept_mirror_volume"
+CONF_INTERCEPT_MUTE_STATION = "intercept_mute_station"
 
 # Yandex API endpoints
 QUASAR_DEVICES_URL = "https://iot.quasar.yandex.ru/m/v3/user/devices"

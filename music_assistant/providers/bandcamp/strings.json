@@ -1,8 +1,7 @@
 {
   "config_entries": {
     "identity": {
-      "label": "Identity token",
-      "description": "Identity token from Bandcamp cookies for account collection access. Log in https://bandcamp.com and extract browser cookie named 'identity'."
+      "label": "Identity cookie"
     },
     "top_tracks_limit": {
       "label": "Artist Top Tracks search limit",
@@ -11,6 +10,12 @@
     "get_lyrics": {
       "label": "Fetch song lyrics",
       "description": "Fetch song lyrics from Bandcamp. One extra Bandcamp request per album or per standalone track, cached for 30 days."
+    }
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Connect your Bandcamp account (optional)",
+      "description": "You can search and play Bandcamp without an account. To do that, leave the field empty.\n\nTo add the music you bought as well, copy a cookie from your browser:\n\n1. Sign in at [bandcamp.com](https://bandcamp.com).\n\n2. Open the developer tools of your browser and find the cookies of `bandcamp.com`. In Chrome they are under **Application** > **Storage** > **Cookies**, in Firefox under **Storage** > **Cookies**.\n\n3. Copy the value of the cookie `identity` and paste it below."
     }
   },
   "media": {

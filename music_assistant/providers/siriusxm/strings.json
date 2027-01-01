@@ -18,6 +18,12 @@
       }
     }
   },
+  "setup_flow": {
+    "user": {
+      "title": "Sign in to SiriusXM",
+      "description": "Enter the username and password of your SiriusXM account. You need a paid subscription. When signing in with your email address fails, use your username instead."
+    }
+  },
   "media": {
     "folder": {
       "channels": {
