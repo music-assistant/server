@@ -3241,16 +3241,58 @@ class TestPropagateGenreMappings:
             )
             assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
 
-            # Globally excluded genre on raw unmapped tracks also returns False
-            global_excl = await genre_ctrl.add_item_to_library(_make_genre("GlobalExclRawTag"))
+            # Globally excluded genre with different punctuation/spacing ("Hip-Hop" vs "Hip Hop")
+            # on raw unmapped tracks returns False for both album and artist
+            global_excl = await genre_ctrl.add_item_to_library(_make_genre("Excl-Raw-Tag"))
             await genre_ctrl.remove_item_from_library(global_excl.item_id, exclude_globally=True)
             for track_id in track_ids:
                 await mass.music.database.delete(
                     DB_TABLE_GENRE_MEDIA_ITEM_MAPPING,
                     {"media_type": "track", "media_id": track_id},
                 )
-                await _set_track_genres(mass, track_id, ["GlobalExclRawTag"])
+                await _set_track_genres(mass, track_id, ["Excl Raw Tag"])
             assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Individual track-, album-, and artist-level exclusions on unmapped raw tags
+            per_item_genre = await genre_ctrl.add_item_to_library(_make_genre("PerItemRawExcl"))
+            for track_id in track_ids:
+                await _set_track_genres(mass, track_id, ["PerItemRawExcl"])
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            # Exclude on the album -> album returns False, artist still True
+            await genre_ctrl.exclude_genre_from_media_item(
+                per_item_genre.item_id, MediaType.ALBUM, album_id
+            )
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+            # Exclude on the artist -> artist returns False
+            await genre_ctrl.exclude_genre_from_media_item(
+                per_item_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
+
+            # Remove album/artist exclusions and exclude on each track instead -> both return False
+            await genre_ctrl.remove_genre_exclusion(
+                per_item_genre.item_id, MediaType.ALBUM, album_id
+            )
+            await genre_ctrl.remove_genre_exclusion(
+                per_item_genre.item_id, MediaType.ARTIST, artist.item_id
+            )
+            for track_id in track_ids:
+                await genre_ctrl.exclude_genre_from_media_item(
+                    per_item_genre.item_id, MediaType.TRACK, track_id
+                )
+            assert not await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            assert not await genre_ctrl.has_propagatable_track_genres(
+                MediaType.ARTIST, artist.item_id
+            )
 
     async def test_propagation_deduplicates_multiple_provider_mappings_per_track(
         self, mass: MusicAssistant, genre_ctrl: GenreController
@@ -3393,56 +3435,114 @@ class TestPropagateGenreMappings:
         assert rows_after == {int(direct_genre.item_id): 0, int(derived_genre.item_id): 0}
 
     async def test_propagation_query_plans_use_provider_mappings_indexes(
-        self, mass: MusicAssistant
+        self,
+        mass: MusicAssistant,
+        genre_ctrl: GenreController,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Album propagation drives from provider_mappings_media_type_provider_instance_idx."""
-        gm = DB_TABLE_GENRE_MEDIA_ITEM_MAPPING
-        pm = DB_TABLE_PROVIDER_MAPPINGS
-        excl = DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION
-        plan_rows = await mass.music.database.get_rows_from_query(
-            f"EXPLAIN QUERY PLAN "
-            f"SELECT m.genre_id, at.album_id, 'album', NULL, 1 "
-            f"FROM {pm} p INDEXED BY {pm}_media_type_provider_instance_idx "
-            f"JOIN {DB_TABLE_ALBUM_TRACKS} at ON at.track_id = p.item_id "
-            f"JOIN {DB_TABLE_ALBUMS} alb ON alb.item_id = at.album_id "
-            f"JOIN {gm} m ON m.media_id = at.track_id AND m.media_type = 'track' "
-            f"WHERE p.media_type = 'track' AND p.provider_instance IN ('fs_local') "
-            f"AND NOT EXISTS ("
-            f"  SELECT 1 FROM {excl} e "
-            f"  WHERE e.genre_id = m.genre_id AND e.media_id = at.album_id "
-            f"    AND e.media_type = 'album'"
-            f") "
-            f"GROUP BY m.genre_id, at.album_id "
-            f"HAVING COUNT(DISTINCT at.track_id) * 2 >= ("
-            f"  SELECT COUNT(*) FROM {DB_TABLE_ALBUM_TRACKS} at2 "
-            f"  JOIN {DB_TABLE_TRACKS} t2 ON t2.item_id = at2.track_id "
-            f"  WHERE at2.album_id = at.album_id"
-            f")",
-            limit=0,
-        )
-        details = " | ".join(str(row["detail"]) for row in plan_rows)
-        assert f"{pm}_media_type_provider_instance_idx" in details
-        assert "SCAN provider_mappings" not in details
+        """
+        Actual propagation and pre-scan probe queries for albums and artists use indexes.
 
-        # Per-album enrichment probe must drive from album_tracks (album_id=?) and probe
-        # provider_mappings by (media_type=? AND item_id=?), never scanning all tracks.
-        probe_rows = await mass.music.database.get_rows_from_query(
-            f"EXPLAIN QUERY PLAN "
-            f"SELECT 1 FROM {DB_TABLE_ALBUM_TRACKS} at "
-            f"JOIN {gm} m ON m.media_id = at.track_id AND m.media_type = 'track' "
-            f"JOIN {DB_TABLE_GENRES} g ON g.item_id = m.genre_id AND g.is_excluded = 0 "
-            f"WHERE at.album_id = 1 "
-            f"AND EXISTS ("
-            f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
-            f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
-            f"    AND p.provider_instance IN ('fs_local')"
-            f") "
-            f"GROUP BY m.genre_id HAVING COUNT(DISTINCT at.track_id) * 2 >= 2",
-            limit=0,
+        Captures the queries executed by ``_propagate_genre_mappings_to_parents`` and
+        ``has_propagatable_track_genres`` (following ``test_scanner_searches_genre_lookup_by_index``)
+        and verifies every query plan against SQLite.
+        """
+        instance_id = "fs_local_plan_check"
+        database = mass.music.database
+        pm = DB_TABLE_PROVIDER_MAPPINGS
+        artist = await _add_test_artist(mass, "PlanCheck Artist")
+        album = await _add_test_album(mass, "PlanCheck Album")
+        track = await mass.music.tracks.add_item_to_library(
+            Track(
+                item_id="0",
+                provider="library",
+                name="PlanCheck Track",
+                provider_mappings=set(),
+                artists=UniqueList([artist]),
+            )
         )
-        probe_details = " | ".join(str(row["detail"]) for row in probe_rows)
-        assert f"{pm}_media_type_item_id_idx (media_type=? AND item_id=?)" in probe_details
-        assert f"{DB_TABLE_ALBUM_TRACKS}_album_id_idx (album_id=?)" in probe_details
+        track_id, album_id = int(track.item_id), int(album.item_id)
+        await database.insert(
+            DB_TABLE_ALBUM_TRACKS,
+            {"track_id": track_id, "album_id": album_id, "disc_number": 1, "track_number": 1},
+        )
+        await database.insert(
+            pm,
+            {
+                "media_type": "track",
+                "item_id": track_id,
+                "provider_domain": "filesystem_local",
+                "provider_instance": instance_id,
+                "provider_item_id": f"plan_track_{track_id}",
+            },
+        )
+        await database.commit()
+
+        prop_plans: list[tuple[str, list[str]]] = []
+        probe_plans: list[tuple[str, list[str]]] = []
+        orig_execute = database.execute
+        orig_get_rows = database.get_rows_from_query
+
+        async def _explain_execute(query: str, values: dict[str, Any] | None = None) -> Any:
+            if pm in query and "INSERT OR IGNORE" in query:
+                rows = await orig_get_rows(f"EXPLAIN QUERY PLAN {query}", values, limit=0)
+                prop_plans.append((query, [row["detail"] for row in rows]))
+            return await orig_execute(query, values)
+
+        async def _explain_get_rows(
+            query: str,
+            params: dict[str, Any] | None = None,
+            limit: int = 500,
+            offset: int = 0,
+        ) -> Any:
+            if pm in query and not query.lstrip().startswith("EXPLAIN"):
+                rows = await orig_get_rows(f"EXPLAIN QUERY PLAN {query}", params, limit=0)
+                probe_plans.append((query, [row["detail"] for row in rows]))
+            return await orig_get_rows(query, params, limit=limit, offset=offset)
+
+        mock_provider = MagicMock()
+        mock_provider.domain = "filesystem_local"
+        mock_provider.instance_id = instance_id
+        monkeypatch.setattr(database, "execute", _explain_execute)
+        monkeypatch.setattr(database, "get_rows_from_query", _explain_get_rows)
+        with (
+            patch.object(
+                type(mass.music),
+                "providers",
+                new_callable=PropertyMock,
+                return_value=[mock_provider],
+            ),
+            patch.object(mass.config, "get_raw_provider_config_value", return_value=True),
+        ):
+            await genre_ctrl._propagate_genre_mappings_to_parents()
+            # Unmapped track exercises both the mapped and raw-tag probe queries
+            await genre_ctrl.has_propagatable_track_genres(MediaType.ALBUM, album_id)
+            await genre_ctrl.has_propagatable_track_genres(MediaType.ARTIST, artist.item_id)
+
+        # Both album and artist propagation statements must drive from provider_mappings index
+        assert len(prop_plans) == 2
+        assert any("'album'" in query for query, _ in prop_plans)
+        assert any("'artist'" in query for query, _ in prop_plans)
+        for _query, details in prop_plans:
+            joined = " | ".join(details)
+            assert f"{pm}_media_type_provider_instance_idx" in joined, details
+            assert "SCAN provider_mappings" not in joined, details
+
+        # All 4 probe queries (album mapped+raw, artist mapped+raw) must drive from album_id /
+        # artist_id and probe provider_mappings by (media_type=? AND item_id=?)
+        assert len(probe_plans) == 4
+        album_probes = [(q, d) for q, d in probe_plans if DB_TABLE_ALBUM_TRACKS in q]
+        artist_probes = [(q, d) for q, d in probe_plans if "track_artists" in q]
+        assert len(album_probes) == 2
+        assert len(artist_probes) == 2
+        for _query, details in album_probes:
+            joined = " | ".join(details)
+            assert f"{DB_TABLE_ALBUM_TRACKS}_album_id_idx (album_id=?)" in joined, details
+            assert f"{pm}_media_type_item_id_idx (media_type=? AND item_id=?)" in joined, details
+        for _query, details in artist_probes:
+            joined = " | ".join(details)
+            assert "track_artists_artist_id_idx (artist_id=?)" in joined, details
+            assert f"{pm}_media_type_item_id_idx (media_type=? AND item_id=?)" in joined, details
 
 
 # ===================================================================

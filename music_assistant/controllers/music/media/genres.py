@@ -746,16 +746,14 @@ class GenreController(MediaControllerBase[Genre]):
             )
             if mapped_hit:
                 return True
-            raw_hit = await db.get_rows_from_query(
-                f"SELECT 1 "
+            raw_rows = await db.get_rows_from_query(
+                f"SELECT at.track_id, json_extract(t.metadata, '$.genres') AS raw_genres "
                 f"FROM {DB_TABLE_ALBUM_TRACKS} at "
                 f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = at.track_id "
-                f"JOIN json_each("
-                f"  CASE WHEN json_valid(t.metadata) "
-                f"  THEN json_extract(t.metadata, '$.genres') END"
-                f") AS g "
                 f"WHERE at.album_id = :media_id "
-                f"AND TRIM(g.value) != '' "
+                f"AND json_valid(t.metadata) "
+                f"AND json_extract(t.metadata, '$.genres') IS NOT NULL "
+                f"AND json_extract(t.metadata, '$.genres') != '[]' "
                 f"AND EXISTS ("
                 f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
                 f"  WHERE p.item_id = at.track_id AND p.media_type = 'track' "
@@ -764,18 +762,13 @@ class GenreController(MediaControllerBase[Genre]):
                 f"AND NOT EXISTS ("
                 f"  SELECT 1 FROM {gm} m "
                 f"  WHERE m.media_id = at.track_id AND m.media_type = 'track'"
-                f") "
-                f"AND NOT EXISTS ("
-                f"  SELECT 1 FROM {DB_TABLE_GENRES} eg "
-                f"  WHERE eg.is_excluded = 1 AND eg.content_type IS NULL "
-                f"    AND LOWER(eg.name) = LOWER(TRIM(g.value))"
-                f") "
-                f"GROUP BY LOWER(TRIM(g.value)) "
-                f"HAVING COUNT(DISTINCT at.track_id) * 2 >= :total_tracks",
+                f")",
                 params,
-                limit=1,
+                limit=0,
             )
-            return bool(raw_hit)
+            return await self._has_propagatable_raw_track_genres(
+                MediaType.ALBUM, media_id_int, raw_rows, (total_tracks + 1) // 2
+            )
         mapped_artist_hit = await db.get_rows_from_query(
             f"SELECT 1 "
             f"FROM {DB_TABLE_TRACK_ARTISTS} ta "
@@ -798,16 +791,14 @@ class GenreController(MediaControllerBase[Genre]):
         )
         if mapped_artist_hit:
             return True
-        raw_artist_hit = await db.get_rows_from_query(
-            f"SELECT 1 "
+        raw_artist_rows = await db.get_rows_from_query(
+            f"SELECT ta.track_id, json_extract(t.metadata, '$.genres') AS raw_genres "
             f"FROM {DB_TABLE_TRACK_ARTISTS} ta "
             f"JOIN {DB_TABLE_TRACKS} t ON t.item_id = ta.track_id "
-            f"JOIN json_each("
-            f"  CASE WHEN json_valid(t.metadata) "
-            f"  THEN json_extract(t.metadata, '$.genres') END"
-            f") AS g "
             f"WHERE ta.artist_id = :media_id "
-            f"AND TRIM(g.value) != '' "
+            f"AND json_valid(t.metadata) "
+            f"AND json_extract(t.metadata, '$.genres') IS NOT NULL "
+            f"AND json_extract(t.metadata, '$.genres') != '[]' "
             f"AND EXISTS ("
             f"  SELECT 1 FROM {pm} p INDEXED BY {pm}_media_type_item_id_idx "
             f"  WHERE p.item_id = ta.track_id AND p.media_type = 'track' "
@@ -816,16 +807,13 @@ class GenreController(MediaControllerBase[Genre]):
             f"AND NOT EXISTS ("
             f"  SELECT 1 FROM {gm} m "
             f"  WHERE m.media_id = ta.track_id AND m.media_type = 'track'"
-            f") "
-            f"AND NOT EXISTS ("
-            f"  SELECT 1 FROM {DB_TABLE_GENRES} eg "
-            f"  WHERE eg.is_excluded = 1 AND eg.content_type IS NULL "
-            f"    AND LOWER(eg.name) = LOWER(TRIM(g.value))"
             f")",
             params,
-            limit=1,
+            limit=0,
         )
-        return bool(raw_artist_hit)
+        return await self._has_propagatable_raw_track_genres(
+            MediaType.ARTIST, media_id_int, raw_artist_rows, 1
+        )
 
     async def get_overview(
         self,
@@ -2256,6 +2244,88 @@ class GenreController(MediaControllerBase[Genre]):
         )
 
         await db.commit()
+
+    async def _has_propagatable_raw_track_genres(
+        self,
+        media_type: MediaType,
+        media_id: int,
+        track_rows: Sequence[Mapping[str, Any]],
+        min_tracks: int,
+    ) -> bool:
+        """
+        Return True if unmapped track tags resolve to a non-excluded genre on enough tracks.
+
+        Reuses the scanner's name normalization and catalog lookup so global exclusions
+        (including punctuation/spacing variants) as well as track-, album-, and artist-level
+        exclusions are respected before the first genre scan runs.
+
+        :param media_type: Target parent type (album or artist).
+        :param media_id: Database ID of the target album or artist.
+        :param track_rows: Rows containing ``track_id`` and ``raw_genres`` JSON strings.
+        :param min_tracks: Minimum distinct tracks that must resolve to the same genre.
+        """
+        if not track_rows:
+            return False
+        db = self.mass.music.database
+        excl = DB_TABLE_GENRE_MEDIA_ITEM_EXCLUSION
+        lookup = await self._build_sync_genre_lookup(None)
+        track_ids = sorted({int(row["track_id"]) for row in track_rows})
+        target_excl_rows = await db.get_rows_from_query(
+            f"SELECT genre_id FROM {excl} WHERE media_type = :media_type AND media_id = :media_id",
+            {"media_type": media_type.value, "media_id": media_id},
+            limit=0,
+        )
+        target_excluded = {int(row["genre_id"]) for row in target_excl_rows}
+        track_excl_rows = await db.get_rows_from_query(
+            f"SELECT media_id, genre_id FROM {excl} "
+            "WHERE media_type = 'track' AND media_id IN :track_ids",
+            {"track_ids": track_ids},
+            limit=0,
+        )
+        track_excluded: dict[int, set[int]] = {}
+        for row in track_excl_rows:
+            track_excluded.setdefault(int(row["media_id"]), set()).add(int(row["genre_id"]))
+
+        genre_tracks: dict[tuple[str, int | str], set[int]] = {}
+        for row in track_rows:
+            raw_genres = row["raw_genres"]
+            if not raw_genres:
+                continue
+            try:
+                tags = json_loads(raw_genres)
+            except TypeError, ValueError:
+                continue
+            if not isinstance(tags, list):
+                continue
+            track_id = int(row["track_id"])
+            excluded_for_track = track_excluded.get(track_id, set())
+            for tag in tags:
+                if not isinstance(tag, str) or not (normalized := self._normalize_genre_name(tag)):
+                    continue
+                search_name = normalized[2]
+                if (genre_id := lookup.primary_name_to_genre.get(search_name)) is not None:
+                    resolved_keys: list[tuple[str, int | str]] = [
+                        ("id", genre_id)
+                        for _ in (0,)
+                        if genre_id not in target_excluded and genre_id not in excluded_for_track
+                    ]
+                elif alias_ids := lookup.alias_to_genre.get(search_name):
+                    resolved_keys = [
+                        ("id", gid)
+                        for gid in alias_ids
+                        if gid not in target_excluded and gid not in excluded_for_track
+                    ]
+                elif search_name in lookup.excluded_names:
+                    continue
+                else:
+                    # Brand-new genre name not yet in genres table (cannot have per-item exclusions)
+                    resolved_keys = [("new", search_name)]
+                for key in resolved_keys:
+                    matched = genre_tracks.setdefault(key, set())
+                    matched.add(track_id)
+                    if len(matched) >= min_tracks:
+                        return True
+        return False
 
     async def _find_genre_ids_for_alias(self, alias_norm: str) -> list[int]:
         """
