@@ -148,6 +148,7 @@ class _Account:
     type = ProviderType.MUSIC
     domain = "audiobookshelf"
     available = True
+    play_report_limit = None
 
     def __init__(self, instance_id: str) -> None:
         self.instance_id = instance_id

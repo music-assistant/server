@@ -47,6 +47,7 @@
     "item_type_not_library_item": "This kind of item can not be added to the library.",
     "genre_tags_as_is_active": "This is not available while genres are kept exactly as tagged.",
     "service_could_not_be_reached": "Could not reach {0}. Please try again later.",
+    "too_many_unplayed_items": "{0} takes up to {1} items at once. Select fewer items to mark as unplayed.",
     "track_not_available_on_music_services": "This track is not available on any of your music services"
   }
 }

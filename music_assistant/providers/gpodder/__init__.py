@@ -122,6 +122,9 @@ async def setup(
 class GPodder(MusicProvider):
     """gPodder MusicProvider."""
 
+    # all items go out in one request
+    play_report_limit = None
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """
         Return the (options) config entries for the gPodder provider.

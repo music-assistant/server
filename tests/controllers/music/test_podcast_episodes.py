@@ -579,6 +579,36 @@ async def test_marked_episodes_are_reported_up_to_a_limit(
     assert task.failure_count == issues
 
 
+async def test_more_unplayed_episodes_than_the_limit_are_refused(mass: MusicAssistant) -> None:
+    """Nothing changes, as the episodes left out would show up as played again."""
+    provider = _StubPodcastProvider(_episodes(3))
+    provider.play_report_limit = 2
+    for episode in provider.episodes:
+        episode.fully_played = True
+        await _add_progress(mass, episode.item_id, USER_A.user_id, 60, True)
+
+    async def _played() -> list[str]:
+        return _ids(await mass.music.podcasts.episodes(PODCAST_ID, INSTANCE, fully_played=True))
+
+    with (
+        _with_provider(mass, provider),
+        _as_user(USER_A),
+        patch("music_assistant.controllers.music.controller.get_current_user", return_value=USER_A),
+        patch(
+            "music_assistant.controllers.music.controller.visible_playback_sources",
+            return_value=None,
+        ),
+    ):
+        with pytest.raises(InvalidDataError):
+            await mass.music.mark_items_unplayed([*provider.episodes])
+        assert provider.played == []
+        assert await _played() == ["ep3", "ep2", "ep1"]
+        assert len(await mass.music.database.get_rows(DB_TABLE_MEDIA_PROGRESS)) == 3
+
+        await mass.music.mark_items_unplayed([*provider.episodes[:2]])
+        assert await _played() == ["ep1"]
+
+
 async def test_the_progress_of_a_playing_episode_keeps_the_cached_listing(
     mass: MusicAssistant,
 ) -> None:

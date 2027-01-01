@@ -2381,6 +2381,7 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
         Mark several items as unplayed, which also drops their progress.
 
         :param media_items: The media items to mark as unplayed.
+        :raises InvalidDataError: When a music source does not take that many at once.
         """
         await self._mark_items(media_items, fully_played=False)
 
@@ -4627,6 +4628,8 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             for reference in media_items
             if not self._is_one_off_item(reference)
         ]
+        if not fully_played:
+            await self._check_play_report_limits([media_item for _, media_item in resolved], user)
         async with self.database.deferred_commit():
             for reference, media_item in resolved:
                 entry = self._progress_entry(
@@ -4658,6 +4661,35 @@ class MusicController(MusicDatabaseSetupMixin, CoreController):
             marked_at=timestamp,
             in_background=report_in_background,
         )
+
+    async def _check_play_report_limits(
+        self, media_items: list[MediaItemType], user: User | None
+    ) -> None:
+        """
+        Refuse more unplayed items than one of their music sources can be told about.
+
+        The ones left out would show up as played again, as their music source lists them so.
+        """
+        allowed = visible_playback_sources(self.mass, user) if user else None
+        counts: defaultdict[MusicProvider, int] = defaultdict(int)
+        for media_item in media_items:
+            await asyncio.sleep(0)
+            for music_prov, _ in self._play_report_targets(media_item, allowed):
+                counts[music_prov] += 1
+        for music_prov, count in counts.items():
+            limit = music_prov.play_report_limit
+            if (
+                limit is None
+                or count <= limit
+                or type(music_prov).on_played is MusicProvider.on_played
+            ):
+                continue
+            raise InvalidDataError(
+                f"{music_prov.name} takes up to {limit} unplayed items at once",
+                translation_key="too_many_unplayed_items",
+                translation_owner=self.translation_owner,
+                translation_args=[music_prov.name, limit],
+            )
 
     async def _forward_marked_items(
         self,
