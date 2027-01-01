@@ -620,7 +620,7 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(3)
+        assert smart_fade.tail_trim_bytes == _seconds(3)
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(42.0)
 
@@ -666,7 +666,7 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(5)
+        assert smart_fade.tail_trim_bytes == _seconds(5)
 
     @pytest.mark.asyncio
     async def test_smart_fallback_retains_an_audible_outgoing_vocal(
@@ -704,7 +704,7 @@ class TestMixerBuild:
         )
 
         assert isinstance(fade, StandardCrossFade)
-        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
+        retained_seconds = (_seconds(45) - fade.tail_trim_bytes) / SAMPLE_SIZE
         assert retained_seconds == pytest.approx(37.75, abs=1 / PCM.sample_rate)
 
     @pytest.mark.asyncio
@@ -743,7 +743,7 @@ class TestMixerBuild:
                 fade_in_bytes_len=_seconds(45),
             )
             assert isinstance(fade, StandardCrossFade)
-            trims.append(fade.trailing_silence_bytes)
+            trims.append(fade.tail_trim_bytes)
 
         assert trims == [_seconds(15), _seconds(15)]
 
@@ -783,12 +783,12 @@ class TestMixerBuild:
         )
 
         assert isinstance(fade, StandardCrossFade)
-        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
+        retained_seconds = (_seconds(45) - fade.tail_trim_bytes) / SAMPLE_SIZE
         assert retained_seconds == pytest.approx(20.0)
 
     @pytest.mark.asyncio
     async def test_standard_mode_fully_silent_tail(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A fully silent tail — timing collapses to zero; trailing_silence_bytes is the full input."""
+        """A fully silent tail — timing collapses to zero; tail_trim_bytes is the full input."""
 
         async def fake_strip(_audio_data: bytes, **_kwargs: object) -> bytes:
             return b""
@@ -806,7 +806,7 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == _seconds(45)
+        assert smart_fade.tail_trim_bytes == _seconds(45)
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration == 0.0
         assert timing.crossfade_duration == 0.0
@@ -815,7 +815,7 @@ class TestMixerBuild:
     async def test_standard_mode_measurement_failure_degrades_gracefully(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A strip_silence failure must not propagate — build degrades with trailing_silence_bytes=0."""
+        """A strip_silence failure must not propagate — build degrades with tail_trim_bytes=0."""
 
         async def broken_strip(*_args: object, **_kwargs: object) -> bytes:
             raise OSError("ffmpeg spawn failed")
@@ -834,13 +834,13 @@ class TestMixerBuild:
             fade_in_bytes_len=_seconds(45),
         )
         assert isinstance(smart_fade, StandardCrossFade)
-        assert smart_fade.trailing_silence_bytes == 0
+        assert smart_fade.tail_trim_bytes == 0
         timing = smart_fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(45.0)
 
     @pytest.mark.asyncio
     async def test_apply_executes_silence_trim_plan(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """apply() must slice out trailing_silence_bytes before crossfading."""
+        """apply() must slice out tail_trim_bytes before crossfading."""
 
         async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
             return audio_data[: -_seconds(3)]  # pretend 3s of trailing silence

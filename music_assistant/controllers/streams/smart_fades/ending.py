@@ -5,6 +5,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade
+from music_assistant.controllers.streams.smart_fades.levels import (
+    DROP_DB,
+    SILENCE_DB,
+    measure_levels,
+    usual_level,
+)
 from music_assistant.controllers.streams.smart_fades.models import (
     FadeOutTrim,
     SmartFadeNotApplicable,
@@ -13,20 +19,14 @@ from music_assistant.controllers.streams.smart_fades.models import (
     TransitionTier,
 )
 from music_assistant.controllers.streams.smart_fades.renderer import TransitionRenderer
-from music_assistant.helpers.audio import pcm_to_float
 
 if TYPE_CHECKING:
     import logging
 
-    import numpy as np
-    import numpy.typing as npt
     from music_assistant_models.media_items import AudioFormat
 
-# How far below its usual level a track has dropped, and is no longer heard under the next one
-DROP_DB = 9.0
+# How far below its usual level a track is no longer heard under the next one
 UNHEARD_DB = 25.0
-# Anything below this level is silence, whatever the usual level of the track
-SILENCE_DB = -60.0
 # The most of a quiet outro that plays under the next track
 MAX_OVERLAP_SECONDS = 8.0
 # The shortest overlap that hands over without a click
@@ -34,10 +34,6 @@ MIN_OVERLAP_SECONDS = 0.1
 # How long the next track waits for the last word. A singer who goes on for longer than this
 # after the drop does so in a recorded fade-out, which has no last word to wait for
 MAX_VOCAL_WAIT_SECONDS = 2.0
-
-# levels are measured over the last 50 ms, about every 10 ms
-_HOPS_PER_SECOND = 100
-_WINDOW_HOPS = 5
 
 
 class EndingFade(SmartFade):
@@ -102,14 +98,10 @@ def find_ending(
     """
     import numpy as np  # noqa: PLC0415
 
-    levels, hop_seconds = _measure_levels(tail, pcm_format)
-    heard = levels[levels > SILENCE_DB]
-    if not len(heard) or (loudness is not None and heard.max() <= loudness - UNHEARD_DB):
+    levels, hop_seconds = measure_levels(tail, pcm_format)
+    usual = usual_level(levels, loudness)
+    if usual is None or (loudness is not None and levels.max() <= loudness - UNHEARD_DB):
         raise SmartFadeNotApplicable("the outgoing tail is silent")
-    usual, loudest = np.percentile(heard, (60, 95))
-    # a tail that never comes near the loudness plays another edition than the one measured
-    if loudness is not None and loudest > loudness - DROP_DB:
-        usual = max(usual, loudness)
 
     def _last_above(level: float) -> float:
         above = np.nonzero(levels > level)[0]
@@ -135,29 +127,8 @@ def leading_silence(head: bytes, pcm_format: AudioFormat) -> float:
     """
     import numpy as np  # noqa: PLC0415
 
-    levels, hop_seconds = _measure_levels(head, pcm_format)
+    levels, hop_seconds = measure_levels(head, pcm_format)
     heard = np.nonzero(levels > SILENCE_DB)[0]
     if not len(heard):
         return len(head) / pcm_format.pcm_sample_size
     return float(heard[0]) * hop_seconds
-
-
-def _measure_levels(pcm: bytes, pcm_format: AudioFormat) -> tuple[npt.NDArray[np.float64], float]:
-    """
-    Return the level of PCM audio over time in dB, on the scale of its loudness in LUFS.
-
-    :param pcm: The PCM audio.
-    :param pcm_format: Audio format of the audio.
-    :return: The levels, and the seconds from one level to the next.
-    """
-    import numpy as np  # noqa: PLC0415
-
-    samples = pcm_to_float(pcm, pcm_format.content_type)
-    hop_frames = pcm_format.sample_rate // _HOPS_PER_SECOND
-    hop_samples = hop_frames * pcm_format.channels
-    hops = samples[: len(samples) // hop_samples * hop_samples].reshape(-1, hop_samples)
-    # like a loudness measurement, this adds the power of the channels up
-    power = np.einsum("ij,ij->i", hops, hops, dtype=np.float64) / hop_frames
-    windowed = np.convolve(power, np.full(_WINDOW_HOPS, 1 / _WINDOW_HOPS))[: len(power)]
-    levels: npt.NDArray[np.float64] = 10.0 * np.log10(windowed + 1e-12)
-    return levels, hop_frames / pcm_format.sample_rate

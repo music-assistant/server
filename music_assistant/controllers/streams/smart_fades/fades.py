@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CrossfadeTimingInfo",
+    "FittedCrossFade",
     "SmartCrossFade",
     "SmartFade",
     "SmartFadeNotApplicable",
@@ -364,19 +365,19 @@ class StandardCrossFade(SmartFade):
         self,
         logger: logging.Logger,
         crossfade_duration: float = 10.0,
-        trailing_silence_bytes: int = 0,
+        tail_trim_bytes: int = 0,
     ) -> None:
         """
         Initialize StandardCrossFade.
 
         :param logger: Logger for debug output.
         :param crossfade_duration: Length of the crossfade overlap in seconds.
-        :param trailing_silence_bytes: Trailing silence in the outgoing tail that
-            ``apply()`` slices off before crossfading.
+        :param tail_trim_bytes: End of the outgoing tail that ``apply()`` slices off
+            before crossfading.
         """
         super().__init__(logger)
         self.crossfade_duration = crossfade_duration
-        self.trailing_silence_bytes = trailing_silence_bytes
+        self.tail_trim_bytes = tail_trim_bytes
         self.crossfade_size: int = 0
 
     def build(
@@ -428,8 +429,8 @@ class StandardCrossFade(SmartFade):
         # consistent with SmartFade._get_ffmpeg_filters()
         if not self.filters:
             raise RuntimeError("SmartFade not built — call Mixer.build() first")
-        if self.trailing_silence_bytes:
-            fade_out_part = fade_out_part[: len(fade_out_part) - self.trailing_silence_bytes]
+        if self.tail_trim_bytes:
+            fade_out_part = fade_out_part[: len(fade_out_part) - self.tail_trim_bytes]
         # frame-aligned overlap computed once in build, so it exactly matches the
         # acrossfade `ns=` length the filter was built with
         crossfade_size = self.crossfade_size
@@ -496,6 +497,10 @@ class StandardCrossFade(SmartFade):
         async for remaining_chunk in fade_in_part:
             for pcm_slice in iter_pcm_slices(remaining_chunk, pcm_format, 1000):
                 yield pcm_slice
+
+
+class FittedCrossFade(StandardCrossFade):
+    """Standard crossfade whose place and length are fitted to the levels of both tracks."""
 
 
 class VoiceOverFade(SmartFade):

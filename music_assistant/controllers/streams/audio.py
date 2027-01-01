@@ -188,10 +188,14 @@ from music_assistant.controllers.streams.passthrough import (
 )
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
-from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
+from music_assistant.controllers.streams.smart_fades.fades import (
+    FittedCrossFade,
+    SmartFade,
+    StandardCrossFade,
+)
 from music_assistant.controllers.streams.smart_fades.helpers import (
-    ENDING_FADE_TAIL_DURATION,
     SMART_CROSSFADE_DURATION,
+    UNPLANNED_TAIL_DURATION,
 )
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
@@ -633,7 +637,7 @@ def fade_window_seconds(
     :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
     """
     if crossfade_mode == CrossfadeMode.SMART_CROSSFADE:
-        return SMART_CROSSFADE_DURATION if with_analysis else ENDING_FADE_TAIL_DURATION
+        return SMART_CROSSFADE_DURATION if with_analysis else UNPLANNED_TAIL_DURATION
     return standard_crossfade_duration
 
 
@@ -713,8 +717,8 @@ def applied_crossfade_mode(smart_fade: SmartFade, requested_mode: CrossfadeMode)
     :param smart_fade: The fade the mixer built for the requested mode.
     :param requested_mode: The mode the fade was built for.
     """
-    # the mixer degrades to a standard fade when the smart one cannot be planned
-    if isinstance(smart_fade, StandardCrossFade):
+    # the mixer degrades to a standard fade when the smart one cannot be built
+    if isinstance(smart_fade, StandardCrossFade) and not isinstance(smart_fade, FittedCrossFade):
         return CrossfadeMode.STANDARD_CROSSFADE
     return requested_mode
 
