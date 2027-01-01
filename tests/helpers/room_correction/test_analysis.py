@@ -34,7 +34,6 @@ from music_assistant.helpers.room_correction.stimulus import (
 from .common import FS, IR_N, LEAD_S, room_ir
 
 DRIFT_PPM = 80.0
-DRIFT_PERIOD = 12500
 B_DELAY_N = 72
 B_GAIN_DB = -4.0
 MID = (FREQ_HZ >= 200) & (FREQ_HZ <= 10000)
@@ -66,18 +65,20 @@ def _record(
     b_reflection: tuple[int, float] | None = None,
     wobble_s: float = 0.0,
     roll_off_hz: float | None = None,
+    drift_ppm: float = DRIFT_PPM,
 ) -> np.ndarray:
     """
-    Play `schedule` into two rooms after LEAD_S of silence, on a phone clock DRIFT_PPM fast.
+    Play `schedule` into two rooms after LEAD_S of silence, on a phone clock `drift_ppm` fast.
 
     :param gain: Gain of the phone's capture path over the recording.
     :param speaker_gain: Gain inside the first speaker over the played signal.
     :param treble_from_s: When both speakers lift their treble by 4 dB, as an adaptive EQ does.
-    :param rate_step_at_s: When the clock turns from DRIFT_PPM fast to DRIFT_PPM slow instead.
+    :param rate_step_at_s: When the clock turns from `drift_ppm` fast to `drift_ppm` slow instead.
     :param quiet_bass: Share of its bass both speakers add during the quieter sweeps.
     :param b_reflection: Delay in samples after B's direct sound and level in dB of a reflection.
     :param wobble_s: How far the speakers' playback timing wanders back and forth.
     :param roll_off_hz: Below this both speakers play steeply quieter, like small speakers.
+    :param drift_ppm: How fast the phone's clock runs, in parts per million.
     """
     played = np.concatenate([np.zeros((int(LEAD_S * FS), 2)), schedule.audio])
     if wobble_s:
@@ -111,15 +112,16 @@ def _record(
         n0 = int((LEAD_S + rate_step_at_s) * FS)
         rec: np.ndarray = np.concatenate(
             [
-                sig.resample(part, round(len(part) * (1 + sign * DRIFT_PPM * 1e-6)))
+                sig.resample(part, round(len(part) * (1 + sign * drift_ppm * 1e-6)))
                 for part, sign in ((acoustic[:n0], 1), (acoustic[n0:], -1))
             ]
         )
     else:
-        # A length that is a multiple of 1/DRIFT_PPM makes the resampling ratio exact.
-        n = next_fast_len(-(-len(acoustic) // DRIFT_PERIOD)) * DRIFT_PERIOD
+        # A length that is a multiple of 1/drift_ppm makes the resampling ratio exact.
+        period = round(1e6 / drift_ppm)
+        n = next_fast_len(-(-len(acoustic) // period)) * period
         padded = np.concatenate([acoustic, np.zeros(n - len(acoustic))])
-        rec = sig.resample(padded, n + n // DRIFT_PERIOD)
+        rec = sig.resample(padded, n + n // period)
     rec += 1e-4 * np.random.default_rng(0).standard_normal(len(rec))
     return rec if gain is None else rec * gain[: len(rec)]
 
@@ -165,10 +167,11 @@ def test_analysis_times_the_direct_sound_before_a_stronger_reflection(schedule: 
 
 
 def test_analysis_times_a_long_schedule() -> None:
-    """Markers are found in a schedule much longer than the default one."""
-    long_schedule = build_schedule(ScheduleSpec(["A", "B"], repeats=8, sweep_l=1.0))
+    """Markers are found where a fast clock moves them far over a long schedule."""
+    long_schedule = build_schedule(ScheduleSpec(["A", "B"], sweep_l=1.0))
 
-    result = analyze_spot(_record(long_schedule), FS, long_schedule)
+    # a clock this fast moves the last marker 15 ms away from its place in the schedule
+    result = analyze_spot(_record(long_schedule, drift_ppm=250.0), FS, long_schedule)
 
     assert not result.issues
     assert result.channels["B"].delay_s == pytest.approx(B_DELAY_N / FS, abs=10e-6)
