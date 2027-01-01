@@ -22,7 +22,12 @@ from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant import mass as mass_module
 from music_assistant import providers as providers_package
 from music_assistant.constants import ENCRYPT_SUFFIX
-from music_assistant.controllers.streams import analysis_worker_mode, analysis_workers
+from music_assistant.controllers.streams import (
+    analysis_worker_mode,
+    analysis_worker_page,
+    analysis_worker_servers,
+    analysis_workers,
+)
 from music_assistant.controllers.streams.analysis_link import (
     CLOSE_NOT_PAIRED,
     CLOSE_UNSUPPORTED_PROTOCOL,
@@ -35,6 +40,7 @@ from music_assistant.controllers.streams.analysis_worker_mode import (
     AnalysisWorker,
     ServerPairing,
 )
+from music_assistant.controllers.streams.analysis_worker_servers import FoundServer
 from music_assistant.controllers.streams.audio_analysis import MODEL_IDLE_UNLOAD_SECONDS
 from music_assistant.helpers.util import purge_provider_modules
 from music_assistant.mass import ANALYSIS_WORKER_DIR, PROVIDER_RETRY_DELAYS, MusicAssistant
@@ -59,6 +65,7 @@ from tests.controllers.streams.analysis_server_rig import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+    from contextlib import AbstractContextManager
 
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.streamdetails import StreamDetails
@@ -89,11 +96,33 @@ class _WorkerConfig(_Config):
         # whether each save was to be written at once
         self.saves: list[bool] = []
 
+        # the raw values of the core controllers, by controller and key
+        self.core: dict[tuple[str, str], Any] = {}
+
     def remove(self, key: str) -> None:
         self.data.pop(key, None)
 
     def save(self, immediate: bool = False) -> None:
         self.saves.append(immediate)
+
+    def get_raw_core_config_value(self, core_module: str, key: str, default: Any = None) -> Any:
+        return self.core.get((core_module, key), default)
+
+
+class _FoundServers:
+    """The servers a test puts on the network of the worker, in place of those mDNS finds."""
+
+    def __init__(self, _mass: MusicAssistant) -> None:
+        self.servers: list[FoundServer] = []
+
+    def start(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+    def with_id(self, server_id: str) -> FoundServer | None:
+        return next((s for s in self.servers if s.server_id == server_id), None)
 
 
 class _WorkerProvider(_EchoProvider):
@@ -275,6 +304,8 @@ class _Bench:
         ]
         mass.load_worker_provider = self._load_provider
         self.worker = AnalysisWorker(mass)
+        # the servers on the network of the worker
+        self.found: list[FoundServer] = cast("_FoundServers", self.worker._servers).servers
 
     def pair(self, server: _Rig | None = None, key: bytes | None = None) -> ServerPairing:
         """Pair the worker with a server, or with an address where none is."""
@@ -337,6 +368,7 @@ async def bench(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Bench]:
         lambda _mass, verify_ssl: aiohttp.ClientSession(),  # noqa: ARG005
     )
     monkeypatch.setattr(analysis_worker_mode, "AnalysisLink", _WatchedLink)
+    monkeypatch.setattr(analysis_worker_mode, "ServerFinder", _FoundServers)
     monkeypatch.setattr(analysis_worker_mode, "_session_count", lambda: 2)
     monkeypatch.setattr(_WatchedLink, "opened", [])
     monkeypatch.setattr(_WatchedLink, "attempts", 0)
@@ -359,6 +391,11 @@ def fixture_providers() -> Iterator[None]:
     for provider_dir in FIXTURE_PROVIDERS.iterdir():
         if f"music_assistant.providers.{provider_dir.name}" not in imported_before:
             purge_provider_modules(provider_dir.name)
+
+
+def page_on_a_free_port() -> AbstractContextManager[object]:
+    """Let the page of a worker listen on a free port of this machine only, not on port 8095."""
+    return patch.multiple(analysis_worker_page, DEFAULT_HOST="127.0.0.1", DEFAULT_SERVER_PORT=0)
 
 
 async def _wait_until(condition: Callable[[], bool], what: str) -> None:
@@ -1059,6 +1096,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
         patch(
             "music_assistant.controllers.discovery.controller.AsyncZeroconf", side_effect=_zeroconf
         ),
+        patch.object(analysis_worker_servers, "AsyncServiceBrowser", autospec=True) as browser,
+        page_on_a_free_port(),
         patch("torch.set_num_threads"),
         patch("torch.set_num_interop_threads"),
         patch("torch.backends.nnpack.set_flags"),
@@ -1068,6 +1107,9 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
             worker = mass.analysis_worker
             states = [mass.state]
             assert worker.pairing is None
+            page = f"http://127.0.0.1:{mass.analysis_worker_page.port}"
+            async with rig.http_session.get(f"{page}/status") as response:
+                assert (await response.json())["view"] == "pair"
             await _wait_until(
                 lambda: (
                     worker.providers == {DOMAIN: 2}
@@ -1093,6 +1135,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
         assert [*states, mass.state] == [CoreState.RUNNING, CoreState.STOPPED]
         assert worker._http_session is not None
         assert worker._http_session.closed
+        with pytest.raises(aiohttp.ClientConnectorError):
+            await rig.http_session.get(f"{page}/status")
         await _wait_until(lambda: rig.pool.connections_of(WORKER_ID) == [], "the end of the links")
 
         # a worker that starts again is still paired, until the server removes it
@@ -1113,6 +1157,9 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     for zeroconf in zeroconfs:
         zeroconf.async_register_service.assert_not_awaited()
         zeroconf.async_close.assert_awaited_once()
+    # it only looks for the servers it can be paired with
+    assert [call.args[1] for call in browser.call_args_list] == ["_mass._tcp.local."] * 2
+    assert browser.return_value.async_cancel.await_count == 2
     left = [t.name for t in set(threading.enumerate()) - threads_before if not t.daemon]
     # but for the threads of the process that outlive every Music Assistant in it
     assert [name for name in left if not name.startswith(("asyncio_", "module_import"))] == []

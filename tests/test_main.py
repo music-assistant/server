@@ -41,6 +41,7 @@ def test_default_directories_follow_the_home_directory(monkeypatch: pytest.Monke
     assert args.cache_dir == "/home/jane/.musicassistant/.cache"
     assert args.log_level == "info"
     assert args.safe_mode is None
+    assert args.analysis_worker is False
     assert args.dev_providers_dir is None
 
 
@@ -251,8 +252,11 @@ def startup(monkeypatch: pytest.MonkeyPatch) -> Iterator[Startup]:
     """Let ``main`` run against a stand-in server, without touching logging or process limits."""
     mass = MagicMock(start=AsyncMock(side_effect=lambda: signal.raise_signal(signal.SIGTERM)))
     mass.stop = AsyncMock()
+    mass.start_analysis_worker = AsyncMock(side_effect=mass.start.side_effect)
+    mass.stop_analysis_worker = AsyncMock()
     setup_logger = MagicMock()
     monkeypatch.delenv("MASS_SAFE_MODE", raising=False)
+    monkeypatch.delenv("MASS_ANALYSIS_WORKER", raising=False)
     monkeypatch.setattr(main_module, "setup_logger", setup_logger)
     monkeypatch.setattr(main_module, "cap_native_thread_pools", MagicMock(return_value=2))
     monkeypatch.setattr(main_module, "set_model_cache_dirs", MagicMock())
@@ -292,6 +296,25 @@ def test_main_starts_the_server_and_stops_it_on_a_signal(
     startup.setup_logger.assert_called_once_with(str(data_dir), "DEBUG")
     startup.mass.start.assert_awaited_once_with()
     startup.mass.stop.assert_awaited_once_with()
+    startup.mass.start_analysis_worker.assert_not_awaited()
+    startup.mass.stop_analysis_worker.assert_not_awaited()
+
+
+@pytest.mark.parametrize("source", ["flag", "environment"])
+def test_main_runs_as_an_analysis_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, startup: Startup, source: str
+) -> None:
+    """The flag or the environment starts and stops an analysis worker in place of a server."""
+    argv = ["--analysis-worker"] if source == "flag" else []
+    if source == "environment":
+        monkeypatch.setenv("MASS_ANALYSIS_WORKER", "1")
+
+    _run_main(monkeypatch, tmp_path, *argv)
+
+    startup.mass.start_analysis_worker.assert_awaited_once_with()
+    startup.mass.stop_analysis_worker.assert_awaited_once_with()
+    startup.mass.start.assert_not_awaited()
+    startup.mass.stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize("source", ["flag", "environment", "add-on options"])

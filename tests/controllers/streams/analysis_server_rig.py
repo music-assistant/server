@@ -37,6 +37,8 @@ DOMAIN = "echo_analysis"
 OTHER = "other_analysis"
 WORKER_ID = "worker-1"
 SERVER_ID = "server-1"
+SERVER_NAME = "Rig"
+SERVER_VERSION = "2.12.0"
 # the analysis_version of the providers of the rig, as a worker that runs both says hello
 VERSIONS = {DOMAIN: 2, OTHER: 5}
 # the settings of each provider that change its result
@@ -340,6 +342,7 @@ async def rig() -> AsyncIterator[_Rig]:
     for route in mass.webserver.register_dynamic_route.call_args_list:
         path, handler, method = route.args
         app.router.add_route(method, path, handler)
+    app.router.add_get("/info", _handle_info)
     async with TestServer(app) as server, aiohttp.ClientSession() as http_session:
         rig = _Rig(controller, config, str(server.make_url("")), http_session)
         providers = {DOMAIN: rig.provider, OTHER: rig.other}
@@ -357,6 +360,13 @@ async def rig() -> AsyncIterator[_Rig]:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _handle_info(_request: web.Request) -> web.Response:
+    """Answer the open /info of a server."""
+    return web.json_response(
+        {"server_id": SERVER_ID, "server_version": SERVER_VERSION, "name": SERVER_NAME}
+    )
 
 
 async def _until(condition: Callable[[], bool]) -> None:

@@ -77,6 +77,14 @@ def get_arguments() -> argparse.Namespace:
         help="Start in safe mode (core controllers only, no providers)",
     )
     parser.add_argument(
+        "--analysis-worker",
+        action="store_true",
+        help=(
+            "Run as an analysis worker in place of a server: it only analyses audio for "
+            "the server it is paired with"
+        ),
+    )
+    parser.add_argument(
         "--dev-providers-dir",
         action="append",
         metavar="path_to_provider_folder",
@@ -286,6 +294,11 @@ def main() -> None:
         else None
     )
     mass = MusicAssistant(data_dir, cache_dir, safe_mode, dev_providers_dirs)
+    start, stop = (
+        (mass.start_analysis_worker, mass.stop_analysis_worker)
+        if args.analysis_worker or os.environ.get("MASS_ANALYSIS_WORKER")
+        else (mass.start, mass.stop)
+    )
 
     # enable alpine subprocess workaround
     _enable_posix_spawn()
@@ -308,11 +321,11 @@ def main() -> None:
         try:
             # a startup that fails part-way must be cleaned up too, or the databases it
             # already opened keep their worker threads alive and the process never exits
-            await mass.start()
+            await start()
             await stop_event.wait()
         finally:
             logger.info("shutdown requested!")
-            await mass.stop()
+            await stop()
 
     try:
         asyncio.run(run_mass())
