@@ -22,8 +22,9 @@ from music_assistant_models.errors import UnsupportedSystemError
 from music_assistant import mass as mass_module
 from music_assistant import providers as providers_package
 from music_assistant.constants import ENCRYPT_SUFFIX
-from music_assistant.controllers.streams import analysis_worker_mode
+from music_assistant.controllers.streams import analysis_worker_mode, analysis_workers
 from music_assistant.controllers.streams.analysis_link import (
+    CLOSE_NOT_PAIRED,
     CLOSE_UNSUPPORTED_PROTOCOL,
     AnalysisLink,
     AnalysisLinkError,
@@ -220,7 +221,12 @@ class _ScriptedLinks:
         # when each link was asked for, on the clock of the loop, and the hello it was to say
         self.asked_at: list[float] = []
         self.hellos: list[dict[str, int]] = []
+        # the address of the server each link was asked of
+        self.asked_of: list[str] = []
         self.opened: list[_ScriptedLink] = []
+        # cleared to hold up the answer of the server to every link that is asked for
+        self.may_answer = asyncio.Event()
+        self.may_answer.set()
 
     @property
     def waits(self) -> list[float]:
@@ -230,7 +236,9 @@ class _ScriptedLinks:
     async def connect(self, *args: Any) -> _ScriptedLink:
         self.asked_at.append(asyncio.get_running_loop().time())
         self.hellos.append(args[4])
+        self.asked_of.append(args[1])
         outcome = self._outcomes.pop(0) if self._outcomes else _ScriptedLink()
+        await self.may_answer.wait()
         if isinstance(outcome, AnalysisLinkError):
             raise outcome
         self.opened.append(outcome)
@@ -394,14 +402,15 @@ async def test_worker_analyses_a_track_with_every_provider_of_its_session(
 ) -> None:
     """Both providers of a track get its audio off one link, and run with the server's settings."""
     await _analyse("local", rig.provider, rig.other)
-    local = rig.stored(DOMAIN), rig.stored(OTHER)
+    local = rig.stored_of("local")
+    assert set(local) == {DOMAIN, OTHER}
     bench.loads[OTHER] = [True]
     await bench.start_paired(rig)
 
     await _run_track("remote", rig.provider, rig.other)
 
     assert rig.provider.started == rig.other.started == ["local"]
-    assert (rig.stored(DOMAIN), rig.stored(OTHER)) == local
+    assert rig.stored_of("remote") == local
     assert bench.providers[DOMAIN].settings_used == [SETTINGS[DOMAIN]]
     assert bench.providers[OTHER].settings_used == [SETTINGS[OTHER]]
     [link] = _links_with_a_track()
@@ -425,8 +434,45 @@ async def test_a_used_link_is_replaced_by_a_new_one(rig: _Rig, bench: _Bench) ->
     assert bench.worker.link_problem is None
 
 
-async def test_a_slow_provider_holds_up_the_read_of_its_link(rig: _Rig, bench: _Bench) -> None:
-    """Audio a provider is not ready for stays at the server, but for the two chunks that wait."""
+async def test_a_provider_that_stands_still_keeps_the_link_of_its_track(
+    rig: _Rig, bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The audio of a track is read on while a provider is not ready for it, which answers pings."""
+    # the server pings a link that is silent this long and ends it half as long after an
+    # unanswered ping
+    monkeypatch.setattr(analysis_workers, "LINK_HEARTBEAT_SECONDS", 0.6)
+    await bench.start_paired(rig)
+    provider = bench.providers[DOMAIN]
+    provider.may_process.clear()
+    send_pong = aiohttp.ClientWebSocketResponse.pong
+
+    with patch.object(
+        aiohttp.ClientWebSocketResponse, "pong", autospec=True, side_effect=send_pong
+    ) as pong:
+        track = asyncio.ensure_future(_run_track("track", rig.provider, chunks=6))
+        await _wait_until(lambda: provider.chunks_taken == 1, "the first chunk at the provider")
+        [link] = _links_with_a_track()
+        [connection] = [conn for conn in rig.pool.connections_of(WORKER_ID) if conn.session_id]
+        await _wait_until(
+            lambda: (
+                sum(call.args[0] is link._websocket for call in pong.call_args_list) >= 2
+                or connection.closed
+            ),
+            "the answers to two pings on the link of the track",
+        )
+
+    assert not connection.closed
+    assert link.received == [MessageType.START, *[MessageType.AUDIO] * 6, MessageType.END]
+    provider.may_process.set()
+    await track
+    assert rig.stored_audio(DOMAIN) == [CHUNK_SIZE] * 6
+
+
+async def test_a_slow_provider_holds_up_the_read_of_its_link(
+    rig: _Rig, bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the chunks that may wait for a provider, here two, the audio stays at the server."""
+    monkeypatch.setattr(analysis_worker_mode, "_CHUNKS_AHEAD", 2)
     await bench.start_paired(rig)
     provider = bench.providers[DOMAIN]
     provider.may_process.clear()
@@ -589,19 +635,22 @@ async def test_a_provider_that_fails_to_load_is_loaded_again(
     assert min(links.asked_at) - started == pytest.approx(times[-1])
 
 
+@pytest.mark.parametrize("most_spread", [False, True], ids=["least spread", "most spread"])
 async def test_a_link_that_fails_is_opened_again_after_a_growing_wait(
     virtual_clock: None,  # noqa: ARG001
     bench: _Bench,
     monkeypatch: pytest.MonkeyPatch,
+    most_spread: bool,
 ) -> None:
     """Every failure in a row doubles the wait up to a minute, and a link that opens resets it."""
     spreads: list[tuple[float, float]] = []
 
-    def _no_spread(low: float, high: float) -> float:
+    def _spread(low: float, high: float) -> float:
         spreads.append((low, high))
-        return low
+        return high if most_spread else low
 
-    monkeypatch.setattr("random.uniform", _no_spread)
+    monkeypatch.setattr("random.uniform", _spread)
+    spread = 1.25 if most_spread else 1.0
     down = AnalysisLinkError("Could not reach the server: down")
     first, second = _ScriptedLink(), _ScriptedLink()
     links = bench.script_links(*[down] * 8, first, second, down)
@@ -611,7 +660,9 @@ async def test_a_link_that_fails_is_opened_again_after_a_growing_wait(
     await asyncio.sleep(500)
 
     # the ninth link opens, and the second link of the worker follows it at once
-    assert links.waits == pytest.approx([1, 2, 4, 8, 16, 32, 60, 60, 0])
+    # a minute is the longest wait, whatever its spread
+    grown = [min(wait * spread, 60) for wait in (1, 2, 4, 8, 16, 32, 64, 128)]
+    assert links.waits == pytest.approx([*grown, 0])
     assert bench.worker.link_problem is None
     assert set(spreads) == {(1.0, 1.25)}
 
@@ -621,7 +672,8 @@ async def test_a_link_that_fails_is_opened_again_after_a_growing_wait(
     second.end(AnalysisLinkError("The server closed the link"))
     await asyncio.sleep(500)
 
-    assert [at - ended_at for at in links.asked_at[10:]] == pytest.approx([1, 3, 3])
+    again = [spread, spread + 2 * spread]
+    assert [at - ended_at for at in links.asked_at[10:]] == pytest.approx([*again, again[1]])
     assert first.closed
     assert second.closed
     assert len(links.opened) == 4
@@ -905,6 +957,34 @@ async def test_a_new_pairing_replaces_the_links_of_the_last_one(
     assert bench.config.data[PAIRING_KEY]["server_id"] == "server-2"
 
 
+async def test_a_refusal_of_an_earlier_pairing_leaves_the_new_pairing(
+    virtual_clock: None,  # noqa: ARG001
+    bench: _Bench,
+) -> None:
+    """A server that refuses a link of a pairing that was replaced meanwhile costs nothing."""
+    not_paired = AnalysisLinkError("Handshake with the server failed", CLOSE_NOT_PAIRED)
+    links = bench.script_links(not_paired)
+    links.may_answer.clear()
+    await bench.worker.start()
+    bench.pair()
+    await asyncio.sleep(1)
+    assert links.asked_of == ["http://server.invalid"]
+
+    new = ServerPairing("server-2", "http://other.invalid", "worker-2", b"k")
+    bench.worker.store_pairing(new)
+    links.may_answer.set()
+    answered_at = bench.mass.loop.time()
+    await asyncio.sleep(1)
+
+    assert bench.worker.pairing == new
+    assert bench.config.data[PAIRING_KEY]["server_id"] == "server-2"
+    assert bench.worker.link_problem is None
+    # its links are opened at once, as no link to this server has failed
+    assert links.asked_of[1:] == ["http://other.invalid"] * 2
+    assert [at - answered_at for at in links.asked_at[1:]] == pytest.approx([0, 0])
+    assert [link.closed for link in links.opened] == [False, False]
+
+
 async def test_closing_the_worker_ends_its_links_and_the_work_on_them(
     rig: _Rig, bench: _Bench
 ) -> None:
@@ -954,7 +1034,8 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
     """A Music Assistant that starts as a worker analyses a track of its server like that server."""
     caplog.set_level(logging.INFO, "music_assistant.analysis_worker")
     await _analyse("local", rig.provider)
-    local = rig.stored()
+    local = rig.stored_of("local")
+    assert list(local) == [DOMAIN]
     data, cache = tmp_path / "data", tmp_path / "cache"
     links = analysis_worker_mode._session_count()
     whole_file = "music_assistant.providers.whole_file_analysis"
@@ -1006,7 +1087,7 @@ async def test_worker_mode_boots_and_analyses_for_the_server_it_is_paired_with( 
             await _run_track("remote", rig.provider)
 
             assert rig.provider.started == ["local"]
-            assert rig.stored() == local
+            assert rig.stored_of("remote") == local
         finally:
             await mass.stop_analysis_worker()
         assert [*states, mass.state] == [CoreState.RUNNING, CoreState.STOPPED]

@@ -279,6 +279,16 @@ class _Rig:
         assert isinstance(analysis[-1], AudioAnalysisData)
         return analysis[-1]
 
+    def stored_of(self, session_id: str) -> dict[str, AudioAnalysisData]:
+        """Return the analysis that was stored for a track, per provider."""
+        stored = self.controller.set_audio_analysis.await_args_list  # type: ignore[attr-defined]
+        item_id = _streamdetails(session_id).item_id
+        return {
+            call.kwargs["aa_provider_domain"]: call.kwargs["analysis"]
+            for call in stored
+            if call.kwargs["item_id"] == item_id
+        }
+
     def stored_audio(self, domain: str) -> list[int]:
         """Return the size of every chunk of analysis audio in a provider's stored result."""
         extra_data = self.stored(domain).extra_data

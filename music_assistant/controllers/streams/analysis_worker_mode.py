@@ -52,8 +52,11 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.analysis_worker")
 # Most tracks a worker analyses at once, whatever its core count: a provider holds the
 # features of a whole track in memory until its result is made.
 MAX_SESSIONS: Final = 4
-# Chunks of audio that wait for a provider before the link is read no further.
-_CHUNKS_AHEAD: Final = 2
+# Chunks of audio, of at most a second each, that wait for a provider before the link is read
+# no further. A bound, as a track of hours for a provider without a duration limit would fill
+# the memory. Ten minutes (at most 115 MB a session), so that a normal track never holds up
+# the read and the worker answers pings while a provider loads its models or waits for a slot.
+_CHUNKS_AHEAD: Final = 600
 # Seconds before a link is opened again after one failed: doubled for every failure in a
 # row, up to the maximum.
 _RETRY_SECONDS_MIN: Final = 1.0
@@ -273,7 +276,9 @@ class AnalysisWorker:
                     providers,
                 )
             except AnalysisLinkError as err:
-                self._link_failed(err)
+                # a failure of a pairing that was replaced meanwhile says nothing about this one
+                if self._pairing is pairing:
+                    self._link_failed(err)
                 continue
             if self._pairing is not pairing or self.providers != providers:
                 # what the hello said is out of date already
@@ -305,7 +310,8 @@ class AnalysisWorker:
             # an update of either machine solves it, which no retry can hurry
             delay = _RETRY_SECONDS_MAX
         else:
-            delay = self._retry_delay * random.uniform(1.0, 1.25)  # noqa: S311 - retry jitter
+            spread = random.uniform(1.0, 1.25)  # noqa: S311 - retry jitter
+            delay = min(self._retry_delay * spread, _RETRY_SECONDS_MAX)
             self._retry_delay = min(self._retry_delay * 2, _RETRY_SECONDS_MAX)
         self._retry_at = now + delay
 
