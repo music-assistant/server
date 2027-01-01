@@ -1829,15 +1829,18 @@ async def test_a_live_source_hands_its_track_to_the_player() -> None:
 
 
 async def test_a_live_source_clears_what_its_next_track_does_not_tell() -> None:
-    """A track without an artist, album or duration must not keep those of the one before it."""
+    """A track without an artist, album, duration or cover must not keep those of the last one."""
     player, _mass = _player_playing_a_radio(
-        replace(SOURCE_TRACK, title="Jingle", artist=None, album=None, duration=None)
+        replace(
+            SOURCE_TRACK, title="Jingle", artist=None, album=None, duration=None, image_url=None
+        )
     )
     _client_of(player).current_media.metadata = {
         **SOURCE_STREAM,
         "title": "Child in Time",
         "artist": "Deep Purple",
         "album": "Deep Purple in Rock",
+        "image_url": PLAYER_ARTWORK_URL,
         "duration": 618,
     }
 
@@ -1851,6 +1854,12 @@ async def test_a_live_source_clears_what_its_next_track_does_not_tell() -> None:
         "",
         None,
     )
+    assert sent["image_url"] == ""
+    # what the player holds then reads back as no cover, not as an empty one
+    _client_of(player).current_media.metadata = sent
+    player._update_current_media()
+    assert player._attr_current_media is not None
+    assert player._attr_current_media.image_url is None
 
 
 @pytest.mark.parametrize(
@@ -1885,6 +1894,17 @@ async def test_a_radio_keeps_the_album_and_duration_it_started_with() -> None:
     await asyncio.sleep(0)
 
     assert _sent_metadata(player).keys() == {"title", "artist", "image_url", "queue_item_id"}
+
+
+async def test_a_radio_without_a_cover_for_its_song_keeps_the_one_it_has() -> None:
+    """A station often sends a title alone, its own cover then stays."""
+    player, _mass = _player_playing_a_radio(replace(LIVE_MEDIA, image_url=None))
+    _client_of(player).current_media.metadata["image_url"] = PLAYER_ARTWORK_URL
+
+    player.on_player_media_updated()
+    await asyncio.sleep(0)
+
+    assert _sent_metadata(player)["image_url"] == PLAYER_ARTWORK_URL
 
 
 async def test_a_live_source_that_resumes_shows_its_track_again() -> None:

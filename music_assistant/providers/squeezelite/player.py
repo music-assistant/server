@@ -505,8 +505,9 @@ class SqueezelitePlayer(PlayerProtocol):
         if is_live_source:
             metadata["album"] = live.album or ""
             metadata["duration"] = None if live.duration is None else round(live.duration)
-        if cover := self.player_artwork_url(live.image_url):
-            metadata["image_url"] = cover
+        cover = self.player_artwork_url(live.image_url)
+        if cover or is_live_source:
+            metadata["image_url"] = cover or ""
         if metadata == media.metadata:
             return
         self.mass.create_task(self.client.update_metadata(cast("MediaMetadata", metadata)))
