@@ -20,6 +20,8 @@ from yarl import URL
 from music_assistant.helpers.json import JSON_DECODE_EXCEPTIONS, json_loads
 
 if TYPE_CHECKING:
+    from logging import Logger
+
     from music_assistant.mass import MusicAssistant
 
 # a reasoning model may narrate its thinking inline ahead of the answer, while the
@@ -41,6 +43,20 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
 # an upstream failure message is echoed into the raised error, so keep it bounded
 MAX_ERROR_DETAIL_CHARS = 200
+
+
+class RequestRefusedError(InvalidDataError):
+    """The endpoint refused the request itself, such as for a path or a tool it does not have."""
+
+    def __init__(self, message: str, status: int) -> None:
+        """
+        Initialize the error.
+
+        :param message: What the endpoint answered.
+        :param status: The HTTP status of its answer.
+        """
+        super().__init__(message)
+        self.status = status
 
 
 async def list_models(mass: MusicAssistant, base_url: str, api_key: str, timeout: int) -> list[str]:
@@ -111,6 +127,74 @@ async def chat_completion(
     return answer
 
 
+async def web_search_completion(
+    mass: MusicAssistant,
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout: int,
+    *,
+    force: bool,
+    no_search_models: set[str],
+    logger: Logger,
+) -> str:
+    """
+    Return the reply of a model that searches the web, without the citations of its sources.
+
+    A model that can not search the web replies without a search.
+
+    :param mass: The Music Assistant instance, for its shared HTTP session.
+    :param base_url: Base URL of the API, without a trailing slash.
+    :param api_key: API key to authenticate with, empty for an endpoint without auth.
+    :param model: Id of the model to answer the prompt.
+    :param prompt: The prompt to send.
+    :param timeout: Maximum duration of each request in seconds.
+    :param force: Whether the model must search, rather than decide for itself. A search that
+        was started but did not complete raises.
+    :param no_search_models: The models known to be unable to search the web. A model that
+        turns out to be unable to is added, so it is asked without a search from then on.
+    :param logger: Logger that is told of a model that turns out to be unable to search.
+    """
+    if model in no_search_models:
+        return await chat_completion(mass, base_url, api_key, model, prompt, timeout)
+    # the error text of an endpoint can quote the prompt, so the logged reason is a fixed one
+    reason = "the endpoint has no Responses API"
+    try:
+        payload = await _request(
+            mass,
+            "post",
+            f"{base_url}/responses",
+            api_key,
+            timeout=timeout,
+            json={
+                "model": model,
+                "input": prompt,
+                "store": False,
+                "tools": [{"type": "web_search"}],
+                "tool_choice": "required" if force else "auto",
+            },
+        )
+    except RequestRefusedError as err:
+        payload, reason = {}, f"the endpoint refused the search request ({err.status})"
+    # an API key can be allowed to use chat completions only, which is refused as a login
+    except LoginFailed:
+        payload, reason = {}, "the endpoint refused the API key for the search request"
+    # some servers answer a path they do not have with a success status and an error object
+    if not isinstance(payload.get("output"), list):
+        answer = await chat_completion(mass, base_url, api_key, model, prompt, timeout)
+        # the plain request works, so it is the search that this model lacks
+        _remember_no_search(model, no_search_models, logger, reason)
+        return answer
+    answer, searches = _parse_response(model, payload)
+    if force and not searches:
+        _remember_no_search(model, no_search_models, logger, "the endpoint ignored the search tool")
+    elif force and "completed" not in searches:
+        msg = f"Model {model} did not complete the required web search"
+        raise InvalidDataError(msg)
+    return answer
+
+
 async def image_generation(
     mass: MusicAssistant,
     base_url: str,
@@ -161,6 +245,69 @@ async def image_generation(
     return await _images_endpoint_image(
         mass, base_url, api_key, model, prompt, timeout, no_format_models
     ), True
+
+
+def _parse_response(model: str, payload: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Return the answer in a Responses API reply, along with the status of each web search."""
+    if (status := payload.get("status")) != "completed":
+        msg = f"Model {model} did not complete its response (status: {status})"
+        raise InvalidDataError(msg)
+    items = [item for item in payload["output"] if isinstance(item, dict)]
+    searches = [item.get("status") for item in items if item.get("type") == "web_search_call"]
+    texts: list[str] = []
+    for item in items:
+        if item.get("type") == "web_search_call":
+            # what was said ahead of a search announces it, the answer follows the last search
+            texts.clear()
+            continue
+        # the other items are records of the reasoning and the tools
+        if item.get("type") != "message" or item.get("role") != "assistant":
+            continue
+        # what the model says in between, such as that it is going to search
+        if item.get("phase") == "commentary":
+            continue
+        content = item.get("content")
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "refusal":
+                msg = f"Model {model} refused to answer"
+                raise InvalidDataError(msg)
+            if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                texts.append(_cut_citations(part["text"], part.get("annotations")))
+    if not (answer := THINK_BLOCK.sub("", "".join(texts)).strip()):
+        msg = f"Model {model} returned an empty answer"
+        raise InvalidDataError(msg)
+    return answer, searches
+
+
+def _cut_citations(text: str, annotations: Any) -> str:
+    """Return the text of a reply part without the citations its annotations point at."""
+    citations = [
+        (start, end)
+        for annotation in (annotations if isinstance(annotations, list) else [])
+        if isinstance(annotation, dict)
+        and annotation.get("type") == "url_citation"
+        and isinstance(start := annotation.get("start_index"), int)
+        and isinstance(end := annotation.get("end_index"), int)
+        and 0 <= start < end <= len(text)
+    ]
+    # two sources can share a citation, so ranges can repeat or overlap
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(citations):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    kept = ""
+    position = 0
+    for start, end in merged:
+        kept += text[position:start]
+        position = end
+        # the space in front of the citation is one too many unless a word follows
+        if text.startswith(tuple(" \n.,;:!?"), position):
+            kept = kept.rstrip(" ")
+    return kept + text[position:]
 
 
 async def _chat_completion_image(
@@ -356,7 +503,7 @@ async def _request(
         raise ProviderUnavailableError(msg)
     if status >= 400:
         msg = f"The endpoint returned an error ({status}): {_error_detail(body)}"
-        raise InvalidDataError(msg)
+        raise RequestRefusedError(msg, status)
     try:
         payload = json_loads(body)
     except JSON_DECODE_EXCEPTIONS as err:
@@ -379,3 +526,11 @@ def _error_detail(body: bytes) -> str:
         if isinstance(message := error.get("message"), str) and message.strip():
             text = message.strip()
     return text[:MAX_ERROR_DETAIL_CHARS] or "no details provided"
+
+
+def _remember_no_search(
+    model: str, no_search_models: set[str], logger: Logger, reason: str
+) -> None:
+    """Have a model asked without a web search from now on, and log why."""
+    no_search_models.add(model)
+    logger.warning("Model %s answers without a web search from now on: %s", model, reason)
