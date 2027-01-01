@@ -894,6 +894,8 @@ class _IncomingFadePrefetcher:
         queue_item: QueueItem,
         crossfade_mode: CrossfadeMode,
         standard_crossfade_duration: int,
+        *,
+        with_analysis: bool,
     ) -> None:
         """
         Start collecting the next track's fade-in when it can be served from its buffer.
@@ -905,6 +907,7 @@ class _IncomingFadePrefetcher:
         :param queue_item: Queue item whose tail is currently held back.
         :param crossfade_mode: Crossfade mode selected for this queue item.
         :param standard_crossfade_duration: Configured standard overlap in seconds.
+        :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
         """
         if self._task is not None or crossfade_mode == CrossfadeMode.DISABLED:
             return
@@ -936,9 +939,7 @@ class _IncomingFadePrefetcher:
             overlap = tail_overlap.duration + VOICE_OVER_RAMP
         else:
             overlap = fade_window_seconds(
-                crossfade_mode,
-                standard_crossfade_duration,
-                with_analysis=self._audio.mass.streams.smart_fades_use_analysis,
+                crossfade_mode, standard_crossfade_duration, with_analysis=with_analysis
             )
         # never read a track to its end in the background: that would report it to its
         # provider as streamed before a single second of it has reached the player.
@@ -2972,6 +2973,7 @@ class StreamsAudio:
         marks: ItemStreamMarks | None = None,
         player_id: str | None = None,
         pulled: bool = False,
+        with_analysis: bool = True,
     ) -> AsyncGenerator[bytes]:
         """
         Return one queue item with a crossfade into the next item.
@@ -2999,6 +3001,7 @@ class StreamsAudio:
             (`StreamsController.get_stream()`). The next item is then mixed in only when the
             protocol pulls it in the channel count of this stream
             (`PlayerProtocol.pull_channel_count`).
+        :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
         """
         queue = self.mass.player_queues.get(queue_item.queue_id)
         if not queue:
@@ -3082,7 +3085,7 @@ class StreamsAudio:
                 crossfade_mode,
                 standard_crossfade_duration,
                 streamdetails.duration,
-                with_analysis=self.mass.streams.smart_fades_use_analysis,
+                with_analysis=with_analysis,
             )
         frame_size = pcm_frame_size(pcm_format)
         crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
@@ -3319,6 +3322,7 @@ class StreamsAudio:
                         standard_crossfade_duration,
                         fade_out_seconds=len(tail_window) / pcm_format.pcm_sample_size,
                         playback_speed=fade_in_playback_speed,
+                        with_analysis=with_analysis,
                     )
                     crossfade_allowed = transition_mode != CrossfadeMode.DISABLED
             if not crossfade_allowed:
@@ -3345,6 +3349,7 @@ class StreamsAudio:
                         pcm_format=pcm_format,
                         standard_crossfade_duration=standard_crossfade_duration,
                         mode=transition_mode,
+                        with_analysis=with_analysis,
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
                     )
@@ -3688,6 +3693,7 @@ class StreamsAudio:
                 else:
                     incoming_mode = self.mass.streams.get_crossfade_mode(queue)
                     standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
+                with_analysis = self.mass.streams.plans_smart_fades(queue.queue_id)
                 # the item before fades into this one as the queue is set; a declared
                 # overlap only concerns this item's own tail, into the item after it
                 item_crossfade_mode = tail_crossfade_mode(incoming_mode, queue_track)
@@ -3723,7 +3729,7 @@ class StreamsAudio:
                     item_crossfade_mode,
                     standard_crossfade_duration,
                     queue_track.streamdetails.duration,
-                    with_analysis=self.mass.streams.smart_fades_use_analysis,
+                    with_analysis=with_analysis,
                 )
                 frame_size = pcm_frame_size(pcm_format)
                 crossfade_buffer_size = frame_aligned_pcm_size(
@@ -3786,6 +3792,7 @@ class StreamsAudio:
                             standard_crossfade_duration,
                             fade_out_seconds=len(last_fadeout_part) / pcm_sample_size,
                             playback_speed=track_playback_speed,
+                            with_analysis=with_analysis,
                         )
                     if transition_mode == CrossfadeMode.DISABLED:
                         # nothing to fade into: flush the held-back tail of the previous track
@@ -3812,6 +3819,7 @@ class StreamsAudio:
                             pcm_format=pcm_format,
                             standard_crossfade_duration=standard_crossfade_duration,
                             mode=transition_mode,
+                            with_analysis=with_analysis,
                             fade_out_data=last_fadeout_part,
                             fade_in_bytes_len=incoming_crossfade_size,
                         )
@@ -3926,6 +3934,7 @@ class StreamsAudio:
                                 queue_track,
                                 item_crossfade_mode,
                                 standard_crossfade_duration,
+                                with_analysis=with_analysis,
                             )
 
                         # accumulate chunks in the crossfade buffer: the outgoing tail
@@ -6483,6 +6492,8 @@ class StreamsAudio:
         standard_crossfade_duration: int,
         fade_out_seconds: float,
         playback_speed: float = 1.0,
+        *,
+        with_analysis: bool,
     ) -> tuple[CrossfadeMode, float]:
         """
         Select the crossfade this boundary can carry.
@@ -6497,6 +6508,7 @@ class StreamsAudio:
         :param standard_crossfade_duration: Configured standard overlap in seconds.
         :param fade_out_seconds: Held-back outgoing tail in seconds.
         :param playback_speed: Incoming track playback-speed multiplier.
+        :param with_analysis: Whether a smart crossfade is planned from the analysis of the tracks.
         :return: Effective mode and fade-in duration in seconds; for a voice over the
             fade-in also covers the ramp back to full level after the window.
         """
@@ -6524,9 +6536,7 @@ class StreamsAudio:
         if not voice_over:
             window = min(
                 fade_window_seconds(
-                    crossfade_mode,
-                    standard_crossfade_duration,
-                    with_analysis=self.mass.streams.smart_fades_use_analysis,
+                    crossfade_mode, standard_crossfade_duration, with_analysis=with_analysis
                 ),
                 window,
             )

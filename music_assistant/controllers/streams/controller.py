@@ -57,6 +57,7 @@ from music_assistant.constants import (
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
     CONF_PUBLISH_IP,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_ALL_NETWORKS,
     CONF_VALUE_AUTO,
     CONF_VOLUME_NORMALIZATION_FIXED_GAIN_RADIO,
@@ -74,6 +75,7 @@ from music_assistant.constants import (
     WILDCARD_BIND_IPS,
     AnalysisSpeed,
     IcyMetadata,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
@@ -509,6 +511,23 @@ class StreamsController(CoreController):
         if mode == CrossfadeMode.SMART_CROSSFADE:
             return CrossfadeMode.SMART_CROSSFADE
         return CrossfadeMode.STANDARD_CROSSFADE
+
+    def plans_smart_fades(self, queue_id: str) -> bool:
+        """
+        Return whether the smart crossfades of a queue are planned from the analysis of the tracks.
+
+        Otherwise they only follow how a track ends: always without the analysis, and with it on
+        a queue that is set to radio style. Says nothing of the crossfade mode of the queue.
+
+        :param queue_id: The queue to return it for.
+        """
+        return (
+            self.smart_fades_use_analysis
+            and self.mass.config.get_effective_player_queue_config_value(
+                queue_id, CONF_SMART_CROSSFADE_STYLE, SmartCrossfadeStyle.AUTOMATIC
+            )
+            != SmartCrossfadeStyle.RADIO
+        )
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
         """
@@ -2937,8 +2956,9 @@ class StreamsController(CoreController):
         end_ms = start_position * 1000 + -(-frames * 1000 // output_format.sample_rate)
         # what a mix is made from at most; a declared length can be a second too long
         tail_ms = end_ms - (standard_crossfade_duration + 1) * 1000
+        with_analysis = False
         if mix_mode == CrossfadeMode.SMART_CROSSFADE:
-            with_analysis = self.smart_fades_use_analysis
+            with_analysis = self.plans_smart_fades(queue_item.queue_id)
             window = fade_window_seconds(
                 mix_mode, standard_crossfade_duration, with_analysis=with_analysis
             )
@@ -2963,6 +2983,7 @@ class StreamsController(CoreController):
                 standard_crossfade_duration=standard_crossfade_duration,
                 session_id=session_id,
                 player_id=request.match_info["player_id"],
+                with_analysis=with_analysis,
             ),
             partial(
                 self.audio.get_queue_item_stream,
@@ -3799,6 +3820,8 @@ class StreamsController(CoreController):
                 consumer_connected=consumer_connected,
                 player_id=player_id,
                 pulled=pulled,
+                with_analysis=crossfade_mode == CrossfadeMode.SMART_CROSSFADE
+                and self.plans_smart_fades(queue.queue_id),
             )
         else:
             # no crossfade, just a regular single item stream

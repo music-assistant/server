@@ -771,9 +771,9 @@ the next episode/book → appended `QueueItem`s.
 
 ## Smart Shuffle and Smart Fades Ordering
 
-When Smart crossfade is active and uses the analysis of the tracks
-(`StreamsController.smart_fades_use_analysis`), Smart Shuffle uses the analysis Smart Fades already
-has to improve the order of upcoming tracks. There is no separate setting for it. Recency stays in
+When Smart crossfade is active and plans its transitions from the analysis of the tracks
+(`StreamsController.plans_smart_fades()`), Smart Shuffle uses the analysis Smart Fades already has
+to improve the order of upcoming tracks. There is no separate setting for it. Recency stays in
 charge and no new tracks are selected.
 
 On a queue without dynamic sources, MA leaves the current/buffered part of the queue alone and
@@ -1059,6 +1059,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade where it uses the analysis of the tracks, else standard | the Streams Controller |
+| `smart_crossfade_style` | global and per queue, only where smart crossfade uses the analysis of the tracks | `automatic` | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
@@ -1086,8 +1087,8 @@ each user picks it in the client, which keeps it in that user's preferences.
 
 The on/off state of Autoplay and crossfade per queue is no config entry but a runtime command
 (`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
-follows the global setting. A per-queue change of the crossfade mode or of volume normalization
-restarts that queue's playback; a global change applies from the next track.
+follows the global setting. A per-queue change of the crossfade mode, the smart crossfade style or
+volume normalization restarts that queue's playback; a global change applies from the next track.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol

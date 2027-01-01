@@ -431,6 +431,29 @@ def test_direct_pcm_stream_decides_the_mix_of_an_item(
         audio.get_queue_item_stream.assert_not_called()
 
 
+@pytest.mark.parametrize("planned", [True, False], ids=["automatic", "radio style"])
+def test_direct_pcm_stream_fades_in_the_style_of_its_queue(planned: bool) -> None:
+    """A smart crossfade is planned when the queue of the item has its transitions planned."""
+    controller = _pcm_stream_controller()
+    cast("Any", controller).get_crossfade_mode = MagicMock(
+        return_value=CrossfadeMode.SMART_CROSSFADE
+    )
+    cast("Any", controller).plans_smart_fades = lambda queue_id: planned and queue_id == QUEUE_ID
+    cast("Any", controller.mass.players.get_output_protocol).return_value = _gapless_player(
+        supports_enqueue=True
+    )
+    queue_item = _queue_item(0)
+    assert queue_item.streamdetails is not None
+    queue_item.streamdetails.media_type = MediaType.TRACK
+    cast("Any", controller.mass.player_queues.get_item).return_value = queue_item
+    cast("Any", controller.audio).fade_into_pending.return_value = False
+
+    controller.get_stream(_media(), PCM_FORMAT, player_id=QUEUE_ID)
+
+    smartfade = cast("Any", controller.audio).get_queue_item_stream_with_smartfade
+    assert smartfade.call_args.kwargs["with_analysis"] is planned
+
+
 @pytest.mark.parametrize(
     ("media_type", "overlay_mixed"),
     [(MediaType.RADIO, True), (MediaType.TRACK, False)],

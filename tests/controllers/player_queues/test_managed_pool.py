@@ -664,12 +664,12 @@ async def test_fill_reconciles_after_smart_fade_reordering(
 
 
 @pytest.mark.asyncio
-async def test_fill_keeps_the_picked_order_without_analysis(
+async def test_fill_keeps_the_picked_order_without_planned_fades(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Smart crossfade without the analysis of the tracks has nothing to order a refill by."""
+    """Smart crossfade that plans no transitions has nothing to order a refill for."""
     queues = MagicMock()
-    queues.mass.streams.smart_fades_use_analysis = False
+    queues.mass.streams.plans_smart_fades = lambda queue_id: queue_id != "q1"
     pool = ManagedPool(queues)
     queue = MagicMock(queue_id="q1", current_index=None, smart_fades_active=True)
     queues.queue_data_or_none.return_value = SimpleNamespace(queue=queue, userid=None, items=[])

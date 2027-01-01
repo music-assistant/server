@@ -925,6 +925,7 @@ def single_item_handler_stopping_early(
     controller.logger = MagicMock()
     controller._log_request = MagicMock()
     controller.get_crossfade_mode = MagicMock(return_value=CrossfadeMode.SMART_CROSSFADE)
+    controller.plans_smart_fades = MagicMock(return_value=True)
     request = MagicMock()
     request.method = "GET"
     request.match_info = {

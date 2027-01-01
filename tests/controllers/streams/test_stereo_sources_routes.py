@@ -1195,7 +1195,7 @@ async def test_a_file_that_fades_in_over_the_one_before_starts_on_nothing(
     if not read_ahead:
         # as for a file whose start the stream could not read while the one before played
         monkeypatch.setattr(
-            audio_module._IncomingFadePrefetcher, "ensure_started", lambda *_args: None
+            audio_module._IncomingFadePrefetcher, "ensure_started", lambda *_args, **_kwargs: None
         )
 
     pcm, pcm_format = await fetch_stream(mass, "flow", items[0], wide_player, 6)

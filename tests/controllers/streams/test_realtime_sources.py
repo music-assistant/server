@@ -425,6 +425,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=20,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 20)
 
@@ -434,6 +435,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=6,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 6)
 
@@ -443,6 +445,7 @@ def test_the_held_tail_sizes_the_fade_the_configured_mode_picks() -> None:
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=20,
+        with_analysis=True,
     )
     assert (mode, duration) == (CrossfadeMode.STANDARD_CROSSFADE, 8)
 
@@ -456,6 +459,7 @@ def test_a_finished_incoming_source_caps_the_window_at_what_it_holds() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=45,
+        with_analysis=True,
     )
 
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 6)
@@ -472,6 +476,7 @@ def test_a_short_incoming_track_caps_the_window() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=45,
+        with_analysis=True,
     )
 
     assert (mode, duration) == (CrossfadeMode.SMART_CROSSFADE, 10)
@@ -486,6 +491,7 @@ def test_a_tail_too_short_to_blend_skips_the_fade() -> None:
         CrossfadeMode.SMART_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=MIN_CROSSFADE_DURATION - 0.5,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -501,6 +507,7 @@ def test_realtime_incoming_source_not_yet_delivering_skips_the_fade() -> None:
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=8,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
@@ -517,6 +524,7 @@ def test_a_fade_skipped_for_missing_audio_says_why(caplog: pytest.LogCaptureFixt
         CrossfadeMode.STANDARD_CROSSFADE,
         standard_crossfade_duration=8,
         fade_out_seconds=8,
+        with_analysis=True,
     )
 
     assert mode == CrossfadeMode.DISABLED
