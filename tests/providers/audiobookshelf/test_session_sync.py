@@ -8,17 +8,20 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from aioaudiobookshelf.exceptions import RefreshTokenExpiredError
 from aioaudiobookshelf.exceptions import ServiceUnavailableError as AbsServiceUnavailableError
 from aioaudiobookshelf.exceptions import SessionNotFoundError as AbsSessionNotFoundError
 from aioaudiobookshelf.exceptions import SessionSyncError as AbsSessionSyncError
 from aioaudiobookshelf.exceptions import (
     SessionSyncNotFoundError as AbsSessionSyncNotFoundError,
 )
+from aioaudiobookshelf.schema.calls_me import FinishedStateUpdate
 from music_assistant_models.enums import MediaType
-from music_assistant_models.media_items import PodcastEpisode
+from music_assistant_models.media_items import Audiobook, Podcast, PodcastEpisode
 
+from music_assistant.models.music_provider import PlayReport
 from music_assistant.providers.audiobookshelf import Audiobookshelf
-from music_assistant.providers.audiobookshelf.helpers import SessionHelper
+from music_assistant.providers.audiobookshelf.helpers import ProgressGuard, SessionHelper
 
 
 def _make_episode() -> Mock:
@@ -164,3 +167,45 @@ async def test_marked_unplayed_episode_gets_no_new_progress(
 
     assert remove_my_media_progress.await_count == int(has_progress)
     cast("AsyncMock", provider._client.update_my_media_progress).assert_not_awaited()
+
+
+async def test_marked_items_are_finished_in_one_request(provider: Audiobookshelf) -> None:
+    """Played books and episodes share a request, also when it is repeated after a new login."""
+    provider.progress_guard = ProgressGuard()
+    provider.reauthenticate = AsyncMock()  # type: ignore[method-assign]
+    provider.on_played = AsyncMock()  # type: ignore[method-assign]
+    update_batch = AsyncMock(side_effect=[RefreshTokenExpiredError, None])
+    provider._client.update_my_finished_states_batch = update_batch  # type: ignore[method-assign]
+
+    def _report(media_item: Mock, prov_item_id: str, fully_played: bool = True) -> PlayReport:
+        return PlayReport(
+            media_item=media_item,
+            prov_item_id=prov_item_id,
+            fully_played=fully_played,
+            position=600 if fully_played else 0,
+        )
+
+    await provider.on_played_batch(
+        [
+            _report(Mock(spec=Audiobook), "book1"),
+            _report(_make_episode(), "pod1 ep1"),
+            # abs before v2.33.0 crashes on a podcast without an episode
+            _report(Mock(spec=Podcast), "pod1"),
+            _report(
+                Mock(spec=PodcastEpisode, media_type=MediaType.PODCAST_EPISODE), "pod1 ep2", False
+            ),
+        ]
+    )
+
+    assert update_batch.await_count == 2
+    update_batch.assert_awaited_with(
+        items=[
+            FinishedStateUpdate(library_item_id="book1", is_finished=True),
+            FinishedStateUpdate(library_item_id="pod1", episode_id="ep1", is_finished=True),
+        ]
+    )
+    # the echo of the own update is not taken for progress made in another client
+    assert not provider.progress_guard.guard_ok_mass("book1")
+    assert not provider.progress_guard.guard_ok_mass("pod1", "ep1")
+    [unplayed] = provider.on_played.await_args_list
+    assert unplayed.kwargs["prov_item_id"] == "pod1 ep2"

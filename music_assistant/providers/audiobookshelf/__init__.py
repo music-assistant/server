@@ -41,6 +41,7 @@ from aioaudiobookshelf.schema.author import AuthorExpanded
 from aioaudiobookshelf.schema.calls_items import (
     PlaybackSessionParameters as AbsPlaybackSessionParameters,
 )
+from aioaudiobookshelf.schema.calls_me import FinishedStateUpdate
 from aioaudiobookshelf.schema.calls_playlists import (
     CreatePlaylistParameters as AbsCreatePlaylistParameters,
 )
@@ -134,7 +135,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.cache import forget_cached, use_cache
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.playlists import move_playlist_block
-from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.music_provider import MusicProvider, PlayReport
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
 from music_assistant.providers.audiobookshelf.parsers import (
     parse_audiobook,
@@ -1202,6 +1203,36 @@ for more details.
                     is_finished=fully_played,
                 )
             await forget_cached(self._media_progress)
+
+    @handle_refresh_token
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """Mark the played items as finished in one request, unplayed ones need one each."""
+        finished: list[FinishedStateUpdate] = []
+        unplayed: list[PlayReport] = []
+        for report in reports:
+            await asyncio.sleep(0)
+            if not report.fully_played:
+                unplayed.append(report)
+                continue
+            # a podcast without an episode id crashes abs before v2.33.0
+            if not isinstance(report.media_item, Audiobook | PodcastEpisode):
+                continue
+            item_id, _, episode_id = report.prov_item_id.partition(" ")
+            finished.append(
+                FinishedStateUpdate(
+                    library_item_id=item_id, episode_id=episode_id or None, is_finished=True
+                )
+            )
+        if finished:
+            await self._client.update_my_finished_states_batch(items=finished)
+            # guard, see progress guard class docstrings for explanation
+            for item in finished:
+                await asyncio.sleep(0)
+                self.progress_guard.add_progress(item.library_item_id, item.episode_id)
+            await forget_cached(self._media_progress)
+            self.logger.debug("Marked %s items as finished.", len(finished))
+        if unplayed:
+            await super().on_played_batch(unplayed)
 
     @handle_refresh_token
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:

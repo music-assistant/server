@@ -7,7 +7,7 @@
   "codeowners": ["@fmunkes"],
   "provides": ["audiobook", "podcast"],
   "credits": ["[aioaudiobookshelf](https://github.com/music-assistant/aioaudiobookshelf)"],
-  "requirements": ["aioaudiobookshelf==0.2.2"],
+  "requirements": ["aioaudiobookshelf==0.2.3"],
   "documentation": "https://music-assistant.io/music-providers/audiobookshelf",
   "multi_instance": true
 }
